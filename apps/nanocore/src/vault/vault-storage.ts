@@ -1,10 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
+  ActorRefSchema,
   type AuditEvent,
   isEntityId,
   KernelAuditEventSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   InjectionVisibilitySchema,
   VaultCredentialExposureClassSchema,
@@ -13,6 +15,7 @@ import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import { readThreadRow } from '../runtime/history-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -22,7 +25,16 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
   type StorageWriteTx,
+  type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
+import { type NativeThreadLogin, NativeThreadLoginSchema } from '../storage/native-thread-login.js';
+import {
+  assertActorIsCaller,
+  authorizeServerCaller,
+  authorizeWorkspaceCaller,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
@@ -89,6 +101,43 @@ export interface VaultHomesInventory {
   }[];
   readonly userIds: readonly string[];
 }
+
+/**
+ * Derives a deterministic `grant_` UUIDv7-shaped identifier for one request-bound grant command.
+ *
+ * Ensures exact command replays bind the identical `responseId` on the `idempotency_requests`
+ * receipt while keeping distinct requests collision-free.
+ */
+export function deriveVaultGrantCommandId(
+  commandName: string,
+  ownerKey: string,
+  actorId: string,
+  requestId: string
+): string {
+  const digest = sha256CanonicalJson({
+    kind: 'vault-grant-id/v1',
+    commandName,
+    ownerKey,
+    actorId,
+    requestId,
+  });
+  const bytes = Buffer.from(digest.slice(0, 32), 'hex');
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `grant_${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const StorageCallerSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('core') }).strict(),
+  z
+    .object({
+      kind: z.literal('user'),
+      userId: z.string().min(1),
+      isDeploymentAdministrator: z.boolean(),
+    })
+    .strict(),
+]);
 
 const VaultOwnerScopeSchema = z.enum(['server', 'workspace', 'user']);
 
@@ -219,6 +268,15 @@ const GrantCreateInputSchema = VaultOwnerTargetSchema.extend({
   audit: PreparedAuditSchema.optional(),
 }).strict();
 
+const GrantCreateCommandInputSchema = GrantCreateInputSchema.omit({ grantId: true })
+  .extend({
+    caller: StorageCallerSchema,
+    actor: ActorRefSchema,
+    commandName: z.string().min(1),
+    requestId: z.string().min(1),
+  })
+  .strict();
+
 const GrantRevokeInputSchema = VaultOwnerTargetSchema.extend({
   grantId: z.string().min(1),
   now: z.string().min(1).optional(),
@@ -242,6 +300,15 @@ const GrantNarrowInputSchema = VaultOwnerTargetSchema.extend({
   audit: PreparedAuditSchema.optional(),
 }).strict();
 
+const GrantNarrowCommandInputSchema = GrantNarrowInputSchema.omit({ replacementGrantId: true })
+  .extend({
+    caller: StorageCallerSchema,
+    actor: ActorRefSchema,
+    commandName: z.string().min(1),
+    requestId: z.string().min(1),
+  })
+  .strict();
+
 const PlanGetInputSchema = z.object({ planId: z.string().min(1) }).strict();
 const PlanListInputSchema = z
   .object({
@@ -257,6 +324,7 @@ const PlanCreateInputSchema = z
     grantId: z.string().min(1),
     grantOrigin: VaultOriginSchema.optional(),
     materialVersion: z.number().int().positive().optional(),
+    grantExpiresAt: z.string().nullable().optional(),
     packageSnapshotId: z.string().nullable().optional(),
     capabilityId: z.string().nullable().optional(),
     injectionVisibility: InjectionVisibilitySchema,
@@ -274,6 +342,14 @@ const PlanCreateInputSchema = z
       .strict()
       .optional(),
     now: z.string().min(1).optional(),
+  })
+  .strict();
+
+const VerifiedNonServerSupplySchema = z
+  .object({
+    verifiedMaterialVersion: z.number().int().positive(),
+    grantExpiresAt: z.string().nullable(),
+    grantGeneration: z.number().int().positive(),
   })
   .strict();
 
@@ -302,6 +378,7 @@ const ReceiptCreateInputSchema = z
     revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
     auditEventId: z.string().nullable().optional(),
     expectedVersion: z.number().int().positive().optional(),
+    verifiedSupply: VerifiedNonServerSupplySchema.optional(),
     audit: PreparedAuditSchema.optional(),
   })
   .strict();
@@ -344,6 +421,7 @@ const CascadeGrantInputSchema = z
   .object({
     grantId: z.string().min(1),
     origin: VaultOriginSchema,
+    permanentFence: z.boolean().optional(),
     now: z.string().min(1).optional(),
   })
   .strict();
@@ -352,6 +430,22 @@ const SealWorkspaceInputSchema = z
   .object({
     workspaceId: z.string().min(1),
     now: z.string().min(1).optional(),
+  })
+  .strict();
+
+const AdvanceVersionFenceInputSchema = z
+  .object({
+    grantIds: z.array(z.string().min(1)).min(1),
+    origin: VaultOriginSchema,
+    minVersion: z.number().int().positive(),
+    now: z.string().min(1).optional(),
+  })
+  .strict();
+
+const ThreadLoginReadInputSchema = z
+  .object({
+    workspaceId: z.string().min(1),
+    threadId: z.string().min(1),
   })
   .strict();
 
@@ -406,6 +500,7 @@ const AuditLookupInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('issued-grant-id'),
+      dbKey: z.string().min(1).optional(),
       requestId: z.string().min(1),
     })
     .strict(),
@@ -699,16 +794,152 @@ function writeCredentialWriterInTx(
   );
 }
 
+function grantFenceKey(grantId: string, origin: VaultSupplyOrigin): string {
+  return `vault.supply.fence:grant:${origin.scope}:${origin.id}:${origin.generation}:${grantId}`;
+}
+
+function workspaceSealFenceKey(workspaceId: string): string {
+  return `vault.supply.fence:workspace:${workspaceId}`;
+}
+
+function grantMinVersionKey(grantId: string, origin: VaultSupplyOrigin): string {
+  return `vault.supply.grant-min-version:${origin.scope}:${origin.id}:${origin.generation}:${grantId}`;
+}
+
+function fenceVaultGrantSupplyInTx(
+  tx: StorageWriteTx,
+  grantId: string,
+  origin: VaultSupplyOrigin,
+  now: Date
+): void {
+  const nowIso = now.toISOString();
+  tx.run(
+    `INSERT INTO server_settings (key, value, updated_at, schema_version)
+     VALUES (?, ?, ?, 1)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    grantFenceKey(grantId, origin),
+    JSON.stringify({ revokedAt: nowIso, grantId, origin }),
+    nowIso
+  );
+}
+
+function fenceWorkspaceVaultSealInTx(tx: StorageWriteTx, workspaceId: string, now: Date): void {
+  const nowIso = now.toISOString();
+  tx.run(
+    `INSERT INTO server_settings (key, value, updated_at, schema_version)
+     VALUES (?, ?, ?, 1)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    workspaceSealFenceKey(workspaceId),
+    JSON.stringify({ sealedAt: nowIso, workspaceId }),
+    nowIso
+  );
+}
+
+function recordGrantMinVersionFloorInTx(
+  tx: StorageWriteTx,
+  grantId: string,
+  origin: VaultSupplyOrigin,
+  minVersion: number,
+  now: Date
+): void {
+  const key = grantMinVersionKey(grantId, origin);
+  const existing = tx.get<{ value: string }>(
+    'SELECT value FROM server_settings WHERE key = ?',
+    key
+  );
+  let nextMin = minVersion;
+  if (existing) {
+    try {
+      const parsed = JSON.parse(existing.value) as { minVersion?: unknown };
+      if (typeof parsed.minVersion === 'number' && parsed.minVersion > nextMin) {
+        nextMin = parsed.minVersion;
+      }
+    } catch {
+      // Replace unreadable floor with current authoritative version.
+    }
+  }
+  const nowIso = now.toISOString();
+  tx.run(
+    `INSERT INTO server_settings (key, value, updated_at, schema_version)
+     VALUES (?, ?, ?, 1)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    key,
+    JSON.stringify({ minVersion: nextMin, grantId, origin }),
+    nowIso
+  );
+}
+
+function assertCoreSupplyNotFencedInTx(
+  tx: StorageReadTx,
+  grantId: string,
+  origin: VaultSupplyOrigin,
+  materialVersion: number
+): void {
+  if (
+    tx.get('SELECT 1 FROM server_settings WHERE key = ?', grantFenceKey(grantId, origin)) !==
+    undefined
+  ) {
+    refuse('vault_grant_not_active', 'grant-revocation-fenced');
+  }
+  if (origin.scope === 'workspace') {
+    if (
+      tx.get('SELECT 1 FROM server_settings WHERE key = ?', workspaceSealFenceKey(origin.id)) !==
+      undefined
+    ) {
+      refuse('vault_grant_not_active', 'workspace-seal-fenced');
+    }
+    const ws = tx.get<{
+      status: string;
+      lifecycle_state: string;
+      active_db_generation: number | null;
+    }>(
+      `SELECT status, lifecycle_state, active_db_generation
+       FROM workspace_registry
+       WHERE workspace_id = ?`,
+      origin.id
+    );
+    if (
+      !ws ||
+      ws.status !== 'active' ||
+      ws.lifecycle_state !== 'active' ||
+      ws.active_db_generation !== origin.generation
+    ) {
+      refuse('vault_grant_not_active', 'workspace-generation-not-current');
+    }
+  }
+  const floorRow = tx.get<{ value: string }>(
+    'SELECT value FROM server_settings WHERE key = ?',
+    grantMinVersionKey(grantId, origin)
+  );
+  if (floorRow) {
+    let minVersion: number | null = null;
+    try {
+      const parsed = JSON.parse(floorRow.value) as { minVersion?: unknown };
+      if (typeof parsed.minVersion === 'number') minVersion = parsed.minVersion;
+    } catch {
+      refuse('vault_grant_not_active', 'grant-version-floor-invalid');
+    }
+    if (minVersion === null || materialVersion < minVersion) {
+      refuse('vault_grant_not_active', 'material-version-superseded');
+    }
+  }
+}
+
 /**
  * Atomically revokes run-bound tokens, active injection plans, and projects active injection receipts
- * for one grant inside a Core write transaction.
+ * for one grant inside a Core write transaction, and records a durable revocation fence so delayed
+ * in-flight plans or receipts for that grant cannot commit active afterward.
  */
 export function cascadeGrantRevocationInTx(
   tx: StorageWriteTx,
   grantId: string,
   origin: VaultSupplyOrigin,
-  now = new Date()
+  now = new Date(),
+  permanentFence = true
 ): void {
+  if (permanentFence) {
+    fenceVaultGrantSupplyInTx(tx, grantId, origin, now);
+  }
   const tokens = tx.all<{ tokenId: string }>(
     `SELECT t.token_id AS tokenId
      FROM openkit_access_tokens t
@@ -772,6 +1003,7 @@ export function sealWorkspaceVaultInTx(
   workspaceId: string,
   now = new Date()
 ): void {
+  fenceWorkspaceVaultSealInTx(tx, workspaceId, now);
   const tokens = tx.all<{ tokenId: string }>(
     `SELECT t.token_id AS tokenId
      FROM openkit_access_tokens t
@@ -866,7 +1098,24 @@ function insertVaultReceiptInTx(
   }
   assertReceiptActorInTx(tx, payload, mapVaultInjectionPlanRow(planRow));
   const existing = readVaultReceiptInTx(tx, payload.receiptId);
-  if (!existing && payload.revocationStatus === 'active') {
+  if (existing) {
+    if (
+      existing.planId !== payload.planId ||
+      existing.grantId !== payload.grantId ||
+      existing.launchId !== (payload.launchId ?? null) ||
+      existing.capabilityCallId !== (payload.capabilityCallId ?? null) ||
+      existing.backendSummary !== payload.backendSummary ||
+      existing.injectedAt !== payload.injectedAt ||
+      existing.expiresAt !== (payload.expiresAt ?? null) ||
+      existing.attemptId !== (payload.attemptId ?? null) ||
+      existing.exposureClass !== (payload.exposureClass ?? null) ||
+      existing.auditEventId !== (payload.auditEventId ?? null)
+    ) {
+      refuse('vault_receipt_conflict', 'receipt-identity-conflict');
+    }
+    return existing;
+  }
+  if (payload.revocationStatus === 'active') {
     if (planRow.status !== 'active') {
       refuse('vault_grant_not_active', 'plan-not-active');
     }
@@ -876,6 +1125,12 @@ function insertVaultReceiptInTx(
     ) {
       refuse('vault_receipt_conflict', 'material-version-mismatch');
     }
+    const planOrigin: VaultSupplyOrigin = {
+      scope: planRow.grant_scope,
+      id: planRow.grant_owner_id,
+      generation: planRow.grant_generation,
+    };
+    assertCoreSupplyNotFencedInTx(tx, payload.grantId, planOrigin, planRow.material_version);
     if (planRow.grant_scope === 'server') {
       const grant = readVaultGrantInTx(tx, { ownerScope: 'server' }, payload.grantId);
       const reference = grant
@@ -893,11 +1148,21 @@ function insertVaultReceiptInTx(
       ) {
         refuse('vault_grant_not_active', 'server-supply-inactive');
       }
+    } else {
+      const supply = payload.verifiedSupply;
+      if (
+        !supply ||
+        supply.grantGeneration !== planRow.grant_generation ||
+        supply.verifiedMaterialVersion !== planRow.material_version ||
+        (supply.grantExpiresAt !== null && !(Date.parse(supply.grantExpiresAt) > Date.now()))
+      ) {
+        refuse('vault_grant_not_active', 'non-server-supply-unverified');
+      }
     }
   }
 
-  tx.run(
-    `INSERT OR IGNORE INTO vault_injection_receipts (
+  const inserted = tx.run(
+    `INSERT INTO vault_injection_receipts (
       receipt_id,
       plan_id,
       grant_id,
@@ -930,29 +1195,296 @@ function insertVaultReceiptInTx(
     payload.revocationStatus,
     payload.auditEventId ?? null
   );
-
-  const stored = readVaultReceiptInTx(tx, payload.receiptId);
-  if (!stored) {
-    refuse('vault_receipt_not_found', 'receipt-readback');
-  }
-  if (
-    stored.planId !== payload.planId ||
-    stored.grantId !== payload.grantId ||
-    stored.launchId !== (payload.launchId ?? null) ||
-    stored.capabilityCallId !== (payload.capabilityCallId ?? null) ||
-    stored.backendSummary !== payload.backendSummary ||
-    stored.injectedAt !== payload.injectedAt ||
-    stored.expiresAt !== (payload.expiresAt ?? null) ||
-    stored.attemptId !== (payload.attemptId ?? null) ||
-    stored.exposureClass !== (payload.exposureClass ?? null) ||
-    stored.auditEventId !== (payload.auditEventId ?? null)
-  ) {
-    refuse('vault_receipt_conflict', 'receipt-identity-conflict');
+  if (inserted.changes !== 1) {
+    refuse('vault_receipt_conflict', 'receipt-insert-conflict');
   }
   if (payload.audit) {
     appendAuditEvent(tx, payload.audit as PreparedAuditEvent);
   }
+  const stored = readVaultReceiptInTx(tx, payload.receiptId);
+  if (!stored) {
+    refuse('vault_receipt_not_found', 'receipt-readback');
+  }
   return stored;
+}
+
+function assertGrantMatchesCreatePayload(
+  existing: VaultGrantRecord,
+  payload: Omit<z.infer<typeof GrantCreateInputSchema>, 'grantId'>
+): void {
+  if (existing.issuance !== 'target') {
+    refuse('vault_grant_not_active', 'imported-grant-immutable');
+  }
+  if (
+    existing.ownerScope !== payload.ownerScope ||
+    existing.workspaceId !== (payload.workspaceId ?? null) ||
+    existing.userId !== (payload.userId ?? null) ||
+    existing.vaultReferenceId !== payload.vaultReferenceId ||
+    existing.subjectSummary !== (payload.subjectSummary ?? null) ||
+    existing.targetAgentId !== (payload.targetAgentId ?? null) ||
+    existing.targetLaunchId !== (payload.targetLaunchId ?? null) ||
+    existing.targetCapabilityId !== (payload.targetCapabilityId ?? null) ||
+    !isDeepStrictEqual(existing.allowedInjectionPaths, payload.allowedInjectionPaths) ||
+    existing.lifetime !== payload.lifetime ||
+    existing.policyDecisionId !== (payload.policyDecisionId ?? null) ||
+    existing.approvalId !== (payload.approvalId ?? null) ||
+    existing.expiresAt !== (payload.expiresAt ?? null)
+  ) {
+    refuse('vault_grant_conflict', 'grant-identity-conflict');
+  }
+}
+
+function authorizeGrantCommand(
+  ctx: StorageReadContext,
+  payload: {
+    readonly caller: StorageCaller;
+    readonly ownerScope: 'server' | 'workspace' | 'user';
+    readonly workspaceId?: string | null | undefined;
+    readonly userId?: string | null | undefined;
+  }
+) {
+  assertTargetMatchesOwner(ctx, payload);
+  if (payload.ownerScope === 'server') {
+    return authorizeServerCaller(payload.caller);
+  }
+  if (payload.ownerScope === 'workspace' && payload.workspaceId) {
+    return authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller);
+  }
+  if (payload.ownerScope === 'user' && payload.userId) {
+    return payload.caller.kind === 'core' ||
+      payload.caller.isDeploymentAdministrator ||
+      payload.caller.userId === payload.userId
+      ? { allowed: true as const, grant: payload.caller }
+      : { allowed: false as const, refusal: 'forbidden' as const };
+  }
+  return { allowed: false as const, refusal: 'invalid_request' as const };
+}
+
+function commandActorId(payload: {
+  readonly caller: StorageCaller;
+  readonly actor: { readonly id: string };
+}): string {
+  return payload.caller.kind === 'user' ? payload.caller.userId : payload.actor.id;
+}
+
+function insertGrantRecordInTx(
+  ctx: StorageWriteContext,
+  payload: Omit<z.infer<typeof GrantCreateInputSchema>, 'grantId'>,
+  grantId: string
+): VaultGrantRecord {
+  const existing = readVaultGrantInTx(ctx.tx, payload, grantId);
+  if (existing) {
+    assertGrantMatchesCreatePayload(existing, payload);
+    return existing;
+  }
+  let referenceOrigin = payload.referenceOrigin;
+  if (!referenceOrigin || referenceOrigin.scope === payload.ownerScope) {
+    const reference = readVaultReferenceInTx(ctx.tx, payload, payload.vaultReferenceId);
+    if (!reference) refuse('vault_reference_not_found', 'reference-exists');
+    if (reference.status !== 'active') refuse('vault_reference_inactive', 'reference-active');
+    referenceOrigin = originFromContext(ctx, payload);
+  }
+  const timestamp = payload.now ?? new Date().toISOString();
+  const inserted = ctx.tx.run(
+    `INSERT INTO vault_grants (
+      schema_version,
+      grant_id,
+      issuance,
+      vault_reference_id,
+      reference_scope,
+      reference_owner_id,
+      reference_generation,
+      subject_summary,
+      target_agent_id,
+      target_launch_id,
+      target_capability_id,
+      allowed_injection_paths,
+      lifetime,
+      policy_decision_id,
+      approval_id,
+      status,
+      created_at,
+      expires_at
+    ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    grantId,
+    payload.vaultReferenceId,
+    referenceOrigin.scope,
+    referenceOrigin.id,
+    referenceOrigin.generation,
+    payload.subjectSummary ?? null,
+    payload.targetAgentId ?? null,
+    payload.targetLaunchId ?? null,
+    payload.targetCapabilityId ?? null,
+    JSON.stringify([...payload.allowedInjectionPaths]),
+    payload.lifetime,
+    payload.policyDecisionId ?? null,
+    payload.approvalId ?? null,
+    timestamp,
+    payload.expiresAt ?? null
+  );
+  if (inserted.changes !== 1) {
+    refuse('vault_grant_conflict', 'grant-insert-conflict');
+  }
+  if (payload.audit) {
+    appendAuditEvent(ctx.tx, {
+      ...(payload.audit as PreparedAuditEvent),
+      vaultGrantId: grantId,
+    });
+  }
+  const stored = readVaultGrantInTx(ctx.tx, payload, grantId);
+  if (!stored) refuse('vault_grant_not_found', 'grant-readback');
+  return stored;
+}
+
+function narrowGrantRecordInTx(
+  ctx: StorageWriteContext,
+  payload: Omit<z.infer<typeof GrantNarrowInputSchema>, 'replacementGrantId'>,
+  replacementGrantId: string
+): {
+  readonly revokedGrant: VaultGrantRecord;
+  readonly grant: VaultGrantRecord;
+  readonly origin: VaultSupplyOrigin;
+} {
+  const original = readVaultGrantInTx(ctx.tx, payload, payload.grantId);
+  const timestamp = payload.now ?? new Date().toISOString();
+  const currentTime = Date.parse(timestamp);
+  const sameDbReference = original
+    ? readVaultReferenceInTx(ctx.tx, payload, original.vaultReferenceId)
+    : null;
+  const referenceActive =
+    sameDbReference !== null
+      ? sameDbReference.status === 'active'
+      : Boolean(payload.referenceVerifiedActive);
+  if (
+    !original ||
+    original.issuance !== 'target' ||
+    (original.approvalId !== null &&
+      (!isTargetIssuedEffectAuthority(original.approvalId) ||
+        original.policyDecisionId === null)) ||
+    original.status !== 'active' ||
+    !referenceActive ||
+    !Number.isFinite(currentTime) ||
+    (original.expiresAt !== null &&
+      (!Number.isFinite(Date.parse(original.expiresAt)) ||
+        Date.parse(original.expiresAt) <= currentTime ||
+        new Date(original.expiresAt).toISOString() !== original.expiresAt))
+  ) {
+    refuse('vault_grant_not_active', 'narrow-source-active');
+  }
+  if (
+    !isEntityId('grant', replacementGrantId) ||
+    !isTargetIssuedEffectAuthority(replacementGrantId) ||
+    readVaultGrantInTx(ctx.tx, payload, replacementGrantId)
+  ) {
+    refuse('vault_grant_not_active', 'narrow-replacement-available');
+  }
+  const { constraints } = payload;
+  let reduced = false;
+  for (const field of ['targetAgentId', 'targetLaunchId', 'targetCapabilityId'] as const) {
+    const next = constraints[field];
+    if (next === undefined) continue;
+    if (
+      typeof next !== 'string' ||
+      next.trim().length === 0 ||
+      (original[field] !== null && next !== original[field])
+    ) {
+      refuse('vault_grant_narrow_invalid', `narrow-${field}`, 'validate');
+    }
+    if (original[field] === null) reduced = true;
+  }
+  const paths = constraints.allowedInjectionPaths ?? original.allowedInjectionPaths;
+  if (
+    paths.length === 0 ||
+    new Set(paths).size !== paths.length ||
+    paths.some((path) => !original.allowedInjectionPaths.includes(path))
+  ) {
+    refuse('vault_grant_narrow_invalid', 'narrow-paths', 'validate');
+  }
+  if (paths.length < new Set(original.allowedInjectionPaths).size) reduced = true;
+  if (constraints.expiresAt !== undefined) {
+    const expiry = Date.parse(constraints.expiresAt);
+    if (
+      !Number.isFinite(expiry) ||
+      expiry <= currentTime ||
+      new Date(expiry).toISOString() !== constraints.expiresAt ||
+      (original.expiresAt !== null && expiry > Date.parse(original.expiresAt))
+    ) {
+      refuse('vault_grant_narrow_invalid', 'narrow-expiry', 'validate');
+    }
+    if (original.expiresAt === null || expiry < Date.parse(original.expiresAt)) reduced = true;
+  }
+  if (!reduced) {
+    refuse('vault_grant_narrow_invalid', 'narrow-must-reduce', 'validate');
+  }
+  const refRow = ctx.tx.get<{
+    reference_scope: string;
+    reference_owner_id: string;
+    reference_generation: number;
+  }>(
+    'SELECT reference_scope, reference_owner_id, reference_generation FROM vault_grants WHERE grant_id = ?',
+    original.grantId
+  );
+  if (!refRow) refuse('vault_grant_not_found', 'narrow-source-row');
+  const inserted = ctx.tx.run(
+    `INSERT INTO vault_grants (
+      schema_version,
+      grant_id,
+      issuance,
+      vault_reference_id,
+      reference_scope,
+      reference_owner_id,
+      reference_generation,
+      subject_summary,
+      target_agent_id,
+      target_launch_id,
+      target_capability_id,
+      allowed_injection_paths,
+      lifetime,
+      policy_decision_id,
+      approval_id,
+      status,
+      created_at,
+      expires_at
+    ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    replacementGrantId,
+    original.vaultReferenceId,
+    refRow.reference_scope,
+    refRow.reference_owner_id,
+    refRow.reference_generation,
+    original.subjectSummary,
+    constraints.targetAgentId ?? original.targetAgentId,
+    constraints.targetLaunchId ?? original.targetLaunchId,
+    constraints.targetCapabilityId ?? original.targetCapabilityId,
+    JSON.stringify([...paths]),
+    original.lifetime,
+    original.policyDecisionId,
+    original.approvalId,
+    timestamp,
+    constraints.expiresAt ?? original.expiresAt
+  );
+  const retired = ctx.tx.run(
+    "UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ? AND status = 'active' AND issuance = 'target'",
+    original.grantId
+  );
+  if (inserted.changes !== 1 || retired.changes !== 1) {
+    refuse('vault_grant_not_active', 'narrow-atomic-swap');
+  }
+  const origin = originFromContext(ctx, payload);
+  if (ctx.scope === 'core') {
+    cascadeGrantRevocationInTx(ctx.tx, original.grantId, origin, new Date(timestamp));
+  }
+  if (payload.audit) {
+    appendAuditEvent(ctx.tx, {
+      ...(payload.audit as PreparedAuditEvent),
+      vaultGrantId: replacementGrantId,
+    });
+  }
+  const revokedGrant = readVaultGrantInTx(ctx.tx, payload, original.grantId);
+  const grant = readVaultGrantInTx(ctx.tx, payload, replacementGrantId);
+  if (!revokedGrant || !grant) refuse('vault_grant_not_found', 'narrow-readback');
+  return { revokedGrant, grant, origin };
 }
 
 /** Sealed Vault storage operations registered in the storage worker (`storage-operations/vault.ts`). */
@@ -1569,73 +2101,147 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     handler: (
       ctx: StorageWriteContext,
       payload: z.infer<typeof GrantCreateInputSchema>
-    ): VaultGrantRecord => {
-      const existing = readVaultGrantInTx(ctx.tx, payload, payload.grantId);
-      if (existing) {
-        if (existing.issuance !== 'target') {
-          refuse('vault_grant_not_active', 'imported-grant-immutable');
-        }
-        if (
-          existing.ownerScope !== payload.ownerScope ||
-          existing.workspaceId !== (payload.workspaceId ?? null) ||
-          existing.userId !== (payload.userId ?? null)
-        ) {
-          refuse('vault_grant_not_active', 'grant-owner-conflict');
-        }
-        return existing;
-      }
-      let referenceOrigin = payload.referenceOrigin;
-      if (!referenceOrigin || referenceOrigin.scope === payload.ownerScope) {
-        const reference = readVaultReferenceInTx(ctx.tx, payload, payload.vaultReferenceId);
-        if (!reference) refuse('vault_reference_not_found', 'reference-exists');
-        if (reference.status !== 'active') refuse('vault_reference_inactive', 'reference-active');
-        referenceOrigin = originFromContext(ctx, payload);
-      }
-      const timestamp = payload.now ?? new Date().toISOString();
-      ctx.tx.run(
-        `INSERT OR IGNORE INTO vault_grants (
-          schema_version,
-          grant_id,
-          issuance,
-          vault_reference_id,
-          reference_scope,
-          reference_owner_id,
-          reference_generation,
-          subject_summary,
-          target_agent_id,
-          target_launch_id,
-          target_capability_id,
-          allowed_injection_paths,
-          lifetime,
-          policy_decision_id,
-          approval_id,
-          status,
-          created_at,
-          expires_at
-        ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-        writeRetainedV1({}).schemaVersion,
-        payload.grantId,
-        payload.vaultReferenceId,
-        referenceOrigin.scope,
-        referenceOrigin.id,
-        referenceOrigin.generation,
-        payload.subjectSummary ?? null,
-        payload.targetAgentId ?? null,
-        payload.targetLaunchId ?? null,
-        payload.targetCapabilityId ?? null,
-        JSON.stringify([...payload.allowedInjectionPaths]),
-        payload.lifetime,
-        payload.policyDecisionId ?? null,
-        payload.approvalId ?? null,
-        timestamp,
-        payload.expiresAt ?? null
+    ): VaultGrantRecord => insertGrantRecordInTx(ctx, payload, payload.grantId),
+  },
+
+  grantCreateCommand: {
+    kind: 'write',
+    op: 'vault.grant.create-command',
+    families: ['core', 'workspace', 'user'],
+    validateInput: (payload: unknown): z.infer<typeof GrantCreateCommandInputSchema> => {
+      const parsed = GrantCreateCommandInputSchema.parse(payload);
+      const caller = parseStorageCaller(parsed.caller);
+      assertActorIsCaller(parsed.actor, caller);
+      const grantId = deriveVaultGrantCommandId(
+        parsed.commandName,
+        ownerDbKey(parsed),
+        commandActorId({ caller, actor: parsed.actor }),
+        parsed.requestId
       );
-      if (payload.audit) {
-        appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
+      if (!isEntityId('grant', grantId)) {
+        refuse('invalid_request', 'grant-id-format', 'validate');
       }
-      const stored = readVaultGrantInTx(ctx.tx, payload, payload.grantId);
-      if (!stored) refuse('vault_grant_not_found', 'grant-readback');
-      return stored;
+      try {
+        assertVaultGrantScope({
+          grantId,
+          vaultReferenceId: parsed.vaultReferenceId,
+          ownerScope: parsed.ownerScope,
+          workspaceId: parsed.workspaceId ?? null,
+          userId: parsed.userId ?? null,
+          allowedInjectionPaths: parsed.allowedInjectionPaths,
+          lifetime: parsed.lifetime,
+        });
+        assertAllowedInjectionPaths(parsed.allowedInjectionPaths);
+      } catch (cause) {
+        refuse('invalid_request', 'grant-scope', 'validate', cause);
+      }
+      return { ...parsed, caller };
+    },
+    bindSubject: (payload: z.infer<typeof GrantCreateCommandInputSchema>) => ownerDbKey(payload),
+    authorize: authorizeGrantCommand,
+    validateOutput: (value: unknown) => value as VaultGrantRecord,
+    answer: {
+      requested: (
+        _ctx: StorageReadContext,
+        payload: z.infer<typeof GrantCreateCommandInputSchema>
+      ) =>
+        deriveVaultGrantCommandId(
+          payload.commandName,
+          ownerDbKey(payload),
+          commandActorId(payload),
+          payload.requestId
+        ),
+      key: (result: VaultGrantRecord) => result.grantId,
+      project: (
+        tx: StorageReadTx,
+        payload: z.infer<typeof GrantCreateCommandInputSchema>,
+        { receipt }: { readonly receipt: StoredIdempotencyReceipt | null }
+      ): VaultGrantRecord => {
+        const grantId =
+          receipt?.responseId ??
+          deriveVaultGrantCommandId(
+            payload.commandName,
+            ownerDbKey(payload),
+            commandActorId(payload),
+            payload.requestId
+          );
+        const stored = readVaultGrantInTx(tx, payload, grantId);
+        if (!stored) refuse('recovery_required', 'grant-create-command-project');
+        return stored;
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'vault.grant.create',
+      keyFromInput: (payload: z.infer<typeof GrantCreateCommandInputSchema>) => {
+        const actorId = commandActorId(payload);
+        const ownerKey = ownerDbKey(payload);
+        const grantId = deriveVaultGrantCommandId(
+          payload.commandName,
+          ownerKey,
+          actorId,
+          payload.requestId
+        );
+        return {
+          requestId: payload.requestId,
+          scope: {
+            commandName: payload.commandName,
+            owner: ownerKey,
+            actorId,
+          },
+          semanticInput: {
+            commandName: payload.commandName,
+            ownerScope: payload.ownerScope,
+            workspaceId: payload.workspaceId ?? null,
+            userId: payload.userId ?? null,
+            vaultReferenceId: payload.vaultReferenceId,
+            subjectSummary: payload.subjectSummary ?? null,
+            targetAgentId: payload.targetAgentId ?? null,
+            targetLaunchId: payload.targetLaunchId ?? null,
+            targetCapabilityId: payload.targetCapabilityId ?? null,
+            allowedInjectionPaths: [...payload.allowedInjectionPaths],
+            lifetime: payload.lifetime,
+            policyDecisionId: payload.policyDecisionId ?? null,
+            approvalId: payload.approvalId ?? null,
+            expiresAt: payload.expiresAt ?? null,
+          },
+          responseKind: 'vault-grant',
+          responseId: grantId,
+        };
+      },
+      authorizeReplay: authorizeGrantCommand,
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: z.infer<typeof GrantCreateCommandInputSchema>
+      ) => {
+        const grantId = deriveVaultGrantCommandId(
+          payload.commandName,
+          ownerDbKey(payload),
+          commandActorId(payload),
+          payload.requestId
+        );
+        if (readVaultGrantInTx(tx, payload, grantId)) {
+          refuse('recovery_required', 'grant-create-command-prior-effect');
+        }
+      },
+    },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof GrantCreateCommandInputSchema>
+    ): void => {
+      if (payload.expiresAt !== undefined && payload.expiresAt !== null) {
+        const expiryMs = Date.parse(payload.expiresAt);
+        if (!Number.isFinite(expiryMs) || expiryMs <= Date.now()) {
+          refuse('invalid_request', 'grant-expiry-not-future', 'validate');
+        }
+      }
+      const grantId = deriveVaultGrantCommandId(
+        payload.commandName,
+        ownerDbKey(payload),
+        commandActorId(payload),
+        payload.requestId
+      );
+      insertGrantRecordInTx(ctx, payload, grantId);
     },
   },
 
@@ -1704,143 +2310,150 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       key: (result: { readonly grant: VaultGrantRecord }) => result.grant.grantId,
     },
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof GrantNarrowInputSchema>) => {
-      const original = readVaultGrantInTx(ctx.tx, payload, payload.grantId);
-      const timestamp = payload.now ?? new Date().toISOString();
-      const currentTime = Date.parse(timestamp);
-      const sameDbReference = original
-        ? readVaultReferenceInTx(ctx.tx, payload, original.vaultReferenceId)
-        : null;
-      const referenceActive =
-        sameDbReference !== null
-          ? sameDbReference.status === 'active'
-          : Boolean(payload.referenceVerifiedActive);
-      if (
-        !original ||
-        original.issuance !== 'target' ||
-        (original.approvalId !== null &&
-          (!isTargetIssuedEffectAuthority(original.approvalId) ||
-            original.policyDecisionId === null)) ||
-        original.status !== 'active' ||
-        !referenceActive ||
-        !Number.isFinite(currentTime) ||
-        (original.expiresAt !== null &&
-          (!Number.isFinite(Date.parse(original.expiresAt)) ||
-            Date.parse(original.expiresAt) <= currentTime ||
-            new Date(original.expiresAt).toISOString() !== original.expiresAt))
-      ) {
-        refuse('vault_grant_not_active', 'narrow-source-active');
-      }
-      if (
-        !isEntityId('grant', payload.replacementGrantId) ||
-        !isTargetIssuedEffectAuthority(payload.replacementGrantId) ||
-        readVaultGrantInTx(ctx.tx, payload, payload.replacementGrantId)
-      ) {
-        refuse('vault_grant_not_active', 'narrow-replacement-available');
-      }
-      const { constraints } = payload;
-      let reduced = false;
-      for (const field of ['targetAgentId', 'targetLaunchId', 'targetCapabilityId'] as const) {
-        const next = constraints[field];
-        if (next === undefined) continue;
-        if (
-          typeof next !== 'string' ||
-          next.trim().length === 0 ||
-          (original[field] !== null && next !== original[field])
-        ) {
-          refuse('vault_grant_narrow_invalid', `narrow-${field}`, 'validate');
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof GrantNarrowInputSchema>) =>
+      narrowGrantRecordInTx(ctx, payload, payload.replacementGrantId),
+  },
+
+  grantNarrowCommand: {
+    kind: 'write',
+    op: 'vault.grant.narrow-command',
+    families: ['core', 'workspace', 'user'],
+    validateInput: (payload: unknown): z.infer<typeof GrantNarrowCommandInputSchema> => {
+      const parsed = GrantNarrowCommandInputSchema.parse(payload);
+      const caller = parseStorageCaller(parsed.caller);
+      assertActorIsCaller(parsed.actor, caller);
+      return { ...parsed, caller };
+    },
+    bindSubject: (payload: z.infer<typeof GrantNarrowCommandInputSchema>) => ownerDbKey(payload),
+    authorize: authorizeGrantCommand,
+    validateOutput: (value: unknown) =>
+      value as { readonly revokedGrant: VaultGrantRecord; readonly grant: VaultGrantRecord },
+    answer: {
+      requested: (
+        _ctx: StorageReadContext,
+        payload: z.infer<typeof GrantNarrowCommandInputSchema>
+      ) =>
+        deriveVaultGrantCommandId(
+          payload.commandName,
+          ownerDbKey(payload),
+          commandActorId(payload),
+          payload.requestId
+        ),
+      key: (result: { readonly grant: VaultGrantRecord }) => result.grant.grantId,
+      project: (
+        tx: StorageReadTx,
+        payload: z.infer<typeof GrantNarrowCommandInputSchema>,
+        { receipt }: { readonly receipt: StoredIdempotencyReceipt | null }
+      ): { readonly revokedGrant: VaultGrantRecord; readonly grant: VaultGrantRecord } => {
+        const replacementGrantId =
+          receipt?.responseId ??
+          deriveVaultGrantCommandId(
+            payload.commandName,
+            ownerDbKey(payload),
+            commandActorId(payload),
+            payload.requestId
+          );
+        const revokedGrant = readVaultGrantInTx(tx, payload, payload.grantId);
+        const grant = readVaultGrantInTx(tx, payload, replacementGrantId);
+        if (!revokedGrant || !grant) refuse('recovery_required', 'grant-narrow-command-project');
+        return { revokedGrant, grant };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'vault.grant.narrow',
+      keyFromInput: (payload: z.infer<typeof GrantNarrowCommandInputSchema>) => {
+        const actorId = commandActorId(payload);
+        const ownerKey = ownerDbKey(payload);
+        const replacementGrantId = deriveVaultGrantCommandId(
+          payload.commandName,
+          ownerKey,
+          actorId,
+          payload.requestId
+        );
+        return {
+          requestId: payload.requestId,
+          scope: {
+            commandName: payload.commandName,
+            owner: ownerKey,
+            actorId,
+          },
+          semanticInput: {
+            commandName: payload.commandName,
+            grantId: payload.grantId,
+            constraints: payload.constraints,
+          },
+          responseKind: 'vault-grant',
+          responseId: replacementGrantId,
+        };
+      },
+      authorizeReplay: authorizeGrantCommand,
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: z.infer<typeof GrantNarrowCommandInputSchema>
+      ) => {
+        const replacementGrantId = deriveVaultGrantCommandId(
+          payload.commandName,
+          ownerDbKey(payload),
+          commandActorId(payload),
+          payload.requestId
+        );
+        if (readVaultGrantInTx(tx, payload, replacementGrantId)) {
+          refuse('recovery_required', 'grant-narrow-command-prior-effect');
         }
-        if (original[field] === null) reduced = true;
-      }
-      const paths = constraints.allowedInjectionPaths ?? original.allowedInjectionPaths;
-      if (
-        paths.length === 0 ||
-        new Set(paths).size !== paths.length ||
-        paths.some((path) => !original.allowedInjectionPaths.includes(path))
-      ) {
-        refuse('vault_grant_narrow_invalid', 'narrow-paths', 'validate');
-      }
-      if (paths.length < new Set(original.allowedInjectionPaths).size) reduced = true;
-      if (constraints.expiresAt !== undefined) {
-        const expiry = Date.parse(constraints.expiresAt);
-        if (
-          !Number.isFinite(expiry) ||
-          expiry <= currentTime ||
-          new Date(expiry).toISOString() !== constraints.expiresAt ||
-          (original.expiresAt !== null && expiry > Date.parse(original.expiresAt))
-        ) {
-          refuse('vault_grant_narrow_invalid', 'narrow-expiry', 'validate');
+      },
+    },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof GrantNarrowCommandInputSchema>
+    ): void => {
+      const replacementGrantId = deriveVaultGrantCommandId(
+        payload.commandName,
+        ownerDbKey(payload),
+        commandActorId(payload),
+        payload.requestId
+      );
+      narrowGrantRecordInTx(ctx, payload, replacementGrantId);
+    },
+  },
+
+  planSupplyRead: {
+    kind: 'read',
+    op: 'vault.plan.supply-read',
+    families: ['core'],
+    validateInput: (payload: unknown): z.infer<typeof PlanGetInputSchema> =>
+      PlanGetInputSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly plan: VaultInjectionPlanRecord;
+        readonly grantScope: 'server' | 'workspace' | 'user';
+        readonly grantOwnerId: string;
+        readonly grantGeneration: number;
+        readonly materialVersion: number;
+      } | null,
+    handler: (ctx: StorageReadContext, payload: z.infer<typeof PlanGetInputSchema>) => {
+      const row = ctx.tx.get<
+        VaultInjectionPlanRow & {
+          readonly grant_scope: 'server' | 'workspace' | 'user';
+          readonly grant_owner_id: string;
+          readonly grant_generation: number;
+          readonly material_version: number;
         }
-        if (original.expiresAt === null || expiry < Date.parse(original.expiresAt)) reduced = true;
-      }
-      if (!reduced) {
-        refuse('vault_grant_narrow_invalid', 'narrow-must-reduce', 'validate');
-      }
-      const refRow = ctx.tx.get<{
-        reference_scope: string;
-        reference_owner_id: string;
-        reference_generation: number;
-      }>(
-        'SELECT reference_scope, reference_owner_id, reference_generation FROM vault_grants WHERE grant_id = ?',
-        original.grantId
+      >(
+        `SELECT ${PLAN_COLUMNS}, grant_scope, grant_owner_id, grant_generation, material_version
+         FROM vault_injection_plans WHERE plan_id = ?`,
+        payload.planId
       );
-      if (!refRow) refuse('vault_grant_not_found', 'narrow-source-row');
-      const inserted = ctx.tx.run(
-        `INSERT OR IGNORE INTO vault_grants (
-          schema_version,
-          grant_id,
-          issuance,
-          vault_reference_id,
-          reference_scope,
-          reference_owner_id,
-          reference_generation,
-          subject_summary,
-          target_agent_id,
-          target_launch_id,
-          target_capability_id,
-          allowed_injection_paths,
-          lifetime,
-          policy_decision_id,
-          approval_id,
-          status,
-          created_at,
-          expires_at
-        ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-        writeRetainedV1({}).schemaVersion,
-        payload.replacementGrantId,
-        original.vaultReferenceId,
-        refRow.reference_scope,
-        refRow.reference_owner_id,
-        refRow.reference_generation,
-        original.subjectSummary,
-        constraints.targetAgentId ?? original.targetAgentId,
-        constraints.targetLaunchId ?? original.targetLaunchId,
-        constraints.targetCapabilityId ?? original.targetCapabilityId,
-        JSON.stringify([...paths]),
-        original.lifetime,
-        original.policyDecisionId,
-        original.approvalId,
-        timestamp,
-        constraints.expiresAt ?? original.expiresAt
-      );
-      const retired = ctx.tx.run(
-        "UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ? AND status = 'active' AND issuance = 'target'",
-        original.grantId
-      );
-      if (inserted.changes !== 1 || retired.changes !== 1) {
-        refuse('vault_grant_not_active', 'narrow-atomic-swap');
-      }
-      const origin = originFromContext(ctx, payload);
-      if (ctx.scope === 'core') {
-        cascadeGrantRevocationInTx(ctx.tx, original.grantId, origin, new Date(timestamp));
-      }
-      if (payload.audit) {
-        appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
-      }
-      const revokedGrant = readVaultGrantInTx(ctx.tx, payload, original.grantId);
-      const grant = readVaultGrantInTx(ctx.tx, payload, payload.replacementGrantId);
-      if (!revokedGrant || !grant) refuse('vault_grant_not_found', 'narrow-readback');
-      return { revokedGrant, grant, origin };
+      if (!row) return null;
+      return {
+        plan: mapVaultInjectionPlanRow(row),
+        grantScope: row.grant_scope,
+        grantOwnerId: row.grant_owner_id,
+        grantGeneration: row.grant_generation,
+        materialVersion: row.material_version,
+      };
     },
   },
 
@@ -1961,6 +2574,14 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         if (!materialVersion || materialVersion < 1) {
           refuse('vault_grant_not_active', 'plan-material-version');
         }
+        if (
+          payload.grantExpiresAt !== undefined &&
+          payload.grantExpiresAt !== null &&
+          !(Date.parse(payload.grantExpiresAt) > Date.now())
+        ) {
+          refuse('vault_grant_not_active', 'plan-grant-expired');
+        }
+        assertCoreSupplyNotFencedInTx(ctx.tx, payload.grantId, origin, materialVersion);
         const timestamp = payload.now ?? new Date().toISOString();
         ctx.tx.run(
           `INSERT OR IGNORE INTO vault_injection_plans (
@@ -2217,8 +2838,31 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       ctx: StorageWriteContext,
       payload: z.infer<typeof UseCreateInputSchema>
     ): VaultUseRecord => {
-      ctx.tx.run(
-        `INSERT OR IGNORE INTO vault_use_records (
+      const existing = readVaultUseInTx(ctx.tx, payload.useId);
+      if (existing) {
+        if (
+          existing.ownerScope !== payload.ownerScope ||
+          existing.workspaceId !== (payload.workspaceId ?? null) ||
+          existing.vaultReferenceId !== payload.vaultReferenceId ||
+          existing.materialVersion !== (payload.materialVersion ?? null) ||
+          existing.backendKind !== payload.backendKind ||
+          existing.resolvingPath !== payload.resolvingPath ||
+          existing.grantId !== (payload.grantId ?? null) ||
+          existing.planId !== (payload.planId ?? null) ||
+          existing.receiptId !== (payload.receiptId ?? null) ||
+          existing.launchId !== (payload.launchId ?? null) ||
+          existing.capabilityCallId !== (payload.capabilityCallId ?? null) ||
+          existing.outcome !== payload.outcome ||
+          existing.failureCode !== (payload.failureCode ?? null) ||
+          existing.auditEventId !== (payload.auditEventId ?? null) ||
+          existing.usedAt !== payload.usedAt
+        ) {
+          refuse('vault_use_conflict', 'use-identity-conflict');
+        }
+        return existing;
+      }
+      const inserted = ctx.tx.run(
+        `INSERT INTO vault_use_records (
           use_id,
           owner_scope,
           workspace_id,
@@ -2253,6 +2897,9 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         payload.auditEventId ?? null,
         payload.usedAt
       );
+      if (inserted.changes !== 1) {
+        refuse('vault_use_conflict', 'use-insert-conflict');
+      }
       if (payload.audit) {
         appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
       }
@@ -2278,9 +2925,58 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         ctx.tx,
         payload.grantId,
         payload.origin,
-        payload.now ? new Date(payload.now) : new Date()
+        payload.now ? new Date(payload.now) : new Date(),
+        payload.permanentFence ?? true
       );
       return null;
+    },
+  },
+
+  supplyAdvanceVersion: {
+    kind: 'write',
+    op: 'vault.supply.advance-version',
+    families: ['core'],
+    validateInput: (payload: unknown): z.infer<typeof AdvanceVersionFenceInputSchema> =>
+      AdvanceVersionFenceInputSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: () => null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof AdvanceVersionFenceInputSchema>
+    ) => {
+      const now = payload.now ? new Date(payload.now) : new Date();
+      for (const grantId of payload.grantIds) {
+        recordGrantMinVersionFloorInTx(ctx.tx, grantId, payload.origin, payload.minVersion, now);
+      }
+      return null;
+    },
+  },
+
+  threadLoginRead: {
+    kind: 'read',
+    op: 'vault.thread-login.read',
+    families: ['workspace'],
+    validateInput: (payload: unknown): z.infer<typeof ThreadLoginReadInputSchema> =>
+      ThreadLoginReadInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof ThreadLoginReadInputSchema>) =>
+      `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as { readonly revision: number; readonly login: NativeThreadLogin | null } | null,
+    handler: (ctx: StorageReadContext, payload: z.infer<typeof ThreadLoginReadInputSchema>) => {
+      const thread = readThreadRow(
+        ctx.tx,
+        { kind: 'workspace', workspaceId: payload.workspaceId },
+        payload.threadId
+      );
+      if (!thread) return null;
+      return {
+        revision: thread.revision,
+        login: thread.login === undefined ? null : NativeThreadLoginSchema.parse(thread.login),
+      };
     },
   },
 
@@ -2400,10 +3096,11 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
   auditLookup: {
     kind: 'read',
     op: 'vault.audit.lookup',
-    families: ['core'],
+    families: ['core', 'workspace'],
     validateInput: (payload: unknown): z.infer<typeof AuditLookupInputSchema> =>
       AuditLookupInputSchema.parse(payload),
-    bindSubject: () => 'core',
+    bindSubject: (payload: z.infer<typeof AuditLookupInputSchema>) =>
+      payload.kind === 'issued-grant-id' ? (payload.dbKey ?? 'core') : 'core',
     authorize: () => ({ allowed: true as const, grant: null }),
     validateOutput: (value: unknown) => value as boolean | string | null,
     handler: (
@@ -2596,6 +3293,12 @@ export async function advanceVaultReferenceOffMain(
     input.owner ?? (await findVaultReferenceOffMain(dataRoot, input.referenceId)) ?? null;
   if (!owner) throw new Error(`Vault reference not found: ${input.referenceId}`);
   const target = await resolveVaultTarget(dataRoot, owner, 'write');
+  const nowStr =
+    input.now !== undefined
+      ? typeof input.now === 'function'
+        ? input.now()
+        : input.now
+      : undefined;
   const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
@@ -2603,11 +3306,31 @@ export async function advanceVaultReferenceOffMain(
     referenceId: input.referenceId,
     currentVersion: input.currentVersion,
     expectedWriterGeneration: input.expectedWriterGeneration,
-    ...(input.now !== undefined
-      ? { now: typeof input.now === 'function' ? input.now() : input.now }
-      : {}),
+    ...(nowStr !== undefined ? { now: nowStr } : {}),
     ...(input.audit !== undefined ? { audit: input.audit } : {}),
   });
+  if (owner.ownerScope !== 'server') {
+    const grants = await listVaultGrantsOffMain(dataRoot, owner, {
+      vaultReferenceId: input.referenceId,
+      onlyTarget: true,
+    });
+    if (grants.length > 0) {
+      const origin: VaultSupplyOrigin =
+        owner.ownerScope === 'workspace' && owner.workspaceId
+          ? { scope: 'workspace', id: owner.workspaceId, generation: target.generation ?? 1 }
+          : { scope: 'user', id: owner.userId!, generation: 1 };
+      await getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        vaultOps.supplyAdvanceVersion,
+        {
+          grantIds: grants.map((grant) => grant.grantId),
+          origin,
+          minVersion: value.currentVersion,
+          ...(nowStr !== undefined ? { now: nowStr } : {}),
+        }
+      );
+    }
+  }
   return value;
 }
 
@@ -2772,7 +3495,8 @@ export async function setVaultLoginStateOffMain(
           dataRoot,
           grant.grantId,
           { scope: 'workspace', id: ws.workspaceId, generation: ws.generation },
-          input.now
+          input.now,
+          false
         );
       }
     }
@@ -3061,6 +3785,144 @@ export async function narrowVaultGrantOffMain(
   }
 }
 
+export async function createVaultGrantCommandOffMain(
+  dataRoot: string,
+  input: Omit<CreateVaultGrantInput, 'grantId'> & {
+    readonly caller: StorageCaller;
+    readonly actor: z.infer<typeof ActorRefSchema>;
+    readonly commandName: string;
+    readonly requestId: string;
+    readonly referenceOrigin?: VaultSupplyOrigin | undefined;
+    readonly audit?: PreparedAuditEvent | undefined;
+  }
+): Promise<VaultGrantRecord> {
+  const target = await resolveVaultTarget(dataRoot, input, 'write');
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    vaultOps.grantCreateCommand,
+    {
+      caller: input.caller,
+      actor: input.actor,
+      commandName: input.commandName,
+      requestId: input.requestId,
+      vaultReferenceId: input.vaultReferenceId,
+      ownerScope: input.ownerScope,
+      ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+      ...(input.userId !== undefined ? { userId: input.userId } : {}),
+      ...(input.referenceOrigin !== undefined ? { referenceOrigin: input.referenceOrigin } : {}),
+      ...(input.subjectSummary !== undefined ? { subjectSummary: input.subjectSummary } : {}),
+      ...(input.targetAgentId !== undefined ? { targetAgentId: input.targetAgentId } : {}),
+      ...(input.targetLaunchId !== undefined ? { targetLaunchId: input.targetLaunchId } : {}),
+      ...(input.targetCapabilityId !== undefined
+        ? { targetCapabilityId: input.targetCapabilityId }
+        : {}),
+      allowedInjectionPaths: [...input.allowedInjectionPaths],
+      lifetime: input.lifetime,
+      ...(input.policyDecisionId !== undefined ? { policyDecisionId: input.policyDecisionId } : {}),
+      ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
+      ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+      ...(input.now !== undefined
+        ? { now: typeof input.now === 'function' ? input.now() : input.now }
+        : {}),
+      ...(input.audit !== undefined ? { audit: input.audit } : {}),
+    }
+  );
+  return value;
+}
+
+export async function narrowVaultGrantCommandOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly actor: z.infer<typeof ActorRefSchema>;
+    readonly commandName: string;
+    readonly requestId: string;
+    readonly grantId: string;
+    readonly constraints: NarrowVaultGrantConstraints;
+    readonly owner?: VaultOwnerScopeTarget | undefined;
+    readonly now?: (() => string) | string | undefined;
+    readonly audit?: PreparedAuditEvent | undefined;
+  }
+): Promise<{ revokedGrant: VaultGrantRecord; grant: VaultGrantRecord }> {
+  const sourceGrant = input.owner
+    ? await getVaultGrantOffMain(dataRoot, input.owner, input.grantId)
+    : await findVaultGrantOffMain(dataRoot, input.grantId);
+  if (!sourceGrant) throw new VaultGrantNarrowingError(409);
+  let referenceVerifiedActive = false;
+  const sameScopeRef = await getVaultReferenceOffMain(
+    dataRoot,
+    sourceGrant,
+    sourceGrant.vaultReferenceId
+  );
+  if (sameScopeRef) {
+    referenceVerifiedActive = sameScopeRef.status === 'active';
+  } else {
+    const crossRef = await findVaultReferenceOffMain(dataRoot, sourceGrant.vaultReferenceId);
+    referenceVerifiedActive = crossRef?.status === 'active';
+  }
+  const target = await resolveVaultTarget(dataRoot, sourceGrant, 'write');
+  const nowStr =
+    input.now !== undefined
+      ? typeof input.now === 'function'
+        ? input.now()
+        : input.now
+      : undefined;
+  try {
+    const { value, replayed } = await getCoreStorageClient(dataRoot).write(
+      target,
+      vaultOps.grantNarrowCommand,
+      {
+        caller: input.caller,
+        actor: input.actor,
+        commandName: input.commandName,
+        requestId: input.requestId,
+        ownerScope: sourceGrant.ownerScope,
+        ...(sourceGrant.workspaceId !== undefined ? { workspaceId: sourceGrant.workspaceId } : {}),
+        ...(sourceGrant.userId !== undefined ? { userId: sourceGrant.userId } : {}),
+        grantId: input.grantId,
+        constraints: {
+          ...(input.constraints.targetAgentId !== undefined
+            ? { targetAgentId: input.constraints.targetAgentId }
+            : {}),
+          ...(input.constraints.targetLaunchId !== undefined
+            ? { targetLaunchId: input.constraints.targetLaunchId }
+            : {}),
+          ...(input.constraints.targetCapabilityId !== undefined
+            ? { targetCapabilityId: input.constraints.targetCapabilityId }
+            : {}),
+          ...(input.constraints.allowedInjectionPaths !== undefined
+            ? { allowedInjectionPaths: [...input.constraints.allowedInjectionPaths] }
+            : {}),
+          ...(input.constraints.expiresAt !== undefined
+            ? { expiresAt: input.constraints.expiresAt }
+            : {}),
+        },
+        referenceVerifiedActive,
+        ...(nowStr !== undefined ? { now: nowStr } : {}),
+        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      }
+    );
+    if (!replayed && sourceGrant.ownerScope !== 'server') {
+      const origin: VaultSupplyOrigin =
+        sourceGrant.ownerScope === 'workspace' && sourceGrant.workspaceId
+          ? { scope: 'workspace', id: sourceGrant.workspaceId, generation: target.generation ?? 1 }
+          : { scope: 'user', id: sourceGrant.userId!, generation: 1 };
+      await cascadeGrantRevocationOffMain(dataRoot, input.grantId, origin, nowStr);
+    }
+    return value;
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error) {
+      if (error.code === 'vault_grant_narrow_invalid') {
+        throw new VaultGrantNarrowingError(400, { cause: error });
+      }
+      if (error.code === 'vault_grant_not_active') {
+        throw new VaultGrantNarrowingError(409, { cause: error });
+      }
+    }
+    throw error;
+  }
+}
+
 export async function getVaultInjectionPlanOffMain(
   dataRoot: string,
   planId: string
@@ -3087,6 +3949,7 @@ export async function createVaultInjectionPlanOffMain(
 ): Promise<VaultInjectionPlanRecord> {
   let grantOrigin: VaultSupplyOrigin | undefined;
   let materialVersion: number | undefined;
+  let grantExpiresAt: string | null | undefined;
   const existing = await getVaultInjectionPlanOffMain(dataRoot, input.planId);
   if (!existing) {
     const grant = input.grantOwner
@@ -3116,7 +3979,7 @@ export async function createVaultInjectionPlanOffMain(
         });
       }
       if (grant.ownerScope === 'workspace' && grant.workspaceId) {
-        const wsTarget = await workspaceTarget(dataRoot, grant.workspaceId, { access: 'read' });
+        const wsTarget = await workspaceTarget(dataRoot, grant.workspaceId, { access: 'write' });
         grantOrigin = {
           scope: 'workspace',
           id: grant.workspaceId,
@@ -3126,6 +3989,7 @@ export async function createVaultInjectionPlanOffMain(
         grantOrigin = { scope: 'user', id: grant.userId, generation: 1 };
       }
       materialVersion = ref.currentVersion;
+      grantExpiresAt = grant.expiresAt;
     }
   }
   const { value } = await getCoreStorageClient(dataRoot).write(
@@ -3136,6 +4000,7 @@ export async function createVaultInjectionPlanOffMain(
       grantId: input.grantId,
       ...(grantOrigin !== undefined ? { grantOrigin } : {}),
       ...(materialVersion !== undefined ? { materialVersion } : {}),
+      ...(grantExpiresAt !== undefined ? { grantExpiresAt } : {}),
       ...(input.packageSnapshotId !== undefined
         ? { packageSnapshotId: input.packageSnapshotId }
         : {}),
@@ -3154,6 +4019,98 @@ export async function createVaultInjectionPlanOffMain(
     }
   );
   return value;
+}
+
+async function verifyNonServerReceiptSupplyOffMain(
+  dataRoot: string,
+  input: Pick<
+    CreateVaultInjectionReceiptInput,
+    'receiptId' | 'planId' | 'grantId' | 'revocationStatus'
+  > & { readonly expectedVersion?: number | undefined }
+): Promise<z.infer<typeof VerifiedNonServerSupplySchema> | undefined> {
+  if (input.revocationStatus !== 'active') return undefined;
+  const existing = await getVaultInjectionReceiptOffMain(dataRoot, input.receiptId);
+  if (existing) return undefined;
+  const planSupply = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    vaultOps.planSupplyRead,
+    { planId: input.planId }
+  );
+  if (!planSupply || planSupply.plan.grantId !== input.grantId) {
+    return undefined;
+  }
+  if (planSupply.plan.status !== 'active') {
+    return undefined;
+  }
+  if (input.expectedVersion !== undefined && input.expectedVersion !== planSupply.materialVersion) {
+    return undefined;
+  }
+  if (planSupply.grantScope === 'server') {
+    return undefined;
+  }
+  let grant: VaultGrantRecord | null = null;
+  if (planSupply.grantScope === 'workspace') {
+    let wsTarget: StorageDbTarget<'workspace'>;
+    try {
+      wsTarget = await workspaceTarget(dataRoot, planSupply.grantOwnerId, { access: 'write' });
+    } catch (cause) {
+      throw new StorageOperationRefusalError(
+        'vault_grant_not_active',
+        { owner: 'Vault', check: 'receipt-workspace-unavailable', stage: 'execute' },
+        { cause }
+      );
+    }
+    if (wsTarget.generation !== planSupply.grantGeneration) {
+      throw new StorageOperationRefusalError('vault_grant_not_active', {
+        owner: 'Vault',
+        check: 'receipt-workspace-generation',
+        stage: 'execute',
+      });
+    }
+    grant = await getVaultGrantOffMain(
+      dataRoot,
+      { ownerScope: 'workspace', workspaceId: planSupply.grantOwnerId },
+      input.grantId
+    );
+  } else {
+    grant = await getVaultGrantOffMain(
+      dataRoot,
+      { ownerScope: 'user', userId: planSupply.grantOwnerId },
+      input.grantId
+    );
+  }
+  if (
+    !grant ||
+    grant.issuance !== 'target' ||
+    grant.status !== 'active' ||
+    (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now()))
+  ) {
+    throw new StorageOperationRefusalError('vault_grant_not_active', {
+      owner: 'Vault',
+      check: 'receipt-non-server-grant-inactive',
+      stage: 'execute',
+    });
+  }
+  const reference =
+    (await getVaultReferenceOffMain(dataRoot, grant, grant.vaultReferenceId)) ??
+    (await findVaultReferenceOffMain(dataRoot, grant.vaultReferenceId));
+  if (
+    !reference ||
+    reference.status !== 'active' ||
+    reference.login?.quarantined ||
+    reference.currentVersion !== planSupply.materialVersion
+  ) {
+    throw new StorageOperationRefusalError('vault_grant_not_active', {
+      owner: 'Vault',
+      check: 'receipt-non-server-reference-stale',
+      stage: 'execute',
+    });
+  }
+  return {
+    verifiedMaterialVersion: reference.currentVersion,
+    grantExpiresAt: grant.expiresAt,
+    grantGeneration: planSupply.grantGeneration,
+  };
 }
 
 export async function getVaultInjectionReceiptOffMain(
@@ -3188,6 +4145,7 @@ export async function createVaultInjectionReceiptOffMain(
     readonly audit?: PreparedAuditEvent | undefined;
   }
 ): Promise<VaultInjectionReceiptRecord> {
+  const verifiedSupply = await verifyNonServerReceiptSupplyOffMain(dataRoot, input);
   const { value } = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     vaultOps.receiptCreate,
@@ -3205,6 +4163,7 @@ export async function createVaultInjectionReceiptOffMain(
       revocationStatus: input.revocationStatus,
       ...(input.auditEventId !== undefined ? { auditEventId: input.auditEventId } : {}),
       ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      ...(verifiedSupply !== undefined ? { verifiedSupply } : {}),
       ...(input.audit !== undefined ? { audit: input.audit } : {}),
     }
   );
@@ -3281,11 +4240,13 @@ export async function cascadeGrantRevocationOffMain(
   dataRoot: string,
   grantId: string,
   origin: VaultSupplyOrigin,
-  now?: string
+  now?: string,
+  permanentFence = true
 ): Promise<void> {
   await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.supplyCascadeGrant, {
     grantId,
     origin,
+    permanentFence,
     ...(now !== undefined ? { now } : {}),
   });
 }
@@ -3305,7 +4266,30 @@ export async function mutateVaultBindingOffMain(
   dataRoot: string,
   input: z.infer<typeof BindingMutateInputSchema>
 ): Promise<void> {
-  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, input);
+  let enriched: z.infer<typeof BindingMutateInputSchema> = input;
+  if (input.action === 'replace-complete' && !input.receipt.verifiedSupply) {
+    const verifiedSupply = await verifyNonServerReceiptSupplyOffMain(dataRoot, input.receipt);
+    if (verifiedSupply) {
+      enriched = {
+        ...input,
+        receipt: { ...input.receipt, verifiedSupply },
+      };
+    }
+  } else if (input.action === 'mcp-receipts-complete') {
+    const receipts = await Promise.all(
+      input.receipts.map(async (receipt) => {
+        if (receipt.verifiedSupply) return receipt;
+        const verifiedSupply = await verifyNonServerReceiptSupplyOffMain(dataRoot, receipt);
+        return verifiedSupply ? { ...receipt, verifiedSupply } : receipt;
+      })
+    );
+    enriched = { ...input, receipts };
+  }
+  await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    vaultOps.bindingMutate,
+    enriched
+  );
 }
 
 export async function hasCompletedVaultBindingRevocationOffMain(
@@ -3333,15 +4317,44 @@ export async function hasCompletedVaultBindingRevocationOffMain(
 
 export async function readIssuedGrantIdOffMain(
   dataRoot: string,
-  requestId: string
+  requestId: string,
+  owner?: { readonly ownerScope: 'server' | 'workspace'; readonly workspaceId?: string | null }
 ): Promise<string | null> {
-  const result = await getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    vaultOps.auditLookup,
-    {
-      kind: 'issued-grant-id',
-      requestId,
-    }
-  );
+  const target =
+    owner?.ownerScope === 'workspace' && owner.workspaceId
+      ? await workspaceTarget(dataRoot, owner.workspaceId, { access: 'read' })
+      : coreTarget(dataRoot);
+  const result = await getCoreStorageClient(dataRoot).read(target, vaultOps.auditLookup, {
+    kind: 'issued-grant-id',
+    dbKey: target.dbKey,
+    requestId,
+  });
   return typeof result === 'string' ? result : null;
+}
+
+/** Reads canonical Thread login affinity and revision off Main through the storage worker. */
+export async function readHarnessLoginThreadFromWorkerOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  threadId: string
+): Promise<{
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly databasePath: string;
+  readonly revision: number;
+  readonly login: NativeThreadLogin | null;
+} | null> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  const row = await getCoreStorageClient(dataRoot).read(target, vaultOps.threadLoginRead, {
+    workspaceId,
+    threadId,
+  });
+  if (!row) return null;
+  return {
+    workspaceId,
+    threadId,
+    databasePath: target.dbPath,
+    revision: row.revision,
+    login: row.login,
+  };
 }

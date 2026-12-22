@@ -4,9 +4,14 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
-import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
+import {
+  type AdmittedOperationContext,
+  type FamilyImplementations,
+  publicOperationActor,
+} from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   type VaultReferenceRecord,
   vaultCredentialWriterOf,
@@ -22,13 +27,14 @@ import { VaultGrantNarrowingError } from './vault-grants.js';
 import { closeRevokedCredentialBindings } from './vault-operation-implementations.js';
 import {
   advanceVaultReferenceOffMain,
-  createVaultGrantOffMain,
+  createVaultGrantCommandOffMain,
   createVaultReferenceOffMain,
+  deriveVaultGrantCommandId,
   getVaultGrantOffMain,
   getVaultReferenceOffMain,
   listVaultGrantsOffMain,
   listVaultReferencesOffMain,
-  narrowVaultGrantOffMain,
+  narrowVaultGrantCommandOffMain,
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
 } from './vault-storage.js';
@@ -75,6 +81,17 @@ function projectReference(value: VaultReferenceRecord) {
     backendKind: value.backendKind,
     currentVersion: value.currentVersion,
     status: value.status,
+  };
+}
+
+function callerFromContext(context: AdmittedOperationContext): StorageCaller {
+  if (context.caller) return context.caller;
+  const actor = publicOperationActor(context);
+  return {
+    kind: 'user',
+    userId: actor.userId,
+    isDeploymentAdministrator:
+      actor.kind === 'local' || actor.tokenScope === 'server-admin' || Boolean(actor.adminTokenId),
   };
 }
 
@@ -320,27 +337,51 @@ export function createServerMcpVaultOperationImplementations(
 
     'vault.server-mcp-grant-create': async (input, context) => {
       try {
-        const { value: expectedReference } = await requireCurrentBackendReference(
-          input.referenceId
-        );
-        if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now()) {
-          throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
-        }
-        const target = input.connectorTarget;
-        if (target) {
-          if (!dependencies.hasServerConnectorVersion) {
+        let expiresAtIso: string | null = null;
+        if (input.expiresAt !== undefined) {
+          const parsedExpiry = Date.parse(input.expiresAt);
+          if (!Number.isFinite(parsedExpiry)) {
             throw new OperationError(
-              'storage_unavailable',
-              'Server connector catalog is unavailable.',
-              503
+              'invalid_request',
+              'Grant expiry must be a valid timestamp.',
+              400
             );
           }
-          if (!dependencies.hasServerConnectorVersion(target.entryId, target.versionDigest)) {
-            throw new OperationError('not_found', 'Server connector version not found.', 404);
+          expiresAtIso = new Date(parsedExpiry).toISOString();
+        }
+        const caller = callerFromContext(context);
+        const actorId = caller.kind === 'user' ? caller.userId : context.actorRef.id;
+        const derivedGrantId = deriveVaultGrantCommandId(
+          'vault.server-mcp-grant-create',
+          'core',
+          actorId,
+          input.requestId
+        );
+        const target = input.connectorTarget;
+        const existingGrant = await getVaultGrantOffMain(
+          dataRoot,
+          { ownerScope: 'server' },
+          derivedGrantId
+        );
+        if (!existingGrant) {
+          await requireCurrentBackendReference(input.referenceId);
+          if (expiresAtIso !== null && Date.parse(expiresAtIso) <= Date.now()) {
+            throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
+          }
+          if (target) {
+            if (!dependencies.hasServerConnectorVersion) {
+              throw new OperationError(
+                'storage_unavailable',
+                'Server connector catalog is unavailable.',
+                503
+              );
+            }
+            if (!dependencies.hasServerConnectorVersion(target.entryId, target.versionDigest)) {
+              throw new OperationError('not_found', 'Server connector version not found.', 404);
+            }
           }
         }
         await context.recheckAdmission?.();
-        const grantId = allocateEntityId('grant');
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
@@ -348,12 +389,15 @@ export function createServerMcpVaultOperationImplementations(
           requestId: input.requestId,
           action: 'vault.server-mcp-grant-create',
           outcome: 'succeeded',
-          resource: `vault-reference:${expectedReference.referenceId}`,
-          vaultGrantId: grantId,
+          resource: `vault-reference:${input.referenceId}`,
+          vaultGrantId: derivedGrantId,
           summary: 'Server MCP grant created.',
         });
-        const created = await createVaultGrantOffMain(dataRoot, {
-          grantId,
+        const created = await createVaultGrantCommandOffMain(dataRoot, {
+          caller,
+          actor: context.actorRef,
+          commandName: 'vault.server-mcp-grant-create',
+          requestId: input.requestId,
           vaultReferenceId: input.referenceId,
           ownerScope: 'server',
           lifetime: 'server',
@@ -366,7 +410,7 @@ export function createServerMcpVaultOperationImplementations(
           targetCapabilityId: target
             ? serverConnectorCapability(target)
             : (input.targetCapabilityId ?? null),
-          expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
+          expiresAt: expiresAtIso,
           audit,
         });
         return await requireGrant(created.grantId);
@@ -431,7 +475,14 @@ export function createServerMcpVaultOperationImplementations(
       try {
         await requireGrant(input.grantId);
         await context.recheckAdmission?.();
-        const replacementGrantId = allocateEntityId('grant');
+        const caller = callerFromContext(context);
+        const actorId = caller.kind === 'user' ? caller.userId : context.actorRef.id;
+        const replacementGrantId = deriveVaultGrantCommandId(
+          'vault.server-mcp-grant-narrow',
+          'core',
+          actorId,
+          input.requestId
+        );
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
@@ -444,10 +495,13 @@ export function createServerMcpVaultOperationImplementations(
           summary:
             'Server MCP grant narrowed through replacement. Explicit binding update is required.',
         });
-        const result = await narrowVaultGrantOffMain(dataRoot, {
+        const result = await narrowVaultGrantCommandOffMain(dataRoot, {
+          caller,
+          actor: context.actorRef,
+          commandName: 'vault.server-mcp-grant-narrow',
+          requestId: input.requestId,
           owner: { ownerScope: 'server' },
           grantId: input.grantId,
-          replacementGrantId,
           constraints: input.constraints,
           audit,
         });

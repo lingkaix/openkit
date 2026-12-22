@@ -13,21 +13,30 @@ import {
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { createGate } from '../runtime/gate.js';
+import { PolicyInterception } from '../policy/interception.js';
+import { createGate, respondGate } from '../runtime/gate.js';
+import {
+  readHarnessLoginThread,
+  readHarnessLoginThreadOffMain,
+} from '../runtime/harness-login-selection.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn } from '../runtime/work-history-writes.js';
 import { configureOwnedSqlite } from '../storage/control-store-config.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from '../storage/db.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { checkVaultGrantCommandIntentAsync } from './vault-grant-requests.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
 import {
+  advanceVaultReferenceOffMain,
   createVaultGrantOffMain,
   createVaultInjectionPlanOffMain,
   createVaultInjectionReceiptOffMain,
@@ -37,10 +46,13 @@ import {
   getVaultInjectionPlanOffMain,
   getVaultInjectionReceiptOffMain,
   getVaultReferenceOffMain,
+  getVaultUseRecordOffMain,
+  listVaultGrantsOffMain,
   narrowVaultGrantOffMain,
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
   sealWorkspaceVaultOffMain,
+  vaultStorageOperations,
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
 
@@ -717,5 +729,572 @@ describe('Vault Tier 1 storage contracts', () => {
     ).rejects.toMatchObject({ status: 409 });
     expect(coreSpy).not.toHaveBeenCalled();
     expect(wsSpy).not.toHaveBeenCalled();
+  });
+
+  it('binds Server MCP grant creation to one receipted grant and rejects grant-ID conflicts (A1)', async () => {
+    const { dataRoot, localActor, context, unlockState } = setupVaultFixture();
+    const serverMcpOps = createServerMcpVaultOperationImplementations({
+      dataRoot,
+      vaultUnlockState: unlockState,
+    });
+    const secret = `mcp-a1-secret-${randomBytes(8).toString('hex')}`;
+
+    await withWorkerWorkspaceMembership(
+      { dataRoot },
+      { mode: 'all', actor: localActor },
+      async () => {
+        const refA = await serverMcpOps['vault.server-mcp-secret-create'](
+          { requestId: randomUUID(), material: secret },
+          context
+        );
+        const refB = await serverMcpOps['vault.server-mcp-secret-create'](
+          { requestId: randomUUID(), material: secret },
+          context
+        );
+
+        const createRequestId = randomUUID();
+        const expiryA = new Date(Date.now() + 600_000).toISOString();
+        const expiryB = new Date(Date.now() + 900_000).toISOString();
+
+        const first = await serverMcpOps['vault.server-mcp-grant-create'](
+          { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryA },
+          context
+        );
+        const replay = await serverMcpOps['vault.server-mcp-grant-create'](
+          { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryA },
+          context
+        );
+        expect(replay.grantId).toBe(first.grantId);
+        expect((await serverMcpOps['vault.server-mcp-grant-list']({}, context)).items).toHaveLength(
+          1
+        );
+
+        // Changing expiry under the same requestId refuses 409 idempotency_key_conflict.
+        await expect(
+          serverMcpOps['vault.server-mcp-grant-create'](
+            { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryB },
+            context
+          )
+        ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+        // After revoking the original grant, repeating the original create returns the revoked
+        // grant and never creates a second active grant.
+        await serverMcpOps['vault.server-mcp-grant-revoke'](
+          { requestId: randomUUID(), grantId: first.grantId },
+          context
+        );
+        const afterRevoke = await serverMcpOps['vault.server-mcp-grant-create'](
+          { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryA },
+          context
+        );
+        expect(afterRevoke.grantId).toBe(first.grantId);
+        expect(afterRevoke.status).toBe('revoked');
+        const listed = (await serverMcpOps['vault.server-mcp-grant-list']({}, context)).items;
+        expect(listed).toHaveLength(1);
+        expect(listed[0]?.status).toBe('revoked');
+
+        // Reusing a grantId directly at storage with a different reference refuses 409 conflict.
+        const directGrantId = allocateEntityId('grant');
+        await createVaultGrantOffMain(dataRoot, {
+          grantId: directGrantId,
+          vaultReferenceId: refA.referenceId,
+          ownerScope: 'server',
+          allowedInjectionPaths: ['gateway-only'],
+          lifetime: 'server',
+        });
+        await expect(
+          createVaultGrantOffMain(dataRoot, {
+            grantId: directGrantId,
+            vaultReferenceId: refB.referenceId,
+            ownerScope: 'server',
+            allowedInjectionPaths: ['gateway-only'],
+            lifetime: 'server',
+          })
+        ).rejects.toMatchObject({ code: 'vault_grant_conflict', status: 409 });
+      }
+    );
+  });
+
+  it('refuses Workspace receipts after grant expiry, delayed revocation races, or version advance (A2)', async () => {
+    const { dataRoot, workspaceId } = setupVaultFixture();
+    const referenceId = allocateEntityId('vault');
+    const now = new Date().toISOString();
+
+    await createVaultReferenceOffMain(dataRoot, {
+      referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      displayName: 'Workspace supply key',
+      secretKind: 'api-key',
+      backendKind: 'encrypted-file',
+      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
+    });
+
+    // 1. Short-lived grant: plan created before expiry, then deadline passes -> receipt refuses.
+    const expiringGrantId = allocateEntityId('grant');
+    const expiringPlanId = `plan_${randomUUID()}`;
+    await createVaultGrantOffMain(dataRoot, {
+      grantId: expiringGrantId,
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+      expiresAt: new Date(Date.now() + 80).toISOString(),
+    });
+    await createVaultInjectionPlanOffMain(dataRoot, {
+      planId: expiringPlanId,
+      grantId: expiringGrantId,
+      injectionVisibility: 'gateway-only',
+      expirationBehavior: 'fail-closed',
+      revocationBehavior: 'immediate-revoke',
+      redactionRule: 'no-secret-material',
+      backendCapabilityRequirement: 'gateway',
+      now,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    const lateReceiptId = `receipt_${randomUUID()}`;
+    await expect(
+      createVaultInjectionReceiptOffMain(dataRoot, {
+        receiptId: lateReceiptId,
+        planId: expiringPlanId,
+        grantId: expiringGrantId,
+        capabilityCallId: allocateEntityId('cap'),
+        backendSummary: 'encrypted-file',
+        injectedAt: new Date().toISOString(),
+        revocationStatus: 'active',
+      })
+    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
+    expect(await getVaultInjectionReceiptOffMain(dataRoot, lateReceiptId)).toBeNull();
+
+    // 2. Revocation race: grant revoked and cascaded before a delayed Core plan write lands.
+    const racedGrantId = allocateEntityId('grant');
+    const racedPlanId = `plan_${randomUUID()}`;
+    await createVaultGrantOffMain(dataRoot, {
+      grantId: racedGrantId,
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+    });
+    await revokeVaultGrantOffMain(dataRoot, {
+      grantId: racedGrantId,
+      owner: { ownerScope: 'workspace', workspaceId },
+    });
+    await expect(
+      getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        vaultStorageOperations.ops.planCreate,
+        {
+          planId: racedPlanId,
+          grantId: racedGrantId,
+          grantOrigin: { scope: 'workspace', id: workspaceId, generation: 1 },
+          materialVersion: 1,
+          injectionVisibility: 'gateway-only',
+          expirationBehavior: 'fail-closed',
+          revocationBehavior: 'immediate-revoke',
+          redactionRule: 'no-secret-material',
+          backendCapabilityRequirement: 'gateway',
+          now,
+        }
+      )
+    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
+    expect(await getVaultInjectionPlanOffMain(dataRoot, racedPlanId)).toBeNull();
+
+    // 3. Version advance: Workspace plan created at v1, reference rotates to v2 -> receipt refuses.
+    const versionGrantId = allocateEntityId('grant');
+    const versionPlanId = `plan_${randomUUID()}`;
+    await createVaultGrantOffMain(dataRoot, {
+      grantId: versionGrantId,
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+    });
+    await createVaultInjectionPlanOffMain(dataRoot, {
+      planId: versionPlanId,
+      grantId: versionGrantId,
+      injectionVisibility: 'gateway-only',
+      expirationBehavior: 'fail-closed',
+      revocationBehavior: 'immediate-revoke',
+      redactionRule: 'no-secret-material',
+      backendCapabilityRequirement: 'gateway',
+      now,
+    });
+    await advanceVaultReferenceOffMain(dataRoot, {
+      owner: { ownerScope: 'workspace', workspaceId },
+      referenceId,
+      currentVersion: 2,
+      expectedWriterGeneration: 0,
+    });
+    await expect(
+      createVaultInjectionReceiptOffMain(dataRoot, {
+        receiptId: `receipt_${randomUUID()}`,
+        planId: versionPlanId,
+        grantId: versionGrantId,
+        capabilityCallId: allocateEntityId('cap'),
+        backendSummary: 'encrypted-file',
+        injectedAt: new Date().toISOString(),
+        revocationStatus: 'active',
+        expectedVersion: 1,
+      })
+    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
+    await expect(
+      createVaultInjectionReceiptOffMain(dataRoot, {
+        receiptId: `receipt_${randomUUID()}`,
+        planId: versionPlanId,
+        grantId: versionGrantId,
+        capabilityCallId: allocateEntityId('cap'),
+        backendSummary: 'encrypted-file',
+        injectedAt: new Date().toISOString(),
+        revocationStatus: 'active',
+        expectedVersion: 2,
+      })
+    ).rejects.toMatchObject({ code: 'vault_receipt_conflict', status: 409 });
+  });
+
+  it('refuses a conflicting Vault use under an existing useId without appending its audit (A3)', async () => {
+    const { dataRoot, workspaceId, ownerUserId } = setupVaultFixture();
+    const referenceId = allocateEntityId('vault');
+    const grantId = allocateEntityId('grant');
+    const useId = allocateEntityId('vu');
+    const now = new Date().toISOString();
+
+    await createVaultReferenceOffMain(dataRoot, {
+      referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      displayName: 'Use conflict key',
+      secretKind: 'api-key',
+      backendKind: 'encrypted-file',
+      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
+    });
+    await createVaultGrantOffMain(dataRoot, {
+      grantId,
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+    });
+
+    const okAudit = prepareAuditEvent({
+      workspaceId,
+      actor: { kind: 'user', id: ownerUserId },
+      action: 'vault.resolve',
+      outcome: 'succeeded',
+      resource: `vault-reference:${referenceId}`,
+      vaultGrantId: grantId,
+      summary: 'Vault credential resolved.',
+    });
+    const first = await createVaultUseRecordOffMain(dataRoot, {
+      useId,
+      ownerScope: 'workspace',
+      workspaceId,
+      vaultReferenceId: referenceId,
+      materialVersion: 1,
+      backendKind: 'encrypted-file',
+      resolvingPath: 'grant',
+      grantId,
+      outcome: 'succeeded',
+      auditEventId: okAudit.id,
+      usedAt: now,
+      audit: okAudit,
+    });
+    expect(first.outcome).toBe('succeeded');
+
+    const failedAudit = prepareAuditEvent({
+      workspaceId,
+      actor: { kind: 'user', id: ownerUserId },
+      action: 'vault.resolve',
+      outcome: 'failed',
+      resource: `vault-reference:${referenceId}`,
+      vaultGrantId: grantId,
+      summary: 'Vault credential resolution failed.',
+    });
+    await expect(
+      createVaultUseRecordOffMain(dataRoot, {
+        useId,
+        ownerScope: 'workspace',
+        workspaceId,
+        vaultReferenceId: referenceId,
+        materialVersion: 1,
+        backendKind: 'encrypted-file',
+        resolvingPath: 'grant',
+        grantId,
+        outcome: 'failed',
+        failureCode: 'backend_unavailable',
+        auditEventId: failedAudit.id,
+        usedAt: now,
+        audit: failedAudit,
+      })
+    ).rejects.toMatchObject({ code: 'vault_use_conflict', status: 409 });
+
+    const stored = await getVaultUseRecordOffMain(
+      dataRoot,
+      { ownerScope: 'workspace', workspaceId },
+      useId
+    );
+    expect(stored?.outcome).toBe('succeeded');
+    expect(stored?.auditEventId).toBe(okAudit.id);
+
+    const audits = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
+    expect(audits.filter((event) => event.action === 'vault.resolve')).toHaveLength(1);
+    expect(audits.some((event) => event.id === failedAudit.id)).toBe(false);
+  });
+
+  it('reads Harness Login Thread affinity off Main with zero Main SQLite prepares (A4)', async () => {
+    const { dataRoot, coreDb, workspaceDb, workspaceId } = setupVaultFixture();
+    const threadId = allocateEntityId('th');
+    const now = new Date().toISOString();
+
+    await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: 'Login Thread',
+      preview: 'Login Thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const coreSpy = vi.spyOn(coreDb.sqlite, 'prepare');
+    const wsSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
+
+    const offMain = await readHarnessLoginThreadOffMain(dataRoot, workspaceId, threadId);
+    expect(offMain.workspaceId).toBe(workspaceId);
+    expect(offMain.threadId).toBe(threadId);
+    expect(offMain.revision).toBe(1);
+    expect(offMain.login).toBeNull();
+    expect(() => readHarnessLoginThread(workspaceDb, threadId)).toThrowError(
+      /off-Main storage reads/i
+    );
+    expect(coreSpy).not.toHaveBeenCalled();
+    expect(wsSpy).not.toHaveBeenCalled();
+  });
+
+  it('lists pending grant requests, executes approved vault.grant-issue once via runApprovedCommand, and refuses repeats (B1)', async () => {
+    const {
+      dataRoot,
+      coreDb,
+      workspaceDb,
+      workspaceId,
+      ownerUserId,
+      localActor,
+      context,
+      unlockState,
+    } = setupVaultFixture();
+    const referenceId = allocateEntityId('vault');
+    const threadId = allocateEntityId('th');
+    const now = new Date().toISOString();
+    const masterKey = randomBytes(32);
+    const localUnlock = createVaultUnlockState({
+      backendKind: 'encrypted-file',
+      storeDir: join(dataRoot, 'vault-store-b1'),
+    });
+    localUnlock.unlock({ masterKey });
+    localUnlock.backend().store({
+      referenceId,
+      material: `b1-secret-${randomBytes(8).toString('hex')}`,
+      metadata: { ownerScope: 'workspace', workspaceId },
+    });
+    await createVaultReferenceOffMain(dataRoot, {
+      referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      displayName: 'Reviewed grant key',
+      secretKind: 'api-key',
+      backendKind: 'encrypted-file',
+      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
+    });
+    await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: 'Reviewed Grant Thread',
+      preview: 'Reviewed Grant Thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const vaultOps = createVaultOperationImplementations({
+      coreDb: { dataRoot },
+      dataRoot,
+      vaultUnlockState: localUnlock,
+      policyInterception: new PolicyInterception(),
+      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    });
+    const coreSpy = vi.spyOn(coreDb.sqlite, 'prepare');
+    const wsSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
+
+    await withWorkerWorkspaceMembership(
+      { dataRoot },
+      { mode: 'all', actor: localActor },
+      async () => {
+        const requestId = allocateEntityId('ar');
+        const requested = await vaultOps['vault.grant-request'](
+          {
+            workspaceId,
+            threadId,
+            requestId,
+            terms: {
+              ownerScope: 'workspace',
+              referenceId,
+              lifetime: 'workspace',
+              injectionPath: 'gateway-only',
+            },
+          },
+          context
+        );
+        expect(requested.approvalRequestId).toBe(requestId);
+        expect(requested.state).toBe('pending');
+
+        // Listing returns the existing request (verifies listGates workspaceId argument).
+        const listed = await vaultOps['vault.grant-request-list'](
+          { workspaceId, threadId },
+          context
+        );
+        expect(listed.items).toHaveLength(1);
+        expect(listed.items[0]?.approvalRequestId).toBe(requestId);
+
+        // Exercise full approval + runApprovedCommand issuance on an active raising Turn.
+        const issueTurnId = allocateEntityId('tu');
+        const issueRequestId = allocateEntityId('ar');
+        const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+        await createTurn(history, {
+          turn: {
+            id: issueTurnId,
+            owner: { kind: 'workspace', workspaceId },
+            threadId,
+            triggerActor: { kind: 'user', id: ownerUserId },
+            error: null,
+            configVersion: null,
+            startedAt: null,
+            completedAt: null,
+            durationMs: null,
+          },
+          preview: 'Request reviewed credential grant',
+          start: true,
+        });
+        const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+        const createdGate = await createGate(dataRoot, target, {
+          requestId: issueRequestId,
+          workspaceId,
+          threadId,
+          raisingTurnId: issueTurnId,
+          requestItemId: allocateEntityId('it'),
+          kind: 'approval',
+          requesterKind: 'person',
+          responsibleUserId: ownerUserId,
+          expectedGeneration: target.generation,
+          expectedTurnRevision: 1,
+          blocking: false,
+          agentId: null,
+          launchId: null,
+          approval: {
+            kind: 'permission',
+            title: 'Credential-use grant requested',
+            description: 'Review exact terms.',
+          },
+          governedIntent: {
+            operation: 'vault.grant-issue',
+            terms: {
+              ownerScope: 'workspace',
+              referenceId,
+              lifetime: 'workspace',
+              injectionPath: 'gateway-only',
+            },
+            origin: { kind: 'public', actor: { kind: 'local', userId: ownerUserId } },
+          },
+          now,
+        });
+
+        // Duplicate submission while a matching pending Gate exists dedupes via listGates.
+        const deduped = await vaultOps['vault.grant-request'](
+          {
+            workspaceId,
+            threadId,
+            requestId: allocateEntityId('ar'),
+            terms: {
+              ownerScope: 'workspace',
+              referenceId,
+              lifetime: 'workspace',
+              injectionPath: 'gateway-only',
+            },
+          },
+          context
+        );
+        expect(deduped.approvalRequestId).toBe(issueRequestId);
+
+        // Approve the request via Gate respond.
+        await respondGate(dataRoot, target, {
+          approvalRequestId: issueRequestId,
+          workspaceId,
+          threadId,
+          turnId: issueTurnId,
+          decision: 'granted',
+          actorId: ownerUserId,
+          actorAuthority: {
+            isDeploymentAdministrator: true,
+            policyPermits: true,
+            policyVersionId: 'vault-test',
+          },
+          requestId: allocateEntityId('cap'),
+          expectedUpdatedAt: createdGate.updatedAt,
+          expectedGeneration: target.generation,
+          expectedTurnRevision: 1,
+        });
+
+        // A locked Vault refuses before claiming the approval so unlocking still succeeds.
+        localUnlock.lock();
+        await expect(
+          vaultOps['vault.grant-issue'](
+            { workspaceId, threadId, approvalRequestId: issueRequestId },
+            context
+          )
+        ).rejects.toMatchObject({ code: 'vault_backend_not_available', status: 423 });
+
+        localUnlock.unlock({ masterKey });
+        const issued = await vaultOps['vault.grant-issue'](
+          { workspaceId, threadId, approvalRequestId: issueRequestId },
+          context
+        );
+        expect(issued.claim).toBe('finished');
+        expect(issued.disposition).toBe('approved-executed');
+        expect(issued.grantId).toBeTruthy();
+        expect(issued.effect.status).toBe('available');
+
+        const grants = await listVaultGrantsOffMain(dataRoot, {
+          ownerScope: 'workspace',
+          workspaceId,
+        });
+        expect(grants).toHaveLength(1);
+        expect(grants[0]?.grantId).toBe(issued.grantId);
+        expect(grants[0]?.approvalId).toBe(issueRequestId);
+        expect(grants[0]?.policyDecisionId).toBeTruthy();
+
+        // Second issue on the same approval refuses pending_request_used and creates no 2nd grant.
+        await expect(
+          vaultOps['vault.grant-issue'](
+            { workspaceId, threadId, approvalRequestId: issueRequestId },
+            context
+          )
+        ).rejects.toMatchObject({ code: 'pending_request_used', status: 409 });
+        expect(
+          await listVaultGrantsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })
+        ).toHaveLength(1);
+      }
+    );
+
+    expect(coreSpy).not.toHaveBeenCalled();
+    expect(wsSpy).not.toHaveBeenCalled();
+    void unlockState;
   });
 });

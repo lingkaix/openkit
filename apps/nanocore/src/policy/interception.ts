@@ -177,7 +177,10 @@ interface InterceptionFacts {
 /** Same interception owners, with an explicit actual database home. */
 export type InterceptionInput = InterceptionFacts &
   (
-    | { readonly workspaceDb: WorkspaceDb; readonly userDb?: never }
+    | {
+        readonly workspaceDb: Pick<WorkspaceDb, 'scope' | 'dataRoot' | 'workspaceId'>;
+        readonly userDb?: never;
+      }
     | { readonly userDb: UserScope; readonly workspaceDb?: never }
   );
 

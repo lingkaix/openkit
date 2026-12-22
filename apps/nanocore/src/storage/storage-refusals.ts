@@ -288,6 +288,10 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Vault grant is not active.',
   },
+  vault_grant_conflict: {
+    status: 409,
+    message: 'Vault grant conflicts with the stored record.',
+  },
   vault_grant_narrow_invalid: {
     status: 400,
     message: 'Vault grant narrowing constraints are invalid.',
@@ -311,6 +315,10 @@ export const APPROVED_STORAGE_REFUSALS = {
   vault_use_not_found: {
     status: 404,
     message: 'Vault use record not found.',
+  },
+  vault_use_conflict: {
+    status: 409,
+    message: 'Vault use record conflicts with the stored record.',
   },
   credential_family_busy: {
     status: 409,

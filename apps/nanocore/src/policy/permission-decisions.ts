@@ -50,8 +50,8 @@ export const WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID = 'worker_turn_launch_policy'
 export interface RecordPermissionDecisionInput {
   /** Server-scope database handle when recording a server-owned decision. */
   coreDb?: CoreDb;
-  /** Workspace-scope database handle when recording a workspace-owned decision. */
-  workspaceDb?: WorkspaceDb;
+  /** Workspace-scope database handle or scope coordinates when recording a workspace-owned decision. */
+  workspaceDb?: Pick<WorkspaceDb, 'scope' | 'dataRoot' | 'workspaceId'>;
   /** User database for an actual User-owned decision. */
   userDb?: UserScope;
   /** Stable decision id. */
@@ -92,8 +92,8 @@ export interface RecordPermissionDecisionInput {
 export interface RecordProductPermissionDecisionInput<User extends UserScope = UserDb> {
   /** Server-scope database handle or dataRoot when recording a server-owned decision. */
   coreDb?: AuthorityDataRoot;
-  /** Workspace-scope database handle when recording a workspace-owned decision. */
-  workspaceDb?: WorkspaceDb;
+  /** Workspace-scope database handle or scope coordinates when recording a workspace-owned decision. */
+  workspaceDb?: Pick<WorkspaceDb, 'scope' | 'dataRoot' | 'workspaceId'>;
   /** User database for an actual User-owned decision. */
   userDb?: User;
   /** Stable decision id. */
