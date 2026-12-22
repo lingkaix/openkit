@@ -206,6 +206,26 @@ export function listTurnRows(
     .map((row) => decodeTurnRow(owner, row));
 }
 
+/** Reads the Turns that a Thread admitted last before a position, in admission order. */
+export function listTurnRowsBefore(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  threadId: string,
+  beforeAdmissionOrder: number,
+  limit: number
+): TurnRow[] {
+  return tx
+    .all<StoredTurnColumns>(
+      `${SELECT_TURN} WHERE thread_id = ? AND admission_order < ?
+       ORDER BY admission_order DESC LIMIT ?`,
+      threadId,
+      beforeAdmissionOrder,
+      limit
+    )
+    .reverse()
+    .map((row) => decodeTurnRow(owner, row));
+}
+
 function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): TurnRow {
   return checked('turn-record', () => {
     const record = JSON.parse(row.record_json) as Record<string, unknown>;

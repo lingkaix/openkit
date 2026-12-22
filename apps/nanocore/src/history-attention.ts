@@ -13,7 +13,7 @@ import { workspaceTarget } from './storage/workspace-target.js';
  */
 export async function pendingRequestAttention(
   dataRoot: string,
-  { workspaceId, context }: AttentionRequest,
+  { workspaceId, threadId, context }: AttentionRequest,
   caller: GateReadCaller,
   mayApprove: (gate: GateRecord) => Promise<boolean>
 ): Promise<HumanAttentionRow[]> {
@@ -21,7 +21,10 @@ export async function pendingRequestAttention(
     access: 'read',
     signal: context.signal,
   });
-  const gates = await listGates(dataRoot, target, workspaceId, caller, { state: 'pending' });
+  const gates = await listGates(dataRoot, target, workspaceId, caller, {
+    state: 'pending',
+    ...(threadId ? { threadId } : {}),
+  });
   return Promise.all(
     gates
       .filter(
@@ -128,34 +131,37 @@ function questionRow(gate: GateRecord): HumanAttentionRow {
 /** Versions whose Review is open. The caller decides them, so only a possible decider asks. */
 export async function artifactReviewAttention(
   dataRoot: string,
-  { workspaceId, context }: AttentionRequest
+  { workspaceId, threadId: only, context }: AttentionRequest
 ): Promise<HumanAttentionRow[]> {
   const scope = {
     ...workspaceHistory(dataRoot, workspaceId, context.caller),
     signal: context.signal,
   };
-  return (await listOpenArtifactReviews(scope)).map((review) => {
-    const { reviewId, artifactId, artifactVersion, threadId, turnId } = review;
-    const lineage = { reviewId, artifactId, artifactVersion, workspaceId, threadId, turnId };
-    return {
-      ...lineage,
-      id: `artifact-review:${reviewId}`,
-      kind: 'artifact_review',
-      title: `Review ${review.title}`,
-      summary: review.summary ?? `Artifact version ${artifactVersion} is ready for review.`,
-      severity: 'needs_input',
-      createdAt: review.createdAt,
-      recommendedAction:
-        'Inspect this exact Artifact version before taking a decision through its owning API.',
-      source: { type: 'artifact_review', ...lineage },
-      actions: [
-        {
-          kind: 'open_artifact',
-          label: 'Open artifact',
-          method: 'POST',
-          href: operationHttpPath('artifact.read'),
-        },
-      ],
-    };
-  });
+  const reviews = await listOpenArtifactReviews(scope);
+  return reviews
+    .filter(({ threadId }) => !only || threadId === only)
+    .map((review) => {
+      const { reviewId, artifactId, artifactVersion, threadId, turnId } = review;
+      const lineage = { reviewId, artifactId, artifactVersion, workspaceId, threadId, turnId };
+      return {
+        ...lineage,
+        id: `artifact-review:${reviewId}`,
+        kind: 'artifact_review',
+        title: `Review ${review.title}`,
+        summary: review.summary ?? `Artifact version ${artifactVersion} is ready for review.`,
+        severity: 'needs_input',
+        createdAt: review.createdAt,
+        recommendedAction:
+          'Inspect this exact Artifact version before taking a decision through its owning API.',
+        source: { type: 'artifact_review', ...lineage },
+        actions: [
+          {
+            kind: 'open_artifact',
+            label: 'Open artifact',
+            method: 'POST',
+            href: operationHttpPath('artifact.read'),
+          },
+        ],
+      };
+    });
 }

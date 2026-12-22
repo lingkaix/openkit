@@ -23,21 +23,26 @@ interface ReceiptItems extends ReceiptScope {
   readonly itemIds: readonly string[];
 }
 
+function refuseInvalid(): never {
+  throw new StorageOperationRefusalError('invalid_request', {
+    owner: 'History',
+    check: 'read-receipt',
+    stage: 'validate',
+  });
+}
+
+function parseReceiptScope(payload: unknown): ReceiptScope {
+  const { workspaceId, threadId, caller } = (payload ?? {}) as Partial<ReceiptScope>;
+  if (typeof workspaceId !== 'string' || typeof threadId !== 'string') refuseInvalid();
+  return { workspaceId, threadId, caller: parseStorageCaller(caller) };
+}
+
 function parseReceiptItems(payload: unknown): ReceiptItems {
-  const { workspaceId, threadId, itemIds, caller } = (payload ?? {}) as Partial<ReceiptItems>;
-  if (
-    typeof workspaceId !== 'string' ||
-    typeof threadId !== 'string' ||
-    !Array.isArray(itemIds) ||
-    !itemIds.every((id) => typeof id === 'string' && id.length > 0)
-  ) {
-    throw new StorageOperationRefusalError('invalid_request', {
-      owner: 'History',
-      check: 'read-receipt',
-      stage: 'validate',
-    });
+  const { itemIds } = (payload ?? {}) as Partial<ReceiptItems>;
+  if (!Array.isArray(itemIds) || !itemIds.every((id) => typeof id === 'string' && id.length > 0)) {
+    refuseInvalid();
   }
-  return { workspaceId, threadId, itemIds, caller: parseStorageCaller(caller) };
+  return { ...parseReceiptScope(payload), itemIds };
 }
 
 /** Each person reads and changes only their own receipts; an administrator role adds nothing. */
@@ -52,7 +57,6 @@ function ownReceipts(
 
 const shared = {
   families: ['user'] as const,
-  validateInput: parseReceiptItems,
   bindSubject: ({ caller }: ReceiptScope) =>
     `user:${caller.kind === 'user' ? caller.userId : 'none'}`,
   authorize: ownReceipts,
@@ -75,13 +79,30 @@ export const threadReceiptOperations = defineOwnerStorageOperations('History', {
     ...shared,
     kind: 'read',
     op: 'history.read-receipt.seen',
+    validateInput: parseReceiptItems,
     validateOutput: (value: unknown) => value as string[],
     handler: (ctx: StorageReadContext, input: ReceiptItems) => readSeen(ctx.tx, input),
+  },
+  seenInThread: {
+    ...shared,
+    kind: 'read',
+    op: 'history.read-receipt.seen-in-thread',
+    validateInput: parseReceiptScope,
+    validateOutput: (value: unknown) => value as string[],
+    handler: ({ tx }: StorageReadContext, { workspaceId, threadId }: ReceiptScope): string[] =>
+      tx
+        .all<{ readonly id: string }>(
+          `SELECT item_id AS id FROM thread_read_receipts WHERE workspace_id = ? AND thread_id = ?`,
+          workspaceId,
+          threadId
+        )
+        .map(({ id }) => id),
   },
   mark: {
     ...shared,
     kind: 'write',
     op: 'history.read-receipt.mark',
+    validateInput: parseReceiptItems,
     // Marking a message again changes nothing, so a repeated request needs no receipt of its own.
     receipt: { mode: 'none' },
     answer: ANSWERS_NO_RECORD,
@@ -111,6 +132,19 @@ export function readSeenItemIds(
   return getCoreStorageClient(dataRoot).read(
     userTarget(dataRoot, caller.userId),
     threadReceiptOperations.ops.seen,
+    { ...input, caller }
+  );
+}
+
+/** Lists every message of one Thread that this person has seen. */
+export function readAllSeenItemIds(
+  dataRoot: string,
+  caller: PersonCaller,
+  input: Omit<ReceiptScope, 'caller'>
+): Promise<string[]> {
+  return getCoreStorageClient(dataRoot).read(
+    userTarget(dataRoot, caller.userId),
+    threadReceiptOperations.ops.seenInThread,
     { ...input, caller }
   );
 }

@@ -1,9 +1,11 @@
 import type {
+  HumanAttentionRow,
   OperationInput,
   SERVER_THREAD_OPERATION_DEFINITIONS,
   THREAD_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import { responsibleUserIdForActor } from '@openkit/protocol';
+import type { AttentionSource } from './attention.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
@@ -11,16 +13,19 @@ import { changeThread, openThread } from './runtime/thread-commands.js';
 import {
   isReadableMessage,
   markItemsSeen,
+  readAllSeenItemIds,
   readSeenItemIds,
 } from './runtime/thread-read-receipts.js';
+import { readThreadTimeline } from './runtime/thread-timeline.js';
+import type { WaitingDecision } from './runtime/thread-timeline-news.js';
 import {
   getItem,
   getThread,
-  type HistoryScope,
   listThreadItems,
   listThreads,
   listThreadTurns,
   serverHistory,
+  type WorkspaceHistoryScope,
   workspaceHistory,
 } from './runtime/work-history.js';
 import { isThreadItemSourceType } from './thread-item-body.js';
@@ -37,9 +42,24 @@ function person(context: AdmittedOperationContext) {
   );
 }
 
+/** What the Thread operations ask of other owners and of the Policy. */
+export interface ThreadOperationPorts {
+  readonly mayReadReference: ReferenceAudience;
+  /** Reads what waits for a decision of this person in one Thread. */
+  readonly attention: AttentionSource;
+  readonly mayRead: (
+    context: AdmittedOperationContext,
+    workspaceId: string,
+    policyOperation: 'artifact.read' | 'audit.read'
+  ) => boolean;
+}
+
 /** Thread commands and reads over History. Every read and write runs with the caller's authority. */
-export function createThreadOperations(dataRoot: string, mayReadReference?: ReferenceAudience) {
-  const historyOf = (workspaceId: string, context: AdmittedOperationContext): HistoryScope => ({
+export function createThreadOperations(dataRoot: string, ports: ThreadOperationPorts) {
+  const historyOf = (
+    workspaceId: string,
+    context: AdmittedOperationContext
+  ): WorkspaceHistoryScope => ({
     ...workspaceHistory(dataRoot, workspaceId, context.caller),
     signal: context.signal,
   });
@@ -103,6 +123,22 @@ export function createThreadOperations(dataRoot: string, mayReadReference?: Refe
       const next = from + page.length;
       return { items: page, nextCursor: next < items.length ? String(next) : null };
     },
+    'thread.timeline': async (input, context) => {
+      const { workspaceId, threadId } = input;
+      const { caller } = context;
+      const [rows, seenItemIds] = await Promise.all([
+        ports.attention({ workspaceId, threadId, context }),
+        caller.kind === 'user' ? readAllSeenItemIds(dataRoot, caller, threadOf(input)) : [],
+      ]);
+      const mayRead = (policyOperation: 'artifact.read' | 'audit.read') =>
+        ports.mayRead(context, workspaceId, policyOperation);
+      return readThreadTimeline(historyOf(workspaceId, context), input, {
+        seenItemIds,
+        decisions: rows.flatMap(waitingDecision),
+        mayReadArtifacts: mayRead('artifact.read'),
+        mayReadAudit: mayRead('audit.read'),
+      });
+    },
     'thread.read-state': async (input, context) => {
       const reader = person(context);
       const eligible = (await foundRecord(messages(input, input.itemIds, context)))
@@ -141,7 +177,7 @@ export function createThreadOperations(dataRoot: string, mayReadReference?: Refe
         item.threadId === threadId &&
         item.turnId === turnId &&
         (!isThreadItemSourceType(item.type) ||
-          (await mayReadReference?.(item, { workspaceId, threadId, caller: context.caller })));
+          (await ports.mayReadReference(item, { workspaceId, threadId, caller: context.caller })));
       if (!readable) throw new OperationError('not_found', `Item not found: ${itemId}`, 404);
       return { workspaceId, threadId, turnId, item };
     },
@@ -158,6 +194,30 @@ export function createThreadOperations(dataRoot: string, mayReadReference?: Refe
       typeof THREAD_OPERATION_DEFINITIONS & typeof SERVER_THREAD_OPERATION_DEFINITIONS
     >
   >;
+}
+
+/** Actions that settle what an attention row asks. */
+const DECIDING_ACTIONS: ReadonlySet<HumanAttentionRow['actions'][number]['kind']> = new Set([
+  'grant_approval',
+  'answer_question',
+] as const);
+
+/** Keeps the facts that place an attention row in its Thread. */
+function waitingDecision(row: HumanAttentionRow): WaitingDecision[] {
+  if (!row.turnId) return [];
+  const { source } = row;
+  return [
+    {
+      rowId: row.id,
+      turnId: row.turnId,
+      itemId: row.itemId ?? null,
+      artifact:
+        source.type === 'artifact_review'
+          ? { artifactId: source.artifactId, version: source.artifactVersion }
+          : null,
+      open: row.actions.some(({ kind, disabled }) => !disabled && DECIDING_ACTIONS.has(kind)),
+    },
+  ];
 }
 
 function threadOf({ workspaceId, threadId }: OperationInput<'thread.read'>) {

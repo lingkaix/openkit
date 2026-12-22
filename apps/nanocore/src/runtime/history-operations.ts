@@ -1,5 +1,5 @@
 import type { Item, Thread } from '@openkit/protocol';
-import type { ContentOwner } from '../storage/content-body.js';
+import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -15,6 +15,7 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
+import { decodeStoredItem, readStoredItem } from './history-events.js';
 import {
   type HistoryEntry,
   historyIntegrityError,
@@ -32,6 +33,7 @@ import {
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
+import { mayReadThreadItem } from './reference-audience.js';
 
 /** Whose History an operation addresses, and on whose authority it runs. */
 export interface HistoryRequest {
@@ -350,6 +352,27 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
     ): HistoryEntry<Item> | null => {
       const found = readItemEntry(ctx.tx, input.owner, input.itemId);
       return found && readVisibleTurn(ctx.tx, input, found.turnId) ? found.entry : null;
+    },
+  },
+  itemMayRead: {
+    ...shared,
+    families: ['workspace'] as const,
+    op: 'history.item.may-read',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      itemId: requireText(payload, 'itemId'),
+    }),
+    validateOutput: (value: unknown) => value === true,
+    handler: (
+      { tx, dataRoot }: StorageReadContext,
+      input: HistoryRequest & { readonly itemId: string }
+    ): boolean => {
+      const { owner, caller, itemId } = input;
+      const row = readStoredItem(tx, itemId);
+      if (!row || !readVisibleTurn(tx, input, row.turn_id)) return false;
+      const contentRoot = dataRoot ? contentMount(dataRoot, owner).root : null;
+      const reader = { tx, owner, contentRoot };
+      return mayReadThreadItem(reader, caller, decodeStoredItem(reader, row));
     },
   },
   eventList: {

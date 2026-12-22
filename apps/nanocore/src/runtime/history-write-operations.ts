@@ -24,6 +24,7 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import { StoredTaskSteerDispositionV1Schema } from '../storage/retained-work-items-v1.js';
 import {
   mayReadThreadRecord,
   readActiveMemberRevision,
@@ -259,6 +260,19 @@ const ENDING_FIELDS = [
 function text(payload: unknown, field: string): string {
   const value = (payload as Record<string, unknown>)[field];
   return typeof value === 'string' && value.length > 0 ? value : refuse('invalid_request', field);
+}
+
+/**
+ * Reads one Item to store. An instruction into a running Turn also carries what became of it, which
+ * is no part of the public Item.
+ */
+function parseItem(value: unknown): Item {
+  const item = ItemSchema.parse(value);
+  const { steerDisposition } = value as { readonly steerDisposition?: unknown };
+  if (item.type !== 'user-message' || steerDisposition === undefined) return item;
+  return Object.assign(item, {
+    steerDisposition: StoredTaskSteerDispositionV1Schema.parse(steerDisposition),
+  });
 }
 
 /** History writes. Each one decides on the records that it reads in its own transaction. */
@@ -547,7 +561,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         turnId: text(payload, 'turnId'),
         start: input.start === true,
         facts: input.facts ?? {},
-        items: parsed('items', () => (input.items ?? []).map((item) => ItemSchema.parse(item))),
+        items: parsed('items', () => (input.items ?? []).map(parseItem)),
       };
     },
     authorize: (_ctx: unknown, input: RecordTurnInput) => authorizeCore(input),
@@ -631,7 +645,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         turnId: text(payload, 'turnId'),
         ending: {
           ...ending,
-          items: parsed('items', () => (ending.items ?? []).map((item) => ItemSchema.parse(item))),
+          items: parsed('items', () => (ending.items ?? []).map(parseItem)),
         },
       };
     },

@@ -232,6 +232,20 @@ export async function getItem(scope: HistoryScope, itemId: string): Promise<Item
   return loadItem(scope, entry);
 }
 
+/**
+ * Tells whether the caller may see one Item. An Item that names another record, such as an
+ * Artifact, can be hidden although its Thread is visible.
+ */
+export async function mayReadItem(scope: WorkspaceHistoryScope, itemId: string): Promise<boolean> {
+  const { dataRoot, owner, caller, signal } = scope;
+  return getCoreStorageClient(dataRoot).read(
+    await workspaceTarget(dataRoot, owner.workspaceId, { access: 'read', signal }),
+    operations.itemMayRead,
+    { owner, caller, itemId },
+    { signal }
+  );
+}
+
 /** Reads a Turn's events after `after`; with `last`, at most that many of the newest events. */
 export async function getTurnEvents(
   scope: HistoryScope,

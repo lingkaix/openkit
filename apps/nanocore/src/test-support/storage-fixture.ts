@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
+import { coreDbPath, userDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -20,7 +20,7 @@ export interface StorageFixture {
   readonly close: () => Promise<void>;
 }
 
-function openBaseline(path: string, family: 'core' | 'workspace'): Database.Database {
+function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Database.Database {
   mkdirSync(dirname(path), { recursive: true });
   const sqlite = new Database(path);
   sqlite.pragma('journal_mode = WAL');
@@ -33,6 +33,11 @@ function openBaseline(path: string, family: 'core' | 'workspace'): Database.Data
   // Each test arranges only the rows that it needs.
   sqlite.pragma('foreign_keys = OFF');
   return sqlite;
+}
+
+/** Gives one person the database that holds what only they read, such as their read receipts. */
+export function addUserDatabase({ dataRoot }: StorageFixture, userId: string): void {
+  openBaseline(userDbPath(dataRoot, userId), 'user').close();
 }
 
 /** Creates a data root on the current baselines. The first member owns the Workspace. */

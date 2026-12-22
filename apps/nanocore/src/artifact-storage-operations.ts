@@ -148,7 +148,7 @@ export function artifactStore<T extends StorageReadTx>(
   return { tx, workspaceId, workspaceRoot };
 }
 
-function ownerOf({ workspaceId }: ArtifactRequest) {
+function ownerOf({ workspaceId }: Pick<ArtifactRequest, 'workspaceId'>) {
   return { kind: 'workspace' as const, workspaceId };
 }
 
@@ -158,7 +158,7 @@ function ownerOf({ workspaceId }: ArtifactRequest) {
  */
 export function mayReadArtifact(
   tx: StorageReadTx,
-  request: ArtifactRequest,
+  request: Pick<ArtifactRequest, 'workspaceId' | 'caller'>,
   artifactId: string
 ): boolean {
   const threadId = artifactOriginThread(tx, artifactId);

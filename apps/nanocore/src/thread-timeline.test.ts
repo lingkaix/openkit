@@ -1,0 +1,459 @@
+import { randomUUID } from 'node:crypto';
+import { type ThreadTimelineInput, ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
+import { allocateEntityId, type Item } from '@openkit/protocol';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { importArtifact, withUploadedFile } from './artifacts.js';
+import { pendingRequestAttention } from './history-attention.js';
+import type { AdmittedOperationContext } from './operation-contract.js';
+import { createGate } from './runtime/gate.js';
+import { openThread } from './runtime/thread-commands.js';
+import { mayReadItem, workspaceHistory } from './runtime/work-history.js';
+import { createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
+import { CORE_CALLER } from './storage/storage-caller.js';
+import { workspaceTarget } from './storage/workspace-target.js';
+import {
+  addUserDatabase,
+  createStorageFixture,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
+import { createThreadOperations } from './thread-operations.js';
+
+const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
+const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
+const TIME = '2026-12-22T00:00:00.000Z';
+
+let fixture: StorageFixture;
+let threadId: string;
+let artifactsOpen: boolean;
+
+const caller = (userId: string) => ({
+  kind: 'user' as const,
+  userId,
+  isDeploymentAdministrator: false,
+});
+const as = (userId: string) =>
+  workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller(userId));
+const core = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+
+beforeEach(async () => {
+  fixture = createStorageFixture([OWNER, MEMBER]);
+  for (const userId of fixture.memberIds) addUserDatabase(fixture, userId);
+  artifactsOpen = true;
+  threadId = await startThread('workspace');
+});
+afterEach(() => fixture.close());
+
+async function startThread(visibility: 'workspace' | 'private'): Promise<string> {
+  const { id } = await openThread(as(OWNER), {
+    actor: { kind: 'user', id: OWNER },
+    userId: OWNER,
+    authentication: null,
+    visibility,
+    name: 'A Thread',
+    requestId: randomUUID(),
+  });
+  return id;
+}
+
+/** Runs the public operations as one person. */
+function operationsOf(userId: string) {
+  const authority = {
+    isDeploymentAdministrator: false,
+    policyPermits: true,
+    policyVersionId: 'pol_v1',
+  };
+  const operations = createThreadOperations(fixture.dataRoot, {
+    mayReadReference: (item) => mayReadItem(as(userId), item.id),
+    attention: (request) =>
+      pendingRequestAttention(
+        fixture.dataRoot,
+        request,
+        { actorId: userId, actorAuthority: authority },
+        async () => true
+      ),
+    mayRead: (_context, _workspaceId, operation) => operation !== 'artifact.read' || artifactsOpen,
+  });
+  const context = {
+    caller: caller(userId),
+    actorRef: { kind: 'user', id: userId },
+  } as unknown as AdmittedOperationContext;
+  return { operations, context: context as never };
+}
+
+async function timeline(
+  input: Omit<ThreadTimelineInput, 'workspaceId' | 'threadId'> & { threadId?: string } = {},
+  userId = OWNER
+) {
+  const { operations, context } = operationsOf(userId);
+  const response = await operations['thread.timeline'](
+    { workspaceId: fixture.workspaceId, threadId, ...input },
+    context
+  );
+  return ThreadTimelineResponseSchema.parse(response);
+}
+
+async function markRead(userId: string, itemIds: string[]) {
+  const { operations, context } = operationsOf(userId);
+  await operations['thread.mark-read'](
+    { workspaceId: fixture.workspaceId, threadId, itemIds },
+    context
+  );
+}
+
+/** Builds an Item of one Turn; `fields` give its type and content. */
+function item(turnId: string, fields: Record<string, unknown>): Item {
+  return {
+    id: allocateEntityId('it'),
+    owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+    threadId,
+    turnId,
+    status: 'completed',
+    createdAt: TIME,
+    completedAt: fields.status === 'in_progress' ? null : TIME,
+    ...fields,
+  } as unknown as Item;
+}
+const answer = (turnId: string, text: string) => item(turnId, { type: 'assistant-message', text });
+const question = (turnId: string, text: string, userId = OWNER, extra = {}) =>
+  item(turnId, { type: 'user-message', text, actor: { kind: 'user', id: userId }, ...extra });
+const command = (turnId: string, exitCode: number, output = '') =>
+  item(turnId, {
+    type: 'command-execution',
+    command: 'pnpm test',
+    cwd: '/work',
+    output,
+    exitCode,
+    durationMs: 1,
+    ...(exitCode === 0 ? {} : { status: 'failed' }),
+  });
+
+async function startTurn(items: (turnId: string) => Item[] = () => []): Promise<string> {
+  const turnId = allocateEntityId('tu');
+  await createTurn(core(), {
+    turn: {
+      id: turnId,
+      owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      threadId,
+      triggerActor: { kind: 'user', id: OWNER },
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Do it',
+    start: true,
+  });
+  await recordTurn(core(), turnId, { items: items(turnId) });
+  return turnId;
+}
+
+async function finishedTurn(items: (turnId: string) => Item[]): Promise<string> {
+  const turnId = await startTurn(items);
+  await endTurn(core(), turnId, { outcome: 'completed' });
+  return turnId;
+}
+
+const ids = (items: readonly { id: string }[]) => items.map(({ id }) => id);
+
+it('pages through the runs of a Thread in both directions without a gap or a repeat', async () => {
+  const turns: string[] = [];
+  for (let index = 0; index < 5; index += 1) {
+    turns.push(await finishedTurn((turnId) => [answer(turnId, `Answer ${index}`)]));
+  }
+  const last = await timeline({ limit: 2 });
+  expect(ids(last.runs)).toEqual(turns.slice(3));
+  expect(last.afterCursor).toBeNull();
+  const middle = await timeline({ cursor: last.beforeCursor! });
+  expect(ids(middle.runs)).toEqual(turns.slice(1, 3));
+  const first = await timeline({ cursor: middle.beforeCursor! });
+  expect(ids(first.runs)).toEqual(turns.slice(0, 1));
+  expect(first.beforeCursor).toBeNull();
+  expect(ids((await timeline({ cursor: first.afterCursor! })).runs)).toEqual(turns.slice(1, 3));
+
+  const around = await timeline({ anchor: { kind: 'turn', turnId: turns[1]! }, limit: 3 });
+  expect(around.anchor).toEqual({ turnId: turns[1] });
+  expect(ids(around.runs)).toEqual(turns.slice(0, 3));
+});
+
+it('shows the answer, the plan and the numbers of a run, and pages through its steps', async () => {
+  const output = 'line\n'.repeat(4000);
+  const turnId = await startTurn((id) => [
+    question(id, 'Please test'),
+    item(id, {
+      type: 'plan',
+      status: 'in_progress',
+      title: 'Plan',
+      summary: null,
+      steps: [
+        { id: 's1', title: 'Test', status: 'in_progress' },
+        { id: 's2', title: 'Fix', status: 'pending' },
+      ],
+    }),
+    command(id, 1, output),
+    command(id, 0),
+    item(id, { type: 'file-change', path: 'a.ts', changeKind: 'modified' }),
+  ]);
+  const { runs } = await timeline();
+  const plan = runs[0]!.plan!;
+  expect(runs[0]).toMatchObject({ long: true, finalItemId: null, status: 'running' });
+  await recordTurn(core(), turnId, {
+    items: [
+      { ...(plan.detail as { value: Item }).value, status: 'completed', completedAt: TIME } as Item,
+      answer(turnId, 'All tests pass'),
+    ],
+  });
+  await endTurn(core(), turnId, { outcome: 'completed' });
+
+  const [run] = (await timeline()).runs;
+  expect(run).toMatchObject({
+    status: 'completed',
+    long: false,
+    statistics: {
+      steps: 3,
+      failedStepCount: 1,
+      failedCommandCount: 1,
+      filesChanged: 1,
+      messages: 2,
+      coverage: 'complete',
+    },
+    planSegments: { segments: [{ stepId: 's1', title: 'Test', steps: 3 }], coverage: 'complete' },
+    interruptedBy: { visibility: 'available', actor: null },
+  });
+  expect(run!.narrative.map(({ type }) => type)).toEqual(['user-message', 'assistant-message']);
+  expect(run!.finalItemId).toBe(run!.narrative[1]!.id);
+
+  const page = await timeline({ view: 'items', turnId, placement: 'step', limit: 2 });
+  expect(page.items).toHaveLength(2);
+  const [failed, passed] = page.items;
+  expect(failed!.detail).toMatchObject({
+    kind: 'preview',
+    side: 'tail',
+    sizeBytes: output.length,
+    truncated: true,
+  });
+  expect(failed!.argumentDigest).toBe(passed!.argumentDigest);
+  const rest = await timeline({ cursor: page.afterCursor! });
+  expect(rest.items.map(({ type }) => type)).toEqual(['file-change']);
+  expect(rest.afterCursor).toBeNull();
+  expect(ids((await timeline({ cursor: rest.beforeCursor! })).items)).toEqual(ids(page.items));
+});
+
+it('stays inside its size limit when every run holds long texts', async () => {
+  for (let index = 0; index < 31; index += 1) {
+    await finishedTurn((id) => [question(id, 'Q'.repeat(20_000)), answer(id, 'é"'.repeat(20_000))]);
+  }
+  // The response schema refuses an answer that is larger than the limit.
+  const { runs } = await timeline();
+  expect(runs).toHaveLength(31);
+  expect(runs.every(({ finalItemId }) => finalItemId !== null)).toBe(true);
+}, 60_000);
+
+it('tells a returning reader where they stopped, what is new and what they missed', async () => {
+  const old = await finishedTurn((id) => [answer(id, 'First'), answer(id, 'Second')]);
+  const [first, second] = (await timeline()).runs[0]!.narrative;
+  expect((await timeline({}, MEMBER)).catchUpAnchor).toBeNull();
+  await markRead(MEMBER, [second!.id]);
+  await finishedTurn((id) => [
+    question(id, 'Go on'),
+    command(id, 1),
+    item(id, { type: 'status', level: 'error', title: 'Network is down', summary: null }),
+    answer(id, 'Third'),
+  ]);
+
+  const seen = await timeline({ anchor: { kind: 'catch-up' } }, MEMBER);
+  expect(seen.catchUpAnchor).toEqual({ turnId: old, itemId: second!.id });
+  expect(seen.anchor).toEqual(seen.catchUpAnchor);
+  expect(seen.earlierUnread).toEqual({
+    count: 1,
+    capped: false,
+    oldest: { turnId: old, itemId: first!.id },
+  });
+  expect(seen.digest.coverage).toBe('complete');
+  expect(seen.digest.lines.map(({ kind, count }) => [kind, count])).toEqual([
+    ['runs-finished', 1],
+    ['problems', 2],
+    ['new-messages', 2],
+  ]);
+  // The owner wrote the last question, so only the answer to it is new.
+  const { digest } = await timeline();
+  expect(digest.lines).toContainEqual(expect.objectContaining({ kind: 'new-messages', count: 1 }));
+});
+
+it('counts the plan steps that finished since the reader looked, not those before', async () => {
+  const steps = (...status: string[]) =>
+    status.map((value, index) => ({ id: `s${index}`, title: `Step ${index}`, status: value }));
+  const plan = (id: string, value: unknown) =>
+    item(id, { type: 'plan', status: 'in_progress', title: 'Plan', summary: null, steps: value });
+  let stored!: Item;
+  const turnId = await startTurn((id) => {
+    stored = plan(id, steps('completed', 'in_progress', 'pending'));
+    return [stored, question(id, 'I look now', MEMBER)];
+  });
+  await recordTurn(core(), turnId, {
+    items: [{ ...stored, steps: steps('completed', 'completed', 'completed') } as Item],
+  });
+  expect((await timeline({}, MEMBER)).digest.lines).toEqual([
+    { kind: 'plan-steps-finished', count: 2, anchor: { kind: 'item', itemId: stored.id } },
+  ]);
+});
+
+it('finds a request by its identity and offers it only to the person who decides', async () => {
+  const turnId = await startTurn();
+  const requestId = allocateEntityId('ar');
+  const requestItemId = allocateEntityId('it');
+  const revision = fixture.workspace
+    .prepare('SELECT revision FROM control_turns WHERE id = ?')
+    .pluck()
+    .get(turnId) as number;
+  await createGate(
+    fixture.dataRoot,
+    await workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' }),
+    {
+      requestId,
+      workspaceId: fixture.workspaceId,
+      threadId,
+      raisingTurnId: turnId,
+      requestItemId,
+      kind: 'approval',
+      requesterKind: 'worker',
+      responsibleUserId: OWNER,
+      expectedGeneration: 1,
+      expectedTurnRevision: revision,
+      policyVersionId: 'pol_v1',
+      approval: { kind: 'permission', title: 'Publish?', description: 'Publish the page.' },
+    }
+  );
+  const byRequest = { kind: 'approval-request', approvalRequestId: requestId } as const;
+  for (const reader of [OWNER, MEMBER]) {
+    const { anchor, itemWindow } = await timeline({ anchor: byRequest }, reader);
+    expect(anchor).toEqual({ turnId, itemId: requestItemId });
+    expect(ids(itemWindow!.items)).toContain(requestItemId);
+  }
+  const rowId = `approval:${requestId}`;
+  const line = { kind: 'needs-you', count: 1, anchor: { kind: 'attention', rowId } };
+  const mine = await timeline({ anchor: { kind: 'attention', rowId } });
+  expect(mine.anchor).toEqual({ turnId, itemId: requestItemId });
+  expect(mine.digest.lines).toContainEqual(line);
+  expect((await timeline({}, MEMBER)).digest.lines).not.toContainEqual(line);
+  await expect(timeline({ anchor: { kind: 'attention', rowId } }, MEMBER)).rejects.toMatchObject({
+    code: 'not_found',
+  });
+});
+
+it('hides a reference whose Artifact the reader may not see, and says that something is hidden', async () => {
+  const shared = threadId;
+  const { artifactId } = await imported('Report');
+  const turnId = await finishedTurn((id) => [
+    answer(id, 'See the report'),
+    item(id, {
+      type: 'artifact-reference',
+      artifactId,
+      artifactVersion: 1,
+      lastMutationRequestId: 'r',
+      title: 'Report',
+      summary: null,
+    }),
+  ]);
+  const open = await timeline();
+  expect(open.runs[0]!.narrative.map(({ type }) => type)).toContain('artifact-reference');
+  const referenceId = open.runs[0]!.narrative.find(({ type }) => type === 'artifact-reference')!.id;
+
+  artifactsOpen = false;
+  const closed = await timeline();
+  expect(closed.runs[0]!.narrative.map(({ type }) => type)).toEqual(['assistant-message']);
+  expect(closed.restrictedReferences).toBe(true);
+  expect(closed.runs[0]!.statistics).toMatchObject({ coverage: 'partial' });
+  expect(JSON.stringify(closed)).not.toContain(artifactId);
+  const items = await timeline({ view: 'items', turnId });
+  expect(items.items).toHaveLength(1);
+  expect(items.restrictedReferences).toBe(true);
+  await expect(timeline({ anchor: { kind: 'item', itemId: referenceId } })).rejects.toMatchObject({
+    code: 'not_found',
+  });
+  threadId = shared;
+});
+
+async function imported(bytes: string) {
+  const { createHash } = await import('node:crypto');
+  const { Readable } = await import('node:stream');
+  const { FileStorageAdmission } = await import('./storage/artifacts/file-admission.js');
+  const { dataRoot, workspaceId } = fixture;
+  const contentDigest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const byteLength = Buffer.byteLength(bytes);
+  return withUploadedFile(
+    {
+      dataRoot,
+      workspaceId,
+      admission: new FileStorageAdmission(dataRoot, () => 0n),
+      source: Readable.from([Buffer.from(bytes)]),
+      byteLength,
+      contentDigest,
+    },
+    (payloadPath) =>
+      importArtifact(as(OWNER), {
+        actor: { kind: 'user', id: OWNER },
+        requestId: randomUUID(),
+        title: bytes,
+        mediaType: 'text/plain',
+        byteLength,
+        contentDigest,
+        payloadPath,
+      })
+  );
+}
+
+it('reports an instruction into a running Turn as delivered only when that was recorded', async () => {
+  const steer = (id: string, requestId: string, extra: Record<string, unknown>) =>
+    question(id, 'Faster', OWNER, { causationId: `task.steer:${requestId}`, ...extra });
+  const recorded = (disposition: string, reason: string | null = null) => ({
+    steerDisposition: {
+      inputHash: `sha256:${'0'.repeat(64)}`,
+      disposition,
+      reason,
+      operationId: 'op',
+      executionId: 'ex',
+    },
+  });
+  await startTurn((id) => [
+    steer(id, 'r1', { status: 'in_progress', completedAt: null }),
+    steer(id, 'r2', recorded('accepted')),
+    steer(id, 'r3', recorded('refused', 'busy')),
+    steer(id, 'r4', {}),
+    question(id, 'Ordinary'),
+  ]);
+  const { runs } = await timeline();
+  expect(runs[0]!.narrative.map(({ steer }) => steer)).toEqual([
+    { requestId: 'r1', state: 'sending', reason: null },
+    { requestId: 'r2', state: 'accepted', reason: null },
+    { requestId: 'r3', state: 'not-delivered', reason: 'busy' },
+    { requestId: 'r4', state: 'unknown', reason: null },
+    null,
+  ]);
+});
+
+it('answers for a Thread, a run or an Item that the reader may not see as if it did not exist', async () => {
+  const shared = threadId;
+  threadId = await startThread('private');
+  const hidden = await finishedTurn((id) => [answer(id, 'Secret')]);
+  const secret = (await timeline()).runs[0]!.narrative[0]!.id;
+  const missing = { code: 'not_found', status: 404 };
+  await expect(timeline({}, MEMBER)).rejects.toMatchObject(missing);
+  const { afterCursor, beforeCursor } = await timeline({ view: 'items', turnId: hidden, limit: 1 });
+  expect([afterCursor, beforeCursor]).toEqual([null, null]);
+  threadId = shared;
+  await finishedTurn((id) => [answer(id, 'Open')]);
+  await finishedTurn((id) => [answer(id, 'Open again')]);
+  for (const input of [
+    { anchor: { kind: 'item', itemId: secret } },
+    { anchor: { kind: 'turn', turnId: hidden } },
+    { view: 'items', turnId: hidden },
+  ] as const) {
+    await expect(timeline(input, MEMBER)).rejects.toMatchObject(missing);
+  }
+  const { beforeCursor: cursor } = await timeline({ limit: 1 });
+  await expect(
+    timeline({ cursor: cursor!, threadId: await startThread('workspace') })
+  ).rejects.toMatchObject({ status: 400 });
+  await expect(timeline({ cursor: 'nonsense' })).rejects.toMatchObject({ status: 400 });
+});

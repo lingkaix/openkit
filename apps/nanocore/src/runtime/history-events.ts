@@ -82,8 +82,28 @@ export interface StoredItemColumns {
   readonly content_json: string;
 }
 
+/** Reads the columns of an Item's current revision. */
+export function readStoredItem(tx: StorageReadTx, itemId: string): StoredItemColumns | undefined {
+  return tx.get<StoredItemColumns>(
+    `SELECT e.id, e.turn_id, t.thread_id, e.content_json
+     FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
+     WHERE e.kind = 'item' AND e.is_current = 1 AND e.id = ?`,
+    itemId
+  );
+}
+
 /** Decodes one stored Item revision, including a body that is kept in a file. */
 export function decodeStoredItem(reader: HistoryReader, row: StoredItemColumns): Item {
+  return decodeItemBody(reader.owner, readStoredItemBody(reader, row), {
+    id: row.id,
+    turnId: row.turn_id,
+    threadId: row.thread_id,
+    sequence: 0,
+  });
+}
+
+/** Reads the exact stored text of one Item revision, from its row or from its file. */
+export function readStoredItemBody(reader: HistoryReader, row: StoredItemColumns): string {
   const { status: _status, ...descriptor } = JSON.parse(row.content_json) as Record<
     string,
     unknown
@@ -94,7 +114,7 @@ export function decodeStoredItem(reader: HistoryReader, row: StoredItemColumns):
   if (inline === undefined && reader.contentRoot === null) {
     throw historyIntegrityError('item-body-root');
   }
-  const body =
+  return (
     inline ??
     new TextDecoder('utf-8', { fatal: true }).decode(
       readImmutableContentBytes(
@@ -103,13 +123,8 @@ export function decodeStoredItem(reader: HistoryReader, row: StoredItemColumns):
         content.data,
         CONTENT_BODY_LIMITS.fileBytes
       )
-    );
-  return decodeItemBody(reader.owner, body, {
-    id: row.id,
-    turnId: row.turn_id,
-    threadId: row.thread_id,
-    sequence: 0,
-  });
+    )
+  );
 }
 
 /** Publishes the newest stored revision of one Item. Call it once for each stored revision. */

@@ -25,11 +25,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { executionIdentity, sender } from '../generative-kernel/app-operations.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
-import {
-  decodeStoredItem,
-  type HistoryReader,
-  type StoredItemColumns,
-} from '../runtime/history-events.js';
+import { decodeStoredItem, type HistoryReader, readStoredItem } from '../runtime/history-events.js';
 import { putItems } from '../runtime/history-items.js';
 import { readThreadRow, readTurnRow } from '../runtime/history-records.js';
 import { contentMount } from '../storage/content-body.js';
@@ -73,10 +69,7 @@ export function visibleThread(reader: HistoryReader, caller: StorageCaller, thre
   return thread && mayReadThreadRecord(thread, caller) ? thread : hidden();
 }
 function item(reader: HistoryReader, id: string) {
-  const row = reader.tx.get<StoredItemColumns>(
-    `SELECT e.id,e.turn_id,t.thread_id,e.content_json FROM control_product_entries e JOIN control_turns t ON t.id=e.turn_id WHERE e.kind='item' AND e.is_current=1 AND e.id=?`,
-    id
-  );
+  const row = readStoredItem(reader.tx, id);
   return row ? decodeStoredItem(reader, row) : null;
 }
 

@@ -1,7 +1,7 @@
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
 import { createArtifactOperations } from '../artifact-operations.js';
-import { mayReadArtifact } from '../artifacts.js';
+import type { AttentionSource } from '../attention.js';
 import type { Actor } from '../auth/identity.js';
 import {
   authorizeWorkspace,
@@ -18,7 +18,7 @@ import {
 } from '../pending-request-operations.js';
 import { settleInterruptedCommands } from '../runtime/approved-commands.js';
 import { startGateExpirySweep } from '../runtime/gate.js';
-import { workspaceHistory } from '../runtime/work-history.js';
+import { mayReadItem, workspaceHistory } from '../runtime/work-history.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadOperations } from '../thread-operations.js';
 import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-routes.js';
@@ -28,10 +28,8 @@ import type { CoreModule, CoreServices } from './core-module.js';
 /** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
 export function createHistoryModule(services: CoreServices): CoreModule {
   const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
-  // Other kinds of references stay hidden until their owner can tell who may see them.
-  const mayReadReference: ReferenceAudience = async (item, { workspaceId, caller }) =>
-    item.type === 'artifact-reference' &&
-    (await mayReadArtifact(workspaceHistory(dataRoot, workspaceId, caller), item.artifactId));
+  const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
+    mayReadItem(workspaceHistory(dataRoot, workspaceId, caller), item.id);
   // The operation engine loaded the authority facts that these checks read.
   const mayDecide = (
     actor: Actor,
@@ -45,12 +43,42 @@ export function createHistoryModule(services: CoreServices): CoreModule {
     policyVersionId: policyVersion(runtimeConfig.current(), workspaceId),
   });
   const checkCommandIntent = createCommandIntentCheck(services.commandIntentChecks);
+  const attention: AttentionSource = async (request) => {
+    const { workspaceId } = request;
+    const actor = publicOperationActor(request.context);
+    const actorAuthority = await authorityOf({
+      actor,
+      workspaceId,
+      policyOperation: 'approval.respond',
+    });
+    return [
+      ...(actorAuthority.policyPermits
+        ? await pendingRequestAttention(
+            dataRoot,
+            request,
+            { actorId: actor.userId, actorAuthority },
+            (gate) => passesCommandIntentCheck(() => checkCommandIntent(gate, actor))
+          )
+        : []),
+      ...(mayDecide(actor, workspaceId, 'review.apply')
+        ? await artifactReviewAttention(dataRoot, request)
+        : []),
+    ];
+  };
   const expiry = { stop: () => {} };
   return {
     owner: 'History',
     operations: {
       ...createArtifactOperations(dataRoot, fileAdmission),
-      ...createThreadOperations(dataRoot, mayReadReference),
+      ...createThreadOperations(dataRoot, {
+        mayReadReference,
+        attention,
+        mayRead: (context, workspaceId, policyOperation) =>
+          authorizeWorkspace(admission, publicOperationActor(context), workspaceId, {
+            mutating: false,
+            policyOperation,
+          }) !== null,
+      }),
       ...createTurnOperations(dataRoot),
       ...createPendingRequestOperationImplementations({
         dataRoot,
@@ -59,28 +87,7 @@ export function createHistoryModule(services: CoreServices): CoreModule {
         checkCommandIntent,
       }),
     },
-    attention: async (request) => {
-      const { workspaceId } = request;
-      const actor = publicOperationActor(request.context);
-      const actorAuthority = await authorityOf({
-        actor,
-        workspaceId,
-        policyOperation: 'approval.respond',
-      });
-      return [
-        ...(actorAuthority.policyPermits
-          ? await pendingRequestAttention(
-              dataRoot,
-              request,
-              { actorId: actor.userId, actorAuthority },
-              (gate) => passesCommandIntentCheck(() => checkCommandIntent(gate, actor))
-            )
-          : []),
-        ...(mayDecide(actor, workspaceId, 'review.apply')
-          ? await artifactReviewAttention(dataRoot, request)
-          : []),
-      ];
-    },
+    attention,
     routes: (app) => {
       registerArtifactFileRoutes({ app, owner: admission, fileAdmission });
       registerTurnEventRoutes({ app, owner: admission, mayReadReference });
