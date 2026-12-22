@@ -23,6 +23,7 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
   type StorageWriteTx,
+  type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
 import {
   DECIDABLE_TURN_STATES,
@@ -1042,15 +1043,19 @@ const withdrawnInput = (input: WithdrawGateInput) => ({
 });
 
 /**
- * Finds the decision that this request made, when its receipt is gone. The commit of a decision names
- * its Gate and its request, and a decided Gate never changes, so both together prove what was asked.
+ * Finds the decision that this request made, when no valid receipt tells about it. The commit of a
+ * decision names its Gate and its request, and a decided Gate never changes. They prove what was asked
+ * when the Audit and the Item of the decision are there as well.
  *
+ * A receipt that is missing before its time is damage, and then no answer is safe.
+ *
+ * @param step The Item that this kind of decision leaves.
  * @param earlier What the Gate says was asked, or null when another command ended it.
  */
 function findEarlierDecision(
   tx: StorageReadTx,
-  gateId: string,
-  requestId: string,
+  { gateId, requestId, step }: { gateId: string; requestId: string; step: GateItemStep },
+  expired: StoredIdempotencyReceipt | null,
   earlier: (row: StoredGateRow) => unknown,
   now: unknown
 ): EarlierRequest {
@@ -1062,7 +1067,16 @@ function findEarlierDecision(
   );
   if (!commit) return 'never-happened';
   const row = selectGateRow(tx, gateId);
-  if (!row || row.state === 'pending')
+  const decidedAt = tx.get<{ occurred_at: string }>(
+    `SELECT occurred_at FROM audit_events
+     WHERE resource = ? AND action IN ('gate.respond', 'gate.answer', 'gate.withdraw')
+       AND EXISTS (SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ?)`,
+    `gate:${gateId}`,
+    gateItemId(gateId, step)
+  )?.occurred_at;
+  const receiptIsDue =
+    !expired && !(Date.parse(decidedAt ?? '') + DEFAULT_IDEMPOTENCY_TTL_MS <= Date.now());
+  if (!row || row.state === 'pending' || !decidedAt || receiptIsDue)
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'History',
       check: 'earlier-decision',
@@ -1878,11 +1892,11 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      checkPriorEffectOnMiss: (readTx, input: RespondGateInput) =>
+      checkPriorEffectOnMiss: (readTx, input: RespondGateInput, expired) =>
         findEarlierDecision(
           readTx,
-          input.approvalRequestId,
-          input.requestId,
+          { gateId: input.approvalRequestId, requestId: input.requestId, step: 'decision' },
+          expired,
           decided.approval,
           respondedInput(input)
         ),
@@ -2241,11 +2255,11 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      checkPriorEffectOnMiss: (readTx, input: AnswerGateInput) =>
+      checkPriorEffectOnMiss: (readTx, input: AnswerGateInput, expired) =>
         findEarlierDecision(
           readTx,
-          input.userInputRequestId,
-          input.requestId,
+          { gateId: input.userInputRequestId, requestId: input.requestId, step: 'answer' },
+          expired,
           (row) =>
             row.resolution === 'answered' && row.answer_map_json !== null
               ? decided.answer(row, JSON.parse(row.answer_map_json))
@@ -2511,11 +2525,11 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      checkPriorEffectOnMiss: (readTx, input: WithdrawGateInput) =>
+      checkPriorEffectOnMiss: (readTx, input: WithdrawGateInput, expired) =>
         findEarlierDecision(
           readTx,
-          input.pendingRequestId,
-          input.requestId,
+          { gateId: input.pendingRequestId, requestId: input.requestId, step: 'withdrawn' },
+          expired,
           (row) => (row.ending === 'withdrawn' ? decided.withdrawal(row) : null),
           withdrawnInput(input)
         ),

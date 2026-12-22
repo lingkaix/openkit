@@ -2219,6 +2219,71 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
   });
 });
 
+describe('a decision that is sent again after its receipt has gone', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  /** Grants one request, changes its receipt, and sends the same and another decision again. */
+  async function decideAgainAfter(change: (db: Database.Database, requestId: string) => void) {
+    const fixture = createPublicGateFixture();
+    const approvalRequestId = allocateEntityId('ar');
+    const requestId = randomUUID();
+    await createGate(fixture.dataRoot, fixture.target, {
+      requestId: approvalRequestId,
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_ID,
+      raisingTurnId: fixture.turnId,
+      requestItemId: allocateEntityId('it'),
+      kind: 'approval',
+      requesterKind: 'person',
+      responsibleUserId: OWNER_USER_ID,
+      expectedGeneration: fixture.generation,
+      expectedTurnRevision: 1,
+      approval: { kind: 'permission', title: 'Access', description: 'Access of one member.' },
+      governedIntent: ACCESS_CHANGE,
+    });
+    const send = async (decision: 'granted' | 'denied') => {
+      const { status, json } = await fixture.postOperation('approval.respond', {
+        actor: makeActor(OWNER_USER_ID),
+        requestId,
+        body: {
+          approvalRequestId,
+          workspaceId: WORKSPACE_ID,
+          threadId: THREAD_ID,
+          turnId: fixture.turnId,
+          decision,
+        },
+      });
+      return status === 200 ? status : (json.error as { code: string }).code;
+    };
+    expect(await send('granted')).toBe(200);
+    await shutdownAllCoreStorageClients();
+    const db = new Database(fixture.dbPath);
+    try {
+      change(db, requestId);
+    } finally {
+      db.close();
+    }
+    return [await send('granted'), await send('denied')];
+  }
+
+  it('is answered from the records when the receipt has expired', async () => {
+    const answers = await decideAgainAfter((db, requestId) => {
+      const at = Date.now() - 8 * DAY_MS;
+      db.prepare(
+        'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+      ).run(new Date(at).toISOString(), new Date(at + 7 * DAY_MS).toISOString(), requestId);
+    });
+    expect(answers).toEqual([200, 'idempotency_key_conflict']);
+  });
+
+  it('needs recovery when a receipt is missing that has to be there', async () => {
+    const answers = await decideAgainAfter((db, requestId) => {
+      db.prepare('DELETE FROM idempotency_requests WHERE request_id = ?').run(requestId);
+    });
+    expect(answers).toEqual(['recovery_required', 'recovery_required']);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Cut-Order Check 4: All 4 Envelope Kinds + Main-Loop Latency Budgets
 // ---------------------------------------------------------------------------
