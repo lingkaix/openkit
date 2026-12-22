@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { type Item, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
+import { type Item, ItemSchema, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { receivedItemInfluences } from '../security/context-influence.js';
 import {
@@ -69,27 +69,56 @@ interface CurrentItemColumns {
   readonly read_metadata_json: string | null;
 }
 
-/** Whether an Item is already stored exactly as given. Only then may a write leave it out. */
+const itemDigest = (item: Item) => `sha256:${sha256Hex(itemBodyText(item))}`;
+
+/** Whether the current revision of an Item is exactly this one. */
 export function isRecordedItem(tx: StorageReadTx, item: Item): boolean {
   const current = readCurrentItem(tx, item.id);
   if (!current || current.turn_id !== item.turnId) return false;
   const { reference } = JSON.parse(current.content_json) as Partial<ContentBody>;
-  return reference?.contentDigest === `sha256:${sha256Hex(itemBodyText(item))}`;
+  return reference?.contentDigest === itemDigest(item);
 }
 
 /**
- * Records Items in the given order. One write may carry several revisions of an Item; when its last
- * one is stored already, the earlier ones are too.
+ * The given Item revisions that are not stored yet, in order. Only the others may be left out.
+ *
+ * Revisions of one Item count as stored when they are, one after the other, its latest stored
+ * revisions. A match of the last one alone says nothing about those before it.
  */
-export function putItems(writer: HistoryWriter, turnId: string, items: readonly Item[]): void {
-  const last = new Map(items.map((item) => [item.id, item]));
-  const recorded = new Set(
-    [...last.values()].filter((item) => isRecordedItem(writer.tx, item)).map((item) => item.id)
-  );
+export function unrecordedItems(tx: StorageReadTx, items: readonly Item[]): Item[] {
+  const revisions = new Map<string, Item[]>();
   for (const item of items) {
-    if (item.turnId !== turnId) refuseHistoryConflict('item-turn');
-    if (!recorded.has(item.id)) putItem(writer, item);
+    const given = revisions.get(item.id) ?? [];
+    if (given.length === 0 || itemDigest(given.at(-1)!) !== itemDigest(item)) given.push(item);
+    revisions.set(item.id, given);
   }
+  const missing = new Set<Item>();
+  for (const [id, given] of revisions) {
+    const stored = tx
+      .all<{ turn_id: string; digest: string }>(
+        `SELECT turn_id, json_extract(content_json, '$.reference.contentDigest') AS digest
+         FROM control_product_entries WHERE kind = 'item' AND id = ?
+         ORDER BY revision DESC LIMIT ?`,
+        id,
+        given.length
+      )
+      .reverse();
+    const isTail = (count: number) =>
+      stored.slice(stored.length - count).every((row, index) => {
+        const item = given[index]!;
+        return row.turn_id === item.turnId && row.digest === itemDigest(item);
+      });
+    let recorded = Math.min(given.length, stored.length);
+    while (recorded > 0 && !isTail(recorded)) recorded -= 1;
+    for (const item of given.slice(recorded)) missing.add(item);
+  }
+  return items.filter((item) => missing.has(item));
+}
+
+/** Records Items in the given order. One write may carry several revisions of an Item. */
+export function putItems(writer: HistoryWriter, turnId: string, items: readonly Item[]): void {
+  if (items.some((item) => item.turnId !== turnId)) refuseHistoryConflict('item-turn');
+  for (const item of unrecordedItems(writer.tx, items)) putItem(writer, item);
 }
 
 /**
@@ -334,9 +363,30 @@ export interface TurnEventDraft {
   readonly data: { readonly type: string } & Readonly<Record<string, unknown>>;
 }
 
+/**
+ * Refuses an event about an Item that the Turn does not hold. An event that shows an Item shows one
+ * of its stored revisions, so record the Item first, in the same write.
+ */
+function requireStoredItem(tx: StorageReadTx, draft: TurnEventDraft): void {
+  const { item: shown, itemId } = draft.data;
+  if (shown === undefined && itemId === undefined) return;
+  const item =
+    shown === undefined ? undefined : requireReadable('event', () => ItemSchema.parse(shown));
+  if (item && itemId !== undefined && itemId !== item.id) refuseHistoryConflict('event-item');
+  const stored = tx.get(
+    `SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ? AND turn_id = ?
+       AND (? IS NULL OR json_extract(content_json, '$.reference.contentDigest') = ?) LIMIT 1`,
+    item?.id ?? itemId,
+    draft.turnId,
+    ...(item ? [itemDigest(item), itemDigest(item)] : [null, null])
+  );
+  if (!stored) refuseHistoryConflict('event-item');
+}
+
 /** Appends one event to its Turn's stream and returns it as stored. */
 export function appendTurnEvent(writer: HistoryWriter, draft: TurnEventDraft): RetainedTurnEvent {
   const { tx, owner } = writer;
+  requireStoredItem(tx, draft);
   const sequence = readTurnEventHead(tx, draft.turnId) + 1;
   const timestamp = draft.timestamp ?? writer.now;
   const id = `${draft.turnId}:${sequence}`;

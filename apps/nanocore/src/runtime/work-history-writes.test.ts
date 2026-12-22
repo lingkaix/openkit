@@ -303,6 +303,59 @@ it('commits a step completely or not at all', async () => {
   expect(await getTurnEvents(as(MEMBER), turnId)).toEqual([]);
 });
 
+it('takes several revisions of an Item only when each one follows the stored one', async () => {
+  const threadId = await newThread();
+  const turnId = await runningTurn(threadId);
+  const write = (items: Item[], published: Item) =>
+    recordTurn(as(CORE_CALLER), turnId, { items, events: [created(published)] });
+  const stored = async () => ({
+    items: (await getTurn(as(CORE_CALLER), turnId)).items,
+    events: (await getTurnEvents(as(CORE_CALLER), turnId)).length,
+  });
+
+  const draft = text(threadId, turnId, 'dra', 'in_progress');
+  const done = { ...draft, text: 'draft', status: 'completed', completedAt: TIME } as Item;
+  await write([draft], draft);
+  const beforeSeal = await stored();
+  await expect(write([done, draft], done)).rejects.toMatchObject({ code: 'conflict' });
+  expect(await stored()).toEqual(beforeSeal);
+
+  await write([draft, done], done);
+  const sealed = await stored();
+  expect(sealed.items).toEqual([expect.objectContaining({ text: 'draft', status: 'completed' })]);
+  const changed = { ...done, text: 'changed' } as Item;
+  await expect(write([changed, done], changed)).rejects.toMatchObject({ code: 'conflict' });
+  expect(await stored()).toEqual(sealed);
+
+  // The same revisions again are a repeat, so they add nothing.
+  await recordTurn(as(CORE_CALLER), turnId, { items: [draft, done] });
+  expect(await stored()).toEqual(sealed);
+});
+
+it('publishes an event about an Item only for a revision that the Turn holds', async () => {
+  const threadId = await newThread();
+  const turnId = await runningTurn(threadId);
+  const done = text(threadId, turnId, 'stored');
+  await recordTurn(as(CORE_CALLER), turnId, { items: [done] });
+  const before = await getTurnEvents(as(CORE_CALLER), turnId);
+
+  const missing = text(threadId, turnId, 'never stored');
+  const changed = { ...done, text: 'changed' } as Item;
+  for (const value of [missing, changed]) {
+    await expect(
+      recordTurn(as(CORE_CALLER), turnId, { events: [created(value)] })
+    ).rejects.toMatchObject({ code: 'conflict' });
+    await expect(
+      endTurn(as(CORE_CALLER), turnId, { outcome: 'completed', events: [created(value)] })
+    ).rejects.toMatchObject({ code: 'conflict' });
+  }
+  expect(await getTurnEvents(as(CORE_CALLER), turnId)).toEqual(before);
+  expect((await getTurn(as(CORE_CALLER), turnId)).status).toBe('running');
+
+  await recordTurn(as(CORE_CALLER), turnId, { events: [created(done)] });
+  expect(await getTurnEvents(as(CORE_CALLER), turnId)).toHaveLength(before.length + 1);
+});
+
 it('ends the pending requests of a Turn that is stopped while it waits', async () => {
   const threadId = await newThread();
   const turnId = await runningTurn(threadId);

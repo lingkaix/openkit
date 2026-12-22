@@ -19,11 +19,11 @@ import {
   type HistoryReader,
   type HistoryWriter,
   isOpenEffect,
-  isRecordedItem,
   putItems,
   readOpenItems,
   refuseHistoryConflict,
   sealInterruptedItem,
+  unrecordedItems,
 } from './history-items.js';
 import {
   type RetainedTurnEvent,
@@ -202,11 +202,12 @@ export function cancelTurn(
 /** Lifecycle subjects that recording Items changes: each one that is not stored exactly as given. */
 export function itemEffects(tx: StorageReadTx, items: readonly Item[]): LifecycleEffect[] {
   const last = new Map(items.map((item) => [item.id, item]));
+  const missing = new Set(unrecordedItems(tx, items).map((item) => item.id));
   return [...last.values()].map((item) => ({
     object: 'Item',
     subjectKey: { id: item.id },
     endsIn: [retainedItemState[item.status]],
-    optional: isRecordedItem(tx, item),
+    optional: !missing.has(item.id),
   }));
 }
 
