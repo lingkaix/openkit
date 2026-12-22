@@ -206,7 +206,11 @@ export class ModelCapture {
   private receive(event: ModelSemanticEvent): boolean {
     const { type, delta, contentIndex } = event;
     const finished =
-      type === 'text_end' ? event.content : type === 'toolcall_end' ? event.toolCall : undefined;
+      type === 'text_end'
+        ? { text: event.content, ...select(event, ['id', 'phase']) }
+        : type === 'toolcall_end'
+          ? record(event.toolCall)
+          : undefined;
     if (typeof delta !== 'string' && finished === undefined) return false;
     const size = typeof delta === 'string' ? delta : (JSON.stringify(finished) ?? '');
     this.partialBytes += Buffer.byteLength(size);
@@ -220,7 +224,7 @@ export class ModelCapture {
     };
     this.received.set(contentIndex, part);
     if (typeof delta === 'string') part.pieces.push(delta);
-    else part.finished = finished;
+    else if (finished) part.finished = finished;
     return true;
   }
 
@@ -301,26 +305,17 @@ class ContentTooLargeError extends Error {}
 interface ReceivedPart {
   readonly type: 'text' | 'toolCall';
   readonly pieces: string[];
-  finished?: unknown;
+  finished?: Readonly<Record<string, unknown>>;
 }
 
 type ReceivedContent =
-  | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'toolCall'; readonly partialArguments: string }
-  | (Readonly<Record<string, unknown>> & {
-      readonly type: 'toolCall';
-      readonly arguments: unknown;
-    });
+  | (Readonly<Record<string, unknown>> & { readonly type: 'text' | 'toolCall' });
 
 /** The content of one received part: the finished form, and the pieces unless it holds them. */
 function receivedContents({ type, pieces, finished }: ReceivedPart): ReceivedContent[] {
   const text = pieces.join('');
-  const whole: ReceivedContent[] =
-    finished === undefined
-      ? []
-      : type === 'text'
-        ? [{ type, text: String(finished) }]
-        : [{ arguments: undefined, ...record(finished), type }];
+  const whole: ReceivedContent[] = finished === undefined ? [] : [{ ...finished, type }];
   if (!text) return whole;
   const partial: ReceivedContent =
     type === 'text' ? { type, text } : { type, partialArguments: text };
@@ -330,12 +325,11 @@ function receivedContents({ type, pieces, finished }: ReceivedPart): ReceivedCon
 /** Whether a part shows everything that a received one does. */
 function holds(part: Readonly<Record<string, unknown>>, received: ReceivedContent): boolean {
   if (part.type !== received.type) return false;
-  if (received.type === 'text') return String(part.text ?? '').startsWith(String(received.text));
   if (!('partialArguments' in received)) {
-    return (
-      part.id === received.id &&
-      part.name === received.name &&
-      isDeepStrictEqual(part.arguments, received.arguments)
+    return Object.entries(received).every(([field, value]) =>
+      field === 'text'
+        ? String(part.text ?? '').startsWith(String(value))
+        : isDeepStrictEqual(part[field], value)
     );
   }
   try {

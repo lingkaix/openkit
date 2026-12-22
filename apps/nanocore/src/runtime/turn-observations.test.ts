@@ -219,6 +219,28 @@ it('adds every received part that the last message does not hold in full', async
   expect(await contentAfter([text, again], [{ type: 'text', text: 'On Friday' }])).toHaveLength(2);
 });
 
+it('keeps the public id and phase of a finished text when the response breaks off', async () => {
+  // A-STO-92, A-STO-94
+  const turn = await runningTurn();
+  const named = { text: 'On Friday', id: 'msg_1', phase: 'commentary' };
+  const contentAfter = async (ending: { readonly type: string }) => {
+    const call = capture(turn);
+    await call.request(REQUEST);
+    await call.event({ type: 'text_delta', contentIndex: 0, delta: 'On Friday' });
+    const { text, ...identity } = named;
+    await call.event({ type: 'text_end', contentIndex: 0, content: text, ...identity });
+    await call.event(ending);
+    return JSON.parse((await stored(turn.id)).at(-1)!.text!).content;
+  };
+  const kept = { type: 'text', ...named };
+  expect(await contentAfter({ type: 'interrupted' })).toEqual([kept]);
+  // A last message that shows the same part does not repeat it; one that lacks its name does.
+  const error = (content: object) => ({ type: 'error', message: { content: [content] } });
+  expect(await contentAfter(error(kept))).toEqual([kept]);
+  const bare = { type: 'text', text: 'On Friday' };
+  expect(await contentAfter(error(bare))).toEqual([bare, kept]);
+});
+
 it('says that the capture setting is not known when the Turn does not have one', async () => {
   // A-STO-92
   const turn = await runningTurn('unknown');
