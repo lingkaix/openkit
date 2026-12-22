@@ -47,6 +47,7 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
+  type EarlierRequest,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -705,6 +706,94 @@ const RecordPurgeReceiptInputSchema = z.strictObject({
 });
 type RecordPurgeReceiptInput = z.output<typeof RecordPurgeReceiptInputSchema>;
 
+function classifyEarlierPrepare(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly workspaceRoot: string;
+    readonly threadId: string;
+    readonly requestId: string;
+    readonly semanticInput: Readonly<Record<string, unknown>>;
+  },
+  userId: string
+): EarlierRequest | undefined {
+  const turnId = workerEnvPreparationTurnId(userId, input.threadId, input.requestId);
+  const authoredId = workerEnvAuthoredArtifactId(
+    input.workspaceId,
+    input.threadId,
+    input.requestId
+  );
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const turn = readTurnRow(tx, owner, turnId);
+  const authored = readArtifactVersion(
+    { tx, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
+    authoredId,
+    1
+  );
+  if (!turn && !authored) return undefined;
+  if (
+    !turn ||
+    !authored ||
+    authored.artifact.origin.kind !== 'turn-output' ||
+    authored.artifact.origin.requestId !== input.requestId ||
+    authored.artifact.origin.turnId !== turnId ||
+    authored.artifact.origin.threadId !== input.threadId ||
+    authored.artifact.content.format !== 'json'
+  ) {
+    refuseWorkerEnv('recovery_required', 'prepare-earlier-lineage', 'load');
+  }
+  const stored = parseJsonObject(authored.artifact.content.body, 'prepare-earlier-body');
+  const storedComparison = sha256CanonicalJson({
+    configuration: stored.configuration,
+    declaration: stored.declaration,
+    replaceNow: stored.replaceNow,
+    target: stored.target,
+  });
+  const incomingComparison = sha256CanonicalJson({
+    configuration: input.semanticInput.configuration,
+    declaration: input.semanticInput.declaration,
+    replaceNow: input.semanticInput.replaceNow,
+    target: input.semanticInput.target,
+  });
+  return storedComparison === incomingComparison ? { repeats: authoredId } : 'key-used';
+}
+
+function classifyEarlierRecover(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly workspaceRoot: string;
+    readonly contentRoot: string;
+    readonly administrationThreadId: string;
+    readonly requestId: string;
+    readonly resolvedId: string;
+  },
+  userId: string
+): EarlierRequest | undefined {
+  const turnId = workerEnvPreparationTurnId(userId, input.administrationThreadId, input.requestId);
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const turn = readTurnRow(tx, owner, turnId);
+  if (!turn) return undefined;
+  if (turn.state !== 'Completed') {
+    refuseWorkerEnv('recovery_required', 'recover-earlier-incomplete', 'load');
+  }
+  const items = readAllTurnItems(tx, owner, input.contentRoot, turnId);
+  const ref = items.find(
+    (item) => item.type === 'artifact-reference' && item.artifactVersion === 1
+  );
+  if (!ref || ref.type !== 'artifact-reference') {
+    refuseWorkerEnv('recovery_required', 'recover-earlier-missing-ref', 'load');
+  }
+  if (ref.artifactId !== input.resolvedId) return 'key-used';
+  const version = readArtifactVersion(
+    { tx, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
+    input.resolvedId,
+    1
+  );
+  if (!version) refuseWorkerEnv('recovery_required', 'recover-earlier-missing-artifact', 'load');
+  return { repeats: input.resolvedId };
+}
+
 function acceptPrepareTurnId(input: AcceptPrepareInput): string {
   if (input.caller.kind !== 'user') {
     refuseWorkerEnv('deployment_admin_required', 'caller', 'authorize');
@@ -779,6 +868,17 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         ) {
           refuseWorkerEnv('recovery_required', 'prepare-replay-lineage', 'load');
         }
+        return {
+          status: 'replayed' as const,
+          accepted: { workspaceId: input.workspaceId, turnId },
+        };
+      }
+      const earlier = classifyEarlierPrepare(ctx.tx, input, caller.userId);
+      if (earlier === 'key-used') {
+        refuseWorkerEnv('idempotency_key_conflict', 'prepare-earlier-conflict', 'load');
+      }
+      if (earlier) {
+        const turnId = workerEnvPreparationTurnId(caller.userId, input.threadId, input.requestId);
         return {
           status: 'replayed' as const,
           accepted: { workspaceId: input.workspaceId, turnId },
@@ -863,12 +963,8 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       authorizeReplay: (ctx, input: AcceptPrepareInput) =>
         authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
       checkPriorEffectOnMiss: (tx, input: AcceptPrepareInput) => {
-        const turnId = acceptPrepareTurnId(input);
-        const authoredId = acceptPrepareAuthoredId(input);
-        const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-        if (readTurnRow(tx, owner, turnId) || currentArtifactVersion(tx, authoredId) !== null) {
-          refuseWorkerEnv('recovery_required', 'accept-prepare-prior-effect', 'execute');
-        }
+        if (input.caller.kind !== 'user') return undefined;
+        return classifyEarlierPrepare(tx, input, input.caller.userId);
       },
     },
     handler: (ctx, input: AcceptPrepareInput, grant): void => {
@@ -1397,6 +1493,37 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         );
         return { status: 'replayed' as const, pair };
       }
+      const earlierRecover = classifyEarlierRecover(
+        ctx.tx,
+        {
+          workspaceId: input.workspaceId,
+          workspaceRoot: input.workspaceRoot,
+          contentRoot: input.contentRoot,
+          administrationThreadId: input.administrationThreadId,
+          requestId: input.requestId,
+          resolvedId: workerEnvResolvedArtifactId(input.recoverFrom),
+        },
+        caller.userId
+      );
+      if (earlierRecover === 'key-used') {
+        refuseWorkerEnv('idempotency_key_conflict', 'recover-earlier-conflict', 'load');
+      }
+      if (earlierRecover) {
+        const resolvedVersion = readArtifactVersion(
+          { tx: ctx.tx, workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot },
+          earlierRecover.repeats,
+          1
+        );
+        if (!resolvedVersion) {
+          refuseWorkerEnv('recovery_required', 'recover-earlier-missing', 'load');
+        }
+        const pair = readCandidatePairInTx(
+          ctx.tx,
+          { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot, caller },
+          workerEnvCandidateRef(resolvedVersion.artifact)
+        );
+        return { status: 'replayed' as const, pair };
+      }
       const authoredArtifact = requireCandidateArtifactInTx(
         ctx.tx,
         input,
@@ -1525,16 +1652,19 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       authorizeReplay: (ctx, input: RecoverPrepareInput) =>
         authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
       checkPriorEffectOnMiss: (tx, input: RecoverPrepareInput) => {
-        if (input.caller.kind !== 'user') return;
-        const turnId = workerEnvPreparationTurnId(
-          input.caller.userId,
-          input.administrationThreadId,
-          input.requestId
+        if (input.caller.kind !== 'user') return undefined;
+        return classifyEarlierRecover(
+          tx,
+          {
+            workspaceId: input.workspaceId,
+            workspaceRoot: input.workspaceRoot,
+            contentRoot: input.contentRoot,
+            administrationThreadId: input.administrationThreadId,
+            requestId: input.requestId,
+            resolvedId: workerEnvResolvedArtifactId(input.authoredCandidate),
+          },
+          input.caller.userId
         );
-        const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-        if (readTurnRow(tx, owner, turnId)) {
-          refuseWorkerEnv('recovery_required', 'recover-prepare-prior-turn', 'execute');
-        }
       },
     },
     handler: (ctx, input: RecoverPrepareInput, grant): void => {
@@ -1694,6 +1824,26 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         const statusItem = items.find((item) => item.id === identity.itemId);
         if (statusItem?.type === 'status' && statusItem.summary !== input.statusSummary) {
           refuseWorkerEnv('idempotency_key_conflict', 'activate-partial-conflict', 'load');
+        }
+        const artifactId = workerEnvActivationArtifactIdFromTurn(identity.turnId);
+        if (
+          existingTurn.state === 'Completed' &&
+          statusItem?.type === 'status' &&
+          statusItem.summary === input.statusSummary &&
+          currentArtifactVersion(ctx.tx, artifactId) !== null
+        ) {
+          const responseBodyJson = readActivationResultJsonInTx(
+            ctx.tx,
+            {
+              workspaceId: input.workspaceId,
+              workspaceRoot: input.workspaceRoot,
+              threadId: input.threadId,
+              userId: caller.userId,
+              requestId: input.requestId,
+            },
+            artifactId
+          );
+          return { status: 'replayed' as const, responseBodyJson };
         }
         refuseWorkerEnv('recovery_required', 'activate-partial-without-receipt', 'load');
       }
@@ -1911,7 +2061,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       authorizeReplay: (ctx, input: FinishActivateInput) =>
         authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
       checkPriorEffectOnMiss: (tx, input: FinishActivateInput) => {
-        if (input.caller.kind !== 'user') return;
+        if (input.caller.kind !== 'user') return undefined;
         const identity = workerEnvActivationTurnIdentity(
           input.caller.userId,
           input.workspaceId,
@@ -1919,9 +2069,33 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           input.requestId
         );
         const artifactId = workerEnvActivationArtifactIdFromTurn(identity.turnId);
-        if (currentArtifactVersion(tx, artifactId) !== null) {
+        if (currentArtifactVersion(tx, artifactId) === null) return undefined;
+        const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+        const turn = readTurnRow(tx, owner, identity.turnId);
+        if (!turn || turn.state !== 'Completed') {
           refuseWorkerEnv('recovery_required', 'finish-activate-prior-artifact', 'execute');
         }
+        const items = readAllTurnItems(tx, owner, input.contentRoot, identity.turnId);
+        const statusItem = items.find((item) => item.id === identity.itemId);
+        const expectedSummary = `Worker environment activation request ${commandInputHash(input.semanticInput)}.`;
+        if (statusItem?.type === 'status' && statusItem.summary !== expectedSummary) {
+          return 'key-used';
+        }
+        if (statusItem?.type !== 'status') {
+          refuseWorkerEnv('recovery_required', 'finish-activate-prior-summary', 'execute');
+        }
+        readActivationResultJsonInTx(
+          tx,
+          {
+            workspaceId: input.workspaceId,
+            workspaceRoot: input.workspaceRoot,
+            threadId: input.threadId,
+            userId: input.caller.userId,
+            requestId: input.requestId,
+          },
+          artifactId
+        );
+        return { repeats: artifactId };
       },
     },
     handler: (ctx, input: FinishActivateInput, grant): void => {

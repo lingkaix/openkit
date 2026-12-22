@@ -643,6 +643,13 @@ describe('Hosts shared off-Main storage contract', () => {
       'scheduler.cancel',
       'scheduler.list',
       'scheduler.retry',
+      'worker-environment.activate',
+      'worker-environment.list',
+      'worker-environment.prepare',
+      'worker-environment.purge',
+      'worker-environment.recover',
+      'worker-environment.select',
+      'worker-environment.status',
     ]);
     expect(typeof executionModule?.readers?.automation).toBe('function');
 
