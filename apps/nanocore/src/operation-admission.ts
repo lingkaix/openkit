@@ -45,7 +45,7 @@ import {
 } from './operation-error.js';
 import { PolicyInterception } from './policy/interception.js';
 import { readGateLineage } from './runtime/gate.js';
-import { requireThreadAccess, type WorkerAgent } from './runtime/thread-access.js';
+import { closedThreadsOf, requireThreadAccess, type WorkerAgent } from './runtime/thread-access.js';
 import { getTurnMetadata, workspaceHistory } from './runtime/work-history.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
@@ -633,12 +633,31 @@ interface ScopeAdmission {
   readonly isCurrentUserAuthorized?: () => boolean;
 }
 
-function personCaller(owner: OperationAdmissionOwner, actor: Actor): StorageCaller {
+function personCaller(owner: OperationAdmissionOwner, actor: Actor) {
   return {
-    kind: 'user',
+    kind: 'user' as const,
     userId: actor.userId,
     isDeploymentAdministrator: isCurrentDeploymentAdministrator(owner, actor),
   };
+}
+
+/** The caller of a call that may read Threads: whose authority, less what a resource Policy closes. */
+async function threadReader(
+  owner: OperationAdmissionOwner,
+  entry: OwnedEntry,
+  workspaceIds: readonly string[],
+  worker: WorkerPermission = null
+): Promise<StorageCaller> {
+  const person =
+    entry.kind === 'worker'
+      ? {
+          kind: 'user' as const,
+          userId: responsibleUserIdForActor(entry.actor) ?? '',
+          isDeploymentAdministrator: worker?.authority === 'administrator',
+        }
+      : personCaller(owner, entry.actor);
+  const closed = await closedThreadsOf(owner, entry, workspaceIds, worker);
+  return closed ? { ...person, closed } : person;
 }
 
 async function admitScope(
@@ -688,15 +707,13 @@ async function admitScope(
     }
     case 'authorized-workspace-set': {
       if (entry.kind === 'worker') throw denied();
+      const workspaceIds =
+        entry.kind === 'coordinator'
+          ? [await admitCoordinatorWorkspace(owner, definition, entry)]
+          : authorizedWorkspaceSet(owner, entry.actor, definition);
       return {
-        scope: {
-          kind: 'authorized-workspace-set',
-          workspaceIds:
-            entry.kind === 'coordinator'
-              ? [await admitCoordinatorWorkspace(owner, definition, entry)]
-              : authorizedWorkspaceSet(owner, entry.actor, definition),
-        },
-        caller: personCaller(owner, entry.actor),
+        scope: { kind: 'authorized-workspace-set', workspaceIds },
+        caller: await threadReader(owner, entry, workspaceIds),
       };
     }
     default:
@@ -807,14 +824,7 @@ async function admitWorkspace(
 
   return {
     scope: { kind: 'workspace', workspaceId },
-    caller:
-      entry.kind === 'worker'
-        ? {
-            kind: 'user',
-            userId: responsibleUserIdForActor(entry.actor) ?? '',
-            isDeploymentAdministrator: permission?.worker?.authority === 'administrator',
-          }
-        : personCaller(owner, entry.actor),
+    caller: await threadReader(owner, entry, [workspaceId], worker),
     lineage,
     ...(definition.mutating &&
     !deletion &&
@@ -989,7 +999,11 @@ export async function admitRequest<T>(
               policyOperation
             );
         }
-        return await use(personCaller(owner, actor));
+        return await use(
+          workspaceId
+            ? await threadReader(owner, { kind: 'public', actor }, [workspaceId])
+            : personCaller(owner, actor)
+        );
       } catch (error) {
         throw classifyUnusableCredentialDenial(owner, actor, error);
       }

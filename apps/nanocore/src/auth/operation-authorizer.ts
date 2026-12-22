@@ -173,7 +173,8 @@ function authoritySnapshotUnavailable(): OperationError {
   );
 }
 
-function isAuthoritySnapshotUnavailable(error: unknown): boolean {
+/** Whether a decision failed because its facts were not loaded, and not because they deny it. */
+export function isAuthoritySnapshotUnavailable(error: unknown): boolean {
   return error instanceof OperationError && error.code === 'authority_snapshot_unavailable';
 }
 

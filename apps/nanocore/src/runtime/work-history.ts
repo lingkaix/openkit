@@ -88,6 +88,16 @@ export async function getThreadAudience(
   return client.read(target, operations.threadAudience, { ...request, threadId }, options);
 }
 
+/** Reads the same facts of the named Threads and of every Thread below them. */
+export async function listThreadFamilyAudiences(
+  scope: HistoryScope,
+  threadIds: readonly string[]
+): Promise<readonly ThreadAudience[]> {
+  const { client, target, request, options } = await reader(scope);
+  const input = { ...request, threadIds };
+  return client.read(target, operations.threadFamilyAudiences, input, options);
+}
+
 /** Lists the Threads that the caller may see. */
 export async function listThreads(scope: HistoryScope): Promise<Thread[]> {
   const { client, target, request, options } = await reader(scope);

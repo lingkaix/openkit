@@ -2,10 +2,15 @@ import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { responsibleUserIdForActor } from '@openkit/protocol';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import {
+  isAuthoritySnapshotUnavailable,
   isCurrentDeploymentAdministrator,
   readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
-import { evaluatePolicyKernel, readThreadPolicyFacts } from '../auth/policy-port.js';
+import {
+  evaluatePolicyKernel,
+  readThreadPolicyFacts,
+  selectThreadBoundaries,
+} from '../auth/policy-port.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type {
@@ -13,9 +18,9 @@ import type {
   OperationInvocationContext,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
 import type { ThreadAudience } from './history-operations.js';
-import { getThreadAudience, workspaceHistory } from './work-history.js';
+import { getThreadAudience, listThreadFamilyAudiences, workspaceHistory } from './work-history.js';
 
 /** Where a Thread decision reads its stored facts and its loaded Policy. */
 export interface ThreadAccessOwner {
@@ -110,5 +115,57 @@ export function mayUseThread(
         policy,
       })
     ).effect === 'allow'
+  );
+}
+
+/**
+ * Finds the Threads that the resource Policies of some Workspaces close to an entry.
+ *
+ * Storage reads leave them out by themselves, because the caller of the call carries this result. So
+ * a list, a count or a search needs no Policy check of its own. A Workspace without a managed Thread
+ * costs no read.
+ */
+export async function closedThreadsOf(
+  owner: ThreadAccessOwner,
+  entry: ThreadAccessEntry,
+  workspaceIds: readonly string[],
+  worker?: WorkerAgent | null
+): Promise<ClosedThreads | undefined> {
+  const threadIds: string[] = [];
+  const unreadable: string[] = [];
+  for (const workspaceId of workspaceIds) {
+    const managed = managedThreadIds(owner, workspaceId);
+    if (!managed) unreadable.push(workspaceId);
+    if (!managed?.length) continue;
+    const history = workspaceHistory(owner.dataRoot, workspaceId, CORE_CALLER);
+    for (const audience of await listThreadFamilyAudiences(history, managed)) {
+      if (!mayUseThread(owner, entry, workspaceId, audience, 'thread.read', worker))
+        threadIds.push(audience.thread.id);
+    }
+  }
+  return threadIds.length || unreadable.length
+    ? { threadIds, workspaceIds: unreadable }
+    : undefined;
+}
+
+/** Threads that have a boundary of their own in the Policy of a Workspace; null if it cannot be read. */
+function managedThreadIds(owner: ThreadAccessOwner, workspaceId: string): string[] | null {
+  let policy: PolicyDocumentV1 | null;
+  try {
+    policy = workspaceResourcePolicy(owner, workspaceId);
+  } catch (error) {
+    if (isAuthoritySnapshotUnavailable(error)) throw error;
+    return null;
+  }
+  if (!policy) return null;
+  const named = policy.statements.flatMap(({ scope }) =>
+    scope.resources.flatMap((resource) =>
+      resource.kind === 'container' && resource.container.kind === 'thread'
+        ? [resource.container.id]
+        : []
+    )
+  );
+  return selectThreadBoundaries(policy, [...new Set(named)]).flatMap(({ id, managed }) =>
+    managed ? [id] : []
   );
 }

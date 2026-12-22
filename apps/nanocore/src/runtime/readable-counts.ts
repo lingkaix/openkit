@@ -30,6 +30,7 @@ type CountedThread = {
   readonly id: string;
   readonly visibility: string | null;
   readonly privateOwnerUserId: string | null;
+  readonly parentThreadId: string | null;
 };
 
 /** The count of what one caller may read, by the same rules as the reads themselves. */
@@ -49,10 +50,11 @@ export const readableCountOperations = defineOwnerStorageOperations('History', {
       const threads = tx
         .all<CountedThread>(
           `SELECT id, json_extract(record_json, '$.visibility') AS visibility,
-             json_extract(record_json, '$.privateOwnerUserId') AS privateOwnerUserId
+             json_extract(record_json, '$.privateOwnerUserId') AS privateOwnerUserId,
+             json_extract(record_json, '$.parentThreadId') AS parentThreadId
            FROM control_threads`
         )
-        .filter((thread) => mayReadThreadRecord(thread, caller));
+        .filter((thread) => mayReadThreadRecord({ ...thread, owner }, caller));
       const threadIds = JSON.stringify(threads.map(({ id }) => id));
       const sources = JSON.stringify(THREAD_ITEM_SOURCE_TYPES);
       const currentItems = `FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id

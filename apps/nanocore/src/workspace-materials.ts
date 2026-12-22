@@ -625,10 +625,7 @@ function assertThreadExistsInTx(
   if (!row) {
     throw materialError('stale', 'The requested Thread does not exist.');
   }
-  const parsed = JSON.parse(row.record_json) as {
-    readonly visibility?: unknown;
-    readonly privateOwnerUserId?: unknown;
-  };
+  const parsed = JSON.parse(row.record_json) as Parameters<typeof mayReadThreadRecord>[0];
   if (!mayReadThreadRecord(parsed, caller)) {
     throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
       owner: 'Files',

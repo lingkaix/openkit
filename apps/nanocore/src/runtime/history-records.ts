@@ -98,6 +98,26 @@ export function readThreadRow(
   return row ? decodeThreadRow(owner, row) : null;
 }
 
+/** Reads the named Threads that exist, and every Thread below them. */
+export function listThreadFamilyRows(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  threadIds: readonly string[]
+): ThreadRow[] {
+  return tx
+    .all<StoredThreadColumns>(
+      `WITH RECURSIVE family(id) AS (
+         SELECT value FROM json_each(?)
+         UNION
+         SELECT child.id FROM control_threads child
+           JOIN family ON json_extract(child.record_json, '$.parentThreadId') = family.id
+       )
+       ${SELECT_THREAD} WHERE id IN (SELECT id FROM family) ORDER BY id`,
+      JSON.stringify(threadIds)
+    )
+    .map((row) => decodeThreadRow(owner, row));
+}
+
 interface StoredThreadColumns {
   readonly id: string;
   readonly workspace_id: string | null;

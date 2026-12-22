@@ -20,6 +20,7 @@ import {
   type HistoryEntry,
   historyIntegrityError,
   type ItemPage,
+  listThreadFamilyRows,
   listThreadRows,
   listTurnEvents,
   listTurnItems,
@@ -30,6 +31,7 @@ import {
   readThreadRow,
   readTurnEventHead,
   readTurnRow,
+  type ThreadRow,
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
@@ -160,6 +162,24 @@ function readAncestorIds(tx: StorageReadTx, owner: ContentOwner, thread: Thread)
   return ancestors;
 }
 
+function readAudiences(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  rows: readonly ThreadRow[]
+): ThreadAudience[] {
+  if (owner.kind !== 'workspace') return [];
+  const workspaceKind = tx.get<{ readonly kind: unknown }>(
+    `SELECT json_extract(record_json, '$.kind') AS kind FROM control_workspaces WHERE id = ?`,
+    owner.workspaceId
+  )?.kind;
+  if (typeof workspaceKind !== 'string') throw historyIntegrityError('workspace-kind');
+  return rows.map(({ thread }) => ({
+    thread,
+    ancestorThreadIds: readAncestorIds(tx, owner, thread),
+    workspaceKind,
+  }));
+}
+
 /** One page of Threads or Turns. */
 export interface MetadataPage<T, TNext> {
   readonly rows: readonly T[];
@@ -195,18 +215,24 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
       input: HistoryRequest & { readonly threadId: string }
     ): ThreadAudience | null => {
       const row = readThreadRow(ctx.tx, input.owner, input.threadId);
-      if (!row || input.owner.kind !== 'workspace') return null;
-      const kind = ctx.tx.get<{ readonly kind: unknown }>(
-        `SELECT json_extract(record_json, '$.kind') AS kind FROM control_workspaces WHERE id = ?`,
-        input.owner.workspaceId
-      )?.kind;
-      if (typeof kind !== 'string') throw historyIntegrityError('workspace-kind');
-      return {
-        thread: row.thread,
-        ancestorThreadIds: readAncestorIds(ctx.tx, input.owner, row.thread),
-        workspaceKind: kind,
-      };
+      return row && (readAudiences(ctx.tx, input.owner, [row])[0] ?? null);
     },
+  },
+  /** The same facts of the named Threads and of every Thread below them. */
+  threadFamilyAudiences: {
+    ...shared,
+    families: ['workspace'] as const,
+    op: 'history.thread.family-audiences',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      threadIds: requireTexts(payload, 'threadIds'),
+    }),
+    validateOutput: (value: unknown) => value as readonly ThreadAudience[],
+    handler: (
+      ctx: StorageReadContext,
+      { owner, threadIds }: HistoryRequest & { readonly threadIds: readonly string[] }
+    ): readonly ThreadAudience[] =>
+      readAudiences(ctx.tx, owner, listThreadFamilyRows(ctx.tx, owner, threadIds)),
   },
   threadList: {
     ...shared,
