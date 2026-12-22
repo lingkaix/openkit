@@ -13,9 +13,15 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
-import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
+import {
+  cleanupWorkspaceRestoreStagingIfPresent,
+  readWorkspaceMemberStatusOffMain,
+  throwWorkspaceError,
+} from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
+  listLightAppIdsInWorkspace,
+  withWorkspaceAndAppHolds,
   withWorkspacePublisherGate,
 } from './workspace-snapshot-service.js';
 
@@ -337,6 +343,7 @@ export async function deleteWorkspaceOffMain(
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
 
+      let recoveryBackupManifestDigest: string | null = null;
       if (!isAlreadyDeleted) {
         const personal = await readCoreWorkspaceRegistryOffMain(dataRoot, {
           kind: 'personal-workspace',
@@ -377,16 +384,25 @@ export async function deleteWorkspaceOffMain(
         }
 
         // Capture a verified final operational backup (idempotent across crash/retry for same requestId).
-        await captureWorkspaceBackupOffMain(dataRoot, {
+        const backupReport = await captureWorkspaceBackupOffMain(dataRoot, {
           caller: CORE_CALLER,
           workspaceId: input.workspaceId,
           backupId: recoveryBackupId,
           purpose: 'backup',
           alreadyGated: true,
         });
+        if (!backupReport.capture) {
+          throw new OperationError(
+            'recovery_required',
+            'Workspace backup capture did not return capture metadata.',
+            500
+          );
+        }
+        recoveryBackupManifestDigest = backupReport.capture.manifestDigest;
       }
 
-      // Close/checkpoint any open Workspace DB handle, commit W8 + receipt + audit, then reap files.
+      // Close/checkpoint any open Workspace and Light App DB handles, stage & verify the immutable
+      // retention closure off-Main, commit W8 + Vault seal + receipt + audit, then reap files.
       if (input.caller.kind !== 'user') {
         throw new OperationError(
           WORKSPACE_ACCESS_DENIED.code,
@@ -396,12 +412,32 @@ export async function deleteWorkspaceOffMain(
       }
       const deleteCaller = input.caller;
       const closedGeneration = reg.record.activeDbGeneration ?? 1;
-      await client.withDatabaseHold(
-        `workspace:${input.workspaceId}`,
+      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
+      const appIds = await listLightAppIdsInWorkspace(workspaceRoot);
+      await withWorkspaceAndAppHolds(
+        dataRoot,
+        input.workspaceId,
+        appIds,
+        { closeAndCheckpoint: true },
         async () => {
+          if (!isAlreadyDeleted && recoveryBackupManifestDigest !== null) {
+            await client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
+              caller: deleteCaller,
+              stage: {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                expectedRegistryRevision: input.expectedRegistryRevision,
+                requestId: input.requestId,
+                closureId,
+                recoveryBackupId,
+                recoveryBackupManifestDigest,
+              },
+            });
+          }
           await client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
             caller: deleteCaller,
             del: {
+              dataRoot,
               workspaceId: input.workspaceId,
               expectedRegistryRevision: input.expectedRegistryRevision,
               requestId: input.requestId,
@@ -421,13 +457,10 @@ export async function deleteWorkspaceOffMain(
             check: 'retired',
           });
           invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-          const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
           await rm(workspaceRoot, { recursive: true, force: true });
-        },
-        { closeAndCheckpoint: true }
+        }
       );
 
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
       return {
         workspaceId: input.workspaceId,
         requestId: input.requestId,
@@ -482,6 +515,14 @@ export async function recoverWorkspaceLifecyclesOffMain(dataRoot: string): Promi
       } catch {
         // Leave for operator inspection if transition fails.
       }
+    }
+  }
+
+  const active = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'active-list' });
+  if (active.kind === 'active-list') {
+    for (const record of active.records) {
+      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', record.workspaceId);
+      await cleanupWorkspaceRestoreStagingIfPresent(workspaceRoot);
     }
   }
 

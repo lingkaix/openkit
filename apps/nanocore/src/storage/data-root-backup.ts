@@ -53,6 +53,7 @@ import {
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import {
   assertNativeBaseline,
+  inspectLightAppSchemaDigestsOffMain,
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
@@ -303,9 +304,9 @@ export async function writeHotDataRootBackup(
     throw new Error('Light App inventory changed during hot backup capture.');
   }
   copyMissingLightAppDefinitions(input.dataRoot, input.backupRoot);
-  assertLightAppDefinitionCoverage(input.backupRoot);
+  await assertLightAppDefinitionCoverageAsync(input.backupRoot);
 
-  return writeDataRootBackupManifest(
+  return writeDataRootBackupManifestAsync(
     {
       backupRoot: input.backupRoot,
       backupId: input.backupId,
@@ -404,12 +405,10 @@ interface WriteDataRootBackupManifestInput extends WriteColdDataRootBackupManife
  * @returns Parsed manifest plus checked inventory paths.
  * @throws Error when an identifier is invalid or the written manifest does not verify.
  */
-function writeDataRootBackupManifest(
+function sealDataRootBackupManifest(
   input: WriteDataRootBackupManifestInput,
   copiedMode: number | undefined
 ): VerifiedDataRootBackupManifest {
-  // Complete SQLite-backed definition inspection before sealing its derived sidecars in the inventory.
-  assertLightAppDefinitionCoverage(input.backupRoot);
   const contentInventory = inventoryRegularFiles(input.backupRoot).filter(
     (entry) => entry.path !== DATA_ROOT_BACKUP_MANIFEST_FILE
   );
@@ -442,6 +441,23 @@ function writeDataRootBackupManifest(
   return verifyDataRootBackupInventory({ backupRoot: input.backupRoot });
 }
 
+function writeDataRootBackupManifest(
+  input: WriteDataRootBackupManifestInput,
+  copiedMode: number | undefined
+): VerifiedDataRootBackupManifest {
+  // Complete SQLite-backed definition inspection before sealing its derived sidecars in the inventory.
+  assertLightAppDefinitionCoverage(input.backupRoot);
+  return sealDataRootBackupManifest(input, copiedMode);
+}
+
+async function writeDataRootBackupManifestAsync(
+  input: WriteDataRootBackupManifestInput,
+  copiedMode: number | undefined
+): Promise<VerifiedDataRootBackupManifest> {
+  await assertLightAppDefinitionCoverageAsync(input.backupRoot);
+  return sealDataRootBackupManifest(input, copiedMode);
+}
+
 /**
  * Verifies a data-root backup manifest against the files currently present in the backup root.
  *
@@ -454,6 +470,18 @@ export function verifyDataRootBackupManifest(
 ): VerifiedDataRootBackupManifest {
   const verified = verifyDataRootBackupInventory(input);
   assertLightAppDefinitionCoverage(input.backupRoot);
+  return verified;
+}
+
+/**
+ * Verifies a data-root backup manifest and Light App definitions off the Main loop so serving
+ * `backup.verify` performs zero SQLite calls on Main.
+ */
+export async function verifyDataRootBackupManifestAsync(
+  input: VerifyDataRootBackupManifestInput
+): Promise<VerifiedDataRootBackupManifest> {
+  const verified = verifyDataRootBackupInventory(input);
+  await assertLightAppDefinitionCoverageAsync(input.backupRoot);
   return verified;
 }
 
@@ -853,6 +881,27 @@ function assertLightAppDefinitionCoverage(root: string): void {
     } finally {
       sqlite.close();
     }
+  }
+}
+
+/**
+ * Verifies each captured app database has matching definition bytes in a child process so serving
+ * `backup.create` and `backup.verify` execute zero SQLite statements on the Main loop.
+ */
+async function assertLightAppDefinitionCoverageAsync(root: string): Promise<void> {
+  const appPaths = listLightAppDirectoryPaths(root);
+  if (appPaths.length === 0) return;
+
+  const rows = await inspectLightAppSchemaDigestsOffMain(root, appPaths);
+  if (rows.length !== appPaths.length) {
+    throw new Error('Light App definition inspection count mismatch.');
+  }
+  for (const row of rows) {
+    assertCapturedAppDefinition(
+      root,
+      row.appPath,
+      row.schemaDigest === null ? undefined : { schemaDigest: row.schemaDigest }
+    );
   }
 }
 

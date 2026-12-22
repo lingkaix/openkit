@@ -1,4 +1,6 @@
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { readdir, rename, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import {
   InvitationIdSchema,
   LifecycleGateError,
@@ -7,6 +9,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { WorkspaceAccessRecoveryState, WorkspaceMember } from '@openkit/protocol/retained';
+import { syncCanonicalDirectory } from '@openkit/storage';
 import { z } from 'zod';
 import {
   invalidateWorkspaceMembershipSnapshot,
@@ -20,6 +23,7 @@ import {
 } from './operation-error.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { resolveDataRootPath } from './storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { APPROVED_STORAGE_REFUSALS } from './storage/storage-refusals.js';
 import { WorkspaceOwnerMembershipRemovedError } from './storage/workspace-owner-records.js';
@@ -31,6 +35,91 @@ import {
 } from './storage-operations/workspace.js';
 
 const DEFAULT_PERSONAL_WORKSPACE_NAME = 'Personal';
+
+/**
+ * Complete authority subdirectory inventory owned by one Workspace root (review-n1-694f1fa66 A2).
+ * Excludes `db/` (handled via portable generation snapshot) and reconstructible projections
+ * (`indexes/`, `logs/`, `projections/`).
+ */
+export const PORTABLE_WORKSPACE_SUBDIRS = [
+  'artifacts',
+  'catalog',
+  'config',
+  'content',
+  'data',
+  'evidence',
+  'files',
+  'imports',
+  'knowledge',
+  'light-apps',
+  'materials',
+  'policy',
+  'records',
+  'reviews',
+  'runtime',
+  'sources',
+  'threads',
+] as const;
+
+export function restoreStageDirPath(workspaceRoot: string, nextGeneration: number): string {
+  return join(workspaceRoot, `.restore-stage-gen${nextGeneration}`);
+}
+
+export function restorePredecessorDirPath(
+  workspaceRoot: string,
+  previousGeneration: number
+): string {
+  return join(workspaceRoot, `.restore-predecessor-gen${previousGeneration}`);
+}
+
+/**
+ * Rolls back a swapped restore tree by returning every predecessor authority subdirectory from
+ * `.restore-predecessor-gen<prev>` to its live place before releasing holds or aborting W2 (A1).
+ */
+export async function rollbackWorkspaceRestoreFilesIfPresent(
+  workspaceRoot: string,
+  previousGeneration: number,
+  nextGeneration: number
+): Promise<void> {
+  const predecessorRoot = restorePredecessorDirPath(workspaceRoot, previousGeneration);
+  const stageRoot = restoreStageDirPath(workspaceRoot, nextGeneration);
+  if (existsSync(predecessorRoot)) {
+    for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
+      const livePath = join(workspaceRoot, subdir);
+      const predPath = join(predecessorRoot, subdir);
+      if (existsSync(livePath)) {
+        await rm(livePath, { recursive: true, force: true });
+      }
+      if (existsSync(predPath)) {
+        await rename(predPath, livePath);
+      }
+    }
+    syncCanonicalDirectory(workspaceRoot);
+    await rm(predecessorRoot, { recursive: true, force: true });
+  }
+  if (existsSync(stageRoot)) {
+    await rm(stageRoot, { recursive: true, force: true });
+  }
+}
+
+/** Removes any leftover `.restore-stage-*` / `.restore-predecessor-*` directories on an Active Workspace. */
+export async function cleanupWorkspaceRestoreStagingIfPresent(
+  workspaceRoot: string
+): Promise<void> {
+  if (!existsSync(workspaceRoot)) return;
+  const entries = await readdir(workspaceRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (
+      entry.isDirectory() &&
+      (entry.name.startsWith('.restore-stage-gen') ||
+        entry.name.startsWith('.restore-predecessor-gen'))
+    ) {
+      await rm(join(workspaceRoot, entry.name), { recursive: true, force: true }).catch(
+        () => undefined
+      );
+    }
+  }
+}
 
 /**
  * Derives a deterministic `InvitationIdSchema`-valid `inv_` identifier for one invitation request.
@@ -447,6 +536,12 @@ export async function recoverRestoringWorkspaces(
   const core = coreTarget(dataRoot);
   for (const row of listed.records) {
     if (row.activeDbGeneration !== null) {
+      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', row.workspaceId);
+      await rollbackWorkspaceRestoreFilesIfPresent(
+        workspaceRoot,
+        row.activeDbGeneration,
+        row.activeDbGeneration + 1
+      );
       await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
         caller: CORE_CALLER,
         abort: {

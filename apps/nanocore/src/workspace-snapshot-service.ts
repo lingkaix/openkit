@@ -47,22 +47,15 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
-import { throwWorkspaceError, withWorkspaceMembershipGate } from './workspace-provisioning.js';
-
-const PORTABLE_WORKSPACE_SUBDIRS = [
-  'config',
-  'artifacts',
-  'knowledge',
-  'light-apps',
-  'content',
-  'files',
-  'data',
-  'sources',
-  'threads',
-  'reviews',
-  'materials',
-  'policy',
-] as const;
+import {
+  cleanupWorkspaceRestoreStagingIfPresent,
+  PORTABLE_WORKSPACE_SUBDIRS,
+  restorePredecessorDirPath,
+  restoreStageDirPath,
+  rollbackWorkspaceRestoreFilesIfPresent,
+  throwWorkspaceError,
+  withWorkspaceMembershipGate,
+} from './workspace-provisioning.js';
 
 const DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 
@@ -205,7 +198,7 @@ async function walkRegularFiles(root: string): Promise<string[]> {
   return results.sort(compareCodeUnits);
 }
 
-async function listLightAppIdsInWorkspace(workspaceRoot: string): Promise<string[]> {
+export async function listLightAppIdsInWorkspace(workspaceRoot: string): Promise<string[]> {
   const lightAppsRoot = join(workspaceRoot, 'light-apps');
   if (!existsSync(lightAppsRoot)) return [];
   const entries = await readdir(lightAppsRoot, { withFileTypes: true });
@@ -215,7 +208,7 @@ async function listLightAppIdsInWorkspace(workspaceRoot: string): Promise<string
     .sort(compareCodeUnits);
 }
 
-async function withWorkspaceAndAppHolds<T>(
+export async function withWorkspaceAndAppHolds<T>(
   dataRoot: string,
   workspaceId: string,
   appIds: readonly string[],
@@ -223,6 +216,7 @@ async function withWorkspaceAndAppHolds<T>(
     readonly closeAndCheckpoint: true;
     readonly preserveSelection?: true;
     readonly nextGeneration?: number;
+    readonly selectNextGeneration?: () => number | null | undefined;
   },
   fn: () => Promise<T>
 ): Promise<T> {
@@ -251,6 +245,7 @@ function buildSnapshotReport(input: {
   readonly manifest: BackupManifest;
   readonly manifestDigest: string;
   readonly currentRevision?: number | undefined;
+  readonly interruptedTurnIds?: readonly string[] | undefined;
 }): WorkspaceSnapshotReport {
   const totalBytes = input.manifest.inventory.reduce((sum, entry) => sum + entry.bytes, 0);
   return WorkspaceSnapshotReportSchema.parse({
@@ -275,7 +270,7 @@ function buildSnapshotReport(input: {
         externalDependencies: [],
       },
       source: { kind: 'live-workspace' },
-      interruptedTurnIds: [],
+      interruptedTurnIds: [...(input.interruptedTurnIds ?? [])],
       unknownEffectTurnIds: [],
     },
     droppedSourceMemberIds: [],
@@ -648,6 +643,49 @@ export async function restoreWorkspaceBackupOffMain(
   }
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
+      if (input.caller.kind !== 'user') {
+        throw new OperationError(
+          'deployment_admin_required',
+          'Current deployment administrator authority is required.',
+          403
+        );
+      }
+      const restoreCaller = input.caller;
+      const client = getCoreStorageClient(dataRoot);
+      const core = coreTarget(dataRoot);
+
+      // review-n1-694f1fa66 B2: consult the restore receipt BEFORE checking Archived or entering W7
+      // so exact repeats succeed while Active or after re-archive, and mismatched repeats refuse 409.
+      const existingReceipt = await client.read(
+        core,
+        workspaceStorageOperations.ops.restoreReceiptRead,
+        {
+          caller: restoreCaller,
+          query: {
+            workspaceId: input.workspaceId,
+            backupId: input.backupId,
+            requestId: input.requestId,
+          },
+        }
+      );
+      if (existingReceipt.status === 'conflict') {
+        throw new OperationError(
+          'idempotency_key_conflict',
+          'The requestId was already used for different command input.',
+          409
+        );
+      }
+      if (existingReceipt.status === 'match') {
+        const verified = await verifySealedBundleAt(dataRoot, input.workspaceId, input.backupId);
+        return buildSnapshotReport({
+          command: 'restore',
+          disposition: 'restored',
+          manifest: verified.manifest,
+          manifestDigest: verified.manifestDigest,
+          currentRevision: existingReceipt.record.registryRevision,
+        });
+      }
+
       const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
         kind: 'registry',
         workspaceId: input.workspaceId,
@@ -666,24 +704,34 @@ export async function restoreWorkspaceBackupOffMain(
       // Verify the entire backup BEFORE entering W7 so damaged backups leave the Workspace untouched.
       const verified = await verifySealedBundleAt(dataRoot, input.workspaceId, input.backupId);
       const currentTarget = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
-      const client = getCoreStorageClient(dataRoot);
-      const core = coreTarget(dataRoot);
 
-      // Capture current live membership rows before replacing the generation (A-POL-35).
+      // review-n1-694f1fa66 A4: refuse restore when predecessor holds an active legal hold (RG-A3).
+      const holds = await client.read(
+        currentTarget,
+        workspaceStorageOperations.ops.deletionHoldCheck,
+        { workspaceId: input.workspaceId, caller: CORE_CALLER }
+      );
+      if (holds.holdRecordIds.length > 0) {
+        throw new OperationError(
+          'workspace_deletion_blocked',
+          'Workspace restore is blocked by active legal holds.',
+          409,
+          { details: { holdRecordIds: holds.holdRecordIds } }
+        );
+      }
+
+      // Capture current live membership and invitation authority before replacing generation (A-POL-26/35).
       const currentMembers = await client.read(
         currentTarget,
         workspaceStorageOperations.ops.memberRowsRead,
-        { workspaceId: input.workspaceId, caller: input.caller }
+        { workspaceId: input.workspaceId, caller: restoreCaller }
+      );
+      const currentInvitations = await client.read(
+        currentTarget,
+        workspaceStorageOperations.ops.invitationRowsRead,
+        { workspaceId: input.workspaceId, caller: restoreCaller }
       );
 
-      if (input.caller.kind !== 'user') {
-        throw new OperationError(
-          'deployment_admin_required',
-          'Current deployment administrator authority is required.',
-          403
-        );
-      }
-      const restoreCaller = input.caller;
       // Transition W7: Archived -> Restoring.
       const restoring = await client.write(
         core,
@@ -700,25 +748,59 @@ export async function restoreWorkspaceBackupOffMain(
       );
       const restoringRecord = restoring.value;
       const previousGeneration = restoringRecord.activeDbGeneration;
-      const nextGeneration = (previousGeneration ?? 0) + 1;
+      if (previousGeneration === null) {
+        throw new OperationError(
+          'recovery_required',
+          'Archived Workspace has no predecessor generation.',
+          500
+        );
+      }
+      const nextGeneration = previousGeneration + 1;
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
       const nextGenPath = workspaceGenerationPath(workspaceRoot, input.workspaceId, nextGeneration);
+      const stageRoot = restoreStageDirPath(workspaceRoot, nextGeneration);
+      const predecessorRoot = restorePredecessorDirPath(workspaceRoot, previousGeneration);
 
       try {
-        // Stage fresh generation off-Main with current live members & paused schedules.
-        await client.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
-          caller: CORE_CALLER,
-          task: {
-            kind: 'stage-restore',
-            sourcePortablePath: join(verified.bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
-            targetGenPath: nextGenPath,
-            workspaceId: input.workspaceId,
-            currentMembers,
-            pauseAutomations: true,
-          },
-        });
+        // Stage fresh generation off-Main with reconciled invitations/members, paused schedules,
+        // and interrupted captured Turns (A3, B1).
+        const stagedDb = await client.write(
+          core,
+          workspaceStorageOperations.ops.backupSnapshotWorkerStage,
+          {
+            caller: CORE_CALLER,
+            task: {
+              kind: 'stage-restore',
+              sourcePortablePath: join(verified.bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
+              targetGenPath: nextGenPath,
+              bundleDir: verified.bundleDir,
+              workspaceId: input.workspaceId,
+              currentMembers,
+              currentInvitations,
+              pauseAutomations: true,
+            },
+          }
+        );
 
-        // Hold existing Workspace + Light App DB handles before replacing portable files & publishing W1.
+        // review-n1-694f1fa66 A1: stage all portable files off to a sibling directory BEFORE
+        // touching live subdirectories so any staging error leaves the predecessor untouched.
+        await rm(stageRoot, { recursive: true, force: true });
+        await mkdir(stageRoot, { recursive: true });
+        for (const entry of verified.manifest.inventory) {
+          if (entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH) continue;
+          const srcFile = join(verified.bundleDir, entry.path);
+          const dstFile = join(stageRoot, entry.path);
+          await mkdir(dirname(dstFile), { recursive: true });
+          await copyFile(srcFile, dstFile);
+          if (isSqliteDatabasePath(entry.path)) {
+            await chmod(dstFile, 0o600);
+          }
+        }
+        syncCanonicalTree(stageRoot);
+
+        // Hold existing Workspace + Light App DB handles before swapping files & publishing W1.
+        // Announce `nextGeneration` ONLY via `selectNextGeneration` AFTER W1 commits so a failed
+        // restore never poisons the worker's selected generation floor (review-n1-694f1fa66 A1).
         const existingAppIds = await listLightAppIdsInWorkspace(workspaceRoot);
         const restoredAppIds = await listLightAppIdsInWorkspace(verified.bundleDir);
         const allAppIds = [...new Set([...existingAppIds, ...restoredAppIds])].sort(
@@ -729,41 +811,55 @@ export async function restoreWorkspaceBackupOffMain(
           dataRoot,
           input.workspaceId,
           allAppIds,
-          { closeAndCheckpoint: true, nextGeneration },
+          { closeAndCheckpoint: true, selectNextGeneration: () => nextGeneration },
           async () => {
-            // Replace portable subdirectories atomically from verified backup entries.
-            for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
-              const targetSubdir = join(workspaceRoot, subdir);
-              await rm(targetSubdir, { recursive: true, force: true });
-            }
-            for (const entry of verified.manifest.inventory) {
-              if (entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH) continue;
-              const srcFile = join(verified.bundleDir, entry.path);
-              const dstFile = join(workspaceRoot, entry.path);
-              await mkdir(dirname(dstFile), { recursive: true });
-              await copyFile(srcFile, dstFile);
-              if (isSqliteDatabasePath(entry.path)) {
-                await chmod(dstFile, 0o600);
+            await rm(predecessorRoot, { recursive: true, force: true });
+            await mkdir(predecessorRoot, { recursive: true });
+            try {
+              for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
+                const livePath = join(workspaceRoot, subdir);
+                if (existsSync(livePath)) {
+                  await rename(livePath, join(predecessorRoot, subdir));
+                }
               }
-            }
-            syncCanonicalTree(workspaceRoot);
+              for (const subdir of PORTABLE_WORKSPACE_SUBDIRS) {
+                const stagedPath = join(stageRoot, subdir);
+                if (existsSync(stagedPath)) {
+                  await rename(stagedPath, join(workspaceRoot, subdir));
+                }
+              }
+              syncCanonicalDirectory(workspaceRoot);
 
-            return client.write(core, workspaceStorageOperations.ops.restoreActivateCommit, {
-              caller: restoreCaller,
-              activate: {
-                dataRoot,
-                workspaceId: input.workspaceId,
-                backupId: input.backupId,
-                generation: nextGeneration,
-                expectedRegistryRevision: restoringRecord.registryRevision,
-                requestId: input.requestId,
-              },
-            });
+              return await client.write(
+                core,
+                workspaceStorageOperations.ops.restoreActivateCommit,
+                {
+                  caller: restoreCaller,
+                  activate: {
+                    dataRoot,
+                    workspaceId: input.workspaceId,
+                    backupId: input.backupId,
+                    generation: nextGeneration,
+                    expectedRegistryRevision: restoringRecord.registryRevision,
+                    requestId: input.requestId,
+                  },
+                }
+              );
+            } catch (swapOrCommitError) {
+              // Roll back all predecessor subdirectories inside the hold before any handle reopens.
+              await rollbackWorkspaceRestoreFilesIfPresent(
+                workspaceRoot,
+                previousGeneration,
+                nextGeneration
+              );
+              throw swapOrCommitError;
+            }
           }
         );
 
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-        if (previousGeneration !== null && previousGeneration !== nextGeneration) {
+        await cleanupWorkspaceRestoreStagingIfPresent(workspaceRoot);
+        if (previousGeneration !== nextGeneration) {
           removeUnpublishedWorkspaceGeneration(
             workspaceGenerationPath(workspaceRoot, input.workspaceId, previousGeneration)
           );
@@ -774,8 +870,14 @@ export async function restoreWorkspaceBackupOffMain(
           manifest: verified.manifest,
           manifestDigest: verified.manifestDigest,
           currentRevision: activated.value.registryRevision,
+          interruptedTurnIds: stagedDb.value.interruptedTurnIds,
         });
       } catch (error) {
+        await rollbackWorkspaceRestoreFilesIfPresent(
+          workspaceRoot,
+          previousGeneration,
+          nextGeneration
+        ).catch(() => undefined);
         // Abort back to Archived (W2) and remove only the unpublished candidate generation (A1).
         await client
           .write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -11,6 +12,7 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -19,7 +21,7 @@ import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { BootConfigError } from '../config/mode.js';
-import type { StorageReadTx, StorageWriteTx } from './control-store.js';
+import { controlStoreFor, type StorageReadTx, type StorageWriteTx } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
@@ -849,6 +851,23 @@ export interface RestoredWorkspaceMemberSeed {
   readonly updated_at: string;
 }
 
+/** Current live invitation row carried forward into a restored Workspace generation (A-POL-26/35). */
+export interface RestoredWorkspaceInvitationSeed {
+  readonly invitation_id: string;
+  readonly workspace_id: string;
+  readonly invitee_user_id: string | null;
+  readonly inviter_user_id: string;
+  readonly code_digest: string | null;
+  readonly status: 'pending' | 'accepted' | 'declined' | 'revoked';
+  readonly expires_at: string;
+  readonly accepted_at: string | null;
+  readonly declined_at: string | null;
+  readonly revoked_at: string | null;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 /**
  * Captures one SQLite database into a standalone DELETE-journal portable file using `VACUUM INTO`.
  * Runs off-Main inside the storage worker while the source database handle is held/checkpointed.
@@ -929,16 +948,19 @@ export function verifyPortableSqliteIntegrity(
 
 /**
  * Stages a brand-new unpublished Workspace generation from a verified portable backup DB:
- * applies live membership reconciliation (A-POL-35) and pauses active recurring schedules (A-STO-22)
- * in one atomic transaction off-Main before publishing the generation file.
+ * applies live invitation revocation and membership reconciliation (A-POL-26/35), pauses active
+ * recurring schedules (A-STO-22), and interrupts captured non-terminal Turns (A-STO-32) off-Main
+ * before publishing the generation file.
  */
 export function stageRestoredWorkspaceGeneration(input: {
   readonly sourcePortablePath: string;
   readonly targetGenPath: string;
   readonly workspaceId: string;
   readonly currentMembers: readonly RestoredWorkspaceMemberSeed[];
+  readonly currentInvitations: readonly RestoredWorkspaceInvitationSeed[];
   readonly pauseAutomations: boolean;
-}): void {
+  readonly afterStage?: ((tx: StorageWriteTx, nowIso: string) => readonly string[]) | undefined;
+}): { readonly interruptedTurnIds: readonly string[] } {
   mkdirSync(dirname(input.targetGenPath), { recursive: true });
   const unfinished = `${input.targetGenPath}.creating`;
   for (const file of [
@@ -954,13 +976,94 @@ export function stageRestoredWorkspaceGeneration(input: {
   copyFileSync(input.sourcePortablePath, unfinished);
   chmodSync(unfinished, 0o600);
   const sqlite = new Database(unfinished, { fileMustExist: true });
+  let interruptedTurnIds: readonly string[] = [];
+  const nowIso = new Date().toISOString();
   try {
     configureOwnedSqlite(sqlite);
     assertSupportedNativeLedger(sqlite, 'workspace');
     sqlite
       .transaction(() => {
+        // Carry current live invitation revocations and decisions forward (A-POL-26/35).
+        const currentInvById = new Map(
+          input.currentInvitations.map((inv) => [inv.invitation_id, inv])
+        );
+        const existingInvs = sqlite
+          .prepare(
+            `SELECT invitation_id, status, revision
+             FROM workspace_invitations
+             WHERE workspace_id = ?`
+          )
+          .all(input.workspaceId) as Array<{
+          readonly invitation_id: string;
+          readonly status: string;
+          readonly revision: number;
+        }>;
+        const revokeMissingInv = sqlite.prepare(
+          `UPDATE workspace_invitations
+           SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+           WHERE workspace_id = ? AND invitation_id = ? AND status = 'pending'`
+        );
+        const reconcileExistingInv = sqlite.prepare(
+          `UPDATE workspace_invitations
+           SET invitee_user_id = ?,
+               status = ?,
+               expires_at = ?,
+               accepted_at = ?,
+               declined_at = ?,
+               revoked_at = ?,
+               revision = ?,
+               updated_at = ?
+           WHERE workspace_id = ? AND invitation_id = ?`
+        );
+        for (const existing of existingInvs) {
+          const current = currentInvById.get(existing.invitation_id);
+          if (!current) {
+            if (existing.status === 'pending') {
+              revokeMissingInv.run(nowIso, nowIso, input.workspaceId, existing.invitation_id);
+            }
+            continue;
+          }
+          if (current.status !== existing.status || current.revision > existing.revision) {
+            reconcileExistingInv.run(
+              current.invitee_user_id,
+              current.status,
+              current.expires_at,
+              current.accepted_at,
+              current.declined_at,
+              current.revoked_at,
+              Math.max(current.revision, existing.revision),
+              current.updated_at,
+              input.workspaceId,
+              existing.invitation_id
+            );
+          }
+        }
+        const insertMissingInv = sqlite.prepare(
+          `INSERT OR IGNORE INTO workspace_invitations (
+             invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
+             status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const current of input.currentInvitations) {
+          if (current.status === 'pending') continue;
+          insertMissingInv.run(
+            current.invitation_id,
+            current.workspace_id,
+            current.invitee_user_id,
+            current.inviter_user_id,
+            current.code_digest,
+            current.status,
+            current.expires_at,
+            current.accepted_at,
+            current.declined_at,
+            current.revoked_at,
+            current.revision,
+            current.created_at,
+            current.updated_at
+          );
+        }
+
         // Carry current live membership forward without deleting tombstones (A-POL-35, workspace_member_tombstone_delete_guard).
-        const nowIso = new Date().toISOString();
         const currentByUser = new Map(
           input.currentMembers.map((member) => [member.user_id, member])
         );
@@ -1033,6 +1136,10 @@ export function stageRestoredWorkspaceGeneration(input: {
         }
       })
       .immediate();
+    if (input.afterStage) {
+      const store = controlStoreFor(sqlite);
+      interruptedTurnIds = store.write((tx) => input.afterStage!(tx, nowIso));
+    }
     sqlite.pragma('wal_checkpoint(TRUNCATE)');
     if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
       throw new Error('Staged restored Workspace generation failed integrity check.');
@@ -1055,6 +1162,139 @@ export function stageRestoredWorkspaceGeneration(input: {
   syncPathFs(unfinished);
   renameSync(unfinished, input.targetGenPath);
   syncPathFs(dirname(input.targetGenPath));
+  return { interruptedTurnIds };
+}
+
+/**
+ * Reads `app_metadata.schema_digest` for each captured Light App database inside a short-lived
+ * read-only child process so serving `backup.create` and `backup.verify` run zero SQLite statements
+ * on the NanoCore Main loop (A-STO-10).
+ */
+export async function inspectLightAppSchemaDigestsOffMain(
+  root: string,
+  appPaths: readonly string[]
+): Promise<Array<{ readonly appPath: string; readonly schemaDigest: string | null }>> {
+  if (appPaths.length === 0) return [];
+  const payload = JSON.stringify({
+    nativeModule: createRequire(import.meta.url).resolve('better-sqlite3'),
+    entries: appPaths.map((appPath) => ({
+      appPath,
+      dbPath: join(root, appPath, LIGHT_APP_DB_BASENAME),
+    })),
+  });
+  return new Promise((resolvePromise, rejectPromise) => {
+    const chunks: Buffer[] = [];
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=commonjs',
+        '-e',
+        `const { readFileSync } = require('node:fs');
+const { nativeModule, entries } = JSON.parse(readFileSync(0, 'utf8'));
+const Database = require(nativeModule);
+const results = [];
+for (const { appPath, dbPath } of entries) {
+  const sqlite = new Database(dbPath, { fileMustExist: true, readonly: true });
+  try {
+    sqlite.pragma('query_only = ON');
+    const row = sqlite.prepare('SELECT schema_digest AS schemaDigest FROM app_metadata LIMIT 1').get();
+    results.push({ appPath, schemaDigest: row && typeof row.schemaDigest === 'string' ? row.schemaDigest : null });
+  } finally {
+    sqlite.close();
+  }
+}
+process.stdout.write(JSON.stringify(results));`,
+      ],
+      {
+        env: { LANG: 'C', LC_ALL: 'C', TZ: 'UTC' },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }
+    );
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.once('error', () => rejectPromise(new Error('Light App definition inspection failed.')));
+    child.once('close', (code, signal) => {
+      if (signal || code !== 0) {
+        rejectPromise(new Error('Light App definition inspection failed.'));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Array<{
+          readonly appPath: string;
+          readonly schemaDigest: string | null;
+        }>;
+        resolvePromise(parsed);
+      } catch {
+        rejectPromise(new Error('Light App definition inspection returned invalid JSON.'));
+      }
+    });
+    child.stdin.end(payload);
+  });
+}
+
+/**
+ * Runs one strictly read-only (`query_only = ON`) inspection against a closed SQLite file inside
+ * the single-threaded storage worker and closes the handle immediately in `finally`.
+ */
+export function withReadOnlySqliteInWorker<T>(
+  sqlitePath: string,
+  fn: (sqlite: Database.Database) => T
+): T {
+  if (!existsSync(sqlitePath) || statSync(sqlitePath).size === 0) {
+    throw new Error('SQLite file is missing or empty.');
+  }
+  const sqlite = new Database(sqlitePath, { fileMustExist: true, readonly: true, timeout: 5 });
+  try {
+    sqlite.pragma('query_only = ON');
+    return fn(sqlite);
+  } finally {
+    sqlite.close();
+  }
+}
+
+/**
+ * Reads all active legal-hold record IDs (`evidence_bundles` + `workspace_quarantine_records`)
+ * from a specific Workspace generation DB strictly read-only inside the storage worker (RG-A3).
+ */
+export function readWorkspaceLegalHoldIdsInGenerationReadOnly(
+  generationDbPath: string,
+  workspaceId: string
+): string[] {
+  return withReadOnlySqliteInWorker(generationDbPath, (sqlite) => {
+    const evidenceIds = (
+      sqlite
+        .prepare(
+          `SELECT evidence_bundle_id
+           FROM evidence_bundles
+           WHERE workspace_id = ? AND retention_class = 'legal-hold'
+           ORDER BY evidence_bundle_id`
+        )
+        .all(workspaceId) as Array<{ readonly evidence_bundle_id: string }>
+    ).map((row) => row.evidence_bundle_id);
+    const hasQuarantine =
+      sqlite
+        .prepare(
+          `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_quarantine_records'`
+        )
+        .get() !== undefined;
+    const quarantineIds: string[] = [];
+    if (hasQuarantine) {
+      const qRows = sqlite
+        .prepare(
+          `SELECT quarantine_record_id AS id, payload_json AS payloadJson
+           FROM workspace_quarantine_records
+           WHERE workspace_id = ?
+           ORDER BY quarantine_record_id`
+        )
+        .all(workspaceId) as Array<{ readonly id: string; readonly payloadJson: string }>;
+      for (const row of qRows) {
+        const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
+        if (parsed.retentionClass === 'legal-hold') {
+          quarantineIds.push(row.id);
+        }
+      }
+    }
+    return [...new Set([...evidenceIds, ...quarantineIds])].sort();
+  });
 }
 
 /**

@@ -20,21 +20,23 @@ import {
 } from '@openkit/storage';
 import { z } from 'zod';
 import { auditEventFromRow, type PreparedAuditEvent, prepareAuditEvent } from './audit-events.js';
-import {
-  listWorkspaceDeletionInvitationClosureRows,
-  listWorkspaceDeletionMembershipClosureRows,
-} from './auth/identity-port.js';
-import { listWorkspaceUsageRecords } from './capability/usage-ledger.js';
-import { listStoredWorkspaceEvidenceBundles } from './evidence-bundles.js';
-import { listExportableWorkspacePermissionDecisions } from './policy/permission-decisions.js';
+import { readPermissionDecisionRowV1 } from './policy/retained-records-v1.js';
+import type { StorageReadTx } from './storage/control-store.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
+import {
+  type EvidenceBundleRow,
+  evidenceBundleFromRow,
+} from './storage/evidence-bundle-records.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import {
   exportRecurringPortableHistory,
   readRecurringPortableHistory,
 } from './storage/recurring-portable-history.js';
-import { assertSafeWorkspacePathSegment } from './storage/workspace-file-records.js';
-import { listExportableWorkspaceVaultUseRecords } from './vault/vault-use-records.js';
+import {
+  mapVaultUseRow,
+  type VaultUseRow,
+  vaultUseSelectSql,
+} from './storage/vault-native-codecs.js';
 
 const DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const RECURRING_HISTORY_FEATURE = 'workspace.recurring-history.v1';
@@ -203,6 +205,130 @@ export function prepareWorkspaceDeletionTerminalAudit(input: {
   });
 }
 
+function assertSafeWorkspacePathSegment(value: string, label: string): void {
+  if (
+    value.length === 0 ||
+    value === '.' ||
+    value === '..' ||
+    value.includes('/') ||
+    value.includes('\\') ||
+    value.includes('\0')
+  ) {
+    throw new Error(`${label} must be a single safe path segment.`);
+  }
+}
+
+function readClosureWorkspaceRecords(workspaceSqlite: WorkspaceDb['sqlite'], workspaceId: string) {
+  const storedEvidence = (
+    workspaceSqlite
+      .prepare(
+        `SELECT
+          schema_version,
+          evidence_bundle_id,
+          workspace_id,
+          thread_id,
+          goal_id,
+          turn_id,
+          launch_id,
+          backend_type,
+          source_kind,
+          summary,
+          raw_evidence_refs_json,
+          redacted_evidence_refs_json,
+          content_digests_json,
+          retention_class,
+          sensitivity_class,
+          import_status,
+          required_features_json,
+          created_at
+        FROM evidence_bundles
+        WHERE workspace_id = ?
+        ORDER BY created_at, evidence_bundle_id`
+      )
+      .all(workspaceId) as EvidenceBundleRow[]
+  ).map((row) => evidenceBundleFromRow(row));
+  const usageRows = workspaceSqlite
+    .prepare('SELECT category, unit, quantity FROM usage_records WHERE workspace_id = ?')
+    .all(workspaceId) as Array<{
+    readonly category: string;
+    readonly unit: string;
+    readonly quantity: number;
+  }>;
+  const memberRows = workspaceSqlite
+    .prepare(
+      `SELECT workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+       FROM workspace_members
+       WHERE workspace_id = ?
+       ORDER BY user_id ASC`
+    )
+    .all(workspaceId);
+  const invitationRows = workspaceSqlite
+    .prepare(
+      `SELECT invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
+              status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+       FROM workspace_invitations
+       WHERE workspace_id = ?
+       ORDER BY invitation_id ASC`
+    )
+    .all(workspaceId);
+  const permissionDecisions = (
+    workspaceSqlite
+      .prepare(
+        `SELECT
+          decision_id,
+          schema_version,
+          owner_scope,
+          workspace_id,
+          policy_engine_version,
+          policy_snapshot_id,
+          subject_summary_json,
+          action,
+          resource_summary_json,
+          context_summary_json,
+          result,
+          reason_code,
+          enforcement_point,
+          mediation_json,
+          required_approval_kind,
+          approval_id,
+          audit_event_id,
+          created_at
+        FROM permission_decisions
+        WHERE owner_scope = 'workspace' AND workspace_id = ?
+        ORDER BY created_at ASC, decision_id ASC`
+      )
+      .all(workspaceId) as Parameters<typeof readPermissionDecisionRowV1>[0][]
+  ).map((row) => {
+    const decision = readPermissionDecisionRowV1(row);
+    if (decision.ownerScope !== 'workspace' || !decision.workspaceId) {
+      throw new Error('Exported permission decision row must be workspace-scoped.');
+    }
+    return { ...decision, ownerScope: 'workspace' as const, workspaceId: decision.workspaceId };
+  });
+  const vaultUseRecords = (
+    workspaceSqlite
+      .prepare(
+        `${vaultUseSelectSql()} WHERE owner_scope = 'workspace' AND workspace_id = ? ORDER BY used_at ASC, use_id ASC`
+      )
+      .all(workspaceId) as VaultUseRow[]
+  ).map(mapVaultUseRow);
+  const workspaceAuditEvents = workspaceSqlite
+    .prepare(
+      'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id'
+    )
+    .all(workspaceId)
+    .map(auditEventFromRow);
+  return {
+    storedEvidence,
+    usageAggregates: aggregateUsageRows(usageRows),
+    memberRows,
+    invitationRows,
+    permissionDecisions,
+    vaultUseRecords,
+    workspaceAuditEvents,
+  };
+}
+
 /** Creates, seals, and verifies one immutable Workspace deletion closure. */
 export function createWorkspaceDeletionClosure(input: {
   coreDb: CoreDb;
@@ -217,6 +343,49 @@ export function createWorkspaceDeletionClosure(input: {
   recoveryBackupId: string;
   recoveryBackupManifestDigest: string;
 }): VerifiedWorkspaceDeletionClosure {
+  const workspaceDb = input.repositoryWorkspaceDb(input.workspaceId);
+  const coreTx: StorageReadTx = {
+    get: <TRow = unknown>(sql: string, ...params: unknown[]) =>
+      input.coreDb.sqlite.prepare(sql).get(...params) as TRow | undefined,
+    all: <TRow = unknown>(sql: string, ...params: unknown[]) =>
+      input.coreDb.sqlite.prepare(sql).all(...params) as TRow[],
+  };
+  try {
+    return createWorkspaceDeletionClosureOffMain({
+      coreTx,
+      workspaceSqlite: workspaceDb.sqlite,
+      dataRoot: input.dataRoot,
+      workspaceId: input.workspaceId,
+      requestId: input.requestId,
+      originalOwnerUserId: input.originalOwnerUserId,
+      sourceRegistryRevision: input.sourceRegistryRevision,
+      closureId: input.closureId,
+      cutoffTimestamp: input.cutoffTimestamp,
+      recoveryBackupId: input.recoveryBackupId,
+      recoveryBackupManifestDigest: input.recoveryBackupManifestDigest,
+    });
+  } finally {
+    workspaceDb.sqlite.close();
+  }
+}
+
+/**
+ * Creates, seals, and verifies one immutable Workspace deletion closure off-Main inside the
+ * storage worker using Core's read transaction and a strictly read-only Workspace generation handle.
+ */
+export function createWorkspaceDeletionClosureOffMain(input: {
+  readonly coreTx: StorageReadTx;
+  readonly workspaceSqlite: WorkspaceDb['sqlite'];
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly requestId: string;
+  readonly originalOwnerUserId: string;
+  readonly sourceRegistryRevision: number;
+  readonly closureId: string;
+  readonly cutoffTimestamp: string;
+  readonly recoveryBackupId: string;
+  readonly recoveryBackupManifestDigest: string;
+}): VerifiedWorkspaceDeletionClosure {
   const closureRoot = workspaceDeletionClosureRoot(
     input.dataRoot,
     input.workspaceId,
@@ -224,7 +393,6 @@ export function createWorkspaceDeletionClosure(input: {
   );
   const workspaceRoot = join(input.dataRoot, 'workspaces', input.workspaceId);
   const recordsRoot = join(closureRoot, 'records');
-  const workspaceDb = input.repositoryWorkspaceDb(input.workspaceId);
 
   try {
     createPrivateRetainedTreeRoot(
@@ -234,51 +402,37 @@ export function createWorkspaceDeletionClosure(input: {
       closureRoot
     );
     mkdirPrivate(recordsRoot);
-    const storedEvidence = listStoredWorkspaceEvidenceBundles(workspaceDb, input.workspaceId);
-    const usageAggregates = aggregateUsage(
-      listWorkspaceUsageRecords(workspaceDb, input.workspaceId)
-    );
+    const {
+      storedEvidence,
+      usageAggregates,
+      memberRows,
+      invitationRows,
+      permissionDecisions,
+      vaultUseRecords,
+      workspaceAuditEvents,
+    } = readClosureWorkspaceRecords(input.workspaceSqlite, input.workspaceId);
     const records = new Map<string, readonly unknown[]>([
       [
         'records/core-workspace-registry.jsonl',
-        input.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_registry WHERE workspace_id = ? ORDER BY workspace_id')
-          .all(input.workspaceId),
+        input.coreTx.all(
+          'SELECT * FROM workspace_registry WHERE workspace_id = ? ORDER BY workspace_id',
+          input.workspaceId
+        ),
       ],
-      [
-        'records/core-workspace-memberships.jsonl',
-        listWorkspaceDeletionMembershipClosureRows(workspaceDb, input.workspaceId),
-      ],
-      [
-        'records/core-workspace-invitations.jsonl',
-        listWorkspaceDeletionInvitationClosureRows(workspaceDb, input.workspaceId),
-      ],
+      ['records/core-workspace-memberships.jsonl', memberRows],
+      ['records/core-workspace-invitations.jsonl', invitationRows],
       [
         'records/core-audit-events.jsonl',
-        input.coreDb.sqlite
-          .prepare(
-            'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id'
+        input.coreTx
+          .all(
+            'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id',
+            input.workspaceId
           )
-          .all(input.workspaceId)
           .map(auditEventFromRow),
       ],
-      [
-        'records/workspace-audit-events.jsonl',
-        workspaceDb.sqlite
-          .prepare(
-            'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id'
-          )
-          .all(input.workspaceId)
-          .map(auditEventFromRow),
-      ],
-      [
-        'records/permission-decisions.jsonl',
-        listExportableWorkspacePermissionDecisions(workspaceDb, input.workspaceId),
-      ],
-      [
-        'records/vault-use.jsonl',
-        listExportableWorkspaceVaultUseRecords(workspaceDb, input.workspaceId),
-      ],
+      ['records/workspace-audit-events.jsonl', workspaceAuditEvents],
+      ['records/permission-decisions.jsonl', permissionDecisions],
+      ['records/vault-use.jsonl', vaultUseRecords],
       ['records/usage-aggregates.jsonl', usageAggregates],
       ['records/evidence-manifests.jsonl', storedEvidence],
     ]);
@@ -295,7 +449,7 @@ export function createWorkspaceDeletionClosure(input: {
       );
     }
     const recurringHistory = JSON.stringify(
-      exportRecurringPortableHistory(workspaceDb.sqlite, input.workspaceId)
+      exportRecurringPortableHistory(input.workspaceSqlite, input.workspaceId)
     );
     writePrivateText(join(closureRoot, RECURRING_HISTORY_PATH), `${recurringHistory.trimEnd()}\n`);
     const contentInventory = listRegularFiles(closureRoot)
@@ -345,8 +499,6 @@ export function createWorkspaceDeletionClosure(input: {
   } catch (error) {
     rmSync(closureRoot, { force: true, recursive: true });
     throw error;
-  } finally {
-    workspaceDb.sqlite.close();
   }
 }
 
@@ -433,7 +585,13 @@ function workspaceDeletionClosureRoot(
   return join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId, closureId);
 }
 
-function aggregateUsage(records: ReturnType<typeof listWorkspaceUsageRecords>): unknown[] {
+function aggregateUsageRows(
+  records: readonly {
+    readonly category: string;
+    readonly unit: string;
+    readonly quantity: number;
+  }[]
+): unknown[] {
   const aggregates = new Map<string, { category: string; unit: string; quantity: number }>();
   for (const record of records) {
     const key = `${record.category}\u0000${record.unit}`;

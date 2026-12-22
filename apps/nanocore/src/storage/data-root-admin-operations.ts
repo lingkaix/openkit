@@ -17,7 +17,7 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
   type VerifiedDataRootBackupManifest,
-  verifyDataRootBackupManifest,
+  verifyDataRootBackupManifestAsync,
   writeHotDataRootBackup,
 } from './data-root-backup.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
@@ -195,7 +195,7 @@ export function createDataRootAdminOperationImplementations(
       }
     },
 
-    'backup.verify': (input) => {
+    'backup.verify': async (input) => {
       if (!dataRoot) {
         return failure(
           'Data-root backup verification is unavailable.',
@@ -205,7 +205,7 @@ export function createDataRootAdminOperationImplementations(
       }
 
       try {
-        const verified = verifyDataRootBackupManifest({
+        const verified = await verifyDataRootBackupManifestAsync({
           backupRoot: dataRootBackupRoot(dataRoot, input.backupId),
         });
 
