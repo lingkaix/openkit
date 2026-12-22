@@ -10,6 +10,7 @@ import { readableCountOperations } from '../runtime/readable-counts.js';
 import { threadCommandOperations } from '../runtime/thread-command-operations.js';
 import { threadReceiptOperations } from '../runtime/thread-read-receipts.js';
 import { threadTimelineOperations } from '../runtime/thread-timeline-read.js';
+import { turnObservationOperations } from '../runtime/turn-observations.js';
 import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
 
 /** Storage operation bundles that History registers in the storage worker. */
@@ -26,4 +27,5 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   threadCommandOperations,
   threadReceiptOperations,
   threadTimelineOperations,
+  turnObservationOperations,
 ];

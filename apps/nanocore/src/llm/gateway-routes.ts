@@ -24,7 +24,7 @@ import type { AuthVariables } from '../auth/middleware.js';
 import { type AuthorityDataRoot, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
-  readTurnObservationInfoOffMain,
+  readTurnReasoningEffortOffMain,
   writeCapabilityCallCacheOffMain,
 } from '../capability/gateway-storage.js';
 import {
@@ -75,7 +75,6 @@ import {
 } from '../runtime/worker-raw-output.js';
 import { createWorkerRuntimeOriginRef } from '../runtime/worker-runtime-provenance.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { ObservationCollectionStoppedError } from '../storage/work-observation-collection.js';
 import {
   executeGatewayPlan,
   type GatewayAttemptContext,
@@ -192,8 +191,6 @@ interface DurableLlmGatewayCall extends GatewayCallLedgerBinding {
   rawOutputFailureCode?: 'worker_raw_output_exhausted' | 'worker_raw_output_unavailable';
   /** Releases process-local inference cancellation ownership after the durable call settles. */
   onFinished?: () => void;
-  onCollectionStop?: ModelCaptureContext['onCollectionStop'];
-  observationStop?: ObservationCollectionStoppedError;
   /** Seals exact native observation before terminal status becomes visible. */
   beforeFinished?: (
     status: 'succeeded' | 'failed' | 'denied' | 'aborted' | 'timed-out'
@@ -338,14 +335,13 @@ function captureForCall(
   const lineage = call?.call.context;
   if (!call || !lineage?.threadId || !lineage.turnId) return undefined;
   return {
-    workspaceDb: call.workspaceDb,
+    owner: call.workspaceDb,
     threadId: lineage.threadId,
     turnId: lineage.turnId,
     corr,
     attempt,
     capabilityCallId: call.call.id,
     runtimeOriginRef: lineage.runtimeOriginRef ?? null,
-    ...(call.onCollectionStop ? { onCollectionStop: call.onCollectionStop } : {}),
   };
 }
 
@@ -357,12 +353,12 @@ async function recordedEffortForCall(
   if (!call || call.workspaceDb.scope !== 'workspace' || !lineage?.threadId || !lineage.turnId) {
     return undefined;
   }
-  const info = await readTurnObservationInfoOffMain(call.workspaceDb.dataRoot, {
+  const info = await readTurnReasoningEffortOffMain(call.workspaceDb.dataRoot, {
     workspaceId: call.workspaceDb.workspaceId,
     threadId: lineage.threadId,
     turnId: lineage.turnId,
   });
-  return info.reasoningEffort ?? undefined;
+  return info ?? undefined;
 }
 
 /** Replaces only the endpoint's effort control, preserving other admitted reasoning fields and omission. */
@@ -1310,8 +1306,6 @@ function isWorkerInferenceStorageRefusal(error: unknown): error is WorkerControl
  * @returns Sanitized worker-facing response.
  */
 function asWorkerInferenceError(error: unknown): Response {
-  if (error instanceof ObservationCollectionStoppedError)
-    return asWorkerInferenceError(new WorkerInferenceRouteError(error.code, error.message, 409));
   if (
     error instanceof WorkerRawOutputBudgetExceededError ||
     error instanceof WorkerRawOutputAuthorityError
@@ -1672,8 +1666,7 @@ function normalizeGatewayTerminalStream(
             ])
           : await pendingRead;
         if (result && !result.done) await options.durableCall?.assertAuthority?.();
-      } catch (caught) {
-        const error = options.durableCall?.observationStop ?? caught;
+      } catch (error) {
         if (terminal) {
           return;
         }
@@ -1891,8 +1884,6 @@ function createGatewayTerminalErrorSse(
 export function projectGatewayFailure(error: unknown, fallbackCode: string) {
   if (isWorkerInferenceStorageRefusal(error))
     return { type: 'service_unavailable', code: error.code };
-  if (error instanceof ObservationCollectionStoppedError)
-    return { type: 'invalid_request_error', code: error.code };
   if (error instanceof LogicalModelRoutesExhaustedError)
     return { type: error.type, code: error.code };
   const failure = (error as { failure?: PiAiFailure } | null)?.failure;
@@ -1999,7 +1990,6 @@ export function registerWorkerInferenceRoutes({
   resolveGatewayProvider,
   runtimeConfig,
   workerControlGateway,
-  onObservationStop,
   onRawOutputStop,
 }: {
   /** Hono application receiving the internal routes. */
@@ -2028,13 +2018,6 @@ export function registerWorkerInferenceRoutes({
   readonly workerControlGateway: WorkerControlGateway;
   readonly exposureAvailable?: () => boolean;
   /** Existing native stop owner; missing coverage blocks Worker inference before Provider access. */
-  readonly onObservationStop?: (lineage: {
-    workspaceId: string;
-    threadId: string;
-    turnId: string;
-    launchId: string;
-    packageSnapshotId: string;
-  }) => Promise<void>;
   readonly onRawOutputStop?: (
     scope: { workspaceId: string; threadId: string; turnId: string },
     reason: 'budget_exhausted' | 'error'
@@ -2055,7 +2038,7 @@ export function registerWorkerInferenceRoutes({
         string,
         {
           controller: AbortController;
-          call: Pick<DurableLlmGatewayCall, 'rawOutputFailureCode' | 'observationStop'>;
+          call: Pick<DurableLlmGatewayCall, 'rawOutputFailureCode'>;
           cover?: (force?: boolean) => Promise<void>;
         }
       >;
@@ -2197,7 +2180,7 @@ export function registerWorkerInferenceRoutes({
       activeRawCalls.set(rawKey, rawGroup);
       const rawController = new AbortController();
       const callId = allocateEntityId('cap');
-      const rawCall: Pick<DurableLlmGatewayCall, 'rawOutputFailureCode' | 'observationStop'> = {};
+      const rawCall: Pick<DurableLlmGatewayCall, 'rawOutputFailureCode'> = {};
       // Native publication can be visible before its ACK resumes this request.
       rawGroup.calls.set(callId, { controller: rawController, call: rawCall });
       let durableCall: Awaited<ReturnType<typeof startWorkerInferenceCall>>;
@@ -2221,38 +2204,7 @@ export function registerWorkerInferenceRoutes({
         if (!rawGroup.calls.size) activeRawCalls.delete(rawKey);
         throw error;
       }
-      let collectionFailure: ObservationCollectionStoppedError | undefined;
-      durableCall.onCollectionStop = (error) => {
-        if (collectionFailure) return;
-        collectionFailure = error;
-        for (const entry of rawGroup.calls.values()) {
-          if (entry.controller.signal.aborted) continue;
-          entry.call.observationStop = error;
-          entry.controller.abort(error);
-        }
-        if (error.truncation)
-          void onObservationStop?.({
-            workspaceId: scope.workspaceId,
-            threadId: scope.threadId,
-            turnId: scope.turnId,
-            launchId: scope.launchId,
-            packageSnapshotId: environmentPackage.snapshotId,
-          }).catch(() => undefined);
-      };
-      const requireObservationAdmission = async () => {
-        const { observationCutoff: cutoff } = await readTurnObservationInfoOffMain(
-          durableCall.workspaceDb.dataRoot,
-          scope
-        );
-        if (!cutoff) return;
-        const error = new ObservationCollectionStoppedError('closed', cutoff);
-        durableCall.onCollectionStop?.(error);
-        throw error;
-      };
-      durableCall.assertAuthority = async () => {
-        await requireObservationAdmission();
-        await assertAuthority();
-      };
+      durableCall.assertAuthority = assertAuthority;
       const rawSignal = AbortSignal.any([c.req.raw.signal, rawController.signal]);
       durableCall.onFinished = () => {
         rawGroup.calls.delete(durableCall.call.id);
@@ -2585,7 +2537,6 @@ export function registerWorkerInferenceRoutes({
               rawObservers.push(rawObserver);
               durableCall.assertAuthority = async () => {
                 await execution.assertAuthority?.();
-                await requireObservationAdmission();
                 await assertAuthority(rawSignal);
               };
               const dispatchContext: LLMGatewayDispatchContext = {
@@ -2826,17 +2777,12 @@ export function registerWorkerInferenceRoutes({
       } catch (error) {
         // The native stop signal can wrap the private authority failure as cancellation.
         // Preserve its durable cause instead of reporting a caller disconnect.
-        const cutoffFailure =
-          rawController.signal.reason instanceof ObservationCollectionStoppedError
-            ? rawController.signal.reason
-            : undefined;
         const failure =
-          cutoffFailure ??
-          (!isWorkerInferenceStorageRefusal(error) && durableCall.rawOutputFailureCode
+          !isWorkerInferenceStorageRefusal(error) && durableCall.rawOutputFailureCode
             ? durableCall.rawOutputFailureCode === 'worker_raw_output_exhausted'
               ? new WorkerRawOutputBudgetExceededError()
               : new WorkerRawOutputAuthorityError()
-            : error);
+            : error;
         if (!isGatewayCancellation(failure, c.req.raw.signal)) reportFailure(failure);
         const cancelled = await finishDurableLlmGatewayFailure(
           durableCall,
@@ -2857,7 +2803,6 @@ export function registerWorkerInferenceRoutes({
           (failure as { failure?: PiAiFailure } | null)?.failure ?? observedFailure;
         // Unavailable supply can end admitted compaction before a Provider attempt starts.
         if (
-          !cutoffFailure &&
           !durableCall.rawOutputFailureCode &&
           !isWorkerInferenceStorageRefusal(failure) &&
           runtimeHint?.requestKind === 'compaction' &&

@@ -18,12 +18,7 @@ import {
   LogicalModelRoutesExhaustedError,
 } from '../llm/gateway-execution.js';
 import { dispatchLogicalModel, projectGatewayFailure } from '../llm/gateway-routes.js';
-import {
-  openServerGatewayCall,
-  type ServerGatewayCallLedger,
-  serverWorkUnavailable,
-  withServerWorkProducer,
-} from '../llm/gateway-server-work.js';
+import { openServerGatewayCall, type ServerGatewayCallLedger } from '../llm/gateway-server-work.js';
 import { recordInternalLlmGatewayUsage } from '../llm/gateway-usage.js';
 import {
   type LogicalModelSupply,
@@ -41,7 +36,6 @@ import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
-import { ObservationCollectionStoppedError } from '../storage/work-observations.js';
 import type {
   AgentAssistantMessage,
   AgentMessage,
@@ -107,12 +101,9 @@ export function createInternalAgentGatewayProvider(
   options: InternalAgentGatewayProviderOptions
 ): InternalAgentProviderCall {
   let executionStarted = false;
-  const execute: InternalAgentProviderCall = async (request) => {
+  return async (request) => {
     if (!executionStarted) options.assertExecutionAvailable?.();
-    if (!options.capture) throw new ModelCaptureError();
-    const captureDb = options.capture.workspaceDb;
-    const serverCapture = options.capture.serverWork;
-    if (captureDb.scope === 'core' && !serverCapture) throw serverWorkUnavailable();
+    const { owner: workspaceDb } = options.capture;
     if (request.model.logicalModelId !== options.logicalModel.id) {
       throw new Error('Internal Agent logical model changed after admission.');
     }
@@ -126,25 +117,11 @@ export function createInternalAgentGatewayProvider(
     };
     // The database and attribution must have the same admitted immutable owner.
     if (
-      captureDb.scope === 'core'
+      workspaceDb.scope === 'core'
         ? !context || !('owner' in context)
-        : context && ('owner' in context || context.workspaceId !== captureDb.workspaceId)
+        : context && ('owner' in context || context.workspaceId !== workspaceDb.workspaceId)
     )
       throw new ModelCaptureError();
-    const workspaceDb = captureDb;
-    const captureStop = new AbortController();
-    const onCollectionStop = (error: ObservationCollectionStoppedError) => {
-      if (captureStop.signal.aborted) return;
-      captureStop.abort(error);
-      options.capture.onCollectionStop?.(error);
-    };
-    const requireObservationAdmission = async () => {
-      const cutoff = workspaceDb.scope === 'core' ? await serverCapture!.readCutoff() : undefined;
-      if (!cutoff) return;
-      const error = new ObservationCollectionStoppedError('closed', cutoff);
-      onCollectionStop(error);
-      throw error;
-    };
     let call: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> | undefined;
     let serverWorkCall: ServerGatewayCallLedger | undefined;
     const serverLedger = () => (serverWorkCall ? { serverWorkCall } : {});
@@ -154,14 +131,12 @@ export function createInternalAgentGatewayProvider(
     let observedTransportCause: ReturnType<typeof internalGatewayTransportCause>;
     let dispatchCorrelation: { corr: string; attempt: number } | undefined;
     try {
-      await requireObservationAdmission();
       request.signal.throwIfAborted();
       if (workspaceDb.scope === 'core' && !executionStarted) options.assertExecutionAvailable?.();
-      if (workspaceDb.scope === 'core' && serverCapture && context && 'owner' in context) {
-        serverWorkCall = await openServerGatewayCall(serverCapture.binding, {
+      if (workspaceDb.scope === 'core' && context && 'owner' in context) {
+        serverWorkCall = await openServerGatewayCall(workspaceDb, {
           context: { ...context, ...lineage, requestId: context.requestId ?? randomUUID() },
           logicalModelId: options.logicalModel.id,
-          credentialRef: serverCapture.admission.target.credentialRef,
           ...(options.auditLineage ? { auditLineage: options.auditLineage } : {}),
           ...(options.assertExecutionAvailable
             ? { assertAuthority: options.assertExecutionAvailable }
@@ -192,7 +167,7 @@ export function createInternalAgentGatewayProvider(
               },
             }),
         ...(options.logicalModel.contract ? { pinnedLimits: options.logicalModel.contract } : {}),
-        signal: AbortSignal.any([request.signal, captureStop.signal]),
+        signal: request.signal,
         ...(options.singleAttempt ? { singleAttempt: true } : {}),
         onAttemptStart: (correlation) => {
           // Resolution can fail before the producer runs; evidence belongs to this member only.
@@ -264,7 +239,6 @@ export function createInternalAgentGatewayProvider(
                 openkitGatewayDispatch: 'internal_agent',
                 capture: {
                   ...options.capture,
-                  onCollectionStop,
                   ...(call ? { capabilityCallId: call.id } : {}),
                   corr,
                   attempt,
@@ -298,7 +272,6 @@ export function createInternalAgentGatewayProvider(
                         final.codexTurnState
                       );
                       await execution.assertAuthority?.();
-                      await requireObservationAdmission();
                       execution.signal.throwIfAborted();
                       if (!executionStarted) options.assertExecutionAvailable?.();
                       // Stock handoff precedes asynchronous auth; only this final boundary admits the first request.
@@ -403,10 +376,8 @@ export function createInternalAgentGatewayProvider(
         ...(selected.response.usage === undefined ? {} : { usage: selected.response.usage }),
       });
       return { message };
-    } catch (caught) {
+    } catch (error) {
       callFinished = true;
-      const error =
-        captureStop.signal.aborted && !request.signal.aborted ? captureStop.signal.reason : caught;
       const cancelled =
         request.signal.aborted &&
         (error === request.signal.reason ||
@@ -458,8 +429,6 @@ export function createInternalAgentGatewayProvider(
       throw error;
     }
   };
-  return (request) =>
-    withServerWorkProducer(options.capture?.serverWork?.binding, () => execute(request));
 }
 
 /** Maps at most four Error causes to fixed log-only classes without copying codes or text. */

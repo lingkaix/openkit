@@ -52,10 +52,6 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
-import {
-  ObservationCutoffSchema,
-  type ObservationTruncation,
-} from '../storage/work-observation-collection.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 
 export { MAX_WORKER_RAW_OUTPUT_BYTES } from '@openkit/worker-protocol';
@@ -737,7 +733,7 @@ const WorkerRawOutputReadInputSchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 
-const TurnObservationInfoReadInputSchema = z
+const TurnReasoningEffortReadInputSchema = z
   .object({
     workspaceId: z.string().min(1),
     threadId: z.string().min(1),
@@ -3347,36 +3343,26 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     },
   },
 
-  turnObservationInfoRead: {
+  turnReasoningEffortRead: {
     kind: 'read',
-    op: 'gateway.turn-observation-info.read',
+    op: 'gateway.turn-reasoning-effort.read',
     families: ['workspace'],
-    validateInput: (payload: unknown): z.infer<typeof TurnObservationInfoReadInputSchema> =>
-      TurnObservationInfoReadInputSchema.parse(payload),
-    bindSubject: (payload: z.infer<typeof TurnObservationInfoReadInputSchema>) =>
+    validateInput: (payload: unknown): z.infer<typeof TurnReasoningEffortReadInputSchema> =>
+      TurnReasoningEffortReadInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof TurnReasoningEffortReadInputSchema>) =>
       `workspace:${payload.workspaceId}`,
     authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) =>
-      value as {
-        readonly reasoningEffort: ReasoningEffort | null;
-        readonly observationCutoff: ObservationTruncation | null;
-      },
+    validateOutput: (value: unknown) => value as ReasoningEffort | null,
     handler: (
       ctx: StorageReadContext,
-      payload: z.infer<typeof TurnObservationInfoReadInputSchema>
+      payload: z.infer<typeof TurnReasoningEffortReadInputSchema>
     ) => {
       const owner = { kind: 'workspace' as const, workspaceId: payload.workspaceId };
       const turn = readTurnRow(ctx.tx, owner, payload.turnId);
       if (!turn || turn.turn.threadId !== payload.threadId) {
-        refuse('recovery_required', 'turn-observation-missing');
+        refuse('recovery_required', 'turn-missing');
       }
-      const rawCutoff = turn.record.observationCutoff;
-      const parsedCutoff =
-        rawCutoff === undefined ? null : ObservationCutoffSchema.parse(rawCutoff).summary;
-      return {
-        reasoningEffort: (turn.stored.reasoningEffort ?? null) as ReasoningEffort | null,
-        observationCutoff: parsedCutoff,
-      };
+      return (turn.stored.reasoningEffort ?? null) as ReasoningEffort | null;
     },
   },
 });
@@ -3933,16 +3919,13 @@ export async function assertWorkerRawOutputFinalStatusOffMain(
   }
 }
 
-/** Off-Main wrapper for reading Turn reasoningEffort and observationCutoff without Main SQLite. */
-export async function readTurnObservationInfoOffMain(
+/** Reads the reasoning effort that one Turn was admitted with, or null when it named none. */
+export async function readTurnReasoningEffortOffMain(
   dataRoot: string,
-  input: z.infer<typeof TurnObservationInfoReadInputSchema>
-): Promise<{
-  readonly reasoningEffort: ReasoningEffort | null;
-  readonly observationCutoff: ObservationTruncation | null;
-}> {
+  input: z.infer<typeof TurnReasoningEffortReadInputSchema>
+): Promise<ReasoningEffort | null> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
-  return getCoreStorageClient(dataRoot).read(target, gatewayOps.turnObservationInfoRead, input);
+  return getCoreStorageClient(dataRoot).read(target, gatewayOps.turnReasoningEffortRead, input);
 }
 
 /** Exported helper for workspace-import tests and portability checks. */

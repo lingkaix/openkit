@@ -1,539 +1,270 @@
 import { randomUUID } from 'node:crypto';
-import type { Turn } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
-import { z } from 'zod';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { type NewTurnObservation, recordTurnObservations } from '../runtime/turn-observations.js';
 import {
-  ObservationCollectionStoppedError,
-  type ObservationTruncation,
-} from '../storage/work-observation-collection.js';
-import {
-  type ServerWorkCommandBinding,
-  serverWorkUnavailable,
-  withServerWorkProducer,
-} from './gateway-server-work.js';
+  getTurnCaptureCoverage,
+  type HistoryScope,
+  serverHistory,
+  workspaceHistory,
+} from '../runtime/work-history.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { ModelSemanticEvent } from './model-semantic-content.js';
 import { digestLlmSystemPrompt } from './system-prompt-digest.js';
 
-/** Minimal structural observation types shared by model capture without importing legacy Main SQLite writers. */
-export interface WorkObservationReference {
-  readonly kind: string;
-  readonly scope: Readonly<Record<string, string>>;
-  readonly locator: string;
-  readonly digest?: string | undefined;
-  readonly edge: 'association' | 'publication';
-}
+/** The largest request or response that is kept with its Turn. */
+const CONTENT_LIMIT_BYTES = 16 * 1024 * 1024;
 
-export interface WorkObservationDraft {
-  readonly id: string;
-  readonly type: string;
-  readonly ts: string;
-  readonly obs: 'nanocore' | 'llm-gateway' | 'worker-shim' | 'nanohost';
-  readonly parent?: string | undefined;
-  readonly corr?: string | undefined;
-  readonly ret?:
-    | 'ephemeral-diagnostic'
-    | 'turn-evidence'
-    | 'workspace-audit'
-    | 'restricted-raw'
-    | 'legal-hold'
-    | undefined;
-  readonly outcome?: 'ok' | 'error' | 'unknown' | undefined;
-  readonly cert?: 'inferred' | undefined;
-  readonly refs?: readonly WorkObservationReference[] | undefined;
-  readonly ext?: Readonly<Record<string, unknown>> | undefined;
-  readonly payload: Readonly<Record<string, unknown>>;
-}
-
-export interface AdmittedWorkBody {
-  readonly id: string;
-  readonly bytes: Uint8Array;
-  readonly mediaType: string;
-  readonly boundary: string;
-}
-
-export interface ControlWorkObservationPreparation {
-  readonly threadId: string;
-  readonly turnId: string;
-  readonly observation: WorkObservationDraft;
-  readonly bodies: readonly AdmittedWorkBody[];
-  readonly deferBodyPublication?: true;
-  readonly workerSequence?: number | undefined;
-  readonly originalWorkerReplay?: boolean | undefined;
-}
-
-export const AssistantSkillAdmissionSchema = z
-  .object({
-    mode: z.enum(['explicit', 'none']).optional(),
-    selectedSkills: z.array(z.unknown()).optional(),
-  })
-  .passthrough();
-
-export type AssistantSkillAdmission = z.infer<typeof AssistantSkillAdmissionSchema>;
-
-/** Minimal store surface needed by legacy capture wrappers. */
-export interface ModelCaptureStore {
-  getDataRoot(): string | null;
-  assertWorkspacePublicationAcknowledged?(workspaceId: string): void;
-  getServerWorkBinding?(): ServerWorkCommandBinding | undefined;
-}
-
-interface ServerCapture {
-  readonly binding: ServerWorkCommandBinding;
-  readonly admission: {
-    readonly target: {
-      readonly threadId: string;
-      readonly turnId: string;
-      readonly credentialRef?: string | null;
-    };
-  };
-  readonly observation: {
-    readonly turn: {
-      readonly id: string;
-      readonly threadId: string;
-      readonly startedAt: string | null;
-      readonly observationCutoff?: { readonly summary: ObservationTruncation } | undefined;
-    };
-    readonly coverage: { readonly value: 'on' | 'off' } | null;
-  };
-  readonly readCutoff: () => Promise<ObservationTruncation | undefined>;
-  readonly append: (input: ControlWorkObservationPreparation) => Promise<unknown>;
-}
-
-async function appendCaptureObservation(
-  context: Pick<ModelCaptureContext, 'workspaceDb' | 'serverWork' | 'onCollectionStop'>,
-  input: ControlWorkObservationPreparation
-) {
-  try {
-    if (context.serverWork) {
-      return await context.serverWork.append(input);
-    }
-    throw new ModelCaptureError();
-  } catch (error) {
-    if (error instanceof ObservationCollectionStoppedError) context.onCollectionStop?.(error);
-    throw error;
-  }
-}
-
-/** Exact trusted entry-owned Turn and logical call; never populated from provider metadata alone. */
-export interface ModelCaptureContext<D extends CapabilityLedgerOwner = CapabilityLedgerOwner> {
-  readonly workspaceDb: D;
-  readonly onCollectionStop?: (error: ObservationCollectionStoppedError) => void;
-  readonly serverWork?: ServerCapture;
+/** The model call of one Turn. The caller has admitted the Turn; provider data never names it. */
+export interface ModelCaptureContext {
+  readonly owner: CapabilityLedgerOwner;
   readonly threadId: string;
   readonly turnId: string;
   readonly corr: string;
-  readonly attempt?: number;
-  readonly capabilityCallId?: string;
-  readonly runtimeOriginRef?: string | null;
+  readonly attempt?: number | undefined;
+  readonly capabilityCallId?: string | undefined;
+  readonly runtimeOriginRef?: string | null | undefined;
 }
 
-/** Local retention failure, deliberately distinct from retryable provider errors. */
+/** What Core could not keep, although the Turn must have it. No provider is asked then. */
 export class ModelCaptureError extends Error {
   public readonly code = 'model_capture_unavailable';
-  public constructor() {
-    super('Model observation retention is unavailable.');
+  public constructor(options?: ErrorOptions) {
+    super('Model observation retention is unavailable.', options);
     this.name = 'ModelCaptureError';
   }
 }
 
-/** Shared capture admission options; the Turn fixes the immutable storage owner. */
-interface TurnModelCaptureOptions {
-  readonly onCollectionStop?: (error: ObservationCollectionStoppedError) => void;
-  readonly store: ModelCaptureStore;
-  /** Requires the producer's selected Skills tuple, including an explicit empty selection. */
-  readonly requireAssistantSkillAdmission?: boolean;
-  readonly environment?: {
-    /** Historical identity from the same fixed assembly as the prompt and Tool closure. */
-    readonly assistantSkillAdmission?: AssistantSkillAdmission;
+/** History of the owner of a model call, as Core writes it. */
+function historyOf(owner: CapabilityLedgerOwner): HistoryScope {
+  return owner.scope === 'workspace'
+    ? workspaceHistory(owner.dataRoot, owner.workspaceId, CORE_CALLER)
+    : serverHistory(owner.dataRoot, CORE_CALLER);
+}
+
+/** Records what one Turn runs with, before its first model call. */
+export async function recordTurnEnvironment(
+  history: HistoryScope,
+  turnId: string,
+  environment: {
     readonly systemPrompt: string;
     readonly tools: readonly {
       readonly name: string;
       readonly inputSchema: Readonly<Record<string, unknown>>;
     }[];
-  };
+    /** The Skills that were selected for the Turn; an empty selection is a fact too. */
+    readonly assistantSkillAdmission?: unknown;
+  }
+): Promise<void> {
+  const { systemPrompt, tools, assistantSkillAdmission } = environment;
+  await keep(history, turnId, {
+    id: 'env',
+    type: 'env.bound',
+    ts: new Date().toISOString(),
+    obs: 'nanocore',
+    payload: {
+      release: readReleaseIdentity(),
+      systemPromptDigest: digestLlmSystemPrompt({
+        endpoint: 'responses',
+        request: { instructions: systemPrompt },
+      }),
+      tools: tools.map(({ name, inputSchema }) => ({
+        name,
+        inputSchemaDigest: sha256CanonicalJson(inputSchema),
+      })),
+      ...(assistantSkillAdmission === undefined ? {} : { assistantSkillAdmission }),
+    },
+  });
 }
 
-export function withTurnModelCapture<T>(
-  input: TurnModelCaptureOptions & {
-    readonly turn: Turn;
-    readonly workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
-  },
-  run: (
-    capture: Omit<
-      ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>>,
-      'corr'
-    >
-  ) => Promise<T>
-): Promise<T>;
-export function withTurnModelCapture<T>(
-  input: TurnModelCaptureOptions & {
-    readonly turn: Turn;
-    readonly coreDb: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
-  },
-  run: (
-    capture: Omit<
-      ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>>,
-      'corr'
-    >
-  ) => Promise<T>
-): Promise<T>;
-export function withTurnModelCapture<T>(
-  input: TurnModelCaptureOptions &
-    (
-      | {
-          readonly turn: Turn;
-          readonly workspaceDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
-        }
-      | {
-          readonly turn: Turn;
-          readonly coreDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
-        }
-    ),
-  run: (capture: Omit<ModelCaptureContext, 'corr'>) => Promise<T>
-): Promise<T>;
-export async function withTurnModelCapture<T>(
-  input: TurnModelCaptureOptions &
-    (
-      | {
-          readonly turn: Turn;
-          readonly workspaceDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
-        }
-      | {
-          readonly turn: Turn;
-          readonly coreDb?: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
-        }
-    ),
-  _run:
-    | ((
-        capture: Omit<
-          ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>>,
-          'corr'
-        >
-      ) => Promise<T>)
-    | ((
-        capture: Omit<
-          ModelCaptureContext<Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>>,
-          'corr'
-        >
-      ) => Promise<T>)
-): Promise<T> {
-  const { store, turn } = input;
-  const borrowedDb =
-    'coreDb' in input ? input.coreDb : 'workspaceDb' in input ? input.workspaceDb : undefined;
-  const owner = turn.owner;
-  if (owner.kind === 'server') {
-    throw serverWorkUnavailable();
+/** Records one mandatory observation. A full Turn says so itself, which is a kept gap. */
+async function keep(
+  history: HistoryScope,
+  turnId: string,
+  observation: NewTurnObservation
+): Promise<void> {
+  let intake: Awaited<ReturnType<typeof recordTurnObservations>>;
+  try {
+    intake = await recordTurnObservations(history, turnId, [observation]);
+  } catch (error) {
+    throw new ModelCaptureError({ cause: error });
   }
-  const dataRoot = store.getDataRoot();
-  if (
-    !dataRoot ||
-    (borrowedDb &&
-      (borrowedDb.dataRoot !== dataRoot ||
-        borrowedDb.scope !== 'workspace' ||
-        borrowedDb.workspaceId !== owner.workspaceId))
-  ) {
-    throw new ModelCaptureError();
-  }
-  void readReleaseIdentity;
-  void sha256Hex;
-  void withServerWorkProducer;
-  void AssistantSkillAdmissionSchema;
-  void input.environment;
-  throw new ModelCaptureError();
+  if (intake === 'ended') throw new ModelCaptureError();
 }
 
-/** Binds persisted admission and appends admitted semantic bytes through the sole native writer. */
+type Content =
+  | { readonly state: 'off' | 'kept'; readonly body?: string }
+  | {
+      readonly state: 'unavailable';
+      readonly reason: 'credential-excluded' | 'limit-exceeded' | 'capture-failed';
+    };
+
+/**
+ * Keeps one model call with its Turn: the configuration and the request before the provider is
+ * asked, and one response when it ends.
+ *
+ * Content is kept only when the Turn was admitted with capture on. Content that cannot be kept
+ * leaves its reason instead. A response that cannot be stored never fails the work it belongs to.
+ */
 export class ModelCapture {
-  private readonly enabled: boolean;
-  private readonly attemptId = randomUUID();
-  private readonly requestId = `${this.attemptId}:0`;
-  private sequence = 0;
-  private pending: { observation: WorkObservationDraft; bodies: readonly AdmittedWorkBody[] }[] =
-    [];
-  private pendingBytes = 0;
-  private unitFailure: 'credential-excluded' | 'limit-exceeded' | 'capture-failed' | undefined;
+  private readonly history: HistoryScope;
+  private readonly id = randomUUID();
+  private readonly partial = new Map<string, string[]>();
+  private partialBytes = 0;
+  private reportedModel: string | undefined;
+  private content = false;
 
-  /** Validates the exact persisted Turn before any governed model effect. */
   public constructor(
     private readonly context: ModelCaptureContext,
     private readonly secrets: readonly string[],
     private readonly providerRef: string
   ) {
-    if (context.workspaceDb.scope === 'core' && !context.serverWork) throw serverWorkUnavailable();
-    const binding = context.serverWork?.observation;
-    if (
-      !binding ||
-      binding.turn.id !== context.turnId ||
-      binding.turn.threadId !== context.threadId ||
-      !binding.coverage
-    ) {
-      throw new ModelCaptureError();
-    }
-    this.enabled = binding.coverage.value === 'on';
+    this.history = historyOf(context.owner);
   }
 
-  /** Records a pre-adapter semantic request without cache keys, metadata or private carriers. */
+  /** Records what is asked of which model. The provider may be asked only after this. */
   public async request(request: unknown): Promise<void> {
     const input = record(request);
     const reasoning = record(input.reasoning);
-    const sampling = select(
-      {
-        temperature: input.temperature,
-        topP: input.top_p,
-        maxOutputTokens:
-          input.max_output_tokens !== undefined
-            ? input.max_output_tokens
-            : input.max_completion_tokens !== undefined
-              ? input.max_completion_tokens
-              : input.max_tokens,
-        reasoningEffort: reasoning.effort !== undefined ? reasoning.effort : input.reasoning_effort,
-        reasoningSummary: reasoning.summary,
-        reasoningContext: reasoning.context,
-      },
-      [
-        'temperature',
-        'topP',
-        'maxOutputTokens',
-        'reasoningEffort',
-        'reasoningSummary',
-        'reasoningContext',
-      ]
-    );
-    if (
-      containsExcludedCredential(
-        { providerRef: this.providerRef, model: input.model, sampling },
-        this.secrets
-      )
-    )
-      throw new ModelCaptureError();
-    // The configured identity is required even when originals are disabled or the Provider fails.
-    // It precedes adapter conversion and never asserts delivery or a Provider-reported snapshot.
-    try {
-      await appendCaptureObservation(this.context, {
-        threadId: this.context.threadId,
-        turnId: this.context.turnId,
-        observation: {
-          id: `config:${this.attemptId}`,
-          ts: new Date().toISOString(),
-          type: 'config.model',
-          obs: 'llm-gateway',
-          corr: this.context.corr,
-          ret: 'turn-evidence',
-          payload: {
-            attempt: this.context.attempt ?? 0,
-            providerRef: this.providerRef,
-            model: input.model,
-            sampling,
-          },
-        },
-        bodies: [],
-      });
-    } catch (error) {
-      if (error instanceof ObservationCollectionStoppedError) throw error;
-      throw new ModelCaptureError();
-    }
-    await this.record('request', 'request', () => admittedModelRequest(request), {
+    const configuration = {
       providerRef: this.providerRef,
       model: input.model,
-      systemPromptDigest: digestLlmSystemPrompt({
-        endpoint: Array.isArray(input.messages) ? 'chat_completions' : 'responses',
-        request,
-      }),
-      sampling,
-    });
+      sampling: select(
+        {
+          temperature: input.temperature,
+          topP: input.top_p,
+          maxOutputTokens:
+            input.max_output_tokens ?? input.max_completion_tokens ?? input.max_tokens,
+          reasoningEffort: reasoning.effort ?? input.reasoning_effort,
+          reasoningSummary: reasoning.summary,
+          reasoningContext: reasoning.context,
+        },
+        [
+          'temperature',
+          'topP',
+          'maxOutputTokens',
+          'reasoningEffort',
+          'reasoningSummary',
+          'reasoningContext',
+        ]
+      ),
+    };
+    if (containsExcludedCredential(configuration, this.secrets)) throw new ModelCaptureError();
+    try {
+      const coverage = await getTurnCaptureCoverage(this.history, this.context.turnId);
+      this.content = coverage?.value === 'on';
+    } catch (error) {
+      throw new ModelCaptureError({ cause: error });
+    }
+    await keep(
+      this.history,
+      this.context.turnId,
+      this.observation('request', 'request', () => admittedModelRequest(request), {
+        ...configuration,
+        systemPromptDigest: digestLlmSystemPrompt({
+          endpoint: Array.isArray(input.messages) ? 'chat_completions' : 'responses',
+          request,
+        }),
+      })
+    );
   }
 
-  /** Defers original event bytes until the bounded assistant message passes a whole-unit scan. */
+  /** Follows the response and records it once, when it ends. */
   public async event(event: ModelSemanticEvent): Promise<void> {
-    await this.record(
+    if (typeof event.reportedModel === 'string') this.reportedModel = event.reportedModel;
+    if (typeof event.delta === 'string') {
+      this.partialBytes += Buffer.byteLength(event.delta);
+      if (!this.content || this.partialBytes > CONTENT_LIMIT_BYTES) {
+        this.partial.clear();
+        return;
+      }
+      const key = `${event.type}:${String(event.contentIndex)}`;
+      const parts = this.partial.get(key);
+      if (parts) parts.push(event.delta);
+      else this.partial.set(key, [event.delta]);
+      return;
+    }
+    if (!['done', 'error', 'interrupted', 'failed', 'truncated'].includes(event.type)) return;
+    const response = this.observation(
       'response',
       event.type,
-      () => event,
-      typeof event.reportedModel === 'string' ? { reportedModel: event.reportedModel } : {},
-      true
+      () => {
+        if (event.message !== undefined) return event.message;
+        if (this.partialBytes > CONTENT_LIMIT_BYTES) throw new ContentTooLargeError();
+        return {
+          type: 'partial',
+          content: [...this.partial].map(([key, parts]) => ({
+            type: key.startsWith('text_') ? 'text' : 'toolCall',
+            text: parts.join(''),
+          })),
+        };
+      },
+      this.reportedModel ? { reportedModel: this.reportedModel } : {}
     );
-    if (['done', 'error', 'interrupted', 'failed', 'truncated'].includes(event.type)) {
-      if (!this.unitFailure) {
-        const deltas = new Map<string, string[]>();
-        for (const pending of this.pending) {
-          const value = JSON.parse(new TextDecoder().decode(pending.bodies[0]!.bytes));
-          if (typeof value.delta === 'string') {
-            const key =
-              value.type === 'text_delta' ? 'assistant' : `${value.type}:${value.contentIndex}`;
-            const parts = deltas.get(key) ?? [];
-            parts.push(value.delta);
-            deltas.set(key, parts);
-          }
-        }
-        if (
-          [...deltas.values()].some((parts) =>
-            containsExcludedCredential(parts.join(''), this.secrets)
-          )
-        )
-          await this.rejectPending('credential-excluded');
-        else
-          for (const pending of this.pending)
-            await this.append(pending.observation, pending.bodies);
-      }
-      this.pending = [];
-      this.pendingBytes = 0;
-      this.unitFailure = undefined;
+    this.partial.clear();
+    try {
+      await recordTurnObservations(this.history, this.context.turnId, [response]);
+    } catch (error) {
+      // The request stays without a response, which is how this gap shows.
+      console.warn('A model response could not be kept with its Turn.', error);
     }
   }
 
-  /** Discards a whole incomplete message without publishing any original fragment. */
-  private async rejectPending(
-    reason: 'credential-excluded' | 'limit-exceeded' | 'capture-failed'
-  ): Promise<void> {
-    this.unitFailure = reason;
-    for (const pending of this.pending) await this.gap(pending.observation, reason);
-    this.pending = [];
-    this.pendingBytes = 0;
-  }
-
-  /** Commits structural metadata even when full capture is off or content admission fails. */
-  private async record(
+  private observation(
     direction: 'request' | 'response',
     event: string,
     content: () => unknown,
-    metadata: Record<string, unknown> = {},
-    defer = false
-  ): Promise<void> {
-    const id = `${this.attemptId}:${this.sequence++}`;
-    const ts = new Date().toISOString();
-    let bytes: Uint8Array | undefined;
-    let state: Record<string, string> = { state: this.enabled ? 'expected' : 'off' };
-    if (this.enabled && defer && this.unitFailure) {
-      state = { state: 'unavailable', reason: this.unitFailure };
-    } else if (this.enabled) {
-      try {
-        const admitted = content();
-        const serialized = JSON.stringify(admitted);
-        if (containsExcludedCredential(admitted, this.secrets)) {
-          state = { state: 'unavailable', reason: 'credential-excluded' };
-        } else {
-          const encoded = new TextEncoder().encode(serialized);
-          if (encoded.byteLength > 16 * 1024 * 1024)
-            state = { state: 'unavailable', reason: 'limit-exceeded' };
-          else bytes = encoded;
-        }
-      } catch {
-        state = { state: 'unavailable', reason: 'capture-failed' };
-      }
-    }
-    if (defer && bytes && this.pendingBytes + bytes.byteLength > 16 * 1024 * 1024) {
-      bytes = undefined;
-      state = { state: 'unavailable', reason: 'limit-exceeded' };
-    }
-    if (defer && state.state === 'unavailable' && !this.unitFailure)
-      await this.rejectPending(
-        state.reason as 'credential-excluded' | 'limit-exceeded' | 'capture-failed'
-      );
-    const observation: WorkObservationDraft = {
-      id,
-      ts,
+    metadata: Readonly<Record<string, unknown>>
+  ): NewTurnObservation {
+    const excluded = containsExcludedCredential(metadata, this.secrets);
+    const { body, ...state } = excluded
+      ? { state: 'unavailable' as const, reason: 'credential-excluded' as const, body: undefined }
+      : { body: undefined, ...this.admit(content) };
+    const { attempt = 0, capabilityCallId, runtimeOriginRef = null } = this.context;
+    return {
+      id: `${this.id}:${direction}`,
       type: 'model.observed',
-      obs: 'llm-gateway' as const,
+      ts: new Date().toISOString(),
+      obs: 'llm-gateway',
       corr: this.context.corr,
-      ret: 'turn-evidence' as const,
-      ...(direction === 'response' ? { parent: this.requestId } : {}),
-      ...(this.context.capabilityCallId
-        ? {
-            refs: [
-              {
-                kind: 'capability-call',
-                scope:
-                  this.context.workspaceDb.scope === 'core'
-                    ? { owner: 'server' }
-                    : { workspaceId: this.context.workspaceDb.workspaceId },
-                locator: this.context.capabilityCallId,
-                edge: 'association' as const,
-              },
-            ],
-          }
-        : {}),
+      ...(direction === 'response' ? { parent: `${this.id}:request` } : {}),
       payload: {
         direction,
         event,
-        attempt: this.context.attempt ?? 0,
-        runtimeOriginRef: this.context.runtimeOriginRef ?? null,
-        ...metadata,
+        attempt,
+        runtimeOriginRef,
+        ...(capabilityCallId ? { capabilityCallId } : {}),
+        ...(excluded ? {} : metadata),
         content: state,
       },
+      ...(body === undefined ? {} : { body }),
     };
-    if (containsExcludedCredential(metadata, this.secrets)) {
-      await this.gap(observation, 'credential-excluded');
-      return;
-    }
-    const bodies = bytes
-      ? [
-          {
-            id: 'semantic',
-            bytes,
-            mediaType: 'application/json',
-            boundary: 'gateway-admitted-semantic-v1',
-          },
-        ]
-      : [];
-    await this.append(observation, bodies, defer);
-    if (defer && bytes) {
-      this.pending.push({ observation, bodies });
-      this.pendingBytes += bytes.byteLength;
-    }
   }
 
-  /** Commits metadata immediately; deferred bytes remain solely in bounded process memory. */
-  private async append(
-    observation: WorkObservationDraft,
-    bodies: readonly AdmittedWorkBody[],
-    defer = false
-  ): Promise<void> {
+  /** Decides whether the content is kept, or what is said in its place. */
+  private admit(content: () => unknown): Content {
+    if (!this.content) return { state: 'off' };
     try {
-      await appendCaptureObservation(this.context, {
-        threadId: this.context.threadId,
-        turnId: this.context.turnId,
-        observation,
-        bodies,
-        ...(defer ? { deferBodyPublication: true } : {}),
-      });
+      const admitted = content();
+      if (containsExcludedCredential(admitted, this.secrets)) {
+        return { state: 'unavailable', reason: 'credential-excluded' };
+      }
+      const body = JSON.stringify(admitted);
+      return Buffer.byteLength(body) > CONTENT_LIMIT_BYTES
+        ? { state: 'unavailable', reason: 'limit-exceeded' }
+        : { state: 'kept', body };
     } catch (error) {
-      if (error instanceof ObservationCollectionStoppedError) throw error;
-      await this.gap(observation, 'capture-failed');
-    }
-  }
-
-  /** Records a failed or excluded publication against the exact original observation. */
-  private async gap(
-    observation: WorkObservationDraft,
-    reason: 'credential-excluded' | 'limit-exceeded' | 'capture-failed'
-  ): Promise<void> {
-    try {
-      await appendCaptureObservation(this.context, {
-        threadId: this.context.threadId,
-        turnId: this.context.turnId,
-        observation: {
-          ...observation,
-          id: `${observation.id}:gap:${reason}`,
-          parent: observation.id,
-          type: 'model.capture-gap',
-          payload: {
-            direction: observation.payload.direction,
-            event: observation.payload.event,
-            attempt: this.context.attempt ?? 0,
-            content: { state: 'unavailable', reason },
-          },
-        },
-        bodies: [],
-      });
-    } catch (error) {
-      if (error instanceof ObservationCollectionStoppedError) throw error;
-      throw new ModelCaptureError();
+      return {
+        state: 'unavailable',
+        reason: error instanceof ContentTooLargeError ? 'limit-exceeded' : 'capture-failed',
+      };
     }
   }
 }
+
+class ContentTooLargeError extends Error {}
 
 /** Positive-selects admitted request fields while preserving exact content strings and Tool JSON. */
 export function admittedModelRequest(value: unknown): Record<string, unknown> {
