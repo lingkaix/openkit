@@ -25,6 +25,12 @@ import type {
   FileWorkerReply,
   FileWorkerRequest,
 } from './file-worker-protocol.js';
+import type {
+  KnowledgePackageFile,
+  KnowledgePackageLimits,
+  KnowledgePackageManifest,
+  KnowledgePackageMetadata,
+} from './knowledge-package/format.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {
@@ -61,7 +67,9 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'measure-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'install-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-package-files' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'write-knowledge-package-format' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'verify-knowledge-package-format' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -75,7 +83,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'config-delete' ||
     request.kind === 'append-text-durable' ||
     request.kind === 'install-package-files' ||
-    request.kind === 'remove-package-files'
+    request.kind === 'remove-package-files' ||
+    request.kind === 'write-knowledge-package-format'
   );
 }
 
@@ -571,4 +580,38 @@ export function fileWorkerExecNotebookGit(
   return sharedFileWorker
     .call<{ readonly bytes: Uint8Array }>({ kind: 'exec-notebook-git', ...input }, signal)
     .then((res) => Buffer.from(res.bytes.buffer, res.bytes.byteOffset, res.bytes.byteLength));
+}
+
+export function fileWorkerWriteKnowledgePackageFormat(
+  input: {
+    readonly directory: string;
+    readonly limits: KnowledgePackageLimits;
+    readonly metadata: KnowledgePackageMetadata;
+    readonly inlineFiles: readonly { readonly path: string; readonly content: string }[];
+    readonly rawFiles: readonly KnowledgePackageFile[];
+    readonly canonicalDirs: readonly string[];
+  },
+  signal?: AbortSignal
+): Promise<KnowledgePackageManifest> {
+  return sharedFileWorker
+    .call<{ readonly manifest: KnowledgePackageManifest }>(
+      { kind: 'write-knowledge-package-format', ...input },
+      signal
+    )
+    .then((res) => res.manifest);
+}
+
+export function fileWorkerVerifyKnowledgePackageFormat(
+  input: {
+    readonly directory: string;
+    readonly limits: KnowledgePackageLimits;
+  },
+  signal?: AbortSignal
+): Promise<KnowledgePackageManifest> {
+  return sharedFileWorker
+    .call<{ readonly manifest: KnowledgePackageManifest }>(
+      { kind: 'verify-knowledge-package-format', ...input },
+      signal
+    )
+    .then((res) => res.manifest);
 }

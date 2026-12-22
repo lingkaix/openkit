@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
@@ -13,6 +14,7 @@ import { createThread } from '../runtime/work-history-writes.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import * as fileWorkerClient from '../storage/file-worker-client.js';
+import { installPackageFilesSync } from '../storage/file-worker-entry.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_MEDIA_TYPE,
@@ -26,8 +28,11 @@ import {
   importKnowledgePackageOffMain,
   registerKnowledgePackageRoutesOffMain,
 } from './knowledge-package-service.js';
-import { KnowledgeNotebook } from './notebook.js';
-import { createKnowledgeOperationImplementations } from './workspace-knowledge-service.js';
+import { KnowledgeNotebook, NotebookError } from './notebook.js';
+import {
+  createKnowledgeOperationImplementations,
+  readHeadOffMain,
+} from './workspace-knowledge-service.js';
 
 function knowledgePage(
   workspaceId: string,
@@ -818,5 +823,304 @@ describe('knowledge package off-Main export and import', () => {
     );
     reserveSpy.mockRestore();
     expect(storageFailRes.status).toBe(503);
+
+    // Real zero-capacity FileStorageAdmission with a real exported tar MUST return HTTP 507
+    // storage_capacity_unavailable (never wrapped into HTTP 400 invalid_request).
+    const fixtureSeed = createStorageFixture([ownerId]);
+    fixtures.push(fixtureSeed);
+    const seedOps = createKnowledgeOperationImplementations({ dataRoot: fixtureSeed.dataRoot });
+    await seedOps['knowledge.source.register'](
+      {
+        workspaceId: fixtureSeed.workspaceId,
+        requestId: randomUUID(),
+        kind: 'document',
+        title: 'Capacity refusal source',
+        content: 'Valid package content for zero-capacity test.',
+      },
+      makeContext(ownerId) as never
+    );
+    const realExportStage = await createKnowledgePackageStaging(fixtureSeed.dataRoot);
+    const realExportDir = join(realExportStage.root, 'package');
+    const exported = await exportKnowledgePackageOffMain({
+      dataRoot: fixtureSeed.dataRoot,
+      workspaceId: fixtureSeed.workspaceId,
+      caller: makeContext(ownerId).caller,
+      directory: realExportDir,
+      fileAdmission: new FileStorageAdmission(fixtureSeed.dataRoot, () => 0n),
+    });
+    const realTarChunks: Buffer[] = [];
+    for await (const chunk of knowledgePackageArchive(realExportDir, exported.manifest)) {
+      realTarChunks.push(Buffer.from(chunk));
+    }
+    const realTarBytes = Buffer.concat(realTarChunks);
+    await realExportStage.remove();
+
+    const zeroCapApp = new Hono<{ Variables: { actor: Actor } }>();
+    zeroCapApp.use('*', async (c, next) => {
+      c.set('actor', { kind: 'local', userId: ownerId });
+      await next();
+    });
+    registerKnowledgePackageRoutesOffMain(zeroCapApp as never, {
+      admission: { dataRoot: fixture.dataRoot, runtimeConfig, readers: {} },
+      dataRoot: fixture.dataRoot,
+      fileAdmission: new FileStorageAdmission(
+        fixture.dataRoot,
+        () => 0n,
+        () => 0n
+      ),
+    });
+    const zeroCapRes = await zeroCapApp.request(
+      new Request(url, {
+        method: 'POST',
+        headers: {
+          'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+          'x-openkit-request-id': randomUUID(),
+        },
+        body: realTarBytes,
+      })
+    );
+    expect(zeroCapRes.status).toBe(507);
+    const zeroCapBody = (await zeroCapRes.json()) as { code?: string };
+    expect(zeroCapBody.code).toBe('storage_capacity_unavailable');
+
+    // A tar archive missing manifest.json is a client format error (HTTP 400 invalid_request).
+    const noManifestChunks: Buffer[] = [];
+    const noManifestPack = pack();
+    noManifestPack.entry({ name: 'pages/index.md' }, '# Orphan');
+    noManifestPack.finalize();
+    for await (const chunk of noManifestPack) {
+      noManifestChunks.push(Buffer.from(chunk));
+    }
+    const noManifestRes = await app.request(
+      new Request(url, {
+        method: 'POST',
+        headers: {
+          'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+          'x-openkit-request-id': randomUUID(),
+        },
+        body: Buffer.concat(noManifestChunks),
+      })
+    );
+    expect(noManifestRes.status).toBe(400);
+    const noManifestBody = (await noManifestRes.json()) as { code?: string };
+    expect(noManifestBody.code).toBe('invalid_request');
+  });
+
+  it('R2-A1/A2/A3: runs format capture and verification on the file worker, fsyncs every installed original and full new directory chain (refusing head publish when file fsync fails), and releases publication reservation on schema read or immediate post-reserve failure', async () => {
+    const ownerId = allocateEntityId('usr');
+    const ownerCtx = makeContext(ownerId);
+
+    // 1. Direct durability test on installPackageFilesSync: file fsync + full new dir chain + existing parent.
+    const syncFixture = createStorageFixture([ownerId]);
+    fixtures.push(syncFixture);
+    const wsRoot = join(syncFixture.dataRoot, 'workspaces', syncFixture.workspaceId);
+    const knowledgeDir = join(wsRoot, 'knowledge');
+    mkdirSync(knowledgeDir, { recursive: true });
+    const stagedSrc = join(syncFixture.dataRoot, 'staged-original.txt');
+    const rawBody = 'durable original payload';
+    writeFileSync(stagedSrc, rawBody, 'utf8');
+    const expectedDigest = `sha256:${sha256Hex(rawBody)}`;
+    const expectedByteLength = Buffer.byteLength(rawBody);
+
+    const syncedFiles: string[] = [];
+    const syncedDirs: string[] = [];
+    const installOk = installPackageFilesSync(
+      {
+        workspaceRoot: wsRoot,
+        files: [
+          {
+            relativePath: 'knowledge/raw/sources/src_sync/doc.txt',
+            sourcePath: stagedSrc,
+            expectedByteLength,
+            expectedDigest,
+          },
+        ],
+      },
+      {
+        syncFile: (filePath) => syncedFiles.push(filePath),
+        syncDirectory: (dirPath) => syncedDirs.push(dirPath),
+      }
+    );
+    expect(installOk.ok).toBe(true);
+    const targetFile = join(wsRoot, 'knowledge', 'raw', 'sources', 'src_sync', 'doc.txt');
+    expect(syncedFiles).toEqual([targetFile]);
+    // Deepest-first: target dir -> sources -> raw -> pre-existing knowledge parent dir.
+    expect(syncedDirs).toEqual([
+      dirname(targetFile),
+      join(wsRoot, 'knowledge', 'raw', 'sources'),
+      join(wsRoot, 'knowledge', 'raw'),
+      knowledgeDir,
+    ]);
+
+    // 2. Seed Workspace A and assert R2-A1 (off-Main format capture + verification via file worker).
+    const fixtureA = createStorageFixture([ownerId]);
+    fixtures.push(fixtureA);
+    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    await opsA['knowledge.source.register'](
+      {
+        workspaceId: fixtureA.workspaceId,
+        requestId: randomUUID(),
+        kind: 'document',
+        title: 'Durability and reservation source',
+        content: 'Raw bytes requiring fsync before SQLite commit.',
+      },
+      ownerCtx as never
+    );
+
+    const writeFormatSpy = vi.spyOn(fileWorkerClient, 'fileWorkerWriteKnowledgePackageFormat');
+    const verifyFormatSpy = vi.spyOn(fileWorkerClient, 'fileWorkerVerifyKnowledgePackageFormat');
+    const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);
+    const exportDir = join(exportStage.root, 'package');
+    const exported = await exportKnowledgePackageOffMain({
+      dataRoot: fixtureA.dataRoot,
+      workspaceId: fixtureA.workspaceId,
+      caller: ownerCtx.caller,
+      directory: exportDir,
+      fileAdmission: new FileStorageAdmission(fixtureA.dataRoot, () => 0n),
+    });
+    expect(writeFormatSpy).toHaveBeenCalledTimes(1);
+    const tarChunks: Buffer[] = [];
+    for await (const chunk of knowledgePackageArchive(exportDir, exported.manifest)) {
+      tarChunks.push(Buffer.from(chunk));
+    }
+    const tarBytes = Buffer.concat(tarChunks);
+    await exportStage.remove();
+    writeFormatSpy.mockRestore();
+
+    // 3. Stage package for Workspace B with bounded 2,000,000-byte real FileStorageAdmission.
+    const fixtureB = createStorageFixture([ownerId]);
+    fixtures.push(fixtureB);
+    const seedOpsB = createKnowledgeOperationImplementations({ dataRoot: fixtureB.dataRoot });
+    await seedOpsB['knowledge.notebook.list'](
+      { workspaceId: fixtureB.workspaceId },
+      ownerCtx as never
+    );
+    const seedHeadBefore = await readHeadOffMain(
+      fixtureB.dataRoot,
+      fixtureB.workspaceId,
+      ownerCtx.caller
+    );
+    expect(seedHeadBefore.head).not.toBeNull();
+
+    const importStage = await createKnowledgePackageStaging(fixtureB.dataRoot);
+    const importDir = join(importStage.root, 'package');
+    mkdirSync(importDir, { recursive: true });
+    await stageKnowledgePackage(
+      new Request('http://local/import', {
+        method: 'POST',
+        headers: { 'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE },
+        body: tarBytes,
+      }),
+      importDir,
+      new FileStorageAdmission(fixtureB.dataRoot, () => 0n)
+    );
+
+    const tightAdmission = new FileStorageAdmission(
+      fixtureB.dataRoot,
+      () => 0n,
+      () => 2_000_000n
+    );
+
+    // 4. R2-A2: Failing file fsync inside real installPackageFilesSync cleans up and leaves NO new head.
+    const installSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerInstallPackageFiles')
+      .mockImplementationOnce(async (req) =>
+        installPackageFilesSync(req, {
+          syncFile: () => {
+            throw Object.assign(new Error('Simulated original fsync I/O failure'), {
+              code: 'EIO',
+              errno: -5,
+            });
+          },
+        })
+      );
+    await expect(
+      importKnowledgePackageOffMain({
+        dataRoot: fixtureB.dataRoot,
+        workspaceId: fixtureB.workspaceId,
+        requestId: randomUUID(),
+        caller: ownerCtx.caller,
+        actor: ownerCtx.actorRef,
+        directory: importDir,
+        fileAdmission: tightAdmission,
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof NotebookError && err.code === 'recovery_required'
+    );
+    installSpy.mockRestore();
+    expect(verifyFormatSpy).toHaveBeenCalledTimes(1);
+
+    const headAfterFsyncFail = await readHeadOffMain(
+      fixtureB.dataRoot,
+      fixtureB.workspaceId,
+      ownerCtx.caller
+    );
+    expect(headAfterFsyncFail.head).toEqual(seedHeadBefore.head);
+    const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
+    expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
+
+    // 5. R2-A3 (case 1): Failed schema projection read leaves ZERO stranded reservation on tightAdmission.
+    const realReadText = fileWorkerClient.fileWorkerReadText;
+    const readTextSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerReadText')
+      .mockImplementation(async (path, opts) => {
+        if (path.endsWith('scope-schema.yaml') && path.includes(fixtureB.workspaceId)) {
+          readTextSpy.mockRestore();
+          throw new fileWorkerClient.FileWorkerError('io_error', 'Simulated schema read failure');
+        }
+        return realReadText(path, opts);
+      });
+    await expect(
+      importKnowledgePackageOffMain({
+        dataRoot: fixtureB.dataRoot,
+        workspaceId: fixtureB.workspaceId,
+        requestId: randomUUID(),
+        caller: ownerCtx.caller,
+        actor: ownerCtx.actorRef,
+        directory: importDir,
+        fileAdmission: tightAdmission,
+      })
+    ).rejects.toThrow('Simulated schema read failure');
+    readTextSpy.mockRestore();
+
+    // 6. R2-A3 (case 2, exact reviewer probe): Abort immediately upon return from real reserveAsync.
+    const abortController = new AbortController();
+    const realReserveAsync = tightAdmission.reserveAsync.bind(tightAdmission);
+    const reserveOnceSpy = vi
+      .spyOn(tightAdmission, 'reserveAsync')
+      .mockImplementationOnce(async (capacity, options) => {
+        const reservation = await realReserveAsync(capacity, options);
+        abortController.abort(new Error('Aborted immediately after publication reservation'));
+        return reservation;
+      });
+    await expect(
+      importKnowledgePackageOffMain({
+        dataRoot: fixtureB.dataRoot,
+        workspaceId: fixtureB.workspaceId,
+        requestId: randomUUID(),
+        caller: ownerCtx.caller,
+        actor: ownerCtx.actorRef,
+        directory: importDir,
+        fileAdmission: tightAdmission,
+        signal: abortController.signal,
+      })
+    ).rejects.toThrow();
+    reserveOnceSpy.mockRestore();
+
+    // 7. Identical retry on the SAME tight 2,000,000-byte FileStorageAdmission MUST now succeed!
+    const imported = await importKnowledgePackageOffMain({
+      dataRoot: fixtureB.dataRoot,
+      workspaceId: fixtureB.workspaceId,
+      requestId: randomUUID(),
+      caller: ownerCtx.caller,
+      actor: ownerCtx.actorRef,
+      directory: importDir,
+      fileAdmission: tightAdmission,
+    });
+    expect(imported.workspaceId).toBe(fixtureB.workspaceId);
+    expect(imported.notebookRevision).not.toBe(seedHeadBefore.head!.notebookCommit);
+    expect(verifyFormatSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+    verifyFormatSpy.mockRestore();
+    await importStage.remove();
   });
 });

@@ -4,6 +4,7 @@ import {
   constants,
   copyFileSync,
   existsSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -25,13 +26,16 @@ import {
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   assertCanonicalDirectory,
+  createPrivateMetadataDirectory,
   measureCanonicalFile,
   readCanonicalTextFile,
   removeKnowledgePackageFilesSync,
+  removePrivateTree,
   STORAGE_LIMITS,
   syncCanonicalDirectory,
   syncCanonicalTreeAsync,
   writeCanonicalFileAtomic,
+  writePrivateMetadataText,
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
 import { parseJsoncObject } from '../config/jsonc.js';
@@ -52,6 +56,12 @@ import type {
   FileWorkerReply,
   FileWorkerRequest,
 } from './file-worker-protocol.js';
+import {
+  isKnowledgePackagePath,
+  type KnowledgePackageFile,
+  verifyKnowledgePackageFormat,
+  writeKnowledgePackageFormat,
+} from './knowledge-package/format.js';
 
 class WorkerTaskError extends Error {
   constructor(
@@ -60,6 +70,136 @@ class WorkerTaskError extends Error {
   ) {
     super(message);
     this.name = 'WorkerTaskError';
+  }
+}
+
+const WORKER_STORAGE_ERRNO_CODES = new Set([
+  'EACCES',
+  'EAGAIN',
+  'EBUSY',
+  'EDQUOT',
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'ENOENT',
+  'ENOMEM',
+  'ENOSPC',
+  'EPERM',
+  'EROFS',
+]);
+
+function isWorkerLocalStorageFailure(error: unknown): boolean {
+  if (error instanceof AggregateError) return true;
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return typeof code === 'string' && WORKER_STORAGE_ERRNO_CODES.has(code);
+}
+
+function syncInstalledFile(filePath: string): void {
+  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error('Installed Knowledge package original is not a regular file.');
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Copies, verifies, and durably syncs Knowledge package raw originals plus their full newly
+ * created ancestor directory chain and existing parent directory before SQLite publication.
+ */
+export function installPackageFilesSync(
+  request: {
+    readonly workspaceRoot: string;
+    readonly files: readonly {
+      readonly relativePath: string;
+      readonly sourcePath: string;
+      readonly expectedByteLength: number;
+      readonly expectedDigest: string;
+    }[];
+  },
+  ops?: {
+    readonly syncFile?: (filePath: string) => void;
+    readonly syncDirectory?: (dirPath: string) => void;
+  }
+): FileWorkerInstallPackageFilesResult {
+  const syncFile = ops?.syncFile ?? syncInstalledFile;
+  const syncDirectory =
+    ops?.syncDirectory ?? ((dirPath: string) => syncCanonicalDirectory(dirPath));
+  const copied: string[] = [];
+  const createdDirectories = new Set<string>();
+  const dirsToSync = new Set<string>();
+  let totalBytesWritten = 0;
+  const rootResolved = resolve(request.workspaceRoot);
+  try {
+    for (const item of request.files) {
+      const target = resolve(rootResolved, item.relativePath);
+      const rel = relative(rootResolved, target);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+        return {
+          ok: false,
+          copied,
+          createdDirectories: [...createdDirectories],
+          totalBytesWritten,
+          code: 'invalid_request',
+          message: 'Package file target escapes Workspace root.',
+        };
+      }
+      let parent = dirname(target);
+      while (!existsSync(parent)) {
+        createdDirectories.add(parent);
+        parent = dirname(parent);
+      }
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      copyFileSync(item.sourcePath, target, constants.COPYFILE_EXCL);
+      copied.push(target);
+      const measured = measureCanonicalFile(target);
+      totalBytesWritten += measured.byteLength;
+      if (
+        measured.byteLength !== item.expectedByteLength ||
+        measured.contentDigest !== item.expectedDigest
+      ) {
+        return {
+          ok: false,
+          copied,
+          createdDirectories: [...createdDirectories],
+          totalBytesWritten,
+          code: 'invalid_request',
+          message: 'Installed Knowledge package original failed integrity check.',
+        };
+      }
+      syncFile(target);
+      dirsToSync.add(dirname(target));
+    }
+    for (const dir of createdDirectories) {
+      dirsToSync.add(dir);
+      dirsToSync.add(dirname(dir));
+    }
+    const orderedDirs = [...dirsToSync].sort(
+      (a, b) => b.length - a.length || compareCodeUnits(a, b)
+    );
+    for (const dir of orderedDirs) {
+      syncDirectory(dir);
+    }
+    return {
+      ok: true,
+      copied,
+      createdDirectories: [...createdDirectories],
+      totalBytesWritten,
+    };
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      copied,
+      createdDirectories: [...createdDirectories],
+      totalBytesWritten,
+      code: 'io_error',
+      message: error instanceof Error ? error.message : 'Package original install failed.',
+    };
   }
 }
 
@@ -498,69 +638,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'install-package-files': {
-      const copied: string[] = [];
-      const createdDirectories = new Set<string>();
-      const syncedDirs = new Set<string>();
-      let totalBytesWritten = 0;
-      const rootResolved = resolve(request.workspaceRoot);
-      try {
-        for (const item of request.files) {
-          const target = resolve(rootResolved, item.relativePath);
-          const rel = relative(rootResolved, target);
-          if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
-            return {
-              ok: false,
-              copied,
-              createdDirectories: [...createdDirectories],
-              totalBytesWritten,
-              code: 'invalid_request',
-              message: 'Package file target escapes Workspace root.',
-            } satisfies FileWorkerInstallPackageFilesResult;
-          }
-          let parent = dirname(target);
-          while (!existsSync(parent)) {
-            createdDirectories.add(parent);
-            parent = dirname(parent);
-          }
-          mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-          copyFileSync(item.sourcePath, target, constants.COPYFILE_EXCL);
-          copied.push(target);
-          const measured = measureCanonicalFile(target);
-          totalBytesWritten += measured.byteLength;
-          if (
-            measured.byteLength !== item.expectedByteLength ||
-            measured.contentDigest !== item.expectedDigest
-          ) {
-            return {
-              ok: false,
-              copied,
-              createdDirectories: [...createdDirectories],
-              totalBytesWritten,
-              code: 'invalid_request',
-              message: 'Installed Knowledge package original failed integrity check.',
-            } satisfies FileWorkerInstallPackageFilesResult;
-          }
-          syncedDirs.add(dirname(target));
-        }
-        for (const dir of syncedDirs) {
-          syncCanonicalDirectory(dir);
-        }
-        return {
-          ok: true,
-          copied,
-          createdDirectories: [...createdDirectories],
-          totalBytesWritten,
-        } satisfies FileWorkerInstallPackageFilesResult;
-      } catch (error: unknown) {
-        return {
-          ok: false,
-          copied,
-          createdDirectories: [...createdDirectories],
-          totalBytesWritten,
-          code: 'io_error',
-          message: error instanceof Error ? error.message : 'Package original install failed.',
-        } satisfies FileWorkerInstallPackageFilesResult;
-      }
+      return installPackageFilesSync(request);
     }
 
     case 'remove-package-files': {
@@ -633,6 +711,78 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         return { bytes: new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength) };
       } catch {
         throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.');
+      }
+    }
+
+    case 'write-knowledge-package-format': {
+      for (const dirPath of request.canonicalDirs) {
+        try {
+          assertCanonicalDirectory(dirPath);
+        } catch {
+          throw new WorkerTaskError('recovery_required', 'Directory failed canonical check.');
+        }
+      }
+      const metadataDirectory = `${request.directory}-metadata`;
+      await createPrivateMetadataDirectory(metadataDirectory);
+      try {
+        const files: KnowledgePackageFile[] = [];
+        for (const item of request.inlineFiles) {
+          if (!isKnowledgePackagePath(item.path)) {
+            throw new WorkerTaskError('recovery_required', 'Invalid Knowledge package path.');
+          }
+          const sourcePath = join(metadataDirectory, item.path);
+          await writePrivateMetadataText(sourcePath, item.content);
+          files.push({
+            path: item.path,
+            sourcePath,
+            contentDigest: `sha256:${sha256Hex(item.content)}`,
+            byteLength: Buffer.byteLength(item.content),
+          });
+        }
+        for (const raw of request.rawFiles) {
+          files.push(raw);
+        }
+        const manifest = await writeKnowledgePackageFormat({
+          directory: request.directory,
+          limits: request.limits,
+          files,
+          metadata: request.metadata,
+        });
+        return { manifest };
+      } catch (error) {
+        if (error instanceof WorkerTaskError) throw error;
+        throw new WorkerTaskError(
+          'recovery_required',
+          error instanceof Error ? error.message : 'Knowledge package capture failed.'
+        );
+      } finally {
+        await removePrivateTree(metadataDirectory).catch(() => undefined);
+      }
+    }
+
+    case 'verify-knowledge-package-format': {
+      try {
+        const manifest = await verifyKnowledgePackageFormat({
+          directory: request.directory,
+          limits: request.limits,
+        });
+        return { manifest };
+      } catch (error) {
+        const err = error as NodeJS.ErrnoException | null;
+        const missingManifest =
+          err?.code === 'ENOENT' &&
+          typeof err.path === 'string' &&
+          resolve(err.path) === resolve(join(request.directory, 'manifest.json'));
+        if (!missingManifest && isWorkerLocalStorageFailure(error)) {
+          throw new WorkerTaskError(
+            'io_error',
+            error instanceof Error ? error.message : 'Knowledge package verification I/O failed.'
+          );
+        }
+        throw new WorkerTaskError(
+          'invalid_request',
+          error instanceof Error ? error.message : 'Invalid Knowledge package format.'
+        );
       }
     }
   }

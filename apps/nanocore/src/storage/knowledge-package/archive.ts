@@ -11,7 +11,7 @@ import {
   removePrivateTree,
 } from '@openkit/storage';
 import { extract, pack } from 'tar-stream';
-import type { FileStorageAdmission } from '../artifacts/file-admission.js';
+import { FileAdmissionError, type FileStorageAdmission } from '../artifacts/file-admission.js';
 import {
   isKnowledgePackagePath,
   type KnowledgePackageLimits,
@@ -58,6 +58,7 @@ const STORAGE_ERRNO_CODES = new Set([
 ]);
 
 function isLocalStorageFailure(error: unknown): boolean {
+  if (error instanceof FileAdmissionError) return true;
   if (error instanceof AggregateError) return true;
   if (!error || typeof error !== 'object') return false;
   const errno = (error as NodeJS.ErrnoException).errno;

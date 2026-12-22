@@ -14,8 +14,8 @@ import {
   KnowledgeOwnerScopeSchema,
   parseReferenceUri,
 } from '@openkit/protocol';
-import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { createPrivateMetadataDirectory, writePrivateMetadataText } from '@openkit/storage';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { createPrivateMetadataDirectory } from '@openkit/storage';
 import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
@@ -30,9 +30,13 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import {
+  FileAdmissionError,
+  type FileStorageAdmission,
+} from '../storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
+  FileWorkerError,
   fileWorkerAssertCanonicalDirs,
   fileWorkerDirIsEmpty,
   fileWorkerInstallPackageFiles,
@@ -41,7 +45,9 @@ import {
   fileWorkerReadWorkspaceKnowledgeMounts,
   fileWorkerRemovePackageFiles,
   fileWorkerSyncTree,
+  fileWorkerVerifyKnowledgePackageFormat,
   fileWorkerWriteAtomic,
+  fileWorkerWriteKnowledgePackageFormat,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
@@ -52,11 +58,9 @@ import {
   knowledgePackageArchive,
   stageKnowledgePackage,
 } from '../storage/knowledge-package/archive.js';
-import {
-  type KnowledgePackageFile,
-  type KnowledgePackageManifest,
-  verifyKnowledgePackageFormat,
-  writeKnowledgePackageFormat,
+import type {
+  KnowledgePackageFile,
+  KnowledgePackageManifest,
 } from '../storage/knowledge-package/format.js';
 import { remintKnowledgeMarkdown } from '../storage/knowledge-package/markdown.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
@@ -98,10 +102,6 @@ import {
   writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
 
-function sha256Digest(bytes: Uint8Array | string): string {
-  return `sha256:${sha256Hex(bytes)}`;
-}
-
 function assertManagedRawPath(path: string): void {
   if (
     !path.startsWith('sources/') ||
@@ -111,30 +111,18 @@ function assertManagedRawPath(path: string): void {
   }
 }
 
-const STORAGE_ERRNO_CODES = new Set([
-  'EACCES',
-  'EAGAIN',
-  'EBUSY',
-  'EDQUOT',
-  'EIO',
-  'EMFILE',
-  'ENFILE',
-  'ENOMEM',
-  'ENOSPC',
-  'EPERM',
-  'EROFS',
-]);
-
-function isLocalStorageFailure(error: unknown): boolean {
-  if (error instanceof AggregateError) return true;
-  if (!error || typeof error !== 'object') return false;
-  const code = (error as NodeJS.ErrnoException).code;
-  if (typeof code === 'string' && STORAGE_ERRNO_CODES.has(code)) return true;
-  if ((error as Error).name === 'StorageCapacityError') return true;
-  return false;
-}
+const FILE_ADMISSION_STATUS = {
+  file_too_large: 413,
+  invalid_file_size: 400,
+  storage_capacity_unavailable: 507,
+} as const;
 
 function mapKnowledgePackageError(error: unknown): never {
+  if (error instanceof FileAdmissionError) {
+    throw new OperationError(error.code, error.message, FILE_ADMISSION_STATUS[error.code], {
+      cause: error,
+    });
+  }
   if (error instanceof KnowledgePackageClientError) {
     throw new OperationError('invalid_request', error.message, 400, { cause: error });
   }
@@ -691,26 +679,14 @@ export async function exportKnowledgePackageOffMain(input: {
     publicationBytes: 65_536n,
   });
   try {
-    const metadataDirectory = `${directory}-metadata`;
-    await createPrivateMetadataDirectory(metadataDirectory);
-    const files: KnowledgePackageFile[] = [];
-    const capture = async (path: string, content: string) => {
-      const sourcePath = join(metadataDirectory, path);
-      await writePrivateMetadataText(sourcePath, content);
-      files.push({
-        path,
-        sourcePath,
-        contentDigest: sha256Digest(content),
-        byteLength: Buffer.byteLength(content),
-      });
-    };
-    for (const [path, content] of Object.entries(pages)) {
-      await capture(`pages/${path}`, content);
-    }
-    await capture('schema/scope-schema.yaml', schema);
+    const inlineFiles: Array<{ readonly path: string; readonly content: string }> = [
+      ...Object.entries(pages).map(([path, content]) => ({ path: `pages/${path}`, content })),
+      { path: 'schema/scope-schema.yaml', content: schema },
+    ];
+    const rawFiles: KnowledgePackageFile[] = [];
     const canonicalRawDirs = new Set<string>();
     for (const [id, pointer] of pointers) {
-      await capture(`sources/${id}.md`, pointer.content);
+      inlineFiles.push({ path: `sources/${id}.md`, content: pointer.content });
       const ref = pointer.fields.contentRef;
       const mount = mounts.find((candidate) => candidate.name === ref.locator.mount);
       if (!mount) throw new NotebookError('recovery_required');
@@ -728,31 +704,36 @@ export async function exportKnowledgePackageOffMain(input: {
         parent = join(parent, segment);
         canonicalRawDirs.add(parent);
       }
-      files.push({
+      rawFiles.push({
         path: `raw/${ref.locator.path}`,
         sourcePath: join(knowledgeRoot, 'raw', ref.locator.path),
         contentDigest: ref.contentDigest,
         byteLength: pointer.fields.byteLength,
       });
     }
-    if (canonicalRawDirs.size > 0) {
-      await fileWorkerAssertCanonicalDirs([...canonicalRawDirs], signal);
-    }
-    const manifest = await writeKnowledgePackageFormat({
-      directory,
-      limits: KNOWLEDGE_PACKAGE_LIMITS,
-      files,
-      metadata: {
-        ownerScope,
-        knowledgeBaseId: loaded.head.knowledgeBaseId,
-        notebookRevision: revision,
-        requiredFeatures: ['openkit.knowledge-git-notebook.v1', 'openkit.knowledge-owner-scope.v1'],
-        mounts: mounts.map(({ knowledgeBaseId: _base, ...mount }) => ({
-          ...mount,
-          root: mount.default ? 'raw/' : mount.root,
-        })),
+    const manifest = await fileWorkerWriteKnowledgePackageFormat(
+      {
+        directory,
+        limits: KNOWLEDGE_PACKAGE_LIMITS,
+        metadata: {
+          ownerScope,
+          knowledgeBaseId: loaded.head.knowledgeBaseId,
+          notebookRevision: revision,
+          requiredFeatures: [
+            'openkit.knowledge-git-notebook.v1',
+            'openkit.knowledge-owner-scope.v1',
+          ],
+          mounts: mounts.map(({ knowledgeBaseId: _base, ...mount }) => ({
+            ...mount,
+            root: mount.default ? 'raw/' : mount.root,
+          })),
+        },
+        inlineFiles,
+        rawFiles,
+        canonicalDirs: [...canonicalRawDirs],
       },
-    });
+      signal
+    );
     reservation.recordWritten(metadataBytes * 2 + rawBytes);
     await revalidateDisclosure();
     return { manifest, revalidateDisclosure };
@@ -861,16 +842,18 @@ export async function importKnowledgePackageOffMain(input: {
 
   let manifest: KnowledgePackageManifest;
   try {
-    manifest = await verifyKnowledgePackageFormat({
-      directory,
-      limits: KNOWLEDGE_PACKAGE_LIMITS,
-    });
-  } catch (error) {
-    if (isLocalStorageFailure(error)) throw error;
-    throw new KnowledgePackageClientError(
-      error instanceof Error ? error.message : 'Invalid Knowledge package format.',
-      { cause: error }
+    manifest = await fileWorkerVerifyKnowledgePackageFormat(
+      {
+        directory,
+        limits: KNOWLEDGE_PACKAGE_LIMITS,
+      },
+      signal
     );
+  } catch (error) {
+    if (error instanceof FileWorkerError && error.code === 'invalid_request') {
+      throw new KnowledgePackageClientError(error.message, { cause: error });
+    }
+    throw error;
   }
   if (manifest.ownerScope.kind !== 'workspace') {
     throw new NotebookError('invalid_request');
@@ -1092,6 +1075,20 @@ export async function importKnowledgePackageOffMain(input: {
     }
     parseJsoncObject(nextConfig);
 
+    const schemaProjectionPath = join(knowledgeRoot, 'schema', 'scope-schema.yaml');
+    const existingSchemaProjection = await fileWorkerReadText(schemaProjectionPath, {
+      optional: true,
+      signal,
+    });
+    const oldSchemaProjection = existingSchemaProjection.exists
+      ? (existingSchemaProjection.text ?? loaded.scopeSchemaText)
+      : loaded.scopeSchemaText;
+    const copied: string[] = [];
+    const createdDirectories: string[] = [];
+    let schemaProjectionWritten = false;
+    let configWritten = false;
+    let commitSubmitted = false;
+
     const publicationBytes = manifest.contentInventory.reduce(
       (sum, entry) => sum + entry.byteLength,
       0
@@ -1102,20 +1099,6 @@ export async function importKnowledgePackageOffMain(input: {
       derivativeBytes: 0n,
       publicationBytes: BigInt(publicationBytes) + 1_048_576n,
     });
-    const copied: string[] = [];
-    const createdDirectories: string[] = [];
-    const schemaProjectionPath = join(knowledgeRoot, 'schema', 'scope-schema.yaml');
-    const existingSchemaProjection = await fileWorkerReadText(schemaProjectionPath, {
-      optional: true,
-      signal,
-    });
-    const oldSchemaProjection = existingSchemaProjection.exists
-      ? (existingSchemaProjection.text ?? loaded.scopeSchemaText)
-      : loaded.scopeSchemaText;
-    let schemaProjectionWritten = false;
-    let configWritten = false;
-    let commitSubmitted = false;
-
     try {
       await recheckAdmission?.();
       signal?.throwIfAborted();

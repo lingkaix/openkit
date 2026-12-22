@@ -5,6 +5,11 @@ import type {
   ConfigReadTreeInput,
   ConfigSaveInput,
 } from '../config/runtime-config-file-ops.js';
+import type {
+  KnowledgePackageFile,
+  KnowledgePackageLimits,
+  KnowledgePackageMetadata,
+} from './knowledge-package/format.js';
 
 /**
  * Closed typed request/reply envelope for the shared off-Main file worker thread.
@@ -162,6 +167,25 @@ export type FileWorkerRequest =
       readonly author: string;
       readonly maxBuffer: number;
       readonly mutating: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'write-knowledge-package-format';
+      readonly directory: string;
+      readonly limits: KnowledgePackageLimits;
+      readonly metadata: KnowledgePackageMetadata;
+      readonly inlineFiles: readonly {
+        readonly path: string;
+        readonly content: string;
+      }[];
+      readonly rawFiles: readonly KnowledgePackageFile[];
+      readonly canonicalDirs: readonly string[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'verify-knowledge-package-format';
+      readonly directory: string;
+      readonly limits: KnowledgePackageLimits;
     };
 
 /** Result of off-Main Knowledge package original installation (always includes partial tracking). */
