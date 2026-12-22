@@ -1,6 +1,5 @@
 import {
   ApprovalRequestSchema,
-  allocateEntityId,
   deriveEntityId,
   type Item,
   LifecycleGateError,
@@ -26,7 +25,9 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
-import { putItem } from './history-items.js';
+import { SELECT_GATE_COLUMNS, selectGateRow, writeGateAuditInTx } from './gate-records.js';
+import { type HistoryWriter, putItem } from './history-items.js';
+import { endTurn, endTurnEffects } from './history-turns.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 
 type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
@@ -271,19 +272,6 @@ interface RawThreadRow {
   readonly record_json: string;
   readonly agent_scopes_json: string;
 }
-
-const SELECT_GATE_COLUMNS = `
-  request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
-  kind, requester_kind, agent_id, launch_id, responsible_user_id,
-  state, resolution, deciding_actor_kind, deciding_actor_id, deciding_actor_context_json,
-  decided_at, answer_map_json, ending, invalidating_event, ending_actor_kind,
-  ending_actor_id, ended_at, server_id, catalog_revision, schema_snapshot_id,
-  tool_name, canonical_arguments_json, arguments_digest, package_digest, policy_decision_id,
-  authorization_context_json, governed_intent_json, questions_json, approval_kind,
-  title, description, claim, execution_call_id, disposition, disposition_reason,
-  held_result_json, publication_turn_id, invalidation_turn_id, delivery,
-  delivery_turn_id, delivery_cause, assistant_handoff_json, created_at, updated_at
-`;
 
 const GATE_RECORD_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'requestId',
@@ -623,13 +611,6 @@ function rowToGateRecord(row: StoredGateRow): GateRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
-}
-
-function selectGateRow(tx: StorageReadTx, requestId: string): StoredGateRow | undefined {
-  return tx.get<StoredGateRow>(
-    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE request_id = ?`,
-    requestId
-  );
 }
 
 function assertSelectedGeneration(
@@ -1031,42 +1012,40 @@ function gateEndingEffects(
     effects.push({ object: 'Turn', subjectKey, endsIn: [turn.status], optional: true });
     return effects;
   }
-  effects.push({
-    object: 'Turn',
-    subjectKey,
-    expectedVersion: input.expectedTurnRevision,
-    endsIn: [ending.turn],
-  });
-  if (ending.turn !== 'Queued') {
-    effects.push(...pendingGateEffects(tx, turn.id, gate.request_id));
+  if (ending.turn === 'Queued') {
+    effects.push({
+      object: 'Turn',
+      subjectKey,
+      expectedVersion: input.expectedTurnRevision,
+      endsIn: ['Queued'],
+    });
+    return effects;
+  }
+  const reader = {
+    tx,
+    owner: { kind: 'workspace' as const, workspaceId: gate.workspace_id },
+    contentRoot: null,
+  };
+  const outcome = ending.turn === 'Failed' ? 'failed' : 'cancelled';
+  for (const effect of endTurnEffects(reader, turn.id, { outcome })) {
+    // This Gate ends by its own step, and the Turn at the version that the request named.
+    if (effect.object === 'Gate' && effect.subjectKey.requestId === gate.request_id) continue;
+    effects.push(
+      effect.object === 'Turn' ? { ...effect, expectedVersion: input.expectedTurnRevision } : effect
+    );
   }
   return effects;
-}
-
-/** Every pending Gate of a Turn that ends must end with it. */
-export function pendingGateEffects(
-  tx: StorageReadTx,
-  turnId: string,
-  exceptRequestId = ''
-): LifecycleEffect[] {
-  return tx
-    .all<{ readonly request_id: string }>(
-      `SELECT request_id FROM pending_requests
-       WHERE raising_turn_id = ? AND state = 'pending' AND request_id <> ?`,
-      turnId,
-      exceptRequestId
-    )
-    .map(({ request_id: requestId }) => ({
-      object: 'Gate',
-      subjectKey: { requestId },
-      endsIn: ['Denied'],
-    }));
 }
 
 /** One line for lists that show a user-input request without its questions. */
 function promptOfQuestions(questions: readonly unknown[] | undefined): string {
   const first = questions?.[0] as { readonly question?: unknown } | undefined;
   return typeof first?.question === 'string' ? first.question : '';
+}
+
+/** A Gate step writes short bodies only, so it needs no directory for large ones. */
+function gateWriter(tx: StorageWriteTx, workspaceId: string, now: string): HistoryWriter {
+  return { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null, now };
 }
 
 /** Item fields that a Gate step decides; the shared writer owns the rest. */
@@ -1084,8 +1063,9 @@ function appendGateItem(
   itemId: string,
   fields: GateItemFields
 ): void {
-  const owner = { kind: 'workspace' as const, workspaceId: gate.workspace_id };
-  putItem({ tx, owner, contentRoot: null, now }, {
+  const writer = gateWriter(tx, gate.workspace_id, now);
+  const { owner } = writer;
+  putItem(writer, {
     ingress: 'core',
     ...fields,
     id: itemId,
@@ -1286,109 +1266,6 @@ function transitionOwningTurnT5(
   });
 }
 
-function writeGateAuditInTx(
-  tx: StorageWriteTx,
-  input: {
-    readonly workspaceId: string;
-    readonly threadId: string;
-    readonly turnId: string;
-    readonly itemId: string;
-    readonly requestId: string;
-    readonly actorKind: 'user' | 'system';
-    readonly actorId: string;
-    readonly action: string;
-    readonly outcome: 'succeeded' | 'denied';
-    readonly summary: string;
-    readonly now: string;
-  }
-): void {
-  const hasAudit =
-    tx.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_events'`) !==
-    undefined;
-  if (!hasAudit) return;
-  tx.run(
-    `INSERT INTO audit_events (
-       schema_version, audit_event_id, workspace_id, thread_id, turn_id, item_id,
-       request_id, actor_json, category, action, resource, outcome, severity,
-       summary, created_at, occurred_at
-     ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 'approval', ?, ?, ?, 'info', ?, ?, ?)`,
-    allocateEntityId('aud'),
-    input.workspaceId,
-    input.threadId,
-    input.turnId,
-    input.itemId,
-    input.requestId,
-    JSON.stringify({ kind: input.actorKind, id: input.actorId }),
-    input.action,
-    `gate:${input.requestId}`,
-    input.outcome,
-    input.summary,
-    input.now,
-    input.now
-  );
-}
-
-/**
- * Ends every pending Gate of a Turn that is ending, in the Turn's own transaction.
- *
- * A captured call behind such a Gate never runs.
- */
-export function endPendingGatesOfTurn(
-  tx: StorageWriteTx,
-  input: {
-    readonly turnId: string;
-    readonly reason: 'cancelled' | 'expired';
-    readonly endingActorId: string;
-    readonly now: string;
-  }
-): void {
-  const pending = tx.all<{ readonly request_id: string }>(
-    `SELECT request_id FROM pending_requests WHERE raising_turn_id = ? AND state = 'pending'`,
-    input.turnId
-  );
-  for (const { request_id: requestId } of pending) {
-    const gate = selectGateRow(tx, requestId) as StoredGateRow;
-    const { after } = runLifecycleTransition(tx, {
-      object: 'Gate',
-      ownerModule: 'History',
-      edgeId: 'G_2',
-      subjectKey: { requestId },
-      expectedVersion: gate.updated_at,
-      originalKey: `gate:G_2:turn-ended:${requestId}`,
-      requestId,
-      committedAt: input.now,
-      decide: () => ({
-        authorized: true,
-        patch: {
-          outcome: 'invalidated',
-          invalidatingEvent: input.reason === 'expired' ? 'expired' : 'turn_ended',
-          endingActorKind: 'system',
-          endingActorId: input.endingActorId,
-          endedAt: input.now,
-          claim: 'finished',
-          disposition: gate.kind === 'approval' ? 'denied-not-executed' : null,
-          dispositionReason: input.reason,
-          updatedAt: input.now,
-        },
-      }),
-      intent: () => ({ requestId, ending: 'invalidated', reason: input.reason }),
-    });
-    writeGateAuditInTx(tx, {
-      workspaceId: after.workspace_id,
-      threadId: after.thread_id,
-      turnId: after.raising_turn_id,
-      itemId: after.request_item_id,
-      requestId,
-      actorKind: 'system',
-      actorId: input.endingActorId,
-      action: 'gate.invalidate',
-      outcome: 'denied',
-      summary: 'Pending request ended with its Turn.',
-      now: input.now,
-    });
-  }
-}
-
 function mapGateLifecycleError(error: unknown): never {
   if (error instanceof LifecycleGateError) {
     if (error.code === 'authority_denied') {
@@ -1585,8 +1462,14 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       };
     },
     validateOutput: validateGateRecordOutput,
+    answer: {
+      requested: (_ctx, input: CreateGateInput) => input.requestId,
+      key: (record: GateRecord) => record.requestId,
+      project: (tx, input: CreateGateInput) =>
+        rowToGateRecord(selectGateRow(tx, input.requestId) as StoredGateRow),
+    },
     receipt: { mode: 'none' },
-    handler: (ctx, input: CreateGateInput): GateRecord => {
+    handler: (ctx, input: CreateGateInput): void => {
       const now = input.now ?? ctx.now;
       assertSelectedGeneration(ctx.generation, input.expectedGeneration);
       const { turn } = loadLiveParentTurn(
@@ -1783,7 +1666,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           summary: `Created ${record.kind} gate ${record.requestId}.`,
           now,
         });
-        return record;
       } catch (error) {
         mapGateLifecycleError(error);
       }
@@ -1841,6 +1723,52 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         input.actorAuthority
       ),
     validateOutput: validateGateRecordOutput,
+    answer: {
+      requested: (_ctx, input: RespondGateInput) => input.approvalRequestId,
+      key: (record: GateRecord) => record.requestId,
+      project: (readTx, input: RespondGateInput, { receipt }): GateRecord => {
+        const row = selectGateRow(readTx, input.approvalRequestId);
+        if (
+          !row ||
+          row.kind !== 'approval' ||
+          row.workspace_id !== input.workspaceId ||
+          row.thread_id !== input.threadId ||
+          row.raising_turn_id !== input.turnId
+        ) {
+          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+            owner: 'History',
+            check: 'answer-row',
+            stage: 'project',
+          });
+        }
+        assertLinkedRequestItemPresent(readTx, row);
+        if (
+          row.state !== 'resolved' ||
+          (row.resolution !== 'granted' && row.resolution !== 'denied')
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'History',
+            check: 'answer-state',
+            stage: 'project',
+          });
+        }
+        const canonicalRowHash = sha256CanonicalJson({
+          approvalRequestId: row.request_id,
+          decision: row.resolution,
+          threadId: row.thread_id,
+          turnId: row.raising_turn_id,
+          workspaceId: row.workspace_id,
+        });
+        if (canonicalRowHash !== receipt?.inputHash) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'History',
+            check: 'answer-hash',
+            stage: 'project',
+          });
+        }
+        return rowToGateRecord(row);
+      },
+    },
     receipt: {
       mode: 'required',
       commandName: 'approval.respond',
@@ -1890,48 +1818,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      projectReplay: (readTx, input: RespondGateInput, receipt): GateRecord => {
-        const row = selectGateRow(readTx, input.approvalRequestId);
-        if (
-          !row ||
-          row.kind !== 'approval' ||
-          row.workspace_id !== input.workspaceId ||
-          row.thread_id !== input.threadId ||
-          row.raising_turn_id !== input.turnId
-        ) {
-          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
-            owner: 'History',
-            check: 'replay-row',
-            stage: 'replay',
-          });
-        }
-        assertLinkedRequestItemPresent(readTx, row);
-        if (
-          row.state !== 'resolved' ||
-          (row.resolution !== 'granted' && row.resolution !== 'denied')
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'History',
-            check: 'replay-state',
-            stage: 'replay',
-          });
-        }
-        const canonicalRowHash = sha256CanonicalJson({
-          approvalRequestId: row.request_id,
-          decision: row.resolution,
-          threadId: row.thread_id,
-          turnId: row.raising_turn_id,
-          workspaceId: row.workspace_id,
-        });
-        if (canonicalRowHash !== receipt.inputHash) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'History',
-            check: 'replay-hash',
-            stage: 'replay',
-          });
-        }
-        return rowToGateRecord(row);
-      },
       checkPriorEffectOnMiss: (readTx, input: RespondGateInput, expiredReceipt) => {
         checkPriorGateEffectOnReceiptMiss(
           readTx,
@@ -1941,7 +1827,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         );
       },
     },
-    handler: (ctx, input: RespondGateInput): GateRecord => {
+    handler: (ctx, input: RespondGateInput): void => {
       const now = input.now ?? ctx.now;
       assertSelectedGeneration(ctx.generation, input.expectedGeneration);
       const existing = selectGateRow(ctx.readTx, input.approvalRequestId);
@@ -2137,7 +2023,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           summary: `Approval gate ${record.requestId} ${input.decision} by ${input.actorId}.`,
           now,
         });
-        return record;
       } catch (error) {
         mapGateLifecycleError(error);
       }
@@ -2184,6 +2069,65 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         input.actorAuthority
       ),
     validateOutput: validateGateRecordOutput,
+    answer: {
+      requested: (_ctx, input: AnswerGateInput) => input.userInputRequestId,
+      key: (record: GateRecord) => record.requestId,
+      project: (readTx, input: AnswerGateInput, { receipt }): GateRecord => {
+        const row = selectGateRow(readTx, input.userInputRequestId);
+        if (
+          !row ||
+          row.kind !== 'user-input' ||
+          row.workspace_id !== input.workspaceId ||
+          row.thread_id !== input.threadId
+        ) {
+          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+            owner: 'History',
+            check: 'answer-row',
+            stage: 'project',
+          });
+        }
+        assertLinkedRequestItemPresent(readTx, row);
+        if (
+          row.state !== 'resolved' ||
+          row.resolution !== 'answered' ||
+          row.answer_map_json === null
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'History',
+            check: 'answer-state',
+            stage: 'project',
+          });
+        }
+        let parsedAnswers: unknown;
+        try {
+          parsedAnswers = JSON.parse(row.answer_map_json);
+        } catch (cause) {
+          throw new StorageOperationRefusalError(
+            'recovery_required',
+            {
+              owner: 'History',
+              check: 'answer-answers-json',
+              stage: 'project',
+            },
+            { cause }
+          );
+        }
+        const canonicalRowHash = sha256CanonicalJson({
+          answers: parsedAnswers,
+          threadId: row.thread_id,
+          userInputRequestId: row.request_id,
+          workspaceId: row.workspace_id,
+        });
+        if (canonicalRowHash !== receipt?.inputHash) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'History',
+            check: 'answer-hash',
+            stage: 'project',
+          });
+        }
+        return rowToGateRecord(row);
+      },
+    },
     receipt: {
       mode: 'required',
       commandName: 'user_input.answer',
@@ -2230,61 +2174,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      projectReplay: (readTx, input: AnswerGateInput, receipt): GateRecord => {
-        const row = selectGateRow(readTx, input.userInputRequestId);
-        if (
-          !row ||
-          row.kind !== 'user-input' ||
-          row.workspace_id !== input.workspaceId ||
-          row.thread_id !== input.threadId
-        ) {
-          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
-            owner: 'History',
-            check: 'replay-row',
-            stage: 'replay',
-          });
-        }
-        assertLinkedRequestItemPresent(readTx, row);
-        if (
-          row.state !== 'resolved' ||
-          row.resolution !== 'answered' ||
-          row.answer_map_json === null
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'History',
-            check: 'replay-state',
-            stage: 'replay',
-          });
-        }
-        let parsedAnswers: unknown;
-        try {
-          parsedAnswers = JSON.parse(row.answer_map_json);
-        } catch (cause) {
-          throw new StorageOperationRefusalError(
-            'recovery_required',
-            {
-              owner: 'History',
-              check: 'replay-answers-json',
-              stage: 'replay',
-            },
-            { cause }
-          );
-        }
-        const canonicalRowHash = sha256CanonicalJson({
-          answers: parsedAnswers,
-          threadId: row.thread_id,
-          userInputRequestId: row.request_id,
-          workspaceId: row.workspace_id,
-        });
-        if (canonicalRowHash !== receipt.inputHash) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'History',
-            check: 'replay-hash',
-            stage: 'replay',
-          });
-        }
-        return rowToGateRecord(row);
-      },
       checkPriorEffectOnMiss: (readTx, input: AnswerGateInput, expiredReceipt) => {
         checkPriorGateEffectOnReceiptMiss(
           readTx,
@@ -2294,7 +2183,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         );
       },
     },
-    handler: (ctx, input: AnswerGateInput): GateRecord => {
+    handler: (ctx, input: AnswerGateInput): void => {
       const now = input.now ?? ctx.now;
       assertSelectedGeneration(ctx.generation, input.expectedGeneration);
       const existing = selectGateRow(ctx.readTx, input.userInputRequestId);
@@ -2436,7 +2325,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           summary: `User-input gate ${record.requestId} answered by ${input.actorId}.`,
           now,
         });
-        return record;
       } catch (error) {
         mapGateLifecycleError(error);
       }
@@ -2482,6 +2370,41 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         input.actorAuthority
       ),
     validateOutput: validateGateRecordOutput,
+    answer: {
+      requested: (_ctx, input: WithdrawGateInput) => input.pendingRequestId,
+      key: (record: GateRecord) => record.requestId,
+      project: (readTx, input: WithdrawGateInput, { receipt }): GateRecord => {
+        const row = selectGateRow(readTx, input.pendingRequestId);
+        if (!row || row.workspace_id !== input.workspaceId || row.thread_id !== input.threadId) {
+          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+            owner: 'History',
+            check: 'answer-row',
+            stage: 'project',
+          });
+        }
+        assertLinkedRequestItemPresent(readTx, row);
+        if (row.state !== 'ended' || row.ending !== 'withdrawn') {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'History',
+            check: 'answer-state',
+            stage: 'project',
+          });
+        }
+        const canonicalRowHash = sha256CanonicalJson({
+          pendingRequestId: row.request_id,
+          threadId: row.thread_id,
+          workspaceId: row.workspace_id,
+        });
+        if (canonicalRowHash !== receipt?.inputHash) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'History',
+            check: 'answer-hash',
+            stage: 'project',
+          });
+        }
+        return rowToGateRecord(row);
+      },
+    },
     receipt: {
       mode: 'required',
       commandName: 'pending_request.withdraw',
@@ -2525,37 +2448,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           },
         };
       },
-      projectReplay: (readTx, input: WithdrawGateInput, receipt): GateRecord => {
-        const row = selectGateRow(readTx, input.pendingRequestId);
-        if (!row || row.workspace_id !== input.workspaceId || row.thread_id !== input.threadId) {
-          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
-            owner: 'History',
-            check: 'replay-row',
-            stage: 'replay',
-          });
-        }
-        assertLinkedRequestItemPresent(readTx, row);
-        if (row.state !== 'ended' || row.ending !== 'withdrawn') {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'History',
-            check: 'replay-state',
-            stage: 'replay',
-          });
-        }
-        const canonicalRowHash = sha256CanonicalJson({
-          pendingRequestId: row.request_id,
-          threadId: row.thread_id,
-          workspaceId: row.workspace_id,
-        });
-        if (canonicalRowHash !== receipt.inputHash) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'History',
-            check: 'replay-hash',
-            stage: 'replay',
-          });
-        }
-        return rowToGateRecord(row);
-      },
       checkPriorEffectOnMiss: (readTx, input: WithdrawGateInput, expiredReceipt) => {
         checkPriorGateEffectOnReceiptMiss(
           readTx,
@@ -2565,7 +2457,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         );
       },
     },
-    handler: (ctx, input: WithdrawGateInput): GateRecord => {
+    handler: (ctx, input: WithdrawGateInput): void => {
       const now = input.now ?? ctx.now;
       assertSelectedGeneration(ctx.generation, input.expectedGeneration);
       const existing = selectGateRow(ctx.readTx, input.pendingRequestId);
@@ -2676,45 +2568,17 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         // G-A3 + G-A5: ONLY the owning blocking Gate may cancel its Waiting Turn (T7),
         // recording unused budget release and clearing active Turn ownership.
         if (owningWaitingTurnId !== null) {
-          runLifecycleTransition(ctx.tx, {
-            object: 'Turn',
-            ownerModule: 'History',
-            edgeId: 'T7',
-            subjectKey: { id: owningWaitingTurnId },
-            expectedVersion: input.expectedTurnRevision,
-            originalKey: `turn:T7:${owningWaitingTurnId}:${input.requestId}`,
-            requestId: input.requestId,
-            committedAt: now,
-            decide: (_readTx, currentTurn) => {
-              const nextRecord = parseTurnRecord(currentTurn);
-              if (nextRecord.waitingGateId !== updatedRow.request_id) {
-                throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-                  owner: 'History',
-                  check: 't7-owning-gate',
-                  stage: 'apply',
-                });
-              }
-              delete nextRecord.waitingGateId;
-              nextRecord.terminalReason = 'gate_withdrawn';
-              nextRecord.budgetReleasedAt = now;
-              nextRecord.agentTurnClearedAt = now;
-              nextRecord.completedAt = now;
-              nextRecord.updatedAt = now;
-              return { authorized: true, patch: { record: nextRecord } };
-            },
-            intent: (_before, after) => ({
-              turnId: after.id,
-              gateRequestId: updatedRow.request_id,
+          endTurn(
+            gateWriter(ctx.tx, updatedRow.workspace_id, now),
+            owningWaitingTurnId,
+            { outcome: 'cancelled', completedAt: now },
+            {
               terminalReason: 'gate_withdrawn',
-              revision: after.revision,
-            }),
-          });
-          endPendingGatesOfTurn(ctx.tx, {
-            turnId: owningWaitingTurnId,
-            reason: 'cancelled',
-            endingActorId: 'system:turn-ending',
-            now,
-          });
+              budgetReleasedAt: now,
+              agentTurnClearedAt: now,
+              updatedAt: now,
+            }
+          );
         }
 
         const record = rowToGateRecord(updatedRow);
@@ -2731,7 +2595,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           summary: `Gate ${record.requestId} withdrawn by ${input.actorId}.`,
           now,
         });
-        return record;
       } catch (error) {
         mapGateLifecycleError(error);
       }
@@ -2781,8 +2644,14 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       };
     },
     validateOutput: validateGateRecordOutput,
+    answer: {
+      requested: (_ctx, input: ExpireGateInput) => input.pendingRequestId,
+      key: (record: GateRecord) => record.requestId,
+      project: (tx, input: ExpireGateInput) =>
+        rowToGateRecord(selectGateRow(tx, input.pendingRequestId) as StoredGateRow),
+    },
     receipt: { mode: 'none' },
-    handler: (ctx, input: ExpireGateInput): GateRecord => {
+    handler: (ctx, input: ExpireGateInput): void => {
       const now = input.now ?? ctx.now;
       assertSelectedGeneration(ctx.generation, input.expectedGeneration);
       const existing = selectGateRow(ctx.readTx, input.pendingRequestId);
@@ -2890,45 +2759,24 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         // G-A3 + G-A5: ONLY the owning blocking Gate fails its Waiting Turn (T6),
         // reconciling budget and clearing active Turn ownership.
         if (owningWaitingTurnId !== null) {
-          runLifecycleTransition(ctx.tx, {
-            object: 'Turn',
-            ownerModule: 'History',
-            edgeId: 'T6',
-            subjectKey: { id: owningWaitingTurnId },
-            expectedVersion: input.expectedTurnRevision,
-            originalKey: `turn:T6:${owningWaitingTurnId}:${updatedRow.request_id}`,
-            requestId: updatedRow.request_id,
-            committedAt: now,
-            decide: (_readTx, currentTurn) => {
-              const nextRecord = parseTurnRecord(currentTurn);
-              if (nextRecord.waitingGateId !== updatedRow.request_id) {
-                throw new StorageOperationRefusalError('pending_request_parent_invalid', {
-                  owner: 'History',
-                  check: 't6-owning-gate',
-                  stage: 'apply',
-                });
-              }
-              delete nextRecord.waitingGateId;
-              nextRecord.failureKind = 'timeout';
-              nextRecord.budgetReconciledAt = now;
-              nextRecord.agentTurnClearedAt = now;
-              nextRecord.completedAt = now;
-              nextRecord.updatedAt = now;
-              return { authorized: true, patch: { record: nextRecord } };
+          endTurn(
+            gateWriter(ctx.tx, updatedRow.workspace_id, now),
+            owningWaitingTurnId,
+            {
+              outcome: 'failed',
+              error: {
+                code: 'pending_request_expired',
+                message: 'The request that this Turn waited for expired.',
+              },
+              completedAt: now,
             },
-            intent: (_before, after) => ({
-              turnId: after.id,
-              gateRequestId: updatedRow.request_id,
+            {
               failureKind: 'timeout',
-              revision: after.revision,
-            }),
-          });
-          endPendingGatesOfTurn(ctx.tx, {
-            turnId: owningWaitingTurnId,
-            reason: 'expired',
-            endingActorId: 'system:turn-ending',
-            now,
-          });
+              budgetReconciledAt: now,
+              agentTurnClearedAt: now,
+              updatedAt: now,
+            }
+          );
         }
 
         const record = rowToGateRecord(updatedRow);
@@ -2945,7 +2793,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           summary: `Gate ${record.requestId} expired.`,
           now,
         });
-        return record;
       } catch (error) {
         mapGateLifecycleError(error);
       }

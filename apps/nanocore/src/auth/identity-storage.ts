@@ -11,6 +11,7 @@ import type { WorkspaceRegistryStatus } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type StorageReadContext,
   type StorageReadTx,
@@ -23,6 +24,7 @@ import { coreTarget } from '../storage/workspace-target.js';
 import { ControlAccessTokenVerificationSchema } from './access-token.js';
 import {
   type ControlAccessTokenLifecycle,
+  type ControlAccessTokenLifecycleResult,
   ControlAccessTokenLifecycleResultSchema,
   ControlAccessTokenLifecycleSchema,
 } from './access-token-lifecycle-codecs.js';
@@ -45,10 +47,13 @@ import {
   type BetterAuthReadQuery,
   BetterAuthReadQuerySchema,
   type BetterAuthTxOutcome,
+  betterAuthRequestedKey,
+  betterAuthResultKey,
   readBetterAuthInTx,
 } from './better-auth-native.js';
 import {
   type ControlBootstrapConsume,
+  type ControlBootstrapConsumeResult,
   ControlBootstrapConsumeResultSchema,
   ControlBootstrapConsumeSchema,
 } from './bootstrap-consume-codecs.js';
@@ -659,6 +664,20 @@ export interface CredentialSnapshot {
 // Sealed Identity storage operation bundle (registered in storage-operations/identity.ts)
 // ============================================================================
 
+/** The Token that a lifecycle answer reports. A rotation answers for the Token that was rotated. */
+function tokenLifecycleResultKey(result: ControlAccessTokenLifecycleResult): string | null {
+  switch (result.kind) {
+    case 'denied':
+      return null;
+    case 'delegation':
+      return result.tokenId;
+    case 'rotate':
+      return result.value?.rotatedRecord.tokenId ?? null;
+    default:
+      return result.record?.tokenId ?? null;
+  }
+}
+
 export const identityStorageOperations = defineOwnerStorageOperations('Identity', {
   localIdentityEnsure: {
     kind: 'write',
@@ -672,6 +691,12 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       grant: undefined,
     }),
     validateOutput: (value: unknown) => ControlLocalIdentityResultSchema.parse(value),
+    answer: {
+      // There is one local User. Its id is decided here on the first start, so the request cannot name it.
+      requested: () => 'local-user',
+      key: () => 'local-user',
+      project: (tx: StorageReadTx): string => readLocalUserIdInTx(tx),
+    },
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: ControlLocalIdentity): string =>
       ensureLocalUserInTx(ctx.tx, payload),
@@ -771,6 +796,7 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       grant: undefined,
     }),
     validateOutput: (value: unknown) => ControlBootstrapEnsureResultSchema.parse(value),
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: ControlBootstrapEnsure) =>
       ensureServerBootstrapTokenInTx(ctx.tx, payload),
@@ -788,6 +814,12 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       grant: undefined,
     }),
     validateOutput: (value: unknown) => ControlBootstrapConsumeResultSchema.parse(value),
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ControlBootstrapConsume) =>
+        payload.administrator.tokenId,
+      key: (result: ControlBootstrapConsumeResult) =>
+        result.status === 'consumed' ? result.record.tokenId : null,
+    },
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: ControlBootstrapConsume) =>
       consumeServerBootstrapTokenInTx(ctx.tx, payload),
@@ -804,6 +836,14 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       grant: undefined,
     }),
     validateOutput: (value: unknown) => value as VerifiedOpenKitAccessTokenRecord | null,
+    answer: {
+      requested: (ctx: StorageReadContext, payload: TokenVerifyInput) =>
+        ctx.tx.get<{ readonly token_id: string }>(
+          'SELECT token_id FROM openkit_access_tokens WHERE token_hash = ?',
+          payload.expectedHash
+        )?.token_id ?? null,
+      key: (record: VerifiedOpenKitAccessTokenRecord | null) => record?.tokenId ?? null,
+    },
     receipt: { mode: 'none' },
     handler: (
       ctx: StorageWriteContext,
@@ -961,6 +1001,11 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       grant: undefined,
     }),
     validateOutput: (value: unknown) => ControlAccessTokenLifecycleResultSchema.parse(value),
+    answer: {
+      requested: (_ctx: StorageReadContext, { input }: TokenLifecycleOpInput) =>
+        input.kind === 'issue' ? input.token.tokenId : input.tokenId,
+      key: tokenLifecycleResultKey,
+    },
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: TokenLifecycleOpInput) =>
       applyControlAccessTokenLifecycleInTx(ctx.tx, payload.input, {
@@ -984,15 +1029,22 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
     },
     validateOutput: (value: unknown) =>
       value as {
+        ownerUserId: string;
         updated: boolean;
         defaultTokenId: string | null;
         items: OpenKitAccessTokenRecord[];
       },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: TokenDefaultAdminSetInput) =>
+        payload.ownerUserId,
+      key: (result: { readonly ownerUserId: string }) => result.ownerUserId,
+    },
     receipt: { mode: 'none' },
     handler: (
       ctx: StorageWriteContext,
       payload: TokenDefaultAdminSetInput
     ): {
+      ownerUserId: string;
       updated: boolean;
       defaultTokenId: string | null;
       items: OpenKitAccessTokenRecord[];
@@ -1005,6 +1057,7 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
         now
       );
       return {
+        ownerUserId: payload.ownerUserId,
         updated,
         defaultTokenId: resolveSessionDeploymentAdminTokenIdInTx(ctx.tx, payload.ownerUserId, now),
         items: listOwnedServerAdminTokenRecordsInTx(ctx.tx, payload.ownerUserId),
@@ -1048,6 +1101,12 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       }
       return outcome;
     },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ControlBetterAuthInput) =>
+        betterAuthRequestedKey(payload),
+      key: (outcome: BetterAuthTxOutcome, payload: ControlBetterAuthInput) =>
+        outcome.ok ? betterAuthResultKey(outcome.result, payload) : null,
+    },
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: ControlBetterAuthInput): BetterAuthTxOutcome =>
       applyControlBetterAuthInTx(ctx.tx, payload, new Date(ctx.now)),
@@ -1068,6 +1127,12 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       return { allowed: true as const, grant: { actorId: actor.userId } };
     },
     validateOutput: (value: unknown) => value as DisabledCanonicalUser,
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: UserDisableOpInput) => payload.targetUserId,
+      key: (user: DisabledCanonicalUser) => user.userId,
+      project: (tx: StorageReadTx, payload: UserDisableOpInput): DisabledCanonicalUser =>
+        requireDisabledUserInTx(tx, payload.targetUserId),
+    },
     receipt: {
       mode: 'required',
       commandName: 'user.disable',
@@ -1089,8 +1154,6 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
         }
         return { allowed: true as const, grant: { actorId: actor.userId } };
       },
-      projectReplay: (tx: StorageReadTx, payload: UserDisableOpInput): DisabledCanonicalUser =>
-        requireDisabledUserInTx(tx, payload.targetUserId),
       checkPriorEffectOnMiss: (tx: StorageReadTx, payload: UserDisableOpInput): void => {
         checkPriorUserDisableAuditInTx(tx, {
           actorId: payload.actor.userId,
@@ -1123,10 +1186,17 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       allowed: true as const,
       grant: undefined,
     }),
-    validateOutput: (value: unknown) => z.string().min(1).parse(value),
+    validateOutput: (value: unknown) =>
+      z.strictObject({ tokenId: z.string(), auditEventId: z.string().min(1) }).parse(value),
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ControlAdminRecoveryInput) => payload.tokenId,
+      key: (result: { readonly tokenId: string }) => result.tokenId,
+    },
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: ControlAdminRecoveryInput): string =>
-      applyControlAdminRecoveryInTx(ctx.tx, payload),
+    handler: (ctx: StorageWriteContext, payload: ControlAdminRecoveryInput) => ({
+      tokenId: payload.tokenId,
+      auditEventId: applyControlAdminRecoveryInTx(ctx.tx, payload),
+    }),
   },
 
   coreAuthorityRead: {
@@ -1470,7 +1540,7 @@ export async function applyAdminRecoveryOffMain(
     identityStorageOps.adminRecovery,
     input
   );
-  return value;
+  return value.auditEventId;
 }
 
 export async function readCoreAuthorityOffMain(

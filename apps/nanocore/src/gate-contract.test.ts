@@ -69,6 +69,7 @@ import {
   shutdownAllCoreStorageClients,
 } from './storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   createStorageOperationRegistry,
   defineOwnerStorageOperations,
   executeRegisteredStorageRead,
@@ -1318,6 +1319,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           const nowIso = relativeIso(0);
@@ -1373,6 +1375,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           ctx.tx.run(
@@ -1391,6 +1394,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx) => {
           ctx.tx.run(
@@ -1413,6 +1417,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly fn: () => number },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx) => {
           ctx.tx.run(
@@ -1559,6 +1564,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: () => ({ ok: true }),
       },
@@ -1627,6 +1633,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly marker: string },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           handlerExecutions += 1;
@@ -1866,6 +1873,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           runLifecycleTransition(ctx.tx, {
@@ -1893,6 +1901,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           const nowIso = relativeIso(0);
@@ -1936,6 +1945,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           const nextNow = relativeIso(1000);
@@ -2667,6 +2677,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: false, refusal: 'workspace_access_denied' }),
         validateOutput: (v: unknown) => v as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: () => {
           handlerRuns += 1;
@@ -2745,6 +2756,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v: unknown) => v as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx) => {
           ctx.tx.run(
@@ -2848,6 +2860,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v: unknown) => v as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           runLifecycleTransition(ctx.tx, {
@@ -2874,6 +2887,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v: unknown) => v as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           ctx.tx.run(
@@ -3144,6 +3158,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             bindSubject: (payload) => `workspace:${payload.workspaceId}`,
             authorize: () => ({ allowed: true, grant: 'ok' }),
             validateOutput: (value) => value as string,
+            answer: ANSWERS_NO_RECORD,
             receipt: { mode: 'none' },
             handler: () => 'ok',
           },
@@ -3163,6 +3178,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
           bindSubject: (payload) => payload.key,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (value) => value as string,
+          answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
           handler: () => 'ok',
         },
@@ -3354,6 +3370,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (payload) => `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (value) => value as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, payload) => {
           runObjectFactWrite(ctx.tx, {
@@ -3375,7 +3392,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
               },
             }),
           });
-          return payload.itemId;
+          return 'done';
         },
       },
       appendFactRevision: {
@@ -3396,6 +3413,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (payload) => `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (value) => value as number,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, payload) => {
           const { after } = runObjectFactWrite(ctx.tx, {
@@ -3441,6 +3459,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (payload) => `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (value) => value as number,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, payload) => {
           const { after } = runLifecycleTransition(ctx.tx, {
@@ -3477,6 +3496,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (payload) => `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (value) => value as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, payload) => {
           const row = appendControlProductEvent(ctx.tx, {
@@ -3485,7 +3505,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             content: { kind: 'note' },
             identity: { id: payload.eventId },
           });
-          return row.id;
+          return 'done';
         },
       },
       mutateRawSql: {
@@ -3503,6 +3523,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         bindSubject: (payload) => `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (value) => value as number,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, payload) => ctx.tx.run(payload.sql, ...payload.params).changes,
       },
@@ -3826,6 +3847,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           ctx.tx.run(
@@ -3851,6 +3873,11 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
+        answer: {
+          requested: (_ctx, p) => p.workspaceId,
+          key: (_value: string, p) => p.workspaceId,
+          project: () => 'done',
+        },
         receipt: {
           mode: 'required',
           commandName: 'stop1.raw-attack',
@@ -3862,7 +3889,6 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             responseId: p.workspaceId,
           }),
           authorizeReplay: () => ({ allowed: true, grant: 'ok' }),
-          projectReplay: () => 'replayed',
           checkPriorEffectOnMiss: () => undefined,
         },
         handler: (ctx, input) => {
@@ -3899,6 +3925,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           runObjectFactWrite(ctx.tx, {
@@ -3929,6 +3956,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
+        answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx, input) => {
           runObjectFactWrite(ctx.tx, {
@@ -4236,6 +4264,11 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         bindSubject: (p) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
+        answer: {
+          requested: (_ctx, p) => p.gateId,
+          key: (_value: string, p) => p.gateId,
+          project: () => 'done',
+        },
         receipt: {
           mode: 'required',
           commandName: 'stop2.throw-after-write',
@@ -4247,7 +4280,6 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             responseId: p.gateId,
           }),
           authorizeReplay: () => ({ allowed: true, grant: 'ok' }),
-          projectReplay: () => 'replayed',
           checkPriorEffectOnMiss: () => undefined,
         },
         handler: (ctx, input) => {
@@ -4742,6 +4774,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           bindSubject: (p) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as string,
+          answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
           handler: (ctx, input) => {
             const status = input.initialState === 'Complete' ? 'completed' : 'in_progress';
@@ -4763,7 +4796,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
                 },
               }),
             });
-            return input.itemId;
+            return 'done';
           },
         },
         rawInsertOrReplaceCollision: {
@@ -4777,6 +4810,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           bindSubject: (p) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as string,
+          answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
           handler: (ctx, input) => {
             ctx.tx.run(
@@ -4790,7 +4824,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
               JSON.stringify({ id: input.itemId, threadId: THREAD_ID, turnId: input.turnId }),
               JSON.stringify({ status: 'completed' })
             );
-            return input.itemId;
+            return 'done';
           },
         },
         wrongTurnTransition: {
@@ -4808,6 +4842,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           bindSubject: (p) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as string,
+          answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
           handler: (ctx, input) => {
             runLifecycleTransition(ctx.tx, {
@@ -4827,7 +4862,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
                 },
               }),
             });
-            return input.itemId;
+            return 'done';
           },
         },
         rawSql: {
@@ -4843,6 +4878,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           bindSubject: (p) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as number,
+          answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
           handler: (ctx, input) => ctx.tx.run(input.sql, ...input.params).changes,
         },

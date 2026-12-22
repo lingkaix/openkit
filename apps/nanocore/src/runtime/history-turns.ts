@@ -1,6 +1,10 @@
 import type { Item, Thread, Turn } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { contextInfluenceWasCleared } from '../security/context-influence.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import {
+  StorageOperationRefusalError,
+  type StorageReadTx,
+} from '../storage/core-write-operation-table.js';
 import {
   type LifecycleEffect,
   runLifecycleTransition,
@@ -9,13 +13,14 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import type { TurnState } from '../storage/retained-work-metadata-v1.js';
-import { endPendingGatesOfTurn, pendingGateEffects } from './gate.js';
+import { endPendingGatesOfTurn, pendingGateEffects } from './gate-records.js';
 import {
   appendTurnEvent,
   type HistoryReader,
   type HistoryWriter,
   isOpenEffect,
-  putItem,
+  isRecordedItem,
+  putItems,
   readOpenItems,
   refuseHistoryConflict,
   sealInterruptedItem,
@@ -57,7 +62,7 @@ export interface TurnEnding {
   readonly outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted';
   readonly error?: Turn['error'] | undefined;
   readonly completedAt?: string | undefined;
-  /** Final Items, recorded before the Turn ends. */
+  /** Final Items, each one sealed, recorded before the Turn ends. */
   readonly items?: readonly Item[] | undefined;
   /** Events that precede the end in the stream. */
   readonly events?: readonly TurnEventInput[] | undefined;
@@ -178,7 +183,9 @@ export function cancelTurn(
   }
 ): RetainedTurnEvent[] {
   const row = requireTurn(writer, turnId);
-  if (isEndedTurn(row.state) || row.state === 'Cancelling') return [];
+  // The Turn had its own outcome before the stop arrived, so nothing was stopped.
+  if (isEndedTurn(row.state)) refuseHistoryConflict('turn-ended');
+  if (row.state === 'Cancelling') return [];
   if (row.state === 'Running') {
     const effect = readOpenItems(writer, turnId).find(isOpenEffect);
     if (effect) {
@@ -192,14 +199,14 @@ export function cancelTurn(
   return endTurn(writer, turnId, { outcome: input.outcome, requestId: input.requestId });
 }
 
-/** Lifecycle subjects that recording Items changes. A repeat of an Item changes nothing. */
-export function itemEffects(items: readonly Item[]): LifecycleEffect[] {
+/** Lifecycle subjects that recording Items changes: each one that is not stored exactly as given. */
+export function itemEffects(tx: StorageReadTx, items: readonly Item[]): LifecycleEffect[] {
   const last = new Map(items.map((item) => [item.id, item]));
   return [...last.values()].map((item) => ({
     object: 'Item',
     subjectKey: { id: item.id },
     endsIn: [retainedItemState[item.status]],
-    optional: true,
+    optional: isRecordedItem(tx, item),
   }));
 }
 
@@ -235,17 +242,11 @@ export function endTurnEffects(
 ): LifecycleEffect[] {
   const row = readTurnRow(reader.tx, reader.owner, turnId);
   if (!row) return [];
-  const given = ending.items ?? [];
-  const items = itemEffects(given).map((effect) =>
-    // An Item that is still open when its Turn ends is sealed as interrupted.
-    effect.endsIn.includes('Open') ? { ...effect, endsIn: ['Incomplete'] } : effect
-  ) as LifecycleEffect[];
   if (isEndedTurn(row.state)) {
-    return [
-      { object: 'Turn', subjectKey: { id: turnId }, endsIn: [row.state], optional: true },
-      ...items,
-    ];
+    // `endTurn` accepts nothing but an exact repeat here, and a repeat writes nothing.
+    return [{ object: 'Turn', subjectKey: { id: turnId }, endsIn: [row.state], optional: true }];
   }
+  const given = ending.items ?? [];
   const end =
     row.state === 'Cancelling' || ending.outcome === 'interrupted' || ending.outcome === 'cancelled'
       ? 'Cancelled'
@@ -255,7 +256,7 @@ export function endTurnEffects(
   const givenIds = new Set(given.map((item) => item.id));
   return [
     { object: 'Turn', subjectKey: { id: turnId }, endsIn: [end] },
-    ...items,
+    ...itemEffects(reader.tx, given),
     ...readOpenItems(reader, turnId)
       .filter((item) => !givenIds.has(item.id))
       .map(
@@ -276,22 +277,46 @@ const ENDING_EDGES = {
   Cancelling: { cancelled: 'T13' },
 } as const;
 
-/** Ends a Turn with its final Items and closing event. Returns the events that it appended. */
+/** Key of the one commit that ends a Turn. */
+const turnEndKey = (turnId: string) => `turn-end:${turnId}`;
+
+/** Identifies an ending by everything that it asks to record. */
+function digestEnding(ending: TurnEnding): string {
+  return sha256CanonicalJson(JSON.parse(JSON.stringify(ending)));
+}
+
+/** Whether a Turn ended with exactly this request. */
+function isRepeatedEnding(tx: StorageReadTx, turnId: string, ending: TurnEnding): boolean {
+  const commit = tx.get<{ intent_json: string }>(
+    'SELECT intent_json FROM lifecycle_original_commits WHERE original_key = ?',
+    turnEndKey(turnId)
+  );
+  return (
+    commit !== undefined &&
+    (JSON.parse(commit.intent_json) as { ending?: unknown }).ending === digestEnding(ending)
+  );
+}
+
+/**
+ * Ends a Turn with its final Items and closing event. Returns the events that it appended.
+ *
+ * Every ending of a Turn goes through here, so each one leaves the same complete history. `facts`
+ * are stored fields that only the caller's kind of ending has.
+ */
 export function endTurn(
   writer: HistoryWriter,
   turnId: string,
-  ending: TurnEnding
+  ending: TurnEnding,
+  facts: Readonly<Record<string, unknown>> = {}
 ): RetainedTurnEvent[] {
   const before = requireTurn(writer, turnId);
   if (isEndedTurn(before.state)) {
-    // The first ending stands. A repeat of it is not an error and publishes nothing again.
-    if (before.turn.status !== ending.outcome) refuseHistoryConflict('turn-ended');
+    // The first ending stands. Its exact repeat publishes nothing again; anything else is refused,
+    // because the ended Turn can no longer record it.
+    if (!isRepeatedEnding(writer.tx, turnId, ending)) refuseHistoryConflict('turn-ended');
     return [];
   }
-  for (const item of ending.items ?? []) {
-    if (item.turnId !== turnId) refuseHistoryConflict('item-turn');
-    putItem(writer, item);
-  }
+  putItems(writer, turnId, ending.items ?? []);
   // A stop that was requested first decides the outcome, whatever the executor reports afterwards.
   const savedCause = before.state === 'Cancelling' ? before.stored.cancel_reason : undefined;
   const outcome = (savedCause ?? ending.outcome) as TurnEnding['outcome'];
@@ -317,14 +342,21 @@ export function endTurn(
 
   const row = requireTurn(writer, turnId);
   const completedAt = ending.completedAt ?? writer.now;
-  moveTurn(writer, row, edgeId, {
-    error: edgeId === 'T13' ? null : (ending.error ?? null),
-    completedAt,
-    durationMs: row.turn.startedAt
-      ? Math.max(0, Date.parse(completedAt) - Date.parse(row.turn.startedAt))
-      : null,
-    terminalReason: outcome,
-  });
+  moveTurn(
+    writer,
+    row,
+    edgeId,
+    {
+      error: edgeId === 'T13' ? null : (ending.error ?? null),
+      completedAt,
+      durationMs: row.turn.startedAt
+        ? Math.max(0, Date.parse(completedAt) - Date.parse(row.turn.startedAt))
+        : null,
+      terminalReason: outcome,
+      ...facts,
+    },
+    { key: turnEndKey(turnId), digest: digestEnding(ending) }
+  );
 
   const { threadId } = row.turn;
   const events = appendTurnEvents(writer, turnId, threadId, ending.events ?? []);
@@ -371,7 +403,8 @@ function moveTurn(
   writer: HistoryWriter,
   row: TurnRow,
   edgeId: TurnEndEdge | 'T1' | 'T12',
-  facts: Readonly<Record<string, unknown>>
+  facts: Readonly<Record<string, unknown>>,
+  ending?: { readonly key: string; readonly digest: string }
 ): void {
   const { waitingGateId: _gate, ...record } = row.record;
   runLifecycleTransition(writer.tx, {
@@ -380,9 +413,14 @@ function moveTurn(
     edgeId,
     subjectKey: { id: row.turn.id },
     expectedVersion: row.revision,
-    originalKey: `turn:${edgeId}:${row.turn.id}:${row.revision}`,
+    originalKey: ending?.key ?? `turn:${edgeId}:${row.turn.id}:${row.revision}`,
     committedAt: writer.now,
     decide: () => ({ authorized: true, patch: { record: { ...record, ...facts } } }),
-    intent: (_before, after) => ({ turnId: row.turn.id, edgeId, revision: after.revision }),
+    intent: (_before, after) => ({
+      turnId: row.turn.id,
+      edgeId,
+      revision: after.revision,
+      ...(ending ? { ending: ending.digest } : {}),
+    }),
   });
 }

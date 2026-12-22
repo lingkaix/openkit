@@ -16,6 +16,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -676,6 +677,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       grant: undefined,
     }),
     validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: PermissionDecisionRecordInput): null => {
       const expectedScope = payload.ownerScope === 'server' ? 'core' : payload.ownerScope;
@@ -717,6 +719,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       grant: undefined,
     }),
     validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: BootSelfCheckInput): null => {
       recordBootPolicySelfCheckDecisionsInTx(ctx.tx, payload);

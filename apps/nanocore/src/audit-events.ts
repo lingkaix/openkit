@@ -15,6 +15,7 @@ import {
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
 import { getCoreStorageClient, type StorageDbTarget } from './storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type StorageReadTx,
   type StorageWriteTx,
@@ -277,6 +278,7 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
     // Core records what it observed. The event names its actor and gives that actor no access.
     authorize: () => ({ allowed: true, grant: null }),
     validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx, payload: AuditRecordPayload) => {
       appendAuditEvent(ctx.tx, payload.event);

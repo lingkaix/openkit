@@ -17,7 +17,7 @@ import {
   gateStorageOperations,
   withdrawGate,
 } from './gate.js';
-import { getTurn, workspaceHistory } from './work-history.js';
+import { getTurn, getTurnEvents, workspaceHistory } from './work-history.js';
 import { createThread, createTurn } from './work-history-writes.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
@@ -251,5 +251,41 @@ it.each([
     turn: { status: 'Queued' },
     items: before.items + 1,
     receipts: before.receipts + 1,
+  });
+});
+
+it('answers with the decided request when the handler returns another one', async () => {
+  const other = await approval({ blocking: false });
+  const owning = await approval();
+  const input = {
+    approvalRequestId: owning.requestId,
+    decision: 'granted' as const,
+    expectedUpdatedAt: owning.updatedAt,
+  };
+  const first = await respondWith(input, (original) => (ctx, value, grant) => {
+    original(ctx, value, grant);
+    return other;
+  });
+  expect(first).toMatchObject({
+    replayed: false,
+    value: { requestId: owning.requestId, state: 'resolved', resolution: 'granted' },
+  });
+  expect(await respondWith(input, (original) => original)).toEqual({ ...first, replayed: true });
+});
+
+it('closes the stream of a Turn that expiry or withdrawal ends', async () => {
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  const owning = await approval({ expiresAt: soon });
+  await expireGate(fixture.dataRoot, await target(), {
+    ...ending(owning),
+    now: new Date(Date.now() + 90_000).toISOString(),
+  });
+  expect(await getTurn(history(), turnId)).toMatchObject({
+    status: 'failed',
+    error: { code: 'pending_request_expired' },
+  });
+  expect((await getTurnEvents(history(), turnId)).at(-1)).toMatchObject({
+    event: 'turn.completed',
+    data: { stopReason: 'error' },
   });
 });

@@ -436,6 +436,45 @@ function alreadyRegisteredInTx(tx: StorageReadTx, email: string): boolean {
   );
 }
 
+/** The record that a Better Auth write names, by the field with which it selects that record. */
+export function betterAuthRequestedKey(input: ControlBetterAuthInput): string | null {
+  switch (input.kind) {
+    case 'human-create':
+    case 'credential-account-create':
+    case 'session-create':
+      return input.record.id;
+    case 'session-refresh':
+      return input.token;
+    case 'profile-update':
+    case 'user-address-replace':
+      return input.userId;
+    case 'account-password-update':
+      return input.accountId;
+    case 'verification-consume':
+      return input.verificationId;
+    case 'user-mark-verified':
+      return input.email;
+    default:
+      // The other writes report only how many rows changed.
+      return null;
+  }
+}
+
+/** The same field, read from the record that the write reports. */
+export function betterAuthResultKey(
+  result: ControlBetterAuthResult,
+  input: ControlBetterAuthInput
+): string | null {
+  if (result.kind === 'mutation' || !result.record) return null;
+  if (input.kind === 'session-refresh') {
+    return result.kind === 'session' ? result.record.token : null;
+  }
+  if (input.kind === 'user-mark-verified') {
+    return result.kind === 'user' ? result.record.email : null;
+  }
+  return result.record.id;
+}
+
 /**
  * Applies one configured Better Auth mutation inside an off-Main Core write transaction.
  *

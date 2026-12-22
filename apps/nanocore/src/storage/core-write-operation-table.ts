@@ -146,7 +146,7 @@ export interface StorageReadContext {
 }
 
 /** Registered write receipt contract (CR-STORAGE-INV-1222 #2, #5): declared on the operation, never optional by missing table. */
-export type StorageReceiptContract<TPayload = unknown, TResult = unknown, TReplayGrant = unknown> =
+export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
   | { readonly mode: 'none' }
   | {
       readonly mode: 'required';
@@ -165,17 +165,6 @@ export type StorageReceiptContract<TPayload = unknown, TResult = unknown, TRepla
         ) => SyncValue<StorageAuthorityDecision<TReplayGrant>>
       >;
       /**
-       * Projects CURRENT state from the owner (never stored bytes) after `authorizeReplay` succeeds.
-       */
-      readonly projectReplay: RejectAsync<
-        (
-          tx: StorageReadTx,
-          payload: TPayload,
-          receipt: StoredIdempotencyReceipt,
-          grant: TReplayGrant
-        ) => SyncValue<TResult>
-      >;
-      /**
        * Checks on a receipt miss or expiry whether a prior effect already exists without live
        * receipt proof; must throw `recovery_required` when proof is missing (A-PRT-105/106).
        */
@@ -187,6 +176,40 @@ export type StorageReceiptContract<TPayload = unknown, TResult = unknown, TRepla
         ) => SyncValue<void>
       >;
     };
+
+/** Where a write's answer comes from. `receipt` is the stored receipt of a receipted write. */
+export interface StorageAnswerSource<TWritten = unknown> {
+  /** What the handler returned. A receipted write has none: its first and repeated answers are equal. */
+  readonly written: TWritten;
+  readonly receipt: StoredIdempotencyReceipt | null;
+}
+
+/**
+ * Binds what a write answers to what its request named.
+ *
+ * The operation table reads `requested` before the handler runs and compares it with `key` of the
+ * finished answer. The handler takes part in neither, so its mistake is a refused write and never a
+ * success that names another record.
+ */
+export interface StorageAnswerContract<TPayload = unknown, TWritten = unknown, TResult = unknown> {
+  /** The record that the admitted request names, or null when it names none. */
+  readonly requested: (ctx: StorageReadContext, payload: TPayload) => string | null;
+  /** The record that an answer names, or null when it names none, for example a refusal. */
+  readonly key: (result: TResult, payload: TPayload) => string | null;
+  /**
+   * Builds the answer from stored rows after the write. Required with a receipt, where it answers the
+   * first and every repeated request, and with stateful lifecycle objects.
+   */
+  readonly project?:
+    | ((tx: StorageReadTx, payload: TPayload, source: StorageAnswerSource<TWritten>) => TResult)
+    | undefined;
+}
+
+/** Answer of a write that reports no record, such as a count, a flag or nothing. */
+export const ANSWERS_NO_RECORD = {
+  requested: () => null,
+  key: () => null,
+} as const satisfies StorageAnswerContract<never, never, never>;
 
 /** Synchronous write callback; Promise / thenable results are excluded at compile time and runtime. */
 export type StorageWriteHandler<TPayload = unknown, TResult = unknown, TGrant = unknown> = (
@@ -210,6 +233,7 @@ export interface StorageWriteSpec<
   TResult = unknown,
   TGrant = unknown,
   TReplayGrant = unknown,
+  TWritten = TResult,
 > {
   readonly kind: 'write';
   readonly op: TOp;
@@ -231,8 +255,9 @@ export interface StorageWriteSpec<
     (ctx: StorageReadContext, payload: TPayload) => SyncValue<StorageAuthorityDecision<TGrant>>
   >;
   readonly validateOutput: (value: unknown, grant?: TGrant | TReplayGrant) => SyncValue<TResult>;
-  readonly receipt: StorageReceiptContract<TPayload, TResult, TReplayGrant>;
-  readonly handler: StorageWriteHandler<TPayload, TResult, TGrant>;
+  readonly answer: StorageAnswerContract<TPayload, TWritten, TResult>;
+  readonly receipt: StorageReceiptContract<TPayload, TReplayGrant>;
+  readonly handler: StorageWriteHandler<TPayload, TWritten, TGrant>;
 }
 
 /** Declared read operation spec bound to its deciding owner, authority decision, families, and approved output projection. */
@@ -270,6 +295,13 @@ export type AnyStorageOperationSpec =
         payload: never
       ) => StorageAuthorityDecision<unknown>;
       readonly validateOutput: (value: unknown, grant?: never) => unknown;
+      readonly answer: {
+        readonly requested: (ctx: StorageReadContext, payload: never) => string | null;
+        readonly key: (result: never, payload: never) => string | null;
+        readonly project?:
+          | ((tx: StorageReadTx, payload: never, source: StorageAnswerSource<never>) => unknown)
+          | undefined;
+      };
       readonly receipt:
         | { readonly mode: 'none' }
         | {
@@ -282,12 +314,6 @@ export type AnyStorageOperationSpec =
               payload: never,
               receipt: StoredIdempotencyReceipt
             ) => StorageAuthorityDecision<unknown>;
-            readonly projectReplay: (
-              tx: StorageReadTx,
-              payload: never,
-              receipt: StoredIdempotencyReceipt,
-              grant: never
-            ) => unknown;
             readonly checkPriorEffectOnMiss: (
               tx: StorageReadTx,
               payload: never,
@@ -347,9 +373,17 @@ type TokenForSpec<TOwner extends CoreOwnerModuleId, TSpec> = TSpec extends {
   readonly op: infer TOp extends string;
   readonly families: readonly (infer TScope extends StorageScope)[];
   readonly validateInput: (payload: unknown) => infer TPayload;
-  readonly handler: (ctx: StorageWriteContext, payload: never, grant: never) => infer TResult;
+  readonly handler: (ctx: StorageWriteContext, payload: never, grant: never) => infer TWritten;
 }
-  ? StorageWriteOperationToken<TOp, TOwner, TScope, TPayload, TResult>
+  ? StorageWriteOperationToken<
+      TOp,
+      TOwner,
+      TScope,
+      TPayload,
+      TSpec extends { readonly answer: { readonly project: (...args: never[]) => infer TResult } }
+        ? TResult
+        : TWritten
+    >
   : TSpec extends {
         readonly kind: 'read';
         readonly op: infer TOp extends string;
@@ -376,7 +410,8 @@ interface RegisteredWriteEntry {
     payload: unknown
   ) => StorageAuthorityDecision<unknown>;
   readonly validateOutput: (value: unknown, grant?: unknown) => unknown;
-  readonly receipt: StorageReceiptContract<unknown, unknown, unknown>;
+  readonly answer: StorageAnswerContract;
+  readonly receipt: StorageReceiptContract;
   readonly handler: StorageWriteHandler<unknown, unknown, unknown>;
 }
 
@@ -441,12 +476,11 @@ type SyncSpecGuard<TSpec> = TSpec extends {
               }
             ? { readonly __error: 'authorizeReplay must be synchronous.' }
             : TSpec extends {
-                  readonly receipt: {
-                    readonly mode: 'required';
-                    readonly projectReplay: (...args: never[]) => PromiseLike<unknown>;
+                  readonly answer: {
+                    readonly project: (...args: never[]) => PromiseLike<unknown>;
                   };
                 }
-              ? { readonly __error: 'projectReplay must be synchronous.' }
+              ? { readonly __error: 'answer.project must be synchronous.' }
               : TSpec extends {
                     readonly receipt: {
                       readonly mode: 'required';
@@ -503,6 +537,11 @@ export function defineOwnerStorageOperations<
     const familySet = new Set<StorageScope>(familiesFrozen);
 
     if (spec.kind === 'write') {
+      assertSyncFunction(spec.answer?.requested, `"${spec.op}" answer.requested`);
+      assertSyncFunction(spec.answer.key, `"${spec.op}" answer.key`);
+      if (spec.answer.project || spec.receipt.mode === 'required') {
+        assertSyncFunction(spec.answer.project, `"${spec.op}" answer.project`);
+      }
       if (spec.lifecycleObjects) {
         for (const object of spec.lifecycleObjects) {
           const contract = getCoreObjectContract(object);
@@ -518,6 +557,9 @@ export function defineOwnerStorageOperations<
           }
           if (contract.states.length > 0) {
             assertSyncFunction(spec.effects, `"${spec.op}" effects`);
+            if (spec.answer !== ANSWERS_NO_RECORD) {
+              assertSyncFunction(spec.answer.project, `"${spec.op}" answer.project`);
+            }
           }
         }
       }
@@ -527,7 +569,6 @@ export function defineOwnerStorageOperations<
         }
         assertSyncFunction(spec.receipt.keyFromInput, `"${spec.op}" receipt.keyFromInput`);
         assertSyncFunction(spec.receipt.authorizeReplay, `"${spec.op}" receipt.authorizeReplay`);
-        assertSyncFunction(spec.receipt.projectReplay, `"${spec.op}" receipt.projectReplay`);
         assertSyncFunction(
           spec.receipt.checkPriorEffectOnMiss,
           `"${spec.op}" receipt.checkPriorEffectOnMiss`
@@ -549,7 +590,8 @@ export function defineOwnerStorageOperations<
           payload: unknown
         ) => StorageAuthorityDecision<unknown>,
         validateOutput: spec.validateOutput as (value: unknown, grant?: unknown) => unknown,
-        receipt: spec.receipt as StorageReceiptContract<unknown, unknown, unknown>,
+        answer: spec.answer as unknown as StorageAnswerContract,
+        receipt: spec.receipt as StorageReceiptContract,
         handler: spec.handler as StorageWriteHandler<unknown, unknown, unknown>,
       });
       ops[key] = Object.freeze({
@@ -946,6 +988,69 @@ function classifyStoredReceipt(
   return expiresAtMs > nowMs ? 'live' : 'expired';
 }
 
+const ENTITY_ID_IN_ANSWER =
+  /^[a-z]{2,8}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Finds a record id anywhere in an answer that claims to name no record. */
+function holdsEntityId(value: unknown): boolean {
+  if (typeof value === 'string') return ENTITY_ID_IN_ANSWER.test(value);
+  if (!value || typeof value !== 'object' || value instanceof Date) return false;
+  return Object.values(value).some(holdsEntityId);
+}
+
+/** Reads the record that a request names, before anything is written. */
+function readRequestedKey(
+  entry: RegisteredWriteEntry,
+  readCtx: StorageReadContext,
+  payload: unknown,
+  responseId: string | undefined
+): string | null {
+  const requested = entry.answer.requested(readCtx, payload);
+  assertSynchronousValue(requested);
+  // A receipt names its record too, and both must mean the same one.
+  if (responseId !== undefined && requested !== responseId) {
+    throw new ControlStoreWorkerError('integrity', 'not-committed');
+  }
+  return requested;
+}
+
+/** Builds the answer of one write and refuses it unless it names the requested record. */
+function buildAnswer(
+  entry: RegisteredWriteEntry,
+  readTx: StorageReadTx,
+  payload: unknown,
+  requested: string | null,
+  source: StorageAnswerSource,
+  grant: unknown
+): unknown {
+  const value = entry.answer.project
+    ? entry.answer.project(readTx, payload, source)
+    : source.written;
+  assertSynchronousValue(value);
+  const validated = entry.validateOutput(value, grant);
+  assertSynchronousValue(validated);
+  const cloned = assertStructuredCloneable(validated);
+  const key = entry.answer.key(cloned, payload);
+  const bound =
+    key === null ? source.receipt === null && !holdsEntityId(cloned) : key === requested;
+  if (!bound) throw new ControlStoreWorkerError('integrity', 'not-committed');
+  return cloned;
+}
+
+function readStoredReceipt(
+  tx: StorageReadTx,
+  requestKey: string
+): StoredIdempotencyReceipt | undefined {
+  return tx.get<StoredIdempotencyReceipt>(
+    `SELECT request_key AS requestKey, command_name AS commandName, request_id AS requestId,
+            scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
+            response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
+     FROM idempotency_requests
+     WHERE request_key = ?`,
+    requestKey
+  );
+}
+
 /** Runs one admitted handler between fixing its lifecycle effects and proving them. */
 function runWriteHandler(
   entry: RegisteredWriteEntry,
@@ -1007,24 +1112,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         const derived = ready.receipt!;
         requireIdempotencyRequestsTable(readTx);
 
-        const existing = readTx.get<{
-          readonly requestKey: string;
-          readonly commandName: string;
-          readonly requestId: string;
-          readonly scopeJson: string;
-          readonly inputHash: string;
-          readonly responseKind: string;
-          readonly responseId: string;
-          readonly createdAt: string;
-          readonly expiresAt: string | null;
-        }>(
-          `SELECT request_key AS requestKey, command_name AS commandName, request_id AS requestId,
-                  scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
-                  response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
-           FROM idempotency_requests
-           WHERE request_key = ?`,
-          derived.requestKey
-        );
+        const existing = readStoredReceipt(readTx, derived.requestKey);
 
         if (existing) {
           // Verify retained receipt identity, locator, and 7-day expiry BEFORE using it (A6).
@@ -1043,17 +1131,15 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
                 stage: 'replay',
               });
             }
-            const projected = entry.receipt.projectReplay(
+            const value = buildAnswer(
+              entry,
               readTx,
               ready.payload,
-              existing,
+              readRequestedKey(entry, readCtx, ready.payload, derived.responseId),
+              { written: undefined, receipt: existing },
               replayGrant
             );
-            assertSynchronousValue(projected);
-            const validated = entry.validateOutput(projected, replayGrant);
-            assertSynchronousValue(validated);
-            const cloned = assertStructuredCloneable(validated);
-            return { replayed: true, value: cloned as TResult };
+            return { replayed: true, value: value as TResult };
           }
         }
 
@@ -1072,10 +1158,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         );
         assertSynchronousValue(missCheck);
 
-        const rawValue = runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
-        const validated = entry.validateOutput(rawValue, writeGrant);
-        assertSynchronousValue(validated);
-        const cloned = assertStructuredCloneable(validated);
+        const requested = readRequestedKey(entry, readCtx, ready.payload, derived.responseId);
+        runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
 
         const expiresAt = new Date(nowMs + derived.ttlMs).toISOString();
         let writtenChanges: number;
@@ -1127,7 +1211,18 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           markStorageTxAborted(tx);
           throw new ControlStoreWorkerError('constraint', 'not-committed');
         }
-        return { replayed: false, value: cloned as TResult };
+        // The first answer comes from the same rows, through the same projection, as every later one.
+        const receipt = readStoredReceipt(readTx, derived.requestKey) ?? null;
+        if (!receipt) throw new ControlStoreWorkerError('integrity', 'not-committed');
+        const value = buildAnswer(
+          entry,
+          readTx,
+          ready.payload,
+          requested,
+          { written: undefined, receipt },
+          writeGrant
+        );
+        return { replayed: false, value: value as TResult };
       }
 
       // Non-receipt write: enforce current authority BEFORE handler runs (A2).
@@ -1136,11 +1231,17 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         entry.owner,
         'authorize'
       );
-      const rawValue = runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
-      const validated = entry.validateOutput(rawValue, writeGrant);
-      assertSynchronousValue(validated);
-      const cloned = assertStructuredCloneable(validated);
-      return { replayed: false, value: cloned as TResult };
+      const requested = readRequestedKey(entry, readCtx, ready.payload, undefined);
+      const written = runWriteHandler(entry, ctx, readCtx, ready.payload, writeGrant);
+      const value = buildAnswer(
+        entry,
+        readTx,
+        ready.payload,
+        requested,
+        { written, receipt: null },
+        writeGrant
+      );
+      return { replayed: false, value: value as TResult };
     },
     {
       ...options,

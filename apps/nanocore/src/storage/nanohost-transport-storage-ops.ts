@@ -24,6 +24,7 @@ import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
+  type StorageReadContext,
   type StorageReadTx,
   type StorageWriteTx,
 } from './core-write-operation-table.js';
@@ -607,6 +608,46 @@ function verifyDeploymentAdminInCoreTx(
   return { authorized: true, userId: actor.userId, tokenId: row.token_id };
 }
 
+/** The Token that a transport write names, or the identity that a decommission ends. */
+function requestedTransportKey(
+  tx: StorageReadTx,
+  command: MutateNanoHostTransportPayload['command']
+): string | null {
+  switch (command.kind) {
+    case 'issue':
+    case 'enroll':
+      return command.record.tokenId;
+    case 'verify':
+      return (
+        tx.get<{ readonly token_id: string }>(
+          'SELECT token_id FROM nanohost_transport_tokens WHERE token_hash = ?',
+          command.tokenHash
+        )?.token_id ?? null
+      );
+    case 'abort':
+      return command.predecessorTokenId;
+    case 'decommission':
+      return command.identityId;
+    default:
+      return command.tokenId;
+  }
+}
+
+function transportResultKey(result: ControlNanoHostTransportResult): string | null {
+  switch (result.kind) {
+    case 'record':
+      return result.record?.tokenId ?? null;
+    case 'rotation':
+      return result.result?.rotatedRecord.tokenId ?? null;
+    case 'abort':
+      return result.result?.predecessor.tokenId ?? null;
+    case 'decommission':
+      return result.records[0]?.ownerNanoHostIdentityId ?? null;
+    default:
+      return null;
+  }
+}
+
 /** Sealed Hosts transport token and admin-check operations registered in `storage-operations/hosts.ts`. */
 export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hosts', {
   available: {
@@ -870,6 +911,11 @@ export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hos
         });
       }
       return parsed.data;
+    },
+    answer: {
+      requested: (ctx: StorageReadContext, input: MutateNanoHostTransportPayload) =>
+        requestedTransportKey(ctx.tx, input.command),
+      key: transportResultKey,
     },
     receipt: { mode: 'none' },
     handler: (ctx, input: MutateNanoHostTransportPayload): ControlNanoHostTransportResult => {

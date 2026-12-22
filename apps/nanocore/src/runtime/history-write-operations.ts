@@ -2,14 +2,21 @@ import { isAbsolute } from 'node:path';
 import { type Item, ItemSchema, type Thread, ThreadSchema, TurnSchema } from '@openkit/protocol';
 import {
   defineOwnerStorageOperations,
+  type StorageAnswerSource,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
+  type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
-import { type HistoryWriter, putItem, refuseHistoryConflict } from './history-items.js';
+import {
+  type HistoryWriter,
+  isRecordedItem,
+  putItems,
+  refuseHistoryConflict,
+} from './history-items.js';
 import {
   authorizeHistoryCaller,
   type HistoryRequest,
@@ -32,6 +39,7 @@ import {
   createTurn,
   endTurn,
   endTurnEffects,
+  isEndedTurn,
   itemEffects,
   startTurn,
   type ThreadFacts,
@@ -101,13 +109,22 @@ function requireVisibleTurn(
   return row;
 }
 
-function writtenTurn(
-  ctx: StorageWriteContext,
-  input: HistoryRequest,
-  turnId: string,
-  events: readonly RetainedTurnEvent[]
-): TurnWritten {
-  return { turn: (readTurnRow(ctx.tx, input.owner, turnId) as TurnRow).turn, events };
+/** Answers with the named Turn as stored, and with the events that the write appended to it. */
+const turnAnswer = {
+  requested: (_ctx: StorageReadContext, input: { readonly turnId: string }) => input.turnId,
+  key: (result: TurnWritten) => result.turn.id,
+  project: (
+    tx: StorageReadTx,
+    input: HistoryWriteRequest & { readonly turnId: string },
+    { written }: StorageAnswerSource<readonly RetainedTurnEvent[]>
+  ): TurnWritten => {
+    if (written.some((event) => event.turnId !== input.turnId)) refuse('not_found', 'turn-event');
+    return { turn: storedTurn(tx, input, input.turnId), events: written };
+  },
+};
+
+function storedTurn(tx: StorageReadTx, input: HistoryRequest, turnId: string): TurnMetadata {
+  return (readTurnRow(tx, input.owner, turnId) ?? refuse('not_found', 'turn')).turn;
 }
 
 /** Only Core records what an executor produced; a person submits, stops and answers. */
@@ -155,6 +172,10 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     }),
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as Thread,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: { readonly thread: Thread }) => input.thread.id,
+      key: (thread: Thread) => thread.id,
+    },
     handler: (
       ctx: StorageWriteContext,
       input: HistoryWriteRequest & { readonly thread: Thread }
@@ -180,6 +201,10 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     }),
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as Thread,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: { readonly threadId: string }) => input.threadId,
+      key: (thread: Thread) => thread.id,
+    },
     handler: (
       ctx: StorageWriteContext,
       input: HistoryWriteRequest & { readonly threadId: string; readonly facts: ThreadFacts }
@@ -218,7 +243,15 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     },
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as TurnWritten,
-    handler: (ctx: StorageWriteContext, input: CreateTurnInput): TurnWritten => {
+    answer: {
+      requested: (_ctx: StorageReadContext, input: CreateTurnInput) => input.turn.id,
+      key: (result: TurnWritten) => result.turn.id,
+      project: (tx: StorageReadTx, input: CreateTurnInput): TurnWritten => ({
+        turn: storedTurn(tx, input, input.turn.id),
+        events: [],
+      }),
+    },
+    handler: (ctx: StorageWriteContext, input: CreateTurnInput): void => {
       const { turn, caller } = input;
       if (
         caller.kind === 'user' &&
@@ -230,9 +263,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       const existing = readTurnRow(ctx.tx, input.owner, turn.id);
       if (existing) {
         if (existing.turn.threadId !== turn.threadId) refuseHistoryConflict('turn-identity');
-        return { turn: existing.turn, events: [] };
+        return;
       }
-      return { turn: createTurn(writerOf(ctx, input), thread, input).turn, events: [] };
+      createTurn(writerOf(ctx, input), thread, input);
     },
   },
   turnRecord: {
@@ -250,7 +283,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
           // Received Items may also mark the Turn's source as external.
           optional: Object.keys(input.facts).length === 0,
         },
-        ...itemEffects(input.items),
+        ...itemEffects(ctx.tx, input.items),
       ];
     },
     validateInput: (payload: unknown): RecordTurnInput => {
@@ -266,17 +299,24 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     },
     authorize: (_ctx: unknown, input: RecordTurnInput) => authorizeCore(input),
     validateOutput: (value: unknown) => value as TurnWritten,
-    handler: (ctx: StorageWriteContext, input: RecordTurnInput): TurnWritten => {
+    answer: turnAnswer,
+    handler: (ctx: StorageWriteContext, input: RecordTurnInput): readonly RetainedTurnEvent[] => {
       const writer = writerOf(ctx, input);
-      const { turn } = requireVisibleTurn(ctx, input, input.turnId);
-      if (input.start) startTurn(writer, turn.id);
-      if (Object.keys(input.facts).length > 0) updateTurnFacts(writer, turn.id, input.facts);
-      for (const item of input.items) {
-        if (item.turnId !== turn.id) refuseHistoryConflict('item-turn');
-        putItem(writer, item);
+      const { turn, state } = requireVisibleTurn(ctx, input, input.turnId);
+      const hasFacts = Object.keys(input.facts).length > 0;
+      if (isEndedTurn(state)) {
+        // An ended Turn is closed. Only a repeat of what it already holds is not a new write.
+        const repeated =
+          !input.start &&
+          !hasFacts &&
+          input.events.length === 0 &&
+          input.items.every((item) => item.turnId === turn.id && isRecordedItem(ctx.tx, item));
+        return repeated ? [] : refuseHistoryConflict('turn-ended');
       }
-      const events = appendTurnEvents(writer, turn.id, turn.threadId, input.events);
-      return writtenTurn(ctx, input, turn.id, events);
+      if (input.start) startTurn(writer, turn.id);
+      if (hasFacts) updateTurnFacts(writer, turn.id, input.facts);
+      putItems(writer, turn.id, input.items);
+      return appendTurnEvents(writer, turn.id, turn.threadId, input.events);
     },
   },
   turnCancel: {
@@ -304,6 +344,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     },
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as TurnWritten,
+    answer: turnAnswer,
     handler: (
       ctx: StorageWriteContext,
       input: HistoryWriteRequest & {
@@ -312,14 +353,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         readonly abortDeadlineAt: string;
         readonly requestId: string | null;
       }
-    ): TurnWritten => {
+    ): readonly RetainedTurnEvent[] => {
       requireVisibleTurn(ctx, input, input.turnId);
-      return writtenTurn(
-        ctx,
-        input,
-        input.turnId,
-        cancelTurn(writerOf(ctx, input), input.turnId, input)
-      );
+      return cancelTurn(writerOf(ctx, input), input.turnId, input);
     },
   },
   turnEnd: {
@@ -335,6 +371,10 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       if (!['completed', 'failed', 'cancelled', 'interrupted'].includes(ending?.outcome)) {
         refuse('invalid_request', 'outcome');
       }
+      // What is unfinished goes through `recordTurn`; the ending seals it with an unknown outcome.
+      if (ending.items?.some((item) => item.status === 'in_progress')) {
+        refuse('invalid_request', 'open-item');
+      }
       return {
         ...parseWriteRequest(payload),
         turnId: text(payload, 'turnId'),
@@ -346,17 +386,13 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     },
     authorize: (_ctx: unknown, input: HistoryRequest) => authorizeCore(input),
     validateOutput: (value: unknown) => value as TurnWritten,
+    answer: turnAnswer,
     handler: (
       ctx: StorageWriteContext,
       input: HistoryWriteRequest & { readonly turnId: string; readonly ending: TurnEnding }
-    ): TurnWritten => {
+    ): readonly RetainedTurnEvent[] => {
       requireVisibleTurn(ctx, input, input.turnId);
-      return writtenTurn(
-        ctx,
-        input,
-        input.turnId,
-        endTurn(writerOf(ctx, input), input.turnId, input.ending)
-      );
+      return endTurn(writerOf(ctx, input), input.turnId, input.ending);
     },
   },
 });

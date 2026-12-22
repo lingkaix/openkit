@@ -69,20 +69,50 @@ interface CurrentItemColumns {
   readonly read_metadata_json: string | null;
 }
 
+/** Whether an Item is already stored exactly as given. Only then may a write leave it out. */
+export function isRecordedItem(tx: StorageReadTx, item: Item): boolean {
+  const current = readCurrentItem(tx, item.id);
+  if (!current || current.turn_id !== item.turnId) return false;
+  const { reference } = JSON.parse(current.content_json) as Partial<ContentBody>;
+  return reference?.contentDigest === `sha256:${sha256Hex(itemBodyText(item))}`;
+}
+
+/**
+ * Records Items in the given order. One write may carry several revisions of an Item; when its last
+ * one is stored already, the earlier ones are too.
+ */
+export function putItems(writer: HistoryWriter, turnId: string, items: readonly Item[]): void {
+  const last = new Map(items.map((item) => [item.id, item]));
+  const recorded = new Set(
+    [...last.values()].filter((item) => isRecordedItem(writer.tx, item)).map((item) => item.id)
+  );
+  for (const item of items) {
+    if (item.turnId !== turnId) refuseHistoryConflict('item-turn');
+    if (!recorded.has(item.id)) putItem(writer, item);
+  }
+}
+
 /**
  * Records one Item as given: creates it, or appends its next revision.
  *
  * An identical repeat changes nothing. A sealed Item never changes, and no revision may change who
- * or what the Item is. The Turn must still be open.
+ * or what the Item is. An ended Turn takes no new Item. Work is open only while the Turn runs or
+ * stops: a Turn that is queued or waits holds sealed Items only.
  */
 export function putItem(writer: HistoryWriter, item: Item): void {
   const { tx, owner, now } = writer;
   const turn = readTurnRow(tx, owner, item.turnId);
   if (!turn || turn.turn.threadId !== item.threadId) refuseHistoryConflict('item-turn');
+  if (isRecordedItem(tx, item)) return;
   if (['Completed', 'Failed', 'Cancelled'].includes(turn.state)) {
-    // A repeat of what the ended Turn already holds is not a new write.
-    if (readCurrentItem(tx, item.id)?.content_json.includes(sha256Hex(itemBodyText(item)))) return;
     refuseHistoryConflict('turn-ended');
+  }
+  if (turn.state !== 'Running' && turn.state !== 'Cancelling') {
+    const stored = readCurrentItem(tx, item.id);
+    const open = [item.status, stored && JSON.parse(stored.content_json).status];
+    if (open.some((status) => status && retainedItemState[status as Item['status']] === 'Open')) {
+      refuseHistoryConflict('open-item-turn-state');
+    }
   }
   writeItemRevision(writer, item);
   if (

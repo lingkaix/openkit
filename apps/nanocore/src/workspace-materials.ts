@@ -56,12 +56,14 @@ import {
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
   defineOwnerStorageOperations,
   type ReceiptDescriptor,
   StorageOperationRefusalError,
   type StorageReadTx,
   type StorageWriteTx,
+  type StoredIdempotencyReceipt,
 } from './storage/core-write-operation-table.js';
 import type { WorkspaceDb } from './storage/db.js';
 import {
@@ -637,7 +639,7 @@ function assertThreadExistsInTx(
   }
 }
 
-function projectMaterialReplay(
+function projectMaterialResult(
   tx: StorageReadTx,
   workspaceId: string,
   command: IdempotentMaterialCommand,
@@ -652,7 +654,7 @@ function projectMaterialReplay(
     switch (command.mode) {
       case 'create':
         getWorkspaceMaterial(db, responseId);
-        return { mode: command.mode, value: { materialId: responseId }, replayed: true };
+        return { mode: command.mode, value: { materialId: responseId }, replayed: false };
       case 'save': {
         const revision = findRevision(db, command.input.materialId, responseId);
         if (revision?.createdByRequestId !== command.receipt.requestId) {
@@ -665,7 +667,7 @@ function projectMaterialReplay(
         return {
           mode: command.mode,
           value: { materialId: command.input.materialId, revisionId: responseId },
-          replayed: true,
+          replayed: false,
         };
       }
       case 'bind':
@@ -691,7 +693,7 @@ function projectMaterialReplay(
         return ControlMaterialCommandResultSchema.parse({
           mode: command.mode,
           value: { materialId: input.materialId, threadId: input.threadId, outcome },
-          replayed: true,
+          replayed: false,
         });
       }
       case 'range-judgement':
@@ -714,7 +716,7 @@ function projectMaterialReplay(
             'The Material receipt has no matching judgement owner.'
           );
         }
-        return { mode: command.mode, value: { judgement }, replayed: true };
+        return { mode: command.mode, value: { judgement }, replayed: false };
       }
     }
   } catch (error: unknown) {
@@ -724,6 +726,21 @@ function projectMaterialReplay(
       { owner: 'Files', check: 'material-replay', stage: 'replay' },
       { cause: error }
     );
+  }
+}
+
+/** The record that a Material answer names, in the terms of its receipt. */
+function materialResultKey(result: ControlMaterialCommandResult): string | null {
+  switch (result.mode) {
+    case 'save':
+      return result.value.revisionId;
+    case 'range-judgement':
+    case 'range-correct':
+      return result.value.judgement.requestId;
+    case 'consume':
+      return null;
+    default:
+      return result.value.materialId;
   }
 }
 
@@ -991,6 +1008,19 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
     authorize: (ctx, payload: MaterialCommandStoragePayload) =>
       authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
     validateOutput: (value: unknown) => ControlMaterialCommandResultSchema.parse(value),
+    answer: {
+      requested: (_ctx, payload: MaterialCommandStoragePayload) =>
+        describeMaterialCommandReceipt(payload.workspaceId, payload.command).responseId,
+      key: materialResultKey,
+      project: (tx, payload: MaterialCommandStoragePayload, { receipt }) =>
+        projectMaterialResult(
+          tx,
+          payload.workspaceId,
+          payload.command,
+          (receipt as StoredIdempotencyReceipt).responseId,
+          payload.caller
+        ),
+    },
     receipt: {
       mode: 'required',
       commandName: 'files.material.command',
@@ -998,18 +1028,10 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
         describeMaterialCommandReceipt(payload.workspaceId, payload.command),
       authorizeReplay: (ctx, payload: MaterialCommandStoragePayload) =>
         authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
-      projectReplay: (tx, payload: MaterialCommandStoragePayload, receipt) =>
-        projectMaterialReplay(
-          tx,
-          payload.workspaceId,
-          payload.command,
-          receipt.responseId,
-          payload.caller
-        ),
       checkPriorEffectOnMiss: (tx, payload: MaterialCommandStoragePayload) =>
         checkMaterialPriorEffectOnMiss(tx, payload.workspaceId, payload.command),
     },
-    handler: (ctx, payload: MaterialCommandStoragePayload): ControlMaterialCommandResult => {
+    handler: (ctx, payload: MaterialCommandStoragePayload): void => {
       const db: MaterialWriteDb = { workspaceId: payload.workspaceId, tx: ctx.tx };
       const { command } = payload;
       try {
@@ -1023,56 +1045,32 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
         }
         switch (command.mode) {
           case 'create':
-            return {
-              mode: command.mode,
-              value: createWorkspaceMaterial(db, command.input),
-              replayed: false,
-            };
+            createWorkspaceMaterial(db, command.input);
+            return;
           case 'save':
-            return {
-              mode: command.mode,
-              value: saveWorkspaceMaterialRevision(db, command.input),
-              replayed: false,
-            };
+            saveWorkspaceMaterialRevision(db, command.input);
+            return;
           case 'bind':
-            return {
-              mode: command.mode,
-              value: bindThreadMaterial(db, command.input),
-              replayed: false,
-            };
+            bindThreadMaterial(db, command.input);
+            return;
           case 'unbind':
-            return {
-              mode: command.mode,
-              value: unbindThreadMaterial(db, command.input),
-              replayed: false,
-            };
+            unbindThreadMaterial(db, command.input);
+            return;
           case 'exclude':
-            return {
-              mode: command.mode,
-              value: excludeThreadMaterial(db, command.input),
-              replayed: false,
-            };
+            excludeThreadMaterial(db, command.input);
+            return;
           case 'restore':
-            return {
-              mode: command.mode,
-              value: restoreThreadMaterial(db, command.input),
-              replayed: false,
-            };
+            restoreThreadMaterial(db, command.input);
+            return;
           case 'range-judgement':
-            return {
-              mode: command.mode,
-              value: { judgement: appendMaterialJudgement(db, command.input) },
-              replayed: false,
-            };
+            appendMaterialJudgement(db, command.input);
+            return;
           case 'range-correct':
-            return {
-              mode: command.mode,
-              value: { judgement: correctMaterialRange(db, command.input) },
-              replayed: false,
-            };
+            correctMaterialRange(db, command.input);
+            return;
         }
       } catch (error: unknown) {
-        return mapMaterialErrorToStorageRefusal(error, 'execute');
+        mapMaterialErrorToStorageRefusal(error, 'execute');
       }
     },
   },
@@ -1100,6 +1098,7 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
     authorize: (ctx, payload: MaterialConsumeStoragePayload) =>
       authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
     validateOutput: (value: unknown) => ControlMaterialCommandResultSchema.parse(value),
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx, payload: MaterialConsumeStoragePayload): ControlMaterialCommandResult => {
       const db: MaterialWriteDb = { workspaceId: payload.workspaceId, tx: ctx.tx };
@@ -1245,7 +1244,7 @@ export async function executeControlMaterialCommand<T extends ControlMaterialCom
   }
   return {
     ...result,
-    replayed: outcome.replayed || result.replayed,
+    replayed: outcome.replayed,
   } as Extract<ControlMaterialCommandResult, { mode: T['mode'] }>;
 }
 

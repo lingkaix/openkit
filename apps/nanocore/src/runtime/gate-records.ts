@@ -1,0 +1,141 @@
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import { type LifecycleEffect, runLifecycleTransition } from '../storage/lifecycle-commit-p03.js';
+
+/** Every column of a Gate row, in the shape that readers decode. */
+export const SELECT_GATE_COLUMNS = `
+  request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
+  kind, requester_kind, agent_id, launch_id, responsible_user_id,
+  state, resolution, deciding_actor_kind, deciding_actor_id, deciding_actor_context_json,
+  decided_at, answer_map_json, ending, invalidating_event, ending_actor_kind,
+  ending_actor_id, ended_at, server_id, catalog_revision, schema_snapshot_id,
+  tool_name, canonical_arguments_json, arguments_digest, package_digest, policy_decision_id,
+  authorization_context_json, governed_intent_json, questions_json, approval_kind,
+  title, description, claim, execution_call_id, disposition, disposition_reason,
+  held_result_json, publication_turn_id, invalidation_turn_id, delivery,
+  delivery_turn_id, delivery_cause, assistant_handoff_json, created_at, updated_at
+`;
+
+/** Reads one Gate row. */
+export function selectGateRow(tx: StorageReadTx, requestId: string): StoredGateRow | undefined {
+  return tx.get<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE request_id = ?`,
+    requestId
+  );
+}
+
+/** Every pending Gate of a Turn that ends must end with it. */
+export function pendingGateEffects(tx: StorageReadTx, turnId: string): LifecycleEffect[] {
+  return tx
+    .all<{ readonly request_id: string }>(
+      `SELECT request_id FROM pending_requests
+       WHERE raising_turn_id = ? AND state = 'pending'`,
+      turnId
+    )
+    .map(({ request_id: requestId }) => ({
+      object: 'Gate',
+      subjectKey: { requestId },
+      endsIn: ['Denied'],
+    }));
+}
+
+/** Records one Gate step in the audit of the same transaction. */
+export function writeGateAuditInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly itemId: string;
+    readonly requestId: string;
+    readonly actorKind: 'user' | 'system';
+    readonly actorId: string;
+    readonly action: string;
+    readonly outcome: 'succeeded' | 'denied';
+    readonly summary: string;
+    readonly now: string;
+  }
+): void {
+  appendAuditEvent(
+    tx,
+    prepareAuditEvent({
+      workspaceId: input.workspaceId,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      itemId: input.itemId,
+      requestId: input.requestId,
+      actor:
+        input.actorKind === 'user'
+          ? { kind: 'user', id: input.actorId }
+          : { kind: 'system', id: input.actorId, responsibleUserId: null },
+      category: 'approval',
+      action: input.action,
+      resource: `gate:${input.requestId}`,
+      outcome: input.outcome,
+      summary: input.summary,
+      now: new Date(input.now),
+    })
+  );
+}
+
+/**
+ * Ends every pending Gate of a Turn that is ending, in the Turn's own transaction.
+ *
+ * A captured call behind such a Gate never runs.
+ */
+export function endPendingGatesOfTurn(
+  tx: StorageWriteTx,
+  input: {
+    readonly turnId: string;
+    readonly reason: 'cancelled' | 'expired';
+    readonly endingActorId: string;
+    readonly now: string;
+  }
+): void {
+  const pending = tx.all<{ readonly request_id: string }>(
+    `SELECT request_id FROM pending_requests WHERE raising_turn_id = ? AND state = 'pending'`,
+    input.turnId
+  );
+  for (const { request_id: requestId } of pending) {
+    const gate = selectGateRow(tx, requestId) as StoredGateRow;
+    const { after } = runLifecycleTransition(tx, {
+      object: 'Gate',
+      ownerModule: 'History',
+      edgeId: 'G_2',
+      subjectKey: { requestId },
+      expectedVersion: gate.updated_at,
+      originalKey: `gate:G_2:turn-ended:${requestId}`,
+      requestId,
+      committedAt: input.now,
+      decide: () => ({
+        authorized: true,
+        patch: {
+          outcome: 'invalidated',
+          invalidatingEvent: input.reason === 'expired' ? 'expired' : 'turn_ended',
+          endingActorKind: 'system',
+          endingActorId: input.endingActorId,
+          endedAt: input.now,
+          claim: 'finished',
+          disposition: gate.kind === 'approval' ? 'denied-not-executed' : null,
+          dispositionReason: input.reason,
+          updatedAt: input.now,
+        },
+      }),
+      intent: () => ({ requestId, ending: 'invalidated', reason: input.reason }),
+    });
+    writeGateAuditInTx(tx, {
+      workspaceId: after.workspace_id,
+      threadId: after.thread_id,
+      turnId: after.raising_turn_id,
+      itemId: after.request_item_id,
+      requestId,
+      actorKind: 'system',
+      actorId: input.endingActorId,
+      action: 'gate.invalidate',
+      outcome: 'denied',
+      summary: 'Pending request ended with its Turn.',
+      now: input.now,
+    });
+  }
+}

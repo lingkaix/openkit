@@ -1109,6 +1109,10 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     authorize: (ctx, p: DefineSchedulePayload) =>
       authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
     validateOutput: (value: unknown): Schedule | null => value as Schedule | null,
+    answer: {
+      requested: (_ctx, p: DefineSchedulePayload) => p.mutation.id,
+      key: (schedule: Schedule | null) => schedule?.id ?? null,
+    },
     receipt: { mode: 'none' },
     handler: (ctx, p: DefineSchedulePayload): Schedule | null => defineScheduleInTx(ctx.tx, p),
   },
@@ -1162,6 +1166,14 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
         readonly occurrences: RecurringOccurrence[];
         readonly next: { readonly at: number; readonly id: string } | null;
       },
+    answer: {
+      // A scan answers for its Workspace with every occurrence that became due there.
+      requested: (_ctx, p: ScanPayload) => p.workspaceId,
+      key: (page: { readonly occurrences: readonly RecurringOccurrence[] }, p: ScanPayload) =>
+        page.occurrences.every((entry) => entry.workspaceId === p.workspaceId)
+          ? p.workspaceId
+          : null,
+    },
     receipt: { mode: 'none' },
     handler: (ctx, p: ScanPayload) => scanWorkspaceSchedulesInTx(ctx.tx, p),
   },
@@ -1200,6 +1212,11 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     authorize: (ctx, p: RecordEventPayload) =>
       authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
     validateOutput: (value: unknown): RecurringOccurrence => value as RecurringOccurrence,
+    answer: {
+      requested: (_ctx, p: RecordEventPayload) => JSON.stringify([p.scheduleId, p.eventKey]),
+      key: ({ scheduleId, source }: RecurringOccurrence) =>
+        source.kind === 'event' ? JSON.stringify([scheduleId, source.eventKey]) : null,
+    },
     receipt: { mode: 'none' },
     handler: (ctx, p: RecordEventPayload): RecurringOccurrence =>
       recordEventOccurrenceInTx(ctx.tx, p),
@@ -1233,6 +1250,10 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     authorize: (ctx, p: SettleOutcomePayload) =>
       authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
     validateOutput: (value: unknown): RecurringOccurrence => value as RecurringOccurrence,
+    answer: {
+      requested: (_ctx, p: SettleOutcomePayload) => p.queueEntryId,
+      key: (occurrence: RecurringOccurrence) => occurrence.queueEntryId,
+    },
     receipt: { mode: 'none' },
     handler: (ctx, p: SettleOutcomePayload): RecurringOccurrence => settleOutcomeInTx(ctx.tx, p),
   },

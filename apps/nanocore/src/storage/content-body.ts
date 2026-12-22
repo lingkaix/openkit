@@ -12,7 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -154,7 +154,7 @@ export function storeContentBody(
  * unreferenced file; it never removes a file that another record can name.
  */
 function publishImmutableFile(directory: string, digest: string, bytes: Buffer): void {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (realpathSync(directory) !== resolve(directory)) {
     throw new Error('Content directory is not canonical.');
   }
@@ -176,10 +176,19 @@ function publishImmutableFile(directory: string, digest: string, bytes: Buffer):
     closeSync(file);
     unlinkSync(temporary);
   }
-  const parent = openSync(directory, 'r');
+  // A new directory is durable only when the directory that holds it is, up to the first old one.
+  const last = created === undefined ? directory : dirname(created);
+  for (let current = directory; ; current = dirname(current)) {
+    syncDirectory(current);
+    if (current === last) return;
+  }
+}
+
+function syncDirectory(directory: string): void {
+  const handle = openSync(directory, 'r');
   try {
-    fsyncSync(parent);
+    fsyncSync(handle);
   } finally {
-    closeSync(parent);
+    closeSync(handle);
   }
 }

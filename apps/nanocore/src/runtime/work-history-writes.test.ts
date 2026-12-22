@@ -237,6 +237,57 @@ it('keeps what an ended Turn and a sealed Item say', async () => {
   expect((await getTurn(as(MEMBER), turnId)).items).toEqual([sealed]);
 });
 
+it('repeats an ending only when it asks for exactly what is stored', async () => {
+  const threadId = await newThread();
+  const turnId = await runningTurn(threadId);
+  const answer = text(threadId, turnId, 'original');
+  const ending = {
+    outcome: 'completed' as const,
+    items: [answer],
+    events: [{ data: { type: 'item-completed', itemId: answer.id, item: answer } }],
+  };
+  await endTurn(as(CORE_CALLER), turnId, ending);
+  const stored = await getTurnEvents(as(MEMBER), turnId);
+  expect((await endTurn(as(CORE_CALLER), turnId, ending)).events).toEqual([]);
+  for (const changed of [
+    { ...ending, items: [{ ...answer, text: 'changed' } as Item] },
+    { ...ending, items: [answer, text(threadId, turnId, 'one more')] },
+    { ...ending, events: [] },
+  ]) {
+    await expect(endTurn(as(CORE_CALLER), turnId, changed)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+  }
+  expect((await getTurn(as(MEMBER), turnId)).items).toEqual([answer]);
+  expect(await getTurnEvents(as(MEMBER), turnId)).toEqual(stored);
+});
+
+it('appends nothing to an ended Turn and does not report it as stopped', async () => {
+  const threadId = await newThread();
+  const turnId = await runningTurn(threadId);
+  const draft = text(threadId, turnId, 'dra', 'in_progress');
+  await recordTurn(as(CORE_CALLER), turnId, { items: [draft], events: [created(draft)] });
+  const answer = { ...draft, text: 'draft', status: 'completed', completedAt: TIME } as Item;
+  await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed', items: [answer] });
+  const stored = await getTurnEvents(as(MEMBER), turnId);
+  for (const step of [
+    { events: [created(draft)] },
+    { items: [draft] },
+    { facts: { configVersion: 2 } },
+  ]) {
+    await expect(recordTurn(as(CORE_CALLER), turnId, step)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+  }
+  await expect(cancelTurn(as(MEMBER), turnId, { outcome: 'cancelled' })).rejects.toMatchObject({
+    code: 'conflict',
+  });
+  // A lost reply may be asked for again.
+  await recordTurn(as(CORE_CALLER), turnId, { items: [answer] });
+  expect(await getTurnEvents(as(MEMBER), turnId)).toEqual(stored);
+  expect((await getTurn(as(MEMBER), turnId)).status).toBe('completed');
+});
+
 it('commits a step completely or not at all', async () => {
   const threadId = await newThread();
   const turnId = await runningTurn(threadId);
@@ -274,6 +325,10 @@ it('ends the pending requests of a Turn that is stopped while it waits', async (
     status: 'running',
     items: [{ type: 'approval-request', approvalRequestId: requestId, title: 'Publish?' }],
   });
+  // Nothing is open while the Turn waits, so every way to end it leaves finished Items only.
+  await expect(
+    recordTurn(as(CORE_CALLER), turnId, { items: [text(threadId, turnId, 'dra', 'in_progress')] })
+  ).rejects.toMatchObject({ code: 'conflict' });
   await cancelTurn(as(MEMBER), turnId, { outcome: 'cancelled' });
   expect((await getTurn(as(MEMBER), turnId)).status).toBe('cancelled');
   expect(
