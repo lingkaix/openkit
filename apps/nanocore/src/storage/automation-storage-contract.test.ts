@@ -21,7 +21,7 @@ import {
   type IdempotentCommandStoreLike,
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
-import { workspaceHistory } from '../runtime/work-history.js';
+import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { createAutomationTurn, createThread, createTurn } from '../runtime/work-history-writes.js';
 import * as schedulerRecords from '../scheduler-records.js';
 import { automationStorageOps } from './automation-storage-ops.js';
