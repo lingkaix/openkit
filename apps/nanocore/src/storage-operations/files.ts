@@ -41,14 +41,17 @@ import {
 } from '../runtime/workspace-snapshot-chain.js';
 import { listWorkspaceChangeSets } from '../runtime/workspace-sync-records.js';
 import {
+  ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
   defineOwnerStorageOperations,
   type SealedStorageOperationBundle,
   StorageOperationRefusalError,
   type StorageReadTx,
   type StorageWriteTx,
+  type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { recordWorkspaceEvidenceBundle } from '../storage/evidence-bundle-records.js';
 import {
   authorizeWorkspaceCaller,
   parseStorageCaller,
@@ -330,6 +333,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => WorkspaceApplyPlanSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: { readonly plan: WorkspaceApplyPlan }) => input.plan.id,
+      key: (result: WorkspaceApplyPlan) => result.id,
+    },
     receipt: { mode: 'none' },
     handler: (ctx, input: { readonly workspaceId: string; readonly plan: WorkspaceApplyPlan }) => {
       try {
@@ -377,6 +384,30 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         readonly inputSnapshots: WorkspaceInputSnapshot[];
         readonly materializationRecords: WorkspaceMaterializationRecord[];
       },
+    answer: {
+      requested: (
+        _ctx,
+        input: {
+          readonly workspaceId: string;
+          readonly inputSnapshots: readonly WorkspaceInputSnapshot[];
+          readonly materializationRecords: readonly WorkspaceMaterializationRecord[];
+        }
+      ) =>
+        input.inputSnapshots.length > 0 || input.materializationRecords.length > 0
+          ? input.workspaceId
+          : null,
+      key: (result: {
+        readonly inputSnapshots: WorkspaceInputSnapshot[];
+        readonly materializationRecords: WorkspaceMaterializationRecord[];
+      }) => {
+        const workspaceIds = [
+          ...result.inputSnapshots.map((snapshot) => snapshot.workspaceId),
+          ...result.materializationRecords.map((record) => record.workspaceId),
+        ];
+        if (workspaceIds.length === 0) return null;
+        return workspaceIds.every((id) => id === workspaceIds[0]) ? workspaceIds[0]! : 'mismatch';
+      },
+    },
     receipt: { mode: 'none' },
     handler: (
       ctx,
@@ -390,10 +421,12 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
         return {
           inputSnapshots: input.inputSnapshots.map((snapshot) =>
-            recordWorkspaceInputSnapshot(db, snapshot)
+            recordWorkspaceInputSnapshot(ctx.tx, snapshot)
           ),
           materializationRecords: input.materializationRecords.map((record) =>
-            recordWorkspaceMaterializationRecord(db, record)
+            recordWorkspaceMaterializationRecord(ctx.tx, record, {
+              recordEvidence: (bundle) => recordWorkspaceEvidenceBundle(db, bundle),
+            })
           ),
         };
       } catch (error: unknown) {
@@ -424,18 +457,18 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => value as { readonly ok: true },
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (
       ctx,
       input: { readonly workspaceId: string; readonly baseline: FilesBaselinePublishInput }
     ) => {
       try {
-        const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
         if (input.baseline.action === 'initialize') {
-          authorizeWorkspaceBaselineInitialization(db, input.baseline.identity);
+          authorizeWorkspaceBaselineInitialization(ctx.tx, input.baseline.identity);
         } else {
           acceptWorkspaceBaseline(
-            db,
+            ctx.tx,
             input.baseline.identity,
             input.baseline.head,
             input.baseline.expectedTree,
@@ -475,6 +508,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => ControlWorkspaceCaptureResultSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: { readonly workspaceId: string }) => input.workspaceId,
+      key: (result: ControlWorkspaceCaptureResult) =>
+        result.kind === 'receipt' ? result.receipt.identity.workspaceId : result.record.workspaceId,
+    },
     receipt: { mode: 'none' },
     handler: (
       ctx,
@@ -507,42 +545,59 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             409
           );
         }
+        const recordEvidence = (bundle: Parameters<typeof recordWorkspaceEvidenceBundle>[1]) => {
+          recordWorkspaceEvidenceBundle(db, bundle);
+        };
         if (capture.action === 'claim') {
           const record = recordWorkspaceCaptureRecovery(
-            db,
+            ctx.tx,
+            input.workspaceId,
             capture.anchor,
             capture.identity,
             null,
-            capture.successorAttemptId
+            capture.successorAttemptId,
+            recordEvidence
           );
           return ControlWorkspaceCaptureResultSchema.parse({ kind: 'recovery', record });
         }
         if (capture.action === 'recover') {
           const record = recordWorkspaceCaptureRecovery(
-            db,
+            ctx.tx,
+            input.workspaceId,
             capture.anchor,
             capture.identity,
-            source
+            source,
+            undefined,
+            recordEvidence
           );
           return ControlWorkspaceCaptureResultSchema.parse({ kind: 'recovery', record });
         }
         if (capture.action === 'complete') {
           const record = completeWorkspaceCaptureRecovery(
-            db,
+            ctx.tx,
+            input.workspaceId,
             capture.anchor,
             capture.identity,
-            source
+            source,
+            recordEvidence
           );
           return ControlWorkspaceCaptureResultSchema.parse({ kind: 'recovery', record });
         }
         const outcome = acceptWorkspaceCapture(
-          db,
+          ctx.tx,
           capture.identity,
           capture.result,
           candidateBuffer
         );
         if (capture.idleAnchor) {
-          completeWorkspaceCaptureRecovery(db, capture.idleAnchor, capture.identity, source);
+          completeWorkspaceCaptureRecovery(
+            ctx.tx,
+            input.workspaceId,
+            capture.idleAnchor,
+            capture.identity,
+            source,
+            recordEvidence
+          );
         }
         return ControlWorkspaceCaptureResultSchema.parse({
           kind: 'receipt',
@@ -587,6 +642,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => value as { readonly ok: true },
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (
       ctx,
@@ -626,6 +682,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => value as WorkspaceSyncReviewItem,
+    answer: {
+      requested: (_ctx, input: { readonly decision: ControlWorkspaceReviewDecision }) =>
+        input.decision.reviewId,
+      key: (result: WorkspaceSyncReviewItem) => result.review.id,
+    },
     receipt: { mode: 'none' },
     handler: (
       ctx,
@@ -664,6 +725,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => value as { readonly ok: true },
+    answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (
       ctx,
@@ -725,6 +787,25 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) => value as WorkspaceReconciliationRecord,
+    answer: {
+      requested: (_ctx, input: { readonly reconciliationRecordId: string }) =>
+        input.reconciliationRecordId,
+      key: (result: WorkspaceReconciliationRecord) => result.id,
+      project: (tx, input: { readonly workspaceId: string }, { receipt }) => {
+        const storedReceipt = receipt as StoredIdempotencyReceipt;
+        const record = listWorkspaceReconciliationRecords(tx, input.workspaceId).find(
+          (candidate) => candidate.id === storedReceipt.responseId
+        );
+        if (!record) {
+          throw new StorageOperationRefusalError('not_found', {
+            owner: 'Files',
+            check: 'recovery-replay',
+            stage: 'replay',
+          });
+        }
+        return record;
+      },
+    },
     receipt: {
       mode: 'required',
       commandName: 'workspace_sync.recovery.decide',
@@ -747,20 +828,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         ctx,
         input: { readonly workspaceId: string; readonly caller: StorageCaller }
       ) => authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      projectReplay: (tx, input: { readonly workspaceId: string }, receipt) => {
-        const record = listWorkspaceReconciliationRecords(
-          readTxAsWorkspaceDb(input.workspaceId, tx),
-          input.workspaceId
-        ).find((candidate) => candidate.id === receipt.responseId);
-        if (!record) {
-          throw new StorageOperationRefusalError('not_found', {
-            owner: 'Files',
-            check: 'recovery-replay',
-            stage: 'replay',
-          });
-        }
-        return record;
-      },
       checkPriorEffectOnMiss: () => undefined,
     },
     handler: (
@@ -771,19 +838,18 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         readonly decision: WorkspaceRecoveryDecision;
         readonly decidedAt: string;
       }
-    ) => {
+    ): void => {
       try {
-        const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
-        return resolveWorkspaceReconciliationRecord({
-          workspaceDb: db,
+        resolveWorkspaceReconciliationRecord({
+          tx: ctx.tx,
           workspaceId: input.workspaceId,
           reconciliationRecordId: input.reconciliationRecordId,
           decision: input.decision,
           decidedAt: input.decidedAt,
-          workerOutputManifests: listWorkerOutputManifests(db, input.workspaceId),
+          workerOutputManifests: listWorkerOutputManifests(ctx.tx, input.workspaceId),
         });
       } catch (error: unknown) {
-        return mapFilesError(error, 'execute');
+        mapFilesError(error, 'execute');
       }
     },
   },
@@ -834,15 +900,15 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           case 'review':
             return getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
           case 'input-snapshots':
-            return listWorkspaceInputSnapshots(db, input.workspaceId);
+            return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId);
           case 'materializations':
-            return listWorkspaceMaterializationRecords(db, input.workspaceId);
+            return listWorkspaceMaterializationRecords(ctx.tx, input.workspaceId);
           case 'backend-handles':
-            return listBackendWorkspaceHandles(db, input.workspaceId);
+            return listBackendWorkspaceHandles(ctx.tx, input.workspaceId);
           case 'output-manifests':
-            return listWorkerOutputManifests(db, input.workspaceId);
+            return listWorkerOutputManifests(ctx.tx, input.workspaceId);
           case 'change-sets':
-            return listWorkspaceChangeSets(db, input.workspaceId);
+            return listWorkspaceChangeSets(ctx.tx, input.workspaceId);
           case 'staged-reviews':
             return listWorkspaceSyncReviews(db, input.workspaceId).map((item) => item.review);
           case 'apply-results':
@@ -852,9 +918,9 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           case 'apply-plans':
             return listWorkspaceApplyPlans(db, input.workspaceId);
           case 'reconciliations':
-            return listWorkspaceReconciliationRecords(db, input.workspaceId);
+            return listWorkspaceReconciliationRecords(ctx.tx, input.workspaceId);
           case 'quarantines':
-            return listWorkspaceQuarantineRecords(db, input.workspaceId);
+            return listWorkspaceQuarantineRecords(ctx.tx, input.workspaceId);
         }
       } catch (error: unknown) {
         return mapFilesError(error, 'read');
@@ -887,11 +953,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       input: { readonly workspaceId: string; readonly query: FilesCaptureReadQuery }
     ) => {
       try {
-        const db = readTxAsWorkspaceDb(input.workspaceId, ctx.tx) as WorkspaceDb;
         switch (input.query.kind) {
           case 'records': {
             const ids = new Set(input.query.collectionIds.map((id) => `wrr_capture_${id}`));
-            const records = listWorkspaceReconciliationRecords(db, input.workspaceId).filter(
+            const records = listWorkspaceReconciliationRecords(ctx.tx, input.workspaceId).filter(
               (row) => ids.has(row.id)
             );
             return { records };
@@ -967,7 +1032,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             const identity = readRetainedV1(row, () =>
               WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity))
             );
-            const receipt = readWorkspaceCollection(db, identity);
+            const receipt = readWorkspaceCollection(ctx.tx, identity);
             if (!receipt) return null;
             return {
               identity: receipt.identity,
@@ -1025,6 +1090,34 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     ) => authorizeWorkspaceCaller(ctx, input.import.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
       value as { readonly artifactId: string; readonly artifactVersion: 1 },
+    answer: {
+      requested: (_ctx, input: { readonly import: z.infer<typeof ArtifactImportPayloadSchema> }) =>
+        input.import.artifactId,
+      key: (result: { readonly artifactId: string }) => result.artifactId,
+      project: (
+        tx,
+        input: { readonly import: z.infer<typeof ArtifactImportPayloadSchema> },
+        { receipt }
+      ) => {
+        const storedReceipt = receipt as StoredIdempotencyReceipt;
+        const head = tx.get<{ readonly content_digest: string }>(
+          `SELECT content_digest FROM artifact_version_heads
+           WHERE artifact_id = ? AND accepted_version_id = 1`,
+          storedReceipt.responseId
+        );
+        if (
+          storedReceipt.responseId !== input.import.artifactId ||
+          head?.content_digest !== input.import.contentDigest
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Files',
+            check: 'artifact-import-replay',
+            stage: 'replay',
+          });
+        }
+        return { artifactId: input.import.artifactId, artifactVersion: 1 as const };
+      },
+    },
     receipt: {
       mode: 'required',
       commandName: 'artifact.import',
@@ -1047,28 +1140,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           readonly import: z.infer<typeof ArtifactImportPayloadSchema>;
         }
       ) => authorizeWorkspaceCaller(ctx, input.import.workspaceId, input.caller),
-      projectReplay: (
-        tx,
-        input: { readonly import: z.infer<typeof ArtifactImportPayloadSchema> },
-        receipt
-      ) => {
-        const head = tx.get<{ readonly content_digest: string }>(
-          `SELECT content_digest FROM artifact_version_heads
-           WHERE artifact_id = ? AND accepted_version_id = 1`,
-          receipt.responseId
-        );
-        if (
-          receipt.responseId !== input.import.artifactId ||
-          head?.content_digest !== input.import.contentDigest
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Files',
-            check: 'artifact-import-replay',
-            stage: 'replay',
-          });
-        }
-        return { artifactId: input.import.artifactId, artifactVersion: 1 as const };
-      },
       checkPriorEffectOnMiss: (
         tx,
         input: { readonly import: z.infer<typeof ArtifactImportPayloadSchema> }
@@ -1086,7 +1157,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         }
       },
     },
-    handler: (ctx, input: { readonly import: z.infer<typeof ArtifactImportPayloadSchema> }) => {
+    handler: (
+      ctx,
+      input: { readonly import: z.infer<typeof ArtifactImportPayloadSchema> }
+    ): void => {
       try {
         ctx.tx.run(
           `INSERT INTO artifact_version_heads (
@@ -1098,9 +1172,8 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           input.import.commandKey,
           input.import.inputHash
         );
-        return { artifactId: input.import.artifactId, artifactVersion: 1 as const };
       } catch (error: unknown) {
-        return mapFilesError(error, 'execute');
+        mapFilesError(error, 'execute');
       }
     },
   },
@@ -1133,6 +1206,38 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     ) => authorizeWorkspaceCaller(ctx, input.commit.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
       value as { readonly artifactId: string; readonly version: number },
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema> }
+      ) => input.commit.artifactId,
+      key: (result: { readonly artifactId: string }) => result.artifactId,
+      project: (
+        tx,
+        input: { readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema> },
+        { receipt }
+      ) => {
+        const storedReceipt = receipt as StoredIdempotencyReceipt;
+        const nextVersion = input.commit.expectedArtifactVersion + 1;
+        const head = tx.get<{ readonly content_digest: string }>(
+          `SELECT content_digest FROM artifact_version_heads
+           WHERE artifact_id = ? AND accepted_version_id = ?`,
+          storedReceipt.responseId,
+          nextVersion
+        );
+        if (
+          storedReceipt.responseId !== input.commit.artifactId ||
+          head?.content_digest !== input.commit.contentDigest
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Files',
+            check: 'artifact-version-replay',
+            stage: 'replay',
+          });
+        }
+        return { artifactId: input.commit.artifactId, version: nextVersion };
+      },
+    },
     receipt: {
       mode: 'required',
       commandName: 'artifact.version-commit',
@@ -1161,30 +1266,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema>;
         }
       ) => authorizeWorkspaceCaller(ctx, input.commit.workspaceId, input.caller),
-      projectReplay: (
-        tx,
-        input: { readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema> },
-        receipt
-      ) => {
-        const nextVersion = input.commit.expectedArtifactVersion + 1;
-        const head = tx.get<{ readonly content_digest: string }>(
-          `SELECT content_digest FROM artifact_version_heads
-           WHERE artifact_id = ? AND accepted_version_id = ?`,
-          receipt.responseId,
-          nextVersion
-        );
-        if (
-          receipt.responseId !== input.commit.artifactId ||
-          head?.content_digest !== input.commit.contentDigest
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Files',
-            check: 'artifact-version-replay',
-            stage: 'replay',
-          });
-        }
-        return { artifactId: input.commit.artifactId, version: nextVersion };
-      },
       checkPriorEffectOnMiss: (
         tx,
         input: { readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema> }
@@ -1205,7 +1286,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     handler: (
       ctx,
       input: { readonly commit: z.infer<typeof ArtifactVersionCommitPayloadSchema> }
-    ) => {
+    ): void => {
       try {
         const latest = ctx.tx.get<{ readonly version: number | null }>(
           'SELECT MAX(accepted_version_id) AS version FROM artifact_version_heads WHERE artifact_id = ?',
@@ -1242,9 +1323,8 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           input.commit.turnId,
           input.commit.referenceId
         );
-        return { artifactId: input.commit.artifactId, version: nextVersion };
       } catch (error: unknown) {
-        return mapFilesError(error, 'execute');
+        mapFilesError(error, 'execute');
       }
     },
   },

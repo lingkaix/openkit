@@ -7,6 +7,7 @@ import {
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
+  type EvidenceBundleRecord,
   type WorkspaceReconciliationRecord,
   WorkspaceReconciliationRecordSchema,
 } from '@openkit/protocol/retained';
@@ -22,8 +23,7 @@ import {
   WorkspaceCollectionIdentitySchema,
 } from '../runtime/workspace-snapshot-chain.js';
 import { StoredWorkspaceReconciliationRecordV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
-import type { WorkspaceDb } from './db.js';
-import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';
+import type { StorageWriteTx } from './core-write-operation-table.js';
 import { listWorkspaceMaterializationRecords } from './workspace-handoff-read.js';
 
 interface WorkspaceReconciliationRecordRow {
@@ -60,26 +60,26 @@ export type WorkspaceCaptureAnchor = Pick<
  * @returns Stored public workspace reconciliation record.
  */
 export function recordWorkspaceReconciliationRecord(
-  workspaceDb: WorkspaceDb,
+  tx: StorageWriteTx,
   record: WorkspaceReconciliationRecord
 ): WorkspaceReconciliationRecord {
   return persistWorkspaceReconciliationRecordV1(
-    workspaceDb,
+    tx,
     WorkspaceReconciliationRecordSchema.parse(record)
   );
 }
 
 /** Persists validated current or imported v1 facts with the existing annotation-preserving update. */
 export function persistWorkspaceReconciliationRecordV1(
-  workspaceDb: WorkspaceDb,
+  tx: StorageWriteTx,
   record: WorkspaceReconciliationRecord
 ): WorkspaceReconciliationRecord {
   const parsed = StoredWorkspaceReconciliationRecordV1Schema.parse(record);
-  const existing = workspaceDb.sqlite
-    .prepare(
-      'SELECT schema_version AS schemaVersion,payload_json FROM workspace_reconciliation_records WHERE workspace_id = ? AND reconciliation_record_id = ?'
-    )
-    .get(parsed.workspaceId, parsed.id) as WorkspaceReconciliationRecordRow | undefined;
+  const existing = tx.get<WorkspaceReconciliationRecordRow>(
+    'SELECT schema_version AS schemaVersion,payload_json FROM workspace_reconciliation_records WHERE workspace_id = ? AND reconciliation_record_id = ?',
+    parsed.workspaceId,
+    parsed.id
+  );
   const retained = existing
     ? readRetainedV1(existing, () => JSON.parse(existing.payload_json))
     : null;
@@ -98,63 +98,65 @@ export function persistWorkspaceReconciliationRecordV1(
     existing && isDeepStrictEqual(retainedCore, parsed)
       ? existing.payload_json
       : JSON.stringify(payload);
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_reconciliation_records (
-        reconciliation_record_id,
-        workspace_id,
-        trigger_reason,
-        state_after,
-        payload_json,
-        started_at,
-        finished_at,
-        updated_at,
-        schema_version
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(workspace_id, reconciliation_record_id) DO UPDATE SET
-        trigger_reason = excluded.trigger_reason,
-        state_after = excluded.state_after,
-        payload_json = excluded.payload_json,
-        finished_at = excluded.finished_at,
-        updated_at = excluded.updated_at,
-        schema_version = excluded.schema_version`
-    )
-    .run(
-      parsed.id,
-      parsed.workspaceId,
-      parsed.triggerReason,
-      parsed.stateAfter,
-      payloadJson,
-      parsed.startedAt,
-      parsed.finishedAt,
-      parsed.finishedAt ?? parsed.startedAt,
-      writeRetainedV1({}).schemaVersion
-    );
+  tx.run(
+    `INSERT INTO workspace_reconciliation_records (
+      reconciliation_record_id,
+      workspace_id,
+      trigger_reason,
+      state_after,
+      payload_json,
+      started_at,
+      finished_at,
+      updated_at,
+      schema_version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(workspace_id, reconciliation_record_id) DO UPDATE SET
+      trigger_reason = excluded.trigger_reason,
+      state_after = excluded.state_after,
+      payload_json = excluded.payload_json,
+      finished_at = excluded.finished_at,
+      updated_at = excluded.updated_at,
+      schema_version = excluded.schema_version`,
+    parsed.id,
+    parsed.workspaceId,
+    parsed.triggerReason,
+    parsed.stateAfter,
+    payloadJson,
+    parsed.startedAt,
+    parsed.finishedAt,
+    parsed.finishedAt ?? parsed.startedAt,
+    writeRetainedV1({}).schemaVersion
+  );
 
   return parsed;
 }
 
 /**
  * Links arrived source to existing restricted evidence and recovery authority, without accepting capture.
- * @param db Admitted owning Workspace connection.
+ * @param tx Confined storage write transaction of the owning Workspace.
+ * @param workspaceId Owning Workspace id.
  * @param anchor Exact original durable backend anchor.
  * @param value Original attachment identity, derived by its caller from owned lineage.
  * @param source Verified immutable raw source, or null when publication remains incomplete.
+ * @param successorAttemptId Optional successor attempt id linked to the recovery record.
+ * @param recordEvidence Optional callback to persist the restricted evidence bundle inside the same transaction.
  * @returns Existing recovery decision or a requires-human record that retains the backend.
  * @throws For conflicting source, original lineage, materialization, or retained recovery authority.
  */
 export function recordWorkspaceCaptureRecovery(
-  db: WorkspaceDb,
+  tx: StorageWriteTx,
+  workspaceId: string,
   anchor: WorkspaceCaptureAnchor,
   value: WorkspaceCollectionIdentity,
   source: RawWorkspaceCapture | null,
-  successorAttemptId?: string
+  successorAttemptId?: string,
+  recordEvidence?: (bundle: EvidenceBundleRecord) => void
 ): WorkspaceReconciliationRecord {
   const identity = WorkspaceCollectionIdentitySchema.parse(value);
   const hash = createHash('sha256').update(anchor.packageSnapshotId).digest('hex');
   const incarnationId = nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId);
   if (
-    db.workspaceId !== anchor.workspaceId ||
+    workspaceId !== anchor.workspaceId ||
     identity.workspaceId !== anchor.workspaceId ||
     identity.threadId !== anchor.threadId ||
     identity.turnId !== anchor.turnId ||
@@ -173,7 +175,7 @@ export function recordWorkspaceCaptureRecovery(
   )
     throw new Error('Workspace capture recovery source or owner conflicts.');
   const id = `wrr_capture_${identity.collectionId}`;
-  const prior = listWorkspaceReconciliationRecords(db, identity.workspaceId).find(
+  const prior = listWorkspaceReconciliationRecords(tx, identity.workspaceId).find(
     (row) => row.id === id
   );
   const priorSuccessor =
@@ -211,7 +213,7 @@ export function recordWorkspaceCaptureRecovery(
   }
   const timestamp = source?.result.collectedAt ?? prior?.startedAt ?? new Date().toISOString();
   const bundleId = `evb_capture_${identity.collectionId}`;
-  const materializations = listWorkspaceMaterializationRecords(db, identity.workspaceId).filter(
+  const materializations = listWorkspaceMaterializationRecords(tx, identity.workspaceId).filter(
     (record) => record.packageSnapshotId === anchor.packageSnapshotId
   );
   if (
@@ -222,64 +224,65 @@ export function recordWorkspaceCaptureRecovery(
     )
   )
     throw new Error('Workspace capture materialization lineage conflicts.');
-  return db.sqlite.transaction(() => {
-    if (source)
-      recordWorkspaceEvidenceBundle(db, {
-        id: bundleId,
-        workspaceId: identity.workspaceId,
-        threadId: identity.threadId,
-        turnId: identity.turnId,
-        launchId: identity.launchId,
-        goalId: null,
-        backendType: anchor.backendKind,
-        sourceKind: 'workspace-capture-raw',
-        summary: 'Original capture source; only its SQL receipt establishes collection acceptance.',
-        rawEvidenceRefs: ['complete', 'collection.json'].map((name) => ({
-          kind: 'workspace-capture-raw',
-          ref: `evidence/backend/workspace-capture/${identity.collectionId}/${name}`,
-        })),
-        redactedEvidenceRefs: [],
-        contentDigests: [source.result.sha256],
-        retentionClass: 'restricted-raw',
-        sensitivityClass: 'restricted',
-        importStatus: 'collected',
-        requiredFeatures: [],
-        createdAt: timestamp,
-      });
-    return recordWorkspaceReconciliationRecord(db, {
-      ...prior,
-      id,
+  if (source) {
+    recordEvidence?.({
+      id: bundleId,
       workspaceId: identity.workspaceId,
-      triggerReason: 'backend_takeover',
-      affectedRecordIds: [
-        anchor.attemptId,
-        anchor.launchId,
-        anchor.packageSnapshotId,
-        ...materializations.map((record) => record.id),
-      ],
-      backendHandleSummary: summary,
-      backendReachability: { status: 'unknown', checkedAt: timestamp, detail: null },
-      collectedOutputManifestIds: [],
-      evidenceBundleIds: source ? [bundleId] : [],
-      stateBefore: prior?.stateBefore ?? anchor.state,
-      stateAfter: 'requires-human',
-      quarantineRefs: [],
-      requiredHumanDecision: 'inspect_recovery',
-      retentionDecision: 'retain-backend',
-      startedAt: prior?.startedAt ?? timestamp,
-      finishedAt: null,
+      threadId: identity.threadId,
+      turnId: identity.turnId,
+      launchId: identity.launchId,
+      goalId: null,
+      backendType: anchor.backendKind,
+      sourceKind: 'workspace-capture-raw',
+      summary: 'Original capture source; only its SQL receipt establishes collection acceptance.',
+      rawEvidenceRefs: ['complete', 'collection.json'].map((name) => ({
+        kind: 'workspace-capture-raw',
+        ref: `evidence/backend/workspace-capture/${identity.collectionId}/${name}`,
+      })),
+      redactedEvidenceRefs: [],
+      contentDigests: [source.result.sha256],
+      retentionClass: 'restricted-raw',
+      sensitivityClass: 'restricted',
+      importStatus: 'collected',
+      requiredFeatures: [],
+      createdAt: timestamp,
     });
-  })();
+  }
+  return recordWorkspaceReconciliationRecord(tx, {
+    ...prior,
+    id,
+    workspaceId: identity.workspaceId,
+    triggerReason: 'backend_takeover',
+    affectedRecordIds: [
+      anchor.attemptId,
+      anchor.launchId,
+      anchor.packageSnapshotId,
+      ...materializations.map((record) => record.id),
+    ],
+    backendHandleSummary: summary,
+    backendReachability: { status: 'unknown', checkedAt: timestamp, detail: null },
+    collectedOutputManifestIds: [],
+    evidenceBundleIds: source ? [bundleId] : [],
+    stateBefore: prior?.stateBefore ?? anchor.state,
+    stateAfter: 'requires-human',
+    quarantineRefs: [],
+    requiredHumanDecision: 'inspect_recovery',
+    retentionDecision: 'retain-backend',
+    startedAt: prior?.startedAt ?? timestamp,
+    finishedAt: null,
+  });
 }
 
-/** Resolves only from the exact accepted receipt; caller may include this in capture's transaction. */
+/** Resolves only from the exact accepted receipt; runs inside the caller's write transaction. */
 export function completeWorkspaceCaptureRecovery(
-  db: WorkspaceDb,
+  tx: StorageWriteTx,
+  workspaceId: string,
   anchor: WorkspaceCaptureAnchor,
   identity: WorkspaceCollectionIdentity,
-  source: RawWorkspaceCapture | null
+  source: RawWorkspaceCapture | null,
+  recordEvidence?: (bundle: EvidenceBundleRecord) => void
 ): WorkspaceReconciliationRecord {
-  const receipt = readWorkspaceCollection(db, identity);
+  const receipt = readWorkspaceCollection(tx, identity);
   if (
     !receipt ||
     (source &&
@@ -293,23 +296,29 @@ export function completeWorkspaceCaptureRecovery(
         )))
   )
     throw new Error('Workspace recovery requires its exact accepted capture receipt.');
-  return db.sqlite.transaction(() => {
-    const record = recordWorkspaceCaptureRecovery(db, anchor, identity, source);
-    if (
-      record.backendHandleSummary.candidateDigest !== null &&
-      (!receipt.candidate || record.backendHandleSummary.candidateDigest !== receipt.result.sha256)
-    )
-      throw new Error('Accepted Workspace capture contradicts its recorded original digest.');
-    if (matchesCompletedWorkspaceCaptureRecovery(record, anchor, identity, receipt)) return record;
-    if (record.stateAfter !== 'requires-human')
-      throw new Error('Workspace capture disposition changed before receipt resolution.');
-    return recordWorkspaceReconciliationRecord(db, {
-      ...record,
-      stateBefore: 'requires-human',
-      stateAfter: 'recovered',
-      requiredHumanDecision: null,
-      retentionDecision: 'teardown-backend',
-      finishedAt: String(receipt.result.collectedAt),
-    });
-  })();
+  const record = recordWorkspaceCaptureRecovery(
+    tx,
+    workspaceId,
+    anchor,
+    identity,
+    source,
+    undefined,
+    recordEvidence
+  );
+  if (
+    record.backendHandleSummary.candidateDigest !== null &&
+    (!receipt.candidate || record.backendHandleSummary.candidateDigest !== receipt.result.sha256)
+  )
+    throw new Error('Accepted Workspace capture contradicts its recorded original digest.');
+  if (matchesCompletedWorkspaceCaptureRecovery(record, anchor, identity, receipt)) return record;
+  if (record.stateAfter !== 'requires-human')
+    throw new Error('Workspace capture disposition changed before receipt resolution.');
+  return recordWorkspaceReconciliationRecord(tx, {
+    ...record,
+    stateBefore: 'requires-human',
+    stateAfter: 'recovered',
+    requiredHumanDecision: null,
+    retentionDecision: 'teardown-backend',
+    finishedAt: String(receipt.result.collectedAt),
+  });
 }

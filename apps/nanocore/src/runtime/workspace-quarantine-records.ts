@@ -3,7 +3,7 @@ import {
   type WorkspaceQuarantineRecord,
   WorkspaceQuarantineRecordSchema,
 } from '@openkit/protocol/retained';
-import type { WorkspaceDb } from '../storage/db.js';
+import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { StoredWorkspaceQuarantineRecordV1Schema } from './workspace-sync-outcomes-v1.js';
 
 interface WorkspaceQuarantineRecordRow {
@@ -19,59 +19,53 @@ interface WorkspaceQuarantineRecordRow {
  * @returns Stored public workspace quarantine record.
  */
 export function recordWorkspaceQuarantineRecord(
-  workspaceDb: WorkspaceDb,
+  tx: StorageWriteTx,
   record: WorkspaceQuarantineRecord
 ): WorkspaceQuarantineRecord {
-  return persistWorkspaceQuarantineRecordV1(
-    workspaceDb,
-    WorkspaceQuarantineRecordSchema.parse(record)
-  );
+  return persistWorkspaceQuarantineRecordV1(tx, WorkspaceQuarantineRecordSchema.parse(record));
 }
 
 /** Persists validated current or imported v1 payloads without replacing an unsupported format. */
 function persistWorkspaceQuarantineRecordV1(
-  workspaceDb: WorkspaceDb,
+  tx: StorageWriteTx,
   record: WorkspaceQuarantineRecord
 ): WorkspaceQuarantineRecord {
   const parsed = StoredWorkspaceQuarantineRecordV1Schema.parse(record);
-  const existing = workspaceDb.sqlite
-    .prepare(
-      'SELECT schema_version AS schemaVersion FROM workspace_quarantine_records WHERE workspace_id=? AND quarantine_record_id=?'
-    )
-    .get(parsed.workspaceId, parsed.id);
+  const existing = tx.get(
+    'SELECT schema_version AS schemaVersion FROM workspace_quarantine_records WHERE workspace_id=? AND quarantine_record_id=?',
+    parsed.workspaceId,
+    parsed.id
+  );
   if (existing) readRetainedV1(existing, () => undefined);
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_quarantine_records (
-        quarantine_record_id,
-        workspace_id,
-        failure_kind,
-        resolution,
-        payload_json,
-        created_at,
-        updated_at,
-        resolved_at,
-        schema_version
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(workspace_id, quarantine_record_id) DO UPDATE SET
-        failure_kind = excluded.failure_kind,
-        resolution = excluded.resolution,
-        payload_json = excluded.payload_json,
-        updated_at = excluded.updated_at,
-        resolved_at = excluded.resolved_at,
-        schema_version = excluded.schema_version`
-    )
-    .run(
-      parsed.id,
-      parsed.workspaceId,
-      parsed.failureKind,
-      parsed.resolution,
-      JSON.stringify(parsed),
-      parsed.createdAt,
-      parsed.updatedAt,
-      parsed.resolvedAt,
-      writeRetainedV1({}).schemaVersion
-    );
+  tx.run(
+    `INSERT INTO workspace_quarantine_records (
+      quarantine_record_id,
+      workspace_id,
+      failure_kind,
+      resolution,
+      payload_json,
+      created_at,
+      updated_at,
+      resolved_at,
+      schema_version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(workspace_id, quarantine_record_id) DO UPDATE SET
+      failure_kind = excluded.failure_kind,
+      resolution = excluded.resolution,
+      payload_json = excluded.payload_json,
+      updated_at = excluded.updated_at,
+      resolved_at = excluded.resolved_at,
+      schema_version = excluded.schema_version`,
+    parsed.id,
+    parsed.workspaceId,
+    parsed.failureKind,
+    parsed.resolution,
+    JSON.stringify(parsed),
+    parsed.createdAt,
+    parsed.updatedAt,
+    parsed.resolvedAt,
+    writeRetainedV1({}).schemaVersion
+  );
 
   return parsed;
 }
@@ -79,24 +73,22 @@ function persistWorkspaceQuarantineRecordV1(
 /**
  * Lists durable workspace quarantine records for one workspace.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage read transaction.
  * @param workspaceId Workspace id.
  * @returns Stored quarantine records in newest-first order.
  */
 export function listWorkspaceQuarantineRecords(
-  workspaceDb: WorkspaceDb,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkspaceQuarantineRecord[] {
-  return (
-    workspaceDb.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion,payload_json
-         FROM workspace_quarantine_records
-         WHERE workspace_id = ?
-         ORDER BY created_at ASC, quarantine_record_id ASC`
-      )
-      .all(workspaceId) as WorkspaceQuarantineRecordRow[]
-  )
+  return tx
+    .all<WorkspaceQuarantineRecordRow>(
+      `SELECT schema_version AS schemaVersion,payload_json
+       FROM workspace_quarantine_records
+       WHERE workspace_id = ?
+       ORDER BY created_at ASC, quarantine_record_id ASC`,
+      workspaceId
+    )
     .map((row) =>
       readRetainedV1(row, () =>
         StoredWorkspaceQuarantineRecordV1Schema.parse(JSON.parse(row.payload_json))
@@ -108,13 +100,13 @@ export function listWorkspaceQuarantineRecords(
 /**
  * Lists durable workspace quarantine records for export in stable order.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage read transaction.
  * @param workspaceId Workspace id.
  * @returns Exportable quarantine records in oldest-first order.
  */
 export function listExportableWorkspaceQuarantineRecords(
-  workspaceDb: WorkspaceDb,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkspaceQuarantineRecord[] {
-  return [...listWorkspaceQuarantineRecords(workspaceDb, workspaceId)].reverse();
+  return [...listWorkspaceQuarantineRecords(tx, workspaceId)].reverse();
 }

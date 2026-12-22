@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readRetainedV1 } from '@openkit/protocol';
 import type { WorkspaceReconciliationRecord } from '@openkit/protocol/retained';
 import type { z } from 'zod';
-import type { WorkspaceDb } from '../storage/db.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import {
   readRawWorkspaceCapture,
   readWorkspaceCollection,
@@ -21,19 +21,17 @@ import { StoredWorkspaceReconciliationRecordV1Schema } from './workspace-sync-ou
  * @returns Stored reconciliation records in newest-first order.
  */
 export function listWorkspaceReconciliationRecords(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkspaceReconciliationRecord[] {
-  return (
-    workspaceDb.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion,payload_json
-         FROM workspace_reconciliation_records
-         WHERE workspace_id = ?
-         ORDER BY started_at ASC, reconciliation_record_id ASC`
-      )
-      .all(workspaceId) as Array<{ schemaVersion: unknown; payload_json: string }>
-  )
+  return tx
+    .all<{ schemaVersion: unknown; payload_json: string }>(
+      `SELECT schema_version AS schemaVersion,payload_json
+       FROM workspace_reconciliation_records
+       WHERE workspace_id = ?
+       ORDER BY started_at ASC, reconciliation_record_id ASC`,
+      workspaceId
+    )
     .map((row) =>
       readRetainedV1(row, () =>
         StoredWorkspaceReconciliationRecordV1Schema.parse(JSON.parse(row.payload_json))
@@ -96,23 +94,23 @@ export interface VerifiedWorkspaceCapture {
  * @throws For an absent, malformed, or conflicting receipt, continuation, or successor link.
  */
 export function verifyWorkspaceCaptureAtGateInDb(
-  db: WorkspaceDb,
+  tx: StorageReadTx,
   anchor: WorkspaceCaptureGateAnchor,
   requiredBoundary?: 'turn-end' | 'release' | 'successor' | 'launch',
   successorAttemptId?: string
 ): VerifiedWorkspaceCapture[] {
   const hash = createHash('sha256').update(anchor.packageSnapshotId).digest('hex');
-  const records = listWorkspaceReconciliationRecords(db, anchor.workspaceId);
+  const records = listWorkspaceReconciliationRecords(tx, anchor.workspaceId);
   const verified: VerifiedWorkspaceCapture[] = [];
   let satisfied = requiredBoundary === undefined;
   for (const boundary of ['turn-end', 'release', 'successor', 'launch'] as const) {
     const collectionId = `${boundary}-${hash}`;
     const prior = records.find((row) => row.id === `wrr_capture_${collectionId}`);
-    const rows = db.sqlite
-      .prepare(
-        'SELECT schema_version AS schemaVersion, identity_json AS identity FROM workspace_snapshot_collections WHERE workspace_id=? AND collection_id=?'
-      )
-      .all(anchor.workspaceId, collectionId) as Array<{ schemaVersion: unknown; identity: string }>;
+    const rows = tx.all<{ schemaVersion: unknown; identity: string }>(
+      'SELECT schema_version AS schemaVersion, identity_json AS identity FROM workspace_snapshot_collections WHERE workspace_id=? AND collection_id=?',
+      anchor.workspaceId,
+      collectionId
+    );
     if (rows.length > 1) throw new Error('Workspace capture has conflicting collection receipts.');
     const retained = rows[0];
     const recorded =
@@ -130,7 +128,7 @@ export function verifyWorkspaceCaptureAtGateInDb(
         prior?.backendHandleSummary.successorAttemptId !== successorAttemptId)
     )
       throw new Error('Workspace capture identity conflicts with its original anchor.');
-    const receipt = readWorkspaceCollection(db, identity);
+    const receipt = readWorkspaceCollection(tx, identity);
     // An abandon is a durable decision for its own boundary only.
     const abandoned =
       prior?.stateBefore === 'requires-human' &&

@@ -43,6 +43,7 @@ import {
   type WorkspaceMaterializationRecord,
   type WorkspaceSyncReviewPatchPayload,
 } from '@openkit/protocol/retained';
+import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { WorkspaceDb } from '../storage/db.js';
 
 /** Exported staged review row without duplicating its backing change set. */
@@ -79,66 +80,59 @@ export interface ExportableWorkspaceSyncRecords {
  * @returns Stored input snapshots.
  */
 export function recordWorkspaceInputSnapshots(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageWriteTx,
   snapshots: readonly WorkspaceInputSnapshot[]
 ): WorkspaceInputSnapshot[] {
-  return snapshots.map((snapshot) => recordWorkspaceInputSnapshot(workspaceDb, snapshot));
+  return snapshots.map((snapshot) => recordWorkspaceInputSnapshot(tx, snapshot));
 }
 
 /**
  * Persists durable workspace materialization records.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage write transaction.
  * @param records Materialization records to persist.
  * @returns Stored materialization records.
  */
 export function recordWorkspaceMaterializationRecords(
-  workspaceDb: WorkspaceDb,
+  tx: StorageWriteTx,
   records: readonly WorkspaceMaterializationRecord[]
 ): WorkspaceMaterializationRecord[] {
-  return workspaceDb.sqlite.transaction(() =>
-    records.map((record) => recordWorkspaceMaterializationRecord(workspaceDb, record))
-  )();
+  return records.map((record) => recordWorkspaceMaterializationRecord(tx, record));
 }
 
 /**
  * Lists durable workspace change sets for one workspace.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage read transaction.
  * @param workspaceId Workspace id.
  * @returns Stored change sets in newest-first order.
  */
 export function listWorkspaceChangeSets(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkspaceChangeSet[] {
-  return listPayloadRows(
-    workspaceDb,
-    'workspace_change_sets',
-    workspaceId,
-    WorkspaceChangeSetReaderSchema
-  );
+  return listPayloadRows(tx, 'workspace_change_sets', workspaceId, WorkspaceChangeSetReaderSchema);
 }
 
 /**
  * Lists the full workspace synchronization row family in dependency order.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage read transaction.
+ * @param workspaceDb Open workspace-scope database handle for review projection.
  * @param workspaceId Workspace id.
  * @returns Exportable workspace sync row bundle.
  */
 export function listExportableWorkspaceSyncRecords(
+  tx: StorageReadTx,
   workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
   workspaceId: string
 ): ExportableWorkspaceSyncRecords {
   return {
-    inputSnapshots: [...listWorkspaceInputSnapshots(workspaceDb, workspaceId)].reverse(),
-    materializationRecords: [
-      ...listWorkspaceMaterializationRecords(workspaceDb, workspaceId),
-    ].reverse(),
-    backendWorkspaceHandles: [...listBackendWorkspaceHandles(workspaceDb, workspaceId)].reverse(),
-    workerOutputManifests: [...listWorkerOutputManifests(workspaceDb, workspaceId)].reverse(),
-    changeSets: [...listWorkspaceChangeSets(workspaceDb, workspaceId)].reverse(),
+    inputSnapshots: [...listWorkspaceInputSnapshots(tx, workspaceId)].reverse(),
+    materializationRecords: [...listWorkspaceMaterializationRecords(tx, workspaceId)].reverse(),
+    backendWorkspaceHandles: [...listBackendWorkspaceHandles(tx, workspaceId)].reverse(),
+    workerOutputManifests: [...listWorkerOutputManifests(tx, workspaceId)].reverse(),
+    changeSets: [...listWorkspaceChangeSets(tx, workspaceId)].reverse(),
     stagedReviews: [...listWorkspaceSyncReviews(workspaceDb, workspaceId)]
       .reverse()
       .map((item) => ({

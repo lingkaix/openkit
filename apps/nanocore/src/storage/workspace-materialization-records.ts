@@ -4,6 +4,7 @@ import {
   type BackendWorkspaceHandle,
   BackendWorkspaceHandleReaderSchema,
   BackendWorkspaceHandleSchema,
+  type EvidenceBundleRecord,
   type RuntimeEvidenceRecord,
   RuntimeEvidenceRecordSchema,
   type WorkspaceInputSnapshot,
@@ -14,8 +15,7 @@ import {
   WorkspaceMaterializationRecordSchema,
 } from '@openkit/protocol/retained';
 import { StoredRuntimeEvidenceV1Schema } from '../runtime/runtime-evidence-v1.js';
-import type { WorkspaceDb } from './db.js';
-import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';
+import type { StorageWriteTx } from './core-write-operation-table.js';
 
 const HANDOFF_REFUSAL_PREFIXES = {
   snapshot_conflict: 'Workspace input snapshot replay conflict',
@@ -36,23 +36,22 @@ export class WorkspaceBackendHandoffRefusal extends Error {
 
 interface RecordWorkspaceMaterializationRecordOptions {
   readonly promoteEvidence?: boolean;
+  readonly recordEvidence?: (bundle: EvidenceBundleRecord) => void;
 }
 
 /** Persists one original input snapshot, preserving exact replay. */
 export function recordWorkspaceInputSnapshot(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageWriteTx,
   snapshot: WorkspaceInputSnapshot
 ): WorkspaceInputSnapshot {
   const parsed = WorkspaceInputSnapshotSchema.parse(snapshot);
-  const existing = workspaceDb.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, payload_json
-       FROM workspace_input_snapshots
-       WHERE workspace_id = ? AND input_snapshot_id = ?`
-    )
-    .get(parsed.workspaceId, parsed.id) as
-    | { schemaVersion: unknown; payload_json: string }
-    | undefined;
+  const existing = tx.get<{ schemaVersion: unknown; payload_json: string }>(
+    `SELECT schema_version AS schemaVersion, payload_json
+     FROM workspace_input_snapshots
+     WHERE workspace_id = ? AND input_snapshot_id = ?`,
+    parsed.workspaceId,
+    parsed.id
+  );
   if (existing) {
     const stored = WorkspaceInputSnapshotReaderSchema.parse(
       readRetainedV1(existing, () => JSON.parse(existing.payload_json)) as unknown
@@ -62,48 +61,43 @@ export function recordWorkspaceInputSnapshot(
     }
     return stored;
   }
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_input_snapshots (
-        schema_version,
-        input_snapshot_id,
-        workspace_id,
-        resource_id,
-        strategy,
-        payload_json,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      writeRetainedV1({}).schemaVersion,
-      parsed.id,
-      parsed.workspaceId,
-      parsed.resourceId,
-      parsed.strategy,
-      JSON.stringify(parsed),
-      parsed.createdAt,
-      parsed.createdAt
-    );
+  tx.run(
+    `INSERT INTO workspace_input_snapshots (
+      schema_version,
+      input_snapshot_id,
+      workspace_id,
+      resource_id,
+      strategy,
+      payload_json,
+      created_at,
+      updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    parsed.id,
+    parsed.workspaceId,
+    parsed.resourceId,
+    parsed.strategy,
+    JSON.stringify(parsed),
+    parsed.createdAt,
+    parsed.createdAt
+  );
   return parsed;
 }
 
 /** Persists one original materialization with its handle and evidence. */
 export function recordWorkspaceMaterializationRecord(
-  workspaceDb: WorkspaceDb,
+  tx: StorageWriteTx,
   record: WorkspaceMaterializationRecord,
   options: RecordWorkspaceMaterializationRecordOptions = {}
 ): WorkspaceMaterializationRecord {
   const parsed = WorkspaceMaterializationRecordSchema.parse(record);
-  const existing = workspaceDb.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, payload_json
-       FROM workspace_materialization_records
-       WHERE workspace_id = ? AND materialization_record_id = ?`
-    )
-    .get(parsed.workspaceId, parsed.id) as
-    | { schemaVersion: unknown; payload_json: string }
-    | undefined;
+  const existing = tx.get<{ schemaVersion: unknown; payload_json: string }>(
+    `SELECT schema_version AS schemaVersion, payload_json
+     FROM workspace_materialization_records
+     WHERE workspace_id = ? AND materialization_record_id = ?`,
+    parsed.workspaceId,
+    parsed.id
+  );
   if (existing) {
     const stored = WorkspaceMaterializationRecordReaderSchema.parse(
       readRetainedV1(existing, () => JSON.parse(existing.payload_json)) as unknown
@@ -112,33 +106,30 @@ export function recordWorkspaceMaterializationRecord(
       throw new WorkspaceBackendHandoffRefusal('materialization_conflict', parsed.id);
     }
   } else {
-    const inserted = workspaceDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_materialization_records (
+    const inserted = tx.run(
+      `INSERT INTO workspace_materialization_records (
         schema_version,
-          materialization_record_id,
-          workspace_id,
-          input_snapshot_id,
-          package_snapshot_id,
-          worker_session_id,
-          strategy,
-          payload_json,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        writeRetainedV1({}).schemaVersion,
-        parsed.id,
-        parsed.workspaceId,
-        parsed.inputSnapshotId,
-        parsed.packageSnapshotId,
-        parsed.workerSessionId,
-        parsed.strategy,
-        JSON.stringify(parsed),
-        parsed.createdAt,
-        parsed.createdAt
-      );
+        materialization_record_id,
+        workspace_id,
+        input_snapshot_id,
+        package_snapshot_id,
+        worker_session_id,
+        strategy,
+        payload_json,
+        created_at,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      writeRetainedV1({}).schemaVersion,
+      parsed.id,
+      parsed.workspaceId,
+      parsed.inputSnapshotId,
+      parsed.packageSnapshotId,
+      parsed.workerSessionId,
+      parsed.strategy,
+      JSON.stringify(parsed),
+      parsed.createdAt,
+      parsed.createdAt
+    );
     if (inserted.changes === 0) {
       throw new WorkspaceBackendHandoffRefusal('materialization_not_recorded', parsed.id);
     }
@@ -147,8 +138,8 @@ export function recordWorkspaceMaterializationRecord(
     return parsed;
   }
 
-  recordBackendWorkspaceHandle(workspaceDb, inferBackendWorkspaceHandle(parsed), true);
-  recordWorkspaceEvidenceBundle(workspaceDb, {
+  recordBackendWorkspaceHandle(tx, inferBackendWorkspaceHandle(parsed), true);
+  options.recordEvidence?.({
     id: `evb_workspace_materialization_${parsed.id}`,
     workspaceId: parsed.workspaceId,
     threadId: null,
@@ -167,26 +158,24 @@ export function recordWorkspaceMaterializationRecord(
     requiredFeatures: ['evidence.bundle.v1'],
     createdAt: parsed.createdAt,
   });
-  recordMaterializationRuntimeEvidence(workspaceDb, parsed);
+  recordMaterializationRuntimeEvidence(tx, parsed);
   return parsed;
 }
 
 /** Persists one original backend handle, preserving mutable cleanup progress on exact replay. */
 export function recordBackendWorkspaceHandle(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageWriteTx,
   handle: BackendWorkspaceHandle,
   preserveCleanupProgress = false
 ): void {
   const parsed = BackendWorkspaceHandleSchema.parse(handle);
-  const existing = workspaceDb.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, payload_json
-       FROM backend_workspace_handles
-       WHERE workspace_id = ? AND backend_workspace_handle_id = ?`
-    )
-    .get(parsed.workspaceId, parsed.id) as
-    | { schemaVersion: unknown; payload_json: string }
-    | undefined;
+  const existing = tx.get<{ schemaVersion: unknown; payload_json: string }>(
+    `SELECT schema_version AS schemaVersion, payload_json
+     FROM backend_workspace_handles
+     WHERE workspace_id = ? AND backend_workspace_handle_id = ?`,
+    parsed.workspaceId,
+    parsed.id
+  );
   if (existing) {
     const stored = BackendWorkspaceHandleReaderSchema.parse(
       readRetainedV1(existing, () => JSON.parse(existing.payload_json)) as unknown
@@ -199,33 +188,30 @@ export function recordBackendWorkspaceHandle(
     }
     return;
   }
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO backend_workspace_handles (
-        schema_version,
-        backend_workspace_handle_id,
-        workspace_id,
-        materialization_record_id,
-        backend_kind,
-        package_snapshot_id,
-        worker_session_id,
-        payload_json,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      writeRetainedV1({}).schemaVersion,
-      parsed.id,
-      parsed.workspaceId,
-      parsed.materializationRecordId,
-      parsed.backendKind,
-      parsed.packageSnapshotId,
-      parsed.workerSessionId,
-      JSON.stringify(parsed),
-      parsed.createdAt,
-      parsed.updatedAt
-    );
+  tx.run(
+    `INSERT INTO backend_workspace_handles (
+      schema_version,
+      backend_workspace_handle_id,
+      workspace_id,
+      materialization_record_id,
+      backend_kind,
+      package_snapshot_id,
+      worker_session_id,
+      payload_json,
+      created_at,
+      updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    parsed.id,
+    parsed.workspaceId,
+    parsed.materializationRecordId,
+    parsed.backendKind,
+    parsed.packageSnapshotId,
+    parsed.workerSessionId,
+    JSON.stringify(parsed),
+    parsed.createdAt,
+    parsed.updatedAt
+  );
 }
 
 /** Derives the original redacted handle from a materialization. */
@@ -258,20 +244,20 @@ function inferBackendWorkspaceHandle(
  * @returns Updated backend handles in stable order.
  */
 export function updateBackendWorkspaceHandleCleanupStatus(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageWriteTx,
   workspaceId: string,
   packageSnapshotId: string,
   cleanupStatus: BackendWorkspaceHandle['cleanupStatus'],
   updatedAt: string
 ): BackendWorkspaceHandle[] {
-  const rows = workspaceDb.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, payload_json
-       FROM backend_workspace_handles
-       WHERE workspace_id = ? AND package_snapshot_id = ?
-       ORDER BY created_at ASC, backend_workspace_handle_id ASC`
-    )
-    .all(workspaceId, packageSnapshotId) as Array<{ schemaVersion: unknown; payload_json: string }>;
+  const rows = tx.all<{ schemaVersion: unknown; payload_json: string }>(
+    `SELECT schema_version AS schemaVersion, payload_json
+     FROM backend_workspace_handles
+     WHERE workspace_id = ? AND package_snapshot_id = ?
+     ORDER BY created_at ASC, backend_workspace_handle_id ASC`,
+    workspaceId,
+    packageSnapshotId
+  );
   const resolved = rows.map((row) => {
     const handle = BackendWorkspaceHandleReaderSchema.parse(
       readRetainedV1(row, () => JSON.parse(row.payload_json)) as unknown
@@ -300,22 +286,19 @@ export function updateBackendWorkspaceHandleCleanupStatus(
     if (!changed) {
       continue;
     }
-    workspaceDb.sqlite
-      .prepare(
-        `UPDATE backend_workspace_handles
-         SET payload_json = ?, updated_at = ?
-         WHERE workspace_id = ? AND backend_workspace_handle_id = ?`
-      )
-      .run(
-        JSON.stringify({
-          ...JSON.parse(retained),
-          cleanupStatus: handle.cleanupStatus,
-          updatedAt: handle.updatedAt,
-        }),
-        updatedAt,
-        workspaceId,
-        handle.id
-      );
+    tx.run(
+      `UPDATE backend_workspace_handles
+       SET payload_json = ?, updated_at = ?
+       WHERE workspace_id = ? AND backend_workspace_handle_id = ?`,
+      JSON.stringify({
+        ...JSON.parse(retained),
+        cleanupStatus: handle.cleanupStatus,
+        updatedAt: handle.updatedAt,
+      }),
+      updatedAt,
+      workspaceId,
+      handle.id
+    );
   }
 
   return resolved.map(({ handle }) => handle);
@@ -362,7 +345,7 @@ interface MaterializationRuntimeEvidenceRow {
 }
 
 function recordMaterializationRuntimeEvidence(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageWriteTx,
   record: WorkspaceMaterializationRecord
 ): RuntimeEvidenceRecord {
   const versionRef = record.readinessEvidence
@@ -410,11 +393,10 @@ function recordMaterializationRuntimeEvidence(
       collectedAt: record.createdAt,
     })
   );
-  const existingRow = workspaceDb.sqlite
-    .prepare(
-      'SELECT schema_version AS schemaVersion, * FROM runtime_evidence WHERE runtime_evidence_id = ?'
-    )
-    .get(runtimeEvidence.id) as MaterializationRuntimeEvidenceRow | undefined;
+  const existingRow = tx.get<MaterializationRuntimeEvidenceRow>(
+    'SELECT schema_version AS schemaVersion, * FROM runtime_evidence WHERE runtime_evidence_id = ?',
+    runtimeEvidence.id
+  );
   if (existingRow) {
     readRetainedV1(existingRow, () => undefined);
     const existing = StoredRuntimeEvidenceV1Schema.parse({
@@ -460,86 +442,83 @@ function recordMaterializationRuntimeEvidence(
     }
     return existing;
   }
-  workspaceDb.sqlite
-    .prepare(
-      `INSERT INTO runtime_evidence (
-        schema_version,
-        runtime_evidence_id,
-        workspace_id,
-        thread_id,
-        turn_id,
-        goal_id,
-        task_id,
-        launch_id,
-        backend_type,
-        backend_version,
-        placement,
-        phase,
-        summary,
-        policy_digest,
-        worker_image,
-        sandbox_summary,
-        capability_summary,
-        upload_manifest_json,
-        download_manifest_json,
-        transcript_summary,
-        workspace_change_summary,
-        control_summary,
-        outcome,
-        exit_code,
-        signal,
-        stop_reason,
-        error_code,
-        error_message,
-        redacted_stdout_summary,
-        redacted_stderr_summary,
-        evidence_bundle_ids_json,
-        content_digests_json,
-        required_features_json,
-        created_at,
-        started_at,
-        completed_at,
-        collected_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      writeRetainedV1({}).schemaVersion,
-      runtimeEvidence.id,
-      runtimeEvidence.workspaceId,
-      runtimeEvidence.threadId,
-      runtimeEvidence.turnId,
-      runtimeEvidence.goalId,
-      runtimeEvidence.taskId,
-      runtimeEvidence.launchId,
-      runtimeEvidence.backendType,
-      runtimeEvidence.backendVersion,
-      runtimeEvidence.placement,
-      runtimeEvidence.phase,
-      runtimeEvidence.summary,
-      runtimeEvidence.policyDigest,
-      runtimeEvidence.workerImage,
-      runtimeEvidence.sandboxSummary,
-      runtimeEvidence.capabilitySummary,
-      JSON.stringify(runtimeEvidence.uploadManifest),
-      JSON.stringify(runtimeEvidence.downloadManifest),
-      runtimeEvidence.transcriptSummary,
-      runtimeEvidence.workspaceChangeSummary,
-      runtimeEvidence.controlSummary,
-      runtimeEvidence.outcome,
-      runtimeEvidence.exitCode,
-      runtimeEvidence.signal,
-      runtimeEvidence.stopReason,
-      runtimeEvidence.errorCode,
-      runtimeEvidence.errorMessage,
-      runtimeEvidence.redactedStdoutSummary,
-      runtimeEvidence.redactedStderrSummary,
-      JSON.stringify(runtimeEvidence.evidenceBundleIds),
-      JSON.stringify(runtimeEvidence.contentDigests),
-      JSON.stringify(runtimeEvidence.requiredFeatures),
-      runtimeEvidence.createdAt,
-      runtimeEvidence.startedAt,
-      runtimeEvidence.completedAt,
-      runtimeEvidence.collectedAt
-    );
+  tx.run(
+    `INSERT INTO runtime_evidence (
+      schema_version,
+      runtime_evidence_id,
+      workspace_id,
+      thread_id,
+      turn_id,
+      goal_id,
+      task_id,
+      launch_id,
+      backend_type,
+      backend_version,
+      placement,
+      phase,
+      summary,
+      policy_digest,
+      worker_image,
+      sandbox_summary,
+      capability_summary,
+      upload_manifest_json,
+      download_manifest_json,
+      transcript_summary,
+      workspace_change_summary,
+      control_summary,
+      outcome,
+      exit_code,
+      signal,
+      stop_reason,
+      error_code,
+      error_message,
+      redacted_stdout_summary,
+      redacted_stderr_summary,
+      evidence_bundle_ids_json,
+      content_digests_json,
+      required_features_json,
+      created_at,
+      started_at,
+      completed_at,
+      collected_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    runtimeEvidence.id,
+    runtimeEvidence.workspaceId,
+    runtimeEvidence.threadId,
+    runtimeEvidence.turnId,
+    runtimeEvidence.goalId,
+    runtimeEvidence.taskId,
+    runtimeEvidence.launchId,
+    runtimeEvidence.backendType,
+    runtimeEvidence.backendVersion,
+    runtimeEvidence.placement,
+    runtimeEvidence.phase,
+    runtimeEvidence.summary,
+    runtimeEvidence.policyDigest,
+    runtimeEvidence.workerImage,
+    runtimeEvidence.sandboxSummary,
+    runtimeEvidence.capabilitySummary,
+    JSON.stringify(runtimeEvidence.uploadManifest),
+    JSON.stringify(runtimeEvidence.downloadManifest),
+    runtimeEvidence.transcriptSummary,
+    runtimeEvidence.workspaceChangeSummary,
+    runtimeEvidence.controlSummary,
+    runtimeEvidence.outcome,
+    runtimeEvidence.exitCode,
+    runtimeEvidence.signal,
+    runtimeEvidence.stopReason,
+    runtimeEvidence.errorCode,
+    runtimeEvidence.errorMessage,
+    runtimeEvidence.redactedStdoutSummary,
+    runtimeEvidence.redactedStderrSummary,
+    JSON.stringify(runtimeEvidence.evidenceBundleIds),
+    JSON.stringify(runtimeEvidence.contentDigests),
+    JSON.stringify(runtimeEvidence.requiredFeatures),
+    runtimeEvidence.createdAt,
+    runtimeEvidence.startedAt,
+    runtimeEvidence.completedAt,
+    runtimeEvidence.collectedAt
+  );
   return runtimeEvidence;
 }

@@ -7,7 +7,7 @@ import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error-core.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
 import { StoredWorkspaceReconciliationRecordV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
-import type { WorkspaceDb } from './db.js';
+import type { StorageWriteTx } from './core-write-operation-table.js';
 import { persistWorkspaceReconciliationRecordV1 } from './workspace-reconciliation-records.js';
 
 interface ResumeWorkspaceRecoveryCollectionInput {
@@ -25,8 +25,8 @@ interface ResumeWorkspaceRecoveryCollectionInput {
  */
 export function resolveWorkspaceReconciliationRecord(
   input: {
-    /** Open workspace-scope database handle. */
-    readonly workspaceDb: WorkspaceDb;
+    /** Confined storage write transaction. */
+    readonly tx: StorageWriteTx;
     /** Workspace id. */
     readonly workspaceId: string;
     /** Reconciliation record id. */
@@ -37,7 +37,7 @@ export function resolveWorkspaceReconciliationRecord(
     readonly decidedAt: string;
   } & ResumeWorkspaceRecoveryCollectionInput
 ): WorkspaceReconciliationRecord {
-  const record = listWorkspaceReconciliationRecords(input.workspaceDb, input.workspaceId).find(
+  const record = listWorkspaceReconciliationRecords(input.tx, input.workspaceId).find(
     (candidate) => candidate.id === input.reconciliationRecordId
   );
 
@@ -89,7 +89,7 @@ export function resolveWorkspaceReconciliationRecord(
     finishedAt: input.decidedAt,
   });
 
-  return persistWorkspaceReconciliationRecordV1(input.workspaceDb, updated);
+  return persistWorkspaceReconciliationRecordV1(input.tx, updated);
 }
 
 /**

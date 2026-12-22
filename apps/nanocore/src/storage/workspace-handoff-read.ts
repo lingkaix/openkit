@@ -20,7 +20,7 @@ import {
   workspaceSnapshotAcceptedCommitIsKnown,
   workspaceSnapshotAcceptedCommitIsKnownSteps,
 } from '../runtime/workspace-snapshot-chain.js';
-import type { WorkspaceDb } from './db.js';
+import type { StorageReadTx } from './core-write-operation-table.js';
 
 /**
  * Lists durable workspace input snapshots for one workspace.
@@ -30,11 +30,11 @@ import type { WorkspaceDb } from './db.js';
  * @returns Stored input snapshots in newest-first order.
  */
 export function listWorkspaceInputSnapshots(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkspaceInputSnapshot[] {
   return listPayloadRows(
-    workspaceDb,
+    tx,
     'workspace_input_snapshots',
     workspaceId,
     WorkspaceInputSnapshotReaderSchema
@@ -43,11 +43,11 @@ export function listWorkspaceInputSnapshots(
 
 /** Shares the original complete owner predicate in released native contributions. */
 export function* readWorkspaceInputSnapshotsSteps(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): Generator<void, WorkspaceInputSnapshot[], void> {
   return yield* readPayloadRowsSteps(
-    workspaceDb,
+    tx,
     'workspace_input_snapshots',
     workspaceId,
     WorkspaceInputSnapshotReaderSchema
@@ -57,16 +57,16 @@ export function* readWorkspaceInputSnapshotsSteps(
 /**
  * Lists durable workspace materialization records for one workspace.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage read transaction.
  * @param workspaceId Workspace id.
  * @returns Stored materialization records in newest-first order.
  */
 export function listWorkspaceMaterializationRecords(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkspaceMaterializationRecord[] {
   return listPayloadRows(
-    workspaceDb,
+    tx,
     'workspace_materialization_records',
     workspaceId,
     WorkspaceMaterializationRecordReaderSchema
@@ -75,11 +75,11 @@ export function listWorkspaceMaterializationRecords(
 
 /** Shares the original complete owner predicate in released native contributions. */
 export function* readWorkspaceMaterializationRecordsSteps(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): Generator<void, WorkspaceMaterializationRecord[], void> {
   return yield* readPayloadRowsSteps(
-    workspaceDb,
+    tx,
     'workspace_materialization_records',
     workspaceId,
     WorkspaceMaterializationRecordReaderSchema
@@ -89,16 +89,16 @@ export function* readWorkspaceMaterializationRecordsSteps(
 /**
  * Lists durable backend workspace handles for one workspace.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage read transaction.
  * @param workspaceId Workspace id.
  * @returns Stored backend handles in newest-first order.
  */
 export function listBackendWorkspaceHandles(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): BackendWorkspaceHandle[] {
   return listPayloadRows(
-    workspaceDb,
+    tx,
     'backend_workspace_handles',
     workspaceId,
     BackendWorkspaceHandleReaderSchema
@@ -107,11 +107,11 @@ export function listBackendWorkspaceHandles(
 
 /** Shares the original complete owner predicate in released native contributions. */
 export function* readBackendWorkspaceHandlesSteps(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): Generator<void, BackendWorkspaceHandle[], void> {
   return yield* readPayloadRowsSteps(
-    workspaceDb,
+    tx,
     'backend_workspace_handles',
     workspaceId,
     BackendWorkspaceHandleReaderSchema
@@ -121,14 +121,14 @@ export function* readBackendWorkspaceHandlesSteps(
 /**
  * Requires an exact backend-handle handoff for every workspace input in one immutable package.
  *
- * @param workspaceDb Workspace database that owns the package.
+ * @param tx Confined storage read transaction.
  * @param environmentPackage Immutable package whose original inputs and logical slot define the expected handoff set.
  * @param expectedBackend Optional exact physical backend owner required by cleanup projection.
  * @returns Exact package-owned backend handles in storage order.
  * @throws Error when a declared input is missing, duplicated, or joined by an unexpected handle.
  */
 export function requireCompleteBackendWorkspaceHandleHandoff(
-  workspaceDb: WorkspaceDb,
+  tx: StorageReadTx,
   environmentPackage: AgentEnvironmentPackage,
   expectedBackend?: {
     /** Exact backend family persisted by the Core anchor. */
@@ -139,7 +139,7 @@ export function requireCompleteBackendWorkspaceHandleHandoff(
     readonly workerSessionId: string;
   }
 ): BackendWorkspaceHandle[] {
-  const steps = completeBackendHandoffSteps(workspaceDb, environmentPackage, expectedBackend, true);
+  const steps = completeBackendHandoffSteps(tx, environmentPackage, expectedBackend, true);
   for (;;) {
     const step = steps.next();
     if (step.done) return step.value;
@@ -148,21 +148,16 @@ export function requireCompleteBackendWorkspaceHandleHandoff(
 
 /** Shares the original complete owner predicate in released native contributions. */
 export function* requireCompleteBackendWorkspaceHandleHandoffSteps(
-  workspaceDb: WorkspaceDb,
+  tx: StorageReadTx,
   environmentPackage: AgentEnvironmentPackage,
   expectedBackend?: Parameters<typeof requireCompleteBackendWorkspaceHandleHandoff>[2]
 ): Generator<void, BackendWorkspaceHandle[], void> {
-  return yield* completeBackendHandoffSteps(
-    workspaceDb,
-    environmentPackage,
-    expectedBackend,
-    false
-  );
+  return yield* completeBackendHandoffSteps(tx, environmentPackage, expectedBackend, false);
 }
 
-/** Keeps synchronous leaf inventories separate without a transaction over handoff validation. */
+/** Keeps synchronous leaf inventories separate without a nested transaction over handoff validation. */
 function* completeBackendHandoffSteps(
-  workspaceDb: WorkspaceDb,
+  tx: StorageReadTx,
   environmentPackage: AgentEnvironmentPackage,
   expectedBackend: Parameters<typeof requireCompleteBackendWorkspaceHandleHandoff>[2],
   synchronousLeafReads: boolean
@@ -174,26 +169,23 @@ function* completeBackendHandoffSteps(
   );
   const handles = (
     synchronousLeafReads
-      ? listBackendWorkspaceHandles(workspaceDb, environmentPackage.scope.workspaceId)
-      : yield* readBackendWorkspaceHandlesSteps(workspaceDb, environmentPackage.scope.workspaceId)
+      ? listBackendWorkspaceHandles(tx, environmentPackage.scope.workspaceId)
+      : yield* readBackendWorkspaceHandlesSteps(tx, environmentPackage.scope.workspaceId)
   ).filter((handle) => handle.packageSnapshotId === environmentPackage.snapshotId);
   const actualRecordIds = handles.map((handle) => handle.materializationRecordId);
   const uniqueActualRecordIds = new Set(actualRecordIds);
   const materializationRecords = (
     synchronousLeafReads
-      ? listWorkspaceMaterializationRecords(workspaceDb, environmentPackage.scope.workspaceId)
-      : yield* readWorkspaceMaterializationRecordsSteps(
-          workspaceDb,
-          environmentPackage.scope.workspaceId
-        )
+      ? listWorkspaceMaterializationRecords(tx, environmentPackage.scope.workspaceId)
+      : yield* readWorkspaceMaterializationRecordsSteps(tx, environmentPackage.scope.workspaceId)
   ).filter((record) => record.packageSnapshotId === environmentPackage.snapshotId);
   const materializationRecordsById = new Map(
     materializationRecords.map((record) => [record.id, record] as const)
   );
   const inputSnapshotsById = new Map(
     (synchronousLeafReads
-      ? listWorkspaceInputSnapshots(workspaceDb, environmentPackage.scope.workspaceId)
-      : yield* readWorkspaceInputSnapshotsSteps(workspaceDb, environmentPackage.scope.workspaceId)
+      ? listWorkspaceInputSnapshots(tx, environmentPackage.scope.workspaceId)
+      : yield* readWorkspaceInputSnapshotsSteps(tx, environmentPackage.scope.workspaceId)
     ).map((snapshot) => [snapshot.id, snapshot] as const)
   );
   const packageInputsById = new Map(
@@ -245,14 +237,14 @@ function* completeBackendHandoffSteps(
         workSlot &&
         (synchronousLeafReads
           ? workspaceSnapshotAcceptedCommitIsKnown(
-              workspaceDb,
+              tx,
               environmentPackage.scope.workspaceId,
               workSlot,
               environmentPackage.scope.threadId,
               snapshot.base.commit
             )
           : yield* workspaceSnapshotAcceptedCommitIsKnownSteps(
-              workspaceDb,
+              tx,
               environmentPackage.scope.workspaceId,
               workSlot,
               environmentPackage.scope.threadId,
@@ -347,7 +339,7 @@ function* completeBackendHandoffSteps(
  * @returns Parsed payloads in newest-first order.
  */
 export function listPayloadRows<T>(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   tableName:
     | 'workspace_input_snapshots'
     | 'workspace_materialization_records'
@@ -357,21 +349,16 @@ export function listPayloadRows<T>(
   workspaceId: string,
   schema: { parse(value: unknown): T }
 ): T[] {
-  // Preserve each original payload SELECT, not a combined cut over multiple families or proofs.
-  return workspaceDb.sqlite
-    .transaction(() => {
-      const steps = readPayloadRowsSteps(workspaceDb, tableName, workspaceId, schema);
-      for (;;) {
-        const step = steps.next();
-        if (step.done) return step.value;
-      }
-    })
-    .deferred();
+  const steps = readPayloadRowsSteps(tx, tableName, workspaceId, schema);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
 }
 
 /** Shares the original complete owner predicate in released native contributions. */
 function* readPayloadRowsSteps<T>(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   tableName:
     | 'workspace_input_snapshots'
     | 'workspace_materialization_records'
@@ -384,24 +371,21 @@ function* readPayloadRowsSteps<T>(
   const result: T[] = [];
   let after: { createdAt: string; rowid: string } | undefined;
   for (;;) {
-    const rows = workspaceDb.sqlite
-      .prepare(
-        `SELECT CAST(rowid AS TEXT) AS pageRowid, created_at AS pageCreatedAt,
-          schema_version AS schemaVersion, payload_json
-        FROM ${tableName}
-        WHERE workspace_id = ?
-          ${after ? 'AND (created_at > ? OR (created_at = ? AND rowid > ?))' : ''}
-        ORDER BY created_at ASC, rowid ASC LIMIT 128`
-      )
-      .all(
-        workspaceId,
-        ...(after ? [after.createdAt, after.createdAt, after.rowid] : [])
-      ) as Array<{
+    const rows = tx.all<{
       pageRowid: string;
       pageCreatedAt: string;
       schemaVersion: unknown;
       payload_json: string;
-    }>;
+    }>(
+      `SELECT CAST(rowid AS TEXT) AS pageRowid, created_at AS pageCreatedAt,
+        schema_version AS schemaVersion, payload_json
+      FROM ${tableName}
+      WHERE workspace_id = ?
+        ${after ? 'AND (created_at > ? OR (created_at = ? AND rowid > ?))' : ''}
+      ORDER BY created_at ASC, rowid ASC LIMIT 128`,
+      workspaceId,
+      ...(after ? [after.createdAt, after.createdAt, after.rowid] : [])
+    );
     if (!rows.length) return result.reverse();
     const page = rows.map(({ pageRowid: _pageRowid, pageCreatedAt: _pageCreatedAt, ...row }) =>
       schema.parse(readRetainedV1(row, () => JSON.parse(row.payload_json)) as unknown)
@@ -416,16 +400,16 @@ function* readPayloadRowsSteps<T>(
 /**
  * Lists durable worker output manifests for one workspace.
  *
- * @param workspaceDb Open workspace-scope database handle.
+ * @param tx Confined storage read transaction.
  * @param workspaceId Workspace id.
  * @returns Stored output manifests in newest-first order.
  */
 export function listWorkerOutputManifests(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkerOutputManifest[] {
   return listPayloadRows(
-    workspaceDb,
+    tx,
     'worker_output_manifests',
     workspaceId,
     WorkerOutputManifestReaderSchema

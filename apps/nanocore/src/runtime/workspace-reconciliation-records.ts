@@ -27,6 +27,7 @@ import type {
   WorkspaceReconciliationRecord,
 } from '@openkit/protocol/retained';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -59,12 +60,12 @@ function workspaceCaptureCollectionIds(packageSnapshotId: string): string[] {
 
 /** Selects an explicit teardown decision for the original package's capture at one exact boundary. */
 export function hasAbandonedWorkspaceCapture(
-  db: WorkspaceDb,
+  tx: StorageReadTx,
   anchor: Pick<WorkerBackendSessionRecord, 'attemptId' | 'workspaceId' | 'packageSnapshotId'>,
   boundary: 'turn-end' | 'release' | 'successor' | 'launch'
 ): boolean {
   return abandonedCapture(
-    listWorkspaceReconciliationRecords(db, anchor.workspaceId),
+    listWorkspaceReconciliationRecords(tx, anchor.workspaceId),
     anchor,
     boundary
   );
@@ -130,10 +131,10 @@ export async function hasOriginalWorkspaceCaptureSource(
  * @returns Exportable reconciliation records in oldest-first order.
  */
 export function listExportableWorkspaceReconciliationRecords(
-  workspaceDb: WorkspaceDb,
+  tx: StorageReadTx,
   workspaceId: string
 ): WorkspaceReconciliationRecord[] {
-  return [...listWorkspaceReconciliationRecords(workspaceDb, workspaceId)].reverse();
+  return [...listWorkspaceReconciliationRecords(tx, workspaceId)].reverse();
 }
 
 type CaptureScope = Pick<WorkspaceDb, 'workspaceId' | 'dataRoot'>;
