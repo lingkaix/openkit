@@ -13,6 +13,9 @@ import { lightAppTarget, workspaceTarget } from '../storage/workspace-target.js'
 import { boundedKernelResponse, unavailableCatalogItem } from './app-model.js';
 import { appInventoryOperations, kernelOperations, type Sender } from './app-operations.js';
 
+import { withSnapshot } from './schema-update.js';
+import type { SnapshotProof } from './snapshots.js';
+
 const apps = appInventoryOperations.ops;
 const operations = kernelOperations.ops;
 
@@ -28,7 +31,7 @@ export function appSender(context: AdmittedOperationContext): Sender {
     authentication: context.authentication,
     threadId: source?.threadId ?? null,
     turnId: source?.turnId ?? null,
-    agentId: context.kind === 'worker' ? context.lineage.agentId : null,
+    agentId: context.actorRef.kind === 'agent' ? context.actorRef.id : null,
     launchId: context.kind === 'worker' ? context.lineage.launchId : null,
   };
 }
@@ -213,15 +216,41 @@ export function createKernelOperations(dataRoot: string) {
           { signal: context.signal }
         )
       ).value,
-    'kernel.schema.update': async () => {
-      throw new OperationError(
-        'unavailable',
-        'Light App migration requires a verified snapshot.',
-        503
-      );
+    'kernel.snapshots.list': async (input, context) =>
+      client().read(
+        await app(input, context, 'read'),
+        operations.snapshots,
+        { caller: context.caller, input },
+        { signal: context.signal }
+      ),
+    'kernel.schema.update': async (input, context) => {
+      const { workspaceId, appId } = input;
+      const current = await inspect(scope(workspaceId, context), appId);
+      const commit = async (proof: SnapshotProof | null) =>
+        (
+          await client().write(
+            await app(input, context, 'write'),
+            operations.updateSchema,
+            command({ ...input, proof }, context),
+            { signal: context.signal }
+          )
+        ).value;
+      // Replays and stale requests are settled by the write owner, without another copy.
+      if (
+        current.lifecycle !== 'active' ||
+        current.appRevision !== input.expectedAppRevision ||
+        current.schemaRevision !== input.expectedSchemaRevision
+      )
+        return commit(null);
+      return withSnapshot(dataRoot, workspaceId, appId, context.signal, commit);
     },
   } satisfies FamilyImplementations<
-    typeof KERNEL_OPERATION_DEFINITIONS & typeof KERNEL_REMAINING_OPERATION_DEFINITIONS
+    typeof KERNEL_OPERATION_DEFINITIONS &
+      typeof KERNEL_REMAINING_OPERATION_DEFINITIONS &
+      Pick<
+        typeof import('@openkit/app-api-schemas').LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
+        'kernel.snapshots.list'
+      >
   >;
 }
 

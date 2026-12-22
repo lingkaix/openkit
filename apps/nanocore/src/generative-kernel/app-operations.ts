@@ -1,11 +1,22 @@
 import { lstatSync, readdirSync } from 'node:fs';
+import type { OperationInput } from '@openkit/app-api-schemas';
 import {
-  KERNEL_OPERATION_DEFINITIONS,
-  KERNEL_REMAINING_OPERATION_DEFINITIONS,
-  type OperationInput,
-} from '@openkit/app-api-schemas';
-import { ActorRefSchema, AuditEventSchema } from '@openkit/protocol';
-import { LIGHT_APP_CAPABILITIES, type LightAppRecord } from '@openkit/protocol/retained';
+  ActorRefSchema,
+  AuditEventSchema,
+  RequestIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
+import {
+  CreateLightAppResponseSchema,
+  GetLightAppResponseSchema,
+  LIGHT_APP_CAPABILITIES,
+  LightAppBatchRequestSchema,
+  LightAppBatchResponseSchema,
+  type LightAppRecord,
+  LightAppRecordSchema,
+  LightAppSchemaInputSchema,
+  UpdateLightAppRecordRequestSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { publishNewApp } from '../storage/app-database.js';
@@ -39,10 +50,79 @@ import {
   verifyMetadata,
 } from './app-model.js';
 import { KernelCommandError } from './errors.js';
+import { updateSchema } from './migration.js';
 import { changesFor, getRecord, listRecords, writeRecords } from './records.js';
+import {
+  readLightAppSnapshots,
+  SnapshotProofSchema,
+  StoredLightAppSnapshotV1Schema,
+} from './snapshots.js';
 import { allocateAppId, allocateRecordId } from './uuid.js';
 
-const definitions = { ...KERNEL_OPERATION_DEFINITIONS, ...KERNEL_REMAINING_OPERATION_DEFINITIONS };
+/** The worker accepts only the subject and fields each operation uses. */
+const workspace = { workspaceId: WorkspaceIdSchema };
+const appKey = { ...workspace, appId: z.uuid() };
+const collectionKey = { ...appKey, collection: z.string().min(1) };
+const recordKey = { ...collectionKey, recordId: z.uuid() };
+const revision = z.int().positive();
+const page = { page: revision, perPage: revision.max(LIGHT_APP_CAPABILITIES.maxPerPage) };
+const paging = z.strictObject(page).partial().shape;
+const request = { requestId: RequestIdSchema };
+const definitions = {
+  'kernel.apps.create': {
+    inputSchema: LightAppSchemaInputSchema.safeExtend({ ...workspace, ...request }),
+  },
+  'kernel.apps.list': { inputSchema: z.strictObject({ ...workspace, ...paging }) },
+  'kernel.apps.get': {
+    inputSchema: z.strictObject(appKey),
+    outputSchema: GetLightAppResponseSchema,
+  },
+  'kernel.apps.retire': {
+    inputSchema: z.strictObject({ ...appKey, ...request, expectedAppRevision: revision }),
+    outputSchema: CreateLightAppResponseSchema,
+  },
+  'kernel.records.list': {
+    inputSchema: z.strictObject({
+      ...collectionKey,
+      ...paging,
+      schemaRevision: revision,
+      filter: z.string().optional(),
+      sort: z.string().optional(),
+      fields: z.string().optional(),
+    }),
+    outputSchema: z.strictObject({
+      ...page,
+      schemaRevision: revision,
+      totalItems: z.int().nonnegative(),
+      totalPages: z.int().nonnegative(),
+      completeResult: z.boolean(),
+      items: z.array(LightAppRecordSchema),
+    }),
+  },
+  'kernel.records.get': {
+    inputSchema: z.strictObject({
+      ...recordKey,
+      schemaRevision: revision,
+      fields: z.string().optional(),
+    }),
+    outputSchema: LightAppRecordSchema,
+  },
+  'kernel.records.create': {
+    inputSchema: UpdateLightAppRecordRequestSchema.omit({ expectedRecordRevision: true }).extend({
+      ...collectionKey,
+      ...request,
+    }),
+    outputSchema: LightAppRecordSchema,
+  },
+  'kernel.records.update': {
+    inputSchema: UpdateLightAppRecordRequestSchema.extend({ ...recordKey, ...request }),
+    outputSchema: LightAppRecordSchema,
+  },
+  'kernel.records.batch': {
+    inputSchema: LightAppBatchRequestSchema.extend({ ...appKey, ...request }),
+    outputSchema: LightAppBatchResponseSchema,
+  },
+};
 const sender = z.strictObject({
   actor: ActorRefSchema,
   authentication: AuditEventSchema.shape.authentication,
@@ -113,12 +193,17 @@ function metadata(tx: StorageReadTx) {
   if (!row) throw new StorageOperationRefusalError('recovery_required');
   return row;
 }
+function root(ctx: StorageReadContext | StorageWriteContext): string {
+  if (!ctx.dataRoot) throw new StorageOperationRefusalError('unavailable');
+  return ctx.dataRoot;
+}
+
 function authorizeApp(ctx: StorageReadContext, request: Read<AppInput>) {
   const decision = authorize(ctx, request);
   if (!decision.allowed) return decision;
   const { workspaceId, appId } = request.input;
   const grant = kernel(() =>
-    verifyMetadata(ctx.tx.all<AppMetadataRow>(METADATA_SQL), ctx.dataRoot, workspaceId, appId)
+    verifyMetadata(ctx.tx.all<AppMetadataRow>(METADATA_SQL), root(ctx), workspaceId, appId)
   );
   return { allowed: true as const, grant };
 }
@@ -190,7 +275,7 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
     handler: (ctx: StorageWriteContext, request: Creation) => {
       const { workspaceId, requestId, ...schema } = request.input;
       const appId = createdId(request);
-      const ids = inventory(ctx.dataRoot, workspaceId);
+      const ids = inventory(root(ctx), workspaceId);
       if (!ids.includes(appId) && ids.length >= LIGHT_APP_CAPABILITIES.maxAppDirectories)
         throw new StorageOperationRefusalError('limit_exceeded');
       const event = prepareAuditEvent({
@@ -208,7 +293,7 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
       kernel(() =>
         publishNewApp(
           {
-            dataRoot: ctx.dataRoot,
+            dataRoot: root(ctx),
             workspaceId,
             appId,
             requestId,
@@ -234,7 +319,7 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
     handler: (ctx: StorageReadContext, { input }: Read<OperationInput<'kernel.apps.list'>>) => {
       const { page = 1, perPage = 30, workspaceId } = input;
       kernel(() => assertPage(page, perPage));
-      const ids = inventory(ctx.dataRoot, workspaceId);
+      const ids = inventory(root(ctx), workspaceId);
       return { ids: ids.slice((page - 1) * perPage, page * perPage), totalItems: ids.length };
     },
   },
@@ -249,7 +334,7 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
     validateOutput: (value: unknown) => z.boolean().parse(value),
     handler: (ctx: StorageReadContext, { input }: Read<AppInput>) =>
       Boolean(
-        lstatSync(lightAppRoot(ctx.dataRoot, input.workspaceId, input.appId), {
+        lstatSync(lightAppRoot(root(ctx), input.workspaceId, input.appId), {
           throwIfNoEntry: false,
         })
       ),
@@ -279,6 +364,8 @@ function appWrite<I extends CommandInput, O>(
   definition: { inputSchema: z.ZodType<I>; outputSchema: z.ZodType<O> },
   spec: {
     responseKind: string;
+    semanticInput?: (input: I) => unknown;
+    changesTables?: true;
     id: (input: I) => string;
     key: (output: O) => string;
     apply: (ctx: StorageWriteContext, metadata: AppMetadataRow, input: I, sender: Sender) => number;
@@ -288,6 +375,7 @@ function appWrite<I extends CommandInput, O>(
   return {
     kind: 'write' as const,
     op: commandName,
+    ...(spec.changesTables ? { changesTables: true as const } : {}),
     families: ['app'] as const,
     bindSubject: appSubject,
     authorize: authorizeApp,
@@ -299,7 +387,7 @@ function appWrite<I extends CommandInput, O>(
       keyFromInput: ({ input, sender }: Write<I>) => ({
         requestId: input.requestId,
         scope: { workspaceId: input.workspaceId, appId: input.appId },
-        semanticInput: { input, actor: sender.actor },
+        semanticInput: { input: spec.semanticInput?.(input) ?? input, actor: sender.actor },
         responseKind: spec.responseKind,
         responseId: spec.id(input),
       }),
@@ -389,6 +477,46 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
       items: projectRecords(tx, app, input),
     }),
   }),
+  snapshots: {
+    kind: 'read',
+    op: 'kernel.snapshots.list',
+    families: ['app'],
+    bindSubject: appSubject,
+    authorize: authorizeApp,
+    validateInput: (payload: unknown) =>
+      parseRead(definitions['kernel.apps.get'].inputSchema, payload),
+    validateOutput: (value: unknown) =>
+      z.object({ snapshots: z.array(StoredLightAppSnapshotV1Schema) }).parse(value),
+    handler: (ctx: StorageReadContext, { input }: Read<AppInput>) =>
+      kernel(() =>
+        boundedKernelResponse({
+          snapshots: readLightAppSnapshots(root(ctx), input.workspaceId, input.appId),
+        })
+      ),
+  },
+  updateSchema: appWrite(
+    'kernel.schema.update',
+    {
+      inputSchema: z.strictObject({
+        ...appKey,
+        ...request,
+        expectedAppRevision: revision,
+        expectedSchemaRevision: revision,
+        schema: LightAppSchemaInputSchema,
+        proof: SnapshotProofSchema.nullable(),
+      }),
+      outputSchema: CreateLightAppResponseSchema,
+    },
+    {
+      changesTables: true,
+      responseKind: 'light_app',
+      id: (input) => input.appId,
+      key: (result) => result.appId,
+      semanticInput: ({ proof: _proof, ...input }) => input,
+      apply: updateSchema,
+      project: (_tx, app) => projectApp(app),
+    }
+  ),
   retire: appWrite('kernel.apps.retire', definitions['kernel.apps.retire'], {
     responseKind: 'light_app',
     id: (input) => input.appId,

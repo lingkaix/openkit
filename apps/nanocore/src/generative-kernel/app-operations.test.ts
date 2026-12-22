@@ -1,0 +1,184 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readdirSync } from 'node:fs';
+import type { OperationInput } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { lightAppRoot } from '../storage/app-db.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { createKernelOperations } from './commands.js';
+import { allocateAppId } from './uuid.js';
+
+const userId = allocateEntityId('usr');
+let fixture: StorageFixture;
+let operations: ReturnType<typeof createKernelOperations>;
+let caller: AdmittedOperationContext;
+let proposal: OperationInput<'kernel.apps.create'>;
+
+beforeEach(() => {
+  fixture = createStorageFixture([userId]);
+  const { workspaceId, dataRoot } = fixture;
+  operations = createKernelOperations(dataRoot);
+  caller = {
+    kind: 'public',
+    actor: { kind: 'session', userId },
+    actorRef: { kind: 'user', id: userId },
+    caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+    scope: { kind: 'workspace', workspaceId },
+  };
+  proposal = {
+    workspaceId,
+    requestId: randomUUID(),
+    format: 'openkit.light-app',
+    schemaVersion: 1,
+    title: 'Log',
+    purpose: 'Keep entries.',
+    references: [],
+    collections: [
+      {
+        name: 'entries',
+        type: 'base',
+        description: 'Entries.',
+        fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+        indexes: [],
+      },
+    ],
+  };
+});
+afterEach(() => fixture.close());
+
+async function log() {
+  const { appId } = await operations['kernel.apps.create'](proposal, caller);
+  return { workspaceId: fixture.workspaceId, appId, collection: 'entries', schemaRevision: 1 };
+}
+
+it('A-GEN-27/29: creates, writes and projects the same current record on replay', async () => {
+  const target = await log();
+  const request = { ...target, requestId: randomUUID(), data: { note: 'first' } };
+  const record = await operations['kernel.records.create'](request, caller);
+  expect(record).toMatchObject({ revision: 1, data: { note: 'first' } });
+  const patch = {
+    ...target,
+    recordId: record.id,
+    expectedRecordRevision: 1,
+    requestId: randomUUID(),
+    data: { note: 'second' },
+  };
+  await operations['kernel.records.update'](patch, caller);
+  await expect(operations['kernel.records.create'](request, caller)).resolves.toMatchObject({
+    id: record.id,
+    revision: 2,
+    data: { note: 'second' },
+  });
+  await expect(
+    operations['kernel.records.create']({ ...request, data: { note: 'different' } }, caller)
+  ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+  await expect(
+    operations['kernel.records.list']({ ...target, filter: 'note = "second"' }, caller)
+  ).resolves.toMatchObject({ totalItems: 1, items: [{ id: record.id }] });
+  expect(await log()).toEqual(target);
+  await expect(
+    operations['kernel.apps.list']({ workspaceId: target.workspaceId }, caller)
+  ).resolves.toMatchObject({ totalItems: 1, items: [{ appId: target.appId }] });
+});
+
+it('A-GEN-17/28: stale edits undo every member of the batch, including a preceding insert', async () => {
+  const target = await log();
+  const record = await operations['kernel.records.create'](
+    { ...target, requestId: randomUUID(), data: { note: 'first' } },
+    caller
+  );
+  const url = '/api/collections/entries/records';
+  const batch = {
+    workspaceId: target.workspaceId,
+    appId: target.appId,
+    requestId: randomUUID(),
+    schemaRevision: 1,
+    requests: [
+      { method: 'POST' as const, url, body: { data: { note: 'new' } } },
+      {
+        method: 'PATCH' as const,
+        url: `${url}/${record.id}`,
+        body: { expectedRecordRevision: 2, data: { note: 'changed' } },
+      },
+    ],
+  };
+  await expect(operations['kernel.records.batch'](batch, caller)).rejects.toMatchObject({
+    code: 'conflict',
+  });
+  await expect(operations['kernel.records.list'](target, caller)).resolves.toMatchObject({
+    totalItems: 1,
+    items: [{ data: { note: 'first' } }],
+  });
+  batch.requests[1]!.body.expectedRecordRevision = 1;
+  const applied = await operations['kernel.records.batch'](batch, caller);
+  expect(applied.items).toMatchObject([{ data: { note: 'new' } }, { id: record.id, revision: 2 }]);
+  await expect(operations['kernel.records.batch'](batch, caller)).resolves.toEqual(applied);
+});
+
+it('A-GEN-18/35: retirement keeps reads, while removal refuses both reads and replay', async () => {
+  const target = await log();
+  const request = { ...target, requestId: randomUUID(), data: { note: 'retained' } };
+  const record = await operations['kernel.records.create'](request, caller);
+  const { workspaceId, appId } = target;
+  await operations['kernel.apps.retire'](
+    { workspaceId, appId, requestId: randomUUID(), expectedAppRevision: 1 },
+    caller
+  );
+  await expect(
+    operations['kernel.records.create']({ ...request, requestId: randomUUID() }, caller)
+  ).rejects.toMatchObject({ code: 'unsupported_operation' });
+  await expect(
+    operations['kernel.records.get']({ ...target, recordId: record.id }, caller)
+  ).resolves.toEqual(record);
+  fixture.workspace.exec("UPDATE workspace_members SET status='removed',removed_at=updated_at");
+  await expect(operations['kernel.records.create'](request, caller)).rejects.toMatchObject({
+    code: 'workspace_access_denied',
+  });
+  await expect(operations['kernel.records.list'](target, caller)).rejects.toMatchObject({
+    code: 'workspace_access_denied',
+  });
+});
+
+it('A-GEN-20: a schema change publishes a consistent recovery copy and replays without another one', async () => {
+  const target = await log();
+  const { workspaceId, appId } = target;
+  await operations['kernel.records.create'](
+    { ...target, requestId: randomUUID(), data: { note: 'before' } },
+    caller
+  );
+  const current = await operations['kernel.apps.get']({ workspaceId, appId }, caller);
+  const { appId: _app, schemaRevision: _revision, ...schema } = current.schema!;
+  schema.collections[0]!.fields.push({
+    name: 'comment',
+    description: 'Optional comment.',
+    type: 'text',
+    required: false,
+  });
+  const input = {
+    workspaceId,
+    appId,
+    requestId: randomUUID(),
+    schema,
+    expectedAppRevision: 1,
+    expectedSchemaRevision: 1,
+  };
+  const changed = await operations['kernel.schema.update'](input, caller);
+  expect(changed).toMatchObject({ appRevision: 2, schemaRevision: 2 });
+  await expect(operations['kernel.schema.update'](input, caller)).resolves.toEqual(changed);
+  const { snapshots } = await operations['kernel.snapshots.list']({ workspaceId, appId }, caller);
+  expect(snapshots).toMatchObject([
+    { appRevision: 1, schemaRevision: 1, definitionVersion: current.schemaDigest },
+  ]);
+  await expect(
+    operations['kernel.records.list']({ ...target, schemaRevision: 2 }, caller)
+  ).resolves.toMatchObject({ items: [{ data: { note: 'before', comment: null } }] });
+});
+
+it('A-GEN-19: creation cannot replace an incomplete directory', async () => {
+  const { workspaceId, dataRoot } = fixture;
+  const root = lightAppRoot(dataRoot, workspaceId, allocateAppId(workspaceId, proposal.requestId));
+  mkdirSync(root, { recursive: true });
+  await expect(log()).rejects.toMatchObject({ code: 'recovery_required' });
+  expect(readdirSync(root)).toEqual([]);
+});

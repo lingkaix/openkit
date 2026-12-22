@@ -142,7 +142,6 @@ export function additiveSchemaDdl(
         (statement) =>
           statement.startsWith(`CREATE TABLE ${table} `) || statement.includes(` ON ${table} `)
       );
-      statements.push('PRAGMA defer_foreign_keys = ON');
       statements.push(ddl[0]!.replace(`CREATE TABLE ${table} `, `CREATE TABLE ${temporary} `));
       const columns = [
         'id',
