@@ -1,100 +1,209 @@
-import type { Turn } from '@openkit/protocol';
+import { basename, join } from 'node:path';
+import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { z } from 'zod';
+import { publishImmutableFile, readVerifiedFile } from '../storage/content-body.js';
+import {
+  ANSWERS_NO_RECORD,
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
 import { recordEvidenceBundleInTx } from '../storage/evidence-bundle-records.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import { readTurnRow } from './history-records.js';
 import { recordRuntimeEvidenceInTx } from './runtime-evidence-v1.js';
 
-/** The files that a Worker wrote about its Turn, and whether they agree with its live reports. */
-export interface WorkerTranscriptCheck {
-  readonly launchId: string;
-  readonly packageSnapshotId: string;
-  readonly contentDigests: readonly string[];
-  readonly verified: boolean;
-}
+/** What became of one file that a Worker writes about its Turn. */
+export const TranscriptFileSchema = z.strictObject({
+  name: z.enum(['events.jsonl', 'items.jsonl']),
+  /** `withheld` arrived and was checked, but Core may not keep it or could not. */
+  state: z.enum(['kept', 'withheld', 'absent', 'failed']),
+  /** Why it is not kept. */
+  reason: z.string().min(1).nullable(),
+  /** Identity of the bytes as the Host delivered them. */
+  contentDigest: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}$/)
+    .nullable(),
+  byteLength: z.number().int().nonnegative().nullable(),
+});
+export type TranscriptFile = z.output<typeof TranscriptFileSchema>;
+
+/** What Core got of the transcript of a Worker, and whether it agrees with the live reports. */
+export const WorkerTranscriptCheckSchema = z.strictObject({
+  launchId: LaunchIdSchema,
+  packageSnapshotId: z.string().min(1),
+  /** The Policy in the package that this Worker was admitted with. */
+  policyDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  files: z.array(TranscriptFileSchema).min(1),
+  problem: z.strictObject({ code: z.string().min(1), message: z.string().min(1) }).nullable(),
+});
+export type WorkerTranscriptCheck = z.output<typeof WorkerTranscriptCheckSchema>;
+
+const KeepInputSchema = z.strictObject({
+  caller: z.strictObject({ kind: z.literal('core') }),
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  launchId: LaunchIdSchema,
+  packageSnapshotId: z.string().min(1),
+  /** The directory of the restricted evidence of this Workspace. */
+  contentRoot: z.string().min(1),
+  verified: z.boolean(),
+  files: z
+    .array(
+      z.strictObject({
+        name: TranscriptFileSchema.shape.name,
+        contentDigest: z.string(),
+        byteLength: z.number().int().nonnegative(),
+        /** The private copy that the Host transfer made. */
+        stagingPath: z.string().min(1),
+      })
+    )
+    .min(1),
+});
+type KeepInput = z.output<typeof KeepInputSchema>;
+
+// One package starts one Worker for one Turn, so it names the records of its transcript.
+const recordId = (prefix: 'evb' | 'rte', packageSnapshotId: string) =>
+  `${prefix}_${sha256Hex(`worker-transcript:${packageSnapshotId}`).slice(0, 24)}`;
 
 /**
- * Keeps what Core found when it checked the transcript of an ended Worker Turn.
+ * Keeps the files that a Worker wrote about its Turn, exactly as they arrived.
+ *
+ * This is restricted raw evidence. The product shows that it exists and what its digests are, never
+ * where it is or what is in it. The files are durable before the record that names them.
+ */
+export const workerTranscriptOperations = defineOwnerStorageOperations('History', {
+  keep: {
+    kind: 'write',
+    op: 'history.worker-transcript.keep',
+    families: ['workspace'],
+    whileArchiving: true,
+    validateInput: (payload: unknown): KeepInput => {
+      const { success, data } = KeepInputSchema.safeParse(payload);
+      if (success) return data;
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'History',
+        check: 'worker-transcript',
+        stage: 'validate',
+      });
+    },
+    bindSubject: ({ workspaceId }: KeepInput) => `workspace:${workspaceId}`,
+    // The input admits no caller but Core.
+    authorize: (_ctx: StorageReadContext, { caller }: KeepInput) => ({
+      allowed: true as const,
+      grant: caller,
+    }),
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' as const },
+    handler: (ctx: StorageWriteContext, input: KeepInput): null => {
+      const { workspaceId, threadId, turnId, launchId, packageSnapshotId, verified, files } = input;
+      const turn = readTurnRow(ctx.tx, { kind: 'workspace', workspaceId }, turnId)?.turn;
+      if (turn?.threadId !== threadId) refuseHistoryConflict('transcript-owner');
+      const id = recordId('evb', packageSnapshotId);
+      const directory = join(input.contentRoot, id);
+      for (const { name, contentDigest, byteLength, stagingPath } of files)
+        publishImmutableFile(
+          directory,
+          basename(name),
+          readVerifiedFile(stagingPath, { contentDigest, byteLength })
+        );
+      recordEvidenceBundleInTx(ctx.tx, {
+        id,
+        workspaceId,
+        threadId,
+        turnId,
+        goalId: null,
+        launchId,
+        backendType: 'nanohost',
+        sourceKind: 'worker-transcript',
+        summary: 'The files that the Worker wrote about its Turn, as they arrived.',
+        rawEvidenceRefs: files.map(({ name }) => ({ kind: 'worker-transcript', ref: name })),
+        redactedEvidenceRefs: [],
+        contentDigests: files.map(({ contentDigest }) => contentDigest),
+        retentionClass: 'restricted-raw',
+        sensitivityClass: 'restricted',
+        importStatus: verified ? 'verified' : 'quarantined',
+        requiredFeatures: ['evidence.bundle.v1', 'worker.runtime-provenance.v1'],
+        createdAt: ctx.now,
+      });
+      return null;
+    },
+  },
+});
+
+/**
+ * Records what Core got of the transcript of an ended Worker Turn and what it found.
  *
  * It is stored in the transaction that ends the Turn, so an ended Turn never waits for its evidence.
- * What the transcript says is in the Items of the Turn. The files themselves are not kept, so their
- * digests name what was checked and nobody can check it again.
  */
 export function recordTranscriptCheck(
   writer: HistoryWriter,
   turnId: string,
-  {
-    transcript,
-    error,
-  }: {
-    readonly transcript?: WorkerTranscriptCheck | undefined;
-    readonly error?: Turn['error'] | undefined;
-  }
+  { launchId, packageSnapshotId, policyDigest, files, problem }: WorkerTranscriptCheck
 ): void {
   const turn = readTurnRow(writer.tx, writer.owner, turnId)?.turn;
-  if (!turn || !transcript || writer.owner.kind !== 'workspace')
-    refuseHistoryConflict('transcript-owner');
-  const { launchId, packageSnapshotId, verified } = transcript;
-  const contentDigests = [...transcript.contentDigests];
-  // One package starts one Worker for one Turn, so it names both records.
-  const idOf = (kind: string, prefix: string) =>
-    `${prefix}_${sha256Hex(`${kind}:${packageSnapshotId}`).slice(0, 24)}`;
-  const summary = verified
-    ? 'The transcript of the Worker agrees with what it reported while it ran.'
-    : 'The transcript of the Worker does not agree with what it reported while it ran.';
-  const lineage = {
+  if (!turn || writer.owner.kind !== 'workspace') refuseHistoryConflict('transcript-owner');
+  const bundleId = recordId('evb', packageSnapshotId);
+  const isKept = files.some(({ state }) => state === 'kept');
+  if (
+    isKept &&
+    !writer.tx.get('SELECT 1 FROM evidence_bundles WHERE evidence_bundle_id = ?', bundleId)
+  )
+    refuseHistoryConflict('transcript-bundle');
+  const summary = problem
+    ? 'The transcript of the Worker is incomplete or does not agree with its live reports.'
+    : 'The transcript of the Worker agrees with what it reported while it ran.';
+  recordRuntimeEvidenceInTx(writer.tx, {
+    id: recordId('rte', packageSnapshotId),
     workspaceId: writer.owner.workspaceId,
     threadId: turn.threadId,
     turnId,
     goalId: null,
+    taskId: null,
     launchId,
     backendType: 'nanohost',
-  };
-  const bundle = recordEvidenceBundleInTx(writer.tx, {
-    ...lineage,
-    id: idOf('worker-transcript', 'evb'),
-    sourceKind: 'worker-transcript',
-    summary,
-    rawEvidenceRefs: [],
-    redactedEvidenceRefs: [],
-    contentDigests,
-    retentionClass: 'turn-evidence',
-    sensitivityClass: 'product-safe',
-    importStatus: verified ? 'verified' : 'quarantined',
-    requiredFeatures: ['evidence.bundle.v1'],
-    createdAt: writer.now,
-  });
-  recordRuntimeEvidenceInTx(writer.tx, {
-    ...lineage,
-    id: idOf('worker-transcript', 'rte'),
-    taskId: null,
     backendVersion: null,
     placement: 'unknown',
     phase: 'transcript-collection',
     summary,
-    policyDigest: null,
+    policyDigest,
     workerImage: null,
     sandboxSummary: null,
     capabilitySummary: null,
     uploadManifest: [],
-    downloadManifest: [],
-    transcriptSummary: summary,
+    downloadManifest: files.flatMap(({ name, contentDigest, byteLength }) =>
+      contentDigest === null || byteLength === null
+        ? []
+        : [{ path: name, size: byteLength, digest: contentDigest }]
+    ),
+    transcriptSummary: `${files.map(coverageOf).join(' ')} Package ${packageSnapshotId}.`,
     workspaceChangeSummary: null,
     controlSummary: null,
-    outcome: verified ? 'succeeded' : 'failed',
+    outcome: problem ? 'failed' : 'succeeded',
     exitCode: null,
     signal: null,
     stopReason: null,
-    errorCode: verified ? null : (error?.code ?? null),
-    errorMessage: verified ? null : (error?.message ?? null),
+    errorCode: problem?.code ?? null,
+    errorMessage: problem?.message ?? null,
     redactedStdoutSummary: null,
     redactedStderrSummary: null,
-    evidenceBundleIds: [bundle.id],
-    contentDigests,
-    requiredFeatures: ['runtime.evidence.v1'],
+    evidenceBundleIds: isKept ? [bundleId] : [],
+    contentDigests: files.flatMap(({ contentDigest }) => contentDigest ?? []),
+    requiredFeatures: ['runtime.evidence.v1', 'worker.runtime-provenance.v1'],
     createdAt: writer.now,
     startedAt: null,
     completedAt: null,
     collectedAt: writer.now,
   });
+}
+
+function coverageOf({ name, state, reason }: TranscriptFile): string {
+  if (state === 'kept') return `${name}: kept.`;
+  if (state === 'absent') return `${name}: the Worker wrote none.`;
+  return `${name}: ${state === 'withheld' ? 'arrived, not kept' : 'did not arrive'} (${reason ?? 'unknown'}).`;
 }

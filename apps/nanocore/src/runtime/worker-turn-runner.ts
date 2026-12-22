@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, readFile, rm } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
   type AgentEnvironmentPackage,
@@ -61,7 +61,10 @@ import {
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
-import { recordAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
+import {
+  admittedPolicyDigest,
+  recordAgentEnvironmentPackageSnapshotOffMain,
+} from './aep-snapshot-store.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
 import {
   createNanoHostEffectRequest,
@@ -96,6 +99,11 @@ import {
   reserveWorkerStorageAttachment,
 } from './worker-storage-bindings.js';
 import type { WorkerToolPorts } from './worker-tools.js';
+import {
+  collectTranscript,
+  keepTranscript,
+  transcriptGap,
+} from './worker-transcript-collection.js';
 import type { WorkerTranscriptCheck } from './worker-transcript-evidence.js';
 import { WorkspaceCaptureObservationSchema } from './workspace-snapshot-chain.js';
 
@@ -889,7 +897,7 @@ export function createWorkerTurnRunner(deps: {
     }
   }
 
-  async function exportSandboxFileText(input: {
+  async function exportTranscriptFile(input: {
     readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
     readonly attemptId: string;
     readonly sandboxId: string;
@@ -898,12 +906,12 @@ export function createWorkerTurnRunner(deps: {
     readonly relativePath: string;
     readonly presence: 'required' | 'optional';
     readonly finalStatusAccepted: boolean;
-  }): Promise<string | null> {
+  }): Promise<Readonly<Record<string, unknown>>> {
     const requestId = createNanoHostEffectRequest(input.identity, input.attemptId, 'file.export', {
       slot: 'session-runtime',
       relativePath: input.relativePath,
     }).requestId;
-    const result = await executeTurnTransferObject(hosts.objectExchange, 'file.export', {
+    return executeTurnTransferObject(hosts.objectExchange, 'file.export', {
       identity: input.identity,
       attemptId: input.attemptId,
       requestId,
@@ -924,15 +932,6 @@ export function createWorkerTurnRunner(deps: {
       },
       signal: shutdown,
     });
-    if (result.state === 'absent') return null;
-    if (typeof result.stagingPath !== 'string' || result.stagingPath.length === 0) {
-      return null;
-    }
-    try {
-      return await readFile(result.stagingPath, 'utf8');
-    } finally {
-      await rm(result.stagingPath, { force: true }).catch(() => {});
-    }
   }
 
   async function executeJob(job: QueuedWorkerJob): Promise<void> {
@@ -1473,6 +1472,11 @@ export function createWorkerTurnRunner(deps: {
     let finalError: { readonly code: string; readonly message: string } | null = null;
     let finalItems: readonly Item[] = [];
     let transcriptCheck: WorkerTranscriptCheck | undefined;
+    const transcriptIdentity = {
+      launchId,
+      packageSnapshotId,
+      policyDigest: admittedPolicyDigest(environmentPackage),
+    };
     let activeRunRecord: ActiveWorkerRun | null = null;
     const runDone = createDeferred<void>();
 
@@ -1696,6 +1700,11 @@ export function createWorkerTurnRunner(deps: {
 
       // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by startup allowance)!
       const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef);
+      const runSecrets = [
+        registration.token,
+        registration.workerCapabilityToken,
+        registration.workerInferenceToken,
+      ];
 
       activeRunRecord = {
         turn,
@@ -1705,11 +1714,7 @@ export function createWorkerTurnRunner(deps: {
         sandboxRuntimeId: incarnationId,
         launchId,
         identity,
-        secrets: [
-          registration.token,
-          registration.workerCapabilityToken,
-          registration.workerInferenceToken,
-        ],
+        secrets: runSecrets,
         interruptSent: false,
         interruptedByStop: interruptRequested.has(turnId),
         done: runDone.promise,
@@ -1894,40 +1899,24 @@ export function createWorkerTurnRunner(deps: {
       ).catch(() => {});
 
       // 14. Export Worker transcript files and collect Workspace changes.
-      let eventsText: string | null = null;
-      let itemsText: string | null = null;
-      try {
-        eventsText = await exportSandboxFileText({
-          identity,
-          attemptId,
-          sandboxId: incarnationId,
-          launchId,
-          turnId,
-          relativePath: `${launchId}/transcript/events.jsonl`,
-          presence: 'required',
-          finalStatusAccepted: true,
-        });
-      } catch {
-        eventsText = null;
-      }
-      try {
-        itemsText = await exportSandboxFileText({
-          identity,
-          attemptId,
-          sandboxId: incarnationId,
-          launchId,
-          turnId,
-          relativePath: `${launchId}/transcript/items.jsonl`,
-          presence: 'optional',
-          finalStatusAccepted: true,
-        });
-      } catch {
-        itemsText = null;
-      }
-
+      const collect = (name: 'events.jsonl' | 'items.jsonl', presence: 'required' | 'optional') =>
+        collectTranscript(name, runSecrets, () =>
+          exportTranscriptFile({
+            identity,
+            attemptId,
+            sandboxId: incarnationId,
+            launchId,
+            turnId,
+            relativePath: `${launchId}/transcript/${name}`,
+            presence,
+            finalStatusAccepted: true,
+          })
+        );
+      const events = await collect('events.jsonl', 'required');
+      const items = await collect('items.jsonl', 'optional');
       const transcript = parseAndVerifyTranscript({
-        eventsText,
-        itemsText,
+        eventsText: events.text,
+        itemsText: items.text,
         turn: storedTurn,
         launchId,
         snapshotId: packageSnapshotId,
@@ -1936,14 +1925,21 @@ export function createWorkerTurnRunner(deps: {
         liveEventFingerprints: liveEvents,
       });
       finalItems = transcript.items;
-      const files = [eventsText, itemsText].filter((file) => file !== null);
-      if (files.length > 0)
-        transcriptCheck = {
-          launchId,
-          packageSnapshotId,
-          contentDigests: files.map((file) => `sha256:${sha256Hex(file)}`),
-          verified: transcript.valid,
-        };
+      const transcriptProblem =
+        transcriptGap([events, items]) ??
+        (transcript.valid
+          ? null
+          : (transcript.error ?? {
+              code: 'worker_transcript_invalid',
+              message: 'Worker transcript verification failed.',
+            }));
+      transcriptCheck = await keepTranscript(
+        dataRoot,
+        { workspaceId, threadId, turnId },
+        { ...transcriptIdentity, problem: transcriptProblem },
+        [events, items],
+        shutdown
+      );
 
       // Collect Workspace changes AND durably publish candidate archives to the Files owner (A2).
       let collectionFailure: { readonly code: string; readonly message: string } | null = null;
@@ -2075,12 +2071,9 @@ export function createWorkerTurnRunner(deps: {
         finalStatus.status === 'cancelled' ||
         finalStatus.status === 'interrupted';
 
-      if (!transcript.valid) {
+      if (transcriptProblem) {
         finalOutcome = 'failed';
-        finalError = transcript.error ?? {
-          code: 'worker_transcript_invalid',
-          message: 'Worker transcript verification failed.',
-        };
+        finalError = transcriptProblem;
       } else if (collectionFailure) {
         finalOutcome = 'failed';
         finalError = collectionFailure;
@@ -2304,6 +2297,18 @@ export function createWorkerTurnRunner(deps: {
     // 16. Publish final Turn ending in History (after Sandbox/Volume release when clean).
     if (!shutdown.aborted) {
       const completedAt = new Date().toISOString();
+      // The files of a Worker that ran and was stopped are gone. Its evidence says so.
+      if (turnStartedOnWorker && !transcriptCheck) {
+        const gap = { state: 'failed', reason: 'worker_stopped', contentDigest: null } as const;
+        transcriptCheck = {
+          ...transcriptIdentity,
+          files: [{ ...gap, name: 'events.jsonl', byteLength: null }],
+          problem: {
+            code: 'worker_transcript_missing',
+            message: 'The Worker was stopped before its transcript could be collected.',
+          },
+        };
+      }
       await safeEndTurn(workspaceId, turnId, {
         outcome: finalOutcome,
         completedAt,

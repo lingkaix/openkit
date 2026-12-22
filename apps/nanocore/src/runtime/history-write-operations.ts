@@ -11,7 +11,7 @@ import {
   ThreadSchema,
   TurnSchema,
 } from '@openkit/protocol';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { recordOccurrenceAcceptanceInTx } from '../storage/automation-storage-ops.js';
@@ -69,6 +69,7 @@ import {
   updateThread,
   updateTurnFacts,
 } from './history-turns.js';
+import { WorkerTranscriptCheckSchema } from './worker-transcript-evidence.js';
 
 /** A History write also names its cause and the directory that holds the owner's large bodies. */
 interface HistoryWriteRequest extends HistoryRequest {
@@ -224,12 +225,6 @@ const ENDING_FIELDS = [
   'items',
   'transcript',
 ] as const satisfies readonly (keyof TurnEnding)[];
-const TranscriptSchema = z.strictObject({
-  launchId: LaunchIdSchema,
-  packageSnapshotId: z.string().min(1),
-  contentDigests: z.array(z.string().regex(/^sha256:[a-f0-9]{64}$/)).min(1),
-  verified: z.boolean(),
-});
 
 function text(payload: unknown, field: string): string {
   const value = (payload as Record<string, unknown>)[field];
@@ -666,7 +661,11 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
           ...ending,
           items: parsed('items', () => (ending.items ?? []).map(parseItem)),
           ...(ending.transcript
-            ? { transcript: parsed('transcript', () => TranscriptSchema.parse(ending.transcript)) }
+            ? {
+                transcript: parsed('transcript', () =>
+                  WorkerTranscriptCheckSchema.parse(ending.transcript)
+                ),
+              }
             : {}),
         },
       };

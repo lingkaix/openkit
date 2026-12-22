@@ -59,10 +59,8 @@ export const evidenceBundleReadOperations = defineOwnerStorageOperations('Histor
         .filter((row) => mayRead(row.thread_id))
         .map((row) => evidenceBundleFromRow(row))
         .map((bundle) =>
-          // Where the raw records of a Worker are kept is not for readers of the product.
-          bundle.sourceKind === 'worker-runtime-provenance-raw'
-            ? { ...bundle, rawEvidenceRefs: [] }
-            : bundle
+          // Where restricted records are kept is not for readers of the product.
+          bundle.retentionClass === 'restricted-raw' ? { ...bundle, rawEvidenceRefs: [] } : bundle
         );
     },
   },

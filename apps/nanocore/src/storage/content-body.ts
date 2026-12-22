@@ -147,30 +147,42 @@ export function storeContentBody(
   };
 }
 
+/** Reads one private staged file and proves that it holds the bytes that its transfer described. */
+export function readVerifiedFile(
+  path: string,
+  { contentDigest, byteLength }: { readonly contentDigest: string; readonly byteLength: number }
+): Buffer {
+  const { size } = lstatSync(path);
+  const bytes = size === byteLength ? readFileSync(path) : null;
+  if (!bytes || `sha256:${sha256Hex(bytes)}` !== contentDigest)
+    throw new Error('A staged file does not match its description.');
+  return bytes;
+}
+
 /**
- * Makes one file durable under its digest before the row that names it commits.
+ * Makes one file durable under a name that is never used again, before the row that names it commits.
  *
  * Runs in the storage worker inside the owning transaction. A rolled back transaction may leave an
  * unreferenced file; it never removes a file that another record can name.
  */
-function publishImmutableFile(directory: string, digest: string, bytes: Buffer): void {
+export function publishImmutableFile(directory: string, name: string, bytes: Buffer): void {
   const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (realpathSync(directory) !== resolve(directory)) {
     throw new Error('Content directory is not canonical.');
   }
-  const destination = join(directory, digest);
-  const temporary = join(directory, `.${digest}.${randomUUID()}.tmp`);
+  const destination = join(directory, name);
+  const temporary = join(directory, `.${name}.${randomUUID()}.tmp`);
   const file = openSync(temporary, 'wx', 0o600);
   try {
     writeFileSync(file, bytes);
     fchmodSync(file, 0o444);
     fsyncSync(file);
-    // Link never replaces: an existing file under this digest stays and must hold the same bytes.
+    // Link never replaces: an existing file under this name stays and must hold the same bytes.
     linkSync(temporary, destination);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     if (!lstatSync(destination).isFile() || !readFileSync(destination).equals(bytes)) {
-      throw new Error('Existing content file does not match its digest.', { cause: error });
+      throw new Error('Existing content file holds other bytes.', { cause: error });
     }
   } finally {
     closeSync(file);

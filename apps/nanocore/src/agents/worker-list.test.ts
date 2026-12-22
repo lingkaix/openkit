@@ -29,6 +29,9 @@ it('worker.list shows the Workers that exist now, to the people who may see thei
   const { core, host } = await openWorkers(seed);
   const list = (person: Person) => core.call('worker.list', { workspaceId }, person.session);
   expect(ok(await list(owner))).toEqual({ workspaceId, items: [] });
+  const evidence = async () =>
+    ok(await core.call('evidence.runtime-list', { workspaceId }, owner.session)).runtimeEvidence;
+  expect(await evidence()).toEqual([]);
 
   host.worker = (turn) => turn.start();
   const task = await startTask(core, workspaceId, owner);
@@ -61,8 +64,7 @@ it('worker.list shows the Workers that exist now, to the people who may see thei
   await endOfTask(core, host, task, owner);
   const after = ok(await list(owner)).items as { readonly turnOccupied: boolean }[];
   expect(after.filter(({ turnOccupied }) => turnOccupied)).toEqual([]);
-  expect(ok(await core.call('evidence.runtime-list', { workspaceId }, owner.session))).toEqual({
-    workspaceId,
-    runtimeEvidence: [],
-  });
+  expect(await evidence()).toMatchObject([
+    { turnId: task.turnId, phase: 'transcript-collection', outcome: 'succeeded' },
+  ]);
 });

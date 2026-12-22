@@ -70,6 +70,10 @@ function snapshotDigest(snapshot: Readonly<Record<string, unknown>>): string {
   return sha256Hex(JSON.stringify(snapshot));
 }
 
+/** Identity of the Policy that a package was admitted with, in the serialization of its snapshot. */
+export const admittedPolicyDigest = ({ policy }: AgentEnvironmentPackage): string =>
+  `sha256:${snapshotDigest(policy)}`;
+
 function isEnoent(error: unknown): boolean {
   return (
     error !== null &&

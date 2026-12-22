@@ -71,7 +71,7 @@ export interface TurnEnding {
   readonly completedAt?: string | undefined;
   /** Final Items, each one sealed, recorded before the Turn ends. */
   readonly items?: readonly Item[] | undefined;
-  /** What Core found when it checked the transcript of the Worker. */
+  /** What Core got of the transcript of the Worker, and what it found. */
   readonly transcript?: WorkerTranscriptCheck | undefined;
 }
 
@@ -387,7 +387,7 @@ export function endTurn(
     },
     { key: turnEndKey(turnId), digest: digestEnding(ending) }
   );
-  if (ending.transcript) recordTranscriptCheck(writer, turnId, ending);
+  if (ending.transcript) recordTranscriptCheck(writer, turnId, ending.transcript);
   releaseAgent(writer, before);
   publishTurnEnd(writer, turnId);
 }
