@@ -10,10 +10,15 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
-import type { TurnState } from '../storage/retained-work-metadata-v1.js';
 import { assertActorIsCaller, mayReadThreadRecord } from '../storage/storage-caller.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
-import { endPendingGatesOfTurn, pendingGateEffects } from './gate-records.js';
+import {
+  closeOutRequests,
+  closeoutEffects,
+  closeoutTurnId,
+  hasExecutingRequest,
+  requestsToCloseOut,
+} from './gate-closeout.js';
 import type { HistoryWriter } from './history-events.js';
 import {
   authorizeHistoryCaller,
@@ -22,13 +27,7 @@ import {
   parseHistoryRequest,
 } from './history-operations.js';
 import { readActiveTurnRow, readThreadRow, type ThreadRow } from './history-records.js';
-import {
-  createThread,
-  endTurn,
-  endTurnEffects,
-  isEndedTurn,
-  updateThread,
-} from './history-turns.js';
+import { createThread, updateThread } from './history-turns.js';
 
 /** Who sent one Thread command, for its receipt and its Audit record. */
 interface ThreadCommandRequest extends HistoryRequest {
@@ -157,57 +156,22 @@ function refuseRepeatedCommand(
   if (earlier) refuse('recovery_required', 'expired-receipt');
 }
 
-/** What closing a Thread ends: the Turn that only waits for a person, with its requests. */
-function waitingTurnId(tx: StorageReadTx, input: HistoryRequest, threadId: string): string | null {
-  const turn = readActiveTurnRow(tx, input.owner, threadId);
-  return turn?.state === 'Waiting' ? turn.turn.id : null;
-}
-
-/** Ended Turns of a Thread that left a request open. */
-function endedTurnsWithRequests(tx: StorageReadTx, threadId: string): string[] {
-  return tx
-    .all<{ readonly id: string; readonly status: TurnState }>(
-      `SELECT DISTINCT turn.id, turn.status FROM control_turns AS turn
-       JOIN pending_requests AS request ON request.raising_turn_id = turn.id
-       WHERE turn.thread_id = ? AND request.state = 'pending' ORDER BY turn.id`,
-      threadId
-    )
-    .filter(({ status }) => isEndedTurn(status))
-    .map(({ id }) => id);
-}
-
-/**
- * Ends the requests of a Thread that is archived, in the same transaction, so that nobody can decide
- * them later (`A-PRT-61`).
- *
- * A Turn that waits for such a request is cancelled with it. A Turn that still works keeps its
- * requests open, and an approved call that has no result yet is an effect; both refuse the archive
- * (`A-PRT-70`).
- */
-function closeOut(writer: HistoryWriter, input: ChangeThreadInput): void {
-  const { tx } = writer;
-  const executing = tx.get(
-    `SELECT 1 FROM pending_requests
-     WHERE thread_id = ? AND claim = 'claimed' AND disposition IS NULL LIMIT 1`,
-    input.threadId
-  );
-  if (executing) refuse('request_executing', 'claimed-request');
-  const waiting = waitingTurnId(tx, input, input.threadId);
-  const ended = endedTurnsWithRequests(tx, input.threadId);
-  for (const turnId of waiting ? [waiting, ...ended] : ended) {
-    endPendingGatesOfTurn(tx, {
-      turnId,
-      reason: 'thread-archived',
-      endingActor: input.actor.kind === 'user' ? input.actor : { kind: 'system', id: 'archive' },
-      now: writer.now,
-    });
+/** What the archive of a Thread closes out, or why it cannot be archived now (`A-PRT-70`). */
+function planCloseout(tx: StorageReadTx, input: ChangeThreadInput) {
+  if (hasExecutingRequest(tx, input.threadId)) refuse('request_executing', 'claimed-request');
+  const closed = requestsToCloseOut(tx, input.threadId);
+  // The Turn may still need its answers, and a person can stop it first.
+  if (closed.length > 0 && readActiveTurnRow(tx, input.owner, input.threadId)) {
+    refuse('thread_busy', 'open-request');
   }
-  if (waiting) endTurn(writer, waiting, { outcome: 'cancelled' });
-  const left = tx.get(
-    `SELECT 1 FROM pending_requests WHERE thread_id = ? AND state = 'pending' LIMIT 1`,
-    input.threadId
-  );
-  if (left) refuse('thread_busy', 'open-request');
+  return {
+    closed,
+    turnId: closeoutTurnId({
+      workspaceId: input.owner.workspaceId,
+      threadId: input.threadId,
+      requestId: input.requestId,
+    }),
+  };
 }
 
 function changeThread(command: 'thread.update' | 'thread.archive') {
@@ -220,15 +184,8 @@ function changeThread(command: 'thread.update' | 'thread.archive') {
     bindSubject: (input: ChangeThreadInput) => historyDbKey(input.owner),
     effects: (ctx: StorageReadContext, input: ChangeThreadInput): LifecycleEffect[] => {
       if (!archives(input)) return [];
-      const waiting = waitingTurnId(ctx.tx, input, input.threadId);
-      return [
-        ...(waiting
-          ? endTurnEffects({ ...input, tx: ctx.tx }, waiting, { outcome: 'cancelled' })
-          : []),
-        ...endedTurnsWithRequests(ctx.tx, input.threadId).flatMap((turnId) =>
-          pendingGateEffects(ctx.tx, turnId)
-        ),
-      ];
+      const { closed, turnId } = planCloseout(ctx.tx, input);
+      return closeoutEffects(closed, turnId);
     },
     validateInput: (payload: unknown): ChangeThreadInput => {
       const { name, status: given } = payload as Partial<ChangeThreadInput>;
@@ -273,8 +230,11 @@ function changeThread(command: 'thread.update' | 'thread.archive') {
     },
     handler: (ctx: StorageWriteContext, input: ChangeThreadInput): void => {
       const writer = writerOf(ctx, input);
-      visibleThread(ctx.tx, input, input.threadId);
-      if (archives(input)) closeOut(writer, input);
+      const thread = visibleThread(ctx.tx, input, input.threadId);
+      if (archives(input)) {
+        const { closed, turnId } = planCloseout(ctx.tx, input);
+        closeOutRequests(writer, thread, closed, { turnId, actor: input.actor });
+      }
       // The close-out can change the Thread record, so the update starts from the current one.
       updateThread(writer, visibleThread(ctx.tx, input, input.threadId), {
         ...(input.name === undefined ? {} : { name: input.name }),

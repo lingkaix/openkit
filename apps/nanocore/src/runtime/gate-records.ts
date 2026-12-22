@@ -1,3 +1,4 @@
+import { deriveEntityId } from '@openkit/protocol';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
@@ -16,6 +17,21 @@ export const SELECT_GATE_COLUMNS = `
   held_result_json, publication_turn_id, invalidation_turn_id, delivery,
   delivery_turn_id, delivery_cause, assistant_handoff_json, created_at, updated_at
 `;
+
+/** What one step of a Gate leaves in history. A Gate has at most one Item of each. */
+export type GateItemStep =
+  | 'decision'
+  | 'answer'
+  | 'withdrawn'
+  | 'expired'
+  | 'ending'
+  | 'disposition'
+  | 'invalidation';
+
+/** Identity of the Item of one Gate step, on whichever Turn shows it. */
+export function gateItemId(requestId: string, step: GateItemStep): string {
+  return deriveEntityId('it', ['pending-request', requestId, step]);
+}
 
 /** Reads one Gate row. */
 export function selectGateRow(tx: StorageReadTx, requestId: string): StoredGateRow | undefined {

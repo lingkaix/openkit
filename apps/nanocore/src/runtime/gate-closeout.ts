@@ -1,0 +1,293 @@
+import type { ActorRef, Item } from '@openkit/protocol';
+import { deriveEntityId } from '@openkit/protocol';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
+import { endPendingGatesOfTurn, gateItemId, SELECT_GATE_COLUMNS } from './gate-records.js';
+import type { HistoryWriter } from './history-events.js';
+import type { ThreadRow } from './history-records.js';
+import { createTurn, endTurn } from './history-turns.js';
+
+/*
+ * What archiving a Thread does to its requests (`A-PRT-61`, `A-PRT-70`).
+ *
+ * Nobody receives an outcome in an archived Thread. So the archive ends what is open, takes back what
+ * was granted and not used, and records each outcome that no Turn shows yet on one completed Turn that
+ * runs no agent.
+ */
+
+/** One request that the archive changes, and why. */
+interface ClosedRequest {
+  readonly gate: StoredGateRow;
+  /** Nobody decided it yet. */
+  readonly ends: boolean;
+  /** It was granted, and its call never started. */
+  readonly revokes: boolean;
+  /** No Turn shows its outcome yet. */
+  readonly publishes: boolean;
+}
+
+const OUTCOME_STEPS = ['decision', 'answer', 'withdrawn', 'expired', 'ending'] as const;
+
+/** Identity of the Turn that shows what one archive closed. */
+export function closeoutTurnId(input: {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly requestId: string;
+}): string {
+  return deriveEntityId('tu', [
+    'thread-closeout',
+    input.workspaceId,
+    input.threadId,
+    input.requestId,
+  ]);
+}
+
+/** Whether an approved call of this Thread runs and has no result yet. */
+export function hasExecutingRequest(tx: StorageReadTx, threadId: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM pending_requests
+       WHERE thread_id = ? AND claim = 'claimed' AND disposition IS NULL LIMIT 1`,
+      threadId
+    ) !== undefined
+  );
+}
+
+/** Requests of a Thread that its archive has to close out, in the order in which they were raised. */
+export function requestsToCloseOut(tx: StorageReadTx, threadId: string): ClosedRequest[] {
+  return tx
+    .all<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE thread_id = ? AND (delivery = 'undelivered' OR (claim = 'unclaimed' AND disposition IS NULL))
+       ORDER BY created_at, request_id`,
+      threadId
+    )
+    .map((gate) => {
+      const ends = gate.state === 'pending';
+      const shown = OUTCOME_STEPS.some(
+        (step) =>
+          tx.get(
+            `SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ? LIMIT 1`,
+            gateItemId(gate.request_id, step)
+          ) !== undefined
+      );
+      return {
+        gate,
+        ends,
+        revokes:
+          gate.kind === 'approval' &&
+          gate.resolution === 'granted' &&
+          gate.claim === 'unclaimed' &&
+          gate.disposition === null,
+        publishes: gate.delivery === 'undelivered' && !shown,
+      };
+    })
+    .filter(({ ends, revokes, publishes }) => ends || revokes || publishes);
+}
+
+/** Whether a granted approval already has a result that history has to show. */
+function showsResult({ gate, publishes }: ClosedRequest): boolean {
+  return publishes && gate.resolution === 'granted' && gate.disposition !== null;
+}
+
+function closeoutItemIds(request: ClosedRequest): string[] {
+  const { gate, ends, revokes, publishes } = request;
+  return [
+    ...(publishes
+      ? [
+          gateItemId(
+            gate.request_id,
+            ends || gate.state === 'ended'
+              ? 'ending'
+              : gate.kind === 'approval'
+                ? 'decision'
+                : 'answer'
+          ),
+        ]
+      : []),
+    ...(revokes ? [gateItemId(gate.request_id, 'invalidation')] : []),
+    ...(showsResult(request) ? [gateItemId(gate.request_id, 'disposition')] : []),
+  ];
+}
+
+/** Lifecycle subjects that closing out these requests changes. */
+export function closeoutEffects(
+  closed: readonly ClosedRequest[],
+  turnId: string
+): LifecycleEffect[] {
+  if (closed.length === 0) return [];
+  return [
+    { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Completed'] },
+    ...closed.flatMap((request): LifecycleEffect[] => [
+      {
+        object: 'Gate',
+        subjectKey: { requestId: request.gate.request_id },
+        endsIn: [
+          request.gate.resolution === 'granted' || request.gate.resolution === 'answered'
+            ? 'Approved'
+            : 'Denied',
+        ],
+      },
+      ...closeoutItemIds(request).map(
+        (id): LifecycleEffect => ({
+          object: 'Item',
+          subjectKey: { id },
+          endsIn: ['Complete'],
+        })
+      ),
+    ]),
+  ];
+}
+
+const ENDING_TEXT: Readonly<Record<string, string>> = {
+  withdrawn: 'It was withdrawn.',
+  expired: 'Nobody answered in time.',
+  turn_ended: 'Its Turn ended before it was answered.',
+  'thread-archived': 'Its Thread was archived.',
+};
+
+const DISPOSITION_TEXT: Readonly<Record<NonNullable<StoredGateRow['disposition']>, string>> = {
+  'approved-executed': 'The approved call ran.',
+  'denied-not-executed': 'The call did not run.',
+  'execution-error': 'The approved call failed.',
+  'outcome-unknown': 'It is not known whether the approved call took effect.',
+};
+
+/** The Items that show one closed request, in the order of `closeoutItemIds`. */
+function closeoutItems(writer: HistoryWriter, turnId: string, request: ClosedRequest): Item[] {
+  const { gate, ends, revokes, publishes } = request;
+  const base = {
+    ingress: 'core',
+    owner: writer.owner,
+    threadId: gate.thread_id,
+    turnId,
+    status: 'completed',
+    causationId: gate.request_item_id,
+    createdAt: writer.now,
+    completedAt: writer.now,
+  };
+  const status = (step: Parameters<typeof gateItemId>[1], title: string, summary: string) =>
+    ({
+      ...base,
+      id: gateItemId(gate.request_id, step),
+      type: 'status',
+      level: 'info',
+      title,
+      summary: gate.title ? `${gate.title}: ${summary}` : summary,
+    }) as unknown as Item;
+  const items: Item[] = [];
+  if (publishes && (ends || gate.state === 'ended')) {
+    const reason = ends ? 'thread-archived' : (gate.invalidating_event ?? gate.ending ?? '');
+    items.push(status('ending', 'Request ended', ENDING_TEXT[reason] ?? 'It is no longer valid.'));
+  } else if (publishes) {
+    const actor = {
+      kind: gate.deciding_actor_kind,
+      id: gate.deciding_actor_id,
+      ...(gate.deciding_actor_kind === 'system' ? { responsibleUserId: null } : {}),
+    };
+    items.push({
+      ...base,
+      actor,
+      ...(gate.kind === 'approval'
+        ? {
+            id: gateItemId(gate.request_id, 'decision'),
+            type: 'approval-decision',
+            approvalRequestId: gate.request_id,
+            decision: gate.resolution,
+            decidedAt: gate.decided_at,
+          }
+        : {
+            id: gateItemId(gate.request_id, 'answer'),
+            type: 'user-input-response',
+            userInputRequestId: gate.request_id,
+            answers: JSON.parse(gate.answer_map_json ?? '{}'),
+            answeredAt: gate.decided_at,
+          }),
+    } as unknown as Item);
+  }
+  if (revokes) {
+    items.push(status('invalidation', 'Approval ended unused', ENDING_TEXT['thread-archived']!));
+  }
+  if (gate.disposition && showsResult(request)) {
+    items.push(status('disposition', 'Result of the approval', DISPOSITION_TEXT[gate.disposition]));
+  }
+  return items;
+}
+
+/**
+ * Closes out these requests in the archive's own transaction, while the Thread is still active.
+ *
+ * The caller has refused the archive before this when a Turn of the Thread is not finished.
+ */
+export function closeOutRequests(
+  writer: HistoryWriter,
+  thread: ThreadRow,
+  closed: readonly ClosedRequest[],
+  input: { readonly turnId: string; readonly actor: ActorRef }
+): void {
+  if (closed.length === 0) return;
+  const { tx, now } = writer;
+  const { turnId, actor } = input;
+  const raisingTurns = new Set(
+    closed.filter(({ ends }) => ends).map(({ gate }) => gate.raising_turn_id)
+  );
+  for (const raisingTurn of raisingTurns) {
+    endPendingGatesOfTurn(tx, {
+      turnId: raisingTurn,
+      reason: 'thread-archived',
+      endingActor: actor.kind === 'user' ? actor : { kind: 'system', id: 'archive' },
+      now,
+    });
+  }
+  createTurn(writer, thread, {
+    turn: {
+      id: turnId,
+      owner: writer.owner,
+      threadId: thread.thread.id,
+      triggerActor: actor,
+      triggerSource: { kind: 'system-input', summary: 'Open requests closed with the Thread.' },
+      error: null,
+      agentId: null,
+      agentProfileId: null,
+      configVersion: null,
+      startedAt: now,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: thread.thread.preview ?? '',
+    start: true,
+    captureCoverage: null,
+  });
+  endTurn(writer, turnId, {
+    outcome: 'completed',
+    completedAt: now,
+    items: closed.flatMap((request) => closeoutItems(writer, turnId, request)),
+  });
+  for (const { gate, ends, revokes, publishes } of closed) {
+    const requestId = gate.request_id;
+    const patch: GateFactPatch = {
+      ...(publishes ? { publicationTurnId: turnId, delivery: 'closed-out' } : {}),
+      ...(revokes
+        ? {
+            claim: 'finished',
+            disposition: 'denied-not-executed',
+            dispositionReason: 'thread-archived',
+            invalidationTurnId: turnId,
+          }
+        : {}),
+      updatedAt: now,
+    };
+    runObjectFactWrite(tx, {
+      kind: 'fact',
+      object: 'Gate',
+      ownerModule: 'History',
+      subjectKey: { requestId },
+      expectedVersion: ends ? now : gate.updated_at,
+      originalKey: `gate-closeout:${requestId}`,
+      requestId,
+      committedAt: now,
+      decide: () => ({ authorized: true, patch }),
+    });
+  }
+}

@@ -4,10 +4,16 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createGate } from './gate.js';
+import { createGate, respondGate } from './gate.js';
 import { changeThread, openThread } from './thread-commands.js';
-import { getThread, getTurn, listThreads, workspaceHistory } from './work-history.js';
-import { createTurn, endTurn, updateThread } from './work-history-writes.js';
+import {
+  getThread,
+  getTurn,
+  listThreads,
+  listThreadTurns,
+  workspaceHistory,
+} from './work-history.js';
+import { cancelTurn, createTurn, endTurn, updateThread } from './work-history-writes.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
@@ -142,13 +148,63 @@ it('hides a private Thread from the commands of another member', async () => {
   expect((await getThread(core(), id)).status).toBe('active');
 });
 
-it('ends a waiting request and its Turn when the Thread is archived', async () => {
-  // A-PRT-61
-  const { id } = await open(OWNER, 'workspace');
-  const turnId = await runTurn(id);
-  const requestId = await ask(id, turnId, true);
+/** A Turn that asked for approval, went on without the answer, and completed. */
+async function askAndComplete(threadId: string): Promise<{ turnId: string; requestId: string }> {
+  const turnId = await runTurn(threadId);
+  const requestId = await ask(threadId, turnId, false);
+  await endTurn(core(), turnId, { outcome: 'completed' });
+  return { turnId, requestId };
+}
 
-  expect((await change(id, 'archived')).status).toBe('archived');
+function closed(requestId: string) {
+  return fixture.workspace
+    .prepare(
+      `SELECT state, resolution, disposition, delivery, publication_turn_id AS turn,
+              invalidation_turn_id AS invalidation
+       FROM pending_requests WHERE request_id = ?`
+    )
+    .get(requestId) as { readonly turn: string | null } & Record<string, unknown>;
+}
+
+async function decide(requestId: string, decision: 'granted' | 'denied') {
+  const gate = fixture.workspace
+    .prepare(
+      `SELECT request.thread_id AS threadId, request.raising_turn_id AS turnId,
+              request.updated_at AS expectedUpdatedAt, turn.revision AS expectedTurnRevision
+       FROM pending_requests AS request JOIN control_turns AS turn ON turn.id = raising_turn_id
+       WHERE request_id = ?`
+    )
+    .get(requestId) as {
+    threadId: string;
+    turnId: string;
+    expectedUpdatedAt: string;
+    expectedTurnRevision: number;
+  };
+  const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' });
+  await respondGate(fixture.dataRoot, target, {
+    ...gate,
+    approvalRequestId: requestId,
+    workspaceId: fixture.workspaceId,
+    decision,
+    actorId: OWNER,
+    actorAuthority: {
+      isDeploymentAdministrator: false,
+      policyPermits: true,
+      policyVersionId: 'pol_v1',
+    },
+    requestId: randomUUID(),
+    expectedGeneration: 1,
+  });
+}
+
+it('closes an open request out on a completed Turn of its own when the Thread is archived', async () => {
+  // A-PRT-61, A-PRT-70
+  const { id } = await open(OWNER, 'workspace');
+  const { turnId, requestId } = await askAndComplete(id);
+  expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
+
+  const archive = randomUUID();
+  expect((await change(id, 'archived', archive)).status).toBe('archived');
 
   expect(requestRow(requestId)).toEqual({
     state: 'ended',
@@ -156,16 +212,56 @@ it('ends a waiting request and its Turn when the Thread is archived', async () =
     event: 'thread-archived',
     actor: OWNER,
   });
-  expect((await getTurn(core(), turnId)).status).toBe('cancelled');
-  expect(audits()).toContain('thread.archive');
+  const { turn: closeout, delivery } = closed(requestId);
+  expect(delivery).toBe('closed-out');
+  expect(closeout).not.toBe(turnId);
+  expect(await getTurn(core(), closeout as string)).toMatchObject({
+    status: 'completed',
+    agentId: null,
+    triggerSource: { kind: 'system-input' },
+    items: [{ type: 'status', status: 'completed', title: 'Request ended' }],
+  });
+  expect((await getTurn(core(), turnId)).items).toMatchObject([{ type: 'approval-request' }]);
+  // The same request again changes nothing, and an open Thread never revives the request.
+  await change(id, 'archived', archive);
+  expect(await listThreadTurns(core(), id)).toHaveLength(2);
   await change(id, 'active');
-  expect(requestRow(requestId)).toMatchObject({ state: 'ended' });
+  await expect(decide(requestId, 'granted')).rejects.toBeDefined();
+});
+
+it('shows a decision that no later Turn received when the Thread is archived', async () => {
+  // A-PRT-70
+  const { id } = await open(OWNER, 'workspace');
+  const denied = await askAndComplete(id);
+  await decide(denied.requestId, 'denied');
+  const granted = await askAndComplete(id);
+  await decide(granted.requestId, 'granted');
+
+  await change(id, 'archived');
+
+  const { turn: closeout } = closed(denied.requestId);
+  expect(closed(denied.requestId)).toMatchObject({ delivery: 'closed-out', invalidation: null });
+  expect(closed(granted.requestId)).toMatchObject({
+    disposition: 'denied-not-executed',
+    delivery: 'closed-out',
+    turn: closeout,
+    invalidation: closeout,
+  });
+  expect((await getTurn(core(), closeout as string)).items).toMatchObject([
+    { type: 'approval-decision', decision: 'denied', approvalRequestId: denied.requestId },
+    { type: 'approval-decision', decision: 'granted', approvalRequestId: granted.requestId },
+    { type: 'status', title: 'Approval ended unused' },
+  ]);
+  // Nothing is left to close, so another archive adds no Turn.
+  await change(id, 'active');
+  await change(id, 'archived');
+  expect(await listThreadTurns(core(), id)).toHaveLength(3);
 });
 
 it('archives by the command alone, and only in the name of the person who asked', async () => {
   // A-PRT-61
   const { id } = await open(OWNER, 'workspace');
-  const requestId = await ask(id, await runTurn(id), true);
+  const { requestId } = await askAndComplete(id);
   const archive = (extra: object) =>
     changeThread(as(OWNER), 'archive', {
       ...from(OWNER),
@@ -176,29 +272,31 @@ it('archives by the command alone, and only in the name of the person who asked'
 
   await expect(archive(from(MEMBER))).rejects.toMatchObject({ code: 'invalid_request' });
   await expect(archive({ status: 'active' })).rejects.toMatchObject({ code: 'invalid_request' });
+  const facts = { status: 'archived' } as object;
+  await expect(updateThread(core(), id, facts)).rejects.toMatchObject({ code: 'invalid_request' });
   expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
   expect((await archive({})).status).toBe('archived');
   expect(requestRow(requestId)).toMatchObject({ state: 'ended', actor: OWNER });
 });
 
-it('refuses to archive while a working Turn has an open request', async () => {
+it('refuses to archive while a Turn is not finished and a request is open', async () => {
   // A-PRT-70
   const { id } = await open(OWNER, 'workspace');
-  const requestId = await ask(id, await runTurn(id), false);
-  await expect(change(id, 'archived')).rejects.toMatchObject({ code: 'thread_busy' });
-  expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
-  expect((await getThread(core(), id)).status).toBe('active');
-});
-
-it('ends a request that its completed Turn left open when the Thread is archived', async () => {
-  // A-PRT-61
-  const { id } = await open(OWNER, 'workspace');
+  const earlier = await askAndComplete(id);
   const turnId = await runTurn(id);
-  const requestId = await ask(id, turnId, false);
-  await endTurn(core(), turnId, { outcome: 'completed' });
-  expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
+  const unchanged = async (...requests: string[]) => {
+    await expect(change(id, 'archived')).rejects.toMatchObject({ code: 'thread_busy' });
+    for (const requestId of requests)
+      expect(requestRow(requestId)).toMatchObject({ state: 'pending' });
+    expect((await getThread(core(), id)).status).toBe('active');
+  };
+  // The running Turn itself asked for nothing.
+  await unchanged(earlier.requestId);
+  const waiting = await ask(id, turnId, true);
+  await unchanged(earlier.requestId, waiting);
+  await cancelTurn(core(), turnId, { outcome: 'cancelled' });
   expect((await change(id, 'archived')).status).toBe('archived');
-  expect(requestRow(requestId)).toMatchObject({ event: 'thread-archived', actor: OWNER });
+  expect(closed(waiting)).toMatchObject({ delivery: 'closed-out' });
 });
 
 it('refuses to archive while an approved call has no result', async () => {
@@ -218,7 +316,7 @@ it('does not repeat a change whose receipt expired', async () => {
   const { id } = await open(OWNER, 'workspace');
   const requestId = randomUUID();
   await change(id, 'archived', requestId);
-  await updateThread(core(), id, { status: 'active' });
+  await change(id, 'active');
   fixture.workspace
     .prepare(
       `UPDATE idempotency_requests SET created_at = '2026-01-01T00:00:00.000Z',
