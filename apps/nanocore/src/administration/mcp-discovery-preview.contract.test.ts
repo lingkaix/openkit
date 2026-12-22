@@ -459,12 +459,15 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       const serverBackupPath = `${serverCatalogPath}.offline`;
       renameSync(serverCatalogPath, serverBackupPath);
       try {
+        // Missing catalog.json after committed Server publications refuses recovery_required
+        // instead of treating the missing file as an empty catalog (CR-SUPPLY-REPLAY-1222, A-STO-12).
         const inspectMissingServer = await core.call(
           'administration.connector-inspect',
           { catalogScope: { kind: 'server' }, entryId: 'shops-srv-receipt' },
           operator
         );
-        expect(inspectMissingServer.status, inspectMissingServer.raw).toBe(404);
+        expect(inspectMissingServer.status, inspectMissingServer.raw).toBe(409);
+        expect(inspectMissingServer.body?.code).toBe('recovery_required');
 
         const missingSrvStageReplay = await core.call(
           'administration.connector-stage',
@@ -511,12 +514,15 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       const wsBackupPath = `${wsCatalogPath}.offline`;
       renameSync(wsCatalogPath, wsBackupPath);
       try {
+        // Missing Workspace catalog.json after committed publications refuses recovery_required
+        // instead of treating the missing file as an empty catalog (CR-SUPPLY-REPLAY-1222, A-STO-12).
         const inspectMissingWs = await core.call(
           'administration.connector-inspect',
           { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'shops-ws-receipt' },
           operator
         );
-        expect(inspectMissingWs.status, inspectMissingWs.raw).toBe(404);
+        expect(inspectMissingWs.status, inspectMissingWs.raw).toBe(409);
+        expect(inspectMissingWs.body?.code).toBe('recovery_required');
 
         const missingWsStageReplay = await core.call(
           'administration.connector-stage',

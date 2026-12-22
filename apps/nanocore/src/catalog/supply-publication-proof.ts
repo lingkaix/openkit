@@ -24,6 +24,7 @@ import {
   catalogTargetKey,
   computeCatalogTargetDigest,
   loadResourceCatalog,
+  prepareCatalogDigestView,
   resourceCatalogDocumentPath,
 } from './resource-catalog.js';
 
@@ -133,34 +134,92 @@ function parseSupplyPublicationJsonStrict(
   return parsed.data;
 }
 
+/** Returns true when at least one v1 Supply completion Audit exists for the scope. */
+export function hasAnyScopePublicationAudit(
+  tx: StorageReadTx,
+  owner: ResourceCatalogOwner
+): boolean {
+  const row =
+    owner.kind === 'server'
+      ? tx.get<{ readonly found: number }>(
+          `SELECT 1 AS found
+           FROM audit_events
+           WHERE workspace_id IS NULL AND supply_publication_json IS NOT NULL
+           LIMIT 1`
+        )
+      : tx.get<{ readonly found: number }>(
+          `SELECT 1 AS found
+           FROM audit_events
+           WHERE workspace_id = ? AND supply_publication_json IS NOT NULL
+           LIMIT 1`,
+          owner.workspaceId
+        );
+  return row !== undefined;
+}
+
+interface ScopePublicationAuditFilter {
+  readonly targetKeys?: ReadonlySet<CatalogTargetKey> | undefined;
+  readonly targetKinds?: ReadonlySet<CatalogTargetKind> | undefined;
+}
+
 function loadScopePublicationAudits(
   tx: StorageReadTx,
   owner: ResourceCatalogOwner,
   check: string,
-  stage: 'load' | 'handler' | 'project'
+  stage: 'load' | 'handler' | 'project',
+  filter?: ScopePublicationAuditFilter
 ): {
   readonly rows: readonly SupplyPublicationAuditRow[];
   readonly byTargetKey: ReadonlyMap<CatalogTargetKey, readonly TargetCompletionNode[]>;
 } {
-  const rows =
-    owner.kind === 'server'
-      ? tx.all<SupplyPublicationAuditRow>(
-          `SELECT audit_event_id AS auditEventId, resource, resource_revision AS revision, action,
-                  request_id AS requestId, actor_json AS actorJson, outcome, summary,
-                  created_at AS createdAt, supply_publication_json AS supplyPublicationJson
-           FROM audit_events
-           WHERE workspace_id IS NULL AND supply_publication_json IS NOT NULL
-           ORDER BY resource_revision ASC, audit_event_id ASC`
-        )
-      : tx.all<SupplyPublicationAuditRow>(
-          `SELECT audit_event_id AS auditEventId, resource, resource_revision AS revision, action,
-                  request_id AS requestId, actor_json AS actorJson, outcome, summary,
-                  created_at AS createdAt, supply_publication_json AS supplyPublicationJson
-           FROM audit_events
-           WHERE workspace_id = ? AND supply_publication_json IS NOT NULL
-           ORDER BY resource_revision ASC, audit_event_id ASC`,
-          owner.workspaceId
-        );
+  const keyList = filter?.targetKeys ? [...filter.targetKeys] : null;
+  const kindList = filter?.targetKinds ? [...filter.targetKinds] : null;
+  if ((keyList !== null && keyList.length === 0) || (kindList !== null && kindList.length === 0)) {
+    return { rows: [], byTargetKey: new Map() };
+  }
+
+  const whereParts: string[] = [
+    owner.kind === 'server' ? 'workspace_id IS NULL' : 'workspace_id = ?',
+    'supply_publication_json IS NOT NULL',
+  ];
+  const params: unknown[] = owner.kind === 'server' ? [] : [owner.workspaceId];
+
+  if (keyList !== null) {
+    const placeholders = keyList.map(() => '?').join(', ');
+    whereParts.push(
+      `EXISTS (
+         SELECT 1
+         FROM json_each(audit_events.supply_publication_json, '$.targets') AS t
+         WHERE (json_extract(t.value, '$.targetKind') || ':' || json_extract(t.value, '$.targetId')) IN (${placeholders})
+       )`
+    );
+    params.push(...keyList);
+  } else if (kindList !== null) {
+    const placeholders = kindList.map(() => '?').join(', ');
+    whereParts.push(
+      `EXISTS (
+         SELECT 1
+         FROM json_each(audit_events.supply_publication_json, '$.targets') AS t
+         WHERE json_extract(t.value, '$.targetKind') IN (${placeholders})
+       )`
+    );
+    params.push(...kindList);
+  }
+
+  let rows: SupplyPublicationAuditRow[];
+  try {
+    rows = tx.all<SupplyPublicationAuditRow>(
+      `SELECT audit_event_id AS auditEventId, resource, resource_revision AS revision, action,
+              request_id AS requestId, actor_json AS actorJson, outcome, summary,
+              created_at AS createdAt, supply_publication_json AS supplyPublicationJson
+       FROM audit_events
+       WHERE ${whereParts.join(' AND ')}
+       ORDER BY resource_revision ASC, audit_event_id ASC`,
+      ...params
+    );
+  } catch (error) {
+    recoveryRequired(`${check}-audit-query`, stage, error);
+  }
 
   const byTargetKey = new Map<CatalogTargetKey, TargetCompletionNode[]>();
   for (const row of rows) {
@@ -180,6 +239,12 @@ function loadScopePublicationAudits(
         key = catalogTargetKey(target);
       } catch (error) {
         recoveryRequired(`${check}-target-key`, stage, error);
+      }
+      if (filter?.targetKeys && !filter.targetKeys.has(key)) {
+        continue;
+      }
+      if (filter?.targetKinds && !filter.targetKinds.has(target.targetKind)) {
+        continue;
       }
       const list = byTargetKey.get(key) ?? [];
       list.push({
@@ -343,10 +408,6 @@ function assertCatalogRevisionNotForged(
   tx: StorageReadTx,
   owner: ResourceCatalogOwner,
   catalog: ResourceCatalogDocument,
-  scopeAudits: {
-    readonly rows: readonly SupplyPublicationAuditRow[];
-    readonly byTargetKey: ReadonlyMap<CatalogTargetKey, readonly TargetCompletionNode[]>;
-  },
   check: string,
   stage: 'load' | 'handler' | 'project'
 ): void {
@@ -356,20 +417,31 @@ function assertCatalogRevisionNotForged(
   }
   // Allow only revisions attributable to committed `.admit` markers currently visible on other
   // unconfirmed targets in `catalog.json`; reject any forged revision above committed history.
-  const confirmedAdmissions = new Set(
-    scopeAudits.rows
-      .map((row) => {
-        if (!row.supplyPublicationJson) return null;
-        const parsed = SupplyPublicationEvidenceV1Schema.safeParse(
-          JSON.parse(row.supplyPublicationJson)
-        );
-        return parsed.success ? parsed.data.admissionAuditEventId : null;
-      })
-      .filter((id): id is string => id !== null)
-  );
+  const refAdmissions = [...new Set(Object.values(catalog.publicationAuditRefs ?? {}))];
   const unconfirmedAdmissions = new Set<string>();
-  for (const admissionId of Object.values(catalog.publicationAuditRefs ?? {})) {
-    if (confirmedAdmissions.has(admissionId) || unconfirmedAdmissions.has(admissionId)) {
+  for (const admissionId of refAdmissions) {
+    const confirmedRow =
+      owner.kind === 'server'
+        ? tx.get<{ readonly found: number }>(
+            `SELECT 1 AS found
+             FROM audit_events
+             WHERE workspace_id IS NULL
+               AND supply_publication_json IS NOT NULL
+               AND json_extract(supply_publication_json, '$.admissionAuditEventId') = ?
+             LIMIT 1`,
+            admissionId
+          )
+        : tx.get<{ readonly found: number }>(
+            `SELECT 1 AS found
+             FROM audit_events
+             WHERE workspace_id = ?
+               AND supply_publication_json IS NOT NULL
+               AND json_extract(supply_publication_json, '$.admissionAuditEventId') = ?
+             LIMIT 1`,
+            owner.workspaceId,
+            admissionId
+          );
+    if (confirmedRow) {
       continue;
     }
     const admitRow =
@@ -431,12 +503,12 @@ export function prepareTargetsForPublication(
 } {
   const stage = input.stage ?? 'handler';
   const targets = dedupeTargets(input.targets);
-  const scopeAudits = loadScopePublicationAudits(tx, input.owner, input.check, stage);
+  const targetKeys = new Set(targets.map((target) => catalogTargetKey(target)));
   const catalogPath = resourceCatalogDocumentPath(input.dataRoot, input.owner);
 
   let currentCatalog: ResourceCatalogDocument;
   if (!existsSync(catalogPath)) {
-    if (scopeAudits.rows.length > 0) {
+    if (hasAnyScopePublicationAudit(tx, input.owner)) {
       recoveryRequired(`${input.check}-catalog-missing`, stage);
     }
     currentCatalog = { ...EMPTY_RESOURCE_CATALOG, scope: input.owner.kind };
@@ -446,15 +518,13 @@ export function prepareTargetsForPublication(
     } catch (error) {
       recoveryRequired(`${input.check}-catalog-corrupt`, stage, error);
     }
-    assertCatalogRevisionNotForged(
-      tx,
-      input.owner,
-      currentCatalog,
-      scopeAudits,
-      input.check,
-      stage
-    );
+    assertCatalogRevisionNotForged(tx, input.owner, currentCatalog, input.check, stage);
   }
+
+  const scopeAudits = loadScopePublicationAudits(tx, input.owner, input.check, stage, {
+    targetKeys,
+  });
+  const currentCatalogView = prepareCatalogDigestView(currentCatalog);
 
   const previousCompletionByTargetKey = new Map<CatalogTargetKey, string | null>();
   for (const target of targets) {
@@ -485,7 +555,12 @@ export function prepareTargetsForPublication(
     if (fileRef !== chain.head.admissionAuditEventId) {
       recoveryRequired(`${input.check}-target-marker-mismatch`, stage);
     }
-    const currentDigest = computeCatalogTargetDigest(currentCatalog, input.owner, target);
+    const currentDigest = computeCatalogTargetDigest(
+      currentCatalog,
+      input.owner,
+      target,
+      currentCatalogView
+    );
     if (currentDigest !== chain.head.target.postPublicationDigest) {
       recoveryRequired(`${input.check}-target-digest-mismatch`, stage);
     }
@@ -513,6 +588,7 @@ export function buildSupplyPublicationEvidence(input: {
   if (input.publishedCatalog.revision !== input.baseRevision + 1) {
     recoveryRequired(`${input.check}-published-revision`, 'handler');
   }
+  const publishedView = prepareCatalogDigestView(input.publishedCatalog);
   const targetEvidence: SupplyPublicationTargetEvidenceV1[] = targets.map((target) => {
     const key = catalogTargetKey(target);
     if (!input.previousCompletionByTargetKey.has(key)) {
@@ -528,7 +604,8 @@ export function buildSupplyPublicationEvidence(input: {
       postPublicationDigest: computeCatalogTargetDigest(
         input.publishedCatalog,
         input.owner,
-        target
+        target,
+        publishedView
       ),
     };
   });
@@ -670,8 +747,12 @@ export function verifySupplyPublicationReplay(
     recoveryRequired(`${input.check}-catalog-revision-rolled-back`, 'project');
   }
 
-  const scopeAudits = loadScopePublicationAudits(tx, input.owner, input.check, 'project');
-  assertCatalogRevisionNotForged(tx, input.owner, catalog, scopeAudits, input.check, 'project');
+  assertCatalogRevisionNotForged(tx, input.owner, catalog, input.check, 'project');
+  const targetKeys = new Set(evidence.targets.map((target) => catalogTargetKey(target)));
+  const scopeAudits = loadScopePublicationAudits(tx, input.owner, input.check, 'project', {
+    targetKeys,
+  });
+  const catalogView = prepareCatalogDigestView(catalog);
   for (const origTarget of evidence.targets) {
     const key = catalogTargetKey(origTarget);
     const chain = buildTargetCompletionChain(
@@ -709,7 +790,7 @@ export function verifySupplyPublicationReplay(
     if (catalog.publicationAuditRefs?.[key] !== chain.head.admissionAuditEventId) {
       recoveryRequired(`${input.check}-head-marker-mismatch`, 'project');
     }
-    const actualDigest = computeCatalogTargetDigest(catalog, input.owner, origTarget);
+    const actualDigest = computeCatalogTargetDigest(catalog, input.owner, origTarget, catalogView);
     if (actualDigest !== chain.head.target.postPublicationDigest) {
       recoveryRequired(`${input.check}-head-digest-mismatch`, 'project');
     }
@@ -733,12 +814,23 @@ export function assertCatalogTargetsConfirmed(
   input: {
     readonly owner: ResourceCatalogOwner;
     readonly catalog: ResourceCatalogDocument;
+    readonly catalogExists?: boolean | undefined;
     readonly targetKinds?: ReadonlySet<CatalogTargetKind> | undefined;
     readonly targetKeys?: ReadonlySet<CatalogTargetKey> | undefined;
     readonly check: string;
   }
 ): void {
-  const scopeAudits = loadScopePublicationAudits(tx, input.owner, input.check, 'load');
+  if (input.catalogExists === false) {
+    if (hasAnyScopePublicationAudit(tx, input.owner)) {
+      recoveryRequired(`${input.check}-catalog-missing`, 'load');
+    }
+    return;
+  }
+  assertCatalogRevisionNotForged(tx, input.owner, input.catalog, input.check, 'load');
+  const scopeAudits = loadScopePublicationAudits(tx, input.owner, input.check, 'load', {
+    ...(input.targetKeys ? { targetKeys: input.targetKeys } : {}),
+    ...(input.targetKinds ? { targetKinds: input.targetKinds } : {}),
+  });
   const keys = new Set<CatalogTargetKey>();
   const matchesFilter = (key: CatalogTargetKey, kind: CatalogTargetKind): boolean => {
     if (input.targetKeys && !input.targetKeys.has(key)) return false;
@@ -761,6 +853,10 @@ export function assertCatalogTargetsConfirmed(
       keys.add(key);
     }
   }
+  if (keys.size === 0) {
+    return;
+  }
+  const catalogView = prepareCatalogDigestView(input.catalog);
   for (const key of keys) {
     const target = parseCatalogTargetKey(key);
     const chain = buildTargetCompletionChain(
@@ -787,7 +883,7 @@ export function assertCatalogTargetsConfirmed(
       recoveryRequired(`${input.check}-target-marker-unconfirmed`, 'load');
     }
     if (
-      computeCatalogTargetDigest(input.catalog, input.owner, target) !==
+      computeCatalogTargetDigest(input.catalog, input.owner, target, catalogView) !==
       chain.head.target.postPublicationDigest
     ) {
       recoveryRequired(`${input.check}-target-digest-mismatch`, 'load');

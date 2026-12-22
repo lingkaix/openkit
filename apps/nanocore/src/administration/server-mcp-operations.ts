@@ -32,6 +32,7 @@ import {
   CatalogForbiddenError,
   CatalogIntegrityError,
   CatalogNotFoundError,
+  catalogTargetKey,
   connectorCatalog,
   loadResourceCatalog,
   McpBindingValidationError,
@@ -128,8 +129,10 @@ export function createServerMcpOperationImplementations(
     return dataRoot;
   };
   const owner = (): AuthorityDataRoot => ({ dataRoot: root() });
-  const readServerCatalog = (context: AdmittedOperationContext) =>
-    readServerCatalogOffMain(root(), context.caller, context.signal);
+  const readServerCatalog = (
+    context: AdmittedOperationContext,
+    options?: Parameters<typeof readServerCatalogOffMain>[3]
+  ) => readServerCatalogOffMain(root(), context.caller, context.signal, options);
 
   async function canSelectServerConnector(selection: ConnectorSelection): Promise<boolean> {
     const vault = dependencies.vaultUnlockState?.backend();
@@ -367,7 +370,12 @@ export function createServerMcpOperationImplementations(
       dataRoot,
       input.catalogScope,
       context.caller,
-      context.signal
+      context.signal,
+      {
+        confirmedTargetKeys: [
+          catalogTargetKey({ targetKind: 'connector', targetId: input.entryId }),
+        ],
+      }
     );
     const found = catalog.connectors?.entries.find((item) => item.id === input.entryId);
     if (!found) throw new OperationError('not_found', 'Connector not found.', 404);
@@ -388,7 +396,8 @@ export function createServerMcpOperationImplementations(
       dataRoot,
       catalogOwner,
       context.caller,
-      context.signal
+      context.signal,
+      { confirmedTargetKeys: [catalogTargetKey({ targetKind: 'connector', targetId: entryId })] }
     );
     const version = catalog.connectors?.versions.find(
       (v) => v.entryId === entryId && v.digest === input.versionDigest
@@ -498,14 +507,16 @@ export function createServerMcpOperationImplementations(
     'administration.mcp-discovery-preview': (input, context) =>
       previewMcpDiscovery(dependencies, input, context),
     'administration.server-mcp-list': async (_input, context) => {
-      const catalog = await readServerCatalog(context);
+      const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['mcp'] });
       return {
         entries: mcpEntries(catalog),
         revision: catalog.revision,
       };
     },
     'administration.server-mcp-read': async (input, context) => {
-      const catalog = await readServerCatalog(context);
+      const catalog = await readServerCatalog(context, {
+        confirmedTargetKeys: [catalogTargetKey({ targetKind: 'mcp', targetId: input.mcpId })],
+      });
       const selected = mcpEntries(catalog).find((item) => item.id === input.mcpId);
       if (!selected) throw new OperationError('not_found', 'Server MCP entry not found.', 404);
       const binding = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
@@ -599,7 +610,9 @@ export function createServerMcpOperationImplementations(
           if (replay !== null) {
             return { replayed: true, value: replay.value };
           }
-          const catalog = await readServerCatalog(context);
+          const catalog = await readServerCatalog(context, {
+            confirmedTargetKeys: [catalogTargetKey({ targetKind: 'mcp', targetId: input.mcpId })],
+          });
           const selected = mcpEntries(catalog).find((item) => item.id === input.mcpId);
           if (selected?.availability !== 'available') {
             throw new CatalogNotFoundError('Server MCP entry not found.');
@@ -650,8 +663,10 @@ export function createServerMcpOperationImplementations(
       ),
     'catalog.shared-mcp-list': async (input, context) => {
       const [local, serverCatalog] = await Promise.all([
-        readWorkspaceCatalogOffMain(root(), input.workspaceId, context.caller, context.signal),
-        readServerCatalog(context),
+        readWorkspaceCatalogOffMain(root(), input.workspaceId, context.caller, context.signal, {
+          confirmedTargetKinds: ['mcp', 'shared-mcp-disable'],
+        }),
+        readServerCatalog(context, { confirmedTargetKinds: ['mcp'] }),
       ]);
       return {
         revision: local.revision,

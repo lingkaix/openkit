@@ -1484,4 +1484,521 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     expect(h.countAudits('server')).toBe(srvAuditsBeforeMissingWrite);
   });
+
+  it('refuses unconfirmed public catalog views across file-replaced/DB-rolled-back cuts in both Workspace and Server scopes while preserving unrelated healthy reads (review2-n3-e512a00d4 A2)', async () => {
+    const h = makeHarness(fixtures, 1);
+    const [adminA] = h.members as [string];
+    const wsScope = { kind: 'workspace' as const, workspaceId: h.fixture.workspaceId };
+    const wsPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, wsScope);
+    const serverPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
+      kind: 'server',
+    });
+
+    // --- 1. Workspace scope: disabled MCP A + healthy Skill S1 + healthy Skill S2 + healthy Connectors C1/C2 ---
+    const wsMcpA = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.mcp-create'](
+        {
+          workspaceId: h.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Guarded Tool A',
+          allowedTools: ['ping'],
+          declaration: { kind: 'http', endpoint: 'https://guarded-a.example.test/mcp' },
+        },
+        ctx
+      )
+    );
+    const wsMcpADisabled = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.mcp-binding'](
+        {
+          workspaceId: h.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: wsMcpA.revision,
+          mcpId: wsMcpA.entry.id,
+          allowedTools: ['ping'],
+          bindingRevision: 1,
+          enabled: false,
+          schemaPolicy: 'tracking',
+          timeoutMs: 10_000,
+        },
+        ctx
+      )
+    );
+    const skill1 = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.skill-import'](
+        {
+          workspaceId: h.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: wsMcpADisabled.revision,
+          displayName: 'Healthy Skill One',
+          activate: true,
+          tree: skillTree('healthy-skill-one', 'v1 body'),
+        },
+        ctx
+      )
+    );
+    const skill2 = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.skill-import'](
+        {
+          workspaceId: h.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: skill1.revision,
+          displayName: 'Guarded Skill Two',
+          activate: true,
+          tree: skillTree('guarded-skill-two', 'v1 body'),
+        },
+        ctx
+      )
+    );
+    const conn1 = await h.runWs(adminA, (ctx) =>
+      h.serverOps['administration.connector-stage'](
+        {
+          catalogScope: wsScope,
+          requestId: randomUUID(),
+          expectedRevision: skill2.revision,
+          entryId: 'healthy-conn',
+          declaration: connectorDeclaration('Healthy Conn', 'Healthy connector'),
+        },
+        ctx
+      )
+    );
+    const conn2 = await h.runWs(adminA, (ctx) =>
+      h.serverOps['administration.connector-stage'](
+        {
+          catalogScope: wsScope,
+          requestId: randomUUID(),
+          expectedRevision: conn1.revision,
+          entryId: 'guarded-conn',
+          declaration: connectorDeclaration('Guarded Conn', 'Guarded connector'),
+        },
+        ctx
+      )
+    );
+
+    const mcpListBefore = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.mcp-list']({ workspaceId: h.fixture.workspaceId }, ctx)
+    );
+    expect(mcpListBefore.items.find((item) => item.id === wsMcpA.entry.id)?.enabled).toBe(false);
+
+    // Block completion Audit insert on catalog.mcp-binding enabling MCP A (file replaced, DB rolled back).
+    h.workspaceDb.exec(
+      `CREATE TRIGGER fail_ws_mcp_binding_complete BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'catalog.mcp-binding'
+       BEGIN SELECT RAISE(ABORT, 'ws_mcp_binding_blocked'); END;`
+    );
+    await expect(
+      h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.mcp-binding'](
+          {
+            workspaceId: h.fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: conn2.revision,
+            mcpId: wsMcpA.entry.id,
+            allowedTools: ['ping'],
+            bindingRevision: 2,
+            enabled: true,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    h.workspaceDb.exec('DROP TRIGGER fail_ws_mcp_binding_complete;');
+    await h.restartWorker();
+
+    // Every MCP-dependent and full-summary public view MUST refuse recovery_required (never report enabled: true).
+    await expect(
+      readToolServersOffMain(h.fixture.dataRoot, h.fixture.workspaceId, CORE_CALLER)
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.mcp-list']({ workspaceId: h.fixture.workspaceId }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.read']({ workspaceId: h.fixture.workspaceId }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      h.runWs(adminA, (ctx) =>
+        h.serverOps['catalog.shared-mcp-list']({ workspaceId: h.fixture.workspaceId }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Unrelated healthy Skill, Plugin, and Connector reads MUST still succeed!
+    const healthySkills = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.skill-list']({ workspaceId: h.fixture.workspaceId }, ctx)
+    );
+    expect(healthySkills.items.some((item) => item.id === skill1.entry.id)).toBe(true);
+    const healthyVersions = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.skill-version-list'](
+        { workspaceId: h.fixture.workspaceId, skillId: skill1.entry.id },
+        ctx
+      )
+    );
+    expect(healthyVersions.items).toHaveLength(1);
+    const healthyVersionRead = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.skill-version-read'](
+        {
+          workspaceId: h.fixture.workspaceId,
+          skillId: skill1.entry.id,
+          digest: skill1.version.digest,
+        },
+        ctx
+      )
+    );
+    expect(healthyVersionRead.version.digest).toBe(skill1.version.digest);
+    const healthyPlugins = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.plugin-list']({ workspaceId: h.fixture.workspaceId }, ctx)
+    );
+    expect(healthyPlugins.items).toEqual([]);
+    const healthyConn = await h.runWs(adminA, (ctx) =>
+      h.serverOps['administration.connector-inspect'](
+        { catalogScope: wsScope, entryId: 'healthy-conn' },
+        ctx
+      )
+    );
+    expect(healthyConn.entry.id).toBe('healthy-conn');
+
+    // Now also interrupt Skill S2 pin and Connector C2 select on separate clean fixtures to verify
+    // Skill and Connector public reads refuse the unconfirmed target while keeping unrelated targets open.
+    const hSkillConn = makeHarness(fixtures, 1);
+    const [scAdmin] = hSkillConn.members as [string];
+    const scScope = { kind: 'workspace' as const, workspaceId: hSkillConn.fixture.workspaceId };
+    const scS1 = await hSkillConn.runWs(scAdmin, (ctx) =>
+      hSkillConn.catalogOps['catalog.skill-import'](
+        {
+          workspaceId: hSkillConn.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Skill Alpha',
+          activate: true,
+          tree: skillTree('skill-alpha', 'alpha v1'),
+        },
+        ctx
+      )
+    );
+    const scS2 = await hSkillConn.runWs(scAdmin, (ctx) =>
+      hSkillConn.catalogOps['catalog.skill-import'](
+        {
+          workspaceId: hSkillConn.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: scS1.revision,
+          displayName: 'Skill Beta',
+          activate: true,
+          tree: skillTree('skill-beta', 'beta v1'),
+        },
+        ctx
+      )
+    );
+    const scC1 = await hSkillConn.runWs(scAdmin, (ctx) =>
+      hSkillConn.serverOps['administration.connector-stage'](
+        {
+          catalogScope: scScope,
+          requestId: randomUUID(),
+          expectedRevision: scS2.revision,
+          entryId: 'conn-alpha',
+          declaration: connectorDeclaration('Conn Alpha', 'Alpha'),
+        },
+        ctx
+      )
+    );
+    const scC2 = await hSkillConn.runWs(scAdmin, (ctx) =>
+      hSkillConn.serverOps['administration.connector-stage'](
+        {
+          catalogScope: scScope,
+          requestId: randomUUID(),
+          expectedRevision: scC1.revision,
+          entryId: 'conn-beta',
+          declaration: connectorDeclaration('Conn Beta', 'Beta'),
+        },
+        ctx
+      )
+    );
+
+    hSkillConn.workspaceDb.exec(
+      `CREATE TRIGGER fail_sc_pin BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'catalog.skill-pin'
+       BEGIN SELECT RAISE(ABORT, 'pin_blocked'); END;`
+    );
+    await expect(
+      hSkillConn.runWs(scAdmin, (ctx) =>
+        hSkillConn.catalogOps['catalog.skill-pin'](
+          {
+            workspaceId: hSkillConn.fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: scC2.revision,
+            skillId: scS2.entry.id,
+            digest: scS2.version.digest,
+            expectedPinDigest: null,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    hSkillConn.workspaceDb.exec('DROP TRIGGER fail_sc_pin;');
+
+    hSkillConn.workspaceDb.exec(
+      `CREATE TRIGGER fail_sc_conn_select BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'administration.connector-select'
+       BEGIN SELECT RAISE(ABORT, 'conn_select_blocked'); END;`
+    );
+    await expect(
+      hSkillConn.runWs(scAdmin, (ctx) =>
+        hSkillConn.serverOps['administration.connector-select'](
+          {
+            catalogScope: scScope,
+            requestId: randomUUID(),
+            expectedRevision: scC2.revision + 1,
+            entryId: 'conn-beta',
+            versionDigest: scC2.versionDigest,
+            connection: connectorConnection(hSkillConn.fixture.workspaceId, 'US'),
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    hSkillConn.workspaceDb.exec('DROP TRIGGER fail_sc_conn_select;');
+    await hSkillConn.restartWorker();
+
+    // Affected Skill S2 & Connector C2 views refuse recovery_required:
+    await expect(
+      hSkillConn.runWs(scAdmin, (ctx) =>
+        hSkillConn.catalogOps['catalog.skill-list'](
+          { workspaceId: hSkillConn.fixture.workspaceId },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      hSkillConn.runWs(scAdmin, (ctx) =>
+        hSkillConn.catalogOps['catalog.skill-version-list'](
+          { workspaceId: hSkillConn.fixture.workspaceId, skillId: scS2.entry.id },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      hSkillConn.runWs(scAdmin, (ctx) =>
+        hSkillConn.catalogOps['catalog.skill-version-read'](
+          {
+            workspaceId: hSkillConn.fixture.workspaceId,
+            skillId: scS2.entry.id,
+            digest: scS2.version.digest,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      hSkillConn.runWs(scAdmin, (ctx) =>
+        hSkillConn.serverOps['administration.connector-inspect'](
+          { catalogScope: scScope, entryId: 'conn-beta' },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Unrelated healthy Skill S1 and Connector C1 reads STILL succeed!
+    expect(
+      (
+        await hSkillConn.runWs(scAdmin, (ctx) =>
+          hSkillConn.catalogOps['catalog.skill-version-read'](
+            {
+              workspaceId: hSkillConn.fixture.workspaceId,
+              skillId: scS1.entry.id,
+              digest: scS1.version.digest,
+            },
+            ctx
+          )
+        )
+      ).version.digest
+    ).toBe(scS1.version.digest);
+    expect(
+      (
+        await hSkillConn.runWs(scAdmin, (ctx) =>
+          hSkillConn.serverOps['administration.connector-inspect'](
+            { catalogScope: scScope, entryId: 'conn-alpha' },
+            ctx
+          )
+        )
+      ).entry.id
+    ).toBe('conn-alpha');
+
+    // --- 2. Server scope across file-replaced/DB-rolled-back cut + restart ---
+    const srvA = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-create'](
+        {
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Server Guarded A',
+          allowedTools: ['ping'],
+          declaration: { kind: 'http', endpoint: 'https://srv-a.example.test/mcp' },
+        },
+        ctx
+      )
+    );
+    const srvADisabled = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-update-binding'](
+        {
+          requestId: randomUUID(),
+          expectedRevision: srvA.revision,
+          mcpId: srvA.entry.id,
+          allowedTools: ['ping'],
+          bindingRevision: 1,
+          enabled: false,
+          schemaPolicy: 'tracking',
+          timeoutMs: 10_000,
+        },
+        ctx
+      )
+    );
+    const srvB = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-create'](
+        {
+          requestId: randomUUID(),
+          expectedRevision: srvADisabled.revision,
+          displayName: 'Server Healthy B',
+          allowedTools: ['status'],
+          declaration: { kind: 'http', endpoint: 'https://srv-b.example.test/mcp' },
+        },
+        ctx
+      )
+    );
+    const srvConn = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.connector-stage'](
+        {
+          catalogScope: { kind: 'server' },
+          requestId: randomUUID(),
+          expectedRevision: srvB.revision,
+          entryId: 'srv-healthy-conn',
+          declaration: connectorDeclaration('Server Healthy Conn', 'Healthy'),
+        },
+        ctx
+      )
+    );
+
+    h.coreDb.exec(
+      `CREATE TRIGGER fail_srv_mcp_binding_complete BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'administration.server-mcp-update-binding'
+       BEGIN SELECT RAISE(ABORT, 'srv_mcp_binding_blocked'); END;`
+    );
+    await expect(
+      h.runServer(adminA, (ctx) =>
+        h.serverOps['administration.server-mcp-update-binding'](
+          {
+            requestId: randomUUID(),
+            expectedRevision: srvConn.revision,
+            mcpId: srvA.entry.id,
+            allowedTools: ['ping'],
+            bindingRevision: 2,
+            enabled: true,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    h.coreDb.exec('DROP TRIGGER fail_srv_mcp_binding_complete;');
+    await h.restartWorker();
+
+    // Affected Server MCP list & read MUST refuse recovery_required:
+    await expect(
+      h.runServer(adminA, (ctx) => h.serverOps['administration.server-mcp-list']({}, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      h.runServer(adminA, (ctx) =>
+        h.serverOps['administration.server-mcp-read']({ mcpId: srvA.entry.id }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Unrelated healthy Server MCP B and Server Connector MUST still succeed!
+    const healthySrvB = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-read']({ mcpId: srvB.entry.id }, ctx)
+    );
+    expect(healthySrvB.entry.id).toBe(srvB.entry.id);
+    const healthySrvConn = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.connector-inspect'](
+        { catalogScope: { kind: 'server' }, entryId: 'srv-healthy-conn' },
+        ctx
+      )
+    );
+    expect(healthySrvConn.entry.id).toBe('srv-healthy-conn');
+
+    // --- 3. Missing catalog.json after committed publication refuses public reads ---
+    rmSync(wsPath, { force: true });
+    rmSync(serverPath, { force: true });
+    await expect(
+      h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.mcp-list']({ workspaceId: h.fixture.workspaceId }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      h.runServer(adminA, (ctx) => h.serverOps['administration.server-mcp-list']({}, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+  });
+
+  it('narrows per-target history queries and validates the catalog view once under growing unrelated history (review2-n3-e512a00d4 C1)', async () => {
+    const h = makeHarness(fixtures, 1);
+    const [adminA] = h.members as [string];
+
+    // Seed 20 unrelated Server MCP entries (20 completion Audit rows across distinct targets).
+    let revision = 0;
+    let firstMcpId = '';
+    for (let i = 0; i < 20; i += 1) {
+      const created = await h.runServer(adminA, (ctx) =>
+        h.serverOps['administration.server-mcp-create'](
+          {
+            requestId: randomUUID(),
+            expectedRevision: revision,
+            displayName: `Scale Tool ${i}`,
+            allowedTools: ['run'],
+            declaration: { kind: 'http', endpoint: `https://scale-${i}.example.test/mcp` },
+          },
+          ctx
+        )
+      );
+      revision = created.revision;
+      if (i === 0) firstMcpId = created.entry.id;
+    }
+
+    const singleReadStart = performance.now();
+    const readOne = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-read']({ mcpId: firstMcpId }, ctx)
+    );
+    const singleReadMs = performance.now() - singleReadStart;
+    expect(readOne.entry.id).toBe(firstMcpId);
+
+    const listAllStart = performance.now();
+    const listAll = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-list']({}, ctx)
+    );
+    const listAllMs = performance.now() - listAllStart;
+    expect(listAll.entries).toHaveLength(20);
+
+    const updateStart = performance.now();
+    const updated = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-update-binding'](
+        {
+          requestId: randomUUID(),
+          expectedRevision: revision,
+          mcpId: firstMcpId,
+          allowedTools: ['run'],
+          bindingRevision: 1,
+          enabled: true,
+          schemaPolicy: 'tracking',
+          timeoutMs: 12_000,
+        },
+        ctx
+      )
+    );
+    const updateMs = performance.now() - updateStart;
+    expect(updated.revision).toBe(21);
+    expect(singleReadMs).toBeLessThan(2_000);
+    expect(listAllMs).toBeLessThan(2_000);
+    expect(updateMs).toBeLessThan(2_000);
+  });
 });

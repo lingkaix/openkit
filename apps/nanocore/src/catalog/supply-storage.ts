@@ -2323,11 +2323,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     validateOutput: (value: unknown) => CatalogDocumentResultSchema.parse(value),
     handler: (ctx: StorageReadContext, payload: CatalogReadPayload) =>
       runSupplyCatalog('catalog-read', () => {
-        const catalog = loadWorkspaceResourceCatalog(requireDataRoot(ctx), payload.workspaceId);
-        if (payload.requireConfirmed) {
+        const dataRoot = requireDataRoot(ctx);
+        const owner = { kind: 'workspace' as const, workspaceId: payload.workspaceId };
+        const catalogExists = existsSync(resourceCatalogDocumentPath(dataRoot, owner));
+        const catalog = loadWorkspaceResourceCatalog(dataRoot, payload.workspaceId);
+        if (payload.requireConfirmed !== false) {
           assertCatalogTargetsConfirmed(ctx.tx, {
-            owner: { kind: 'workspace', workspaceId: payload.workspaceId },
+            owner,
             catalog,
+            catalogExists,
             ...(payload.confirmedTargetKinds
               ? { targetKinds: new Set(payload.confirmedTargetKinds) }
               : {}),
@@ -2364,6 +2368,18 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     handler: (ctx: StorageReadContext, payload: SkillInspectPayload) => {
       const dataRoot = requireDataRoot(ctx);
       return runSupplyCatalog(`skill-inspect-${payload.kind}`, () => {
+        const owner = { kind: 'workspace' as const, workspaceId: payload.workspaceId };
+        const catalogExists = existsSync(resourceCatalogDocumentPath(dataRoot, owner));
+        const catalog = loadWorkspaceResourceCatalog(dataRoot, payload.workspaceId);
+        assertCatalogTargetsConfirmed(ctx.tx, {
+          owner,
+          catalog,
+          catalogExists,
+          targetKeys: new Set([
+            catalogTargetKey({ targetKind: 'skill', targetId: payload.entryId }),
+          ]),
+          check: 'skill-inspect-confirmed',
+        });
         switch (payload.kind) {
           case 'version':
             return {
@@ -4773,11 +4789,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     validateOutput: (value: unknown) => CatalogDocumentResultSchema.parse(value),
     handler: (ctx: StorageReadContext, payload: ServerCatalogReadPayload) =>
       runSupplyCatalog('server-catalog-read', () => {
-        const catalog = loadResourceCatalog(requireDataRoot(ctx), { kind: 'server' });
-        if (payload.requireConfirmed) {
+        const dataRoot = requireDataRoot(ctx);
+        const owner = { kind: 'server' as const };
+        const catalogExists = existsSync(resourceCatalogDocumentPath(dataRoot, owner));
+        const catalog = loadResourceCatalog(dataRoot, owner);
+        if (payload.requireConfirmed !== false) {
           assertCatalogTargetsConfirmed(ctx.tx, {
-            owner: { kind: 'server' },
+            owner,
             catalog,
+            catalogExists,
             ...(payload.confirmedTargetKinds
               ? { targetKinds: new Set(payload.confirmedTargetKinds) }
               : {}),

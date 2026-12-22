@@ -888,14 +888,23 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    // The published pinAuditRef MUST point to the real committed admission Audit row.
-    const afterFault = await ops['catalog.read'](
-      { workspaceId: fixture.workspaceId },
-      makeContext(fixture.workspaceId, ownerId)
+    // Public catalog.read refuses unconfirmed publication state (A-STO-12 / A-FLT-63), while
+    // explicit offline file inspection confirms the on-disk pinAuditRef points to the committed
+    // admission Audit row.
+    await expect(
+      ops['catalog.read'](
+        { workspaceId: fixture.workspaceId },
+        makeContext(fixture.workspaceId, ownerId)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const afterFaultDisk = resourceCatalog.loadWorkspaceResourceCatalog(
+      fixture.dataRoot,
+      fixture.workspaceId
     );
-    expect(afterFault.revision).toBe(4);
-    const pinnedSkill = afterFault.skills.find((item) => item.id === v1.entry.id);
-    expect(pinnedSkill?.pinDigest).toBe(v2.version.digest);
+    expect(afterFaultDisk.revision).toBe(4);
+    const pinnedSkill = afterFaultDisk.skills.pins.find((item) => item.entryId === v1.entry.id);
+    expect(pinnedSkill?.digest).toBe(v2.version.digest);
     expect(pinnedSkill?.pinAuditRef).toBeTruthy();
 
     const audits = await listWorkspaceAuditEvents(
@@ -935,11 +944,15 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    const afterRetry = await ops['catalog.read'](
-      { workspaceId: fixture.workspaceId },
-      makeContext(fixture.workspaceId, ownerId)
-    );
-    expect(afterRetry.revision).toBe(4);
+    await expect(
+      ops['catalog.read'](
+        { workspaceId: fixture.workspaceId },
+        makeContext(fixture.workspaceId, ownerId)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(
+      resourceCatalog.loadWorkspaceResourceCatalog(fixture.dataRoot, fixture.workspaceId).revision
+    ).toBe(4);
   });
 
   it('commits purge and candidate-decision admission Audits before file effects and preserves recovery_required on interruption (A1)', async () => {
@@ -1085,11 +1098,21 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    const summary = await ops['catalog.read'](
-      { workspaceId: fixture.workspaceId },
-      makeContext(fixture.workspaceId, ownerId)
+    // Public catalog.read refuses unconfirmed decision state, while explicit disk inspection
+    // confirms decision.auditRef points to the committed admission Audit row.
+    await expect(
+      ops['catalog.read'](
+        { workspaceId: fixture.workspaceId },
+        makeContext(fixture.workspaceId, ownerId)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    const summaryDisk = resourceCatalog.loadWorkspaceResourceCatalog(
+      fixture.dataRoot,
+      fixture.workspaceId
     );
-    const decidedCandidate = summary.candidates.find((c) => c.id === candidate.candidate.id);
+    const decidedCandidate = summaryDisk.skills.candidates.find(
+      (c) => c.id === candidate.candidate.id
+    );
     expect(decidedCandidate?.disposition).toBe('promoted');
     expect(decidedCandidate?.decision?.auditRef).toBeTruthy();
 

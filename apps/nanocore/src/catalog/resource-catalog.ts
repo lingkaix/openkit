@@ -219,6 +219,14 @@ export function catalogTargetKey(target: CatalogTargetRef): CatalogTargetKey {
   return CatalogTargetKeySchema.parse(`${target.targetKind}:${target.targetId}`);
 }
 
+/** Validated descriptive-extension-free catalog view reused across per-target digest checks. */
+export type CatalogDigestView = z.output<typeof ResourceCatalogDocumentViewSchema>;
+
+/** Validates and projects one catalog document once for repeated `computeCatalogTargetDigest` calls. */
+export function prepareCatalogDigestView(catalog: ResourceCatalogDocument): CatalogDigestView {
+  return ResourceCatalogDocumentViewSchema.parse(catalog);
+}
+
 /**
  * Computes the canonical SHA-256 digest (`sha256:<hex>`) of one target inside a validated
  * catalog document. Covers the target key, owner scope, complete entry, sorted version set,
@@ -229,9 +237,10 @@ export function catalogTargetKey(target: CatalogTargetRef): CatalogTargetKey {
 export function computeCatalogTargetDigest(
   catalog: ResourceCatalogDocument,
   owner: ResourceCatalogOwner,
-  target: CatalogTargetRef
+  target: CatalogTargetRef,
+  preparedView?: CatalogDigestView
 ): string {
-  const view = ResourceCatalogDocumentViewSchema.parse(catalog);
+  const view = preparedView ?? prepareCatalogDigestView(catalog);
   const ownerKey =
     owner.kind === 'server'
       ? { kind: 'server' as const }
@@ -595,7 +604,9 @@ function publishResourceCatalog(input: {
   if (readBack.revision !== next.revision) {
     throw new CatalogIntegrityError('Catalog publication read-back revision mismatch.');
   }
+  const readBackView = prepareCatalogDigestView(readBack);
   if (input.publicationAudit) {
+    const nextView = prepareCatalogDigestView(next);
     for (const target of input.publicationAudit.targets) {
       const key = catalogTargetKey(target);
       if (readBack.publicationAuditRefs?.[key] !== input.publicationAudit.admissionAuditEventId) {
@@ -604,8 +615,8 @@ function publishResourceCatalog(input: {
         );
       }
       if (
-        computeCatalogTargetDigest(readBack, input.owner, target) !==
-        computeCatalogTargetDigest(next, input.owner, target)
+        computeCatalogTargetDigest(readBack, input.owner, target, readBackView) !==
+        computeCatalogTargetDigest(next, input.owner, target, nextView)
       ) {
         throw new CatalogIntegrityError(
           `Catalog publication read-back target digest mismatch for ${key}.`
@@ -613,7 +624,7 @@ function publishResourceCatalog(input: {
       }
     }
   }
-  return ResourceCatalogDocumentViewSchema.parse(readBack);
+  return readBackView;
 }
 
 /** Writes a Workspace catalog after its Skill or plugin payloads exist. */

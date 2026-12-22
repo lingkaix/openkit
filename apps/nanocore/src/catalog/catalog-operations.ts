@@ -30,6 +30,7 @@ import {
   CatalogNotFoundError,
   CatalogRetentionError,
   type CatalogTreeFile,
+  catalogTargetKey,
   McpBindingValidationError,
   mcpEntries,
   pluginEntries,
@@ -238,7 +239,8 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           dataRoot,
           input.workspaceId,
           context.caller,
-          context.signal
+          context.signal,
+          { confirmedTargetKinds: ['skill'] }
         );
         return { items: catalog.skills.entries };
       } catch (error) {
@@ -251,7 +253,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           dataRoot,
           input.workspaceId,
           context.caller,
-          context.signal
+          context.signal,
+          {
+            confirmedTargetKeys: [
+              catalogTargetKey({ targetKind: 'skill', targetId: input.skillId }),
+            ],
+          }
         );
         if (!catalog.skills.entries.some((entry) => entry.id === input.skillId)) {
           throw new CatalogNotFoundError('Skill not found.');
@@ -381,7 +388,14 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
             dataRoot,
             input.workspaceId,
             context.caller,
-            context.signal
+            context.signal,
+            input.id === undefined
+              ? { confirmedTargetKinds: ['skill'] }
+              : {
+                  confirmedTargetKeys: [
+                    catalogTargetKey({ targetKind: 'skill', targetId: input.id }),
+                  ],
+                }
           );
           if (currentCatalog.revision !== input.expectedRevision) {
             throw new CatalogConflictError();
@@ -548,7 +562,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           dataRoot,
           input.workspaceId,
           context.caller,
-          context.signal
+          context.signal,
+          {
+            confirmedTargetKeys: [
+              catalogTargetKey({ targetKind: 'skill-candidate', targetId: input.candidateId }),
+            ],
+          }
         );
         const beforeCandidate = beforeCatalog.skills.candidates.find(
           (item) => item.id === input.candidateId
@@ -610,7 +629,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           dataRoot,
           input.workspaceId,
           context.caller,
-          context.signal
+          context.signal,
+          {
+            confirmedTargetKeys: [
+              catalogTargetKey({ targetKind: 'skill-candidate', targetId: input.candidateId }),
+            ],
+          }
         );
         const beforeCandidate = beforeCatalog.skills.candidates.find(
           (item) => item.id === input.candidateId
@@ -696,7 +720,8 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           dataRoot,
           input.workspaceId,
           context.caller,
-          context.signal
+          context.signal,
+          { confirmedTargetKinds: ['mcp'] }
         );
         return { items: mcpEntries(catalog) };
       } catch (error) {
@@ -817,7 +842,8 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           dataRoot,
           input.workspaceId,
           context.caller,
-          context.signal
+          context.signal,
+          { confirmedTargetKinds: ['plugin'] }
         );
         return { items: pluginEntries(catalog) };
       } catch (error) {
