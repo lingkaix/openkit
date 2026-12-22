@@ -1,0 +1,127 @@
+// openkit-test-platform: posix
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  openSession,
+  PASSWORD,
+  type Person,
+  setUpAdministrator,
+  startCore,
+  startEmptyDeployment,
+  WEB_ORIGIN,
+} from '../test-support/core-process.js';
+
+let core: Core;
+let setupToken: string;
+
+beforeEach(async () => {
+  ({ core, setupToken } = await startEmptyDeployment(false));
+});
+
+afterAll(disposeCores);
+
+async function crash(): Promise<void> {
+  await core.kill();
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+}
+
+/** The names in this list under which the administrator finds an account. */
+async function known(administrator: Person, names: readonly string[]): Promise<string[]> {
+  const found = [];
+  for (const name of names) {
+    const selector = { email: `${name}@example.invalid` };
+    const reply = await core.call('user.lookup', { selector }, administrator.session);
+    if (reply.status !== 404) found.push(ok(reply) && name);
+  }
+  return found;
+}
+
+async function invite(administrator: Person, name: string, lifetime = 3_600_000): Promise<string> {
+  return ok(
+    await core.call(
+      'user.registration-invite',
+      {
+        email: `${name}@example.invalid`,
+        expiresAt: new Date(Date.now() + lifetime).toISOString(),
+      },
+      administrator.session
+    )
+  ).code;
+}
+
+/** Registers one account with an invitation code, as the public registration page does. */
+async function register(code: string, name: string): Promise<number> {
+  const { status } = await core.request('/api/auth/registration/complete', {
+    headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+    body: JSON.stringify({ code, name, password: PASSWORD }),
+  });
+  return status;
+}
+
+describe('the setup Token of a new deployment', () => {
+  it('creates one administrator once, also when it is used twice at the same time', async () => {
+    // A-IDN-1, A-FLT-60
+    const wrong = await setUpAdministrator(core, `${setupToken.slice(0, -4)}AAAA`, 'intruder');
+    expect(wrong.status, wrong.raw).toBeGreaterThanOrEqual(400);
+
+    const names = ['first', 'second'];
+    const replies = await Promise.all(
+      names.map((name) => setUpAdministrator(core, setupToken, name))
+    );
+    expect(replies.filter(({ status }) => status < 300)).toHaveLength(1);
+    const winner = replies[0]!.status < 300 ? 'first' : 'second';
+    const administrator = await openSession(core, winner);
+    for (const restarted of [false, true]) {
+      if (restarted) await crash();
+      const late = await setUpAdministrator(core, setupToken, 'late');
+      expect(late.status, late.raw).toBeGreaterThanOrEqual(400);
+      expect(await known(administrator, [...names, 'late', 'intruder'])).toEqual([winner]);
+    }
+  });
+});
+
+describe('a new account', () => {
+  it('is refused without an invitation, while open registration is off', async () => {
+    // A-IDN-1
+    ok(await setUpAdministrator(core, setupToken));
+    const administrator = await openSession(core, 'administrator');
+    await expect(openSession(core, 'stranger', 'sign-up')).rejects.toThrow('sign-up');
+    expect(await register('A'.repeat(43), 'stranger')).toBeGreaterThanOrEqual(400);
+    expect(await known(administrator, ['stranger'])).toEqual([]);
+  });
+
+  it('is created once by a current invitation, and gives no access to a Workspace', async () => {
+    // A-IDN-1, A-IDN-2, A-IDN-3
+    ok(await setUpAdministrator(core, setupToken));
+    const administrator = await openSession(core, 'administrator');
+    const { id: workspaceId } = ok(
+      await core.call('workspace.create', { name: 'Existing' }, administrator.session)
+    );
+    const code = await invite(administrator, 'guest');
+    expect(await known(administrator, ['guest'])).toEqual([]);
+    expect(await register(code, 'guest')).toBe(200);
+    expect(await register(code, 'again')).toBeGreaterThanOrEqual(400);
+    expect(await known(administrator, ['guest'])).toEqual(['guest']);
+
+    const guest = await openSession(core, 'guest');
+    const listed = await core.call('workspace.list', {}, guest.session);
+    expect(ok(listed).items).toHaveLength(1);
+    expect(listed.raw).not.toContain(workspaceId);
+    const read = await core.call('workspace.read', { workspaceId }, guest.session);
+    expect(read.status).toBe(403);
+    const refused = await core.call('user.registration-invite', {}, guest.session);
+    expect(refused.status, refused.raw).toBeGreaterThanOrEqual(400);
+  });
+
+  it('is refused after its invitation expires', async () => {
+    // A-IDN-1
+    ok(await setUpAdministrator(core, setupToken));
+    const administrator = await openSession(core, 'administrator');
+    const code = await invite(administrator, 'slow', 1500);
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    expect(await register(code, 'slow')).toBeGreaterThanOrEqual(400);
+    expect(await known(administrator, ['slow'])).toEqual([]);
+  });
+});

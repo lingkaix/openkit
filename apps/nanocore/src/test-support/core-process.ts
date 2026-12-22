@@ -314,12 +314,8 @@ export async function joinWorkspace(
   );
 }
 
-/**
- * Prepares one stopped Server-mode deployment with an administrator, a Workspace owner, one member and one outsider.
- *
- * Everything goes through the public Web entry and public operations.
- */
-export async function seedTeam() {
+/** Starts a server deployment on an empty Data Root, and reads the setup Token that Core wrote for its operator. */
+export async function startEmptyDeployment(signup: boolean) {
   const dataRoot = join(await fixtureRoot(), 'data');
   await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
   await writeFile(
@@ -327,7 +323,7 @@ export async function seedTeam() {
     JSON.stringify({
       schemaVersion: 1,
       server: { cors: { origins: [WEB_ORIGIN] } },
-      auth: { signup: { enabled: true } },
+      ...(signup ? { auth: { signup: { enabled: true } } } : {}),
     })
   );
   const core = await startCore({ dataRoot, mode: 'server' });
@@ -335,16 +331,35 @@ export async function seedTeam() {
     join(dataRoot, 'server', 'files', 'auth', 'bootstrap-token.txt'),
     'utf8'
   );
-  const setup = ok(
-    await core.call('bootstrap.consume', {
-      displayName: 'Administrator',
-      email: 'administrator@example.invalid',
-      ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-      password: PASSWORD,
-      token: /^Token: (\S+)$/m.exec(emission)?.[1],
-      tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-    })
-  );
+  const setupToken = /^Token: (\S+)$/m.exec(emission)?.[1];
+  if (!setupToken) throw new Error('Core wrote no setup Token.');
+  return { core, setupToken };
+}
+
+/** Uses the setup Token to create the first administrator. */
+export function setUpAdministrator(
+  core: Core,
+  setupToken: string,
+  name = 'administrator'
+): Promise<Reply> {
+  return core.call('bootstrap.consume', {
+    displayName: name,
+    email: `${name}@example.invalid`,
+    ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+    password: PASSWORD,
+    token: setupToken,
+    tokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+  });
+}
+
+/**
+ * Prepares one stopped Server-mode deployment with an administrator, a Workspace owner, one member and one outsider.
+ *
+ * Everything goes through the public Web entry and public operations.
+ */
+export async function seedTeam() {
+  const { core, setupToken } = await startEmptyDeployment(true);
+  const setup = ok(await setUpAdministrator(core, setupToken));
   const administrator = await openSession(core, 'administrator');
   const owner = await openSession(core, 'owner', 'sign-up');
   const member = await openSession(core, 'member', 'sign-up');
@@ -353,5 +368,5 @@ export async function seedTeam() {
     .id as string;
   await joinWorkspace(core, workspaceId, owner, member);
   await core.stop();
-  return { dataRoot, workspaceId, setup, administrator, owner, member, outsider };
+  return { dataRoot: core.dataRoot, workspaceId, setup, administrator, owner, member, outsider };
 }
