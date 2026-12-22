@@ -3,6 +3,7 @@ import {
   ProtocolError,
   ProtocolErrorCode,
   Server,
+  type Tool,
 } from '@modelcontextprotocol/server';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
@@ -57,11 +58,22 @@ import {
 } from './openkit-work-tools.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import { createSecretCheck } from './worker-file-secrets.js';
-import { WorkerMcpGatewayCallError } from './worker-mcp-gateway.js';
+import {
+  MCP_RESULT_MAX_BYTES,
+  MCP_RESULT_TOO_LARGE_MESSAGE,
+  WorkerMcpGatewayCallError,
+} from './worker-mcp-gateway.js';
+import {
+  DISCOVERY_MCP_ID,
+  DISCOVERY_TOOLS,
+  discoveryNumber,
+  readDiscoveryRequest,
+} from './worker-tool-discovery.js';
 import { workerToolOperations } from './worker-tool-operations.js';
 import type {
   CallingWorker,
   CheckedCall,
+  ToolDescription,
   ToolOperation,
   ToolResult,
   ToolServer,
@@ -530,58 +542,106 @@ export function createWorkerTools(
     };
   };
 
-  function createServer(
-    worker: CallingWorker,
-    tools: ToolServer,
-    authorize: ToolUse['authorize'],
-    signal: AbortSignal
-  ): Server {
-    const server = new Server(
-      { name: `openkit-${tools.id}`, version: '1.0.0' },
-      { capabilities: { tools: {} } }
+  /** One Worker that is connected now. Its authority is read again for each thing that it does. */
+  interface Connection {
+    readonly worker: CallingWorker;
+    readonly authorize: ToolUse['authorize'];
+    readonly signal: AbortSignal;
+  }
+
+  /** The Tools of a server that this Worker may use now, without what Policy prohibits. */
+  async function toolsOf({ worker, ...use }: Connection, server: ToolServer): Promise<Tool[]> {
+    const conditionsOf = toolConditions(worker, await readPolicy(), server.id);
+    const offered = await server.list({ ...use, approvedBy: null });
+    return offered.filter(({ name }) => !conditionsOf(name).includes('prohibit')).map(asTool);
+  }
+
+  /** Runs one call that the Worker numbered, whichever way it came. */
+  async function numberedCall(
+    { worker: { environment }, authorize, signal }: Connection,
+    server: ToolServer,
+    protocolId: string | number,
+    call: Omit<ToolCall, 'id'>
+  ): Promise<CallToolResult> {
+    const id = deriveEntityId('cap', [
+      'mcp',
+      environment.snapshotId,
+      server.id,
+      TOOL_CALL,
+      protocolId,
+      // A client that starts again counts from the start, so the number alone names no call.
+      sha256CanonicalJson(call),
+    ]);
+    const end = await endOf(() =>
+      callTool(environment, server, { id, ...call }, authorize, null, signal)
     );
-    server.setRequestHandler('tools/list', async () => {
-      try {
-        const conditionsOf = toolConditions(worker, await readPolicy(), tools.id);
-        const offered = await tools.list({ signal, authorize, approvedBy: null });
-        return {
-          tools: offered
-            .filter(({ name }) => !conditionsOf(name).includes('prohibit'))
-            .map(({ name, description, inputSchema }) => ({
-              name,
-              ...(description === undefined ? {} : { description }),
-              inputSchema: { ...inputSchema, type: 'object' as const },
-            })),
-        };
-      } catch (error) {
-        const { code, result } = endFor(error);
-        throw new ProtocolError(ProtocolErrorCode.InternalError, String(result.message), { code });
-      }
-    });
-    server.setRequestHandler('tools/call', async ({ params }, { mcpReq }) => {
-      const { environment } = worker;
-      const call = { toolName: params.name, input: params.arguments ?? {} };
-      const id = deriveEntityId('cap', [
-        'mcp',
-        environment.snapshotId,
-        tools.id,
-        TOOL_CALL,
-        mcpReq.id,
-        // A client that starts again counts from the start, so the number alone names no call.
-        sha256CanonicalJson(call),
-      ]);
-      const { status, code, result } = await endOf(() =>
-        callTool(environment, tools, { id, ...call }, authorize, null, signal)
+    return server.givesMcpResults && end.status === 'succeeded' && end.code === null
+      ? (end.result as CallToolResult)
+      : asResult(end);
+  }
+
+  /** Serves one server of the package as an MCP server of its own. */
+  function createServer(connection: Connection, server: ToolServer): Server {
+    return mcpServer(
+      server.id,
+      () => toolsOf(connection, server),
+      (toolName, input, id) => numberedCall(connection, server, id, { toolName, input })
+    );
+  }
+
+  /** Serves the fixed Tools with which an Agent finds the other servers of its package. */
+  function createDiscovery(connection: Connection): Server {
+    const { worker, authorize, signal } = connection;
+    const { environment } = worker;
+    const listServers = async () => {
+      const policy = await readPolicy();
+      const servers = await Promise.all(
+        environment.supply.mcpServers.map(async ({ id }) => {
+          const summary = await serverOf(environment, id)?.describe({
+            signal,
+            authorize,
+            approvedBy: null,
+          });
+          if (!summary) return [];
+          const { transport, health, toolNames } = summary;
+          const conditionsOf = toolConditions(worker, policy, id);
+          const names = toolNames.filter((name) => !conditionsOf(name).includes('prohibit'));
+          return [{ id, transport, health, toolNames: names }];
+        })
       );
-      if (tools.givesMcpResults && status === 'succeeded' && code === null)
-        return result as CallToolResult;
-      return {
-        ...(status === 'succeeded' ? {} : { isError: true }),
-        content: [{ type: 'text', text: JSON.stringify(result) }],
-        structuredContent: result,
-      };
-    });
-    return server;
+      return { servers: servers.flat() };
+    };
+    const answer = async (name: string, input: unknown, id: string | number) => {
+      const asked = readDiscoveryRequest(name, input);
+      if (!asked)
+        throw new OperationError(
+          'mcp-invalid-arguments',
+          'These arguments do not fit the definition of the Tool.',
+          400
+        );
+      if (asked.kind === 'servers') return asText(await listServers());
+      const server = serverOf(environment, asked.serverId);
+      if (!server)
+        throw new OperationError(
+          'mcp-server-unavailable',
+          'This Turn has no tool server of this name. Read mcp.list-servers.',
+          404
+        );
+      if (asked.kind === 'tools') return asText({ tools: await toolsOf(connection, server) });
+      const call = { toolName: asked.toolName, input: asked.arguments };
+      return numberedCall(connection, server, discoveryNumber(id), call);
+    };
+    return mcpServer(
+      'discovery',
+      async () => DISCOVERY_TOOLS.map(asTool),
+      async (name, input, id) => {
+        try {
+          return await answer(name, input, id);
+        } catch (error) {
+          return asResult(endFor(error));
+        }
+      }
+    );
   }
 
   return {
@@ -592,16 +652,19 @@ export function createWorkerTools(
         const authorize = authenticate(authorization);
         try {
           const worker = await authorize();
-          const server = serverOf(worker.environment, c.req.param('serverId'));
-          if (!server)
+          const serverId = c.req.param('serverId');
+          const server =
+            serverId === DISCOVERY_MCP_ID ? null : serverOf(worker.environment, serverId);
+          if (!server && serverId !== DISCOVERY_MCP_ID)
             throw new OperationError('not_found', 'This Turn has no such MCP server.', 404);
           const body: unknown = await c.req.raw
             .clone()
             .json()
             .catch(() => null);
           const signal = AbortSignal.any([c.req.raw.signal, shutdown]);
+          const connection = { worker, authorize, signal };
           return await serveStatelessMcp(c.req.raw, body, () =>
-            createServer(worker, server, authorize, signal)
+            server ? createServer(connection, server) : createDiscovery(connection)
           );
         } catch (error) {
           if (!(error instanceof OperationError || error instanceof WorkerControlGatewayError))
@@ -612,6 +675,51 @@ export function createWorkerTools(
       });
     },
   };
+}
+
+/** Speaks MCP for one set of Tools. */
+function mcpServer(
+  name: string,
+  list: () => Promise<Tool[]>,
+  call: (toolName: string, input: unknown, id: string | number) => Promise<CallToolResult>
+): Server {
+  const server = new Server(
+    { name: `openkit-${name}`, version: '1.0.0' },
+    { capabilities: { tools: {} } }
+  );
+  server.setRequestHandler('tools/list', async () => {
+    try {
+      return { tools: await list() };
+    } catch (error) {
+      const { code, result } = endFor(error);
+      throw new ProtocolError(ProtocolErrorCode.InternalError, String(result.message), { code });
+    }
+  });
+  server.setRequestHandler('tools/call', ({ params }, { mcpReq }) =>
+    call(params.name, params.arguments ?? {}, mcpReq.id)
+  );
+  return server;
+}
+
+const asTool = ({ name, description, inputSchema }: ToolDescription): Tool => ({
+  name,
+  ...(description === undefined ? {} : { description }),
+  inputSchema: { ...inputSchema, type: 'object' },
+});
+
+/** The facts of a call as an agent gets them, whether it reads the text or the structure. */
+const asResult = ({ status, result }: CallEnd): CallToolResult => ({
+  ...(status === 'succeeded' ? {} : { isError: true }),
+  content: [{ type: 'text', text: JSON.stringify(result) }],
+  structuredContent: result,
+});
+
+/** What an agent reads as reference. A list that is too long is refused, never shortened. */
+function asText(value: unknown): CallToolResult {
+  const result = { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
+  if (Buffer.byteLength(JSON.stringify(result)) > MCP_RESULT_MAX_BYTES)
+    throw new OperationError('mcp-result-too-large', MCP_RESULT_TOO_LARGE_MESSAGE, 502);
+  return result;
 }
 
 const ended = (status: CallEnd['status'], code: string, message: string): CallEnd => ({

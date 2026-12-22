@@ -23,7 +23,9 @@ import {
  *   ["mcp", packageSnapshotId, serverId, "tools/call", protocolRequestId, contentDigest]
  * where `protocolRequestId` keeps its type and `contentDigest` is the canonical digest of
  * `{ toolName, input }`. A client that starts again counts from the start, so its number alone would
- * give another call the record of an earlier one. A call that a person approved is named
+ * give another call the record of an earlier one. A call that came through `mcp.call-tool` of the
+ * server `_discovery` has the number "discovery:<type>:<protocolRequestId>", because a client counts
+ * its requests to each server alone. A call that a person approved is named
  * ["pending", requestId] instead. Only the call that stored its start has an effect.
  */
 

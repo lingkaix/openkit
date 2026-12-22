@@ -50,6 +50,14 @@ export interface ToolDescription {
   readonly inputSchema: Readonly<Record<string, unknown>>;
 }
 
+/** What a Worker learns about a server before it uses it. Nothing here comes from a new contact. */
+export interface ServerSummary {
+  readonly transport: string;
+  readonly health: string;
+  /** The Tools that are known to work, before Policy. */
+  readonly toolNames: readonly string[];
+}
+
 export interface ToolServer {
   readonly id: string;
   /** Changes with everything that a person who approves a call relies on. */
@@ -60,6 +68,8 @@ export interface ToolServer {
   readonly givesMcpResults: boolean;
   /** Whether this Turn was given a Tool of this name. It does not change while the Turn runs. */
   readonly supplies: (toolName: string) => boolean;
+  /** Describes the server, or answers null when this Turn cannot use it now. */
+  readonly describe: (use: ToolUse) => Promise<ServerSummary | null>;
   /** The Tools that work now, before Policy. */
   readonly list: (use: ToolUse) => Promise<readonly ToolDescription[]>;
   /** Finds one supplied Tool, or answers null when it does not work now. */

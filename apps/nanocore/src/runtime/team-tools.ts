@@ -116,7 +116,7 @@ export async function requireCurrentDefinitionReview(
 /** Opens the tool servers of the team for the package of one Worker. */
 export function createTeamToolServers(
   { dataRoot, runtimeConfig, vault }: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'vault'>,
-  gateway: Pick<WorkerMcpGateway, 'listTools' | 'callTool'>
+  gateway: Pick<WorkerMcpGateway, 'listTools' | 'callTool' | 'getServerHealth'>
 ): (environment: AgentEnvironmentPackage, supplied: SuppliedServer) => ToolServer {
   return (environment, supplied) => {
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
@@ -312,7 +312,27 @@ export function createTeamToolServers(
       }
     }
 
-    /** The Tools of this Turn that the server still has, as an administrator accepted them. */
+    /** The Tools of these definitions that the server still has, as an administrator accepted them. */
+    const usable = (
+      { tools }: Pick<Snapshot, 'tools'>,
+      latest: McpToolDefinitionAdmission
+    ): Snapshot['tools'] => {
+      const named = (from: Snapshot['tools'] | null, name: string) =>
+        from?.find((tool) => tool.name === name);
+      return tools.filter((tool) => {
+        const accepted = named(latest.approvedTools, tool.name);
+        const current = named(latest.tools, tool.name);
+        return (
+          supplied.allowedTools.includes(tool.name) &&
+          accepted !== undefined &&
+          current !== undefined &&
+          isEqual(canonicalMcpToolSchemas([accepted]), canonicalMcpToolSchemas([tool])) &&
+          isEqual(current.inputSchema, tool.inputSchema)
+        );
+      });
+    };
+
+    /** The Tools that this Turn can use. Its first use of the server reads them. */
     async function offered(use: ToolUse): Promise<Snapshot> {
       await requireCurrent(use);
       let bound = await readBound();
@@ -324,22 +344,7 @@ export function createTeamToolServers(
       if (!bound || !latest) return { schemaSnapshotId: '', tools: [] };
       if (schemaPolicy === 'pinned' && latest.schemaSnapshotId !== bound.schemaSnapshotId)
         throw drifted();
-      const named = (tools: Snapshot['tools'] | null, name: string) =>
-        tools?.find((tool) => tool.name === name);
-      return {
-        schemaSnapshotId: bound.schemaSnapshotId,
-        tools: bound.tools.filter((tool) => {
-          const accepted = named(latest.approvedTools, tool.name);
-          const current = named(latest.tools, tool.name);
-          return (
-            supplied.allowedTools.includes(tool.name) &&
-            accepted !== undefined &&
-            current !== undefined &&
-            isEqual(canonicalMcpToolSchemas([accepted]), canonicalMcpToolSchemas([tool])) &&
-            isEqual(current.inputSchema, tool.inputSchema)
-          );
-        }),
-      };
+      return { schemaSnapshotId: bound.schemaSnapshotId, tools: usable(bound, latest) };
     }
 
     return {
@@ -348,6 +353,28 @@ export function createTeamToolServers(
       needsRunningTurn: false,
       givesMcpResults: true,
       supplies: (toolName) => supplied.allowedTools.includes(toolName),
+      describe: async (use) => {
+        try {
+          const server = await requireCurrent(use);
+          const latest = await readToolDefinitions(dataRoot, workspaceId, serverId);
+          return {
+            transport: server.transport.kind,
+            health: gateway.getServerHealth({ server, workspaceId }),
+            // Before anybody used the server, only what the Agent was given is known.
+            toolNames: latest
+              ? usable((await readBound()) ?? latest, latest).map(({ name }) => name)
+              : supplied.allowedTools,
+          };
+        } catch (error) {
+          // One server that does not work now does not hide the others.
+          if (
+            error instanceof OperationError &&
+            (error.code === 'mcp-server-unavailable' || error.code === 'mcp-schema-drift')
+          )
+            return null;
+          throw error;
+        }
+      },
       list: async (use): Promise<readonly ToolDescription[]> => (await offered(use)).tools,
       find: async (toolName, use) => {
         const { schemaSnapshotId, tools } = await offered(use);

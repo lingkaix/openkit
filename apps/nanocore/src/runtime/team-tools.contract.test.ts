@@ -253,6 +253,76 @@ it('A-PRT-104: a call that a person approved is named by its request alone', asy
   });
 });
 
+/** Uses one of the fixed Tools with which a real Worker reaches the servers of the team. */
+async function discover(worker: WorkerTurn, name: string, input: object = {}, id?: number) {
+  const reply = await worker.tool('_discovery', name, input as Record<string, string>, id);
+  accepted(reply);
+  expect(reply.text).not.toContain(SECRET);
+  expect(reply.text).not.toContain(upstream.url);
+  return resultOf(reply);
+}
+const factsOf = ({ content }: { content: { text: string }[] }) => JSON.parse(content[0]!.text);
+
+it('lets an Agent find and use a server through three fixed Tools, with the same checks', async () => {
+  const { worker, calls } = await running();
+  const reply = await worker.tools('_discovery');
+  accepted(reply);
+  expect(resultOf(reply).tools.map(({ name }: { name: string }) => name)).toEqual([
+    'mcp.list-servers',
+    'mcp.list-tools',
+    'mcp.call-tool',
+  ]);
+  const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
+  expect(servers).toEqual([
+    expect.objectContaining({ id: 'openkit-work', transport: 'builtin', health: 'ready' }),
+    { id: SERVER, transport: 'http', health: expect.any(String), toolNames: ['echo'] },
+  ]);
+  const { tools } = factsOf(await discover(worker, 'mcp.list-tools', { serverId: SERVER }));
+  expect(tools).toMatchObject([{ name: 'echo', inputSchema: { required: ['message'] } }]);
+
+  received.length = 0;
+  const echo = { serverId: SERVER, toolName: 'echo', arguments: { message: 'same' } };
+  const answer = { content: [{ type: 'text', text: 'same' }] };
+  expect(await discover(worker, 'mcp.call-tool', echo, 7)).toEqual(answer);
+  // The Worker counts its requests to each server alone, so this is another call.
+  expect(await call(worker, 'same', 7)).toEqual(answer);
+  expect(await discover(worker, 'mcp.call-tool', echo, 7)).toMatchObject({
+    structuredContent: { code: 'already_ran' },
+  });
+  expect(received).toEqual(['same', 'same']);
+  expect((await calls()).statusOf).toMatchObject({
+    [idOf(worker, 'discovery:number:7', 'same')]: 'succeeded',
+    [idOf(worker, 7, 'same')]: 'succeeded',
+  });
+
+  for (const [name, input, code] of [
+    ['mcp.call-tool', { ...echo, toolName: 'erase' }, 'tool_unavailable'],
+    ['mcp.call-tool', { ...echo, arguments: { message: 7 } }, 'mcp-invalid-arguments'],
+    ['mcp.call-tool', { ...echo, serverId: 'another' }, 'mcp-server-unavailable'],
+    ['mcp.call-tool', { ...echo, serverId: '_discovery' }, 'mcp-server-unavailable'],
+    ['mcp.list-tools', { serverId: 'another' }, 'mcp-server-unavailable'],
+    ['mcp.list-tools', {}, 'mcp-invalid-arguments'],
+    ['mcp.other', {}, 'mcp-invalid-arguments'],
+  ] as const)
+    expect(await discover(worker, name, input)).toMatchObject({
+      isError: true,
+      structuredContent: { code },
+    });
+  expect(received).toEqual(['same', 'same']);
+});
+
+it('hides a Tool that Policy prohibits from an Agent that looks for it, and refuses its use', async () => {
+  const { worker } = await running(await restrictTool(seed, 'echo', 'prohibit', SERVER));
+  received.length = 0;
+  const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
+  expect(servers).toContainEqual(expect.objectContaining({ id: SERVER, toolNames: [] }));
+  const listed = await discover(worker, 'mcp.list-tools', { serverId: SERVER });
+  expect(factsOf(listed)).toEqual({ tools: [] });
+  const echo = { serverId: SERVER, toolName: 'echo', arguments: { message: 'no' } };
+  expect(await discover(worker, 'mcp.call-tool', echo)).toMatchObject({ isError: true });
+  expect(received).toEqual([]);
+});
+
 it('holds a Tool whose definition changed until an administrator accepts exactly that definition', async () => {
   const { core, host, task, worker, start } = await running();
   const { administrator, owner, workspaceId } = seed.team;
@@ -338,6 +408,8 @@ it('stops a running Worker from using a server that an administrator turned off,
   });
   expect(received).toEqual([]);
   expect(await calls()).toMatchObject({ ends: ['mcp-server-unavailable'], used: 0 });
+  const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
+  expect(servers.map(({ id }: { id: string }) => id)).toEqual(['openkit-work']);
   accepted(await worker.finish());
   const { owner, workspaceId } = seed.team;
   await endOfTask(core, host, task, owner);

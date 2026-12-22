@@ -193,6 +193,7 @@ export function createOpenkitWorkTools(
     needsRunningTurn: true,
     givesMcpResults: false,
     supplies: (toolName) => tools.has(toolName),
+    describe: async () => ({ transport: 'builtin', health: 'ready', toolNames: [...tools.keys()] }),
     list: async () =>
       OPENKIT_WORK_TOOLS.filter(({ name }) => tools.has(name)).map(
         ({ name, description, inputSchema }) => ({
