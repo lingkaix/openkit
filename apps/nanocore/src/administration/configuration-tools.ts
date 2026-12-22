@@ -59,7 +59,7 @@ export function createAdministrationConfigurationTools(
       },
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
-        if (args.targetFamily === 'agent') return readAgentConfiguration(owner, value);
+        if (args.targetFamily === 'agent') return await readAgentConfiguration(owner, value);
         if (
           args.targetFamily !== 'gateway' &&
           args.targetFamily !== 'provider' &&
@@ -123,34 +123,35 @@ export function createAdministrationConfigurationTools(
   ];
 }
 
-function readAgentConfiguration(
+async function readAgentConfiguration(
   { snapshot, files }: Pick<AdministrationConfigurationOwner, 'snapshot' | 'files'>,
   value: unknown
-): AgentToolResult {
+): Promise<AgentToolResult> {
   const args = value as { agentId?: string };
   if (!args.agentId) {
+    const resolved = await Promise.all(
+      snapshot.agentManifests.map(async (manifest) => {
+        const source = await findAgentSource(files, manifest.id);
+        return source
+          ? {
+              configuration: {
+                expectedRevision: source.revision,
+                fileId: source.fileId,
+              },
+              displayName: manifest.displayName,
+              target: { agentId: manifest.id, kind: 'agent' },
+            }
+          : null;
+      })
+    );
     return configurationResult({
       targetFamily: 'agent',
-      agents: snapshot.agentManifests.flatMap((manifest) => {
-        const source = findAgentSource(files, manifest.id);
-        return source
-          ? [
-              {
-                configuration: {
-                  expectedRevision: source.revision,
-                  fileId: source.fileId,
-                },
-                displayName: manifest.displayName,
-                target: { agentId: manifest.id, kind: 'agent' },
-              },
-            ]
-          : [];
-      }),
+      agents: resolved.filter((entry): entry is NonNullable<typeof entry> => entry !== null),
     });
   }
   if (!snapshot.agentManifests.some((candidate) => candidate.id === args.agentId))
     return configurationFailure('configuration_target_not_found');
-  const source = findAgentSource(files, args.agentId);
+  const source = await findAgentSource(files, args.agentId);
   if (!source) return configurationFailure('configuration_target_not_found');
   // Inspection describes authored bytes at this revision, not the last loaded snapshot.
   const manifest = source.manifest;
@@ -192,13 +193,13 @@ interface AgentConfigurationSource {
   readonly manifest: AuthoredAgentConfig;
 }
 
-/** Finds one unambiguous registered Agent identity without accepting caller-selected paths. */
-function findAgentSource(
+/** Finds one unambiguous registered Agent identity off Main without accepting caller-selected paths. */
+async function findAgentSource(
   files: ConfigurationCandidateOwner['files'],
   agentId: string
-): AgentConfigurationSource | null {
+): Promise<AgentConfigurationSource | null> {
   try {
-    const source = findAgentConfiguration(files, agentId);
+    const source = await findAgentConfiguration(files, agentId);
     return {
       fileId: source.read.file.id,
       revision: source.read.file.revision!,

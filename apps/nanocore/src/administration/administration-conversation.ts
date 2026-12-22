@@ -139,7 +139,7 @@ export function createAdministrationConversation(
           userId: actor.userId,
           runtimeConfigManager: runtimeConfig,
           readRuntimeConfigStatus: () => runtimeConfig.status(),
-        }),
+        }).asyncView(),
         publish: async (body) => {
           const { id, contentDigest } = await outputArtifact(
             { ...history, caller: CORE_CALLER, signal: run.signal },

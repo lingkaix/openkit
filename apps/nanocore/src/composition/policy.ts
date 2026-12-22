@@ -53,7 +53,7 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
       workspaceIds: [workspaceId],
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
-    });
+    }).asyncView();
   const resourcePolicyOps = createResourcePolicyOperationImplementations({
     dataRoot,
     runtimeConfigOperations: {

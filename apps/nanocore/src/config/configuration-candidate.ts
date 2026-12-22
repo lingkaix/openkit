@@ -22,27 +22,15 @@ import { parseJsoncObject } from './jsonc.js';
 import type { RuntimeConfigSnapshot } from './runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
-  type RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
   runtimeConfigCandidateRequiresRestart,
 } from './runtime-config-files.js';
 
-/** Sync or off-Main async file reader/validator accepted by async candidate preparation. */
-type AsyncCandidateFileService = {
-  readonly listFiles: () =>
-    | ReturnType<RuntimeConfigFileService['listFiles']>
-    | ReturnType<AsyncRuntimeConfigFileService['listFiles']>;
-  readonly readFile: (
-    id: string
-  ) =>
-    | ReturnType<RuntimeConfigFileService['readFile']>
-    | ReturnType<AsyncRuntimeConfigFileService['readFile']>;
-  readonly validate: (
-    input: Parameters<RuntimeConfigFileService['validate']>[0]
-  ) =>
-    | ReturnType<RuntimeConfigFileService['validate']>
-    | ReturnType<AsyncRuntimeConfigFileService['validate']>;
-};
+/** Off-Main file reader and draft validator required by serving candidate operations. */
+export type CandidateFileService = Pick<
+  AsyncRuntimeConfigFileService,
+  'listFiles' | 'readFile' | 'validate'
+>;
 
 /** Configuration that a candidate may change through its catalog fields. */
 export type CatalogFamily = 'provider' | 'gateway' | 'policy';
@@ -56,15 +44,7 @@ export type CatalogFamily = 'provider' | 'gateway' | 'policy';
 export interface ConfigurationCandidateOwner {
   readonly dataRoot: string;
   readonly actor: Actor;
-  readonly files: Pick<RuntimeConfigFileService, 'listFiles' | 'readFile' | 'validate'>;
-  readonly runtimeConfig: () => RuntimeConfigSnapshot;
-}
-
-/** Off-Main async variant of ConfigurationCandidateOwner used by serving configuration apply. */
-export interface AsyncConfigurationCandidateOwner {
-  readonly dataRoot: string;
-  readonly actor: Actor;
-  readonly files: AsyncCandidateFileService;
+  readonly files: CandidateFileService;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
 }
 
@@ -109,49 +89,31 @@ function project(family: CatalogFamily, value: object): Record<string, unknown> 
   );
 }
 
-/** Synchronous file owner subset for synchronous catalog/agent lookups. */
-type SyncCandidateFiles = Pick<RuntimeConfigFileService, 'listFiles' | 'readFile'>;
-
-/** Finds one registered Agent by its identity, with the text and the revision of the same read. */
-export function findAgentConfiguration(files: SyncCandidateFiles, agentId: string) {
-  const matches = files
-    .listFiles()
-    .files.filter((file) => file.kind === 'agent')
-    .flatMap((file) => {
-      const read = files.readFile(file.id);
+/** Finds one registered Agent by its identity off Main, with the text and revision of the same read. */
+export async function findAgentConfiguration(
+  files: Pick<CandidateFileService, 'listFiles' | 'readFile'>,
+  agentId: string
+) {
+  const listed = await files.listFiles();
+  const agentFiles = listed.files.filter((file) => file.kind === 'agent');
+  const reads = await Promise.all(
+    agentFiles.map(async (file) => {
+      const read = await files.readFile(file.id);
       const authored = parseJsoncObject(read.content, file.id);
       const parsed = AuthoredAgentConfigSchema.safeParse(authored);
       return parsed.success && parsed.data.id === agentId
-        ? [{ read, authored, value: parsed.data }]
-        : [];
-    });
+        ? { read, authored, value: parsed.data }
+        : null;
+    })
+  );
+  const matches = reads.filter((item): item is NonNullable<typeof item> => item !== null);
   const [match] = matches;
   return match && matches.length === 1 ? match : fail('configuration_target_not_found');
 }
 
-/** Lists the files of one catalog family with the identity that a caller may name. */
-function catalogFiles(
-  { files }: { readonly files: SyncCandidateFiles },
-  family: 'provider' | 'gateway'
-) {
-  return files
-    .listFiles()
-    .files.filter((file) => file.kind === family)
-    .map((file) => {
-      const read = files.readFile(file.id);
-      const parsed = parseJsoncObject(read.content, file.id);
-      if (family === 'gateway')
-        return { targetId: 'gateway', read, value: () => GatewayConfigSchema.parse(parsed) };
-      const authored = readRetainedV1(parsed, (record) =>
-        AuthoredProviderProfileSchema.parse(record)
-      );
-      return { targetId: authored.id, read, value: () => ProviderProfileSchema.parse(authored) };
-    });
-}
-
-/** Async sibling for off-Main candidate preparation. */
+/** Lists the files of one catalog family off Main with the identity that a caller may name. */
 async function catalogFilesAsync(
-  { files }: Pick<AsyncConfigurationCandidateOwner, 'files'>,
+  { files }: { readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'> },
   family: 'provider' | 'gateway'
 ) {
   const listed = await files.listFiles();
@@ -170,32 +132,9 @@ async function catalogFilesAsync(
   );
 }
 
-/** Finds an existing target by its registered identity, never by a path that the caller chose. */
-function source(
-  owner: { readonly files: SyncCandidateFiles },
-  family: CatalogFamily,
-  targetId: string
-) {
-  if (family === 'policy') {
-    if (targetId !== 'server') fail('configuration_target_not_found');
-    const read = owner.files.readFile('server.jsonc');
-    const config = readRetainedV1(parseJsoncObject(read.content, 'server.jsonc'), (record) =>
-      OpenKitConfigSchema.parse(record)
-    );
-    return {
-      read,
-      value: PolicyDocumentV1Schema.parse(config.policy?.mediation ?? EMPTY_POLICY_DOCUMENT),
-    };
-  }
-  const matches = catalogFiles(owner, family).filter((file) => file.targetId === targetId);
-  const [match] = matches;
-  if (!match || matches.length > 1) return fail('configuration_target_not_found');
-  return { read: match.read, value: match.value() };
-}
-
-/** Async sibling that resolves targets through off-Main file reads when supplied. */
+/** Resolves an existing target off Main by its registered identity, never by a caller-chosen path. */
 async function sourceAsync(
-  owner: Pick<AsyncConfigurationCandidateOwner, 'files'>,
+  owner: { readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'> },
   family: CatalogFamily,
   targetId: string
 ) {
@@ -218,14 +157,14 @@ async function sourceAsync(
   return { read: match.read, value: match.value() };
 }
 
-/** Lists the targets of a family, or shows the editable fields of one with its exact revision. */
-export function readCatalogConfiguration(
-  owner: { readonly files: SyncCandidateFiles },
+/** Lists the targets of a family off Main, or shows the editable fields of one with its exact revision. */
+export async function readCatalogConfiguration(
+  owner: { readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'> },
   targetFamily: CatalogFamily,
   targetId?: string
 ) {
   if (targetId) {
-    const { read, value } = source(owner, targetFamily, targetId);
+    const { read, value } = await sourceAsync(owner, targetFamily, targetId);
     return {
       targetFamily,
       targetId,
@@ -235,8 +174,8 @@ export function readCatalogConfiguration(
   }
   const targets =
     targetFamily === 'policy'
-      ? [{ targetId: 'server', read: source(owner, 'policy', 'server').read }]
-      : catalogFiles(owner, targetFamily);
+      ? [{ targetId: 'server', read: (await sourceAsync(owner, 'policy', 'server')).read }]
+      : await catalogFilesAsync(owner, targetFamily);
   return {
     targetFamily,
     targets: targets.map((target) => ({
@@ -279,7 +218,7 @@ export function catalogChangeSchema(targetFamily: CatalogFamily) {
  * @throws RuntimeConfigFileServiceError when the change does not fit the current configuration.
  */
 export async function prepareConfigurationCandidate(
-  owner: ConfigurationCandidateOwner | AsyncConfigurationCandidateOwner,
+  owner: ConfigurationCandidateOwner,
   request: ProposeAdministrationConfigurationRequest | ConfigurationCandidateArtifact
 ) {
   const { files } = owner;

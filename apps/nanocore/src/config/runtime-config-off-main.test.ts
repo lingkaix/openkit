@@ -1,13 +1,25 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createAdministrationConfigurationTools } from '../administration/configuration-tools.js';
+import type { Actor } from '../auth/identity.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createPolicyModule } from '../composition/policy.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread } from '../runtime/work-history-writes.js';
 import * as fileWorkerClient from '../storage/file-worker-client.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createRuntimeConfigManager } from './runtime-config.js';
 import { RuntimeConfigFileService, RuntimeConfigFileServiceError } from './runtime-config-files.js';
 
 const tempRoots: string[] = [];
+const fixtures: StorageFixture[] = [];
 
 function createFixtureRoot(): {
   readonly dataRoot: string;
@@ -31,8 +43,11 @@ function createFixtureRoot(): {
   return { dataRoot, workspaceId, userId };
 }
 
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
+  while (fixtures.length > 0) {
+    await fixtures.pop()!.close();
+  }
 });
 
 afterAll(async () => {
@@ -233,5 +248,213 @@ describe('Serving configuration file operations execute off Main via the shared 
     expect(caught).toBeInstanceOf(RuntimeConfigFileServiceError);
     expect(caught).toMatchObject({ code: 'config_revision_conflict', status: 409 });
     expect(readFileSync(providerPath, 'utf8')).toBe(concurrentContent);
+  });
+
+  it('serves administration configuration read/propose Tools and Policy resource-access requests off Main without sync RuntimeConfigFileService reads (round 3 A1)', async () => {
+    const adminId = allocateEntityId('usr');
+    const fixture: StorageFixture = createStorageFixture([adminId]);
+    fixtures.push(fixture);
+    fixture.core
+      .prepare(
+        `INSERT OR IGNORE INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
+         VALUES (?, 'Admin', 'admin@example.test', 1, 'human', 'active', 1766361600000, 1766361600000)`
+      )
+      .run(adminId);
+    const { dataRoot, workspaceId } = fixture;
+    mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
+    mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
+    mkdirSync(join(dataRoot, 'workspaces', workspaceId, 'config'), { recursive: true });
+    writeFileSync(
+      join(dataRoot, 'config', 'server.jsonc'),
+      `${JSON.stringify(writeRetainedV1({}), null, 2)}\n`
+    );
+    writeFileSync(
+      join(dataRoot, 'config', 'providers', 'tool-provider.provider.jsonc'),
+      `${JSON.stringify(
+        writeRetainedV1({
+          id: 'tool-provider',
+          displayName: 'Tool Provider',
+          kind: 'custom',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          models: ['openai/gpt-5.1'],
+          defaultModel: 'openai/gpt-5.1',
+        }),
+        null,
+        2
+      )}\n`
+    );
+    writeFileSync(
+      join(dataRoot, 'config', 'gateway.jsonc'),
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          logicalModels: [
+            {
+              id: 'default',
+              displayName: 'Default Model',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'primary',
+                  providerProfileId: 'tool-provider',
+                  providerModel: 'openai/gpt-5.1',
+                },
+              ],
+            },
+          ],
+          defaultLogicalModelId: 'default',
+        },
+        null,
+        2
+      )}\n`
+    );
+    writeFileSync(
+      join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
+      `${JSON.stringify({ schemaVersion: 1, workspace: { name: 'Policy WS', roots: [] } }, null, 2)}\n`
+    );
+
+    const manager = createRuntimeConfigManager({ dataRoot });
+    await manager.reload({ dryRun: false, mode: 'safe' });
+
+    const actor: Actor = {
+      kind: 'local',
+      userId: adminId,
+      role: 'admin',
+      displayName: 'Admin',
+      subjectId: adminId,
+    };
+    const syncListSpy = vi.spyOn(RuntimeConfigFileService.prototype, 'listFiles');
+    const syncReadSpy = vi.spyOn(RuntimeConfigFileService.prototype, 'readFile');
+    const syncValidateSpy = vi.spyOn(RuntimeConfigFileService.prototype, 'validate');
+    const workerReadSpy = vi.spyOn(fileWorkerClient, 'fileWorkerReadConfigFile');
+    const workerTreeSpy = vi.spyOn(fileWorkerClient, 'fileWorkerReadConfigTree');
+
+    // 1. Administration configuration read and propose Tools execute strictly via asyncView off Main.
+    const [readTool, , proposeTool] = createAdministrationConfigurationTools({
+      dataRoot,
+      actor,
+      snapshot: manager.current(),
+      runtimeConfig: () => manager.current(),
+      files: new RuntimeConfigFileService({
+        dataRoot,
+        workspaceIds: [],
+        userId: adminId,
+        runtimeConfigManager: manager,
+        readRuntimeConfigStatus: () => manager.status(),
+      }).asyncView(),
+      publish: async (body) => ({
+        artifactId: allocateEntityId('ar'),
+        artifactVersion: 1,
+        contentDigest: `sha256:${'a'.repeat(64)}`,
+        ...(body ? {} : {}),
+      }),
+    });
+
+    const readRes = await readTool.execute({
+      targetFamily: 'provider',
+      targetId: 'tool-provider',
+    });
+    expect(readRes.isError).toBeFalsy();
+    const parsedRead = JSON.parse((readRes.content[0] as { text: string }).text) as {
+      expectedRevision: string;
+    };
+    expect(parsedRead.expectedRevision).toBeTruthy();
+
+    const proposeRes = await proposeTool.execute({
+      targetFamily: 'provider',
+      targetId: 'tool-provider',
+      expectedRevision: parsedRead.expectedRevision,
+      changes: { displayName: 'Tool Provider Renamed' },
+    });
+    expect(proposeRes.isError).toBeFalsy();
+
+    // Also exercise Policy read and proposal through the same administration Tools.
+    const policyReadRes = await readTool.execute({
+      targetFamily: 'policy',
+      targetId: 'server',
+    });
+    expect(policyReadRes.isError).toBeFalsy();
+    const parsedPolicyRead = JSON.parse((policyReadRes.content[0] as { text: string }).text) as {
+      expectedRevision: string;
+    };
+    const policyProposeRes = await withWorkerWorkspaceMembership(
+      { dataRoot },
+      {
+        mode: 'workspace',
+        workspaceId,
+        actor: { kind: 'local', userId: adminId },
+        memberUserIds: [adminId],
+      },
+      () =>
+        proposeTool.execute({
+          targetFamily: 'policy',
+          targetId: 'server',
+          expectedRevision: parsedPolicyRead.expectedRevision,
+          changes: {
+            proposed: { schemaVersion: 1, statements: [] },
+            rationale: 'Verify off-Main policy proposal',
+          },
+        })
+    );
+    expect(policyProposeRes.isError).toBeFalsy();
+
+    // 2. Composed Policy module opens workspace.resource-access-request off Main without sync file reads.
+    const threadId = allocateEntityId('th');
+    const now = new Date().toISOString();
+    await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: 'Resource Policy Request Thread',
+      preview: 'Resource Policy request',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
+    const policyModule = createPolicyModule({
+      dataRoot,
+      runtimeConfig: manager,
+    } as never);
+    const requestOp = policyModule.operations?.['workspace.resource-access-request'] as (
+      input: unknown,
+      context: AdmittedOperationContext
+    ) => Promise<{ id: string; change: { expectedRevision: string } }>;
+    const opened = await withWorkerWorkspaceMembership(
+      { dataRoot },
+      {
+        mode: 'workspace',
+        workspaceId,
+        actor: { kind: 'local', userId: adminId },
+        memberUserIds: [adminId],
+      },
+      () =>
+        requestOp(
+          {
+            workspaceId,
+            threadId,
+            requestId: randomUUID(),
+            change: {
+              resource: { family: 'thread', id: threadId },
+              replacement: null,
+            },
+          },
+          {
+            kind: 'public',
+            actor,
+            actorRef: { kind: 'user', id: adminId },
+            caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true },
+            scope: { kind: 'workspace', workspaceId },
+          }
+        )
+    );
+    expect(opened.id).toBeTruthy();
+    expect(opened.change.expectedRevision).toBeTruthy();
+
+    expect(syncListSpy).not.toHaveBeenCalled();
+    expect(syncReadSpy).not.toHaveBeenCalled();
+    expect(syncValidateSpy).not.toHaveBeenCalled();
+    expect(workerReadSpy).toHaveBeenCalled();
+    expect(workerTreeSpy).toHaveBeenCalled();
   });
 });

@@ -27,7 +27,7 @@ import {
 } from '../auth/workspace-membership-context.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { runApprovedCommand } from '../runtime/approved-commands.js';
 import {
@@ -100,7 +100,7 @@ export const ResourcePolicyRequestIntentSchema = z
 export interface ResourcePolicyRequestDependencies {
   readonly dataRoot: string;
   readonly manager: RuntimeConfigManager;
-  readonly files: RuntimeConfigFileService;
+  readonly files: Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
   readonly readWorkerAdmission?:
     | ((lineage: {
         readonly workspaceId: string;
@@ -521,7 +521,7 @@ export async function checkResourcePolicyCommandIntentAsync(
         }
       }
 
-      const file = await files.readFileAsync(`workspaces/${record.workspaceId}/workspace.jsonc`);
+      const file = await files.readFile(`workspaces/${record.workspaceId}/workspace.jsonc`);
       if (file.file.revision !== change.expectedRevision) {
         throw new PendingRequestCommandError(
           'config_revision_conflict',
@@ -592,7 +592,7 @@ export async function applyResourcePolicyRequest(
 
       const { change } = ResourcePolicyRequestIntentSchema.parse(claimedRequest.governedIntent);
       const id = `workspaces/${claimedRequest.workspaceId}/workspace.jsonc`;
-      const file = await files.readFileAsync(id);
+      const file = await files.readFile(id);
       if (file.file.revision !== change.expectedRevision) {
         throw new PendingRequestCommandError(
           'config_revision_conflict',

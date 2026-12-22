@@ -9,7 +9,7 @@ import type { Actor } from '../auth/identity.js';
 import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
-  type RuntimeConfigFileService,
+  type AsyncRuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -43,7 +43,10 @@ export interface ResourcePolicyOperationDependencies {
   readonly runtimeConfigOperations?:
     | {
         readonly manager: RuntimeConfigManager;
-        readonly filesForActor: (actor: Actor, workspaceId: string) => RuntimeConfigFileService;
+        readonly filesForActor: (
+          actor: Actor,
+          workspaceId: string
+        ) => Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
       }
     | undefined;
 }
@@ -212,7 +215,7 @@ export function createResourcePolicyOperationImplementations(
         }
 
         const files = configServices.filesForActor(actor, input.workspaceId);
-        const file = files.readFile(`workspaces/${input.workspaceId}/workspace.jsonc`);
+        const file = await files.readFile(`workspaces/${input.workspaceId}/workspace.jsonc`);
         const change = ResourcePolicyChangeSchema.parse({
           ...input.change,
           expectedRevision: file.file.revision,
