@@ -95,6 +95,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'assert-canonical-dirs' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'measure-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'measure-derived-tree' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'write-derived-text' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'remove-derived-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'install-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
@@ -130,6 +132,7 @@ type FileWorkerCallRequest =
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
   if (request.kind === 'exec-notebook-git') return request.mutating;
+  if (request.kind === 'measure-derived-tree') return request.ensure;
   return (
     request.kind === 'write-atomic' ||
     request.kind === 'write-content-verified' ||
@@ -138,6 +141,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'config-save' ||
     request.kind === 'config-delete' ||
     request.kind === 'append-text-durable' ||
+    request.kind === 'write-derived-text' ||
+    request.kind === 'remove-derived-tree' ||
     request.kind === 'install-package-files' ||
     request.kind === 'remove-package-files' ||
     request.kind === 'write-knowledge-package-format' ||
@@ -628,16 +633,45 @@ export function fileWorkerAssertCanonicalDirs(
 
 /** Counts the bytes of a derived tree. Anything but plain files and directories makes it fail. */
 export function fileWorkerMeasureDerivedTree(
-  root: string,
-  stopAfterBytes: number,
+  input: {
+    readonly root: string;
+    /** Creates the root when it is missing. */
+    readonly ensure: boolean;
+    readonly stopAfterBytes: number;
+  },
   signal?: AbortSignal
 ): Promise<number> {
   return sharedFileWorker
-    .call<{ readonly byteLength: number }>(
-      { kind: 'measure-derived-tree', root, stopAfterBytes },
-      signal
-    )
+    .call<{ readonly byteLength: number }>({ kind: 'measure-derived-tree', ...input }, signal)
     .then(({ byteLength }) => byteLength);
+}
+
+/**
+ * Writes one text for another local process into a private directory, in small parts. The write fails
+ * with `conflict` when the text is not the one that its size and digest name. After a failure a part
+ * of the file can be there, and the caller removes it.
+ */
+export function fileWorkerWriteDerivedText(
+  input: {
+    readonly directory: string;
+    readonly name: string;
+    readonly text: string;
+    readonly byteLength: number;
+    readonly contentDigest: string;
+    readonly deadlineAt: number;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'write-derived-text', ...input }, signal)
+    .then(() => undefined);
+}
+
+/** Removes a file or a tree that can be made again. A missing path is removed already. */
+export function fileWorkerRemoveDerivedTree(path: string): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'remove-derived-tree', path })
+    .then(() => undefined);
 }
 
 export function fileWorkerMeasureFiles(

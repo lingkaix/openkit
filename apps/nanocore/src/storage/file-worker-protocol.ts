@@ -158,8 +158,26 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'measure-derived-tree';
       readonly root: string;
+      /** Creates the root when it is missing. */
+      readonly ensure: boolean;
       /** The count stops as soon as it is above this number. */
       readonly stopAfterBytes: number;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'write-derived-text';
+      readonly directory: string;
+      readonly name: string;
+      readonly text: string;
+      readonly byteLength: number;
+      readonly contentDigest: string;
+      /** The write stops when the clock is past this time. */
+      readonly deadlineAt: number;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'remove-derived-tree';
+      readonly path: string;
     }
   | {
       readonly id: number;

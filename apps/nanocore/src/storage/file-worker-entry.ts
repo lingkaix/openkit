@@ -22,6 +22,7 @@ import {
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
 import { parentPort } from 'node:worker_threads';
 import {
@@ -58,6 +59,7 @@ import {
   assertCanonicalDirectory,
   createPrivateMetadataDirectory,
   ensureCanonicalDirectory,
+  makePrivateTreeDirectory,
   measureCanonicalFile,
   measureDerivedTreeBytes,
   readCanonicalTextFile,
@@ -69,6 +71,7 @@ import {
   verifyPrivateFileCopy,
   writeCanonicalFileAtomic,
   writePrivateMetadataText,
+  writePrivateTreeFile,
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
 import { z } from 'zod';
@@ -4998,6 +5001,59 @@ class DerivedTreeError extends WorkerTaskError {
   }
 }
 
+/** One part of a derived text. No text lies in memory a second time as a whole. */
+const DERIVED_TEXT_PART_BYTES = 16 * 1024;
+
+/** The parts of a text as UTF-8. A character of two code units stays in one part. */
+function* derivedTextParts(text: string): Generator<Buffer> {
+  for (let offset = 0; offset < text.length; ) {
+    let end = Math.min(text.length, offset + DERIVED_TEXT_PART_BYTES / 4);
+    const last = text.charCodeAt(end - 1);
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+    const part = text.slice(offset, end);
+    const bytes = Buffer.from(part);
+    if (bytes.toString('utf8') !== part)
+      throw new WorkerTaskError('invalid_request', 'The text has no UTF-8 form.');
+    yield bytes;
+    offset = end;
+  }
+}
+
+/** The disk or the process has no room for the file. A name that is taken counts as no room, too. */
+const NO_ROOM = ['ENOSPC', 'EDQUOT', 'EFBIG', 'EMFILE', 'ENFILE', 'EEXIST'];
+
+async function writeDerivedText(
+  request: Extract<FileWorkerRequest, { kind: 'write-derived-text' }>
+): Promise<void> {
+  const digest = createHash('sha256');
+  let written = 0;
+  try {
+    await makePrivateTreeDirectory(request.directory);
+    await writePrivateTreeFile({
+      path: join(request.directory, request.name),
+      source: Readable.from(derivedTextParts(request.text), { objectMode: true, highWaterMark: 1 }),
+      signal: new AbortController().signal,
+      cancellationMessage: 'The write of a derived text was stopped.',
+      onChunk: (bytes) => {
+        if (Date.now() > request.deadlineAt)
+          throw new WorkerTaskError('storage_capacity_unavailable', 'The write took too long.');
+        digest.update(bytes);
+      },
+      onWritten: (count) => {
+        written += count;
+      },
+      validate: () => {
+        if (written !== request.byteLength || digest.digest('hex') !== request.contentDigest)
+          throw new WorkerTaskError('conflict', 'The text is not the one that was named.');
+      },
+    });
+  } catch (error) {
+    if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? ''))
+      throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.');
+    throw error;
+  }
+}
+
 async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Promise<Buffer> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
@@ -5408,6 +5464,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'measure-derived-tree':
+      if (request.ensure) await makePrivateTreeDirectory(request.root);
       return {
         byteLength: await measureDerivedTreeBytes(
           request.root,
@@ -5415,6 +5472,14 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           DerivedTreeError
         ),
       };
+
+    case 'write-derived-text':
+      await writeDerivedText(request);
+      return { ok: true };
+
+    case 'remove-derived-tree':
+      await removePrivateTree(request.path);
+      return { ok: true };
 
     case 'measure-files': {
       const measurements: Array<{ readonly byteLength: number; readonly contentDigest: string }> =

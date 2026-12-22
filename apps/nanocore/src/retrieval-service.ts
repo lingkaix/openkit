@@ -1,25 +1,24 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { access } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
-import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   readOperatorCauseField,
   registerOperatorCauseProjector,
 } from '@openkit/protocol/operator-cause-log';
-import {
-  makePrivateTreeDirectory,
-  removePrivateTree,
-  writePrivateTreeFile,
-} from '@openkit/storage';
 import { z } from 'zod';
 import type {
   FileDigestWindowScanInput,
   FileDigestWindowScanResult,
 } from './storage/artifacts/worker-credential-scan.js';
-import { fileWorkerMeasureDerivedTree } from './storage/file-worker-client.js';
+import {
+  FileWorkerError,
+  fileWorkerMeasureDerivedTree,
+  fileWorkerRemoveDerivedTree,
+  fileWorkerWriteDerivedText,
+} from './storage/file-worker-client.js';
 
 /** The version-1 local service's admitted source, never a permission record. */
 export interface RetrievalDocument {
@@ -175,7 +174,6 @@ const INLINE_DOCUMENT_BYTES = 64 * 1024;
 const INLINE_REQUEST_BYTES = 1024 * 1024;
 const TRANSPORT_DOCUMENT_BYTES = 16 * 1024 * 1024;
 const TRANSPORT_REQUEST_BYTES = 64 * 1024 * 1024;
-const TRANSPORT_BUFFER_BYTES = 16 * 1024;
 
 /** Supervises one ownership-homed stdio service; never retries an uncertain operation. */
 export class RetrievalService {
@@ -307,7 +305,7 @@ export class RetrievalService {
       });
     }
     await this.tail.catch(() => undefined);
-    if (this.transportRoot) await removePrivateTree(this.transportRoot);
+    if (this.transportRoot) await fileWorkerRemoveDerivedTree(this.transportRoot);
   }
 
   /** Validates the child boundary without reflecting untrusted protocol bytes in errors. */
@@ -327,7 +325,6 @@ export class RetrievalService {
         signal?.throwIfAborted();
         if (this.closed) throw new RetrievalServiceError('unavailable');
         if (operation.op === 'publish') {
-          await makePrivateTreeDirectory(this.options.storeRoot);
           const used = await this.usedBytes(signal);
           if (used + GENERATION_BYTES > (this.options.storeLimitBytes ?? DEFAULT_STORE_BYTES))
             throw new RetrievalServiceError('resource-limited');
@@ -363,14 +360,15 @@ export class RetrievalService {
     return run;
   }
 
-  /** Counts the derived files of this store off the main thread. */
+  /** Counts the derived files of this store, which it creates when it is new. */
   private usedBytes(signal?: AbortSignal): Promise<number> {
-    return fileWorkerMeasureDerivedTree(this.options.storeRoot, DEFAULT_STORE_BYTES, signal).catch(
-      (error: unknown) => {
-        signal?.throwIfAborted();
-        throw new RetrievalServiceError('unavailable', false, { cause: error });
-      }
-    );
+    return fileWorkerMeasureDerivedTree(
+      { root: this.options.storeRoot, ensure: true, stopAfterBytes: DEFAULT_STORE_BYTES },
+      signal
+    ).catch((error: unknown) => {
+      signal?.throwIfAborted();
+      throw new RetrievalServiceError('unavailable', false, { cause: error });
+    });
   }
 
   /** Borrows bounded private files for large decoded text; canonical identities and caller views stay unchanged. */
@@ -397,7 +395,7 @@ export class RetrievalService {
     let transportRemaining = TRANSPORT_REQUEST_BYTES;
     let capacityChecked = false;
     let metadataBytes = 1024;
-    const files: string[] = [];
+    const files = new Set<string>();
     const streamed: RetrievalScope[] = [];
     let primaryFailure: unknown;
     let acknowledged = false;
@@ -429,7 +427,6 @@ export class RetrievalService {
               selected.content = { kind: 'resource-limited' };
             } else {
               if (!capacityChecked) {
-                await makePrivateTreeDirectory(this.options.storeRoot);
                 const used = await this.usedBytes(signal);
                 const reserve = operation.op === 'publish' ? GENERATION_BYTES : 0;
                 transportRemaining = Math.min(
@@ -452,7 +449,6 @@ export class RetrievalService {
                 this.options.storeRoot,
                 `.inline-transport-${randomUUID()}`
               );
-              await makePrivateTreeDirectory(this.transportRoot);
               // Stable within this service, including single-scope publish and multi-scope search.
               const name = sha256CanonicalJson([
                 view.scope,
@@ -461,54 +457,31 @@ export class RetrievalService {
                 selected.digest,
               ]);
               const path = join(this.transportRoot, name);
-              const chunks = function* () {
-                for (let offset = 0; offset < text.length; ) {
-                  let end = Math.min(text.length, offset + TRANSPORT_BUFFER_BYTES / 4);
-                  const last = text.charCodeAt(end - 1);
-                  if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
-                  const part = text.slice(offset, end);
-                  const bytes = Buffer.from(part);
-                  if (bytes.toString('utf8') !== part)
-                    throw new RetrievalServiceError('invalid-request');
-                  yield bytes;
-                  offset = end;
-                }
-              };
-              files.push(path);
+              files.add(path);
               try {
-                const digest = createHash('sha256');
-                let written = 0;
-                await writePrivateTreeFile({
-                  path,
-                  source: Readable.from(chunks(), { objectMode: true, highWaterMark: 1 }),
-                  signal: signal ?? new AbortController().signal,
-                  cancellationMessage: 'Retrieval text transport cancelled.',
-                  onChunk: (bytes) => {
-                    if (this.closed) throw new RetrievalServiceError('unavailable');
-                    if (Date.now() > deadline || bytes.length > TRANSPORT_BUFFER_BYTES)
-                      throw new RetrievalServiceError('resource-limited');
-                    digest.update(bytes);
+                await fileWorkerWriteDerivedText(
+                  {
+                    directory: this.transportRoot,
+                    name,
+                    text,
+                    byteLength: selected.size,
+                    contentDigest: selected.digest,
+                    deadlineAt: deadline,
                   },
-                  onWritten: (count) => {
-                    written += count;
-                  },
-                  validate: () => {
-                    if (written !== selected.size || digest.digest('hex') !== selected.digest)
-                      throw new RetrievalServiceError('conflict');
-                  },
-                });
+                  signal
+                );
                 selected.content = { kind: 'text', path: relative(this.options.sourcesRoot, path) };
               } catch (error) {
-                const code =
-                  error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
-                if (code === 'EEXIST') files.pop();
-                if (
-                  (error instanceof RetrievalServiceError && error.code === 'resource-limited') ||
-                  ['ENOSPC', 'EDQUOT', 'EFBIG', 'EMFILE', 'ENFILE', 'EEXIST'].includes(code)
-                )
+                const code = error instanceof FileWorkerError ? error.code : null;
+                if (code === 'storage_capacity_unavailable')
                   selected.content = { kind: 'resource-limited' };
+                else if (code === 'conflict')
+                  throw new RetrievalServiceError('conflict', false, { cause: error });
+                else if (code === 'invalid_request')
+                  throw new RetrievalServiceError('invalid-request', false, { cause: error });
                 else throw error;
               }
+              if (this.closed) throw new RetrievalServiceError('unavailable');
             }
           }
           documents.push(selected);
@@ -533,7 +506,7 @@ export class RetrievalService {
           : new RetrievalServiceError('io');
     }
     try {
-      for (const path of files) await removePrivateTree(path);
+      for (const path of files) await fileWorkerRemoveDerivedTree(path);
     } catch {
       // A cleanup failure cannot hide the original publication ambiguity or undo an acknowledgement.
       primaryFailure ??= new RetrievalServiceError(

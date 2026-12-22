@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -21,14 +21,14 @@ import { parseOkfDocument } from './okf.js';
 
 /* What one retrieval promises about its answer and its record, with the real Retrieval Kernel. */
 
-const roots: string[] = [];
+const fixtures: StorageFixture[] = [];
 let fixture: StorageFixture;
 let userId: string;
 
 beforeEach(() => {
   userId = allocateEntityId('usr');
   fixture = createStorageFixture([userId]);
-  roots.push(fixture.dataRoot);
+  fixtures.push(fixture);
   mkdirSync(workspaceRoot(), { recursive: true });
 });
 
@@ -36,19 +36,19 @@ afterAll(async () => {
   await closeRetrievalServices();
   await shutdownAllCoreStorageClients();
   await shutdownFileWorker();
-  for (const root of roots) rmSync(root, { recursive: true, force: true });
+  for (const used of fixtures) await used.close();
 });
 
 const workspaceRoot = () => join(fixture.dataRoot, 'workspaces', fixture.workspaceId);
 
 /** A notebook of open pages that all say the same. */
-function notebookOf(count: number): NotebookPages {
+function notebookOf(count: number, text = 'The ferry leaves at nine.'): NotebookPages {
   const { workspaceId } = fixture;
   const knowledgeBaseId = allocateEntityId('kb');
   const pages = new Map<string, NotebookPage>();
   for (let index = 0; index < count; index++) {
     const id = `page-${index}`;
-    const content = page(`Page ${index}`, 'The ferry leaves at nine.', {
+    const content = page(`Page ${index}`, text, {
       kind: 'workspace',
       workspaceId,
     });
@@ -141,6 +141,16 @@ it('keeps the digest of the request as retained records have it, and never chang
     writeRetrievalTrace(fixture.dataRoot, { ...trace, createdAt: new Date(0).toISOString() })
   ).rejects.toMatchObject({ code: 'conflict' });
   expect(readFileSync(path, 'utf8')).toBe(stored);
+});
+
+it('finds a page that is too long for one message to the Kernel, and leaves no copy of it', async () => {
+  const long = `${'Überfahrt 🚢 im Winter.\n'.repeat(3000)}The ferry leaves at nine.`;
+  const found = await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(2, long));
+  expect(found.selected).toHaveLength(2);
+  const left = readdirSync(indexes(), { recursive: true, encoding: 'utf8' });
+  expect(left.filter((path) => /[a-f0-9]{64}$/.test(path) && path.includes('transport'))).toEqual(
+    []
+  );
 });
 
 it('writes no index while the Workspace is frozen', async () => {
