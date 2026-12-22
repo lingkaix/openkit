@@ -242,6 +242,30 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Staged work input conflicts with an existing record.',
   },
+  worker_checkpoint_not_found: {
+    status: 404,
+    message: 'Worker checkpoint not found.',
+  },
+  worker_checkpoint_conflict: {
+    status: 409,
+    message: 'Worker checkpoint conflicts with its terminal state.',
+  },
+  execution_attempt_not_found: {
+    status: 404,
+    message: 'Execution attempt not found.',
+  },
+  execution_attempt_refused: {
+    status: 409,
+    message: 'Execution attempt transition refused.',
+  },
+  execution_attempt_placement_held: {
+    status: 409,
+    message: 'Execution placement has an unresolved writer.',
+  },
+  task_steer_conflict: {
+    status: 409,
+    message: 'Task steer instruction conflicts with an earlier request.',
+  },
 
   // Vault
   vault_reference_not_found: {

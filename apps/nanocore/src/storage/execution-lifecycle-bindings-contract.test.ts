@@ -5,10 +5,22 @@ import { fileURLToPath } from 'node:url';
 import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { listWorkspaceAuditEvents } from '../audit-events.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { createExecutionModule } from '../composition/execution.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
 import { readFrozenSchedulerInputOffMain } from '../runtime/scheduler-dispatch-frozen-input.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
+import {
+  clearWorkerCheckpointOffMain,
+  findWorkerCheckpointByTurnOffMain,
+  getWorkerCheckpointOffMain,
+  listExportableWorkerCheckpointsOffMain,
+  listThreadWorkerCheckpointsOffMain,
+  updateWorkerCheckpoint,
+  upsertWorkerCheckpoint,
+} from '../runtime/worker-checkpoints.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
@@ -24,6 +36,7 @@ import {
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
+import { CORE_CALLER } from './storage-caller.js';
 import {
   getWorkerBackendSessionByPackageOffMain,
   listWorkerBackendSessionsOffMain,
@@ -1253,6 +1266,123 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expect(sbxCount.count).toBe(0);
     } finally {
       nh.close();
+    }
+  });
+
+  it('persists, updates, audits terminal transitions, enforces terminal immutability, clears, and reads worker checkpoints off-Main', async () => {
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([memberId]);
+    roots.push(fixture.dataRoot);
+    try {
+      const threadId = allocateEntityId('th');
+      const turnId = allocateEntityId('tu');
+      const launchId = allocateEntityId('launch');
+      const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
+
+      const created = await upsertWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        requestId: 'req_ckpt_1',
+        requestInputHash: 'h'.repeat(64),
+        stage: 'preparing',
+        iteration: 0,
+        now: () => '2026-12-22T02:00:00.000Z',
+      });
+      expect(created.stage).toBe('preparing');
+      expect(created.replayInstruction).toBe(false);
+
+      expect(
+        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
+      ).toEqual(created);
+      expect(
+        await findWorkerCheckpointByTurnOffMain(fixture.dataRoot, fixture.workspaceId, turnId)
+      ).toEqual(created);
+      expect(
+        await listThreadWorkerCheckpointsOffMain(fixture.dataRoot, fixture.workspaceId, threadId)
+      ).toEqual([created]);
+      expect(
+        await listExportableWorkerCheckpointsOffMain(fixture.dataRoot, fixture.workspaceId)
+      ).toEqual([created]);
+
+      // Execution composition recoveryCheckpoint reader resolves off-Main and refuses absent turns with 404.
+      const execModule = createExecutionModule({
+        dataRoot: fixture.dataRoot,
+      } as unknown as CoreServices);
+      expect(await execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, turnId)).toEqual({
+        workspaceId: fixture.workspaceId,
+        threadId,
+      });
+      await expect(
+        execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, allocateEntityId('tu'))
+      ).rejects.toMatchObject({ code: 'not_found', status: 404 });
+
+      // Transition to terminal appends worker.checkpoint.terminal audit once and freezes terminal state.
+      const completed = await updateWorkerCheckpoint(scope, {
+        authorityActor: { kind: 'user', id: memberId },
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        stage: 'completed',
+        iteration: 1,
+        stopReason: 'completed',
+        workerSessionId: launchId,
+        now: () => '2026-12-22T02:01:00.000Z',
+      });
+      expect(completed.stage).toBe('completed');
+      expect(completed.stopReason).toBe('completed');
+      expect(completed.workerSessionId).toBe(launchId);
+
+      // Identical terminal update is idempotent; contradictory update is refused with 409.
+      const replayed = await updateWorkerCheckpoint(scope, {
+        authorityActor: { kind: 'user', id: memberId },
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId,
+        stage: 'completed',
+        iteration: 1,
+        stopReason: 'completed',
+        workerSessionId: launchId,
+        now: () => '2026-12-22T02:02:00.000Z',
+      });
+      expect(replayed).toEqual(completed);
+
+      await expect(
+        updateWorkerCheckpoint(scope, {
+          authorityActor: { kind: 'user', id: memberId },
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          stage: 'failed',
+          stopReason: 'error',
+          now: () => '2026-12-22T02:03:00.000Z',
+        })
+      ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
+
+      const audits = await listWorkspaceAuditEvents(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        CORE_CALLER
+      );
+      const terminalAudits = audits.filter((e) => e.action === 'worker.checkpoint.terminal');
+      expect(terminalAudits).toHaveLength(1);
+      expect(terminalAudits[0]).toMatchObject({
+        turnId,
+        threadId,
+        outcome: 'succeeded',
+      });
+
+      expect(
+        await clearWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
+      ).toBe(true);
+      expect(
+        await clearWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
+      ).toBe(false);
+      expect(
+        await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
+      ).toBeNull();
+    } finally {
+      await fixture.close();
     }
   });
 });

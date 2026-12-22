@@ -1763,6 +1763,7 @@
         "apps/nanocore/src/storage/automation-storage-ops.ts",
         "apps/nanocore/src/storage/scheduler-storage-ops.ts",
         "apps/nanocore/src/storage/worker-backend-session-storage-ops.ts",
+        "apps/nanocore/src/storage/worker-checkpoint-storage-ops.ts",
         "apps/nanocore/src/storage/worker-storage-binding-storage-ops.ts",
         "apps/nanocore/src/storage/workspace-work-inputs-storage-ops.ts",
         "apps/nanocore/src/storage/control-store-admission-codecs.ts",
