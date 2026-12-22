@@ -1,0 +1,294 @@
+import type { Item, Thread } from '@openkit/protocol';
+import type { ContentOwner } from '../storage/content-body.js';
+import {
+  defineOwnerStorageOperations,
+  type StorageAuthorityDecision,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageReadTx,
+} from '../storage/core-write-operation-table.js';
+import { StoredWorkOwnerV1Schema } from '../storage/retained-work-metadata-v1.js';
+import {
+  authorizeServerCaller,
+  authorizeWorkspaceCaller,
+  mayReadThreadRecord,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
+import {
+  type HistoryEntry,
+  type ItemPage,
+  listThreadRows,
+  listTurnEvents,
+  listTurnItems,
+  listTurnRows,
+  type RetainedTurnEvent,
+  readActiveTurnRow,
+  readItemEntry,
+  readThreadRow,
+  readTurnEventHead,
+  readTurnRow,
+  type TurnMetadata,
+  type TurnRow,
+} from './history-records.js';
+
+/** Whose History an operation addresses, and on whose authority it runs. */
+export interface HistoryRequest {
+  readonly owner: ContentOwner;
+  readonly caller: StorageCaller;
+}
+
+/** Threads or Turns on one metadata page. */
+const METADATA_PAGE_ROWS = 128;
+
+function refuseInvalid(check: string): never {
+  throw new StorageOperationRefusalError('invalid_request', {
+    owner: 'History',
+    check,
+    stage: 'validate',
+  });
+}
+
+/** Validates the owner and caller that every History operation carries. */
+export function parseHistoryRequest(payload: unknown): HistoryRequest {
+  const request = payload as { owner?: unknown; caller?: unknown } | null;
+  const owner = StoredWorkOwnerV1Schema.safeParse(request?.owner);
+  if (!owner.success) refuseInvalid('owner');
+  return { owner: owner.data, caller: parseStorageCaller(request?.caller) };
+}
+
+function requireText(payload: unknown, field: string): string {
+  const value = (payload as Record<string, unknown>)[field];
+  return typeof value === 'string' && value.length > 0 ? value : refuseInvalid(field);
+}
+
+function requirePosition(payload: unknown, field: string): number {
+  const value = (payload as Record<string, unknown>)[field];
+  return Number.isSafeInteger(value) && (value as number) >= 0
+    ? (value as number)
+    : refuseInvalid(field);
+}
+
+/** Database that holds one owner's History. */
+export function historyDbKey(owner: ContentOwner): string {
+  return owner.kind === 'workspace' ? `workspace:${owner.workspaceId}` : 'core';
+}
+
+/** Admits a current member, a deployment administrator, or Core to one owner's History. */
+export function authorizeHistoryCaller(
+  ctx: StorageReadContext,
+  request: HistoryRequest
+): StorageAuthorityDecision<StorageCaller> {
+  return request.owner.kind === 'workspace'
+    ? authorizeWorkspaceCaller(ctx, request.owner.workspaceId, request.caller)
+    : authorizeServerCaller(request.caller);
+}
+
+/** A record that the caller may not see is reported like one that does not exist. */
+function readVisibleThread(
+  tx: StorageReadTx,
+  request: HistoryRequest,
+  threadId: string
+): Thread | null {
+  const row = readThreadRow(tx, request.owner, threadId);
+  return row && mayReadThreadRecord(row.thread, request.caller) ? row.thread : null;
+}
+
+function readVisibleTurn(
+  tx: StorageReadTx,
+  request: HistoryRequest,
+  turnId: string
+): TurnRow | null {
+  const row = readTurnRow(tx, request.owner, turnId);
+  return row && readVisibleThread(tx, request, row.turn.threadId) ? row : null;
+}
+
+const shared = {
+  kind: 'read' as const,
+  families: ['workspace', 'core'] as const,
+  bindSubject: (request: HistoryRequest) => historyDbKey(request.owner),
+  authorize: authorizeHistoryCaller,
+};
+
+/** One Turn with its first page of Items. */
+export interface TurnRead {
+  readonly turn: TurnMetadata;
+  readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
+  readonly page: ItemPage;
+}
+
+/** One page of Threads or Turns. */
+export interface MetadataPage<T, TNext> {
+  readonly rows: readonly T[];
+  readonly next: TNext | null;
+}
+
+/** History reads. Each one authorizes its caller and applies Thread visibility in its own transaction. */
+export const historyReadOperations = defineOwnerStorageOperations('History', {
+  threadGet: {
+    ...shared,
+    op: 'history.thread.get',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      threadId: requireText(payload, 'threadId'),
+    }),
+    validateOutput: (value: unknown) => value as Thread | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly threadId: string }
+    ): Thread | null => readVisibleThread(ctx.tx, input, input.threadId),
+  },
+  threadList: {
+    ...shared,
+    op: 'history.thread.list',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      after: String((payload as { after?: unknown }).after ?? ''),
+    }),
+    validateOutput: (value: unknown) => value as MetadataPage<Thread, string>,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly after: string }
+    ): MetadataPage<Thread, string> => {
+      const rows = listThreadRows(ctx.tx, input.owner, input.after, METADATA_PAGE_ROWS);
+      return {
+        rows: rows
+          .map((row) => row.thread)
+          .filter((thread) => mayReadThreadRecord(thread, input.caller)),
+        next: rows.length === METADATA_PAGE_ROWS ? rows.at(-1)!.thread.id : null,
+      };
+    },
+  },
+  turnGet: {
+    ...shared,
+    op: 'history.turn.get',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      turnId: requireText(payload, 'turnId'),
+      withItems: (payload as { withItems?: unknown }).withItems === true,
+    }),
+    validateOutput: (value: unknown) => value as TurnRead | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly turnId: string; readonly withItems: boolean }
+    ): TurnRead | null => {
+      const row = readVisibleTurn(ctx.tx, input, input.turnId);
+      if (!row) return null;
+      return {
+        turn: row.turn,
+        captureCoverage: row.stored.captureCoverage ?? null,
+        page: input.withItems
+          ? listTurnItems(ctx.tx, input.owner, input.turnId, 0)
+          : { items: [], next: null },
+      };
+    },
+  },
+  activeTurn: {
+    ...shared,
+    op: 'history.turn.active',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      threadId: requireText(payload, 'threadId'),
+    }),
+    validateOutput: (value: unknown) => value as TurnMetadata | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly threadId: string }
+    ): TurnMetadata | null =>
+      readVisibleThread(ctx.tx, input, input.threadId)
+        ? (readActiveTurnRow(ctx.tx, input.owner, input.threadId)?.turn ?? null)
+        : null,
+  },
+  turnList: {
+    ...shared,
+    op: 'history.turn.list',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      threadId: requireText(payload, 'threadId'),
+      after: requirePosition(payload, 'after'),
+    }),
+    validateOutput: (value: unknown) => value as MetadataPage<TurnMetadata, number> | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly threadId: string; readonly after: number }
+    ): MetadataPage<TurnMetadata, number> | null => {
+      if (!readVisibleThread(ctx.tx, input, input.threadId)) return null;
+      const rows = listTurnRows(
+        ctx.tx,
+        input.owner,
+        input.threadId,
+        input.after,
+        METADATA_PAGE_ROWS
+      );
+      return {
+        rows: rows.map((row) => row.turn),
+        next: rows.length === METADATA_PAGE_ROWS ? rows.at(-1)!.admissionOrder : null,
+      };
+    },
+  },
+  itemList: {
+    ...shared,
+    op: 'history.item.list',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      turnId: requireText(payload, 'turnId'),
+      after: requirePosition(payload, 'after'),
+    }),
+    validateOutput: (value: unknown) => value as ItemPage | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly turnId: string; readonly after: number }
+    ): ItemPage | null =>
+      readVisibleTurn(ctx.tx, input, input.turnId)
+        ? listTurnItems(ctx.tx, input.owner, input.turnId, input.after)
+        : null,
+  },
+  itemGet: {
+    ...shared,
+    op: 'history.item.get',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      itemId: requireText(payload, 'itemId'),
+    }),
+    validateOutput: (value: unknown) => value as HistoryEntry<Item> | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly itemId: string }
+    ): HistoryEntry<Item> | null => {
+      const found = readItemEntry(ctx.tx, input.owner, input.itemId);
+      return found && readVisibleTurn(ctx.tx, input, found.turnId) ? found.entry : null;
+    },
+  },
+  eventList: {
+    ...shared,
+    op: 'history.event.list',
+    validateInput: (payload: unknown) => {
+      const last = (payload as { last?: unknown }).last;
+      return {
+        ...parseHistoryRequest(payload),
+        turnId: requireText(payload, 'turnId'),
+        after: requirePosition(payload, 'after'),
+        last: last === undefined || last === null ? null : requirePosition(payload, 'last'),
+      };
+    },
+    validateOutput: (value: unknown) => value as ReturnType<typeof listTurnEvents> | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & {
+        readonly turnId: string;
+        readonly after: number;
+        readonly last: number | null;
+      }
+    ): ReturnType<typeof listTurnEvents> | null => {
+      if (!readVisibleTurn(ctx.tx, input, input.turnId)) return null;
+      const after =
+        input.last === null
+          ? input.after
+          : Math.max(input.after, readTurnEventHead(ctx.tx, input.turnId) - input.last);
+      return listTurnEvents(ctx.tx, input.owner, input.turnId, after);
+    },
+  },
+});
+
+/** Event entries as the read operation returns them. */
+export type TurnEventEntry = HistoryEntry<RetainedTurnEvent>;

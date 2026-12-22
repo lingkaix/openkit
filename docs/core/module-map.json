@@ -90,6 +90,7 @@
         "apps/nanocore/src/runtime/workspace-sync-operations.ts",
         "apps/nanocore/src/runtime/workspace-sync-outcomes-v1.ts",
         "apps/nanocore/src/runtime/workspace-sync-records.ts",
+        "apps/nanocore/src/storage-operations/files.ts",
         "apps/nanocore/src/storage/artifacts/artifact-folder-cache.ts",
         "apps/nanocore/src/storage/artifacts/file-admission.ts",
         "apps/nanocore/src/storage/artifacts/file-payload.ts",
@@ -99,6 +100,7 @@
         "apps/nanocore/src/storage/artifacts/zip-snapshot.ts",
         "apps/nanocore/src/storage/canonical-publication-error.ts",
         "apps/nanocore/src/storage/configured-file-admission.ts",
+        "apps/nanocore/src/storage/content-body.ts",
         "apps/nanocore/src/storage/immutable-content-publish.ts",
         "apps/nanocore/src/storage/immutable-content-read.ts",
         "apps/nanocore/src/storage/immutable-content.ts",
@@ -135,8 +137,7 @@
         "apps/nanocore/src/storage/workspace-stage-review-native.ts",
         "apps/nanocore/src/storage/workspace-stage-review-records.ts",
         "apps/nanocore/src/workspace-materials.ts",
-        "packages/storage/**",
-        "apps/nanocore/src/storage-operations/files.ts"
+        "packages/storage/**"
       ],
       "ports": [
         {
@@ -185,6 +186,20 @@
           "id": "P191",
           "path": "apps/nanocore/src/storage-operations/files.ts",
           "exports": ["filesStorageBundles"]
+        },
+        {
+          "id": "P209",
+          "path": "apps/nanocore/src/storage/content-body.ts",
+          "exports": [
+            "CONTENT_BODY_LIMITS",
+            "ContentBodySchema",
+            "ContentBody",
+            "ContentOwner",
+            "ContentMount",
+            "contentMount",
+            "inlineContentBody",
+            "readInlineContentBody"
+          ]
         }
       ]
     },
@@ -1101,6 +1116,7 @@
         "apps/nanocore/src/runtime/captured-pending-call.ts",
         "apps/nanocore/src/runtime/conversation-identity.ts",
         "apps/nanocore/src/runtime/feedback.ts",
+        "apps/nanocore/src/runtime/gate.ts",
         "apps/nanocore/src/runtime/goal-codecs.ts",
         "apps/nanocore/src/runtime/goal-coordinator.ts",
         "apps/nanocore/src/runtime/goal-error.ts",
@@ -1108,6 +1124,8 @@
         "apps/nanocore/src/runtime/goal-owner.ts",
         "apps/nanocore/src/runtime/goal-retained-v1.ts",
         "apps/nanocore/src/runtime/goal-task-policy-context.ts",
+        "apps/nanocore/src/runtime/history-operations.ts",
+        "apps/nanocore/src/runtime/history-records.ts",
         "apps/nanocore/src/runtime/pending-request-codecs.ts",
         "apps/nanocore/src/runtime/pending-request-disclosure.ts",
         "apps/nanocore/src/runtime/pending-request-error.ts",
@@ -1116,10 +1134,12 @@
         "apps/nanocore/src/runtime/runtime-evidence-v1.ts",
         "apps/nanocore/src/runtime/runtime-evidence.ts",
         "apps/nanocore/src/runtime/task-terminal-fact.ts",
+        "apps/nanocore/src/runtime/work-history.ts",
         "apps/nanocore/src/runtime/worker-transcript.ts",
         "apps/nanocore/src/security/**",
         "apps/nanocore/src/server-thread-operations.ts",
         "apps/nanocore/src/skill-candidate-artifact.ts",
+        "apps/nanocore/src/storage-operations/history.ts",
         "apps/nanocore/src/storage/artifacts/artifact-version-records.ts",
         "apps/nanocore/src/storage/control-store-pending-plan-worker.ts",
         "apps/nanocore/src/storage/control-store-pending-plan.ts",
@@ -1159,24 +1179,22 @@
         "apps/nanocore/src/storage/thread-dashboard-records.ts",
         "apps/nanocore/src/storage/thread-read-receipts.ts",
         "apps/nanocore/src/storage/thread-segmentation.ts",
+        "apps/nanocore/src/storage/work-lifecycle-native.ts",
         "apps/nanocore/src/storage/work-observation-codecs.ts",
         "apps/nanocore/src/storage/work-observations.ts",
+        "apps/nanocore/src/storage/work-turn-admission-read.ts",
+        "apps/nanocore/src/storage/work-turn-transition-native.ts",
+        "apps/nanocore/src/storage/workspace-agent-bootstrap.ts",
+        "apps/nanocore/src/storage/workspace-agent-native.ts",
+        "apps/nanocore/src/storage/workspace-agent-transitions.ts",
+        "apps/nanocore/src/storage/workspace-task-native.ts",
+        "apps/nanocore/src/storage/workspace-terminal-publication.ts",
         "apps/nanocore/src/thread-operation-implementations.ts",
         "apps/nanocore/src/thread-read-state.ts",
         "apps/nanocore/src/thread-timeline-attributes.ts",
         "apps/nanocore/src/thread-timeline-digest.ts",
         "apps/nanocore/src/thread-timeline.ts",
-        "apps/nanocore/src/turn-operation-implementations.ts",
-        "apps/nanocore/src/storage/work-lifecycle-native.ts",
-        "apps/nanocore/src/storage/work-turn-transition-native.ts",
-        "apps/nanocore/src/storage/workspace-agent-native.ts",
-        "apps/nanocore/src/storage/workspace-agent-transitions.ts",
-        "apps/nanocore/src/storage/workspace-agent-bootstrap.ts",
-        "apps/nanocore/src/storage/workspace-task-native.ts",
-        "apps/nanocore/src/storage/work-turn-admission-read.ts",
-        "apps/nanocore/src/storage/workspace-terminal-publication.ts",
-        "apps/nanocore/src/runtime/gate.ts",
-        "apps/nanocore/src/storage-operations/history.ts"
+        "apps/nanocore/src/turn-operation-implementations.ts"
       ],
       "ports": [
         {
@@ -1382,6 +1400,43 @@
           "id": "P194",
           "path": "apps/nanocore/src/storage-operations/history.ts",
           "exports": ["historyStorageBundles"]
+        },
+        {
+          "id": "P207",
+          "path": "apps/nanocore/src/runtime/work-history.ts",
+          "exports": [
+            "HistoryScope",
+            "workspaceHistory",
+            "serverHistory",
+            "historyTarget",
+            "getThread",
+            "listThreads",
+            "getTurn",
+            "getTurnMetadata",
+            "getTurnCaptureCoverage",
+            "getActiveTurn",
+            "listThreadTurnMetadata",
+            "listThreadTurns",
+            "listTurnItems",
+            "listThreadItems",
+            "getItem",
+            "getTurnEvents"
+          ]
+        },
+        {
+          "id": "P208",
+          "path": "apps/nanocore/src/runtime/history-records.ts",
+          "exports": [
+            "ThreadRow",
+            "TurnRow",
+            "TurnMetadata",
+            "readThreadRow",
+            "readTurnRow",
+            "readActiveTurnRow",
+            "readItemEntry",
+            "listTurnRows",
+            "listTurnItems"
+          ]
         }
       ]
     },

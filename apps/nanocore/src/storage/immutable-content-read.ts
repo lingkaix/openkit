@@ -5,15 +5,12 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import type {
-  ControlProductContentMount,
-  ControlProductOwner,
-} from './control-store-product-records.js';
+import type { ContentMount, ContentOwner } from './content-body.js';
 
 /** Reads exact immutable bytes through one trusted product mount and owner binding. */
 export function readImmutableContentBytes(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   content: { readonly reference: unknown; readonly byteLength: number },
   requiredByteCap: number
 ): Uint8Array {
@@ -57,8 +54,8 @@ export function readImmutableContentBytes(
 
 /** Reads exact immutable bytes off-loop with whole-file EOF, stat, named-identity, and incremental SHA-256 verification. */
 export async function readImmutableContentBytesAsync(
-  mount: ControlProductContentMount,
-  owner: ControlProductOwner,
+  mount: ContentMount,
+  owner: ContentOwner,
   content: { readonly reference: unknown; readonly byteLength: number },
   requiredByteCap: number,
   signal?: AbortSignal
