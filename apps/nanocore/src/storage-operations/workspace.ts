@@ -1670,7 +1670,14 @@ function createOwnershipTransferSpec<TOp extends string>(
 type ArchiveCommand = 'workspace.archive' | 'workspace.unarchive';
 type ArchiveCommit = z.output<typeof WorkspaceLifecycleArchiveCommitSchema>;
 type ArchiveInput = { caller: StorageCaller; commit: ArchiveCommit };
+const DeleteCut = z.strictObject({
+  generation: z.int().positive(),
+  revision: z.int().positive(),
+  recoveryBackupId: z.string().min(1),
+  closureId: z.string().min(1),
+});
 type ArchiveAttempt = {
+  cut?: z.output<typeof DeleteCut> | undefined;
   workspaceId: string;
   requestId: string;
   actorId: string;
@@ -2267,6 +2274,15 @@ function verifyChainedDelete(tx: StorageReadTx, attempt: ArchiveAttempt) {
       .safeParse(JSON.parse(stored.intent));
   if (!proof?.success || proof.data.fromRevision + 1 !== proof.data.toRevision)
     throw refusal('recovery_required', 'archive-delete-original', 'read');
+  const { cut } = attempt;
+  if (
+    cut &&
+    (proof.data.fromRevision !== cut.revision ||
+      proof.data.fromGeneration !== cut.generation ||
+      proof.data.closureId !== cut.closureId ||
+      proof.data.recoveryBackupId !== cut.recoveryBackupId)
+  )
+    throw refusal('recovery_required', 'archive-delete-cut-mismatch', 'read');
   const origin = archivedDeleteIntent(
     tx,
     workspaceId,
@@ -5451,6 +5467,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: WorkspaceIdSchema,
           requestId: RequestIdSchema,
           deleteAfter: z.boolean(),
+          cut: DeleteCut.optional(),
         })
         .parse(payload);
       return { ...input, caller: requireUserCaller(input.caller, 'archive-attempt') };
@@ -5470,6 +5487,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         workspaceId: string;
         requestId: string;
         deleteAfter: boolean;
+        cut?: z.output<typeof DeleteCut> | undefined;
       }
     ) => {
       const row = readRegistryRow(ctx.tx, input.workspaceId);

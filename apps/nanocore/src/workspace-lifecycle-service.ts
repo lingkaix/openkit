@@ -4,6 +4,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { type CoreStorageClient, getCoreStorageClient } from './storage/core-write-entry.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
@@ -627,29 +628,55 @@ async function deleteUnderGate(
           },
         });
       }
-      await client.write(
-        core,
-        chain
-          ? workspaceStorageOperations.ops.lifecycleArchiveDelete
-          : workspaceStorageOperations.ops.lifecycleDeleteCommit,
-        {
+      try {
+        await client.write(
+          core,
+          chain
+            ? workspaceStorageOperations.ops.lifecycleArchiveDelete
+            : workspaceStorageOperations.ops.lifecycleDeleteCommit,
+          {
+            caller: deleteCaller,
+            del: {
+              dataRoot,
+              workspaceId: input.workspaceId,
+              expectedRegistryRevision: input.expectedRegistryRevision,
+              requestId: input.requestId,
+              recoveryBackupId,
+              closureId,
+              evidence: {
+                kind: 'closed',
+                workspaceId: input.workspaceId,
+                registryRevision: input.expectedRegistryRevision,
+                generation: closedGeneration,
+              },
+            },
+          }
+        );
+      } catch (error) {
+        if (!chain || !(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown')
+          throw error;
+        // Ordered read-back under the same freeze. Never send W8 again or infer it from Deleted.
+        const result = await client.read(core, workspaceStorageOperations.ops.archiveAttemptRead, {
           caller: deleteCaller,
-          del: {
-            dataRoot,
-            workspaceId: input.workspaceId,
-            expectedRegistryRevision: input.expectedRegistryRevision,
-            requestId: input.requestId,
+          command: 'workspace.archive',
+          workspaceId: input.workspaceId,
+          requestId: input.requestId,
+          deleteAfter: true,
+          cut: {
+            generation: closedGeneration,
+            revision: input.expectedRegistryRevision,
             recoveryBackupId,
             closureId,
-            evidence: {
-              kind: 'closed',
-              workspaceId: input.workspaceId,
-              registryRevision: input.expectedRegistryRevision,
-              generation: closedGeneration,
-            },
           },
-        }
-      );
+        });
+        if (
+          !result.replayed ||
+          result.record.lifecycleState !== 'deleted' ||
+          result.record.registryRevision !== input.expectedRegistryRevision + 1 ||
+          result.record.activeDbGeneration !== null
+        )
+          throw error;
+      }
       refuseScope(dataRoot, {
         scope: 'workspace',
         id: input.workspaceId,

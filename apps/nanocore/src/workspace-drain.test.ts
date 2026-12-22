@@ -23,6 +23,7 @@ import {
   type WorkerStorageLayout,
 } from './runtime/worker-storage-binding-records.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
 import { openCoreDb } from './storage/db.js';
 import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
@@ -382,6 +383,40 @@ it('boot never adopts a sealed preparation interrupted before W8', async () => {
   expect(
     await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
   ).toMatchObject({ state: 'archived', deletionPending: true });
+});
+
+it('boot verifies a lost W8 answer and retires without another capture', async () => {
+  const requestId = await stageDeletion();
+  const client = getCoreStorageClient(dataRoot);
+  const write = client.write.bind(client);
+  let lost = 0;
+  const attempt = vi
+    .spyOn(client, 'write')
+    .mockImplementation(async (target, operation, input, options) => {
+      const reply = await write(target, operation, input, options);
+      if (operation === workspaceStorageOperations.ops.lifecycleArchiveDelete) {
+        lost++;
+        throw new ControlStoreWorkerError('unavailable', 'unknown');
+      }
+      return reply;
+    });
+  try {
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  } finally {
+    attempt.mockRestore();
+  }
+  expect(lost).toBe(1);
+  expect(await lifecycleState()).toBe('deleted');
+  expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(false);
+  expect(readdirSync(join(dataRoot, 'server', 'backups', 'workspaces', workspaceId))).toHaveLength(
+    1
+  );
+  expect(
+    readdirSync(join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId))
+  ).toHaveLength(1);
+  expect(
+    await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
+  ).toEqual({ workspaceId, state: 'deleted' });
 });
 
 it('a busy retired tree cannot break boot for healthy Workspaces', async () => {
