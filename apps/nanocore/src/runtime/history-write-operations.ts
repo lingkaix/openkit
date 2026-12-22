@@ -7,13 +7,10 @@ import {
   ReasoningEffortSchema,
   readRetainedV1,
   type Thread,
-  ThreadIdSchema,
   ThreadSchema,
-  TurnIdSchema,
   TurnSchema,
-  WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
@@ -25,6 +22,7 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import { matchesOccurrence, readRecurringOccurrence } from '../storage/recurring-records.js';
 import { StoredTaskSteerDispositionV1Schema } from '../storage/retained-work-items-v1.js';
 import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
 import { readSchedulerAdmissionByIdInTx } from '../storage/scheduler-storage-ops.js';
@@ -177,52 +175,11 @@ interface CreateAutomationTurnInput extends HistoryWriteRequest {
   readonly captureCoverage: z.infer<typeof StoredCaptureCoverageV1Schema>;
 }
 
-const CommittedAutomationOccurrenceSchema = z
-  .object({
-    id: z.string().min(1),
-    scheduleId: z.string().min(1),
-    workspaceId: WorkspaceIdSchema,
-    generation: z.number().int().positive(),
-    initiatedBy: z.string().min(1),
-    turnId: TurnIdSchema,
-    queueEntryId: z.string().min(1),
-    inputDigest: z.string().min(1),
-    source: z.discriminatedUnion('kind', [
-      z.object({ kind: z.literal('slot') }).passthrough(),
-      z.object({ kind: z.literal('event') }).passthrough(),
-    ]),
-    snapshot: z
-      .object({
-        threadId: ThreadIdSchema,
-        actor: z
-          .object({
-            kind: z.literal('automation'),
-            id: z.string().min(1),
-            responsibleUserId: z.string().min(1),
-          })
-          .strict(),
-        prompt: z.string().min(1),
-        agentId: z.string().min(1).optional(),
-        profileId: z.string().min(1).optional(),
-        modelId: z.string().min(1).optional(),
-      })
-      .passthrough(),
-    outcome: z
-      .object({
-        kind: z.enum(['accepted', 'refused']),
-      })
-      .passthrough()
-      .nullable(),
-  })
-  .passthrough();
-
-type CommittedAutomationOccurrence = z.infer<typeof CommittedAutomationOccurrenceSchema>;
-
 function readCommittedAutomationOccurrence(
   tx: StorageReadTx,
   workspaceId: string,
   queueEntryId: string
-): CommittedAutomationOccurrence | null {
+): ReturnType<typeof readRecurringOccurrence> | null {
   const row = tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
     `SELECT schema_version AS schemaVersion, record_json
      FROM recurring_occurrences
@@ -230,9 +187,7 @@ function readCommittedAutomationOccurrence(
     queueEntryId
   );
   if (!row) return null;
-  const parsedOcc = readRetainedV1(row, () =>
-    CommittedAutomationOccurrenceSchema.parse(JSON.parse(row.record_json))
-  );
+  const parsedOcc = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
   if (parsedOcc.workspaceId !== workspaceId || parsedOcc.queueEntryId !== queueEntryId) {
     return null;
   }
@@ -482,26 +437,18 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       if (
         !reservation ||
         (reservation.status !== 'queued' && reservation.status !== 'admitted') ||
+        !matchesOccurrence(occurrence, reservation) ||
         occurrence.generation !== input.generation ||
         occurrence.turnId !== input.turnId ||
         occurrence.snapshot.threadId !== input.threadId ||
+        (input.requestId !== null && input.requestId !== occurrence.requestId) ||
         !isDeepStrictEqual(occurrence.snapshot.actor, input.triggerActor) ||
-        occurrence.snapshot.actor.id !== occurrence.scheduleId ||
         occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
         (occurrence.snapshot.agentId !== undefined &&
           occurrence.snapshot.agentId !== input.agentId) ||
         (occurrence.snapshot.profileId ?? null) !== input.agentProfileId ||
-        reservation.queueEntryId !== occurrence.queueEntryId ||
-        reservation.turnId !== occurrence.turnId ||
-        reservation.threadId !== occurrence.snapshot.threadId ||
-        reservation.inputRef.digest !== occurrence.inputDigest ||
-        !isDeepStrictEqual(reservation.triggerActor, occurrence.snapshot.actor) ||
         reservation.requestedAgentId !== input.agentId ||
-        reservation.profileRef !== (occurrence.snapshot.profileId ?? null) ||
-        (occurrence.snapshot.modelId !== undefined &&
-          reservation.modelId !== occurrence.snapshot.modelId) ||
-        (reservation.reasoningEffort !== undefined &&
-          reservation.reasoningEffort !== input.reasoningEffort)
+        (reservation.reasoningEffort ?? undefined) !== input.reasoningEffort
       ) {
         refuseHistoryConflict('automation-occurrence-mismatch');
       }

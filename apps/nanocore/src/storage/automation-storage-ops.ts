@@ -962,12 +962,17 @@ function settleOutcomeInTx(
       stage: 'execute',
     });
   }
+  const reservation = readSchedulerAdmissionByIdInTx(
+    coreTx,
+    existing.queueEntryId,
+    payload.workspaceId
+  );
+  const turnRow = readTurnRow(
+    tx,
+    { kind: 'workspace', workspaceId: payload.workspaceId },
+    existing.turnId
+  );
   if (payload.outcome.kind === 'accepted') {
-    const reservation = readSchedulerAdmissionByIdInTx(
-      coreTx,
-      existing.queueEntryId,
-      payload.workspaceId
-    );
     if (
       !reservation ||
       (reservation.status !== 'queued' && reservation.status !== 'admitted') ||
@@ -979,11 +984,6 @@ function settleOutcomeInTx(
         stage: 'execute',
       });
     }
-    const turnRow = readTurnRow(
-      tx,
-      { kind: 'workspace', workspaceId: payload.workspaceId },
-      existing.turnId
-    );
     if (
       !turnRow ||
       turnRow.turn.id !== existing.turnId ||
@@ -998,6 +998,22 @@ function settleOutcomeInTx(
       throw new StorageOperationRefusalError('automation_conflict', {
         owner: 'Execution',
         check: 'outcome-turn-proof',
+        stage: 'execute',
+      });
+    }
+  } else {
+    // A refusal cannot supersede an already published Turn or an active/retriable Core queue reservation.
+    if (turnRow) {
+      throw new StorageOperationRefusalError('automation_conflict', {
+        owner: 'Execution',
+        check: 'outcome-refusal-turn-exists',
+        stage: 'execute',
+      });
+    }
+    if (reservation && reservation.status !== 'cancelled') {
+      throw new StorageOperationRefusalError('automation_conflict', {
+        owner: 'Execution',
+        check: 'outcome-refusal-reservation-active',
         stage: 'execute',
       });
     }

@@ -19,6 +19,7 @@ import {
   type UserStorageCaller,
   verifyAutomationQueueEntryForDispatch,
 } from '../lib/automation-store.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
   storageIdempotencyKey as exportedIdempotencyKey,
@@ -1690,5 +1691,212 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       requestId: cancelReqId,
       outcome: 'cancelled',
     });
+  });
+
+  it('review2-n2-4a4c85713 A1 & A2: History enforces full matchesOccurrence before Turn creation and settle refuses contradictions with published admissions', async () => {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, threadId, coreDb, memberAuth } = fixture;
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T02:00:00.000Z');
+    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+
+    const makeSlot = async (label: string, minuteOffset: number) => {
+      const sched = await store.createAutomation(memberAuth, {
+        workspaceId,
+        name: label,
+        threadId,
+        intervalSeconds: 300,
+        prompt: `Prompt for ${label}.`,
+      });
+      await store.updateAutomation(memberAuth, workspaceId, sched.id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: `2026-12-22T02:${String(minuteOffset).padStart(2, '0')}:00.000Z`,
+      });
+      const candidates = await store.collectScanCandidates(
+        `2026-12-22T02:${String(minuteOffset + 1).padStart(2, '0')}:00.000Z`
+      );
+      const occ = candidates.find((c) => c.scheduleId === sched.id);
+      expect(occ).toBeDefined();
+      return occ!;
+    };
+
+    const baseEnqueue = (occ: Awaited<ReturnType<typeof makeSlot>>) => ({
+      queueEntryId: occ.queueEntryId,
+      backendId: 'nanohost',
+      requestId: occ.requestId,
+      workspaceId,
+      threadId,
+      turnId: occ.turnId,
+      inputRef: {
+        owner: { kind: 'workspace' as const, workspaceId },
+        inputId: deriveEntityId('it', ['task-user', occ.turnId]),
+        digest: occ.inputDigest,
+      },
+      workerStorageChoice: { kind: 'fresh' as const, goalId: null, taskId: null },
+      requestedAgentId: 'agent-default',
+      profileRef: null,
+      modelId: null,
+      triggerActor: occ.snapshot.actor,
+      now: () => '2026-12-22T02:05:00.000Z',
+    });
+
+    // A1a: Schedule omitted modelId, enqueue specifies a concrete model -> createAutomationTurn MUST refuse and leave no Turn!
+    const occModel = await makeSlot('A1 model mismatch', 0);
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      { ...baseEnqueue(occModel), modelId: 'gpt-injected' },
+      CORE_CALLER
+    );
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: occModel.queueEntryId,
+        generation: occModel.generation,
+        turnId: occModel.turnId,
+        threadId: occModel.snapshot.threadId,
+        triggerActor: occModel.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: occModel.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(getTurnMetadata(historyScope, occModel.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+
+    // A1b: Enqueue uses a different requestId -> createAutomationTurn MUST refuse and leave no Turn!
+    const occReqId = await makeSlot('A1 requestId mismatch', 10);
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      { ...baseEnqueue(occReqId), requestId: '00000000-0000-7000-8000-000000009999' },
+      CORE_CALLER
+    );
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: occReqId.queueEntryId,
+        generation: occReqId.generation,
+        turnId: occReqId.turnId,
+        threadId: occReqId.snapshot.threadId,
+        triggerActor: occReqId.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: occReqId.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(getTurnMetadata(historyScope, occReqId.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+
+    // A1c: Enqueue uses a different canonical inputId -> createAutomationTurn MUST refuse and leave no Turn!
+    const occInputId = await makeSlot('A1 inputId mismatch', 20);
+    const badInputEnqueue = baseEnqueue(occInputId);
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      {
+        ...badInputEnqueue,
+        inputRef: { ...badInputEnqueue.inputRef, inputId: 'it_wrong_canonical_input' },
+      },
+      CORE_CALLER
+    );
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: occInputId.queueEntryId,
+        generation: occInputId.generation,
+        turnId: occInputId.turnId,
+        threadId: occInputId.snapshot.threadId,
+        triggerActor: occInputId.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: occInputId.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(getTurnMetadata(historyScope, occInputId.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+
+    // A2a: Exact reservation queued BEFORE Turn creation -> mistaken refusal MUST be refused while reservation is still queued!
+    const occQueuedOnly = await makeSlot('A2 active reservation refusal', 30);
+    await enqueueSchedulerAdmissionOffMain(dataRoot, baseEnqueue(occQueuedOnly), CORE_CALLER);
+    await expect(
+      store.settle(occQueuedOnly, {
+        kind: 'refused',
+        at: '2026-12-22T02:31:00.000Z',
+        reason: 'thread_busy',
+      })
+    ).rejects.toThrow(AutomationMutationError);
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: occQueuedOnly.queueEntryId }))?.outcome
+    ).toBeNull();
+    // After cancelling the pre-Turn reservation, settling refused SUCCEEDS (proving legitimate post-enqueue refusal).
+    await cancelSchedulerAdmissionOffMain(dataRoot, {
+      workspaceId,
+      queueEntryId: occQueuedOnly.queueEntryId,
+    });
+    const refusedAfterCancel = await store.settle(occQueuedOnly, {
+      kind: 'refused',
+      at: '2026-12-22T02:31:05.000Z',
+      reason: 'authority_denied',
+    });
+    expect(refusedAfterCancel.outcome).toEqual({
+      kind: 'refused',
+      at: '2026-12-22T02:31:05.000Z',
+      reason: 'authority_denied',
+    });
+
+    // A2b: Real pre-enqueue refusal (no reservation, no Turn) still SUCCEEDS.
+    const occPreEnqueue = await makeSlot('A2 pre-enqueue refusal', 35);
+    const preEnqueueRefused = await store.settle(occPreEnqueue, {
+      kind: 'refused',
+      at: '2026-12-22T02:36:00.000Z',
+      reason: 'thread_busy',
+    });
+    expect(preEnqueueRefused.outcome).toEqual({
+      kind: 'refused',
+      at: '2026-12-22T02:36:00.000Z',
+      reason: 'thread_busy',
+    });
+
+    // A1 control + A2c: Exact reservation + pending Turn -> mistaken thread_busy refusal MUST refuse and leave outcome null; accepted succeeds and dispatch returns true!
+    const occExact = await makeSlot('A1/A2 exact control', 40);
+    const exactEntry = await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      baseEnqueue(occExact),
+      CORE_CALLER
+    );
+    const createdTurn = await createAutomationTurn(historyScope, {
+      captureCoverage: { scope: 'server', value: 'on' },
+      queueEntryId: occExact.queueEntryId,
+      generation: occExact.generation,
+      turnId: occExact.turnId,
+      threadId: occExact.snapshot.threadId,
+      triggerActor: occExact.snapshot.actor,
+      agentId: 'agent-default',
+      agentProfileId: null,
+      requestId: occExact.requestId,
+    });
+    expect(createdTurn.status).toBe('pending');
+    // Mistaken refusal against published Turn + queued reservation MUST refuse!
+    await expect(
+      store.settle(occExact, {
+        kind: 'refused',
+        at: '2026-12-22T02:41:00.000Z',
+        reason: 'thread_busy',
+      })
+    ).rejects.toThrow(AutomationMutationError);
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: occExact.queueEntryId }))?.outcome
+    ).toBeNull();
+    // Exact accepted settlement succeeds and passes dispatch verifier.
+    const acceptedExact = await store.settle(occExact, {
+      kind: 'accepted',
+      at: '2026-12-22T02:41:05.000Z',
+    });
+    expect(acceptedExact.outcome?.kind).toBe('accepted');
+    expect((await verifyAutomationQueueEntryForDispatch(store, exactEntry))?.occurrence.id).toBe(
+      occExact.id
+    );
   });
 });

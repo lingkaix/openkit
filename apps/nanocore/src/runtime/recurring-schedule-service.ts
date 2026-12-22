@@ -301,11 +301,11 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
           turnError instanceof OperationError &&
           (turnError.code === WORKSPACE_ACCESS_DENIED.code || turnError.code === 'forbidden')
         ) {
-          // Proved authority refusal before Turn creation: release the Core queue reservation and settle refused.
+          // Proved authority refusal before Turn creation: release the Core queue reservation before settling refused.
           await cancelSchedulerAdmissionOffMain(db.dataRoot, {
             workspaceId,
             queueEntryId: r.queueEntryId,
-          }).catch(() => undefined);
+          });
           return schedules.settle(r, {
             kind: 'refused',
             at: now(),
