@@ -4,6 +4,7 @@ import type {
   SubmitConversationResponse,
 } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
+import type { AttentionSource } from '../attention.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { type AssistantTurns, assistantResultItem } from '../internal-agents/assistant-turn.js';
@@ -18,6 +19,7 @@ import type { TurnExecution } from '../runtime/turn-execution.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
+import { readConversationNavigation } from './navigation.js';
 import { listConversationTargets } from './targets.js';
 
 type Operations = FamilyImplementations<typeof CONVERSATION_OPERATION_DEFINITIONS>;
@@ -30,8 +32,9 @@ export function createConversationOperations(
   services: CoreServices,
   gateway: GatewayModule,
   turns: AssistantTurns,
-  execution: TurnExecution | undefined
-): Pick<Operations, 'conversation.targets' | 'conversation.submit'> {
+  execution: TurnExecution | undefined,
+  attention: AttentionSource
+): Pick<Operations, 'conversation.navigation' | 'conversation.targets' | 'conversation.submit'> {
   const { dataRoot, runtimeConfig } = services;
   const assistant = createAssistantReplies(services, gateway, turns);
 
@@ -51,6 +54,17 @@ export function createConversationOperations(
     });
 
   return {
+    'conversation.navigation': ({ workspaceId, limit, cursor }, context) =>
+      readConversationNavigation(
+        historyOf(workspaceId, context),
+        { limit, cursor },
+        {
+          attention: () => attention({ workspaceId, context }),
+          isWorker: (agentId) =>
+            runtimeConfig.current().agentManifests.some(({ id }) => id === agentId),
+        }
+      ),
+
     'conversation.targets': async ({ workspaceId, threadId }, context) =>
       targetsOf(
         workspaceId,

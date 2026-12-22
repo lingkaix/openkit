@@ -23,6 +23,11 @@ interface ReceiptItems extends ReceiptScope {
   readonly itemIds: readonly string[];
 }
 
+/** Messages of several Threads of one Workspace, each as its Thread and its Item. */
+interface MessagesOfThreads extends Omit<ReceiptScope, 'threadId'> {
+  readonly messages: readonly (readonly [threadId: string, itemId: string])[];
+}
+
 function refuseInvalid(): never {
   throw new StorageOperationRefusalError('invalid_request', {
     owner: 'History',
@@ -48,7 +53,7 @@ function parseReceiptItems(payload: unknown): ReceiptItems {
 /** Each person reads and changes only their own receipts; an administrator role adds nothing. */
 function ownReceipts(
   _ctx: StorageReadContext,
-  { caller }: ReceiptScope
+  { caller }: Pick<ReceiptScope, 'caller'>
 ): StorageAuthorityDecision<StorageCaller> {
   return caller.kind === 'user'
     ? { allowed: true, grant: caller }
@@ -95,6 +100,30 @@ export const threadReceiptOperations = defineOwnerStorageOperations('History', {
           `SELECT item_id AS id FROM thread_read_receipts WHERE workspace_id = ? AND thread_id = ?`,
           workspaceId,
           threadId
+        )
+        .map(({ id }) => id),
+  },
+  seenAcross: {
+    ...shared,
+    kind: 'read',
+    op: 'history.read-receipt.seen-across',
+    bindSubject: ({ caller }: MessagesOfThreads) =>
+      `user:${caller.kind === 'user' ? caller.userId : 'none'}`,
+    validateInput: (payload: unknown): MessagesOfThreads => {
+      const { workspaceId, caller, messages } = (payload ?? {}) as Partial<MessagesOfThreads>;
+      if (typeof workspaceId !== 'string' || !Array.isArray(messages)) refuseInvalid();
+      return { workspaceId, caller: parseStorageCaller(caller), messages };
+    },
+    validateOutput: (value: unknown) => value as string[],
+    handler: ({ tx }: StorageReadContext, { workspaceId, messages }: MessagesOfThreads): string[] =>
+      tx
+        .all<{ readonly id: string }>(
+          `SELECT receipt.item_id AS id FROM json_each(?) AS message
+           JOIN thread_read_receipts receipt ON receipt.workspace_id = ?
+             AND receipt.thread_id = json_extract(message.value, '$[0]')
+             AND receipt.item_id = json_extract(message.value, '$[1]')`,
+          JSON.stringify(messages),
+          workspaceId
         )
         .map(({ id }) => id),
   },
@@ -146,6 +175,22 @@ export function readAllSeenItemIds(
     userTarget(dataRoot, caller.userId),
     threadReceiptOperations.ops.seenInThread,
     { ...input, caller }
+  );
+}
+
+/** Tells which of these messages, in several Threads, this person has seen. */
+export async function readSeenAcross(
+  dataRoot: string,
+  caller: PersonCaller,
+  input: Omit<MessagesOfThreads, 'caller'>
+): Promise<ReadonlySet<string>> {
+  if (input.messages.length === 0) return new Set();
+  return new Set(
+    await getCoreStorageClient(dataRoot).read(
+      userTarget(dataRoot, caller.userId),
+      threadReceiptOperations.ops.seenAcross,
+      { ...input, caller }
+    )
   );
 }
 

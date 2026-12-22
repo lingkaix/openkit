@@ -28,13 +28,14 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   const gateway = createGatewayModule(services);
   const execution = createExecutionModule(services);
   const assistant = createAssistantModule(services, gateway);
+  const history = createHistoryModule(services);
   const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),
     createPolicyModule(services),
     gateway,
     createVaultModule(services, gateway),
-    createHistoryModule(services),
+    history,
     createAgentsModule(services),
     createGoalsModule(services),
     createFilesModule(services),
@@ -45,7 +46,13 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createChannelsModule(services),
     assistant,
     createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
-    createConversationsModule(services, gateway, assistant.turns, execution.turnExecution),
+    createConversationsModule(
+      services,
+      gateway,
+      assistant.turns,
+      execution.turnExecution,
+      history.attention
+    ),
   ];
   // Entry joins what the other owners offer, so it is the last one.
   return [

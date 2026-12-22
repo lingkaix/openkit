@@ -1,3 +1,4 @@
+import type { AttentionSource } from '../attention.js';
 import { createConversationOperations } from '../conversation/conversation-operations.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
@@ -9,10 +10,11 @@ export function createConversationsModule(
   services: CoreServices,
   gateway: GatewayModule,
   turns: AssistantTurns,
-  execution: TurnExecution | undefined
+  execution: TurnExecution | undefined,
+  attention: AttentionSource
 ): CoreModule {
   return {
     owner: 'Conversations',
-    operations: createConversationOperations(services, gateway, turns, execution),
+    operations: createConversationOperations(services, gateway, turns, execution, attention),
   };
 }

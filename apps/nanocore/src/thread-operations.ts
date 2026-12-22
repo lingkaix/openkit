@@ -197,7 +197,7 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
 }
 
 /** Actions that settle what an attention row asks. */
-const DECIDING_ACTIONS: ReadonlySet<HumanAttentionRow['actions'][number]['kind']> = new Set([
+export const DECIDING_ACTIONS: ReadonlySet<HumanAttentionRow['actions'][number]['kind']> = new Set([
   'grant_approval',
   'answer_question',
 ] as const);

@@ -3,6 +3,7 @@ import { artifactReviewStorageOperations } from '../artifact-review-storage-oper
 import { artifactStorageOperations } from '../artifact-storage-operations.js';
 import { presentationWrites } from '../generative-ui/presentations.js';
 import { approvedCommandOperations } from '../runtime/approved-commands.js';
+import { conversationActivityOperations } from '../runtime/conversation-activity.js';
 import { conversationTurnOperations } from '../runtime/conversation-turn-operations.js';
 import { evidenceBundleReadOperations } from '../runtime/evidence-bundle-reads.js';
 import { gateStorageOperations } from '../runtime/gate.js';
@@ -24,6 +25,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   agentOperations,
   artifactReviewStorageOperations,
   artifactStorageOperations,
+  conversationActivityOperations,
   conversationTurnOperations,
   evidenceBundleReadOperations,
   gateDeliveryOperations,
