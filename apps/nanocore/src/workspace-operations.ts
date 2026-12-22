@@ -61,6 +61,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { createWorkspaceRepositoryOperations } from './workspace/repository-supply.js';
 import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
@@ -403,7 +404,10 @@ export function createWorkspaceOperations(
     return offer;
   };
 
+  const repositorySupply = createWorkspaceRepositoryOperations({ dataRoot, runtimeConfig });
+
   return {
+    ...repositorySupply.operations,
     'workspace.create': async (input, context) => {
       try {
         const actor = publicOperationActor(context);
@@ -535,11 +539,13 @@ export function createWorkspaceOperations(
             artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
           },
         });
+        const repositoryView = repositorySupply.read(workspaceId, context);
         return WorkspaceReadResponseSchema.parse({
           ...workspaceRecord,
           ownerUserId: finalRelation.ownerUserId,
           membershipStatus: finalRelation.membershipStatus,
           accessCause: finalRelation.accessCause,
+          ...(repositoryView ? { repositorySupply: repositoryView } : {}),
         });
       } catch (error) {
         throwWorkspaceError(error);

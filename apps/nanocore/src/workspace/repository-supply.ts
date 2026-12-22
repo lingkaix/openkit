@@ -8,18 +8,23 @@ import {
   parseWorkspaceDataSourceCatalog,
   requireCredentialFreeHttpsGitLocator,
 } from '@openkit/config-schema';
+import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { applyEdits, modify } from 'jsonc-parser';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
+import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { parseJsoncObject } from '../config/jsonc.js';
-import { type RuntimeConfigSnapshot, resolveDefaultAgentId } from '../config/runtime-config.js';
 import {
-  type RuntimeConfigFileService,
+  type RuntimeConfigManager,
+  type RuntimeConfigSnapshot,
+  resolveDefaultAgentId,
+} from '../config/runtime-config.js';
+import {
+  RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import type { OperationInvocationDependencies } from '../operation-composition.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -30,7 +35,6 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { assertWorkspaceSourcePolicy } from '../runtime/workspace-source-admission.js';
 import { resolveRepositoryCommit } from './repository-ref.js';
 import {
   admitsWorkspaceRepositoryGitRead,
@@ -73,14 +77,59 @@ function readCatalog(files: RuntimeConfigFileService, id: string) {
   }
 }
 
+function hasUnprovedWorkspacePolicy(
+  policy: PolicyDocumentV1 | undefined,
+  workspaceId: string
+): boolean {
+  return (
+    policy?.statements.some((statement) => {
+      if (statement.state !== 'active') return false;
+      if (statement.scope.resources.length === 0) return true;
+      return statement.scope.resources.some((resource) => {
+        if (resource.kind !== 'container') return true;
+        const { owner, kind } = resource.container;
+        if (owner.kind === 'workspace' && owner.workspaceId !== workspaceId) return false;
+        if (owner.kind === 'workspace' && kind === 'thread') return true;
+        return true;
+      });
+    }) ?? false
+  );
+}
+
+function assertWorkspaceAttachmentSourcePolicy(
+  snapshot: RuntimeConfigSnapshot,
+  workspaceId: string
+): void {
+  const workspace = snapshot.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId);
+  if (
+    hasUnprovedWorkspacePolicy(snapshot.openKitConfig.policy?.mediation, workspaceId) ||
+    hasUnprovedWorkspacePolicy(workspace?.config.workspace.policy?.mediation, workspaceId)
+  ) {
+    throw new TurnStartValidationError(
+      'workspace_source_policy_blocked',
+      'Current workspace source Policy intersection cannot be proved.'
+    );
+  }
+}
+
 /** Performs repository configuration through the existing file, Audit and runtime snapshot owners. */
-export function createWorkspaceRepositoryOperations(dependencies: OperationInvocationDependencies) {
-  const services = dependencies.runtimeConfigOperations;
-  const coreDb = dependencies.coreDb;
+export function createWorkspaceRepositoryOperations(dependencies: {
+  readonly dataRoot: string;
+  readonly runtimeConfig: RuntimeConfigManager;
+}) {
+  const { dataRoot, runtimeConfig } = dependencies;
+  const filesForActor = (actor: Actor, workspaceId: string) =>
+    new RuntimeConfigFileService({
+      actor: { kind: 'user', id: actor.userId },
+      dataRoot,
+      userId: actor.userId,
+      workspaceIds: [workspaceId],
+      runtimeConfigManager: runtimeConfig,
+      readRuntimeConfigStatus: () => runtimeConfig.status(),
+    });
   const canConfigure = (context: AdmittedOperationContext, workspaceId: string) =>
-    coreDb &&
     isWorkspaceOperationAuthorized(
-      coreDb,
+      { dataRoot },
       publicOperationActor(context),
       workspaceId,
       configureAccess
@@ -88,7 +137,7 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
   const catalogId = (workspaceId: string) => `workspaces/${workspaceId}/data-sources.jsonc`;
   const activeSource = (workspaceId: string) =>
     workspaceRepositorySource(
-      services?.manager
+      runtimeConfig
         .current()
         .workspaceDataSourceCatalogs.find((entry) => entry.workspaceId === workspaceId)?.catalog
     );
@@ -97,10 +146,10 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
     workspaceId: string,
     context: AdmittedOperationContext
   ): RepositorySupplyView | undefined {
-    if (!services || !canConfigure(context, workspaceId)) return;
+    if (!canConfigure(context, workspaceId)) return;
     try {
       const { catalog, revision } = readCatalog(
-        services.filesForActor(publicOperationActor(context)),
+        filesForActor(publicOperationActor(context), workspaceId),
         catalogId(workspaceId)
       );
       if (!catalog?.sources.length) return { state: 'empty', revision };
@@ -124,13 +173,6 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
       { workspaceId, url, branch, expectedRevision },
       context
     ) => {
-      if (!services)
-        throw new OperationError(
-          'runtime_unavailable',
-          'Workspace configuration is unavailable.',
-          503
-        );
-
       const repository = publicWorkspaceRepositoryUrl(url);
       if (!repository || (branch !== undefined && !validBranch(branch)))
         throw new OperationError(
@@ -148,7 +190,7 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
           );
       };
       requireCurrentAuthority();
-      const files = services.filesForActor(publicOperationActor(context));
+      const files = filesForActor(publicOperationActor(context), workspaceId);
       const id = catalogId(workspaceId);
 
       try {
@@ -175,9 +217,9 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
 
         const requireAttachmentPolicy = () => {
           if (existing) return;
-          const snapshot = services.manager.current();
+          const snapshot = runtimeConfig.current();
           try {
-            assertWorkspaceSourcePolicy(snapshot, workspaceId);
+            assertWorkspaceAttachmentSourcePolicy(snapshot, workspaceId);
           } catch (error) {
             if (!(error instanceof TurnStartValidationError)) throw error;
             throw repositoryPolicyRefusal(error);
@@ -254,7 +296,7 @@ export function createWorkspaceRepositoryOperations(dependencies: OperationInvoc
         let active = false;
         try {
           await context.recheckAdmission?.();
-          await services.manager.publishWorkspaceSourceCatalog(workspaceId, catalog, verifySaved);
+          await runtimeConfig.publishWorkspaceSourceCatalog(workspaceId, catalog, verifySaved);
           active = true;
         } catch {
           // The file and Audit completed. The separated activation outcome stays explicit.
