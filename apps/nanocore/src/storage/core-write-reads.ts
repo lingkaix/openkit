@@ -27,16 +27,15 @@ import type { AcceptedWorkerFinalStatus } from '../runtime/worker-control-final-
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { VerifiedWorkspaceCapture } from '../runtime/workspace-reconciliation-read.js';
 import type { CoreWriteOriginalKey } from './core-write-original-key.js';
-import type {
-  OpeningGeneration,
-  ReaderGeneration,
-  StorageResult,
-  StoredNanoHostDesiredObject,
-} from './core-write-ports.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
 import type { readDurableOriginalCommitByRequestId } from './lifecycle-commit-p03.js';
+import type { StoredNanoHostDesiredObject } from './nanohost-desired-objects-codecs.js';
 import type { readNanoHostDesiredSet } from './nanohost-desired-objects-native.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-transport-owner.js';
+import type { StorageResult } from './storage-owner.js';
+
+export type OpeningGeneration = number & { readonly __brand: 'OpeningGeneration' };
+export type ReaderGeneration = number & { readonly __brand: 'ReaderGeneration' };
 
 type ResidentWorkerRow = ReturnType<typeof readResidentWorker>;
 

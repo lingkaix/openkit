@@ -193,7 +193,6 @@ runtime/nanohost-session-dispatch.ts 25d035762a0d2e43 138f79cf970c7b24 e1ae1276d
 runtime/nanohost-session-dispatch.ts abb369d4e51388b7 | Session dispatch exposes the existing normalized failure message across the host boundary.
 runtime/orchestrator.ts c6c3848696927b92 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 runtime/scheduler-admission-operations.ts 9028baf0ba1b4419 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
-runtime/turn-workspace-context.ts b8f9bfb86cc605bb b8f9bfb86cc605bb | Workspace source admission maps unavailable authority to a blocked source.
 runtime/worker-artifact-credential-scan.ts 85d6508087c7a77a | The credential scan withholds scanned content on failure.
 runtime/worker-environment-runtime-effects.ts 39c1873671ecb342 | Runtime effect verification reports an unproved outcome instead of asserting completion.
 runtime/worker-governance-backend.ts 138b18066ef72d1c 138b18066ef72d1c | Context preparation reports an unavailable package without exposing sandbox data.
