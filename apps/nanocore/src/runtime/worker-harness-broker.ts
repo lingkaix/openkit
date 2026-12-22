@@ -31,6 +31,14 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { registerWorkerInferenceRoutes } from '../llm/gateway-routes.js';
 import { OperationError } from '../operation-error.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import {
+  acceptWorkerControlRecordOffMain,
+  type DurableWorkerControlSession,
+  inspectWorkerControlSequenceOffMain,
+  lookupWorkerControlSessionByTokenOffMain,
+  type WorkerControlOperation,
+} from '../storage/worker-control-storage-ops.js';
 import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
@@ -138,16 +146,12 @@ interface LiveHarnessSession {
   incompatibleError: WorkerReleaseIncompatibleError | null;
   readonly queue: PendingHarnessCommand[];
   inflight: PendingHarnessCommand | null;
+  resultRefused: boolean;
   readonly settledByOperationId: Map<string, { readonly fingerprint: string }>;
   readonly compatibleWaiters: Array<{
     resolve(): void;
     reject(error: Error): void;
   }>;
-}
-
-interface SequenceChannel {
-  nextExpectedSequence: number;
-  readonly fingerprints: Map<number, string>;
 }
 
 interface LiveControlSession {
@@ -163,11 +167,6 @@ interface LiveControlSession {
     readonly packageSnapshotId: string;
     readonly requestId: string | null;
   };
-  readonly heartbeat: SequenceChannel & { processKeyHash: string | null };
-  readonly events: SequenceChannel;
-  readonly artifacts: SequenceChannel;
-  readonly capabilitySummaries: SequenceChannel;
-  readonly supplyRefreshAck: SequenceChannel;
   finalStatus: BrokerWorkerFinalStatus | null;
   readonly finalStatusWaiters: Array<{
     resolve(status: BrokerWorkerFinalStatus): void;
@@ -231,13 +230,6 @@ function sameLineage(expected: LiveControlSession['lineage'], observed: WorkerLi
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-function createSequenceChannel(): SequenceChannel {
-  return {
-    nextExpectedSequence: 0,
-    fingerprints: new Map(),
-  };
 }
 
 function acceptedControlBody(nextExpectedSequence: number) {
@@ -366,11 +358,21 @@ export function createWorkerHarnessBroker(deps: {
     return null;
   }
 
-  function authenticateControlSession(
-    c: Context
-  ):
-    | { readonly ok: true; readonly session: LiveControlSession }
-    | { readonly ok: false; readonly response: Response } {
+  async function authenticateControlSession(c: Context): Promise<
+    | {
+        readonly ok: true;
+        readonly mode: 'live';
+        readonly session: LiveControlSession;
+        readonly lineage: LiveControlSession['lineage'];
+      }
+    | {
+        readonly ok: true;
+        readonly mode: 'replay-only';
+        readonly session: null;
+        readonly lineage: DurableWorkerControlSession['lineage'];
+      }
+    | { readonly ok: false; readonly response: Response }
+  > {
     const token = bearerToken(c.req.header('authorization'));
     if (!token) {
       return {
@@ -381,8 +383,31 @@ export function createWorkerHarnessBroker(deps: {
         ),
       };
     }
-    const session = findControlSessionByToken(token);
-    if (!session) {
+    const live = findControlSessionByToken(token);
+    if (live) {
+      return { ok: true, mode: 'live', session: live, lineage: live.lineage };
+    }
+    const tokenHash = hashWorkerRouteToken(token);
+    let durable: DurableWorkerControlSession | null;
+    try {
+      durable = await lookupWorkerControlSessionByTokenOffMain(deps.dataRoot, tokenHash);
+    } catch (error) {
+      if (error instanceof ControlStoreWorkerError && error.code === 'not-open') {
+        durable = null;
+      } else {
+        return {
+          ok: false,
+          response: c.json(
+            {
+              code: 'worker_control_storage_unavailable',
+              message: 'Worker control session storage is unavailable.',
+            },
+            503
+          ),
+        };
+      }
+    }
+    if (!durable) {
       return {
         ok: false,
         response: c.json(
@@ -391,54 +416,95 @@ export function createWorkerHarnessBroker(deps: {
         ),
       };
     }
-    return { ok: true, session };
+    return { ok: true, mode: 'replay-only', session: null, lineage: durable.lineage };
   }
 
-  function checkSequenceChannel(
+  async function persistWorkerControlRecord(
     c: Context,
-    channel: SequenceChannel,
-    sequence: number,
-    fingerprint: string
-  ):
-    | { readonly state: 'fresh' }
-    | { readonly state: 'replay'; readonly response: Response }
-    | { readonly state: 'rejected'; readonly response: Response } {
-    const existingFingerprint = channel.fingerprints.get(sequence);
-    if (existingFingerprint !== undefined) {
-      if (existingFingerprint !== fingerprint) {
-        return {
-          state: 'rejected',
-          response: c.json(
-            { code: 'sequence_conflict', message: 'Worker control sequence conflict.' },
-            409
-          ),
-        };
+    input: {
+      readonly lineage: WorkerLineage;
+      readonly operation: WorkerControlOperation;
+      readonly sequence: number;
+      readonly fingerprint: string;
+      readonly recordKey: string;
+      readonly recordJson: string;
+      readonly acceptedAt: string;
+      readonly replayOnly: boolean;
+      readonly reconnectKeyHash?: string | undefined;
+      readonly terminalEvent?:
+        | { readonly fingerprint: string; readonly recordJson: string }
+        | undefined;
+    }
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly status: 'accepted' | 'replay';
+        readonly nextExpectedSequence: number;
       }
+    | { readonly ok: false; readonly response: Response }
+  > {
+    let result: Awaited<ReturnType<typeof acceptWorkerControlRecordOffMain>>;
+    try {
+      result = await acceptWorkerControlRecordOffMain(deps.dataRoot, input);
+    } catch {
       return {
-        state: 'replay',
-        response: c.json(acceptedControlBody(channel.nextExpectedSequence), 200),
+        ok: false,
+        response: c.json(
+          {
+            code: 'worker_control_storage_unavailable',
+            message: 'Worker control evidence could not be persisted.',
+          },
+          503
+        ),
       };
     }
-    if (sequence < channel.nextExpectedSequence) {
+    if (result.status === 'accepted' || result.status === 'replay') {
       return {
-        state: 'rejected',
+        ok: true,
+        status: result.status,
+        nextExpectedSequence: result.nextExpectedSequence,
+      };
+    }
+    if (result.status === 'conflict') {
+      return {
+        ok: false,
         response: c.json(
-          { code: 'worker_control_sequence_stale', message: 'Worker control sequence is stale.' },
+          {
+            code: result.code,
+            message:
+              result.code === 'final_status_conflict'
+                ? 'Final status was already accepted.'
+                : 'Worker control sequence conflict.',
+          },
           409
         ),
       };
     }
-    return { state: 'fresh' };
-  }
-
-  function commitSequenceChannel(
-    channel: SequenceChannel,
-    sequence: number,
-    fingerprint: string
-  ): number {
-    channel.fingerprints.set(sequence, fingerprint);
-    channel.nextExpectedSequence = Math.max(channel.nextExpectedSequence, sequence + 1);
-    return channel.nextExpectedSequence;
+    if (result.status === 'stale') {
+      return {
+        ok: false,
+        response: c.json({ code: result.code, message: 'Worker control sequence is stale.' }, 409),
+      };
+    }
+    if (result.status === 'reconnect_refused') {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            code: 'worker_control_reconnect_refused',
+            message: 'Worker reconnect proof does not match the initial process key.',
+          },
+          403
+        ),
+      };
+    }
+    return {
+      ok: false,
+      response: c.json(
+        { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
+        403
+      ),
+    };
   }
 
   function rejectHarness(session: LiveHarnessSession, error: Error): void {
@@ -472,6 +538,7 @@ export function createWorkerHarnessBroker(deps: {
         incompatibleError: null,
         queue: [],
         inflight: null,
+        resultRefused: false,
         settledByOperationId: new Map(),
         compatibleWaiters: [],
       });
@@ -595,11 +662,6 @@ export function createWorkerHarnessBroker(deps: {
           packageSnapshotId: environmentPackage.snapshotId,
           requestId: environmentPackage.scope.requestId ?? null,
         },
-        heartbeat: { ...createSequenceChannel(), processKeyHash: null },
-        events: createSequenceChannel(),
-        artifacts: createSequenceChannel(),
-        capabilitySummaries: createSequenceChannel(),
-        supplyRefreshAck: createSequenceChannel(),
         finalStatus: null,
         finalStatusWaiters: [],
         liveEventSequences: new Map(),
@@ -713,8 +775,41 @@ export function createWorkerHarnessBroker(deps: {
           );
         }
 
-        if (session.inflight || session.queue.length === 0) {
+        const harnesses = parsed.data.harnesses;
+        const advertised = harnesses?.find(
+          (entry) => entry.harnessInstanceId === session.harnessInstanceId
+        );
+
+        // A1: resolve an outstanding poll using the exact serial receiver nextSequence.
+        // Never allocate a replacement command or blindly repeat after a refused result.
+        if (session.inflight) {
+          if (harnesses === undefined || session.resultRefused) {
+            return new Response(null, { status: 204 });
+          }
+          if (advertised !== undefined) {
+            if (advertised.nextSequence === session.inflight.sequence) {
+              return c.json(session.inflight.envelope, 200);
+            }
+            return new Response(null, { status: 204 });
+          }
+          if (session.inflight.sequence === 0) {
+            return c.json(session.inflight.envelope, 200);
+          }
           return new Response(null, { status: 204 });
+        }
+
+        if (session.resultRefused || session.queue.length === 0) {
+          return new Response(null, { status: 204 });
+        }
+        const peek = session.queue[0]!;
+        if (harnesses !== undefined) {
+          if (peek.sequence === 0) {
+            if (advertised !== undefined && advertised.nextSequence !== 0) {
+              return new Response(null, { status: 204 });
+            }
+          } else if (advertised === undefined || advertised.nextSequence !== peek.sequence) {
+            return new Response(null, { status: 204 });
+          }
         }
         const next = session.queue.shift()!;
         session.inflight = next;
@@ -754,6 +849,7 @@ export function createWorkerHarnessBroker(deps: {
           if (prior.fingerprint === fingerprint) {
             return new Response(null, { status: 204 });
           }
+          session.resultRefused = true;
           return c.json(
             { code: 'harness_conflict', message: 'Conflicting Harness result replay.' },
             409
@@ -765,6 +861,9 @@ export function createWorkerHarnessBroker(deps: {
           inflight.operationId !== data.operationId ||
           inflight.sequence !== data.sequence
         ) {
+          if (inflight && inflight.sequence === data.sequence) {
+            session.resultRefused = true;
+          }
           return c.json(
             { code: 'harness_conflict', message: 'Harness result does not match active command.' },
             409
@@ -783,9 +882,8 @@ export function createWorkerHarnessBroker(deps: {
       });
 
       app.post('/worker-control/heartbeat', async (c) => {
-        const auth = authenticateControlSession(c);
+        const auth = await authenticateControlSession(c);
         if (!auth.ok) return auth.response;
-        const { session } = auth;
         const read = await readBoundedJson(
           c,
           WORKER_CONTROL_REQUEST_MAX_BYTES,
@@ -800,58 +898,38 @@ export function createWorkerHarnessBroker(deps: {
           );
         }
         const { reconnectKey, ...canonicalHeartbeat } = parsed.data;
-        if (!sameLineage(session.lineage, canonicalHeartbeat.lineage)) {
+        if (!sameLineage(auth.lineage, canonicalHeartbeat.lineage)) {
           return c.json(
             { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
             403
           );
         }
-        if (reconnectKey !== undefined) {
-          const observedHash = createHash('sha256')
-            .update(Buffer.from(reconnectKey, 'base64url'))
-            .digest('base64url');
-          if (
-            !session.heartbeat.processKeyHash ||
-            !constantTimeHexEqual(session.heartbeat.processKeyHash, observedHash)
-          ) {
-            return c.json(
-              {
-                code: 'worker_control_reconnect_refused',
-                message: 'Worker reconnect proof does not match the initial process key.',
-              },
-              403
-            );
-          }
-        }
-        const fingerprint = sha256Hex(canonicalJsonText(canonicalHeartbeat));
-        const check = checkSequenceChannel(
-          c,
-          session.heartbeat,
-          canonicalHeartbeat.sequence,
-          fingerprint
-        );
-        if (check.state !== 'fresh') return check.response;
-        if (session.finalStatus !== null) {
-          return c.json(
-            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
-            403
-          );
-        }
-        if (canonicalHeartbeat.sequence === 0 && canonicalHeartbeat.body.processKeyHash) {
-          session.heartbeat.processKeyHash = canonicalHeartbeat.body.processKeyHash;
-        }
-        const nextExpected = commitSequenceChannel(
-          session.heartbeat,
-          canonicalHeartbeat.sequence,
-          fingerprint
-        );
-        return c.json(acceptedControlBody(nextExpected), 200);
+        const reconnectKeyHash =
+          reconnectKey !== undefined
+            ? createHash('sha256')
+                .update(Buffer.from(reconnectKey, 'base64url'))
+                .digest('base64url')
+            : undefined;
+        const canonicalJson = canonicalJsonText(canonicalHeartbeat);
+        const fingerprint = sha256Hex(canonicalJson);
+        const persisted = await persistWorkerControlRecord(c, {
+          lineage: canonicalHeartbeat.lineage,
+          operation: 'heartbeat',
+          sequence: canonicalHeartbeat.sequence,
+          fingerprint,
+          recordKey: String(canonicalHeartbeat.sequence),
+          recordJson: canonicalJson,
+          acceptedAt: new Date().toISOString(),
+          replayOnly: auth.mode === 'replay-only' || auth.session.finalStatus !== null,
+          ...(reconnectKeyHash !== undefined ? { reconnectKeyHash } : {}),
+        });
+        if (!persisted.ok) return persisted.response;
+        return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
       });
 
       app.post('/worker-control/events/append', async (c) => {
-        const auth = authenticateControlSession(c);
+        const auth = await authenticateControlSession(c);
         if (!auth.ok) return auth.response;
-        const { session } = auth;
         const read = await readBoundedJson(
           c,
           WORKER_CONTROL_EVENT_APPEND_MAX_BYTES,
@@ -866,10 +944,7 @@ export function createWorkerHarnessBroker(deps: {
           );
         }
         const { lineage, record } = parsed.data;
-        if (
-          !sameLineage(session.lineage, lineage) ||
-          !sameLineage(session.lineage, record.lineage)
-        ) {
+        if (!sameLineage(auth.lineage, lineage) || !sameLineage(auth.lineage, record.lineage)) {
           return c.json(
             { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
             403
@@ -884,17 +959,50 @@ export function createWorkerHarnessBroker(deps: {
             400
           );
         }
+        const replayOnly = auth.mode === 'replay-only' || auth.session.finalStatus !== null;
+        const canonicalRecord = canonicalJsonText(record);
         const fingerprint = sha256Hex(canonicalJsonText(workerControlEventReceipt(record)));
-        const check = checkSequenceChannel(c, session.events, record.sequence, fingerprint);
-        if (check.state !== 'fresh') return check.response;
-        if (session.finalStatus !== null) {
-          return c.json(
-            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
-            403
-          );
-        }
         if (record.event.type === 'input.consumed') {
-          if (!deps.onInputConsumed || !session.leaseId) {
+          let precheck: Awaited<ReturnType<typeof inspectWorkerControlSequenceOffMain>>;
+          try {
+            precheck = await inspectWorkerControlSequenceOffMain(deps.dataRoot, {
+              lineage: record.lineage,
+              operation: 'event_append',
+              sequence: record.sequence,
+              fingerprint,
+              replayOnly,
+            });
+          } catch {
+            return c.json(
+              {
+                code: 'worker_control_storage_unavailable',
+                message: 'Worker control evidence storage is unavailable.',
+              },
+              503
+            );
+          }
+          if (precheck.status === 'replay') {
+            return c.json(acceptedControlBody(precheck.nextExpectedSequence), 200);
+          }
+          if (precheck.status === 'conflict') {
+            return c.json(
+              { code: precheck.code, message: 'Worker control sequence conflict.' },
+              409
+            );
+          }
+          if (precheck.status === 'stale') {
+            return c.json(
+              { code: precheck.code, message: 'Worker control sequence is stale.' },
+              409
+            );
+          }
+          if (precheck.status === 'lease_not_live') {
+            return c.json(
+              { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
+              403
+            );
+          }
+          if (!deps.onInputConsumed || !auth.session?.leaseId) {
             return c.json(
               {
                 code: 'worker_control_storage_unavailable',
@@ -905,10 +1013,10 @@ export function createWorkerHarnessBroker(deps: {
           }
           try {
             await deps.onInputConsumed({
-              workspaceId: session.lineage.workspaceId,
-              threadId: session.lineage.threadId,
-              turnId: session.lineage.turnId,
-              leaseId: session.leaseId,
+              workspaceId: auth.lineage.workspaceId,
+              threadId: auth.lineage.threadId,
+              turnId: auth.lineage.turnId,
+              leaseId: auth.session.leaseId,
               submissionId: record.event.data.submissionId,
               inputDigest: record.event.data.inputDigest,
             });
@@ -928,15 +1036,24 @@ export function createWorkerHarnessBroker(deps: {
             );
           }
         }
-        const nextExpected = commitSequenceChannel(session.events, record.sequence, fingerprint);
-        session.liveEventSequences.set(record.sequence, canonicalJsonText(record));
-        return c.json(acceptedControlBody(nextExpected), 200);
+        const persisted = await persistWorkerControlRecord(c, {
+          lineage: record.lineage,
+          operation: 'event_append',
+          sequence: record.sequence,
+          fingerprint,
+          recordKey: String(record.sequence),
+          recordJson: canonicalRecord,
+          acceptedAt: new Date().toISOString(),
+          replayOnly,
+        });
+        if (!persisted.ok) return persisted.response;
+        auth.session?.liveEventSequences.set(record.sequence, canonicalRecord);
+        return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
       });
 
       app.post('/worker-control/final-status', async (c) => {
-        const auth = authenticateControlSession(c);
+        const auth = await authenticateControlSession(c);
         if (!auth.ok) return auth.response;
-        const { session } = auth;
         const read = await readBoundedJson(
           c,
           WORKER_CONTROL_REQUEST_MAX_BYTES,
@@ -951,7 +1068,7 @@ export function createWorkerHarnessBroker(deps: {
           );
         }
         const envelope = envelopeParsed.data;
-        if (!sameLineage(session.lineage, envelope.lineage)) {
+        if (!sameLineage(auth.lineage, envelope.lineage)) {
           return c.json(
             { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
             403
@@ -970,37 +1087,55 @@ export function createWorkerHarnessBroker(deps: {
           sequence: envelope.sequence,
         });
         const canonicalTerminal = canonicalJsonText(terminalRecord);
-        const fingerprint = sha256Hex(canonicalTerminal);
-        const check = checkSequenceChannel(c, session.events, envelope.sequence, fingerprint);
-        if (check.state !== 'fresh') return check.response;
-        if (session.finalStatus !== null) {
-          return c.json(
-            { code: 'final_status_conflict', message: 'Final status was already accepted.' },
-            409
-          );
-        }
+        const eventFingerprint = sha256Hex(canonicalTerminal);
+        const finalFingerprint = sha256Hex(
+          canonicalJsonText({
+            ...finalParsed.data,
+            lineage: envelope.lineage,
+            sequence: envelope.sequence,
+          })
+        );
         const acceptedAt = new Date().toISOString();
-        const finalStatus: BrokerWorkerFinalStatus = {
+        const persisted = await persistWorkerControlRecord(c, {
+          lineage: envelope.lineage,
+          operation: 'final_status',
           sequence: envelope.sequence,
-          status: finalParsed.data.status,
-          stopReason: finalParsed.data.stopReason,
-          evidenceManifestDigests: finalParsed.data.evidenceManifestDigests,
-          ...(finalParsed.data.diagnostics ? { diagnostics: finalParsed.data.diagnostics } : {}),
-          rawBody: finalParsed.data,
+          fingerprint: finalFingerprint,
+          recordKey: 'final',
+          recordJson: canonicalJsonText({
+            ...finalParsed.data,
+            sequence: envelope.sequence,
+            acceptedAt,
+          }),
           acceptedAt,
-        };
-        const nextExpected = commitSequenceChannel(session.events, envelope.sequence, fingerprint);
-        session.finalStatus = finalStatus;
-        session.liveEventSequences.set(envelope.sequence, canonicalTerminal);
-        const waiters = session.finalStatusWaiters.splice(0);
-        for (const waiter of waiters) waiter.resolve(finalStatus);
-        return c.json(acceptedControlBody(nextExpected), 200);
+          replayOnly: auth.mode === 'replay-only' || auth.session.finalStatus !== null,
+          terminalEvent: {
+            fingerprint: eventFingerprint,
+            recordJson: canonicalTerminal,
+          },
+        });
+        if (!persisted.ok) return persisted.response;
+        if (auth.session && persisted.status === 'accepted') {
+          const finalStatus: BrokerWorkerFinalStatus = {
+            sequence: envelope.sequence,
+            status: finalParsed.data.status,
+            stopReason: finalParsed.data.stopReason,
+            evidenceManifestDigests: finalParsed.data.evidenceManifestDigests,
+            ...(finalParsed.data.diagnostics ? { diagnostics: finalParsed.data.diagnostics } : {}),
+            rawBody: finalParsed.data,
+            acceptedAt,
+          };
+          auth.session.finalStatus = finalStatus;
+          auth.session.liveEventSequences.set(envelope.sequence, canonicalTerminal);
+          const waiters = auth.session.finalStatusWaiters.splice(0);
+          for (const waiter of waiters) waiter.resolve(finalStatus);
+        }
+        return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
       });
 
       app.post('/worker-control/artifacts', async (c) => {
-        const auth = authenticateControlSession(c);
+        const auth = await authenticateControlSession(c);
         if (!auth.ok) return auth.response;
-        const { session } = auth;
         const read = await readBoundedJson(
           c,
           WORKER_CONTROL_REQUEST_MAX_BYTES,
@@ -1014,33 +1149,30 @@ export function createWorkerHarnessBroker(deps: {
             400
           );
         }
-        if (!sameLineage(session.lineage, parsed.data.lineage)) {
+        if (!sameLineage(auth.lineage, parsed.data.lineage)) {
           return c.json(
             { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
             403
           );
         }
-        const fingerprint = sha256Hex(canonicalJsonText(parsed.data));
-        const check = checkSequenceChannel(c, session.artifacts, parsed.data.sequence, fingerprint);
-        if (check.state !== 'fresh') return check.response;
-        if (session.finalStatus !== null) {
-          return c.json(
-            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
-            403
-          );
-        }
-        const nextExpected = commitSequenceChannel(
-          session.artifacts,
-          parsed.data.sequence,
-          fingerprint
-        );
-        return c.json(acceptedControlBody(nextExpected), 200);
+        const canonicalJson = canonicalJsonText(parsed.data);
+        const persisted = await persistWorkerControlRecord(c, {
+          lineage: parsed.data.lineage,
+          operation: 'artifact_notice',
+          sequence: parsed.data.sequence,
+          fingerprint: sha256Hex(canonicalJson),
+          recordKey: String(parsed.data.sequence),
+          recordJson: canonicalJson,
+          acceptedAt: new Date().toISOString(),
+          replayOnly: auth.mode === 'replay-only' || auth.session.finalStatus !== null,
+        });
+        if (!persisted.ok) return persisted.response;
+        return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
       });
 
       app.post('/worker-control/capability-summaries', async (c) => {
-        const auth = authenticateControlSession(c);
+        const auth = await authenticateControlSession(c);
         if (!auth.ok) return auth.response;
-        const { session } = auth;
         const read = await readBoundedJson(
           c,
           WORKER_CONTROL_REQUEST_MAX_BYTES,
@@ -1054,38 +1186,30 @@ export function createWorkerHarnessBroker(deps: {
             400
           );
         }
-        if (!sameLineage(session.lineage, parsed.data.lineage)) {
+        if (!sameLineage(auth.lineage, parsed.data.lineage)) {
           return c.json(
             { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
             403
           );
         }
-        const fingerprint = sha256Hex(canonicalJsonText(parsed.data));
-        const check = checkSequenceChannel(
-          c,
-          session.capabilitySummaries,
-          parsed.data.sequence,
-          fingerprint
-        );
-        if (check.state !== 'fresh') return check.response;
-        if (session.finalStatus !== null) {
-          return c.json(
-            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
-            403
-          );
-        }
-        const nextExpected = commitSequenceChannel(
-          session.capabilitySummaries,
-          parsed.data.sequence,
-          fingerprint
-        );
-        return c.json(acceptedControlBody(nextExpected), 200);
+        const canonicalJson = canonicalJsonText(parsed.data);
+        const persisted = await persistWorkerControlRecord(c, {
+          lineage: parsed.data.lineage,
+          operation: 'capability_summary',
+          sequence: parsed.data.sequence,
+          fingerprint: sha256Hex(canonicalJson),
+          recordKey: String(parsed.data.sequence),
+          recordJson: canonicalJson,
+          acceptedAt: new Date().toISOString(),
+          replayOnly: auth.mode === 'replay-only' || auth.session.finalStatus !== null,
+        });
+        if (!persisted.ok) return persisted.response;
+        return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
       });
 
       app.post('/worker-control/supply-refresh-ack', async (c) => {
-        const auth = authenticateControlSession(c);
+        const auth = await authenticateControlSession(c);
         if (!auth.ok) return auth.response;
-        const { session } = auth;
         const read = await readBoundedJson(
           c,
           WORKER_CONTROL_REQUEST_MAX_BYTES,
@@ -1102,7 +1226,7 @@ export function createWorkerHarnessBroker(deps: {
             400
           );
         }
-        if (!sameLineage(session.lineage, envelopeParsed.data.lineage)) {
+        if (!sameLineage(auth.lineage, envelopeParsed.data.lineage)) {
           return c.json(
             { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
             403
@@ -1120,28 +1244,19 @@ export function createWorkerHarnessBroker(deps: {
             400
           );
         }
-        const fingerprint = sha256Hex(
-          canonicalJsonText({ ...envelopeParsed.data, body: bodyParsed.data })
-        );
-        const check = checkSequenceChannel(
-          c,
-          session.supplyRefreshAck,
-          envelopeParsed.data.sequence,
-          fingerprint
-        );
-        if (check.state !== 'fresh') return check.response;
-        if (session.finalStatus !== null) {
-          return c.json(
-            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
-            403
-          );
-        }
-        const nextExpected = commitSequenceChannel(
-          session.supplyRefreshAck,
-          envelopeParsed.data.sequence,
-          fingerprint
-        );
-        return c.json(acceptedControlBody(nextExpected), 200);
+        const canonicalJson = canonicalJsonText({ ...envelopeParsed.data, body: bodyParsed.data });
+        const persisted = await persistWorkerControlRecord(c, {
+          lineage: envelopeParsed.data.lineage,
+          operation: 'supply_refresh_ack',
+          sequence: envelopeParsed.data.sequence,
+          fingerprint: sha256Hex(canonicalJson),
+          recordKey: String(envelopeParsed.data.sequence),
+          recordJson: canonicalJson,
+          acceptedAt: new Date().toISOString(),
+          replayOnly: auth.mode === 'replay-only' || auth.session.finalStatus !== null,
+        });
+        if (!persisted.ok) return persisted.response;
+        return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
       });
 
       for (const endpoint of ['chat/completions', 'responses'] as const) {

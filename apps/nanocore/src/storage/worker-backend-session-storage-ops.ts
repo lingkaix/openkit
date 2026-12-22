@@ -89,6 +89,24 @@ export const NanoHostOriginalPlacementSchema = NanoHostOriginalReservationSelect
 const clockFields = { observedAt: z.string().optional() };
 const attemptFields = { attemptId: z.string().min(1), ...clockFields };
 
+const routeHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+/** Durable v1 route-token hash binding persisted on `worker_backend_sessions.worker_route_binding_json`. */
+export const WorkerRouteBindingV1Schema = z
+  .strictObject({
+    version: z.literal(1),
+    operationId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    generation: z.string().regex(/^[1-9][0-9]*$/),
+    deadline: z.iso.datetime({ precision: 3 }),
+    control: routeHashSchema,
+    inference: routeHashSchema,
+    capability: routeHashSchema,
+    harnessInstanceId: z.string().min(1),
+    harnessOperationId: routeHashSchema,
+    harnessSequence: z.number().int().nonnegative().safe(),
+  })
+  .refine((value) => new Set([value.control, value.inference, value.capability]).size === 3);
+export type WorkerRouteBindingV1 = z.output<typeof WorkerRouteBindingV1Schema>;
+
 /** Closed backend-session lifecycle command tuples; clocks are values, never callbacks. */
 export const ControlBackendSessionInputSchema = z.discriminatedUnion('kind', [
   z
@@ -117,7 +135,13 @@ export const ControlBackendSessionInputSchema = z.discriminatedUnion('kind', [
       toState: BackendSessionStateSchema,
     })
     .strict(),
-  z.object({ kind: z.literal('launching'), ...attemptFields }).strict(),
+  z
+    .object({
+      kind: z.literal('launching'),
+      ...attemptFields,
+      routeBinding: WorkerRouteBindingV1Schema.optional(),
+    })
+    .strict(),
   z.object({ kind: z.literal('handoff'), ...attemptFields }).strict(),
   z.object({ kind: z.literal('retire-orphan'), ...attemptFields }).strict(),
 ]);
@@ -713,10 +737,14 @@ function mutateBackendSessionInTx(
     if (existing.state !== 'materialized' || existing.workspaceHandoffState !== 'complete') {
       refuseBackendSession('launching-precondition');
     }
+    const routeBindingJson = input.routeBinding ? canonicalJsonText(input.routeBinding) : null;
     const updated = tx.run(
       `UPDATE worker_backend_sessions
-       SET state = 'launching', updated_at = ?
+       SET state = 'launching',
+           worker_route_binding_json = COALESCE(?, worker_route_binding_json),
+           updated_at = ?
        WHERE attempt_id = ? AND state = 'materialized' AND workspace_handoff_state = 'complete'`,
+      routeBindingJson,
       timestamp,
       input.attemptId
     );

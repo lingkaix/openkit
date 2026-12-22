@@ -31,6 +31,7 @@ import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-sto
 import { serverStoragePath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { readAcceptedWorkerFinalStatusOffMain } from '../storage/worker-control-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
@@ -67,10 +68,14 @@ afterEach(async () => {
   while (stoppers.length > 0) {
     await stoppers.pop()?.();
   }
+  for (const fixture of activeFixtures) {
+    if (fixture.workspace.open) fixture.workspace.close();
+    if (fixture.core.open) fixture.core.close();
+  }
+  await shutdownAllCoreStorageClients();
   while (activeFixtures.length > 0) {
     await activeFixtures.pop()?.close();
   }
-  await shutdownAllCoreStorageClients();
   while (cleanupDirs.length > 0) {
     rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
   }
@@ -89,7 +94,21 @@ async function waitFor(
   throw new Error(`Timed out waiting for ${label}.`);
 }
 
-function createFakeSandboxIntegration(hono: Hono) {
+function createFakeSandboxIntegration(
+  hono: Hono,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly inFlightFetches?: Set<Promise<unknown>>;
+    readonly onWorkerControlRequest?: (
+      path: string,
+      init: {
+        readonly headers: Record<string, string>;
+        readonly body: string;
+        readonly signal?: AbortSignal | null | undefined;
+      }
+    ) => Promise<void> | void;
+  }
+) {
   let activeInferenceObserver:
     | ((path: string, request: unknown, kind: string) => Promise<void>)
     | undefined;
@@ -97,21 +116,47 @@ function createFakeSandboxIntegration(hono: Hono) {
     baseUrl: 'http://local',
     ready: Promise.resolve(),
     workerControlFetch: async (path: string, init: RequestInit) => {
-      const url =
-        path.startsWith('http://') || path.startsWith('https://') ? path : `http://local${path}`;
-      const response = await hono.request(
-        new Request(url, {
-          method: init.method ?? 'POST',
-          headers: init.headers,
-          body: init.body,
+      if (options?.signal?.aborted) {
+        throw options.signal.reason ?? new Error('Sandbox integration stopped.');
+      }
+      const task = (async () => {
+        const url =
+          path.startsWith('http://') || path.startsWith('https://') ? path : `http://local${path}`;
+        const normalizedPath = new URL(url).pathname;
+        const headersObj: Record<string, string> = {};
+        if (init.headers) {
+          new Headers(init.headers).forEach((value, key) => {
+            headersObj[key] = value;
+          });
+        }
+        await options?.onWorkerControlRequest?.(normalizedPath, {
+          headers: headersObj,
+          body: typeof init.body === 'string' ? init.body : '',
           signal: init.signal,
-        })
-      );
-      return {
-        ok: response.ok,
-        status: response.status,
-        text: () => response.text(),
-      };
+        });
+        if (options?.signal?.aborted) {
+          throw options.signal.reason ?? new Error('Sandbox integration stopped.');
+        }
+        const response = await hono.request(
+          new Request(url, {
+            method: init.method ?? 'POST',
+            headers: init.headers,
+            body: init.body,
+            signal: init.signal,
+          })
+        );
+        return {
+          ok: response.ok,
+          status: response.status,
+          text: () => response.text(),
+        };
+      })();
+      options?.inFlightFetches?.add(task);
+      try {
+        return await task;
+      } finally {
+        options?.inFlightFetches?.delete(task);
+      }
     },
     registerSessionLoopback: () => {},
     destroySessionLoopback: () => {},
@@ -145,7 +190,24 @@ function createFakeSandboxIntegration(hono: Hono) {
 
 function setupRealShimEnvironment(options?: {
   readonly holdTurn?: boolean;
+  readonly ignoreInterrupt?: boolean;
+  readonly budgets?: {
+    readonly startupMs?: number;
+    readonly executionMs?: number;
+    readonly interruptGraceMs?: number;
+    readonly stopWaitMs?: number;
+  };
   readonly onInputReceived?: (turnInput: WorkerResidentTurnInput) => void;
+  readonly onBeforeHarnessHandle?: (operation: string) => Promise<void> | void;
+  readonly onBeforeHarnessResult?: (operation: string) => Promise<void> | void;
+  readonly onWorkerControlRequest?: (
+    path: string,
+    init: {
+      readonly headers: Record<string, string>;
+      readonly body: string;
+      readonly signal?: AbortSignal | null | undefined;
+    }
+  ) => Promise<void> | void;
 }) {
   const userId = allocateEntityId('usr');
   const fixture = createStorageFixture([userId]);
@@ -308,9 +370,16 @@ function setupRealShimEnvironment(options?: {
     },
   });
 
+  const inFlightControlFetches = new Set<Promise<unknown>>();
   const hono = new Hono();
   broker.mountRoutes(hono as never);
-  const fakeIntegration = createFakeSandboxIntegration(hono);
+  const fakeIntegration = createFakeSandboxIntegration(hono, {
+    signal: shutdown.signal,
+    inFlightFetches: inFlightControlFetches,
+    ...(options?.onWorkerControlRequest
+      ? { onWorkerControlRequest: options.onWorkerControlRequest }
+      : {}),
+  });
 
   const observedInputs: string[] = [];
   let releaseHeldTurn: ((result?: WorkerAdapterResult) => void) | null = null;
@@ -380,6 +449,9 @@ function setupRealShimEnvironment(options?: {
           return {
             settled,
             async interrupt() {
+              if (options?.ignoreInterrupt) {
+                return;
+              }
               resolveTurn({
                 assistantText: '',
                 status: 'interrupted',
@@ -400,9 +472,11 @@ function setupRealShimEnvironment(options?: {
     rootDirectory: privateRoot,
     sandboxRoot,
     threadRootDirectory: threadRoot,
+    signal: shutdown.signal,
   });
 
   const activePollLoops: Array<ReturnType<typeof setInterval>> = [];
+  const inFlightPolls = new Set<Promise<void>>();
   const pollErrors: Error[] = [];
   const harnessesSeen = new Map<string, number>();
 
@@ -419,7 +493,7 @@ function setupRealShimEnvironment(options?: {
     const timer = setInterval(() => {
       if (busy || shutdown.signal.aborted) return;
       busy = true;
-      void (async () => {
+      const pollTask = (async () => {
         try {
           const pollRes = await hono.request(
             new Request('http://local/worker-control/harness/poll', {
@@ -472,6 +546,7 @@ function setupRealShimEnvironment(options?: {
               },
             };
           }
+          await options?.onBeforeHarnessHandle?.(envelope.operation);
           const result = await harness.handle(deliveredEnvelope);
           if (result.disposition !== 'succeeded') {
             pollErrors.push(
@@ -480,6 +555,7 @@ function setupRealShimEnvironment(options?: {
               )
             );
           }
+          await options?.onBeforeHarnessResult?.(envelope.operation);
           const resReply = await hono.request(
             new Request('http://local/worker-control/harness/result', {
               method: 'POST',
@@ -496,6 +572,10 @@ function setupRealShimEnvironment(options?: {
           busy = false;
         }
       })();
+      inFlightPolls.add(pollTask);
+      void pollTask.finally(() => {
+        inFlightPolls.delete(pollTask);
+      });
     }, 15);
     activePollLoops.push(timer);
   };
@@ -662,19 +742,22 @@ function setupRealShimEnvironment(options?: {
     },
     broker,
     budgets: {
-      startupMs: 10_000,
-      executionMs: 10_000,
-      interruptGraceMs: 5_000,
-      stopWaitMs: 5_000,
+      startupMs: options?.budgets?.startupMs ?? 10_000,
+      executionMs: options?.budgets?.executionMs ?? 10_000,
+      interruptGraceMs: options?.budgets?.interruptGraceMs ?? 5_000,
+      stopWaitMs: options?.budgets?.stopWaitMs ?? 5_000,
     },
     shutdown: shutdown.signal,
   });
 
-  stoppers.push(async () => {
+  const stopEnv = async () => {
     shutdown.abort();
     for (const timer of activePollLoops) clearInterval(timer);
+    releaseHeldTurn?.();
+    await Promise.allSettled([...inFlightPolls, ...inFlightControlFetches]);
     await runner.stop();
-  });
+  };
+  stoppers.push(stopEnv);
 
   const userHistory = workspaceHistory(fixture.dataRoot, fixture.workspaceId, {
     kind: 'user',
@@ -684,6 +767,9 @@ function setupRealShimEnvironment(options?: {
   const coreHistory = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
 
   return {
+    gateway,
+    runtimeConfig,
+    stopEnv,
     fixture,
     userId,
     broker,
@@ -789,7 +875,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     await env.runner.turnExecution.stop(task);
     const finished = await env.waitForTerminal(task.turnId);
     expect(env.pollErrors).toEqual([]);
-    expect(finished.status).toBe('interrupted');
+    expect(finished.status, JSON.stringify(finished.error)).toBe('interrupted');
     expect(await listOpenExecutionSandboxesOffMain(env.fixture.dataRoot)).toHaveLength(0);
   });
 
@@ -1174,5 +1260,435 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
         openAllowanceMs: 5000,
       })
     ).rejects.toThrow();
+  });
+
+  it('redelivers the exact original inflight Harness command on dropped poll response and handles dropped result ack separately (review2-n2-d6dd876c6 A1)', async () => {
+    const env = setupRealShimEnvironment();
+    const launchId = allocateEntityId('launch');
+    env.broker.registerHarness({
+      harnessInstanceId: 'hinst_drop_poll',
+      sandboxBindingRef: 'sbind_drop_poll',
+      sandboxIntegrationBindingRef: 'sibind_drop_poll',
+      requiredAdapterKind: 'codex',
+    });
+    const headers = {
+      'content-type': 'application/json',
+      'x-openkit-sandbox-binding': 'sbind_drop_poll',
+      'x-openkit-integration-binding': 'sibind_drop_poll',
+    };
+
+    const cmd0Promise = env.broker.sendHarnessCommand('sbind_drop_poll', 'session.close', {
+      launchId,
+      harnessHandleId: 'hnd_drop_0',
+    });
+
+    // First poll with empty harnesses (exact real-shim first poll) selects command 0.
+    const poll0First = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ schemaVersion: 2, report: REAL_SHIM_REPORT, harnesses: [] }),
+      })
+    );
+    expect(poll0First.status).toBe(200);
+    const cmd0 = (await poll0First.json()) as {
+      readonly harnessInstanceId: string;
+      readonly operationId: string;
+      readonly sequence: number;
+    };
+    expect(cmd0.sequence).toBe(0);
+
+    // Simulate DROPPED 200 poll response: repeated poll with empty harnesses OR explicit nextSequence 0
+    // MUST redeliver the EXACT original command (same operationId & sequence), NOT 204!
+    const poll0RetryEmpty = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ schemaVersion: 2, report: REAL_SHIM_REPORT, harnesses: [] }),
+      })
+    );
+    expect(poll0RetryEmpty.status).toBe(200);
+    expect(await poll0RetryEmpty.json()).toMatchObject({
+      operationId: cmd0.operationId,
+      sequence: 0,
+    });
+
+    const poll0RetryExplicit = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          report: REAL_SHIM_REPORT,
+          harnesses: [{ harnessInstanceId: 'hinst_drop_poll', nextSequence: 0 }],
+        }),
+      })
+    );
+    expect(poll0RetryExplicit.status).toBe(200);
+    expect(await poll0RetryExplicit.json()).toMatchObject({
+      operationId: cmd0.operationId,
+      sequence: 0,
+    });
+
+    // Receiver executes command 0 and posts result; simulate DROPPED 204 result acknowledgement.
+    const result0Payload = JSON.stringify({
+      schemaVersion: 2,
+      harnessInstanceId: cmd0.harnessInstanceId,
+      operationId: cmd0.operationId,
+      sequence: 0,
+      disposition: 'succeeded',
+      body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+    });
+    const res0First = await env.hono.request(
+      new Request('http://local/worker-control/harness/result', {
+        method: 'POST',
+        headers,
+        body: result0Payload,
+      })
+    );
+    expect(res0First.status).toBe(204);
+    expect(await cmd0Promise).toMatchObject({ disposition: 'succeeded' });
+
+    // Exact retry of dropped 204 result ack returns 204 without allocating a new command.
+    const res0Retry = await env.hono.request(
+      new Request('http://local/worker-control/harness/result', {
+        method: 'POST',
+        headers,
+        body: result0Payload,
+      })
+    );
+    expect(res0Retry.status).toBe(204);
+
+    // Queue command 1 (sequence 1): dropped poll response with nextSequence: 1 redelivers exact command 1,
+    // while omitted harness (shim holding resultRefused) returns 204.
+    const cmd1Promise = env.broker.sendHarnessCommand('sbind_drop_poll', 'session.close', {
+      launchId,
+      harnessHandleId: 'hnd_drop_1',
+    });
+    const poll1First = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          report: REAL_SHIM_REPORT,
+          harnesses: [{ harnessInstanceId: 'hinst_drop_poll', nextSequence: 1 }],
+        }),
+      })
+    );
+    expect(poll1First.status).toBe(200);
+    const cmd1 = (await poll1First.json()) as {
+      readonly operationId: string;
+      readonly sequence: number;
+    };
+    expect(cmd1.sequence).toBe(1);
+
+    const poll1Retry = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          report: REAL_SHIM_REPORT,
+          harnesses: [{ harnessInstanceId: 'hinst_drop_poll', nextSequence: 1 }],
+        }),
+      })
+    );
+    expect(poll1Retry.status).toBe(200);
+    expect(await poll1Retry.json()).toMatchObject({
+      operationId: cmd1.operationId,
+      sequence: 1,
+    });
+
+    const poll1Omitted = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ schemaVersion: 2, report: REAL_SHIM_REPORT, harnesses: [] }),
+      })
+    );
+    expect(poll1Omitted.status).toBe(204);
+
+    // Conflicting result for already-settled cmd0 refuses 409 and blocks further redelivery.
+    const conflictRes = await env.hono.request(
+      new Request('http://local/worker-control/harness/result', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          harnessInstanceId: cmd0.harnessInstanceId,
+          operationId: cmd0.operationId,
+          sequence: 0,
+          disposition: 'refused',
+          body: { reasonCode: 'stale' },
+        }),
+      })
+    );
+    expect(conflictRes.status).toBe(409);
+    const pollAfterRefusal = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          report: REAL_SHIM_REPORT,
+          harnesses: [{ harnessInstanceId: 'hinst_drop_poll', nextSequence: 1 }],
+        }),
+      })
+    );
+    expect(pollAfterRefusal.status).toBe(204);
+    env.broker.unregisterHarness('sbind_drop_poll');
+    await expect(cmd1Promise).rejects.toThrow();
+  });
+
+  it('persists accepted Worker control records before HTTP 200 and serves exact replay + conflict detection across Core broker replacement (review2-n2-d6dd876c6 A2)', async () => {
+    const capturedRequests = new Map<
+      string,
+      { readonly headers: Record<string, string>; readonly body: string }
+    >();
+    const env = setupRealShimEnvironment({
+      onWorkerControlRequest: (path, init) => {
+        if (path === '/worker-control/final-status' || path === '/worker-control/events/append') {
+          if (!capturedRequests.has(path)) {
+            capturedRequests.set(path, { headers: { ...init.headers }, body: init.body });
+          }
+        }
+      },
+    });
+    const task = await env.admitTask('Persist control records across restart.');
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const finished = await env.waitForTerminal(task.turnId);
+    expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
+
+    const capturedFinal = capturedRequests.get('/worker-control/final-status');
+    const capturedEvent = capturedRequests.get('/worker-control/events/append');
+    expect(capturedFinal).toBeDefined();
+    expect(capturedEvent).toBeDefined();
+    const parsedFinal = JSON.parse(capturedFinal!.body) as {
+      readonly lineage: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly launchId: string;
+        readonly packageSnapshotId: string;
+        readonly requestId?: string | null;
+      };
+      readonly sequence: number;
+      readonly body: {
+        readonly status: string;
+        readonly stopReason: string;
+        readonly evidenceManifestDigests: Record<string, string>;
+      };
+    };
+
+    // Simulate Core process replacement: stop the old runner, close the old fixture handles so
+    // the storage worker shuts down cleanly with checkpoint, then mount a BRAND NEW broker with
+    // completely empty in-memory maps against the exact same dataRoot (zero second Worker launch!).
+    await env.stopEnv();
+    if (env.fixture.core.open) env.fixture.core.close();
+    if (env.fixture.workspace.open) env.fixture.workspace.close();
+    await shutdownAllCoreStorageClients();
+    const replacementBroker = createWorkerHarnessBroker({
+      dataRoot: env.fixture.dataRoot,
+      gateway: env.gateway,
+      runtimeConfig: env.runtimeConfig,
+      readWorkerAdmission: async () => null,
+      onRawOutputStop: async () => {},
+    });
+    const replacementHono = new Hono();
+    replacementBroker.mountRoutes(replacementHono as never);
+
+    // 1. Retained accepted final-status receipt survives separately in nanohost.sqlite (A-FLT-47).
+    const retainedFinal = await readAcceptedWorkerFinalStatusOffMain(
+      env.fixture.dataRoot,
+      parsedFinal.lineage
+    );
+    expect(retainedFinal).not.toBeNull();
+    expect(retainedFinal?.status).toBe('completed');
+    expect(retainedFinal?.sequence).toBe(parsedFinal.sequence);
+
+    // 2. Exact replay of /worker-control/final-status on the replacement broker returns 200!
+    const replayFinal = await replacementHono.request(
+      new Request('http://local/worker-control/final-status', {
+        method: 'POST',
+        headers: capturedFinal!.headers,
+        body: capturedFinal!.body,
+      })
+    );
+    expect(replayFinal.status).toBe(200);
+    expect(await replayFinal.json()).toMatchObject({
+      accepted: true,
+      nextExpectedSequence: parsedFinal.sequence + 1,
+    });
+
+    // 3. Exact replay of /worker-control/events/append on the replacement broker returns 200!
+    const replayEvent = await replacementHono.request(
+      new Request('http://local/worker-control/events/append', {
+        method: 'POST',
+        headers: capturedEvent!.headers,
+        body: capturedEvent!.body,
+      })
+    );
+    expect(replayEvent.status).toBe(200);
+    expect(await replayEvent.json()).toMatchObject({ accepted: true });
+
+    // 4. Conflicting payload on the accepted final-status sequence returns 409 sequence_conflict!
+    const conflictingFinal = await replacementHono.request(
+      new Request('http://local/worker-control/final-status', {
+        method: 'POST',
+        headers: capturedFinal!.headers,
+        body: JSON.stringify({
+          ...parsedFinal,
+          body: { ...parsedFinal.body, status: 'failed', stopReason: 'error' },
+        }),
+      })
+    );
+    expect(conflictingFinal.status).toBe(409);
+
+    // 5. A brand-new (never-accepted) artifact notice on the closed/restarted session is refused 403!
+    const freshArtifactAfterRestart = await replacementHono.request(
+      new Request('http://local/worker-control/artifacts', {
+        method: 'POST',
+        headers: capturedFinal!.headers,
+        body: JSON.stringify({
+          lineage: parsedFinal.lineage,
+          sequence: 0,
+          artifact: { title: 'Late', path: '/workspace/late.txt' },
+        }),
+      })
+    );
+    expect(freshArtifactAfterRestart.status).toBe(403);
+  });
+
+  it('honors a stop arriving before turn.start and arms interrupt grace timer for a stop arriving during turn.start reply wait (review2-n2-d6dd876c6 B1)', async () => {
+    // Part 1: Stop arrives while session.open is in progress (BEFORE turn.start is submitted).
+    let enteredSessionOpen!: () => void;
+    const sessionOpenStarted = new Promise<void>((resolve) => {
+      enteredSessionOpen = resolve;
+    });
+    let releaseSessionOpen!: () => void;
+    const sessionOpenGate = new Promise<void>((resolve) => {
+      releaseSessionOpen = resolve;
+    });
+    let sawTurnStart = false;
+    const envPreStart = setupRealShimEnvironment({
+      onBeforeHarnessHandle: async (operation) => {
+        if (operation === 'session.open') {
+          enteredSessionOpen();
+          await sessionOpenGate;
+        }
+        if (operation === 'turn.start') {
+          sawTurnStart = true;
+        }
+      },
+    });
+    const preTask = await envPreStart.admitTask('Stop before native turn.start.');
+    await envPreStart.runner.turnExecution.begin(preTask, {
+      requestId: preTask.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await sessionOpenStarted;
+    await envPreStart.runner.turnExecution.stop(preTask);
+    releaseSessionOpen();
+
+    const preFinished = await envPreStart.waitForTerminal(preTask.turnId);
+    expect(envPreStart.pollErrors).toEqual([]);
+    expect(sawTurnStart).toBe(false);
+    expect(preFinished.status, JSON.stringify(preFinished.error)).toBe('interrupted');
+    expect(preFinished.error).toMatchObject({ code: 'turn_interrupted' });
+    expect(await listOpenExecutionSandboxesOffMain(envPreStart.fixture.dataRoot)).toHaveLength(0);
+    await envPreStart.stopEnv();
+
+    // Part 2: Stop arrives DURING the turn.start result reply wait (before armInterruptDeadline is installed)
+    // while the Worker ignores interrupt. The short interruptGraceMs (250ms) MUST bound it instead of hanging
+    // for the full executionMs (10s)!
+    let enteredTurnStartReply!: () => void;
+    const turnStartReplyWaiting = new Promise<void>((resolve) => {
+      enteredTurnStartReply = resolve;
+    });
+    let releaseTurnStartReply!: () => void;
+    const turnStartReplyGate = new Promise<void>((resolve) => {
+      releaseTurnStartReply = resolve;
+    });
+    const envDuringReply = setupRealShimEnvironment({
+      holdTurn: true,
+      ignoreInterrupt: true,
+      budgets: {
+        startupMs: 10_000,
+        executionMs: 10_000,
+        interruptGraceMs: 250,
+        stopWaitMs: 2_000,
+      },
+      onBeforeHarnessResult: async (operation) => {
+        if (operation === 'turn.start') {
+          enteredTurnStartReply();
+          await turnStartReplyGate;
+        }
+      },
+    });
+    const replyTask = await envDuringReply.admitTask('Stop during turn.start reply wait.');
+    await envDuringReply.runner.turnExecution.begin(replyTask, {
+      requestId: replyTask.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await turnStartReplyWaiting;
+    const stopRequestedAt = Date.now();
+    await envDuringReply.runner.turnExecution.stop(replyTask);
+    releaseTurnStartReply();
+
+    const replyFinished = await envDuringReply.waitForTerminal(replyTask.turnId);
+    const elapsedMs = Date.now() - stopRequestedAt;
+    expect(replyFinished.status, JSON.stringify(replyFinished.error)).toBe('interrupted');
+    expect(elapsedMs).toBeLessThan(4_000);
+    await envDuringReply.stopEnv();
+  });
+
+  it('ends interrupted when worker-shim stops live events/append delivery on interrupt with diagnostics.transcript=incomplete (review2-n2-d6dd876c6 B2)', async () => {
+    const env = setupRealShimEnvironment({
+      holdTurn: true,
+      onWorkerControlRequest: async (path, init) => {
+        if (path === '/worker-control/events/append') {
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 2_000);
+            init.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(init.signal?.reason ?? new Error('Aborted live event delivery.'));
+              },
+              { once: true }
+            );
+          });
+        }
+      },
+    });
+    const task = await env.admitTask('Interrupt while turn.started live append is in-flight.');
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await env.heldTurnStarted;
+    await env.runner.turnExecution.stop(task);
+
+    const finished = await env.waitForTerminal(task.turnId);
+    expect(env.pollErrors).toEqual([]);
+    expect(finished.status, JSON.stringify(finished.error)).toBe('interrupted');
+    expect(finished.error).toMatchObject({ code: 'turn_interrupted' });
+    expect(await listOpenExecutionSandboxesOffMain(env.fixture.dataRoot)).toHaveLength(0);
   });
 });

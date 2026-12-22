@@ -240,6 +240,7 @@ interface ActiveWorkerRun {
   readonly secrets: readonly string[];
   /** What the Turn may use of its tool servers, from the write that started it. */
   toolGrants?: ToolGrants | undefined;
+  turnStartSubmitted: boolean;
   interruptSent: boolean;
   interruptedByStop: boolean;
   armInterruptDeadline?: (() => void) | undefined;
@@ -671,6 +672,12 @@ function parseAndVerifyTranscript(input: {
     };
   }
 
+  // On an interrupted/cancelled Turn, worker-shim explicitly stops queued live /events/append
+  // deliveries and records diagnostics.transcript='incomplete' (packages/worker-shim/src/turn.ts:400,1047).
+  const allowInterruptedIncompleteLive =
+    (finalStatus.status === 'interrupted' || finalStatus.status === 'cancelled') &&
+    finalStatus.diagnostics?.transcript === 'incomplete';
+
   let matchedFinalTerminal = false;
   for (const [index, line] of eventLines.entries()) {
     let raw: unknown;
@@ -729,6 +736,9 @@ function parseAndVerifyTranscript(input: {
         matchedFinalTerminal = true;
       }
     } else if (liveFingerprint === undefined) {
+      if (allowInterruptedIncompleteLive && sequence !== finalStatus.sequence) {
+        continue;
+      }
       return {
         valid: false,
         error: {
@@ -1913,13 +1923,21 @@ export function createWorkerTurnRunner(deps: {
           turnSequence: 0,
           identity,
           secrets: runSecrets,
+          turnStartSubmitted: false,
           interruptSent: false,
           interruptedByStop: interruptRequested.has(turnId),
           done: runDone.promise,
         };
         activeRuns.set(turnId, activeRunRecord);
 
+        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
+          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+        }
+
         await broker.waitForCompatiblePoll(sandboxBindingRef, placementController.signal);
+        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
+          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+        }
 
         // 10. Open Harness session.
         const openAllowanceMs = Math.max(1, placementDeadlineAt - Date.now());
@@ -1951,7 +1969,17 @@ export function createWorkerTurnRunner(deps: {
         }
         sessionOpened = true;
 
-        // 11. Require confirmed durable handoff and launching state BEFORE joining participant or sending turn.start.
+        // Recheck interrupt BEFORE durable handoff, participant join, or native turn.start (B1).
+        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
+          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+        }
+
+        // Single execution + collection deadline computed once for route binding, attempt, turn.start, wait, export, and capture.
+        executionDeadlineAt = Date.now() + executionBudgetMs;
+        const deadline = new Date(executionDeadlineAt).toISOString();
+
+        // 11. Require confirmed durable handoff, route-token hash binding, and launching state
+        //     BEFORE joining participant or sending turn.start (A2 durable control auth across restart).
         if (backendSessionState !== 'materialized') {
           throw new OperationError(
             'backend_launch_unconfirmed',
@@ -1966,6 +1994,22 @@ export function createWorkerTurnRunner(deps: {
         await mutateWorkerBackendSessionOffMain(dataRoot, {
           kind: 'launching',
           attemptId,
+          routeBinding: {
+            version: 1,
+            operationId: commandInputHash({
+              attemptId,
+              inputRef: packageSnapshotId,
+              operation: 'submit',
+            }),
+            generation: '1',
+            deadline,
+            control: registration.workerControlTokenHash,
+            inference: registration.workerInferenceTokenHash,
+            capability: registration.workerCapabilityTokenHash,
+            harnessInstanceId,
+            harnessOperationId: sha256HexText(`turn.start:${turnId}:${launchId}`),
+            harnessSequence: 1,
+          },
         });
         backendSessionState = 'launching';
 
@@ -1998,9 +2042,6 @@ export function createWorkerTurnRunner(deps: {
         );
         participantJoined = true;
 
-        // Single execution + collection deadline computed once for attempt, turn.start, wait, export, and capture (A3).
-        executionDeadlineAt = Date.now() + executionBudgetMs;
-        const deadline = new Date(executionDeadlineAt).toISOString();
         await updateWorkerAttemptOffMain(
           dataRoot,
           {
@@ -2030,9 +2071,10 @@ export function createWorkerTurnRunner(deps: {
         }).catch(() => {});
 
         // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
-        // Mark dispatched BEFORE crossing the Harness boundary so a lost acknowledgement or timeout
-        // never assumes the Worker did not write to the Workspace (A2).
+        // Mark dispatched and submitted BEFORE crossing the Harness boundary so a lost acknowledgement
+        // or timeout never assumes the Worker did not write, and stop() knows turn.start was submitted (B1).
         turnStartDispatched = true;
+        activeRunRecord.turnStartSubmitted = true;
         const turnStartResult = await broker.sendHarnessCommand(
           sandboxBindingRef,
           'turn.start',
@@ -2086,25 +2128,29 @@ export function createWorkerTurnRunner(deps: {
       };
       activeRunRecord.armInterruptDeadline = armInterruptDeadline;
 
-      // If turn.interrupt arrived right during launch, deliver turn.interrupt and arm its deadline now.
-      if (interruptRequested.has(turnId) && !activeRunRecord.interruptSent) {
-        activeRunRecord.interruptSent = true;
+      // If turn.interrupt arrived right during launch or during the turn.start reply wait,
+      // ALWAYS arm the interrupt grace deadline (even if stop() already sent turn.interrupt),
+      // and send turn.interrupt if not yet sent (B1).
+      if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
         activeRunRecord.interruptedByStop = true;
         armInterruptDeadline();
-        void broker
-          .sendHarnessCommand(
-            sandboxBindingRef,
-            'turn.interrupt',
-            {
-              launchId,
-              harnessHandleId,
-              leaseId: attemptId,
-              purpose: 'interrupt',
-              turnId,
-            },
-            shutdown
-          )
-          .catch(() => {});
+        if (!activeRunRecord.interruptSent) {
+          activeRunRecord.interruptSent = true;
+          void broker
+            .sendHarnessCommand(
+              sandboxBindingRef,
+              'turn.interrupt',
+              {
+                launchId,
+                harnessHandleId,
+                leaseId: attemptId,
+                purpose: 'interrupt',
+                turnId,
+              },
+              shutdown
+            )
+            .catch(() => {});
+        }
       }
 
       let finalStatus: BrokerWorkerFinalStatus;
@@ -2398,6 +2444,10 @@ export function createWorkerTurnRunner(deps: {
       } else if (error instanceof WorkerReleaseIncompatibleError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
+      } else if (error instanceof OperationError && error.code === 'turn_interrupted') {
+        finalOutcome = 'interrupted';
+        finalError = { code: 'turn_interrupted', message: error.message };
+        workspaceCleanupVerified = true;
       } else if (error instanceof OperationError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
@@ -2845,7 +2895,9 @@ export function createWorkerTurnRunner(deps: {
       if (active) {
         active.interruptedByStop = true;
         active.armInterruptDeadline?.();
-        if (!active.interruptSent) {
+        // Only send turn.interrupt once turn.start has crossed the Harness boundary; an earlier
+        // stop is honored before native submission without sending an illegal pre-start interrupt (B1).
+        if (active.turnStartSubmitted && !active.interruptSent) {
           active.interruptSent = true;
           // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
           void broker
