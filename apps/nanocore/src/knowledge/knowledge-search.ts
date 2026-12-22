@@ -81,7 +81,7 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
         const rawPointers = await loaded.notebook.readSourcePointersAsync(
           headRes.head.notebookCommit
         );
-        const pointers = decodeWorkspaceSourcePointers(
+        const pointers = await decodeWorkspaceSourcePointers(
           workspaceId,
           loaded.head,
           loaded.scopeSchemaText,

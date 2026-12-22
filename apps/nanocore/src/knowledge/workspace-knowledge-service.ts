@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
+import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
   type HumanAttentionRow,
@@ -721,13 +722,18 @@ export async function loadNotebookForHead(
   return { workspaceRoot, head, scopeSchemaText, notebook };
 }
 
-export function decodeWorkspaceSourcePointers(
+/** How many Sources one step decodes before other work gets its turn. */
+const SOURCES_PER_STEP = 4;
+
+/** Decodes every Source of one revision. A Source that does not fit its owner refuses them all. */
+export async function decodeWorkspaceSourcePointers(
   workspaceId: string,
   head: ControlKnowledgeHead,
   scopeSchemaText: string,
   rawPointers: Readonly<Record<string, string>>
-): Map<string, SourcePointer> {
+): Promise<Map<string, SourcePointer>> {
   const result = new Map<string, SourcePointer>();
+  const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
   for (const [id, content] of Object.entries(rawPointers)) {
     result.set(
       id,
@@ -735,10 +741,12 @@ export function decodeWorkspaceSourcePointers(
         ownerScope: { kind: 'workspace', workspaceId },
         knowledgeBaseId: head.knowledgeBaseId,
         scopeSchemaText,
+        parsedSchema,
         id,
         content,
       })
     );
+    if (result.size % SOURCES_PER_STEP === 0) await yieldToMain();
   }
   return result;
 }
@@ -1034,7 +1042,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
       const loaded = await loadNotebookForHead(workspaceRoot, readRes.head, context.signal);
       const baseFiles = await loaded.notebook.readContentAsync(baseRevision);
       const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
-      const allPointers = decodeWorkspaceSourcePointers(
+      const allPointers = await decodeWorkspaceSourcePointers(
         workspaceId,
         loaded.head,
         loaded.scopeSchemaText,
@@ -1576,7 +1584,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
         const rawPointers = await loaded.notebook.readSourcePointersAsync(
           loaded.head.notebookCommit
         );
-        const pointers = decodeWorkspaceSourcePointers(
+        const pointers = await decodeWorkspaceSourcePointers(
           input.workspaceId,
           loaded.head,
           loaded.scopeSchemaText,
@@ -2213,7 +2221,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const loaded = await loadNotebookForHead(workspaceRoot, readRes.head, context.signal);
           const baseFiles = await loaded.notebook.readContentAsync(input.baseRevision);
           const rawSources = await loaded.notebook.readSourcePointersAsync(input.baseRevision);
-          const allPointers = decodeWorkspaceSourcePointers(
+          const allPointers = await decodeWorkspaceSourcePointers(
             workspaceId,
             loaded.head,
             loaded.scopeSchemaText,
@@ -2876,7 +2884,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           else candidateFiles[pagePath] = normalizedAfter;
 
           const rawSources = await loaded.notebook.readSourcePointersAsync(input.baseRevision);
-          const allPointers = decodeWorkspaceSourcePointers(
+          const allPointers = await decodeWorkspaceSourcePointers(
             workspaceId,
             loaded.head,
             loaded.scopeSchemaText,

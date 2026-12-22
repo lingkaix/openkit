@@ -189,7 +189,12 @@ async function readStored(
     read.push(readPage(id, files[`${id}.md`] as string));
     if (read.length % PAGES_PER_STEP === 0) await yieldToMain();
   }
-  const pointers = decodeWorkspaceSourcePointers(workspaceId, head, scopeSchemaText, pointerTexts);
+  const pointers = await decodeWorkspaceSourcePointers(
+    workspaceId,
+    head,
+    scopeSchemaText,
+    pointerTexts
+  );
   signal?.throwIfAborted();
   return {
     head,

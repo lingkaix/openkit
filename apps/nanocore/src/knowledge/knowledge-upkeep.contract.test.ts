@@ -425,6 +425,10 @@ it('knowledge.schema.apply: puts a reviewed schema in force once, also when the 
   ok(await call('knowledge.schema.apply', laterRequest));
   expect(ok(await call('knowledge.schema.apply', request, requestId))).toEqual(applied);
   await core.stop();
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+  expect(ok(await call('knowledge.schema.apply', request, requestId))).toEqual(applied);
+  expect(await schema()).toBe(later);
+  await core.stop();
   core = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 8 });
   const { owner } = team;
   const again = await openSession(core, owner.email.split('@')[0] as string);
@@ -462,6 +466,29 @@ it('knowledge.schema.apply: refuses a wrong request and names what is wrong', as
   expect(
     await apply({ baseRevision, schemaText: breaking, reviewedReport: await preview(breaking) })
   ).toMatchObject(refusal(400, 'not valid'));
+  const broken = 'schema_version: [broken';
+  expect(
+    await apply({ baseRevision, schemaText: broken, reviewedReport: await preview(broken) })
+  ).toMatchObject(refusal(400, 'not valid'));
+  // A report counts only as the preview gave it: with the evidence of each family, and no open problem.
+  const indexesWith = (change: object) => ({
+    ...reviewedReport,
+    dependencyInventory: reviewedReport.dependencyInventory.map((row: { family: string }) =>
+      row.family === 'indexes' ? { ...row, ...change } : row
+    ),
+  });
+  for (const change of [
+    { inventoryDigest: undefined },
+    { diagnostics: [{ code: 'schema.inventory_unavailable' }] },
+  ])
+    expect(await apply({ ...request, reviewedReport: indexesWith(change) })).toMatchObject(
+      refusal(400, 'does not prove its inventory')
+    );
+  const [first, ...others] = reviewedReport.records;
+  const records = [{ ...first, diagnostics: [{ code: 'document.unreadable' }] }, ...others];
+  expect(await apply({ ...request, reviewedReport: { ...reviewedReport, records } })).toMatchObject(
+    refusal(400, 'has problems')
+  );
   expect(await call('knowledge.schema.apply', request, undefined, team.outsider)).toMatchObject({
     status: 403,
   });

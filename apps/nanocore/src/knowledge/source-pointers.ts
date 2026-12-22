@@ -20,6 +20,7 @@ import { KnowledgeNotebook } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
 import type { WorkspaceNotebookSelection } from './notebook-workspace-selection.js';
 import {
+  type ParseScopeKnowledgeSchemaResult,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   REQUIRED_SCOPED_KNOWLEDGE_FEATURES,
@@ -83,6 +84,8 @@ export function decodeSourcePointer(input: {
   readonly ownerScope: KnowledgeOwnerScope;
   readonly knowledgeBaseId: string;
   readonly scopeSchemaText: string;
+  /** The same schema, when the caller has parsed it already. */
+  readonly parsedSchema?: ParseScopeKnowledgeSchemaResult | undefined;
   readonly id: string;
   readonly content: string;
 }): SourcePointer {
@@ -92,7 +95,7 @@ export function decodeSourcePointer(input: {
     const parsed = parseOkfDocument({ path: `sources/${id}.md`, content });
     if (!parsed.ok || parsed.document.frontmatter.type !== 'SourceSummary')
       throw new NotebookError('recovery_required');
-    const schema = parseScopeKnowledgeSchema(scopeSchemaText);
+    const schema = input.parsedSchema ?? parseScopeKnowledgeSchema(scopeSchemaText);
     if (!schema.ok) throw new NotebookError('recovery_required');
     const declaredScope = KnowledgeOwnerScopeSchema.safeParse(parsed.document.frontmatter.scope);
     const profile = validateScopeKnowledgeSchema(

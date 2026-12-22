@@ -642,7 +642,12 @@ export async function exportKnowledgePackageOffMain(input: {
   const rawPointers = await loaded.notebook.readSourcePointersAsync(revision);
   const pages = snapshot.files;
   const schema = loaded.scopeSchemaText;
-  const pointers = decodeWorkspaceSourcePointers(workspaceId, loaded.head, schema, rawPointers);
+  const pointers = await decodeWorkspaceSourcePointers(
+    workspaceId,
+    loaded.head,
+    schema,
+    rawPointers
+  );
 
   const revalidateDisclosure = () =>
     verifyExportDisclosureOffMain({

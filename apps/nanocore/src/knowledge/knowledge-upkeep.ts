@@ -251,7 +251,7 @@ async function reportOnSchema(
             impact.map(({ id, changes, needsReview }) => ({
               id,
               status: needsReview ? 'needs-review' : 'valid',
-              diagnostics: changes || needsReview ? [{ code: 'schema.eligibility_changed' }] : [],
+              diagnostics: changes || needsReview ? [{ code: INDEX_CHANGED }] : [],
             })),
             { before, after }
           )
@@ -271,13 +271,30 @@ async function reportOnSchema(
   };
 }
 
+/** What an index says when a schema only adds to it. It asks for no repair. */
+const INDEX_CHANGED = 'schema.eligibility_changed';
+
+/** Whether the report shows for each family which records it looked at, and that it saw them all. */
+const provesItsInventory = (report: SchemaReport): boolean =>
+  report.inventoryComplete &&
+  report.dependencyInventory.every(
+    ({ complete, inventoryDigest, diagnostics }) =>
+      complete && inventoryDigest !== undefined && diagnostics.length === 0
+  );
+
 /** Whether every record stays usable under the candidate, as far as the report knows. */
 const allowsApplication = (report: SchemaReport): boolean =>
-  report.inventoryComplete &&
+  provesItsInventory(report) &&
   report.schemaDiagnostics.length === 0 &&
-  report.records.every(({ status }) => status === 'valid') &&
-  report.dependencyInventory.every(({ records }) =>
-    records.every(({ status }) => status === 'valid')
+  report.records.every(
+    ({ status, diagnostics }) => status === 'valid' && diagnostics.length === 0
+  ) &&
+  report.dependencyInventory.every(({ family, records }) =>
+    records.every(
+      ({ status, diagnostics }) =>
+        status === 'valid' &&
+        diagnostics.every(({ code }) => family === 'indexes' && code === INDEX_CHANGED)
+    )
   );
 
 /** What stays behind after a change of the schema: the report that a person read, and the real one. */
@@ -308,8 +325,14 @@ function assertReviewed(
     throw invalid(
       'The reviewed report is incomplete. Somebody who sees every page has to apply it.'
     );
+  if (!provesItsInventory(report))
+    throw invalid(
+      'The reviewed report does not prove its inventory. Send it exactly as the preview gave it.'
+    );
   if (!allowsApplication(report))
-    throw invalid('The reviewed report has records that are not valid under this schema.');
+    throw invalid(
+      'The reviewed report has problems, or records that are not valid under this schema.'
+    );
 }
 
 /** The operations that inspect the notebook as a whole and change its Scope Schema. */
