@@ -2,43 +2,14 @@
   "agents/setup-ledger-records.ts": {
     "native-database": 3
   },
-  "auth/access-token-lifecycle-native.ts": {
-    "native-database": 1
-  },
-  "auth/access-token-store.ts": {
-    "native-database": 15,
-    "transaction": 1,
-    "second-writer": 5
-  },
-  "auth/admin-recovery-native.ts": {
-    "native-database": 4
-  },
   "auth/admin-recovery.ts": {
     "native-database": 4
   },
-  "auth/better-auth-native.ts": {
-    "native-database": 3
-  },
-  "auth/bootstrap-ensure-native.ts": {
-    "native-database": 4
-  },
-  "auth/bootstrap-token.ts": {
-    "native-database": 7,
-    "second-writer": 1
-  },
   "auth/canonical-user-records.ts": {
-    "native-database": 3,
-    "second-writer": 1
-  },
-  "auth/identity-tx.ts": {
-    "native-database": 3
+    "native-database": 1
   },
   "auth/identity.ts": {
     "native-database": 1
-  },
-  "auth/user-lifecycle.ts": {
-    "native-database": 4,
-    "second-writer": 2
   },
   "bootstrap/boot-workspace-walk.ts": {
     "native-database": 1
@@ -47,32 +18,20 @@
     "native-database": 9
   },
   "generative-kernel/snapshots.ts": {
-    "native-database": 3
+    "native-database": 2
   },
   "lib/native-product-reads.ts": {
     "native-database": 10
   },
-  "policy/permission-decisions.ts": {
-    "native-database": 3
-  },
   "runtime/agent-environment.ts": {
     "native-database": 7
-  },
-  "runtime/core-journal-owner.ts": {
-    "retired-path": 1
   },
   "runtime/core-journal-records.ts": {
     "native-database": 10
   },
-  "runtime/environment-operation-implementations.ts": {
-    "native-database": 1
-  },
   "runtime/execution-attempt-records.ts": {
-    "native-database": 28,
-    "transaction": 11
-  },
-  "runtime/execution-attempts.ts": {
-    "retired-path": 1
+    "native-database": 4,
+    "transaction": 1
   },
   "runtime/execution-journal.ts": {
     "native-database": 55
@@ -84,8 +43,7 @@
     "native-database": 3
   },
   "runtime/nanohost-attempt-records.ts": {
-    "native-database": 4,
-    "transaction": 1
+    "native-database": 3
   },
   "runtime/nanohost-harness-records.ts": {
     "native-database": 119,
@@ -98,29 +56,20 @@
   "runtime/nanohost-runtime-target-records.ts": {
     "native-database": 2
   },
-  "runtime/native-environment.ts": {
-    "retired-path": 1
-  },
-  "runtime/native-resume-selection.ts": {
-    "native-database": 4
-  },
   "runtime/orchestrator.ts": {
     "native-database": 1
   },
   "runtime/worker-backend-session-records.ts": {
-    "native-database": 8
+    "native-database": 6
   },
   "runtime/worker-checkpoints.ts": {
-    "native-database": 3
+    "native-database": 1
   },
   "runtime/worker-control-final-receipt.ts": {
     "native-database": 2
   },
-  "runtime/worker-runtime-provenance.ts": {
-    "native-database": 3
-  },
   "runtime/worker-storage-binding-records.ts": {
-    "native-database": 7
+    "native-database": 6
   },
   "runtime/worker-transcript.ts": {
     "native-database": 1
@@ -132,8 +81,7 @@
     "native-database": 2
   },
   "scheduler-records.ts": {
-    "native-database": 13,
-    "second-writer": 1
+    "native-database": 4
   },
   "storage/access-token-revocation-records.ts": {
     "native-database": 1,
@@ -148,17 +96,8 @@
   "storage/control-store-input.ts": {
     "native-database": 1
   },
-  "storage/core-journal-codecs.ts": {
-    "native-database": 1
-  },
   "storage/core-journal-native.ts": {
     "native-database": 1
-  },
-  "storage/core-write-ports.ts": {
-    "native-database": 1
-  },
-  "storage/core-write-reads.ts": {
-    "retired-path": 1
   },
   "storage/data-root-backup.ts": {
     "native-database": 21
@@ -190,10 +129,10 @@
     "native-database": 1
   },
   "storage/recurring-portable-history.ts": {
-    "native-database": 2
+    "native-database": 1
   },
   "storage/recurring-records.ts": {
-    "native-database": 3
+    "native-database": 2
   },
   "storage/server-owner-bindings.ts": {
     "native-database": 1
@@ -241,9 +180,6 @@
   "storage/vault-portable.ts": {
     "native-database": 1
   },
-  "storage/vault-supply.ts": {
-    "native-database": 1
-  },
   "storage/work-observations.ts": {
     "native-database": 8,
     "transaction": 2
@@ -264,9 +200,6 @@
   },
   "storage/workspace-owner-records.ts": {
     "native-database": 3
-  },
-  "storage/workspace-restore-inventory.ts": {
-    "native-database": 1
   },
   "storage/workspace-review-records.ts": {
     "native-database": 7

@@ -6,6 +6,7 @@ import {
   WorkspaceInputSnapshotReaderSchema,
   WorkspaceMaterializationRecordReaderSchema,
 } from '@openkit/protocol/retained';
+import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from '../storage/migrate.js';
 import { readRecurringOccurrence, readRecurringSchedule } from '../storage/recurring-records.js';
 import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
 import {
@@ -57,7 +58,7 @@ const workers: WorkspaceRecords = {
 
     const packages = await listExportableAgentEnvironmentPackageSnapshotsInWorker({
       workspaceId: copy.workspaceId,
-      databasePath: join(copy.root, 'db', 'workspace.sqlite'),
+      databasePath: join(copy.root, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
     });
     const known = new Set(packages.map(({ snapshotId }) => snapshotId));
     for (const table of NAMES_PACKAGE)

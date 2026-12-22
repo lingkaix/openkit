@@ -114,7 +114,7 @@ export function publishSnapshot(
   mkdirSync(root, { recursive: true });
   if (realpathSync(root) !== root)
     throw new KernelCommandError('unavailable', 'Invalid snapshot path.');
-  const destination = join(root, `${snapshotId}.sqlite`);
+  const destination = join(root, snapshotFile(snapshotId));
   if (lstatSync(destination, { throwIfNoEntry: false }))
     throw new KernelCommandError('recovery_required', 'Snapshot already exists.');
   syncCanonicalDirectory(dirname(root));
@@ -153,6 +153,11 @@ export function readLightAppSnapshots(root: string): LightAppSnapshot[] {
         compareCodeUnits(left.createdAt, right.createdAt) ||
         compareCodeUnits(left.snapshotId, right.snapshotId)
     );
+}
+
+/** Names the file that holds one recovery copy. */
+export function snapshotFile(snapshotId: string): string {
+  return `${snapshotId}.sqlite`;
 }
 
 /** Returns the directory owned by one app's recovery copies. */
