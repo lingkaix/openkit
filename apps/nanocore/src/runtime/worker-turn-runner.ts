@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
@@ -21,6 +21,7 @@ import {
   WorkerTranscriptEventRecordSchema,
   WorkerTranscriptItemRecordSchema,
   workerSessionInputPaths,
+  workerTurnCapturePaths,
 } from '@openkit/worker-protocol';
 import type { AgentManifest } from '../agents/manifest.js';
 import { selectAgent } from '../agents/selector.js';
@@ -79,7 +80,7 @@ import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import { readTeamToolSupply } from './team-tools.js';
-import { readWorkerInput } from './turn-commands.js';
+import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
 import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn, recordTurn } from './work-history-writes.js';
@@ -206,7 +207,7 @@ function isVerifiedExactSandboxStop(
 interface QueuedWorkerJob {
   readonly turn: AdmittedTurn;
   readonly start: TurnStart;
-  readonly inputText: string;
+  readonly workerInput: WorkerInput;
   readonly claim: WorkerTurnClaimResult;
   readonly storedTurn: Turn;
   readonly automationQueueEntryId?: string | undefined;
@@ -219,6 +220,8 @@ interface ActiveWorkerRun {
   readonly sandboxBindingRef: string;
   readonly sandboxRuntimeId: string;
   readonly launchId: string;
+  readonly harnessHandleId: string;
+  readonly turnSequence: number;
   readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
   /** The credentials that this process gave to the Worker. */
   readonly secrets: readonly string[];
@@ -314,7 +317,10 @@ function buildWorkerEnvironmentPackage(input: {
     teamServers,
   } = input;
   const workspaceId = turn.owner.kind === 'workspace' ? turn.owner.workspaceId : '';
-  const transcriptRoot = `/openkit/sessions/${launchId}/transcript`;
+  const sessionPaths = workerSessionInputPaths(launchId);
+  const capturePaths = workerTurnCapturePaths(turn.threadId, adapterKind, turn.id);
+  const workspaceRoot = workingDirectory.replace(/\/+$/, '') || '/';
+  const worktreePath = `${workspaceRoot === '/' ? '' : workspaceRoot}/worktrees/${launchId}`;
   const binaries =
     agent.runtime.binaries && agent.runtime.binaries.length > 0
       ? agent.runtime.binaries
@@ -351,7 +357,7 @@ function buildWorkerEnvironmentPackage(input: {
       binaries,
       command: {
         argv: ['openkit-worker-shim'],
-        workingDirectory,
+        workingDirectory: worktreePath,
         stdin: 'ignore',
         stdout: 'pipe',
         stderr: 'pipe',
@@ -367,13 +373,13 @@ function buildWorkerEnvironmentPackage(input: {
       },
     },
     workspace: {
-      root: workingDirectory,
+      root: workspaceRoot,
       inputs: [],
       generatedFiles: [],
       outputs: [
         {
           id: 'turn-output-root',
-          path: `${workerSessionInputPaths(launchId).root}/outputs`,
+          path: `${sessionPaths.root}/outputs`,
           registerAsArtifacts: true,
           retention: 'sync-on-turn-end',
         },
@@ -402,9 +408,9 @@ function buildWorkerEnvironmentPackage(input: {
         },
       },
       transcript: {
-        root: transcriptRoot,
-        eventsPath: `${transcriptRoot}/events.jsonl`,
-        itemsPath: `${transcriptRoot}/items.jsonl`,
+        root: capturePaths.root,
+        eventsPath: capturePaths.eventsPath,
+        itemsPath: capturePaths.itemsPath,
         flush: 'line',
         import: 'turn-end',
         required: true,
@@ -485,6 +491,41 @@ function buildWorkerEnvironmentPackage(input: {
     extensions: {
       openkit: {
         turnInput: inputText,
+        sessionWorkspace: {
+          layout: {
+            slots: [
+              {
+                id: 'main-worktree',
+                kind: 'worktree',
+                access: 'read-write',
+                path: worktreePath,
+                retention: 'session',
+                allowedSourceKinds: ['git', 'workspace-dir'],
+                allowedMaterializationModes: [
+                  'checkout',
+                  'fetch',
+                  'bind',
+                  'copy',
+                  'upload',
+                  'rsync',
+                ],
+                lineageRequired: true,
+                writeBack: 'reviewed-change-set',
+              },
+              {
+                id: 'turn-output',
+                kind: 'output',
+                access: 'read-write',
+                path: `${sessionPaths.root}/outputs`,
+                retention: 'turn',
+                allowedSourceKinds: ['generated'],
+                allowedMaterializationModes: ['create-empty'],
+                lineageRequired: false,
+                writeBack: 'artifact-or-reviewed-change-set',
+              },
+            ],
+          },
+        },
       },
     },
   });
@@ -936,7 +977,7 @@ export function createWorkerTurnRunner(deps: {
       requestId,
       carriage: {
         sandboxId: input.sandboxId,
-        slot: 'session-runtime',
+        slot: 'session',
         relativePath: input.relativePath,
         presence: input.presence,
         purpose: 'terminal',
@@ -954,9 +995,11 @@ export function createWorkerTurnRunner(deps: {
   }
 
   async function executeJob(job: QueuedWorkerJob): Promise<void> {
-    const { turn, start, inputText, claim, storedTurn } = job;
+    const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
     const { attemptId, launchId, packageSnapshotId } = claim;
+    const inputText = workerInput.text;
+    const deliveredInputText = submittedInput(workerInput, attemptId);
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
 
     async function closeIfTurnAlreadyEnded(): Promise<boolean> {
@@ -1250,7 +1293,7 @@ export function createWorkerTurnRunner(deps: {
         launchId,
         requestId: start.requestId,
         turn: storedTurn,
-        inputText,
+        inputText: deliveredInputText,
         agent,
         imageDigest,
         preferredLogicalModelId,
@@ -1465,31 +1508,9 @@ export function createWorkerTurnRunner(deps: {
       | 'cleanup-pending'
       | 'physical-cleaned'
       | 'cleaned' = 'none';
-    try {
-      await mutateWorkerBackendSessionOffMain(dataRoot, {
-        kind: 'materializing',
-        attemptId,
-        identity: {
-          launchId,
-          backendKind: 'openshell',
-          backendSessionId,
-          deploymentId: slot.deploymentId,
-          packageSnapshotId,
-          runtimeTargetId: slot.targetId,
-          stagingDirectoryRef: `/tmp/openkit-staging/${launchId}`,
-          transientProviderInstanceId: null,
-        },
-        backendVersion: agent.runtime.version ?? null,
-        backendLineage: { kind: 'reference', imageRef: imageDigest },
-        lineage: { workspaceId, threadId, turnId },
-        sandboxBindingRef,
-      });
-      backendSessionState = 'materializing';
-    } catch {
-      backendSessionState = 'none';
-    }
 
     let sandboxCreateAdmitted = false;
+    let sessionOpened = false;
     let participantJoined = false;
     let turnStartedOnWorker = false;
     let workspaceCleanupVerified = false;
@@ -1513,6 +1534,27 @@ export function createWorkerTurnRunner(deps: {
         finalOutcome = 'interrupted';
         return;
       }
+
+      // Durably record backend materialization BEFORE any Host Sandbox effect (A1: never swallow).
+      await mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'materializing',
+        attemptId,
+        identity: {
+          launchId,
+          backendKind: 'openshell',
+          backendSessionId,
+          deploymentId: slot.deploymentId,
+          packageSnapshotId,
+          runtimeTargetId: slot.targetId,
+          stagingDirectoryRef: `/tmp/openkit-staging/${launchId}`,
+          transientProviderInstanceId: null,
+        },
+        backendVersion: agent.runtime.version ?? null,
+        backendLineage: { kind: 'reference', imageRef: imageDigest },
+        lineage: { workspaceId, threadId, turnId },
+        sandboxBindingRef,
+      });
+      backendSessionState = 'materializing';
 
       // Register Harness BEFORE sandbox.create because the Host begins polling as soon as bridge.open runs.
       broker.registerHarness({
@@ -1597,19 +1639,13 @@ export function createWorkerTurnRunner(deps: {
         },
         shutdown
       );
-      if (backendSessionState === 'materializing') {
-        try {
-          await mutateWorkerBackendSessionOffMain(dataRoot, {
-            kind: 'transition',
-            attemptId,
-            fromState: 'materializing',
-            toState: 'materialized',
-          });
-          backendSessionState = 'materialized';
-        } catch {
-          // Retain current durable state for cleanup/recovery inspection.
-        }
-      }
+      await mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'transition',
+        attemptId,
+        fromState: 'materializing',
+        toState: 'materialized',
+      });
+      backendSessionState = 'materialized';
 
       // 7. Open Sandbox bridge.
       await executeTurnSandboxObject(hosts.objectExchange, 'bridge.open', {
@@ -1623,11 +1659,12 @@ export function createWorkerTurnRunner(deps: {
         signal: shutdown,
       });
 
-      // 8. Import Context Package JSON and collect Workspace baseline.
+      // 8. Import Agent Environment Package JSON and collect Workspace baseline.
+      const sessionPaths = workerSessionInputPaths(launchId);
       const packageBytes = Buffer.from(JSON.stringify(environmentPackage), 'utf8');
       const importRequestId = createNanoHostEffectRequest(identity, attemptId, 'reference.import', {
         slot: 'package-config',
-        relativePath: `${launchId}/package.json`,
+        relativePath: sessionPaths.packageRelativePath,
       }).requestId;
       await executeTurnTransferObject(hosts.objectExchange, 'reference.import', {
         identity,
@@ -1637,8 +1674,9 @@ export function createWorkerTurnRunner(deps: {
           sandboxId: incarnationId,
           attachmentGeneration: binding.attachmentGeneration,
           slot: 'package-config',
-          relativePath: `${launchId}/package.json`,
+          relativePath: sessionPaths.packageRelativePath,
           entryKind: 'file',
+          executable: false,
           byteLength: packageBytes.byteLength,
           sha256: sha256Text(packageBytes),
           body: packageBytes,
@@ -1725,11 +1763,20 @@ export function createWorkerTurnRunner(deps: {
       }
 
       // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by startup allowance)!
-      const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef);
+      const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef, {
+        leaseId: attemptId,
+      });
+      const capabilityLoopbackCredential = randomBytes(32).toString('base64url');
+      let inferenceLoopbackCredential = randomBytes(32).toString('base64url');
+      while (inferenceLoopbackCredential === capabilityLoopbackCredential) {
+        inferenceLoopbackCredential = randomBytes(32).toString('base64url');
+      }
       const runSecrets = [
         registration.token,
         registration.workerCapabilityToken,
         registration.workerInferenceToken,
+        capabilityLoopbackCredential,
+        inferenceLoopbackCredential,
       ];
 
       activeRunRecord = {
@@ -1739,6 +1786,8 @@ export function createWorkerTurnRunner(deps: {
         sandboxBindingRef,
         sandboxRuntimeId: incarnationId,
         launchId,
+        harnessHandleId,
+        turnSequence: 0,
         identity,
         secrets: runSecrets,
         interruptSent: false,
@@ -1747,6 +1796,7 @@ export function createWorkerTurnRunner(deps: {
       };
       activeRuns.set(turnId, activeRunRecord);
 
+      const startupDeadlineAt = Date.now() + startupBudgetMs;
       const startupController = new AbortController();
       const onShutdownStartup = () => startupController.abort();
       shutdown.addEventListener('abort', onShutdownStartup, { once: true });
@@ -1758,15 +1808,23 @@ export function createWorkerTurnRunner(deps: {
         await broker.waitForCompatiblePoll(sandboxBindingRef, startupController.signal);
 
         // 10. Open Harness session.
+        const openAllowanceMs = Math.max(1, startupDeadlineAt - Date.now());
         const sessionOpen = await broker.sendHarnessCommand(
           sandboxBindingRef,
           'session.open',
           {
             launchId,
-            packageSnapshotId,
+            harnessHandleId,
+            adapterId: adapterKind,
             maxActiveTurns: 1,
-            workspaceId,
+            bindingCompatibilityKey: sandboxAllocation.sandboxCompatibilityKey,
+            effectiveSetupGeneration: 1,
+            resume: null,
             threadId,
+            workspaceId,
+            capabilityLoopbackCredential,
+            inferenceLoopbackCredential,
+            openAllowanceMs,
           },
           startupController.signal
         );
@@ -1777,6 +1835,7 @@ export function createWorkerTurnRunner(deps: {
             409
           );
         }
+        sessionOpened = true;
 
         // 11. Join SandboxParticipant (S4 + Claimed), mark Attempt accepted, start Turn in History.
         await mutateExecutionSandboxLifecycleOffMain(
@@ -1828,21 +1887,24 @@ export function createWorkerTurnRunner(deps: {
           requestId: start.requestId,
           timestamp: new Date().toISOString(),
         }).catch(() => {});
-        if (backendSessionState === 'materialized') {
-          try {
-            await mutateWorkerBackendSessionOffMain(dataRoot, {
-              kind: 'handoff',
-              attemptId,
-            });
-            await mutateWorkerBackendSessionOffMain(dataRoot, {
-              kind: 'launching',
-              attemptId,
-            });
-            backendSessionState = 'launching';
-          } catch {
-            // Retain materialized state for cleanup/recovery inspection.
-          }
+
+        // Require confirmed durable handoff and launching state BEFORE sending turn.start (A1).
+        if (backendSessionState !== 'materialized') {
+          throw new OperationError(
+            'backend_launch_unconfirmed',
+            'Backend session is not materialized for launch.',
+            409
+          );
         }
+        await mutateWorkerBackendSessionOffMain(dataRoot, {
+          kind: 'handoff',
+          attemptId,
+        });
+        await mutateWorkerBackendSessionOffMain(dataRoot, {
+          kind: 'launching',
+          attemptId,
+        });
+        backendSessionState = 'launching';
 
         // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
         const turnStartResult = await broker.sendHarnessCommand(
@@ -1850,11 +1912,17 @@ export function createWorkerTurnRunner(deps: {
           'turn.start',
           {
             launchId,
+            harnessHandleId,
+            aepRef: sessionPaths.packagePath,
+            contextPackageId: `ctxpkg_${turnId}`,
+            contextRef: sessionPaths.contextRoot,
+            deadline,
+            leaseId: attemptId,
             packageSnapshotId,
-            requestId: start.requestId,
-            workspaceId,
             threadId,
             turnId,
+            turnSequence: activeRunRecord.turnSequence,
+            workspaceId,
             workerControlToken: registration.token,
             capabilityToken: registration.workerCapabilityToken,
             inferenceToken: registration.workerInferenceToken,
@@ -1898,7 +1966,18 @@ export function createWorkerTurnRunner(deps: {
         activeRunRecord.interruptedByStop = true;
         armInterruptDeadline();
         void broker
-          .sendHarnessCommand(sandboxBindingRef, 'turn.interrupt', { turnId }, shutdown)
+          .sendHarnessCommand(
+            sandboxBindingRef,
+            'turn.interrupt',
+            {
+              launchId,
+              harnessHandleId,
+              leaseId: attemptId,
+              purpose: 'interrupt',
+              turnId,
+            },
+            shutdown
+          )
           .catch(() => {});
       }
 
@@ -1925,6 +2004,8 @@ export function createWorkerTurnRunner(deps: {
       ).catch(() => {});
 
       // 14. Export Worker transcript files and collect Workspace changes.
+      const capturePaths = workerTurnCapturePaths(threadId, adapterKind, turnId);
+      const captureRelativeDir = capturePaths.root.slice('/openkit/threads/'.length);
       const collect = (name: 'events.jsonl' | 'items.jsonl', presence: 'required' | 'optional') =>
         collectTranscript(name, runSecrets, () =>
           exportTranscriptFile({
@@ -1933,7 +2014,7 @@ export function createWorkerTurnRunner(deps: {
             sandboxId: incarnationId,
             launchId,
             turnId,
-            relativePath: `${launchId}/transcript/${name}`,
+            relativePath: `${captureRelativeDir}/${name}`,
             presence,
             finalStatusAccepted: true,
           })
@@ -2003,12 +2084,8 @@ export function createWorkerTurnRunner(deps: {
           // Verify staged candidate bytes before publishing; on any publication failure keep staged archive intact.
           const staged = await readVerifiedStagedCandidate(captureResult);
           const { stagingPath: _stagingPath, ...durable } = captureResult;
-          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse({
-            ...durable,
-            outcome: 'candidate' as const,
-            unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
-          });
-          if (!parsedCapture.success) {
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
+          if (!parsedCapture.success || parsedCapture.data.outcome !== 'candidate') {
             throw new Error('Workspace candidate capture observation is malformed.');
           }
           await getCoreStorageClient(dataRoot).write(
@@ -2032,20 +2109,8 @@ export function createWorkerTurnRunner(deps: {
           await removePrivateTree(dirname(staged.path)).catch(() => {});
         } else if (outcome === 'no_new_head' || outcome === 'empty') {
           const { stagingPath: _stagingPath, ...durable } = captureResult;
-          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(
-            outcome === 'empty'
-              ? {
-                  ...durable,
-                  outcome: 'empty' as const,
-                  unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
-                }
-              : {
-                  ...durable,
-                  outcome: 'no_new_head' as const,
-                  unstable: typeof durable.unstable === 'boolean' ? durable.unstable : false,
-                }
-          );
-          if (!parsedCapture.success) {
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
+          if (!parsedCapture.success || parsedCapture.data.outcome !== outcome) {
             throw new Error('Workspace capture observation is malformed.');
           }
           await getCoreStorageClient(dataRoot).write(
@@ -2088,8 +2153,14 @@ export function createWorkerTurnRunner(deps: {
         AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS),
       ]);
       await broker
-        .sendHarnessCommand(sandboxBindingRef, 'session.close', { launchId }, closeTimeout)
+        .sendHarnessCommand(
+          sandboxBindingRef,
+          'session.close',
+          { launchId, harnessHandleId },
+          closeTimeout
+        )
         .catch(() => {});
+      sessionOpened = false;
 
       const wasInterrupted =
         activeRunRecord.interruptedByStop ||
@@ -2194,6 +2265,21 @@ export function createWorkerTurnRunner(deps: {
       broker.unregisterHarness(sandboxBindingRef);
     } else {
       try {
+        if (sessionOpened) {
+          const closeTimeout = AbortSignal.any([
+            shutdown,
+            AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS),
+          ]);
+          await broker
+            .sendHarnessCommand(
+              sandboxBindingRef,
+              'session.close',
+              { launchId, harnessHandleId },
+              closeTimeout
+            )
+            .catch(() => {});
+          sessionOpened = false;
+        }
         await mutateExecutionSandboxLifecycleOffMain(
           dataRoot,
           {
@@ -2424,7 +2510,7 @@ export function createWorkerTurnRunner(deps: {
           queue.push({
             turn,
             start,
-            inputText: input.text,
+            workerInput: input,
             claim,
             storedTurn,
           });
@@ -2435,7 +2521,7 @@ export function createWorkerTurnRunner(deps: {
       queue.push({
         turn,
         start,
-        inputText: input.text,
+        workerInput: input,
         claim,
         storedTurn,
       });
@@ -2479,7 +2565,13 @@ export function createWorkerTurnRunner(deps: {
             .sendHarnessCommand(
               active.sandboxBindingRef,
               'turn.interrupt',
-              { turnId: turn.turnId },
+              {
+                launchId: active.launchId,
+                harnessHandleId: active.harnessHandleId,
+                leaseId: active.attemptId,
+                purpose: 'interrupt',
+                turnId: turn.turnId,
+              },
               shutdown
             )
             .catch(() => {});
@@ -2555,7 +2647,11 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
     const { occurrence } = verified;
-    const inputText = occurrence.snapshot.prompt;
+    const workerInput: WorkerInput = {
+      itemId: reservation.inputRef.inputId,
+      text: occurrence.snapshot.prompt,
+      outcomesDigest: null,
+    };
     const claim = await claimWorkerTurnOffMain(
       dataRoot,
       {
@@ -2612,7 +2708,7 @@ export function createWorkerTurnRunner(deps: {
         credential: null,
         serverAdminTokenId: null,
       },
-      inputText,
+      workerInput,
       claim,
       storedTurn,
       automationQueueEntryId: reservation.queueEntryId,
@@ -2683,7 +2779,14 @@ export function createWorkerTurnRunner(deps: {
         active.sandboxBindingRef,
         'turn.steer',
         {
+          launchId: active.launchId,
+          harnessHandleId: active.harnessHandleId,
+          workspaceId: active.turn.workspaceId,
+          threadId: active.turn.threadId,
           turnId: input.turnId,
+          leaseId: active.attemptId,
+          packageSnapshotId: active.snapshotId,
+          turnSequence: active.turnSequence,
           input: input.input,
           inputItemId: input.inputItemId,
           inputDigest: input.inputDigest,
@@ -2831,7 +2934,7 @@ export function createWorkerTurnRunner(deps: {
                   credential: parsedCredential,
                   serverAdminTokenId: attempt.serverAdminTokenId,
                 },
-                inputText: input.text,
+                workerInput: input,
                 claim,
                 storedTurn,
               });

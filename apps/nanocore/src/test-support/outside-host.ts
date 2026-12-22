@@ -7,9 +7,13 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
+  HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
+  HarnessCommandBodySchemas,
+  HarnessCommandEnvelopeReaderSchema,
   type HostDesiredObject,
   HostDesiredSetSchema,
   type HostObjectStatus,
+  isHarnessResultBodyValid,
   NANOHOST_OBJECT_BYTE_PATHS,
 } from '@openkit/worker-protocol';
 import {
@@ -609,11 +613,16 @@ export class OutsideHost {
     }
     if (poll.status !== 200)
       throw new Error(`Core refused the Harness: ${poll.status} ${poll.text}`);
-    const command = JSON.parse(poll.text);
+    const command = HarnessCommandEnvelopeReaderSchema.parse(JSON.parse(poll.text));
     this.commands.push(command);
+    const { error } = HarnessCommandBodySchemas[command.operation].safeParse(command.body);
     const native = { nativeHandleDigest: null, nativeHandleState: 'pending' };
     const answers: Record<string, Json> = {
-      'session.open': { ...native, maxActiveTurns: command.body.maxActiveTurns, state: 'open' },
+      'session.open': {
+        ...native,
+        maxActiveTurns: command.body.maxActiveTurns ?? HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
+        state: 'open',
+      },
       'session.inspect': { ...native, childState: 'absent', cleanupState: 'clean', state: 'open' },
       'session.close': { childState: 'absent', privateState: 'absent', state: 'closed' },
       'turn.start': { ...native, state: 'started' },
@@ -627,7 +636,14 @@ export class OutsideHost {
     };
     const ordinary = answers[command.operation];
     if (!ordinary) throw new Error(`The stand-in Harness has no answer for ${command.operation}.`);
-    const answer = (await this.answer(command)) ?? { body: ordinary, disposition: 'succeeded' };
+    // The Worker software refuses a command that does not fit its contract, and so does the stand-in; the case then stops with the reason.
+    const answer: HarnessAnswer = error
+      ? { body: { reasonCode: 'unsupported' }, disposition: 'refused' }
+      : ((await this.answer(command)) ?? { body: ordinary, disposition: 'succeeded' });
+    if (error)
+      this.failure ??= new Error(`A Worker refuses this ${command.operation}: ${error.message}`);
+    if (!isHarnessResultBodyValid(command.operation, answer))
+      throw new Error(`No Worker gives this answer to ${command.operation}.`);
     const turn =
       command.operation === 'turn.start' && answer.disposition === 'succeeded'
         ? this.#newTurn(sandbox, command.body)

@@ -5,7 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { canonicalNativeEnvironment } from '@openkit/worker-protocol';
+import {
+  canonicalNativeEnvironment,
+  HarnessCommandBodySchemas,
+  HarnessCommandEnvelopeReaderSchema,
+  isHarnessResultBodyValid,
+} from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -38,6 +43,16 @@ import { createWorkerHarnessBroker, type WorkerHarnessBroker } from './worker-ha
 import type { WorkerStorageLayout } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner, type WorkerTurnBudgets } from './worker-turn-runner.js';
 import { readWorkspaceCollection } from './workspace-snapshot-chain.js';
+
+function readStoredCollectionResult(
+  workspaceDb: Database.Database,
+  collectionId: string
+): Record<string, unknown> | null {
+  const row = workspaceDb
+    .prepare('SELECT result_json FROM workspace_snapshot_collections WHERE collection_id = ?')
+    .get(collectionId) as { readonly result_json: string } | undefined;
+  return row ? (JSON.parse(row.result_json) as Record<string, unknown>) : null;
+}
 
 const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
 const EMPTY_HEAD = {
@@ -243,10 +258,22 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
     dataRoot: fixture.dataRoot,
     gateway,
     runtimeConfig,
+    readWorkerAdmission: async () => null,
+    onRawOutputStop: async () => {},
   });
 
   const transcripts = new Map<string, { events: string; items: string }>();
-  const state: FaultHarness['state'] = {
+  const importedPackages = new Map<string, { readonly scope?: { readonly requestId?: string } }>();
+  const harnessCommands: Array<{
+    readonly operation: string;
+    readonly body: Record<string, unknown>;
+  }> = [];
+  const state: FaultHarness['state'] & {
+    readonly harnessCommands: Array<{
+      readonly operation: string;
+      readonly body: Record<string, unknown>;
+    }>;
+  } = {
     createCalls: 0,
     deleteCalls: 0,
     unknownCreateNext: false,
@@ -255,6 +282,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
     silentOnInterrupt: false,
     collectCapture: () => ({ outcome: 'no_new_head', unstable: false }),
     lastCaptureIdentity: {},
+    harnessCommands,
   };
 
   // Drive broker via HTTP routes directly in-process when a Sandbox opens.
@@ -298,13 +326,12 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
             })
           );
           if (pollRes.status !== 200) return;
-          const cmd = (await pollRes.json()) as {
-            readonly harnessInstanceId: string;
-            readonly operationId: string;
-            readonly sequence: number;
-            readonly operation: string;
-            readonly body: Record<string, unknown>;
-          };
+          const cmd = HarnessCommandEnvelopeReaderSchema.parse(await pollRes.json());
+          HarnessCommandBodySchemas[cmd.operation].parse(cmd.body);
+          harnessCommands.push({
+            operation: cmd.operation,
+            body: cmd.body as Record<string, unknown>,
+          });
           const resultBody =
             cmd.operation === 'session.open'
               ? {
@@ -318,26 +345,30 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
                 : cmd.operation === 'turn.interrupt'
                   ? { childState: 'absent', state: 'interrupted' }
                   : { childState: 'absent', privateState: 'absent', state: 'closed' };
+          const settledResult = {
+            schemaVersion: 2 as const,
+            harnessInstanceId: cmd.harnessInstanceId,
+            operationId: cmd.operationId,
+            sequence: cmd.sequence,
+            disposition: 'succeeded' as const,
+            body: resultBody,
+          };
+          expect(isHarnessResultBodyValid(cmd.operation, settledResult)).toBe(true);
 
-          await hono.request(
+          const resReply = await hono.request(
             new Request('http://local/worker-control/harness/result', {
               method: 'POST',
               headers,
-              body: JSON.stringify({
-                schemaVersion: 2,
-                harnessInstanceId: cmd.harnessInstanceId,
-                operationId: cmd.operationId,
-                sequence: cmd.sequence,
-                disposition: 'succeeded',
-                body: resultBody,
-              }),
+              body: JSON.stringify(settledResult),
             })
           );
+          expect(resReply.status).toBe(204);
 
           if (cmd.operation === 'turn.start' && !state.silentAfterStart) {
             const launchId = String(cmd.body.launchId);
             const packageSnapshotId = String(cmd.body.packageSnapshotId);
-            const requestId = String(cmd.body.requestId);
+            const importedPkg = importedPackages.get(launchId);
+            const requestId = String(importedPkg?.scope?.requestId ?? '');
             const workspaceId = String(cmd.body.workspaceId);
             const threadId = String(cmd.body.threadId);
             const turnId = String(cmd.body.turnId);
@@ -369,11 +400,11 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
               kind: 'item',
               item: { type: 'assistant-message', status: 'completed', text: 'Done.' },
             };
-            transcripts.set(`${launchId}/transcript/events.jsonl`, {
+            transcripts.set(`${threadId}/codex/capture/${turnId}`, {
               events: `${JSON.stringify(terminalEvent)}\n`,
               items: `${JSON.stringify(itemRecord)}\n`,
             });
-            await hono.request(
+            const finalReply = await hono.request(
               new Request('http://local/worker-control/final-status', {
                 method: 'POST',
                 headers: {
@@ -389,6 +420,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
                 }),
               })
             );
+            expect(finalReply.status).toBe(200);
           }
           if (cmd.operation === 'turn.interrupt' && !state.silentOnInterrupt) {
             // Handled via silence in interrupt deadline test.
@@ -526,14 +558,23 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
         readonly workSlot?: string;
         readonly collectionId?: string;
       };
+      readonly importPayload?: { readonly body?: Buffer };
     }) => {
       if (req.spec.operation === 'import') {
+        if (req.importPayload?.body) {
+          const parsedPkg = JSON.parse(req.importPayload.body.toString('utf8')) as {
+            readonly scope?: { readonly launchId?: string; readonly requestId?: string };
+          };
+          if (parsedPkg.scope?.launchId) {
+            importedPackages.set(parsedPkg.scope.launchId, parsedPkg);
+          }
+        }
         return { byteLength: 10, reference: 'sandbox://imported' };
       }
       if (req.spec.operation === 'export') {
         const rel = req.spec.relativePath ?? '';
-        const launchPrefix = rel.split('/transcript/')[0] ?? '';
-        const pair = transcripts.get(`${launchPrefix}/transcript/events.jsonl`);
+        const captureDir = rel.replace(/\/(?:events|items)\.jsonl$/, '');
+        const pair = transcripts.get(captureDir);
         if (!pair) return { state: 'absent' };
         const content = rel.endsWith('events.jsonl') ? pair.events : pair.items;
         const dir = join(tmpdir(), `openkit-fault-exp-${randomUUID()}`);
@@ -1050,5 +1091,183 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     const afterInterruptEnded = await h.waitForTurnTerminal(afterInterrupt.turnId);
     expect(afterInterruptEnded.status).toBe('completed');
     expect(h.state.createCalls).toBe(4);
+  });
+
+  it('refuses launch before turn.start when backend handoff or launching persistence fails (review2-n2-a29b30f79 A1)', async () => {
+    const h = createFaultHarness({
+      startupMs: 5_000,
+      executionMs: 5_000,
+      interruptGraceMs: 2_000,
+      stopWaitMs: 5_000,
+    });
+    harnesses.push(h);
+    // Warm up the storage worker's open nanohost handle before installing the fault trigger,
+    // matching a running Core whose nanohost database is already admitted.
+    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toEqual([]);
+    const nanoDbPath = serverStoragePath(h.fixture.dataRoot, 'nanohost');
+
+    // 1. Force handoff update to fail via SQLite trigger on nanohost.sqlite.
+    const db1 = new Database(nanoDbPath);
+    db1.exec(`
+      CREATE TRIGGER fail_handoff_update
+      BEFORE UPDATE OF workspace_handoff_state ON worker_backend_sessions
+      WHEN NEW.workspace_handoff_state = 'complete'
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_handoff_failure');
+      END;
+    `);
+    db1.close();
+
+    const first = await h.admitTask('Handoff fails');
+    await h.runner.turnExecution.begin(first, {
+      requestId: first.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const firstEnded = await h.waitForTurnTerminal(first.turnId);
+    expect(firstEnded.status).toBe('failed');
+    expect(h.state.harnessCommands.filter((c) => c.operation === 'turn.start')).toHaveLength(0);
+    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(0);
+
+    // 2. Drop handoff trigger and force launching update to fail.
+    const db2 = new Database(nanoDbPath);
+    db2.exec(`
+      DROP TRIGGER fail_handoff_update;
+      CREATE TRIGGER fail_launching_update
+      BEFORE UPDATE OF state ON worker_backend_sessions
+      WHEN NEW.state = 'launching'
+      BEGIN
+        SELECT RAISE(ABORT, 'injected_launching_failure');
+      END;
+    `);
+    db2.close();
+
+    const second = await h.admitTask('Launching fails');
+    await h.runner.turnExecution.begin(second, {
+      requestId: second.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const secondEnded = await h.waitForTurnTerminal(second.turnId);
+    expect(secondEnded.status).toBe('failed');
+    expect(h.state.harnessCommands.filter((c) => c.operation === 'turn.start')).toHaveLength(0);
+    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(0);
+
+    const db3 = new Database(nanoDbPath);
+    db3.exec(`DROP TRIGGER fail_launching_update;`);
+    db3.close();
+  });
+
+  it('refuses missing or wrong-type capture unstable flag and preserves explicit booleans (review2-n2-fbc9206d7 A1)', async () => {
+    const h = createFaultHarness({
+      startupMs: 5_000,
+      executionMs: 5_000,
+      interruptGraceMs: 2_000,
+      stopWaitMs: 5_000,
+    });
+    harnesses.push(h);
+
+    // 1. Missing unstable flag must fail closed before capturePublish.
+    h.state.collectCapture = () => ({ outcome: 'no_new_head' });
+    const missingFlag = await h.admitTask('Missing unstable flag');
+    await h.runner.turnExecution.begin(missingFlag, {
+      requestId: missingFlag.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const missingEnded = await h.waitForTurnTerminal(missingFlag.turnId);
+    expect(missingEnded.status).toBe('failed');
+    expect(missingEnded.error?.code).toBe('workspace_publication_failed');
+    expect(
+      readStoredCollectionResult(
+        h.fixture.workspace,
+        String(h.state.lastCaptureIdentity.collectionId)
+      )
+    ).toBeNull();
+    harnesses.pop();
+    await h.cleanup();
+
+    // 2. Wrong-type unstable flag must fail closed before capturePublish.
+    const h2 = createFaultHarness({
+      startupMs: 5_000,
+      executionMs: 5_000,
+      interruptGraceMs: 2_000,
+      stopWaitMs: 5_000,
+    });
+    harnesses.push(h2);
+    h2.state.collectCapture = () => ({ outcome: 'no_new_head', unstable: 'false' });
+    const badType = await h2.admitTask('String unstable flag');
+    await h2.runner.turnExecution.begin(badType, {
+      requestId: badType.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const badTypeEnded = await h2.waitForTurnTerminal(badType.turnId);
+    expect(badTypeEnded.status).toBe('failed');
+    expect(badTypeEnded.error?.code).toBe('workspace_publication_failed');
+    expect(
+      readStoredCollectionResult(
+        h2.fixture.workspace,
+        String(h2.state.lastCaptureIdentity.collectionId)
+      )
+    ).toBeNull();
+    harnesses.pop();
+    await h2.cleanup();
+
+    // 3. Explicit unstable: true and unstable: false both publish and retain their exact boolean.
+    const h3 = createFaultHarness({
+      startupMs: 5_000,
+      executionMs: 5_000,
+      interruptGraceMs: 2_000,
+      stopWaitMs: 5_000,
+    });
+    harnesses.push(h3);
+    h3.state.collectCapture = () => ({
+      outcome: 'no_new_head',
+      unstable: true,
+      head: EMPTY_HEAD,
+      previousHead: EMPTY_HEAD,
+      acceptedBase: EMPTY_HEAD,
+    });
+    const unstableTrue = await h3.admitTask('Explicit unstable true');
+    await h3.runner.turnExecution.begin(unstableTrue, {
+      requestId: unstableTrue.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const trueEnded = await h3.waitForTurnTerminal(unstableTrue.turnId);
+    expect(trueEnded.status).toBe('completed');
+    const trueCol = readStoredCollectionResult(
+      h3.fixture.workspace,
+      String(h3.state.lastCaptureIdentity.collectionId)
+    );
+    expect(trueCol?.unstable).toBe(true);
+
+    h3.state.collectCapture = () => ({ outcome: 'no_new_head', unstable: false });
+    const unstableFalse = await h3.admitTask('Explicit unstable false');
+    await h3.runner.turnExecution.begin(unstableFalse, {
+      requestId: unstableFalse.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const falseEnded = await h3.waitForTurnTerminal(unstableFalse.turnId);
+    expect(falseEnded.status).toBe('completed');
+    const falseCol = readStoredCollectionResult(
+      h3.fixture.workspace,
+      String(h3.state.lastCaptureIdentity.collectionId)
+    );
+    expect(falseCol?.unstable).toBe(false);
   });
 });

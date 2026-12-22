@@ -1,0 +1,1178 @@
+// openkit-test-platform: posix
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import {
+  canonicalNativeEnvironment,
+  WorkerCanonicalEventRecordEmissionSchema,
+  workerSessionInputPaths,
+  workerTurnCapturePaths,
+} from '@openkit/worker-protocol';
+import Database from 'better-sqlite3';
+import { Hono } from 'hono';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  type SandboxIntegrationClient,
+  type WorkerAdapterResult,
+  WorkerHarness,
+  type WorkerResidentAdapter,
+  type WorkerResidentTurnInput,
+} from '../../../../packages/worker-shim/src/index.js';
+import type { GatewayModule } from '../composition/gateway.js';
+import type { HostsCoreModule } from '../composition/hosts.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { ProviderRegistry } from '../providers/registry.js';
+import { commandInputHash } from '../storage/control-store-input.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
+import { serverStoragePath } from '../storage/fs-layout.js';
+import { applyServerOwnerJournal } from '../storage/migrate.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { createGate, respondGate } from './gate.js';
+import {
+  admitOutcomeTurn,
+  admitStartedTurn,
+  readWorkerInput,
+  recordInputConsumed,
+  submittedInput,
+} from './turn-commands.js';
+import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from './work-history-writes.js';
+import { createWorkerHarnessBroker } from './worker-harness-broker.js';
+import type { WorkerStorageLayout } from './worker-storage-binding-records.js';
+import { createWorkerTurnRunner } from './worker-turn-runner.js';
+
+const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
+const EMPTY_HEAD = {
+  tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+};
+
+const REAL_SHIM_REPORT = {
+  contract: 'openkit-worker-v2',
+  adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
+};
+
+const cleanupDirs: string[] = [];
+const activeFixtures: StorageFixture[] = [];
+const stoppers: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (stoppers.length > 0) {
+    await stoppers.pop()?.();
+  }
+  while (activeFixtures.length > 0) {
+    await activeFixtures.pop()?.close();
+  }
+  await shutdownAllCoreStorageClients();
+  while (cleanupDirs.length > 0) {
+    rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function waitFor(
+  predicate: () => Promise<boolean> | boolean,
+  label: string,
+  timeoutMs = 15_000
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for ${label}.`);
+}
+
+function createFakeSandboxIntegration(hono: Hono) {
+  let activeInferenceObserver:
+    | ((path: string, request: unknown, kind: string) => Promise<void>)
+    | undefined;
+  const client = {
+    baseUrl: 'http://local',
+    ready: Promise.resolve(),
+    workerControlFetch: async (path: string, init: RequestInit) => {
+      const url =
+        path.startsWith('http://') || path.startsWith('https://') ? path : `http://local${path}`;
+      const response = await hono.request(
+        new Request(url, {
+          method: init.method ?? 'POST',
+          headers: init.headers,
+          body: init.body,
+          signal: init.signal,
+        })
+      );
+      return {
+        ok: response.ok,
+        status: response.status,
+        text: () => response.text(),
+      };
+    },
+    registerSessionLoopback: () => {},
+    destroySessionLoopback: () => {},
+    openCredentialAgentSocket: async () => '/tmp/unused-credential-agent.sock',
+    bindTurnRouteTokens: async (
+      _launchId: string,
+      _tokens: unknown,
+      _helper: unknown,
+      _actionClient: unknown,
+      onInference?: (path: string, request: unknown, kind: string) => Promise<void>
+    ) => {
+      activeInferenceObserver = onInference;
+    },
+    clearTurnRouteTokens: async () => {
+      activeInferenceObserver = undefined;
+    },
+    drainTurn: async () => 0,
+    close: async () => {},
+  } as unknown as SandboxIntegrationClient;
+  return {
+    client,
+    notifyNativeInference: async (text: string) => {
+      await activeInferenceObserver?.(
+        '/v1/responses',
+        { input: [{ role: 'user', content: text }] },
+        'primary'
+      );
+    },
+  };
+}
+
+function setupRealShimEnvironment(options?: {
+  readonly holdTurn?: boolean;
+  readonly onInputReceived?: (turnInput: WorkerResidentTurnInput) => void;
+}) {
+  const userId = allocateEntityId('usr');
+  const fixture = createStorageFixture([userId]);
+  activeFixtures.push(fixture);
+  const targetId = 'host-real-shim';
+  const deploymentId = 'dep-real-shim';
+  const physicalEpoch = allocateEntityId('hepoch');
+  const receiptStoreId = 'b'.repeat(64);
+  const now = '2026-12-22T05:00:00.000Z';
+
+  fixture.core
+    .prepare(
+      `INSERT INTO users (id, display_name, email, email_verified, kind, status)
+       VALUES (?, 'Owner', ?, 1, 'human', 'active')`
+    )
+    .run(userId, `${userId}@example.test`);
+
+  const root = mkdtempSync(join(tmpdir(), 'openkit-real-shim-'));
+  cleanupDirs.push(root);
+  const sandboxRoot = join(root, 'openkit');
+  const threadRoot = join(root, 'threads');
+  const privateRoot = join(root, 'private');
+  const workspaceHostDir = join(sandboxRoot, 'workspace');
+  mkdirSync(workspaceHostDir, { recursive: true });
+  mkdirSync(threadRoot, { recursive: true });
+  mkdirSync(privateRoot, { recursive: true });
+
+  const layout: WorkerStorageLayout = {
+    family: 'openkit-base',
+    version: '1',
+    uid: 1000,
+    gid: 1000,
+    workingDirectory: workspaceHostDir,
+    platform: { os: 'linux', architecture: 'x86_64' },
+    targets: [{ target: workspaceHostDir }],
+  };
+
+  const defaultsDigest = `sha256:${createHash('sha256')
+    .update(canonicalNativeEnvironment({}), 'utf8')
+    .digest('hex')}`;
+  const nhPath = serverStoragePath(fixture.dataRoot, 'nanohost');
+  mkdirSync(dirname(nhPath), { recursive: true });
+  const nh = new Database(nhPath);
+  try {
+    applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+    nh.prepare(
+      `INSERT INTO nanohost_runtime_targets (
+         target_id, identity_id, deployment_id, connection_generation,
+         predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+         observed_at, slot_count, lifecycle_state, reattach_pending
+       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, ?, 1, 'Online', 0)`
+    ).run(targetId, targetId, deploymentId, physicalEpoch, receiptStoreId, now);
+
+    const inputDigest = commandInputHash(
+      materializeRuntimeImage({ kind: 'reference', pullPolicy: 'never', ref: IMAGE_DIGEST })
+    );
+    nh.prepare(
+      `INSERT INTO worker_image_settlements (
+         request_id, operation, authored_artifact_id, authored_artifact_version,
+         authored_content_digest, input_digest, outcome, image_digest, failure_code,
+         native_environment_json, created_at, schema_version
+       ) VALUES (?, 'image.acquire', 'art_img', 1, ?, ?, 'success', ?, NULL, ?, ?, 1)`
+    ).run(
+      'req_img_real_shim',
+      `sha256:${'1'.repeat(64)}`,
+      inputDigest,
+      IMAGE_DIGEST,
+      JSON.stringify({ imageDigest: IMAGE_DIGEST, defaultsDigest, values: {} }),
+      now
+    );
+    nh.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    nh.close();
+  }
+
+  const providerRegistry = new ProviderRegistry([
+    {
+      baseUrl: 'https://openrouter.ai/api/v1',
+      defaultModel: 'openai/gpt-5.1',
+      displayName: 'Agent OpenRouter',
+      id: 'agent-openrouter',
+      kind: 'custom',
+      models: ['openai/gpt-5.1'],
+      vendor: 'openrouter',
+    },
+  ]);
+
+  const runtimeConfig = {
+    current: () => ({
+      version: 1,
+      openKitConfig: { security: {} },
+      agentManifests: [
+        {
+          schemaVersion: 1,
+          id: 'agent_codex_host',
+          displayName: 'Codex Worker',
+          models: {
+            preferredLogicalModelId: 'smart',
+            allowedLogicalModelIds: ['smart'],
+          },
+          runtime: {
+            kind: 'codex',
+            adapter: 'codex',
+            binaries: [
+              { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+              { id: 'node', path: '/usr/local/bin/node' },
+              { id: 'codex', path: '/usr/local/bin/codex' },
+            ],
+            version: '1.0.0',
+            image: { kind: 'reference', pullPolicy: 'never', ref: IMAGE_DIGEST },
+          },
+          extensions: {},
+        },
+      ],
+      gatewayConfig: {
+        schemaVersion: 1,
+        enabled: true,
+        defaultLogicalModelId: 'smart',
+        logicalModels: [
+          {
+            id: 'smart',
+            displayName: 'Smart',
+            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+            routes: [
+              {
+                id: 'primary',
+                providerProfileId: 'agent-openrouter',
+                providerModel: 'openai/gpt-5.1',
+              },
+            ],
+          },
+        ],
+        requiredFeatures: [],
+      },
+      providerRegistry,
+      workspaceConfigs: [],
+      userConfigs: [],
+    }),
+  } as unknown as RuntimeConfigManager;
+
+  const gateway = {
+    providerCredentialConfigured: () => true,
+    providerSubscriptionAccountManager: undefined,
+  } as unknown as GatewayModule;
+
+  const shutdown = new AbortController();
+  const broker = createWorkerHarnessBroker({
+    dataRoot: fixture.dataRoot,
+    gateway,
+    runtimeConfig,
+    readWorkerAdmission: async () => null,
+    onRawOutputStop: async () => {},
+    onInputConsumed: async ({ workspaceId, turnId, leaseId, submissionId, inputDigest }) => {
+      const history = {
+        ...workspaceHistory(fixture.dataRoot, workspaceId, CORE_CALLER),
+        signal: shutdown.signal,
+      };
+      const turn = await getTurn(history, turnId);
+      await recordInputConsumed(history, turn, leaseId, { submissionId, inputDigest });
+    },
+  });
+
+  const hono = new Hono();
+  broker.mountRoutes(hono as never);
+  const fakeIntegration = createFakeSandboxIntegration(hono);
+
+  const observedInputs: string[] = [];
+  let releaseHeldTurn: ((result?: WorkerAdapterResult) => void) | null = null;
+  let heldTurnEntered!: () => void;
+  const heldTurnStarted = new Promise<void>((resolve) => {
+    heldTurnEntered = resolve;
+  });
+
+  const adapter: WorkerResidentAdapter = {
+    createInputConsumptionObserver: (_adapterId, leaseId, turnInput, emit) => {
+      const submissionId = sha256Hex(leaseId);
+      let reported = false;
+      return async () => {
+        if (reported || !turnInput.endsWith(`OpenKit submission ${submissionId}`)) return;
+        reported = true;
+        await emit({
+          type: 'input.consumed',
+          data: {
+            submissionId,
+            inputDigest: sha256Hex(turnInput),
+          },
+        });
+      };
+    },
+    async openSession() {
+      let markExited!: () => void;
+      const exited = new Promise<void>((resolve) => {
+        markExited = resolve;
+      });
+      let closed = false;
+      return {
+        exited,
+        childState: () => (closed ? 'absent' : 'running'),
+        async close() {
+          closed = true;
+          markExited();
+        },
+        async nativeHandle() {
+          return { state: 'pending' as const };
+        },
+        async startTurn(turnInput) {
+          observedInputs.push(turnInput.turnInput);
+          options?.onInputReceived?.(turnInput);
+          let resolveTurn!: (result: WorkerAdapterResult) => void;
+          const settled = new Promise<WorkerAdapterResult>((resolve) => {
+            resolveTurn = resolve;
+          });
+          if (options?.holdTurn) {
+            releaseHeldTurn = (result) =>
+              resolveTurn(
+                result ?? {
+                  assistantText: 'Released.',
+                  status: 'completed',
+                  stopReason: 'completed',
+                }
+              );
+            heldTurnEntered();
+          } else {
+            void fakeIntegration.notifyNativeInference(turnInput.turnInput).then(() => {
+              resolveTurn({
+                assistantText: 'Real worker-shim completed.',
+                status: 'completed',
+                stopReason: 'completed',
+              });
+            });
+          }
+          return {
+            settled,
+            async interrupt() {
+              resolveTurn({
+                assistantText: '',
+                status: 'interrupted',
+                stopReason: 'aborted',
+                interruptRequested: true,
+              });
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const harness = new WorkerHarness({
+    adapters: { codex: adapter },
+    environment: {},
+    integration: fakeIntegration.client,
+    rootDirectory: privateRoot,
+    sandboxRoot,
+    threadRootDirectory: threadRoot,
+  });
+
+  const activePollLoops: Array<ReturnType<typeof setInterval>> = [];
+  const pollErrors: Error[] = [];
+  const harnessesSeen = new Map<string, number>();
+
+  const startRealHarnessPolling = (binding: {
+    readonly sandboxBindingRef: string;
+    readonly sandboxIntegrationBindingRef: string;
+  }) => {
+    const headers = {
+      'content-type': 'application/json',
+      'x-openkit-sandbox-binding': binding.sandboxBindingRef,
+      'x-openkit-integration-binding': binding.sandboxIntegrationBindingRef,
+    };
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy || shutdown.signal.aborted) return;
+      busy = true;
+      void (async () => {
+        try {
+          const pollRes = await hono.request(
+            new Request('http://local/worker-control/harness/poll', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                schemaVersion: 2,
+                report: REAL_SHIM_REPORT,
+                harnesses: [...harnessesSeen.entries()].map(
+                  ([harnessInstanceId, nextSequence]) => ({
+                    harnessInstanceId,
+                    nextSequence,
+                  })
+                ),
+              }),
+            })
+          );
+          if (pollRes.status === 204 || pollRes.status === 401) return;
+          if (pollRes.status !== 200) {
+            throw new Error(`Unexpected poll status ${pollRes.status}: ${await pollRes.text()}`);
+          }
+          const envelope = (await pollRes.json()) as Parameters<WorkerHarness['handle']>[0];
+          const expectedNext = harnessesSeen.get(envelope.harnessInstanceId) ?? 0;
+          if (envelope.sequence !== expectedNext) {
+            throw new Error(
+              `Real harness expected sequence ${expectedNext} but received ${envelope.sequence}`
+            );
+          }
+          harnessesSeen.set(envelope.harnessInstanceId, expectedNext + 1);
+          // Assert Core emitted the exact real container paths under /openkit/sessions/<launchId>,
+          // then project them onto this test's non-root temp sandboxRoot (matching container mount).
+          let deliveredEnvelope = envelope;
+          if (envelope.operation === 'turn.start') {
+            const body = envelope.body as Record<string, unknown>;
+            const expectedPaths = workerSessionInputPaths(String(body.launchId));
+            if (
+              body.aepRef !== expectedPaths.packagePath ||
+              body.contextRef !== expectedPaths.contextRoot
+            ) {
+              throw new Error(
+                `Core emitted unexpected container paths: aepRef=${String(body.aepRef)} contextRef=${String(body.contextRef)}`
+              );
+            }
+            deliveredEnvelope = {
+              ...envelope,
+              body: {
+                ...body,
+                aepRef: join(sandboxRoot, expectedPaths.packagePath.slice('/openkit/'.length)),
+                contextRef: join(sandboxRoot, expectedPaths.contextRoot.slice('/openkit/'.length)),
+              },
+            };
+          }
+          const result = await harness.handle(deliveredEnvelope);
+          if (result.disposition !== 'succeeded') {
+            pollErrors.push(
+              new Error(
+                `Real WorkerHarness refused ${envelope.operation}: ${JSON.stringify(result)}`
+              )
+            );
+          }
+          const resReply = await hono.request(
+            new Request('http://local/worker-control/harness/result', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(result),
+            })
+          );
+          if (resReply.status !== 204) {
+            throw new Error(`Harness result refused ${resReply.status}: ${await resReply.text()}`);
+          }
+        } catch (error) {
+          pollErrors.push(error instanceof Error ? error : new Error(String(error)));
+        } finally {
+          busy = false;
+        }
+      })();
+    }, 15);
+    activePollLoops.push(timer);
+  };
+
+  const objectExchange = {
+    waitForSessionReady: async () => {},
+    startSandboxObject: async (req: {
+      readonly spec: {
+        readonly incarnationId: string;
+        readonly sandboxId: string;
+        readonly createRequestId: string;
+        readonly sandboxBindingRef: string;
+        readonly sandboxIntegrationBindingRef: string;
+        readonly storage: {
+          readonly attachmentGeneration: number;
+          readonly layoutDigest: string;
+          readonly scopeDigest: string;
+          readonly storageRef: string;
+          readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
+        };
+      };
+    }) => {
+      const { spec } = req;
+      fixture.core
+        .prepare(
+          `INSERT OR REPLACE INTO host_desired_objects (
+             target_id, object_id, kind, want, spec_json, spec_digest,
+             desired_revision, ever_contacted, origin_epoch_id, last_status_json,
+             created_at, updated_at, schema_version
+           ) VALUES (?, ?, 'sandbox', 'run', ?, ?, 1, 1, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          targetId,
+          spec.incarnationId,
+          JSON.stringify(spec),
+          `sha256:${'a'.repeat(64)}`,
+          physicalEpoch,
+          JSON.stringify({ id: spec.incarnationId, kind: 'sandbox', phase: 'running' }),
+          now,
+          now
+        );
+      startRealHarnessPolling({
+        sandboxBindingRef: spec.sandboxBindingRef,
+        sandboxIntegrationBindingRef: spec.sandboxIntegrationBindingRef,
+      });
+      const targets = spec.storage.targets
+        .map((t) => ({ ...t, initialized: true }))
+        .sort((a, b) => (a.target < b.target ? -1 : 1));
+      return {
+        requestId: spec.createRequestId,
+        state: 'created',
+        outcomeDigest: `sha256:${sha256CanonicalJson({
+          sandboxId: spec.sandboxId,
+          state: 'created',
+          storage: { ...spec.storage, targets },
+        })}`,
+      };
+    },
+    awaitSandboxBridgeOpen: async () => ({ bridgeOpen: true }),
+    stopSandboxObject: async (req: {
+      readonly incarnationId: string;
+      readonly sandboxId: string;
+      readonly originPhysicalEpoch: string;
+    }) => {
+      const proof = {
+        kind: 'exact_stop',
+        incarnationId: req.incarnationId,
+        sandboxId: req.sandboxId,
+        originPhysicalEpoch: req.originPhysicalEpoch,
+        observingPhysicalEpoch: physicalEpoch,
+        writerObservation: {},
+      };
+      fixture.core
+        .prepare(
+          `UPDATE host_desired_objects
+           SET want = 'absent',
+               last_status_json = ?,
+               updated_at = ?
+           WHERE target_id = ? AND object_id = ?`
+        )
+        .run(
+          JSON.stringify({ id: req.incarnationId, kind: 'sandbox', phase: 'absent', proof }),
+          new Date().toISOString(),
+          targetId,
+          req.incarnationId
+        );
+      return {
+        sandboxId: req.sandboxId,
+        incarnationId: req.incarnationId,
+        state: 'deleted',
+        proofKind: 'exact',
+        originPhysicalEpoch: req.originPhysicalEpoch,
+        observingPhysicalEpoch: physicalEpoch,
+        proof,
+      };
+    },
+    runTransferObject: async (req: {
+      readonly spec: {
+        readonly operation: string;
+        readonly mode?: string;
+        readonly slot?: string;
+        readonly relativePath?: string;
+      };
+      readonly importPayload?: { readonly body?: Buffer };
+    }) => {
+      if (req.spec.operation === 'import') {
+        if (
+          req.spec.slot === 'package-config' &&
+          req.spec.relativePath &&
+          req.importPayload?.body
+        ) {
+          const dest = join(sandboxRoot, 'sessions', req.spec.relativePath);
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, req.importPayload.body);
+        }
+        return { byteLength: req.importPayload?.body?.byteLength ?? 0, reference: 'sandbox://ok' };
+      }
+      if (req.spec.operation === 'export') {
+        const rel = req.spec.relativePath ?? '';
+        const sourcePath = join(threadRoot, rel);
+        try {
+          const bytes = readFileSync(sourcePath);
+          const stageDir = mkdtempSync(join(tmpdir(), 'openkit-real-shim-exp-'));
+          cleanupDirs.push(stageDir);
+          const stagingPath = join(stageDir, 'file');
+          writeFileSync(stagingPath, bytes);
+          return { state: 'exported', stagingPath };
+        } catch {
+          return { state: 'absent' };
+        }
+      }
+      if (req.spec.operation === 'collect') {
+        return req.spec.mode === 'baseline'
+          ? { outcome: 'baseline', head: EMPTY_HEAD }
+          : { outcome: 'no_new_head', unstable: false };
+      }
+      return {};
+    },
+  };
+
+  const hosts = {
+    objectExchange,
+    readCurrentReadiness: () => ({
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      connectionGeneration: 1,
+      physicalEpoch,
+      receiptStoreId,
+    }),
+  } as unknown as HostsCoreModule;
+
+  const runner = createWorkerTurnRunner({
+    dataRoot: fixture.dataRoot,
+    hosts,
+    gateway,
+    runtimeConfig,
+    runtimeEffects: {
+      inspectImage: async () => ({
+        imageDigest: IMAGE_DIGEST,
+        environmentDefaults: { imageDigest: IMAGE_DIGEST, defaultsDigest, values: {} },
+        layout,
+      }),
+    },
+    broker,
+    budgets: {
+      startupMs: 10_000,
+      executionMs: 10_000,
+      interruptGraceMs: 5_000,
+      stopWaitMs: 5_000,
+    },
+    shutdown: shutdown.signal,
+  });
+
+  stoppers.push(async () => {
+    shutdown.abort();
+    for (const timer of activePollLoops) clearInterval(timer);
+    await runner.stop();
+  });
+
+  const userHistory = workspaceHistory(fixture.dataRoot, fixture.workspaceId, {
+    kind: 'user',
+    userId,
+    isDeploymentAdministrator: true,
+  });
+  const coreHistory = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+
+  return {
+    fixture,
+    userId,
+    broker,
+    hono,
+    runner,
+    userHistory,
+    coreHistory,
+    observedInputs,
+    pollErrors,
+    threadRoot,
+    heldTurnStarted,
+    releaseHeldTurn: () => releaseHeldTurn?.(),
+    async admitTask(inputText: string, existingThreadId?: string) {
+      const threadId = existingThreadId ?? allocateEntityId('th');
+      if (!existingThreadId) {
+        const createdAt = new Date().toISOString();
+        await createThread(coreHistory, {
+          id: threadId,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          name: 'Real shim thread',
+          preview: 'Real shim thread',
+          visibility: 'workspace',
+          entryPath: 'conversation',
+          createdAt,
+          updatedAt: createdAt,
+          status: 'active',
+        } as never);
+      }
+      const requestId = randomUUID();
+      const { turn } = await admitStartedTurn(userHistory, 'task.start', {
+        requestId,
+        threadId,
+        actor: { kind: 'user', id: userId },
+        authentication: null,
+        choices: { agentId: 'agent_codex_host' },
+        facts: {
+          agentId: 'agent_codex_host',
+          text: inputText,
+          agentProfileId: null,
+          configVersion: 1,
+          captureCoverage: { scope: 'server', value: 'off' },
+        },
+      });
+      return {
+        workspaceId: fixture.workspaceId,
+        threadId,
+        turnId: turn.id,
+        requestId,
+      };
+    },
+    async waitForTerminal(turnId: string) {
+      await waitFor(async () => {
+        if (pollErrors.length > 0) throw pollErrors[0]!;
+        const meta = await getTurnMetadata(coreHistory, turnId);
+        return meta.completedAt !== null;
+      }, `turn ${turnId} terminal`);
+      return getTurn(coreHistory, turnId);
+    },
+  };
+}
+
+describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBroker + WorkerTurnRunner', () => {
+  it('completes a full session.open -> turn.start -> live heartbeat/events/final-status -> session.close cycle with real WorkerHarness', async () => {
+    const env = setupRealShimEnvironment();
+    const task = await env.admitTask('Solve with real worker-shim.');
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+
+    const finished = await env.waitForTerminal(task.turnId);
+    expect(env.pollErrors).toEqual([]);
+    expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
+    expect(env.observedInputs).toEqual(['Solve with real worker-shim.']);
+    expect(
+      finished.items.some(
+        (item) => item.type === 'assistant-message' && item.text === 'Real worker-shim completed.'
+      )
+    ).toBe(true);
+    expect(await listOpenExecutionSandboxesOffMain(env.fixture.dataRoot)).toHaveLength(0);
+
+    // Real worker-shim wrote events.jsonl and items.jsonl at workerTurnCapturePaths!
+    const expectedCapture = workerTurnCapturePaths(task.threadId, 'codex', task.turnId);
+    const rel = expectedCapture.eventsPath.slice('/openkit/threads/'.length);
+    expect(readFileSync(join(env.threadRoot, rel), 'utf8')).toContain('turn.completed');
+  });
+
+  it('interrupts an active Turn on the real WorkerHarness with schema-valid turn.interrupt', async () => {
+    const env = setupRealShimEnvironment({ holdTurn: true });
+    const task = await env.admitTask('Wait until interrupted.');
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+
+    await env.heldTurnStarted;
+    await env.runner.turnExecution.stop(task);
+    const finished = await env.waitForTerminal(task.turnId);
+    expect(env.pollErrors).toEqual([]);
+    expect(finished.status).toBe('interrupted');
+    expect(await listOpenExecutionSandboxesOffMain(env.fixture.dataRoot)).toHaveLength(0);
+  });
+
+  it('delivers submittedInput mark on outcome Turns and refuses bad input.consumed BEFORE acking /events/append', async () => {
+    const env = setupRealShimEnvironment();
+    const wsTarget = await workspaceTarget(env.fixture.dataRoot, env.fixture.workspaceId, {
+      access: 'write',
+    });
+    const threadId = allocateEntityId('th');
+    const createdAt = new Date().toISOString();
+    await createThread(env.coreHistory, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: env.fixture.workspaceId },
+      name: 'Outcome delivery thread',
+      preview: 'Outcome delivery thread',
+      visibility: 'workspace',
+      entryPath: 'conversation',
+      createdAt,
+      updatedAt: createdAt,
+      status: 'active',
+    } as never);
+    const raisingTurnId = allocateEntityId('tu');
+    await createTurn(env.coreHistory, {
+      turn: {
+        id: raisingTurnId,
+        owner: { kind: 'workspace', workspaceId: env.fixture.workspaceId },
+        threadId,
+        triggerActor: { kind: 'user', id: env.userId },
+        agentId: 'agent_codex_host',
+        error: null,
+        configVersion: 1,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Raise worker gates',
+      start: true,
+    });
+    const revisionOf = (turnId: string) =>
+      (
+        env.fixture.workspace
+          .prepare('SELECT revision FROM control_turns WHERE id = ?')
+          .get(turnId) as { readonly revision: number }
+      ).revision;
+
+    // Raise two non-blocking Worker Gates on the running Turn, then end it.
+    const gate = await createGate(env.fixture.dataRoot, wsTarget, {
+      requestId: allocateEntityId('ar'),
+      workspaceId: env.fixture.workspaceId,
+      threadId,
+      raisingTurnId,
+      requestItemId: allocateEntityId('it'),
+      kind: 'approval',
+      requesterKind: 'worker',
+      agentId: 'agent_codex_host',
+      responsibleUserId: env.userId,
+      expectedGeneration: 1,
+      expectedTurnRevision: revisionOf(raisingTurnId),
+      policyVersionId: 'pol_v1',
+      approval: {
+        kind: 'permission',
+        title: 'Proceed with option A?',
+        description: 'Approve option A.',
+      },
+      blocking: false,
+    });
+    const gate2 = await createGate(env.fixture.dataRoot, wsTarget, {
+      requestId: allocateEntityId('ar'),
+      workspaceId: env.fixture.workspaceId,
+      threadId,
+      raisingTurnId,
+      requestItemId: allocateEntityId('it'),
+      kind: 'approval',
+      requesterKind: 'worker',
+      agentId: 'agent_codex_host',
+      responsibleUserId: env.userId,
+      expectedGeneration: 1,
+      expectedTurnRevision: revisionOf(raisingTurnId),
+      policyVersionId: 'pol_v1',
+      approval: {
+        kind: 'permission',
+        title: 'Proceed with option B?',
+        description: 'Approve option B.',
+      },
+      blocking: false,
+    });
+    await endTurn(env.coreHistory, raisingTurnId, { outcome: 'completed' });
+
+    // Decide gate 1 so an outcome waits for the Worker.
+    await respondGate(env.fixture.dataRoot, wsTarget, {
+      approvalRequestId: gate.requestId,
+      workspaceId: env.fixture.workspaceId,
+      threadId,
+      turnId: raisingTurnId,
+      decision: 'denied',
+      actorId: env.userId,
+      actorAuthority: {
+        isDeploymentAdministrator: true,
+        policyPermits: true,
+        policyVersionId: 'pol_v1',
+      },
+      requestId: randomUUID(),
+      expectedUpdatedAt: gate.updatedAt,
+      expectedGeneration: 1,
+      expectedTurnRevision: revisionOf(raisingTurnId),
+    });
+
+    const outcomeTurnId = allocateEntityId('tu');
+    const admitted = await admitOutcomeTurn(env.userHistory, {
+      threadId,
+      turnId: outcomeTurnId,
+      userId: env.userId,
+      facts: {
+        agentId: 'agent_codex_host',
+        agentProfileId: null,
+        text: null,
+        configVersion: 1,
+        captureCoverage: { scope: 'server', value: 'off' },
+      },
+    });
+    expect(admitted).toBe(true);
+
+    const outcomeTurn = await getTurn(env.coreHistory, outcomeTurnId);
+    const workerInput = await readWorkerInput(env.coreHistory, outcomeTurn);
+    expect(workerInput?.outcomesDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(workerInput?.text).toContain(gate.requestId);
+
+    // Direct /events/append durability test:
+    const leaseId = allocateEntityId('attempt');
+    const delivered = submittedInput(workerInput!, leaseId);
+    const submissionId = sha256Hex(leaseId);
+    expect(delivered).toContain(`OpenKit submission ${submissionId}`);
+
+    const launchId = allocateEntityId('launch');
+    const snapshotId = `snap_${randomUUID()}`;
+    const reg = env.broker.registerWorkerSession(
+      {
+        snapshotId,
+        scope: {
+          workspaceId: env.fixture.workspaceId,
+          threadId,
+          turnId: outcomeTurn.id,
+          launchId,
+          requestId: 'req_outcome_check',
+          triggerActor: { kind: 'user', id: env.userId },
+        },
+      } as never,
+      'sbind_outcome_test',
+      { leaseId }
+    );
+    const lineage = {
+      workspaceId: env.fixture.workspaceId,
+      threadId,
+      turnId: outcomeTurn.id,
+      launchId,
+      packageSnapshotId: snapshotId,
+      requestId: 'req_outcome_check',
+    };
+
+    // 1. Wrong inputDigest MUST be refused 409 recovery_required WITHOUT advancing sequence or confirming outcomes.
+    const badRecord = WorkerCanonicalEventRecordEmissionSchema.parse({
+      schemaVersion: 1,
+      kind: 'event',
+      lineage,
+      sequence: 0,
+      event: {
+        type: 'input.consumed',
+        data: {
+          submissionId,
+          inputDigest: '0'.repeat(64),
+        },
+      },
+    });
+    const badRes = await env.hono.request(
+      new Request('http://local/worker-control/events/append', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${reg.token}`,
+        },
+        body: JSON.stringify({ record: badRecord, lineage }),
+      })
+    );
+    expect(badRes.status).toBe(409);
+    const deliveryBefore = env.fixture.workspace
+      .prepare('SELECT delivery FROM pending_requests WHERE request_id = ?')
+      .get(gate.requestId) as { readonly delivery: string };
+    expect(deliveryBefore.delivery).toBe('frozen');
+
+    // 2. Exact submissionId + inputDigest at the SAME sequence 0 succeeds 200 and durably confirms the outcome!
+    const goodRecord = WorkerCanonicalEventRecordEmissionSchema.parse({
+      schemaVersion: 1,
+      kind: 'event',
+      lineage,
+      sequence: 0,
+      event: {
+        type: 'input.consumed',
+        data: {
+          submissionId,
+          inputDigest: sha256Hex(delivered),
+        },
+      },
+    });
+    const goodRes = await env.hono.request(
+      new Request('http://local/worker-control/events/append', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${reg.token}`,
+        },
+        body: JSON.stringify({ record: goodRecord, lineage }),
+      })
+    );
+    expect(goodRes.status).toBe(200);
+    expect(await goodRes.json()).toEqual({
+      schemaVersion: 2,
+      accepted: true,
+      nextExpectedSequence: 1,
+      diagnostics: [],
+    });
+    const deliveryAfter = env.fixture.workspace
+      .prepare('SELECT delivery FROM pending_requests WHERE request_id = ?')
+      .get(gate.requestId) as { readonly delivery: string };
+    expect(deliveryAfter.delivery).toBe('delivered');
+
+    // 3. Exact replay returns 200 without duplicating work.
+    const replayRes = await env.hono.request(
+      new Request('http://local/worker-control/events/append', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${reg.token}`,
+        },
+        body: JSON.stringify({ record: goodRecord, lineage }),
+      })
+    );
+    expect(replayRes.status).toBe(200);
+    env.broker.unregisterWorkerSession(snapshotId);
+
+    // 4. End outcomeTurn 1, decide gate 2, and run outcomeTurn 2 through REAL WorkerTurnRunner +
+    // REAL WorkerHarness, proving Core delivers the `OpenKit submission <sha256(attemptId)>` mark
+    // and the real Worker emits `input.consumed` on `/events/append` to durably mark gate2 delivered!
+    await recordTurn(env.coreHistory, outcomeTurn.id, { start: true });
+    await endTurn(env.coreHistory, outcomeTurn.id, { outcome: 'completed' });
+    await respondGate(env.fixture.dataRoot, wsTarget, {
+      approvalRequestId: gate2.requestId,
+      workspaceId: env.fixture.workspaceId,
+      threadId,
+      turnId: raisingTurnId,
+      decision: 'denied',
+      actorId: env.userId,
+      actorAuthority: {
+        isDeploymentAdministrator: true,
+        policyPermits: true,
+        policyVersionId: 'pol_v1',
+      },
+      requestId: randomUUID(),
+      expectedUpdatedAt: gate2.updatedAt,
+      expectedGeneration: 1,
+      expectedTurnRevision: revisionOf(raisingTurnId),
+    });
+
+    const outcomeTurn2Id = allocateEntityId('tu');
+    const admitted2 = await admitOutcomeTurn(env.userHistory, {
+      threadId,
+      turnId: outcomeTurn2Id,
+      userId: env.userId,
+      facts: {
+        agentId: 'agent_codex_host',
+        agentProfileId: null,
+        text: null,
+        configVersion: 1,
+        captureCoverage: { scope: 'server', value: 'off' },
+      },
+    });
+    expect(admitted2).toBe(true);
+    await env.runner.turnExecution.begin(
+      { workspaceId: env.fixture.workspaceId, threadId, turnId: outcomeTurn2Id },
+      {
+        requestId: 'req_runner_outcome_2',
+        modelId: 'smart',
+        storageChoice: null,
+        credential: null,
+        serverAdminTokenId: null,
+      }
+    );
+    expect((await env.waitForTerminal(outcomeTurn2Id)).status).toBe('completed');
+    expect(env.observedInputs.at(-1)).toContain(gate2.requestId);
+    expect(env.observedInputs.at(-1)).toMatch(/OpenKit submission [0-9a-f]{64}$/);
+    const gate2Delivery = env.fixture.workspace
+      .prepare('SELECT delivery FROM pending_requests WHERE request_id = ?')
+      .get(gate2.requestId) as { readonly delivery: string };
+    expect(gate2Delivery.delivery).toBe('delivered');
+
+    // 5. Broker validates outgoing command schemas and incoming Harness result bodies.
+    env.broker.registerHarness({
+      harnessInstanceId: 'hinst_validate',
+      sandboxBindingRef: 'sbind_validate',
+      sandboxIntegrationBindingRef: 'sibind_validate',
+      requiredAdapterKind: 'codex',
+    });
+    const headers = {
+      'content-type': 'application/json',
+      'x-openkit-sandbox-binding': 'sbind_validate',
+      'x-openkit-integration-binding': 'sibind_validate',
+    };
+    const pendingClose = env.broker.sendHarnessCommand('sbind_validate', 'session.close', {
+      launchId,
+      harnessHandleId: 'hnd_validate',
+    });
+    const poll = await env.hono.request(
+      new Request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          report: REAL_SHIM_REPORT,
+          harnesses: [{ harnessInstanceId: 'hinst_validate', nextSequence: 0 }],
+        }),
+      })
+    );
+    expect(poll.status).toBe(200);
+    const cmd = (await poll.json()) as {
+      readonly harnessInstanceId: string;
+      readonly operationId: string;
+      readonly sequence: number;
+    };
+    expect(cmd.sequence).toBe(0);
+    expect(cmd.operationId).toMatch(/^[0-9a-f]{64}$/);
+
+    // Invalid result body -> 400 and command stays inflight!
+    const badResult = await env.hono.request(
+      new Request('http://local/worker-control/harness/result', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          harnessInstanceId: cmd.harnessInstanceId,
+          operationId: cmd.operationId,
+          sequence: cmd.sequence,
+          disposition: 'succeeded',
+          body: { state: 'not-a-valid-close-state' },
+        }),
+      })
+    );
+    expect(badResult.status).toBe(400);
+
+    // Valid result body settles the inflight command cleanly!
+    const goodResult = await env.hono.request(
+      new Request('http://local/worker-control/harness/result', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          schemaVersion: 2,
+          harnessInstanceId: cmd.harnessInstanceId,
+          operationId: cmd.operationId,
+          sequence: cmd.sequence,
+          disposition: 'succeeded',
+          body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+        }),
+      })
+    );
+    expect(goodResult.status).toBe(204);
+    expect(await pendingClose).toEqual({
+      disposition: 'succeeded',
+      body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+    });
+
+    // Invalid outgoing command body is rejected BEFORE advancing sequence.
+    await expect(
+      env.broker.sendHarnessCommand('sbind_validate', 'session.open', {
+        launchId,
+        harnessHandleId: 'hnd_validate',
+        adapterId: 'codex',
+        bindingCompatibilityKey: 'not-hex',
+        effectiveSetupGeneration: 1,
+        resume: null,
+        threadId,
+        workspaceId: env.fixture.workspaceId,
+        capabilityLoopbackCredential: randomBytes(32).toString('base64url'),
+        inferenceLoopbackCredential: randomBytes(32).toString('base64url'),
+        openAllowanceMs: 5000,
+      })
+    ).rejects.toThrow();
+  });
+});

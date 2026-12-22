@@ -1,7 +1,27 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
-import { canonicalWorkerLiveReport } from '@openkit/worker-protocol';
+import {
+  buildWorkerCanonicalTerminalEventRecord,
+  canonicalWorkerLiveReport,
+  HarnessCommandBodySchemas,
+  HarnessCommandEnvelopeSchema,
+  type HarnessOperation,
+  HarnessResultEnvelopeReaderSchema,
+  isHarnessResultBodyValid,
+  parseHarnessResultBody,
+  WORKER_CONTROL_EVENT_APPEND_MAX_BYTES,
+  WorkerCanonicalEventRecordReaderSchema,
+  WorkerCanonicalTerminalEventDataReaderSchema,
+  WorkerCapabilityCallSummaryReaderSchema,
+  WorkerControlHeartbeatRequestReaderSchema,
+  WorkerControlRequestEnvelopeReaderSchema,
+  WorkerControlResponseEnvelopeSchema,
+  WorkerControlSupplyRefreshAckBodyReaderSchema,
+  type WorkerLineage,
+  WorkerLineageSchema,
+  WorkerSequenceSchema,
+} from '@openkit/worker-protocol';
 import { type Context, Hono } from 'hono';
 import { z } from 'zod';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -9,6 +29,7 @@ import type { CoreApp } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { registerWorkerInferenceRoutes } from '../llm/gateway-routes.js';
+import { OperationError } from '../operation-error.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import {
   requireCompatibleWorkerContract,
@@ -18,63 +39,50 @@ import {
   hashWorkerRouteToken,
   WorkerControlGateway,
   type WorkerControlRegistration,
+  workerControlEventReceipt,
 } from './worker-control-gateway.js';
+
+const WORKER_CONTROL_REQUEST_MAX_BYTES = 64 * 1024;
 
 const HARNESS_POLL_SCHEMA = z
   .object({
     schemaVersion: z.literal(2),
     report: z.unknown(),
+    harnesses: z
+      .array(
+        z
+          .object({
+            harnessInstanceId: z.string().min(1),
+            nextSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+          })
+          .strict()
+      )
+      .optional(),
   })
   .strict();
 
-const HARNESS_RESULT_SCHEMA = z
+const WORKER_CONTROL_EVENT_APPEND_REQUEST_SCHEMA = z
   .object({
-    schemaVersion: z.literal(2),
-    harnessInstanceId: z.string().min(1),
-    operationId: z.string().min(1),
-    sequence: z.number().int().positive(),
-    disposition: z.enum(['succeeded', 'refused', 'unknown']),
-    body: z.record(z.string(), z.unknown()),
+    lineage: WorkerLineageSchema,
+    record: WorkerCanonicalEventRecordReaderSchema,
   })
   .strict();
 
-const WORKER_LINEAGE_SCHEMA = z
+const WORKER_CONTROL_ARTIFACT_NOTICE_REQUEST_SCHEMA = z
   .object({
-    workspaceId: z.string().min(1),
-    threadId: z.string().min(1),
-    turnId: z.string().min(1),
-    launchId: z.string().min(1),
-    packageSnapshotId: z.string().min(1),
-    requestId: z.string().min(1).nullable().optional(),
+    lineage: WorkerLineageSchema,
+    sequence: WorkerSequenceSchema,
+    artifact: z
+      .object({
+        title: z.string().min(1),
+        path: z.string().min(1),
+        mediaType: z.string().min(1).nullable().optional(),
+        digest: z.string().min(1).nullable().optional(),
+        collectionHint: z.string().min(1).nullable().optional(),
+      })
+      .strict(),
   })
   .strict();
-
-const WORKER_CONTROL_ENVELOPE_SCHEMA = z
-  .object({
-    schemaVersion: z.literal(2),
-    operation: z.string().min(1),
-    sequence: z.number().int().nonnegative(),
-    lineage: WORKER_LINEAGE_SCHEMA,
-    body: z.record(z.string(), z.unknown()),
-  })
-  .strict();
-
-const WORKER_FINAL_STATUS_BODY_SCHEMA = z
-  .object({
-    status: z.enum([
-      'blocked',
-      'cancelled',
-      'completed',
-      'degraded',
-      'failed',
-      'interrupted',
-      'lost',
-    ]),
-    stopReason: z.string().min(1),
-    evidenceManifestDigests: z.record(z.string(), z.string()).default({}),
-    diagnostics: z.record(z.string(), z.string()).optional(),
-  })
-  .passthrough();
 
 /** Result returned by a Harness command execution. */
 export interface BrokerHarnessResult {
@@ -100,11 +108,21 @@ export interface BrokerWorkerFinalStatus {
   readonly acceptedAt: string;
 }
 
+/** Input consumption report passed to the History owner before acknowledging `/events/append`. */
+export interface BrokerInputConsumedReport {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly leaseId: string;
+  readonly submissionId: string;
+  readonly inputDigest: string;
+}
+
 interface PendingHarnessCommand {
   readonly operationId: string;
   readonly sequence: number;
-  readonly operation: string;
-  readonly body: Readonly<Record<string, unknown>>;
+  readonly operation: HarnessOperation;
+  readonly envelope: z.infer<typeof HarnessCommandEnvelopeSchema>;
   resolve(result: BrokerHarnessResult): void;
   reject(error: Error): void;
 }
@@ -127,10 +145,16 @@ interface LiveHarnessSession {
   }>;
 }
 
+interface SequenceChannel {
+  nextExpectedSequence: number;
+  readonly fingerprints: Map<number, string>;
+}
+
 interface LiveControlSession {
   readonly snapshotId: string;
   readonly sandboxBindingRef: string;
   readonly controlTokenHash: string;
+  readonly leaseId: string | null;
   readonly lineage: {
     readonly workspaceId: string;
     readonly threadId: string;
@@ -139,8 +163,11 @@ interface LiveControlSession {
     readonly packageSnapshotId: string;
     readonly requestId: string | null;
   };
-  nextExpectedSequence: number;
-  readonly sequenceFingerprints: Map<number, string>;
+  readonly heartbeat: SequenceChannel & { processKeyHash: string | null };
+  readonly events: SequenceChannel;
+  readonly artifacts: SequenceChannel;
+  readonly capabilitySummaries: SequenceChannel;
+  readonly supplyRefreshAck: SequenceChannel;
   finalStatus: BrokerWorkerFinalStatus | null;
   readonly finalStatusWaiters: Array<{
     resolve(status: BrokerWorkerFinalStatus): void;
@@ -161,15 +188,16 @@ export interface WorkerHarnessBroker {
   }): void;
   unregisterHarness(sandboxBindingRef: string, reason?: Error): void;
   waitForCompatiblePoll(sandboxBindingRef: string, signal?: AbortSignal): Promise<void>;
-  sendHarnessCommand(
+  sendHarnessCommand<Op extends HarnessOperation>(
     sandboxBindingRef: string,
-    operation: string,
-    body: Readonly<Record<string, unknown>>,
+    operation: Op,
+    body: z.input<(typeof HarnessCommandBodySchemas)[Op]>,
     signal?: AbortSignal
   ): Promise<BrokerHarnessResult>;
   registerWorkerSession(
     environmentPackage: AgentEnvironmentPackage,
-    sandboxBindingRef: string
+    sandboxBindingRef: string,
+    options?: { readonly leaseId?: string | undefined }
   ): WorkerControlRegistration;
   unregisterWorkerSession(snapshotId: string, reason?: Error): void;
   waitForFinalStatus(snapshotId: string, signal?: AbortSignal): Promise<BrokerWorkerFinalStatus>;
@@ -190,10 +218,7 @@ function constantTimeHexEqual(left: string, right: string): boolean {
   return a.byteLength === b.byteLength && timingSafeEqual(a, b);
 }
 
-function sameLineage(
-  expected: LiveControlSession['lineage'],
-  observed: z.infer<typeof WORKER_LINEAGE_SCHEMA>
-): boolean {
+function sameLineage(expected: LiveControlSession['lineage'], observed: WorkerLineage): boolean {
   return (
     observed.workspaceId === expected.workspaceId &&
     observed.threadId === expected.threadId &&
@@ -206,6 +231,58 @@ function sameLineage(
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function createSequenceChannel(): SequenceChannel {
+  return {
+    nextExpectedSequence: 0,
+    fingerprints: new Map(),
+  };
+}
+
+function acceptedControlBody(nextExpectedSequence: number) {
+  return WorkerControlResponseEnvelopeSchema.parse({
+    accepted: true,
+    diagnostics: [],
+    nextExpectedSequence,
+    schemaVersion: 2,
+  });
+}
+
+async function readBoundedJson(
+  c: Context,
+  maxBytes: number,
+  label: string
+): Promise<
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly response: Response }
+> {
+  let rawText: string;
+  try {
+    rawText = await c.req.text();
+  } catch {
+    return {
+      ok: false,
+      response: c.json({ code: 'invalid_request', message: `Malformed ${label} body.` }, 400),
+    };
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+    return {
+      ok: false,
+      response: c.json(
+        { code: 'payload_too_large', message: `${label} exceeds its maximum size.` },
+        413
+      ),
+    };
+  }
+  try {
+    return { ok: true, data: JSON.parse(rawText) as unknown };
+  } catch {
+    return {
+      ok: false,
+      response: c.json({ code: 'invalid_request', message: `Malformed ${label} JSON.` }, 400),
+    };
+  }
 }
 
 /** Creates the live in-process Harness, Worker-Control, and Worker-Inference broker. */
@@ -228,6 +305,7 @@ export function createWorkerHarnessBroker(deps: {
     scope: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
     reason: 'budget_exhausted' | 'error'
   ) => Promise<void>;
+  readonly onInputConsumed?: (report: BrokerInputConsumedReport) => Promise<void>;
 }): WorkerHarnessBroker {
   const harnessesByBinding = new Map<string, LiveHarnessSession>();
   const controlBySnapshotId = new Map<string, LiveControlSession>();
@@ -288,6 +366,81 @@ export function createWorkerHarnessBroker(deps: {
     return null;
   }
 
+  function authenticateControlSession(
+    c: Context
+  ):
+    | { readonly ok: true; readonly session: LiveControlSession }
+    | { readonly ok: false; readonly response: Response } {
+    const token = bearerToken(c.req.header('authorization'));
+    if (!token) {
+      return {
+        ok: false,
+        response: c.json(
+          { code: 'unauthorized', message: 'Worker control token is required.' },
+          401
+        ),
+      };
+    }
+    const session = findControlSessionByToken(token);
+    if (!session) {
+      return {
+        ok: false,
+        response: c.json(
+          { code: 'unauthorized', message: 'Worker control session is closed or unknown.' },
+          401
+        ),
+      };
+    }
+    return { ok: true, session };
+  }
+
+  function checkSequenceChannel(
+    c: Context,
+    channel: SequenceChannel,
+    sequence: number,
+    fingerprint: string
+  ):
+    | { readonly state: 'fresh' }
+    | { readonly state: 'replay'; readonly response: Response }
+    | { readonly state: 'rejected'; readonly response: Response } {
+    const existingFingerprint = channel.fingerprints.get(sequence);
+    if (existingFingerprint !== undefined) {
+      if (existingFingerprint !== fingerprint) {
+        return {
+          state: 'rejected',
+          response: c.json(
+            { code: 'sequence_conflict', message: 'Worker control sequence conflict.' },
+            409
+          ),
+        };
+      }
+      return {
+        state: 'replay',
+        response: c.json(acceptedControlBody(channel.nextExpectedSequence), 200),
+      };
+    }
+    if (sequence < channel.nextExpectedSequence) {
+      return {
+        state: 'rejected',
+        response: c.json(
+          { code: 'worker_control_sequence_stale', message: 'Worker control sequence is stale.' },
+          409
+        ),
+      };
+    }
+    return { state: 'fresh' };
+  }
+
+  function commitSequenceChannel(
+    channel: SequenceChannel,
+    sequence: number,
+    fingerprint: string
+  ): number {
+    channel.fingerprints.set(sequence, fingerprint);
+    channel.nextExpectedSequence = Math.max(channel.nextExpectedSequence, sequence + 1);
+    return channel.nextExpectedSequence;
+  }
+
   function rejectHarness(session: LiveHarnessSession, error: Error): void {
     const waiters = session.compatibleWaiters.splice(0);
     for (const waiter of waiters) waiter.reject(error);
@@ -314,7 +467,7 @@ export function createWorkerHarnessBroker(deps: {
         sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
         requiredAdapterKind: input.requiredAdapterKind,
         requiredFeatures: [...(input.requiredFeatures ?? [])],
-        nextSequence: 1,
+        nextSequence: 0,
         canonicalReport: null,
         incompatibleError: null,
         queue: [],
@@ -377,8 +530,28 @@ export function createWorkerHarnessBroker(deps: {
       if (signal?.aborted) {
         return Promise.reject(new Error(`Aborted before sending Harness ${operation}.`));
       }
-      const sequence = session.nextSequence++;
-      const operationId = `hop_${randomUUID()}`;
+      let parsedBody: Readonly<Record<string, unknown>>;
+      let envelope: z.infer<typeof HarnessCommandEnvelopeSchema>;
+      const operationId = randomBytes(32).toString('hex');
+      const sequence = session.nextSequence;
+      try {
+        parsedBody = HarnessCommandBodySchemas[operation].parse(body) as Readonly<
+          Record<string, unknown>
+        >;
+        envelope = HarnessCommandEnvelopeSchema.parse({
+          schemaVersion: 2,
+          harnessInstanceId: session.harnessInstanceId,
+          operationId,
+          sequence,
+          operation,
+          body: parsedBody,
+        });
+      } catch (error) {
+        return Promise.reject(
+          error instanceof Error ? error : new Error(`Invalid Harness ${operation} command.`)
+        );
+      }
+      session.nextSequence = sequence + 1;
       return new Promise<BrokerHarnessResult>((resolve, reject) => {
         const onAbort = () => {
           const index = session.queue.indexOf(command);
@@ -390,7 +563,7 @@ export function createWorkerHarnessBroker(deps: {
           operationId,
           sequence,
           operation,
-          body,
+          envelope,
           resolve: (result) => {
             signal?.removeEventListener('abort', onAbort);
             resolve(result);
@@ -405,7 +578,7 @@ export function createWorkerHarnessBroker(deps: {
       });
     },
 
-    registerWorkerSession(environmentPackage, sandboxBindingRef) {
+    registerWorkerSession(environmentPackage, sandboxBindingRef, options) {
       const registration = workerControlGateway.registerSession(environmentPackage, {
         sandboxBindingRef,
       });
@@ -413,6 +586,7 @@ export function createWorkerHarnessBroker(deps: {
         snapshotId: environmentPackage.snapshotId,
         sandboxBindingRef,
         controlTokenHash: registration.workerControlTokenHash,
+        leaseId: options?.leaseId ?? null,
         lineage: {
           workspaceId: environmentPackage.scope.workspaceId,
           threadId: environmentPackage.scope.threadId,
@@ -421,8 +595,11 @@ export function createWorkerHarnessBroker(deps: {
           packageSnapshotId: environmentPackage.snapshotId,
           requestId: environmentPackage.scope.requestId ?? null,
         },
-        nextExpectedSequence: 0,
-        sequenceFingerprints: new Map(),
+        heartbeat: { ...createSequenceChannel(), processKeyHash: null },
+        events: createSequenceChannel(),
+        artifacts: createSequenceChannel(),
+        capabilitySummaries: createSequenceChannel(),
+        supplyRefreshAck: createSequenceChannel(),
         finalStatus: null,
         finalStatusWaiters: [],
         liveEventSequences: new Map(),
@@ -501,13 +678,9 @@ export function createWorkerHarnessBroker(deps: {
             401
           );
         }
-        let json: unknown;
-        try {
-          json = await c.req.json();
-        } catch {
-          return c.json({ code: 'invalid_request', message: 'Malformed Harness poll JSON.' }, 400);
-        }
-        const parsed = HARNESS_POLL_SCHEMA.safeParse(json);
+        const read = await readBoundedJson(c, WORKER_CONTROL_REQUEST_MAX_BYTES, 'Harness poll');
+        if (!read.ok) return read.response;
+        const parsed = HARNESS_POLL_SCHEMA.safeParse(read.data);
         if (!parsed.success) {
           return c.json(
             { code: 'invalid_request', message: 'Invalid Harness poll envelope.' },
@@ -545,17 +718,7 @@ export function createWorkerHarnessBroker(deps: {
         }
         const next = session.queue.shift()!;
         session.inflight = next;
-        return c.json(
-          {
-            schemaVersion: 2,
-            harnessInstanceId: session.harnessInstanceId,
-            operationId: next.operationId,
-            sequence: next.sequence,
-            operation: next.operation,
-            body: next.body,
-          },
-          200
-        );
+        return c.json(next.envelope, 200);
       });
 
       app.post('/worker-control/harness/result', async (c) => {
@@ -569,16 +732,9 @@ export function createWorkerHarnessBroker(deps: {
             401
           );
         }
-        let json: unknown;
-        try {
-          json = await c.req.json();
-        } catch {
-          return c.json(
-            { code: 'invalid_request', message: 'Malformed Harness result JSON.' },
-            400
-          );
-        }
-        const parsed = HARNESS_RESULT_SCHEMA.safeParse(json);
+        const read = await readBoundedJson(c, WORKER_CONTROL_REQUEST_MAX_BYTES, 'Harness result');
+        if (!read.ok) return read.response;
+        const parsed = HarnessResultEnvelopeReaderSchema.safeParse(read.data);
         if (!parsed.success) {
           return c.json(
             { code: 'invalid_request', message: 'Invalid Harness result envelope.' },
@@ -614,178 +770,379 @@ export function createWorkerHarnessBroker(deps: {
             409
           );
         }
+        if (!isHarnessResultBodyValid(inflight.operation, data)) {
+          return c.json({ code: 'invalid_request', message: 'Invalid Harness result body.' }, 400);
+        }
+        const parsedResultBody = parseHarnessResultBody(inflight.operation, data) as Readonly<
+          Record<string, unknown>
+        >;
         session.inflight = null;
         session.settledByOperationId.set(data.operationId, { fingerprint });
-        inflight.resolve({ disposition: data.disposition, body: data.body });
+        inflight.resolve({ disposition: data.disposition, body: parsedResultBody });
         return new Response(null, { status: 204 });
       });
 
-      async function handleWorkerControl(
-        c: Context,
-        expectedOperation:
-          | 'heartbeat'
-          | 'final_status'
-          | 'events'
-          | 'artifacts'
-          | 'capability_summaries'
-          | 'supply_refresh_ack'
-      ) {
-        const token = bearerToken(c.req.header('authorization'));
-        if (!token) {
+      app.post('/worker-control/heartbeat', async (c) => {
+        const auth = authenticateControlSession(c);
+        if (!auth.ok) return auth.response;
+        const { session } = auth;
+        const read = await readBoundedJson(
+          c,
+          WORKER_CONTROL_REQUEST_MAX_BYTES,
+          'Worker control heartbeat'
+        );
+        if (!read.ok) return read.response;
+        const parsed = WorkerControlHeartbeatRequestReaderSchema.safeParse(read.data);
+        if (!parsed.success) {
           return c.json(
-            { code: 'unauthorized', message: 'Worker control token is required.' },
-            401
-          );
-        }
-        const session = findControlSessionByToken(token);
-        if (!session) {
-          return c.json(
-            { code: 'unauthorized', message: 'Worker control session is closed or unknown.' },
-            401
-          );
-        }
-        let json: unknown;
-        try {
-          json = await c.req.json();
-        } catch {
-          return c.json(
-            { code: 'invalid_request', message: 'Malformed Worker control JSON.' },
+            { code: 'invalid_request', message: 'Invalid Worker control heartbeat.' },
             400
           );
         }
-        const parsed = WORKER_CONTROL_ENVELOPE_SCHEMA.safeParse(json);
-        if (!parsed.success || parsed.data.operation !== expectedOperation) {
+        const { reconnectKey, ...canonicalHeartbeat } = parsed.data;
+        if (!sameLineage(session.lineage, canonicalHeartbeat.lineage)) {
           return c.json(
-            { code: 'invalid_request', message: 'Invalid Worker control envelope.' },
+            { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
+            403
+          );
+        }
+        if (reconnectKey !== undefined) {
+          const observedHash = createHash('sha256')
+            .update(Buffer.from(reconnectKey, 'base64url'))
+            .digest('base64url');
+          if (
+            !session.heartbeat.processKeyHash ||
+            !constantTimeHexEqual(session.heartbeat.processKeyHash, observedHash)
+          ) {
+            return c.json(
+              {
+                code: 'worker_control_reconnect_refused',
+                message: 'Worker reconnect proof does not match the initial process key.',
+              },
+              403
+            );
+          }
+        }
+        const fingerprint = sha256Hex(canonicalJsonText(canonicalHeartbeat));
+        const check = checkSequenceChannel(
+          c,
+          session.heartbeat,
+          canonicalHeartbeat.sequence,
+          fingerprint
+        );
+        if (check.state !== 'fresh') return check.response;
+        if (session.finalStatus !== null) {
+          return c.json(
+            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
+            403
+          );
+        }
+        if (canonicalHeartbeat.sequence === 0 && canonicalHeartbeat.body.processKeyHash) {
+          session.heartbeat.processKeyHash = canonicalHeartbeat.body.processKeyHash;
+        }
+        const nextExpected = commitSequenceChannel(
+          session.heartbeat,
+          canonicalHeartbeat.sequence,
+          fingerprint
+        );
+        return c.json(acceptedControlBody(nextExpected), 200);
+      });
+
+      app.post('/worker-control/events/append', async (c) => {
+        const auth = authenticateControlSession(c);
+        if (!auth.ok) return auth.response;
+        const { session } = auth;
+        const read = await readBoundedJson(
+          c,
+          WORKER_CONTROL_EVENT_APPEND_MAX_BYTES,
+          'Worker control event append'
+        );
+        if (!read.ok) return read.response;
+        const parsed = WORKER_CONTROL_EVENT_APPEND_REQUEST_SCHEMA.safeParse(read.data);
+        if (!parsed.success) {
+          return c.json(
+            { code: 'invalid_request', message: 'Invalid Worker control event append payload.' },
             400
           );
         }
-        const envelope = parsed.data;
+        const { lineage, record } = parsed.data;
+        if (
+          !sameLineage(session.lineage, lineage) ||
+          !sameLineage(session.lineage, record.lineage)
+        ) {
+          return c.json(
+            { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
+            403
+          );
+        }
+        if (record.event.type === 'turn.completed' || record.event.type === 'turn.failed') {
+          return c.json(
+            {
+              code: 'invalid_request',
+              message: 'Terminal events must be delivered through final-status.',
+            },
+            400
+          );
+        }
+        const fingerprint = sha256Hex(canonicalJsonText(workerControlEventReceipt(record)));
+        const check = checkSequenceChannel(c, session.events, record.sequence, fingerprint);
+        if (check.state !== 'fresh') return check.response;
+        if (session.finalStatus !== null) {
+          return c.json(
+            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
+            403
+          );
+        }
+        if (record.event.type === 'input.consumed') {
+          if (!deps.onInputConsumed || !session.leaseId) {
+            return c.json(
+              {
+                code: 'worker_control_storage_unavailable',
+                message: 'Worker input confirmation handler is unavailable.',
+              },
+              503
+            );
+          }
+          try {
+            await deps.onInputConsumed({
+              workspaceId: session.lineage.workspaceId,
+              threadId: session.lineage.threadId,
+              turnId: session.lineage.turnId,
+              leaseId: session.leaseId,
+              submissionId: record.event.data.submissionId,
+              inputDigest: record.event.data.inputDigest,
+            });
+          } catch (error) {
+            if (error instanceof OperationError) {
+              return c.json(
+                { code: error.code, message: error.message },
+                error.status as 400 | 403 | 409 | 500 | 503
+              );
+            }
+            return c.json(
+              {
+                code: 'worker_control_storage_unavailable',
+                message: 'Worker input confirmation could not be persisted.',
+              },
+              503
+            );
+          }
+        }
+        const nextExpected = commitSequenceChannel(session.events, record.sequence, fingerprint);
+        session.liveEventSequences.set(record.sequence, canonicalJsonText(record));
+        return c.json(acceptedControlBody(nextExpected), 200);
+      });
+
+      app.post('/worker-control/final-status', async (c) => {
+        const auth = authenticateControlSession(c);
+        if (!auth.ok) return auth.response;
+        const { session } = auth;
+        const read = await readBoundedJson(
+          c,
+          WORKER_CONTROL_REQUEST_MAX_BYTES,
+          'Worker control final-status'
+        );
+        if (!read.ok) return read.response;
+        const envelopeParsed = WorkerControlRequestEnvelopeReaderSchema.safeParse(read.data);
+        if (!envelopeParsed.success || envelopeParsed.data.operation !== 'final_status') {
+          return c.json(
+            { code: 'invalid_request', message: 'Invalid Worker control final-status envelope.' },
+            400
+          );
+        }
+        const envelope = envelopeParsed.data;
         if (!sameLineage(session.lineage, envelope.lineage)) {
           return c.json(
             { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
             403
           );
         }
-        const fingerprint = sha256Hex(canonicalJsonText(envelope));
-        const existingFingerprint = session.sequenceFingerprints.get(envelope.sequence);
-        if (existingFingerprint !== undefined) {
-          if (existingFingerprint !== fingerprint) {
-            return c.json(
-              { code: 'sequence_conflict', message: 'Worker control sequence conflict.' },
-              409
-            );
-          }
+        const finalParsed = WorkerCanonicalTerminalEventDataReaderSchema.safeParse(envelope.body);
+        if (!finalParsed.success) {
           return c.json(
-            {
-              accepted: true,
-              nextExpectedSequence: session.nextExpectedSequence,
-              schemaVersion: 2,
-            },
-            200
+            { code: 'invalid_request', message: 'Invalid Worker final status body.' },
+            400
           );
         }
-        if (envelope.sequence < session.nextExpectedSequence) {
+        const terminalRecord = buildWorkerCanonicalTerminalEventRecord({
+          data: finalParsed.data,
+          lineage: envelope.lineage,
+          sequence: envelope.sequence,
+        });
+        const canonicalTerminal = canonicalJsonText(terminalRecord);
+        const fingerprint = sha256Hex(canonicalTerminal);
+        const check = checkSequenceChannel(c, session.events, envelope.sequence, fingerprint);
+        if (check.state !== 'fresh') return check.response;
+        if (session.finalStatus !== null) {
           return c.json(
-            { code: 'sequence_stale', message: 'Worker control sequence is stale.' },
+            { code: 'final_status_conflict', message: 'Final status was already accepted.' },
             409
           );
         }
+        const acceptedAt = new Date().toISOString();
+        const finalStatus: BrokerWorkerFinalStatus = {
+          sequence: envelope.sequence,
+          status: finalParsed.data.status,
+          stopReason: finalParsed.data.stopReason,
+          evidenceManifestDigests: finalParsed.data.evidenceManifestDigests,
+          ...(finalParsed.data.diagnostics ? { diagnostics: finalParsed.data.diagnostics } : {}),
+          rawBody: finalParsed.data,
+          acceptedAt,
+        };
+        const nextExpected = commitSequenceChannel(session.events, envelope.sequence, fingerprint);
+        session.finalStatus = finalStatus;
+        session.liveEventSequences.set(envelope.sequence, canonicalTerminal);
+        const waiters = session.finalStatusWaiters.splice(0);
+        for (const waiter of waiters) waiter.resolve(finalStatus);
+        return c.json(acceptedControlBody(nextExpected), 200);
+      });
 
-        if (expectedOperation === 'final_status') {
-          const finalParsed = WORKER_FINAL_STATUS_BODY_SCHEMA.safeParse(envelope.body);
-          if (!finalParsed.success) {
-            return c.json(
-              { code: 'invalid_request', message: 'Invalid Worker final status body.' },
-              400
-            );
-          }
-          if (session.finalStatus !== null) {
-            return c.json(
-              { code: 'final_status_conflict', message: 'Final status was already accepted.' },
-              409
-            );
-          }
-          const acceptedAt = new Date().toISOString();
-          const finalStatus: BrokerWorkerFinalStatus = {
-            sequence: envelope.sequence,
-            status: finalParsed.data.status,
-            stopReason: finalParsed.data.stopReason,
-            evidenceManifestDigests: finalParsed.data.evidenceManifestDigests,
-            ...(finalParsed.data.diagnostics ? { diagnostics: finalParsed.data.diagnostics } : {}),
-            rawBody: envelope.body,
-            acceptedAt,
-          };
-          session.sequenceFingerprints.set(envelope.sequence, fingerprint);
-          session.nextExpectedSequence = Math.max(
-            session.nextExpectedSequence,
-            envelope.sequence + 1
+      app.post('/worker-control/artifacts', async (c) => {
+        const auth = authenticateControlSession(c);
+        if (!auth.ok) return auth.response;
+        const { session } = auth;
+        const read = await readBoundedJson(
+          c,
+          WORKER_CONTROL_REQUEST_MAX_BYTES,
+          'Worker control artifact notice'
+        );
+        if (!read.ok) return read.response;
+        const parsed = WORKER_CONTROL_ARTIFACT_NOTICE_REQUEST_SCHEMA.safeParse(read.data);
+        if (!parsed.success) {
+          return c.json(
+            { code: 'invalid_request', message: 'Invalid Worker control artifact notice.' },
+            400
           );
-          session.finalStatus = finalStatus;
-          const terminalEventType =
-            finalStatus.status === 'completed' ? 'turn.completed' : 'turn.failed';
-          session.liveEventSequences.set(
-            envelope.sequence,
-            canonicalJsonText({
-              kind: 'event',
-              lineage: envelope.lineage,
-              schemaVersion: 1,
-              sequence: envelope.sequence,
-              event: {
-                type: terminalEventType,
-                data: envelope.body,
-              },
-            })
+        }
+        if (!sameLineage(session.lineage, parsed.data.lineage)) {
+          return c.json(
+            { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
+            403
           );
-          const waiters = session.finalStatusWaiters.splice(0);
-          for (const waiter of waiters) waiter.resolve(finalStatus);
+        }
+        const fingerprint = sha256Hex(canonicalJsonText(parsed.data));
+        const check = checkSequenceChannel(c, session.artifacts, parsed.data.sequence, fingerprint);
+        if (check.state !== 'fresh') return check.response;
+        if (session.finalStatus !== null) {
+          return c.json(
+            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
+            403
+          );
+        }
+        const nextExpected = commitSequenceChannel(
+          session.artifacts,
+          parsed.data.sequence,
+          fingerprint
+        );
+        return c.json(acceptedControlBody(nextExpected), 200);
+      });
+
+      app.post('/worker-control/capability-summaries', async (c) => {
+        const auth = authenticateControlSession(c);
+        if (!auth.ok) return auth.response;
+        const { session } = auth;
+        const read = await readBoundedJson(
+          c,
+          WORKER_CONTROL_REQUEST_MAX_BYTES,
+          'Worker control capability summary'
+        );
+        if (!read.ok) return read.response;
+        const parsed = WorkerCapabilityCallSummaryReaderSchema.safeParse(read.data);
+        if (!parsed.success) {
+          return c.json(
+            { code: 'invalid_request', message: 'Invalid Worker control capability summary.' },
+            400
+          );
+        }
+        if (!sameLineage(session.lineage, parsed.data.lineage)) {
+          return c.json(
+            { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
+            403
+          );
+        }
+        const fingerprint = sha256Hex(canonicalJsonText(parsed.data));
+        const check = checkSequenceChannel(
+          c,
+          session.capabilitySummaries,
+          parsed.data.sequence,
+          fingerprint
+        );
+        if (check.state !== 'fresh') return check.response;
+        if (session.finalStatus !== null) {
+          return c.json(
+            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
+            403
+          );
+        }
+        const nextExpected = commitSequenceChannel(
+          session.capabilitySummaries,
+          parsed.data.sequence,
+          fingerprint
+        );
+        return c.json(acceptedControlBody(nextExpected), 200);
+      });
+
+      app.post('/worker-control/supply-refresh-ack', async (c) => {
+        const auth = authenticateControlSession(c);
+        if (!auth.ok) return auth.response;
+        const { session } = auth;
+        const read = await readBoundedJson(
+          c,
+          WORKER_CONTROL_REQUEST_MAX_BYTES,
+          'Worker control supply-refresh-ack'
+        );
+        if (!read.ok) return read.response;
+        const envelopeParsed = WorkerControlRequestEnvelopeReaderSchema.safeParse(read.data);
+        if (!envelopeParsed.success || envelopeParsed.data.operation !== 'supply_refresh_ack') {
           return c.json(
             {
-              accepted: true,
-              nextExpectedSequence: session.nextExpectedSequence,
-              schemaVersion: 2,
+              code: 'invalid_request',
+              message: 'Invalid Worker control supply-refresh-ack envelope.',
             },
-            200
+            400
           );
         }
-
-        session.sequenceFingerprints.set(envelope.sequence, fingerprint);
-        session.nextExpectedSequence = Math.max(
-          session.nextExpectedSequence,
-          envelope.sequence + 1
-        );
-        if (expectedOperation === 'events' && envelope.body.event) {
-          session.liveEventSequences.set(
-            envelope.sequence,
-            canonicalJsonText({
-              kind: 'event',
-              lineage: envelope.lineage,
-              schemaVersion: 1,
-              sequence: envelope.sequence,
-              event: envelope.body.event,
-            })
+        if (!sameLineage(session.lineage, envelopeParsed.data.lineage)) {
+          return c.json(
+            { code: 'forbidden', message: 'Worker control lineage does not match this session.' },
+            403
           );
         }
-        return c.json(
-          {
-            accepted: true,
-            nextExpectedSequence: session.nextExpectedSequence,
-            schemaVersion: 2,
-          },
-          200
+        const bodyParsed = WorkerControlSupplyRefreshAckBodyReaderSchema.safeParse(
+          envelopeParsed.data.body
         );
-      }
-
-      app.post('/worker-control/heartbeat', (c) => handleWorkerControl(c, 'heartbeat'));
-      app.post('/worker-control/final-status', (c) => handleWorkerControl(c, 'final_status'));
-      app.post('/worker-control/events', (c) => handleWorkerControl(c, 'events'));
-      app.post('/worker-control/artifacts', (c) => handleWorkerControl(c, 'artifacts'));
-      app.post('/worker-control/capability-summaries', (c) =>
-        handleWorkerControl(c, 'capability_summaries')
-      );
-      app.post('/worker-control/supply-refresh-ack', (c) =>
-        handleWorkerControl(c, 'supply_refresh_ack')
-      );
+        if (!bodyParsed.success) {
+          return c.json(
+            {
+              code: 'invalid_request',
+              message: 'Invalid Worker control supply-refresh-ack body.',
+            },
+            400
+          );
+        }
+        const fingerprint = sha256Hex(
+          canonicalJsonText({ ...envelopeParsed.data, body: bodyParsed.data })
+        );
+        const check = checkSequenceChannel(
+          c,
+          session.supplyRefreshAck,
+          envelopeParsed.data.sequence,
+          fingerprint
+        );
+        if (check.state !== 'fresh') return check.response;
+        if (session.finalStatus !== null) {
+          return c.json(
+            { code: 'worker_control_lease_not_live', message: 'Worker lease is closed.' },
+            403
+          );
+        }
+        const nextExpected = commitSequenceChannel(
+          session.supplyRefreshAck,
+          envelopeParsed.data.sequence,
+          fingerprint
+        );
+        return c.json(acceptedControlBody(nextExpected), 200);
+      });
 
       for (const endpoint of ['chat/completions', 'responses'] as const) {
         app.post(`/inference/v1/${endpoint}`, async (c) => {
