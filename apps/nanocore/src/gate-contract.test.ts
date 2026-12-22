@@ -4564,6 +4564,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
       expectedGeneration: fixture.generation,
       expectedTurnRevision: 1,
       approval: { kind: 'permission', title: 'Missing item', description: 'History corrupted.' },
+      governedIntent: ACCESS_CHANGE,
     });
     await shutdownAllCoreStorageClients();
     const corruptDb1 = new Database(fixture.dbPath);
@@ -4604,6 +4605,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
       expectedGeneration: fixture.generation,
       expectedTurnRevision: 1,
       approval: { kind: 'permission', title: 'Contradictory replay', description: 'Tamper check.' },
+      governedIntent: ACCESS_CHANGE,
     });
     const okGrant = await fixture.postOperation('approval.respond', {
       actor: makeActor(OWNER_USER_ID),
