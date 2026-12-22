@@ -23,6 +23,7 @@ import {
 import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import {
+  type AsyncRuntimeConfigFileService,
   type RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
   runtimeConfigCandidateRequiresRestart,
@@ -114,7 +115,18 @@ export async function preparePolicyConfiguration(input: {
   readonly request: Extract<ProposeAdministrationConfigurationRequest, { targetFamily: 'policy' }>;
   readonly actor: Actor;
   readonly coreDb: AuthorityDataRoot;
-  readonly files: Pick<RuntimeConfigFileService, 'readFile' | 'validate'>;
+  readonly files: {
+    readonly readFile: (
+      id: string
+    ) =>
+      | ReturnType<RuntimeConfigFileService['readFile']>
+      | ReturnType<AsyncRuntimeConfigFileService['readFile']>;
+    readonly validate: (
+      input: Parameters<RuntimeConfigFileService['validate']>[0]
+    ) =>
+      | ReturnType<RuntimeConfigFileService['validate']>
+      | ReturnType<AsyncRuntimeConfigFileService['validate']>;
+  };
   readonly candidate?: z.infer<typeof PolicyWriteProposalV1Schema>;
   readonly loadedPolicy: unknown;
   readonly store?: unknown;
@@ -125,7 +137,7 @@ export async function preparePolicyConfiguration(input: {
   readonly shadowEvidenceByWorkspace?: Readonly<Record<string, PolicyShadowEvidence>> | undefined;
 }) {
   requireAdministratorOperation(input.coreDb, input.actor, 'workspace.configure');
-  const read = input.files.readFile('server.jsonc');
+  const read = await input.files.readFile('server.jsonc');
   if (read.file.revision !== input.request.expectedRevision)
     throw new RuntimeConfigFileServiceError(
       'config_revision_conflict',
@@ -515,7 +527,7 @@ export async function preparePolicyConfiguration(input: {
     mediation: prepared.document,
   };
   const content = `${JSON.stringify({ ...raw, policy: nextPolicy }, null, 2)}\n`;
-  const validation = input.files.validate({
+  const validation = await input.files.validate({
     files: [{ id: 'server.jsonc', content }],
     mode: 'safe',
   });

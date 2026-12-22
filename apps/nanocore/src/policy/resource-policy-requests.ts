@@ -521,7 +521,7 @@ export async function checkResourcePolicyCommandIntentAsync(
         }
       }
 
-      const file = files.readFile(`workspaces/${record.workspaceId}/workspace.jsonc`);
+      const file = await files.readFileAsync(`workspaces/${record.workspaceId}/workspace.jsonc`);
       if (file.file.revision !== change.expectedRevision) {
         throw new PendingRequestCommandError(
           'config_revision_conflict',
@@ -592,7 +592,7 @@ export async function applyResourcePolicyRequest(
 
       const { change } = ResourcePolicyRequestIntentSchema.parse(claimedRequest.governedIntent);
       const id = `workspaces/${claimedRequest.workspaceId}/workspace.jsonc`;
-      const file = files.readFile(id);
+      const file = await files.readFileAsync(id);
       if (file.file.revision !== change.expectedRevision) {
         throw new PendingRequestCommandError(
           'config_revision_conflict',

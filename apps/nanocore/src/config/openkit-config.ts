@@ -56,6 +56,21 @@ export function openKitConfigPath(dataRoot = 'data'): string {
 }
 
 /**
+ * Parses and validates OpenKit config from pre-read text without touching the filesystem.
+ *
+ * @param content File text, or null when the file is absent.
+ * @param configPath Config file path used for diagnostics.
+ * @returns Parsed config, selected source, and diagnostics.
+ */
+export function parseOpenKitConfigWithDiagnosticsFromText(
+  content: string | null,
+  configPath: string
+): OpenKitConfigLoadResult {
+  if (content === null) return { config: {}, diagnostics: [], source: 'absent' };
+  return { ...parseConfigText(content, configPath), path: configPath, source: 'config' };
+}
+
+/**
  * Loads and validates OpenKit config with diagnostics.
  *
  * @param dataRoot Data root directory that contains the config directory.
@@ -65,7 +80,7 @@ export function openKitConfigPath(dataRoot = 'data'): string {
 export function loadOpenKitConfigWithDiagnostics(dataRoot = 'data'): OpenKitConfigLoadResult {
   const configPath = openKitConfigPath(dataRoot);
   if (!existsSync(configPath)) return { config: {}, diagnostics: [], source: 'absent' };
-  return { ...loadConfigFile(configPath), path: configPath, source: 'config' };
+  return parseOpenKitConfigWithDiagnosticsFromText(readFileSync(configPath, 'utf8'), configPath);
 }
 
 /**
@@ -80,16 +95,18 @@ export function loadOpenKitConfig(dataRoot = 'data'): OpenKitConfig {
 }
 
 /**
- * Loads and validates one OpenKit config file.
+ * Parses and validates one OpenKit config file's text.
  *
- * @param configPath Config file path to load.
+ * @param text Raw JSONC text.
+ * @param configPath Config file path used in diagnostics.
  * @returns Parsed OpenKit config.
  * @throws BootConfigError when validation fails.
  */
-function loadConfigFile(
+function parseConfigText(
+  text: string,
   configPath: string
 ): Pick<OpenKitConfigLoadResult, 'config' | 'diagnostics'> {
-  const parsedJsonc = parseJsoncObject(readFileSync(configPath, 'utf8'), configPath);
+  const parsedJsonc = parseJsoncObject(text, configPath);
   let parsedConfig: ReturnType<typeof OpenKitConfigSchema.safeParse>;
   try {
     parsedConfig = readRetainedV1(parsedJsonc, (record) => OpenKitConfigSchema.safeParse(record));

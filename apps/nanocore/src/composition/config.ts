@@ -9,6 +9,7 @@ import { createRuntimeConfigOperationImplementations } from '../config/runtime-c
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Configuration: runtime file administration, safe reload, and confirmed configuration apply. */
@@ -60,7 +61,7 @@ export function createConfigModule(services: CoreServices): CoreModule {
           summary: `Workspace data source catalog authority changed for ${change.sourceId}: ${change.fields.join(', ')}.${change.nextPublicCommit ? ` Public commit: ${change.nextPublicCommit}.` : ''}`,
         });
       },
-    });
+    }).asyncView();
   };
   const runtimeOps = createRuntimeConfigOperationImplementations({
     filesForActor,
@@ -95,6 +96,9 @@ export function createConfigModule(services: CoreServices): CoreModule {
       'runtime.file-update': withAllWorkspaces(runtimeOps['runtime.file-update']),
       'runtime.file-delete': withAllWorkspaces(runtimeOps['runtime.file-delete']),
       'runtime.validate': withAllWorkspaces(runtimeOps['runtime.validate']),
+    },
+    stop: async () => {
+      await shutdownFileWorker();
     },
   };
 }

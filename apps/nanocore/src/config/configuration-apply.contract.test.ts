@@ -1,13 +1,14 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   recordConfigApplyStartOffMain,
   recordPermissionDecisionOffMain,
 } from '../policy/policy-storage.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   type Core,
   copyRoot,
@@ -99,6 +100,57 @@ async function proposeProviderRename(
   };
 }
 
+async function locateAdminPersonalWorkspace(
+  targetCore: Core,
+  targetProvider: ModelProvider,
+  administrator: Person
+): Promise<string> {
+  const before = targetProvider.answer;
+  targetProvider.answer = () => ({ text: 'Home located.' });
+  try {
+    const located = ok(
+      await targetCore.call(
+        'administration.conversation-submit',
+        { input: 'Locate home.' },
+        administrator.session
+      )
+    );
+    return located.originatingWorkspaceId as string;
+  } finally {
+    targetProvider.answer = before;
+  }
+}
+
+async function importPublicArtifact(
+  targetCore: Core,
+  workspaceId: string,
+  caller: Person,
+  requestId: string,
+  title: string,
+  content: string
+) {
+  const bytes = Buffer.from(content, 'utf8');
+  const contentDigest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const query = new URLSearchParams({
+    workspaceId,
+    title,
+    mediaType: 'text/plain',
+    byteLength: String(bytes.byteLength),
+    contentDigest,
+  });
+  return await targetCore.request(
+    `/api/app/operations/artifact.import?${query.toString()}`,
+    {
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-openkit-request-id': requestId,
+      },
+      body: bytes,
+    },
+    caller.session
+  );
+}
+
 describe('Configuration apply, runtime administration, and Policy worker-side paging (A-PRT-102, A-PRT-105)', () => {
   it('applies confirmed policy and provider candidates once, replays identically, refuses conflicting requestId reuse, and refuses non-administrators', async () => {
     const proposal = await proposeConversationDefaults(core, provider, team.administrator);
@@ -168,6 +220,210 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
       revision: expect.any(String),
       reload: 'applied',
     });
+  });
+
+  it('replays a completed application after ordinary 7-day receipt expiry, refuses changed candidates with idempotency_key_conflict, and requires finish Audit even on live receipts (A-PRT-103, A-PRT-105, A-PRT-106)', async () => {
+    const isolatedRoot = await copyRoot(team.dataRoot);
+    const firstCore = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
+    const policyProposal = await proposeConversationDefaults(
+      firstCore,
+      provider,
+      team.administrator
+    );
+    const requestId = randomUUID();
+    const applied = ok(
+      await firstCore.call(
+        'administration.configuration-apply',
+        policyProposal,
+        team.administrator.session,
+        requestId
+      )
+    );
+    const providerProposal = await proposeProviderRename(
+      firstCore,
+      provider,
+      team.administrator,
+      'Stand-in after expiry'
+    );
+    await firstCore.stop();
+
+    // Age only the matching Core receipt to a 7-day window ending 2020-01-01, keeping Audits and outcome intact.
+    const coreDbPath = coreTarget(isolatedRoot).dbPath;
+    {
+      const db = new Database(coreDbPath, { fileMustExist: true });
+      try {
+        const updated = db
+          .prepare(
+            `UPDATE idempotency_requests
+             SET created_at = '2019-12-25T00:00:00.000Z',
+                 expires_at = '2020-01-01T00:00:00.000Z'
+             WHERE command_name = 'administration.configuration.apply' AND request_id = ?`
+          )
+          .run(requestId);
+        expect(updated.changes).toBe(1);
+        db.pragma('wal_checkpoint(TRUNCATE)');
+      } finally {
+        db.close();
+      }
+    }
+
+    const restarted = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
+    const replayed = ok(
+      await restarted.call(
+        'administration.configuration-apply',
+        policyProposal,
+        team.administrator.session,
+        requestId
+      )
+    );
+    expect(replayed).toEqual(applied);
+
+    const conflict = await restarted.call(
+      'administration.configuration-apply',
+      providerProposal,
+      team.administrator.session,
+      requestId
+    );
+    expect(conflict.status, conflict.raw).toBe(409);
+    expect(conflict.body.code).toBe('idempotency_key_conflict');
+
+    // A live receipt whose finish Audit is missing must fail closed with recovery_required.
+    const liveRequestId = randomUUID();
+    ok(
+      await restarted.call(
+        'administration.configuration-apply',
+        providerProposal,
+        team.administrator.session,
+        liveRequestId
+      )
+    );
+    await restarted.stop();
+    {
+      const db = new Database(coreDbPath, { fileMustExist: true });
+      try {
+        const deleted = db
+          .prepare(
+            `DELETE FROM audit_events
+             WHERE request_id = ? AND action IN ('policy.write', 'administration.configuration.apply')`
+          )
+          .run(liveRequestId);
+        expect(deleted.changes).toBe(1);
+        db.pragma('wal_checkpoint(TRUNCATE)');
+      } finally {
+        db.close();
+      }
+    }
+
+    const verifiedLive = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
+    const missingProof = await verifiedLive.call(
+      'administration.configuration-apply',
+      providerProposal,
+      team.administrator.session,
+      liveRequestId
+    );
+    expect(missingProof.status, missingProof.raw).toBe(409);
+    expect(missingProof.body.code).toBe('recovery_required');
+    await verifiedLive.stop();
+  });
+
+  it('keeps configuration-apply outcome identity disjoint from public artifact.import on the personal Workspace in both orders (A-PRT-102, A-PRT-104)', async () => {
+    const isolatedRoot = await copyRoot(team.dataRoot);
+    const isolatedCore = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
+    const personalWorkspaceId = await locateAdminPersonalWorkspace(
+      isolatedCore,
+      provider,
+      team.administrator
+    );
+
+    // Order 1: public artifact.import with R1 first, then administration.configuration-apply with R1.
+    const requestId1 = randomUUID();
+    const importFirst = ok(
+      await importPublicArtifact(
+        isolatedCore,
+        personalWorkspaceId,
+        team.administrator,
+        requestId1,
+        'Admin note before apply',
+        'Public import bytes before configuration apply.'
+      )
+    );
+    const policyProposal = await proposeConversationDefaults(
+      isolatedCore,
+      provider,
+      team.administrator
+    );
+    const applySecond = ok(
+      await isolatedCore.call(
+        'administration.configuration-apply',
+        policyProposal,
+        team.administrator.session,
+        requestId1
+      )
+    );
+    expect(applySecond.persisted).toBe(true);
+    expect(
+      ok(
+        await isolatedCore.call(
+          'administration.configuration-apply',
+          policyProposal,
+          team.administrator.session,
+          requestId1
+        )
+      )
+    ).toEqual(applySecond);
+    expect(
+      ok(
+        await importPublicArtifact(
+          isolatedCore,
+          personalWorkspaceId,
+          team.administrator,
+          requestId1,
+          'Admin note before apply',
+          'Public import bytes before configuration apply.'
+        )
+      )
+    ).toEqual(importFirst);
+
+    // Order 2: administration.configuration-apply with R2 first, then public artifact.import with R2.
+    const requestId2 = randomUUID();
+    const providerProposal = await proposeProviderRename(
+      isolatedCore,
+      provider,
+      team.administrator,
+      'Stand-in order two'
+    );
+    const applyFirst = ok(
+      await isolatedCore.call(
+        'administration.configuration-apply',
+        providerProposal,
+        team.administrator.session,
+        requestId2
+      )
+    );
+    expect(applyFirst.persisted).toBe(true);
+    const importSecond = ok(
+      await importPublicArtifact(
+        isolatedCore,
+        personalWorkspaceId,
+        team.administrator,
+        requestId2,
+        'Admin note after apply',
+        'Public import bytes after configuration apply.'
+      )
+    );
+    expect(importSecond.artifactId).not.toBe(importFirst.artifactId);
+    expect(
+      ok(
+        await isolatedCore.call(
+          'administration.configuration-apply',
+          providerProposal,
+          team.administrator.session,
+          requestId2
+        )
+      )
+    ).toEqual(applyFirst);
+
+    await isolatedCore.stop();
   });
 
   it('refuses recovery_required when a prior apply start fence exists without a completed receipt', async () => {

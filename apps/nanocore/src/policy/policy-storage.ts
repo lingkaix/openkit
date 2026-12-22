@@ -1,9 +1,13 @@
+import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type ActorRef,
   ActorRefSchema,
   ArtifactIdSchema,
   AuditAuthenticationSchema,
+  AuditEventIdSchema,
   allocateEntityId,
+  deriveEntityId,
   isEntityId,
   PermissionDecisionIdSchema,
   type PolicyDecisionV1,
@@ -19,19 +23,26 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { createArtifact, requireArtifactVersion } from '../artifact-storage-operations.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { readThreadRow } from '../runtime/history-records.js';
+import {
+  contentDigestOf,
+  currentArtifactVersion,
+} from '../storage/artifacts/artifact-version-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
+  compareWithEarlier,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
   type StorageWriteTx,
-  storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
+import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,
   authorizeServerCaller,
@@ -263,27 +274,10 @@ const ConfigApplySenderSchema = z.strictObject({
   authentication: AuditAuthenticationSchema.optional(),
 });
 
-const ConfigApplyCheckInputSchema = z.strictObject({
-  caller: z.unknown(),
-  requestId: RequestIdSchema,
-  scope: ConfigApplyScopeSchema,
-  inputHash: z.string().min(1),
-});
-
-type ConfigApplyCheckInput = Omit<z.output<typeof ConfigApplyCheckInputSchema>, 'caller'> & {
-  readonly caller: StorageCaller;
-};
-
-const ConfigApplyCheckResultSchema = z.discriminatedUnion('status', [
-  z.strictObject({ status: z.literal('miss') }),
-  z.strictObject({ status: z.literal('hit'), outcomeArtifactId: ArtifactIdSchema }),
-]);
-
-export type ConfigApplyCheckResult = z.output<typeof ConfigApplyCheckResultSchema>;
-
 const ConfigApplyStartInputSchema = z.strictObject({
   caller: z.unknown(),
   sender: ConfigApplySenderSchema,
+  startAuditEventId: AuditEventIdSchema,
   requestId: RequestIdSchema,
   scope: ConfigApplyScopeSchema,
   inputHash: z.string().min(1),
@@ -295,17 +289,22 @@ type ConfigApplyStartInput = Omit<z.output<typeof ConfigApplyStartInputSchema>, 
   readonly caller: StorageCaller;
 };
 
+const ConfigApplyStartResultSchema = z.strictObject({
+  startAuditEventId: AuditEventIdSchema,
+});
+
 const ConfigApplyFinishInputSchema = z.strictObject({
   caller: z.unknown(),
   sender: ConfigApplySenderSchema,
+  startAuditEventId: AuditEventIdSchema.nullable(),
   requestId: RequestIdSchema,
   scope: ConfigApplyScopeSchema,
   semanticInput: z.record(z.string(), z.unknown()),
   outcomeArtifactId: ArtifactIdSchema,
   action: z.enum(['policy.write', 'administration.configuration.apply']),
   resource: z.string().min(1),
-  outcome: z.enum(['succeeded', 'failed', 'unknown']),
-  summary: z.string().min(1),
+  outcome: z.enum(['succeeded', 'failed', 'unknown']).optional(),
+  summary: z.string().min(1).optional(),
   permissionDecisionId: PermissionDecisionIdSchema.nullable().optional(),
   policyWriteOutcome: PolicyWriteOutcomeV1Schema.optional(),
 });
@@ -317,6 +316,46 @@ type ConfigApplyFinishInput = Omit<z.output<typeof ConfigApplyFinishInputSchema>
 const ConfigApplyFinishResultSchema = z.strictObject({
   outcomeArtifactId: ArtifactIdSchema,
 });
+
+const ConfigApplyOutcomeStoreInputSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  caller: z.unknown(),
+  workspaceRoot: z.string().refine(isAbsolute),
+  actor: ActorRefSchema,
+  requestId: RequestIdSchema,
+  title: z.string().min(1),
+  body: z.string().min(1),
+});
+
+type ConfigApplyOutcomeStoreInput = Omit<
+  z.output<typeof ConfigApplyOutcomeStoreInputSchema>,
+  'caller'
+> & {
+  readonly caller: StorageCaller;
+};
+
+const ConfigApplyOutcomeStoreResultSchema = z.strictObject({
+  artifactId: ArtifactIdSchema,
+  artifactVersion: z.literal(1),
+});
+
+/**
+ * Deterministic Artifact locator for one confirmed administration configuration-apply outcome.
+ * Uses its own command namespace so it can never collide with public `artifact.import` on the
+ * administrator's personal Workspace in either request order.
+ */
+export function configApplyOutcomeArtifactId(input: {
+  readonly actor: ActorRef;
+  readonly workspaceId: string;
+  readonly requestId: string;
+}): string {
+  return deriveEntityId('ar', [
+    input.actor,
+    input.workspaceId,
+    'administration.configuration.apply.outcome',
+    input.requestId,
+  ]);
+}
 
 function readPermissionDecisionThreadId(decision: StoredPermissionDecisionRecord): string | null {
   const fromContext = optionalStringField(decision.contextSummary, 'threadId');
@@ -390,38 +429,74 @@ function readPermissionDecisionPageInTx(
   }
 }
 
-function hasConfigApplyStartAudit(
-  tx: StorageReadTx,
-  requestId: string,
-  scope: z.output<typeof ConfigApplyScopeSchema>
-): boolean {
-  return (
-    tx.get<{ readonly present: number }>(
-      `SELECT 1 AS present FROM audit_events
-       WHERE request_id = ? AND action = 'administration.configuration.apply.start' AND actor_json = ?
-       LIMIT 1`,
-      requestId,
-      JSON.stringify({ kind: 'user', id: scope.actorId })
-    ) !== undefined
-  );
+const CONFIG_APPLY_FINISH_MARKER = / \[outcome=(ar_[0-9a-f-]+) input=([0-9a-f]{64})\]$/;
+
+function formatConfigApplyFinishSummary(
+  summary: string,
+  outcomeArtifactId: string,
+  inputHash: string
+): string {
+  return `${summary} [outcome=${outcomeArtifactId} input=${inputHash}]`;
 }
 
-function hasConfigApplyFinishAudit(
+function readConfigApplyStartAudit(
   tx: StorageReadTx,
   requestId: string,
-  action: 'policy.write' | 'administration.configuration.apply',
   scope: z.output<typeof ConfigApplyScopeSchema>
-): boolean {
-  return (
-    tx.get<{ readonly present: number }>(
-      `SELECT 1 AS present FROM audit_events
-       WHERE request_id = ? AND action = ? AND actor_json = ?
-       LIMIT 1`,
-      requestId,
-      action,
-      JSON.stringify({ kind: 'user', id: scope.actorId })
-    ) !== undefined
+): { readonly auditEventId: string } | null {
+  const rows = tx.all<{ readonly auditEventId: string }>(
+    `SELECT audit_event_id AS auditEventId FROM audit_events
+     WHERE request_id = ?
+       AND action = 'administration.configuration.apply.start'
+       AND actor_json = ?
+       AND workspace_id = ?`,
+    requestId,
+    JSON.stringify({ kind: 'user', id: scope.actorId }),
+    scope.workspaceId
   );
+  if (rows.length === 0) return null;
+  if (rows.length > 1) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Policy',
+      check: 'config-apply-start-ambiguous',
+      stage: 'load',
+    });
+  }
+  return rows[0]!;
+}
+
+function readConfigApplyFinishAudit(
+  tx: StorageReadTx,
+  requestId: string,
+  scope: z.output<typeof ConfigApplyScopeSchema>
+): { readonly outcomeArtifactId: string; readonly inputHash: string } | null {
+  const rows = tx.all<{ readonly summary: string }>(
+    `SELECT summary FROM audit_events
+     WHERE request_id = ?
+       AND actor_json = ?
+       AND workspace_id = ?
+       AND action IN ('policy.write', 'administration.configuration.apply')`,
+    requestId,
+    JSON.stringify({ kind: 'user', id: scope.actorId }),
+    scope.workspaceId
+  );
+  if (rows.length === 0) return null;
+  if (rows.length > 1) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Policy',
+      check: 'config-apply-finish-ambiguous',
+      stage: 'load',
+    });
+  }
+  const match = CONFIG_APPLY_FINISH_MARKER.exec(rows[0]!.summary);
+  if (!match || !isEntityId('ar', match[1]!)) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Policy',
+      check: 'config-apply-finish-provenance',
+      stage: 'load',
+    });
+  }
+  return { outcomeArtifactId: match[1]!, inputHash: match[2]! };
 }
 
 function optionalStringField(value: unknown, field: string): string | null {
@@ -1063,62 +1138,99 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
     ): PermissionDecisionPage => readPermissionDecisionPageInTx(ctx.tx, payload),
   },
 
-  configApplyCheck: {
-    kind: 'read',
-    op: 'policy.config-apply.check',
-    families: ['core'],
-    validateInput: (payload: unknown): ConfigApplyCheckInput => {
-      const parsed = ConfigApplyCheckInputSchema.safeParse(payload);
+  configApplyOutcomeStore: {
+    kind: 'write',
+    op: 'policy.config-apply.outcome-store',
+    families: ['workspace'],
+    validateInput: (payload: unknown): ConfigApplyOutcomeStoreInput => {
+      const parsed = ConfigApplyOutcomeStoreInputSchema.safeParse(payload);
       if (!parsed.success) {
         throw new StorageOperationRefusalError(
           'invalid_request',
-          { owner: 'Policy', check: 'config-apply-check-input', stage: 'validate' },
+          { owner: 'Policy', check: 'config-apply-outcome-input', stage: 'validate' },
           { cause: parsed.error }
         );
       }
-      return { ...parsed.data, caller: parseStorageCaller(parsed.data.caller) };
+      const caller = parseStorageCaller(parsed.data.caller);
+      assertActorIsCaller(parsed.data.actor, caller);
+      return { ...parsed.data, caller };
     },
-    bindSubject: () => 'core',
-    authorize: (_ctx: StorageReadContext, payload: ConfigApplyCheckInput) =>
-      authorizeServerCaller(payload.caller),
-    validateOutput: (value: unknown) => ConfigApplyCheckResultSchema.parse(value),
-    handler: (ctx: StorageReadContext, payload: ConfigApplyCheckInput): ConfigApplyCheckResult => {
-      const requestKey = storageIdempotencyKey(
-        'administration.configuration.apply',
-        payload.requestId,
-        payload.scope
+    bindSubject: (payload: ConfigApplyOutcomeStoreInput) => `workspace:${payload.workspaceId}`,
+    authorize: (ctx: StorageReadContext, payload: ConfigApplyOutcomeStoreInput) =>
+      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+    validateOutput: (value: unknown) => ConfigApplyOutcomeStoreResultSchema.parse(value),
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ConfigApplyOutcomeStoreInput) =>
+        configApplyOutcomeArtifactId(payload),
+      key: (result: z.output<typeof ConfigApplyOutcomeStoreResultSchema>) => result.artifactId,
+      project: (tx: StorageReadTx, payload: ConfigApplyOutcomeStoreInput) => {
+        const id = configApplyOutcomeArtifactId(payload);
+        const { artifact } = requireArtifactVersion(tx, payload, id, 1);
+        return { artifactId: artifact.id, artifactVersion: 1 as const };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'administration.configuration.apply.outcome',
+      keyFromInput: (payload: ConfigApplyOutcomeStoreInput) => ({
+        requestId: payload.requestId,
+        scope: { actor: payload.actor, workspaceId: payload.workspaceId },
+        semanticInput: {
+          title: payload.title,
+          contentDigest: contentDigestOf(payload.body),
+        },
+        responseKind: 'artifact',
+        responseId: configApplyOutcomeArtifactId(payload),
+      }),
+      authorizeReplay: (ctx: StorageReadContext, payload: ConfigApplyOutcomeStoreInput) =>
+        authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ConfigApplyOutcomeStoreInput
+      ): EarlierRequest | undefined => {
+        const id = configApplyOutcomeArtifactId(payload);
+        if (currentArtifactVersion(tx, id) === null) return undefined;
+        const { title, content, contentDigest } = requireArtifactVersion(
+          tx,
+          payload,
+          id,
+          1
+        ).artifact;
+        return compareWithEarlier(
+          id,
+          { title, content, contentDigest },
+          {
+            title: payload.title,
+            content: { format: 'json', body: payload.body },
+            contentDigest: contentDigestOf(payload.body),
+          }
+        );
+      },
+    },
+    handler: (ctx: StorageWriteContext, payload: ConfigApplyOutcomeStoreInput): void => {
+      const contentDigest = contentDigestOf(payload.body);
+      createArtifact(
+        ctx.tx,
+        payload,
+        {
+          artifactId: configApplyOutcomeArtifactId(payload),
+          kind: 'report',
+          title: payload.title,
+          content: { format: 'json', body: payload.body },
+          contentDigest,
+          origin: {
+            kind: 'imported',
+            sourceKind: 'direct-import',
+            sourceId: payload.requestId,
+            sourceDigest: contentDigest,
+            actor: payload.actor,
+            requestId: payload.requestId,
+            recordedAt: ctx.now,
+          },
+          producer: payload.actor,
+        },
+        ctx.now
       );
-      const existing = ctx.tx.get<{
-        readonly inputHash: string;
-        readonly responseId: string;
-        readonly expiresAt: string | null;
-      }>(
-        `SELECT input_hash AS inputHash, response_id AS responseId, expires_at AS expiresAt
-         FROM idempotency_requests
-         WHERE request_key = ?`,
-        requestKey
-      );
-      if (
-        existing &&
-        (existing.expiresAt === null || Date.parse(existing.expiresAt) > Date.now())
-      ) {
-        if (existing.inputHash !== payload.inputHash) {
-          throw new StorageOperationRefusalError('idempotency_key_conflict', {
-            owner: 'Policy',
-            check: 'config-apply-receipt-hash',
-            stage: 'replay',
-          });
-        }
-        return { status: 'hit', outcomeArtifactId: existing.responseId };
-      }
-      if (hasConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope)) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Policy',
-          check: 'config-apply-interrupted',
-          stage: 'load',
-        });
-      }
-      return { status: 'miss' };
     },
   },
 
@@ -1142,34 +1254,25 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
     bindSubject: () => 'core',
     authorize: (_ctx: StorageReadContext, payload: ConfigApplyStartInput) =>
       authorizeServerCaller(payload.caller),
-    validateOutput: (value: unknown) => value as null,
-    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => ConfigApplyStartResultSchema.parse(value),
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: ConfigApplyStartInput) =>
+        payload.startAuditEventId,
+      key: (result: z.output<typeof ConfigApplyStartResultSchema>) => result.startAuditEventId,
+    },
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: ConfigApplyStartInput): null => {
-      const requestKey = storageIdempotencyKey(
-        'administration.configuration.apply',
-        payload.requestId,
-        payload.scope
-      );
-      const existing = ctx.tx.get<{
-        readonly inputHash: string;
-        readonly expiresAt: string | null;
-      }>(
-        `SELECT input_hash AS inputHash, expires_at AS expiresAt
-         FROM idempotency_requests
-         WHERE request_key = ?`,
-        requestKey
-      );
-      if (
-        existing &&
-        (existing.expiresAt === null || Date.parse(existing.expiresAt) > Date.now())
-      ) {
+    handler: (
+      ctx: StorageWriteContext,
+      payload: ConfigApplyStartInput
+    ): z.output<typeof ConfigApplyStartResultSchema> => {
+      const existingFinish = readConfigApplyFinishAudit(ctx.tx, payload.requestId, payload.scope);
+      if (existingFinish) {
         throw new StorageOperationRefusalError(
-          existing.inputHash !== payload.inputHash ? 'idempotency_key_conflict' : 'conflict',
-          { owner: 'Policy', check: 'config-apply-start-receipt', stage: 'load' }
+          existingFinish.inputHash !== payload.inputHash ? 'idempotency_key_conflict' : 'conflict',
+          { owner: 'Policy', check: 'config-apply-start-finished', stage: 'load' }
         );
       }
-      if (hasConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope)) {
+      if (readConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope)) {
         throw new StorageOperationRefusalError('recovery_required', {
           owner: 'Policy',
           check: 'config-apply-start-prior',
@@ -1179,6 +1282,8 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
+          auditEventId: payload.startAuditEventId,
+          workspaceId: payload.scope.workspaceId,
           actor: payload.sender.actor,
           ...(payload.sender.authentication
             ? { authentication: payload.sender.authentication }
@@ -1192,7 +1297,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
           now: new Date(ctx.now),
         })
       );
-      return null;
+      return { startAuditEventId: payload.startAuditEventId };
     },
   },
 
@@ -1229,14 +1334,38 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       }),
       authorizeReplay: (_ctx: StorageReadContext, payload: ConfigApplyFinishInput) =>
         authorizeServerCaller(payload.caller),
-      checkPriorEffectOnMiss: (tx: StorageReadTx, payload: ConfigApplyFinishInput) => {
-        if (hasConfigApplyFinishAudit(tx, payload.requestId, payload.action, payload.scope)) {
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        payload: ConfigApplyFinishInput,
+        expired
+      ): EarlierRequest | undefined => {
+        const finish = readConfigApplyFinishAudit(tx, payload.requestId, payload.scope);
+        if (finish) {
+          return compareWithEarlier(
+            finish.outcomeArtifactId,
+            { inputHash: finish.inputHash },
+            { inputHash: sha256CanonicalJson(payload.semanticInput) }
+          );
+        }
+        if (expired !== null) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Policy',
-            check: 'config-apply-finish-prior',
+            check: 'config-apply-expired-without-finish',
             stage: 'load',
           });
         }
+        const start = readConfigApplyStartAudit(tx, payload.requestId, payload.scope);
+        if (
+          start &&
+          (payload.startAuditEventId === null || payload.startAuditEventId !== start.auditEventId)
+        ) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Policy',
+            check: 'config-apply-interrupted',
+            stage: 'load',
+          });
+        }
+        return undefined;
       },
     },
     answer: {
@@ -1244,18 +1373,37 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
         payload.outcomeArtifactId,
       key: (result: z.output<typeof ConfigApplyFinishResultSchema>) => result.outcomeArtifactId,
       project: (tx: StorageReadTx, payload: ConfigApplyFinishInput, { receipt }) => {
-        if (!hasConfigApplyFinishAudit(tx, payload.requestId, payload.action, payload.scope)) {
+        const finish = readConfigApplyFinishAudit(tx, payload.requestId, payload.scope);
+        const expectedOutcomeId = receipt?.responseId ?? payload.outcomeArtifactId;
+        const expectedInputHash = sha256CanonicalJson(payload.semanticInput);
+        if (
+          !finish ||
+          finish.outcomeArtifactId !== expectedOutcomeId ||
+          finish.inputHash !== expectedInputHash
+        ) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Policy',
             check: 'config-apply-finish-project',
             stage: 'project',
           });
         }
-        return { outcomeArtifactId: receipt?.responseId ?? payload.outcomeArtifactId };
+        return { outcomeArtifactId: finish.outcomeArtifactId };
       },
     },
     handler: (ctx: StorageWriteContext, payload: ConfigApplyFinishInput) => {
-      if (!hasConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope)) {
+      if (
+        payload.startAuditEventId === null ||
+        payload.outcome === undefined ||
+        payload.summary === undefined
+      ) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Policy',
+          check: 'config-apply-finish-fields',
+          stage: 'apply',
+        });
+      }
+      const start = readConfigApplyStartAudit(ctx.tx, payload.requestId, payload.scope);
+      if (!start || start.auditEventId !== payload.startAuditEventId) {
         throw new StorageOperationRefusalError('recovery_required', {
           owner: 'Policy',
           check: 'config-apply-finish-missing-start',
@@ -1265,6 +1413,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
+          workspaceId: payload.scope.workspaceId,
           actor: payload.sender.actor,
           ...(payload.sender.authentication
             ? { authentication: payload.sender.authentication }
@@ -1278,7 +1427,11 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
           category: 'system',
           resource: payload.resource,
           outcome: payload.outcome,
-          summary: payload.summary,
+          summary: formatConfigApplyFinishSummary(
+            payload.summary,
+            payload.outcomeArtifactId,
+            sha256CanonicalJson(payload.semanticInput)
+          ),
           now: new Date(ctx.now),
         })
       );
@@ -1404,28 +1557,77 @@ export async function readWorkspacePermissionDecisionsPageOffMain(
   });
 }
 
-/** Checks for a live configuration-apply receipt or interrupted start audit on Core off-Main. */
-export async function checkConfigApplyReceiptOffMain(
+/**
+ * Checks for an existing completed or interrupted configuration-apply command through the shared
+ * `findReplay` path on `policy.config-apply.finish`, distinguishing replay, conflict, interrupted
+ * start, and absent requests without duplicating receipt classification.
+ */
+export async function findConfigApplyReplayOffMain(
   dataRoot: string,
   input: {
     readonly caller: StorageCaller;
+    readonly sender: z.output<typeof ConfigApplySenderSchema>;
     readonly requestId: string;
     readonly scope: z.output<typeof ConfigApplyScopeSchema>;
     readonly semanticInput: Record<string, unknown>;
+    readonly outcomeArtifactId: string;
+    readonly action: 'policy.write' | 'administration.configuration.apply';
+    readonly resource: string;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<ConfigApplyCheckResult> {
-  return getCoreStorageClient(dataRoot).read(
+): Promise<{ readonly outcomeArtifactId: string } | null> {
+  const replay = await getCoreStorageClient(dataRoot).findReplay(
     coreTarget(dataRoot),
-    ops.configApplyCheck,
+    ops.configApplyFinish,
     {
       caller: input.caller,
+      sender: input.sender,
+      startAuditEventId: null,
       requestId: input.requestId,
       scope: input.scope,
-      inputHash: sha256CanonicalJson(input.semanticInput),
+      semanticInput: input.semanticInput,
+      outcomeArtifactId: input.outcomeArtifactId,
+      action: input.action,
+      resource: input.resource,
     },
     { signal: input.signal }
   );
+  return replay?.value ?? null;
+}
+
+/** Stores the immutable configuration-apply outcome Artifact under its own command identity. */
+export async function storeConfigApplyOutcomeOffMain(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly caller: StorageCaller;
+    readonly actor: ActorRef;
+    readonly requestId: string;
+    readonly title: string;
+    readonly body: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly artifactId: string; readonly artifactVersion: 1 }> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, {
+    access: 'write',
+    signal: input.signal,
+  });
+  const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    ops.configApplyOutcomeStore,
+    {
+      workspaceId: input.workspaceId,
+      caller: input.caller,
+      workspaceRoot,
+      actor: input.actor,
+      requestId: input.requestId,
+      title: input.title,
+      body: input.body,
+    },
+    { signal: input.signal }
+  );
+  return value;
 }
 
 /** Records the start fence audit for a configuration apply before mutating authored files. */
@@ -1441,13 +1643,15 @@ export async function recordConfigApplyStartOffMain(
     readonly summary: string;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<void> {
-  await getCoreStorageClient(dataRoot).write(
+): Promise<{ readonly startAuditEventId: string }> {
+  const startAuditEventId = allocateEntityId('aud');
+  const { value } = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     ops.configApplyStart,
     {
       caller: input.caller,
       sender: input.sender,
+      startAuditEventId,
       requestId: input.requestId,
       scope: input.scope,
       inputHash: sha256CanonicalJson(input.semanticInput),
@@ -1456,13 +1660,17 @@ export async function recordConfigApplyStartOffMain(
     },
     { signal: input.signal }
   );
+  return value;
 }
 
 /** Records the completion audit and command receipt for a configuration apply atomically on Core. */
 export async function finishConfigApplyOffMain(
   dataRoot: string,
-  input: Omit<ConfigApplyFinishInput, 'caller'> & {
+  input: Omit<ConfigApplyFinishInput, 'caller' | 'startAuditEventId' | 'outcome' | 'summary'> & {
     readonly caller: StorageCaller;
+    readonly startAuditEventId: string;
+    readonly outcome: 'succeeded' | 'failed' | 'unknown';
+    readonly summary: string;
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<{ readonly replayed: boolean; readonly value: { readonly outcomeArtifactId: string } }> {

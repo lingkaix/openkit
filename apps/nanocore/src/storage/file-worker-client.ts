@@ -6,6 +6,18 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type {
+  ConfigDeleteInput,
+  ConfigDeleteResult,
+  ConfigFileTreeSnapshot,
+  ConfigListInput,
+  ConfigListResult,
+  ConfigReadInput,
+  ConfigReadResult,
+  ConfigReadTreeInput,
+  ConfigSaveInput,
+  ConfigSaveResult,
+} from '../config/runtime-config-file-ops.js';
+import type {
   FileWorkerErrorCode,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
@@ -32,13 +44,20 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'exists' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'sync-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'config-read-tree' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'config-save' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'config-delete' }>, 'id'>;
 
 const MUTATING_REQUEST_KINDS = new Set<FileWorkerRequest['kind']>([
   'write-atomic',
   'write-content-verified',
   'sync-tree',
   'ensure-workspace-kb-config',
+  'config-save',
+  'config-delete',
 ]);
 
 type WorkerOutcome =
@@ -368,4 +387,39 @@ export function fileWorkerSearchKnowledgePages(
       signal
     )
     .then((res) => res.matches);
+}
+
+export function fileWorkerListConfigFiles(
+  input: ConfigListInput,
+  signal?: AbortSignal
+): Promise<ConfigListResult> {
+  return sharedFileWorker.call<ConfigListResult>({ kind: 'config-list', input }, signal);
+}
+
+export function fileWorkerReadConfigFile(
+  input: ConfigReadInput,
+  signal?: AbortSignal
+): Promise<ConfigReadResult> {
+  return sharedFileWorker.call<ConfigReadResult>({ kind: 'config-read', input }, signal);
+}
+
+export function fileWorkerReadConfigTree(
+  input: ConfigReadTreeInput,
+  signal?: AbortSignal
+): Promise<ConfigFileTreeSnapshot> {
+  return sharedFileWorker.call<ConfigFileTreeSnapshot>({ kind: 'config-read-tree', input }, signal);
+}
+
+export function fileWorkerSaveConfigFile(
+  input: ConfigSaveInput,
+  signal?: AbortSignal
+): Promise<ConfigSaveResult> {
+  return sharedFileWorker.call<ConfigSaveResult>({ kind: 'config-save', input }, signal);
+}
+
+export function fileWorkerDeleteConfigFile(
+  input: ConfigDeleteInput,
+  signal?: AbortSignal
+): Promise<ConfigDeleteResult> {
+  return sharedFileWorker.call<ConfigDeleteResult>({ kind: 'config-delete', input }, signal);
 }

@@ -1,3 +1,11 @@
+import type {
+  ConfigDeleteInput,
+  ConfigListInput,
+  ConfigReadInput,
+  ConfigReadTreeInput,
+  ConfigSaveInput,
+} from '../config/runtime-config-file-ops.js';
+
 /**
  * Closed typed request/reply envelope for the shared off-Main file worker thread.
  *
@@ -59,6 +67,31 @@ export type FileWorkerRequest =
       readonly repoPath: string;
       readonly revision: string;
       readonly query: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'config-list';
+      readonly input: ConfigListInput;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'config-read';
+      readonly input: ConfigReadInput;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'config-read-tree';
+      readonly input: ConfigReadTreeInput;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'config-save';
+      readonly input: ConfigSaveInput;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'config-delete';
+      readonly input: ConfigDeleteInput;
     };
 
 /** One Knowledge search match projected strictly inside the file worker (no page body on Main). */

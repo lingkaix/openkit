@@ -52,34 +52,17 @@ export interface ProviderProfileLoadResult {
   diagnostics: ProviderProfileDiagnostic[];
 }
 
-/**
- * Loads every provider profile under data/config/providers.
- *
- * @param dataRoot Data root to read.
- * @param modelCatalog Validated deployment metadata; loaded from disk when omitted.
- * @param reportUnknownKey Optional existing configuration-warning sink for discarded keys.
- * @returns Loaded profiles and diagnostics.
- */
-export function loadProviderProfiles(
-  dataRoot: string,
-  modelCatalog: ModelCatalog = loadModelCatalog(dataRoot),
+/** Parses pre-read provider profile entries without touching the filesystem. */
+export function parseProviderProfilesFromEntries(
+  entries: readonly { readonly path: string; readonly content: string }[],
+  modelCatalog: ModelCatalog,
   reportUnknownKey?: (key: UnknownConfigKey, path: string) => void
 ): ProviderProfileLoadResult {
-  const providersRoot = join(dataRoot, 'config', 'providers');
   const result: ProviderProfileLoadResult = { profiles: [], diagnostics: [] };
   const duplicateIds = new Set<string>();
 
-  if (!existsSync(providersRoot)) {
-    return composeBuiltinLocalProfiles(result);
-  }
-
-  for (const fileName of readdirSync(providersRoot).sort()) {
-    if (!fileName.endsWith('.provider.jsonc')) {
-      continue;
-    }
-
-    const path = join(providersRoot, fileName);
-    const parsed = parseJsoncObject(readFileSync(path, 'utf8'), path);
+  for (const { path, content } of entries) {
+    const parsed = parseJsoncObject(content, path);
     let profileResult: ReturnType<typeof AuthoredProviderProfileSchema.safeParse>;
     try {
       profileResult = readRetainedV1(parsed, (record) =>
@@ -138,6 +121,33 @@ export function loadProviderProfiles(
   }
 
   return composeBuiltinLocalProfiles(result);
+}
+
+/**
+ * Loads every provider profile under data/config/providers.
+ *
+ * @param dataRoot Data root to read.
+ * @param modelCatalog Validated deployment metadata; loaded from disk when omitted.
+ * @param reportUnknownKey Optional existing configuration-warning sink for discarded keys.
+ * @returns Loaded profiles and diagnostics.
+ */
+export function loadProviderProfiles(
+  dataRoot: string,
+  modelCatalog: ModelCatalog = loadModelCatalog(dataRoot),
+  reportUnknownKey?: (key: UnknownConfigKey, path: string) => void
+): ProviderProfileLoadResult {
+  const providersRoot = join(dataRoot, 'config', 'providers');
+  if (!existsSync(providersRoot)) {
+    return composeBuiltinLocalProfiles({ profiles: [], diagnostics: [] });
+  }
+  const entries = readdirSync(providersRoot)
+    .filter((fileName) => fileName.endsWith('.provider.jsonc'))
+    .sort()
+    .map((fileName) => {
+      const path = join(providersRoot, fileName);
+      return { path, content: readFileSync(path, 'utf8') };
+    });
+  return parseProviderProfilesFromEntries(entries, modelCatalog, reportUnknownKey);
 }
 
 /** Adds the inert built-in profiles when those ids were not loaded from disk. */

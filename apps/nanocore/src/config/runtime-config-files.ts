@@ -1,11 +1,7 @@
-import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import {
   type RuntimeConfigFileDeleteRequest,
   type RuntimeConfigFileDiagnostic,
@@ -33,7 +29,6 @@ import {
   InternalRoleProfilesConfigWriteSchema,
   ModelCatalogSchema,
   OpenKitConfigSchema,
-  ProviderKindSchema,
   parseResourceCatalogDocument,
   parseWorkspaceDataSourceCatalog,
   requireCredentialFreeHttpsGitLocator,
@@ -53,12 +48,9 @@ import {
 } from '@openkit/protocol';
 import {
   assertCanonicalDirectory,
-  CanonicalPublicationError,
   createPrivateTreeSync,
-  ensureCanonicalDirectory,
   populatePrivateOverlayContentsSync,
   readCanonicalTextFile,
-  removeAuthoredFileSync,
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { type ParseError, parse, printParseErrorCode } from 'jsonc-parser';
@@ -66,8 +58,13 @@ import { z } from 'zod';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
-
+import {
+  fileWorkerDeleteConfigFile,
+  fileWorkerListConfigFiles,
+  fileWorkerReadConfigFile,
+  fileWorkerReadConfigTree,
+  fileWorkerSaveConfigFile,
+} from '../storage/file-worker-client.js';
 import { VaultBackendError } from '../vault/vault-backend.js';
 import { workspaceRepositorySource } from '../workspace/repository-source.js';
 import { parseJsoncObject } from './jsonc.js';
@@ -76,10 +73,21 @@ import {
   type RuntimeConfigManager,
   WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE,
 } from './runtime-config.js';
+import {
+  assertInsideRuntimeConfigRoot,
+  assertInsideUserConfigSourceRoot,
+  assertInsideWorkspaceConfigSourceRoot,
+  authoredResourcePolicy,
+  type ConfigFileRefusal,
+  type ConfigFileTreeSnapshot,
+  isWorkspaceScopedKind,
+  parseConfigFileId,
+  type RuntimeConfigFileSpec,
+  runtimeConfigFileSummary,
+} from './runtime-config-file-ops.js';
 import { unknownConfigKeyMessage, unknownConfigKeys } from './unknown-config-keys.js';
 
 const CONFIG_ROOT = 'config';
-const VALID_FILE_NAME = /^[A-Za-z0-9._-]+$/;
 const DATA_SOURCE_AUTHORITY_FIELDS = [
   'kind',
   'access',
@@ -189,6 +197,28 @@ export class RuntimeConfigFileServiceError extends Error {
   }
 }
 
+/** Off-Main async view of RuntimeConfigFileService used by all serving operations. */
+export interface AsyncRuntimeConfigFileService {
+  readonly listFiles: () => Promise<RuntimeConfigFileListResponse>;
+  readonly readFile: (id: string) => Promise<RuntimeConfigFileReadResponse>;
+  readonly createFile: (
+    input: RuntimeConfigFileWriteInput,
+    options?: { readonly requireUnchangedWorkspacePolicy?: true }
+  ) => Promise<RuntimeConfigFileWriteResponse>;
+  readonly updateFile: (
+    input: RuntimeConfigFileWriteInput,
+    admission?: {
+      readonly policyWrite?: true;
+      readonly requireUnchangedWorkspacePolicy?: true;
+    }
+  ) => Promise<RuntimeConfigFileWriteResponse>;
+  readonly deleteFile: (input: RuntimeConfigFileDeleteRequest) => Promise<void>;
+  readonly validate: (
+    input: RuntimeConfigValidationRequest
+  ) => Promise<RuntimeConfigValidationResponse>;
+  readonly schemaCatalog: () => RuntimeConfigSchemaCatalogResponse;
+}
+
 /**
  * Service for safe runtime config file reads, writes, validation, and schema catalog access.
  */
@@ -233,6 +263,52 @@ export class RuntimeConfigFileService {
   }
 
   /**
+   * Returns an off-Main view where reads, validation, writes, and deletes execute on the shared
+   * file worker instead of blocking the Main event loop.
+   */
+  public asyncView(): AsyncRuntimeConfigFileService {
+    return {
+      listFiles: () => this.listFilesAsync(),
+      readFile: (id) => this.readFileAsync(id),
+      createFile: (input, options) => this.createFile(input, options),
+      updateFile: (input, admission) => this.updateFile(input, admission),
+      deleteFile: (input) => this.deleteFile(input),
+      validate: (input) => this.validateAsync(input),
+      schemaCatalog: () => this.schemaCatalog(),
+    };
+  }
+
+  /**
+   * Lists supported runtime config files off Main via the shared file worker.
+   */
+  public async listFilesAsync(): Promise<RuntimeConfigFileListResponse> {
+    const result = await fileWorkerListConfigFiles({
+      dataRoot: this.dataRoot,
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+    });
+    if (result.kind === 'refused') throw refusalToServiceError(result);
+    return RuntimeConfigFileListResponseSchema.parse({ files: result.files });
+  }
+
+  /**
+   * Reads one supported runtime config file off Main via the shared file worker.
+   */
+  public async readFileAsync(id: string): Promise<RuntimeConfigFileReadResponse> {
+    const result = await fileWorkerReadConfigFile({
+      dataRoot: this.dataRoot,
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+      id,
+    });
+    if (result.kind === 'refused') throw refusalToServiceError(result);
+    return RuntimeConfigFileReadResponseSchema.parse({
+      file: result.file,
+      content: result.content,
+    });
+  }
+
+  /**
    * Lists supported runtime config files that exist on disk.
    *
    * @returns Runtime config file list response.
@@ -273,15 +349,17 @@ export class RuntimeConfigFileService {
   }
 
   /**
-   * Creates one supported runtime config file.
+   * Creates one supported runtime config file off Main via the shared file worker.
    *
    * @param input Create request.
+   * @param options Optional route policy guards enforced atomically with the write.
    * @returns Write response with the created file summary.
    */
   public async createFile(
-    input: RuntimeConfigFileWriteInput
+    input: RuntimeConfigFileWriteInput,
+    options?: { readonly requireUnchangedWorkspacePolicy?: true }
   ): Promise<RuntimeConfigFileWriteResponse> {
-    const spec = this.resolveFileSpec(input.id, input.kind);
+    const spec = this.resolveFileSpecWithoutFs(input.id, input.kind);
 
     if (spec.kind === 'server') {
       throw new RuntimeConfigFileServiceError(
@@ -291,53 +369,70 @@ export class RuntimeConfigFileService {
       );
     }
 
-    if (isWorkspaceScopedKind(spec.kind) && !this.workspaceIds.includes(spec.workspaceId ?? '')) {
+    const preloaded = await fileWorkerReadConfigTree({
+      dataRoot: this.dataRoot,
+      scope: 'scoped',
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+      includeSkillCatalogs: spec.kind === 'workspace',
+    });
+
+    if (readContentFromTree(preloaded, spec) !== null) {
       throw new RuntimeConfigFileServiceError(
-        'config_file_create_unsupported',
-        `${input.id} is not an addressable workspace config file.`,
-        400
+        'config_file_exists',
+        `${spec.relativePath} already exists.`,
+        409
       );
     }
 
-    assertConfigFileAbsent(spec);
-
     const content = input.content ?? this.templateForSpec(spec);
-    const diagnostics = this.validateSingleFile(spec, content);
+    if (
+      spec.kind === 'workspace' &&
+      options?.requireUnchangedWorkspacePolicy &&
+      !isDeepStrictEqual(authoredResourcePolicy(undefined), authoredResourcePolicy(content))
+    ) {
+      throw new RuntimeConfigFileServiceError(
+        'resource_policy_confirmation_required',
+        'Change Workspace resource Policy through its approved request and confirmation.',
+        409
+      );
+    }
+    const diagnostics = this.validateSingleFile(spec, content, preloaded);
 
     if (hasBlockingDiagnostics(diagnostics)) {
       throw invalidConfigContentError(diagnostics);
     }
 
-    this.assertSupportedWorkspaceMaterialization(spec, content);
-    if (isSupplyConfigFile(spec)) {
-      const file = await saveSupplyConfigFile({
-        dataRoot: this.dataRoot,
-        spec,
-        content,
-        change: { kind: 'create' },
-      });
-      return RuntimeConfigFileWriteResponseSchema.parse({ file, diagnostics });
-    }
+    this.assertSupportedWorkspaceMaterialization(spec, content, preloaded);
     const credentialChanges = this.prepareCredentialBindingAudit(spec, null, content);
-    this.writeFileAtomically(spec, content);
+    const saved = await this.saveViaFileWorker({
+      id: input.id,
+      kind: input.kind,
+      content,
+      change: { kind: 'create' },
+      requireUnchangedWorkspacePolicy: options?.requireUnchangedWorkspacePolicy,
+    });
     await this.auditCatalogAuthorityChanges(spec, null, content, credentialChanges);
 
     return RuntimeConfigFileWriteResponseSchema.parse({
-      file: this.summaryForSpec(spec, content),
+      file: saved.file,
       diagnostics,
     });
   }
 
   /**
-   * Updates one supported runtime config file using optimistic revision checking.
+   * Updates one supported runtime config file off Main using optimistic revision checking.
    *
    * @param input Update request.
-   * @param admission Internal Policy-owner admission after the current human decision; transports cannot supply it.
+   * @param admission Internal Policy-owner admission or Workspace Policy guard enforced with the CAS write.
    * @returns Write response with the updated file summary.
    */
   public async updateFile(
     input: RuntimeConfigFileWriteInput,
-    admission?: { readonly policyWrite: true }
+    admission?: {
+      readonly policyWrite?: true;
+      readonly requireUnchangedWorkspacePolicy?: true;
+    }
   ): Promise<RuntimeConfigFileWriteResponse> {
     if (input.content === undefined) {
       throw new RuntimeConfigFileServiceError(
@@ -347,60 +442,54 @@ export class RuntimeConfigFileService {
       );
     }
 
-    const spec = this.resolveFileSpec(input.id, input.kind);
-    const diagnostics = this.validateSingleFile(spec, input.content);
+    const spec = this.resolveFileSpecWithoutFs(input.id, input.kind);
+    const preloaded = await fileWorkerReadConfigTree({
+      dataRoot: this.dataRoot,
+      scope: 'scoped',
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+      includeSkillCatalogs: spec.kind === 'workspace',
+    });
+    const preloadedPrevious = readContentFromTree(preloaded, spec);
+    if (
+      spec.kind === 'workspace' &&
+      admission?.requireUnchangedWorkspacePolicy &&
+      !isDeepStrictEqual(
+        authoredResourcePolicy(preloadedPrevious),
+        authoredResourcePolicy(input.content)
+      )
+    ) {
+      throw new RuntimeConfigFileServiceError(
+        'resource_policy_confirmation_required',
+        'Change Workspace resource Policy through its approved request and confirmation.',
+        409
+      );
+    }
+    const diagnostics = this.validateSingleFile(spec, input.content, preloaded);
 
     if (hasBlockingDiagnostics(diagnostics)) {
       throw invalidConfigContentError(diagnostics);
     }
 
-    if (isSupplyConfigFile(spec)) {
-      const file = await saveSupplyConfigFile({
-        dataRoot: this.dataRoot,
-        spec,
-        content: input.content,
-        change: { kind: 'update', expectedRevision: input.expectedRevision },
-      });
-      return RuntimeConfigFileWriteResponseSchema.parse({ file, diagnostics });
-    }
+    this.assertSupportedWorkspaceMaterialization(spec, input.content, preloaded);
+    this.prepareCredentialBindingAudit(spec, preloadedPrevious, input.content);
 
-    const currentRevision = existsSync(spec.absolutePath)
-      ? this.summaryForSpec(spec).revision
-      : null;
+    const saved = await this.saveViaFileWorker({
+      id: input.id,
+      kind: input.kind,
+      content: input.content,
+      change: { kind: 'update', expectedRevision: input.expectedRevision },
+      allowPolicyWrite: admission?.policyWrite,
+      requireUnchangedWorkspacePolicy: admission?.requireUnchangedWorkspacePolicy,
+    });
 
-    if (input.expectedRevision !== currentRevision) {
-      throw configRevisionConflict(input.id);
-    }
-
-    const currentContent = existsSync(spec.absolutePath)
-      ? readFileSync(spec.absolutePath, 'utf8')
-      : null;
-
-    if (spec.kind === 'server' && !admission?.policyWrite) {
-      const previous = currentContent
-        ? (parse(currentContent) as { policy?: { mediation?: unknown } })
-        : null;
-      const next = parse(input.content) as { policy?: { mediation?: unknown } };
-      if (
-        canonicalIdentifierName(previous?.policy?.mediation ?? null) !==
-        canonicalIdentifierName(next?.policy?.mediation ?? null)
-      ) {
-        throw new RuntimeConfigFileServiceError(
-          'policy_write_required',
-          'Policy statements require the governed Policy candidate and human application path.',
-          403
-        );
-      }
-    }
-    this.assertSupportedWorkspaceMaterialization(spec, input.content);
     const credentialChanges = this.prepareCredentialBindingAudit(
       spec,
-      currentContent,
+      saved.previousContent,
       input.content
     );
     const changedKeys =
-      spec.kind === 'server' ? changedServerConfigKeys(currentContent, input.content) : [];
-    this.writeFileAtomically(spec, input.content);
+      spec.kind === 'server' ? changedServerConfigKeys(saved.previousContent, input.content) : [];
     if (changedKeys.length) {
       try {
         await recordServerAuditEvent(this.dataRoot, {
@@ -419,59 +508,43 @@ export class RuntimeConfigFileService {
         );
       }
     }
-    await this.auditCatalogAuthorityChanges(spec, currentContent, input.content, credentialChanges);
+    await this.auditCatalogAuthorityChanges(
+      spec,
+      saved.previousContent,
+      input.content,
+      credentialChanges
+    );
 
     return RuntimeConfigFileWriteResponseSchema.parse({
-      file: this.summaryForSpec(spec, input.content),
+      file: saved.file,
       diagnostics,
     });
   }
 
   /**
-   * Removes one contained Provider file after revision validation and secret revocation.
+   * Removes one contained Provider file off Main after revision validation and secret revocation.
    * Config and Vault have separate effect domains: a failed unlink does not restore a revoked key.
    *
    * @param input Exact file identity and expected existing revision.
    * @throws RuntimeConfigFileServiceError for validation, revision or partial-effect failures.
    */
   public async deleteFile(input: RuntimeConfigFileDeleteRequest): Promise<void> {
-    const spec = this.resolveFileSpec(input.id, input.kind);
-    const remove = () => {
-      this.assertInsideConfigRoot(spec.absolutePath, false);
-      if (input.expectedRevision !== this.summaryForSpec(spec).revision)
-        throw configRevisionConflict(input.id);
-      try {
-        removeAuthoredFileSync(spec.absolutePath);
-      } catch (cause) {
-        throw new RuntimeConfigFileServiceError(
-          'config_file_delete_failed',
-          'Provider file removal failed; inspect the file and Vault inventory before a new request.',
-          409,
-          { cause }
-        );
-      }
-    };
-    const secretRef = await serializeSupplyConfigMutation(() => {
-      this.assertInsideConfigRoot(spec.absolutePath, true);
-      if (!existsSync(spec.absolutePath)) {
-        throw new RuntimeConfigFileServiceError(
-          'config_file_not_found',
-          'Runtime config file not found.',
-          404
-        );
-      }
-      if (input.expectedRevision !== this.summaryForSpec(spec).revision)
-        throw configRevisionConflict(input.id);
-      const content = readFileSync(spec.absolutePath, 'utf8');
-      const diagnostics = this.validateSingleFile(spec, content);
-      if (hasBlockingDiagnostics(diagnostics)) throw invalidConfigContentError(diagnostics);
-      const profile = readRetainedV1(parse(content), (record) =>
-        AuthoredProviderProfileSchema.parse(record)
-      );
-      if (!profile.secretRef) remove();
-      return profile.secretRef;
+    const spec = this.resolveFileSpecWithoutFs(input.id, input.kind);
+    const prepared = await fileWorkerDeleteConfigFile({
+      dataRoot: this.dataRoot,
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+      id: input.id,
+      kind: input.kind,
+      expectedRevision: input.expectedRevision,
+      phase: 'prepare',
     });
-    if (!secretRef) return;
+    if (prepared.kind === 'refused') throw refusalToServiceError(prepared);
+    if (prepared.kind === 'deleted') return;
+
+    const diagnostics = this.validateSingleFile(spec, prepared.content);
+    if (hasBlockingDiagnostics(diagnostics)) throw invalidConfigContentError(diagnostics);
+
     if (!this.revokeProviderSecret) {
       throw new RuntimeConfigFileServiceError(
         'vault_storage_unavailable',
@@ -480,7 +553,7 @@ export class RuntimeConfigFileService {
       );
     }
     try {
-      await this.revokeProviderSecret(secretRef);
+      await this.revokeProviderSecret(prepared.secretRef);
     } catch (error) {
       if (error instanceof RuntimeConfigFileServiceError) throw error;
       throw new RuntimeConfigFileServiceError(
@@ -492,8 +565,65 @@ export class RuntimeConfigFileService {
         { cause: error }
       );
     }
-    // Recheck after revocation so a concurrently saved revision survives.
-    await serializeSupplyConfigMutation(remove);
+    // Recheck after revocation inside the shared worker so a concurrently saved revision survives.
+    const removed = await fileWorkerDeleteConfigFile({
+      dataRoot: this.dataRoot,
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+      id: input.id,
+      kind: input.kind,
+      expectedRevision: input.expectedRevision,
+      phase: 'remove',
+    });
+    if (removed.kind === 'refused') throw refusalToServiceError(removed);
+  }
+
+  /**
+   * Validates runtime config draft files off Main by reading the config tree on the shared file
+   * worker and applying drafts in memory without touching the real data root or blocking Main.
+   */
+  public async validateAsync(
+    input: RuntimeConfigValidationRequest
+  ): Promise<RuntimeConfigValidationResponse> {
+    const specs = input.files.map((file) => ({
+      file,
+      spec: this.resolveFileSpecWithoutFs(file.id),
+    }));
+    const tree = await fileWorkerReadConfigTree({
+      dataRoot: this.dataRoot,
+      scope: 'scoped',
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+      includeSkillCatalogs: specs.some(({ spec }) => spec.kind === 'workspace'),
+    });
+    const singleFileDiagnostics = specs.flatMap(({ file, spec }) =>
+      this.validateSingleFile(spec, file.content, tree)
+    );
+
+    if (hasBlockingDiagnostics(singleFileDiagnostics)) {
+      return RuntimeConfigValidationResponseSchema.parse({
+        valid: false,
+        diagnostics: singleFileDiagnostics,
+        runtimeConfig: this.readRuntimeConfigStatus(),
+        plan: this.runtimeConfigManager.reportCurrentRestart(
+          emptyValidationPlan(this.runtimeConfigManager.current().version)
+        ),
+      });
+    }
+
+    const overlaid = applyDraftsToConfigTree(this.dataRoot, tree, specs);
+    try {
+      const { snapshot, plan: authoredPlan } =
+        this.runtimeConfigManager.prepareReloadCandidateFromTree(overlaid, input.mode);
+      return this.finishValidationResponse(
+        singleFileDiagnostics,
+        input.mode,
+        snapshot,
+        authoredPlan
+      );
+    } catch (error) {
+      return this.failedValidationResponse(singleFileDiagnostics, error);
+    }
   }
 
   /**
@@ -526,60 +656,121 @@ export class RuntimeConfigFileService {
         tempRoot,
         input.mode
       );
-      const plan =
-        authoredPlan.rejected.length > 0 ||
-        (input.mode === 'strict' && authoredPlan.requiresRestart.length > 0)
-          ? authoredPlan
-          : this.runtimeConfigManager.reportCandidateCapacity(
-              authoredPlan,
-              this.runtimeConfigManager.current(),
-              snapshot
-            );
-      const runtimeDiagnostics = snapshot.diagnostics.map((diagnostic) =>
-        runtimeDiagnosticToFileDiagnostic(diagnostic)
+      return this.finishValidationResponse(
+        singleFileDiagnostics,
+        input.mode,
+        snapshot,
+        authoredPlan
       );
-      const diagnostics = [...singleFileDiagnostics];
-      for (const diagnostic of runtimeDiagnostics) {
-        if (
-          !diagnostics.some(
-            (existing) =>
-              existing.fileId === diagnostic.fileId &&
-              existing.severity === diagnostic.severity &&
-              existing.message === diagnostic.message
-          )
-        ) {
-          diagnostics.push(diagnostic);
-        }
-      }
-
-      return RuntimeConfigValidationResponseSchema.parse({
-        valid: !hasBlockingDiagnostics(runtimeDiagnostics),
-        diagnostics,
-        runtimeConfig: this.readRuntimeConfigStatus(),
-        plan: this.runtimeConfigManager.reportCurrentRestart(plan),
-      });
     } catch (error) {
-      return RuntimeConfigValidationResponseSchema.parse({
-        valid: false,
-        diagnostics: [
-          ...singleFileDiagnostics,
-          {
-            fileId: 'server.jsonc',
-            severity: 'error',
-            code: 'runtime_config.invalid',
-            message: (error as Error).message,
-            source: 'server.jsonc',
-            jsonPath: null,
-            range: null,
-          },
-        ],
-        runtimeConfig: this.readRuntimeConfigStatus(),
-        plan: this.runtimeConfigManager.reportCurrentRestart(
-          rejectedValidationPlan(this.runtimeConfigManager.current().version, error)
-        ),
-      });
+      return this.failedValidationResponse(singleFileDiagnostics, error);
     } finally {
       removePrivateTreeSync(tempRoot);
+    }
+  }
+
+  private finishValidationResponse(
+    singleFileDiagnostics: RuntimeConfigFileDiagnostic[],
+    mode: RuntimeConfigValidationRequest['mode'],
+    snapshot: ReturnType<RuntimeConfigManager['prepareReloadCandidate']>['snapshot'],
+    authoredPlan: RuntimeConfigReloadPlan
+  ): RuntimeConfigValidationResponse {
+    const plan =
+      authoredPlan.rejected.length > 0 ||
+      (mode === 'strict' && authoredPlan.requiresRestart.length > 0)
+        ? authoredPlan
+        : this.runtimeConfigManager.reportCandidateCapacity(
+            authoredPlan,
+            this.runtimeConfigManager.current(),
+            snapshot
+          );
+    const runtimeDiagnostics = snapshot.diagnostics.map((diagnostic) =>
+      runtimeDiagnosticToFileDiagnostic(diagnostic)
+    );
+    const diagnostics = [...singleFileDiagnostics];
+    for (const diagnostic of runtimeDiagnostics) {
+      if (
+        !diagnostics.some(
+          (existing) =>
+            existing.fileId === diagnostic.fileId &&
+            existing.severity === diagnostic.severity &&
+            existing.message === diagnostic.message
+        )
+      ) {
+        diagnostics.push(diagnostic);
+      }
+    }
+
+    return RuntimeConfigValidationResponseSchema.parse({
+      valid: !hasBlockingDiagnostics(runtimeDiagnostics),
+      diagnostics,
+      runtimeConfig: this.readRuntimeConfigStatus(),
+      plan: this.runtimeConfigManager.reportCurrentRestart(plan),
+    });
+  }
+
+  private failedValidationResponse(
+    singleFileDiagnostics: RuntimeConfigFileDiagnostic[],
+    error: unknown
+  ): RuntimeConfigValidationResponse {
+    return RuntimeConfigValidationResponseSchema.parse({
+      valid: false,
+      diagnostics: [
+        ...singleFileDiagnostics,
+        {
+          fileId: 'server.jsonc',
+          severity: 'error',
+          code: 'runtime_config.invalid',
+          message: (error as Error).message,
+          source: 'server.jsonc',
+          jsonPath: null,
+          range: null,
+        },
+      ],
+      runtimeConfig: this.readRuntimeConfigStatus(),
+      plan: this.runtimeConfigManager.reportCurrentRestart(
+        rejectedValidationPlan(this.runtimeConfigManager.current().version, error)
+      ),
+    });
+  }
+
+  private async saveViaFileWorker(input: {
+    readonly id: string;
+    readonly kind: RuntimeConfigFileKind;
+    readonly content: string;
+    readonly change:
+      | { readonly kind: 'create' }
+      | { readonly kind: 'update'; readonly expectedRevision: string | null | undefined };
+    readonly allowPolicyWrite?: boolean | undefined;
+    readonly requireUnchangedWorkspacePolicy?: boolean | undefined;
+  }): Promise<{
+    readonly file: RuntimeConfigFileSummary;
+    readonly previousContent: string | null;
+  }> {
+    const result = await fileWorkerSaveConfigFile({
+      dataRoot: this.dataRoot,
+      userId: this.userId,
+      workspaceIds: this.workspaceIds,
+      id: input.id,
+      kind: input.kind,
+      content: input.content,
+      change: input.change,
+      allowPolicyWrite: input.allowPolicyWrite,
+      requireUnchangedWorkspacePolicy: input.requireUnchangedWorkspacePolicy,
+    });
+    switch (result.kind) {
+      case 'saved':
+        return { file: result.file, previousContent: result.previousContent };
+      case 'refused':
+        throw refusalToServiceError(result);
+      case 'unacknowledged-publication':
+        throw new RuntimeConfigFileServiceError(
+          'recovery_required',
+          'The configuration file was published, but the save could not be acknowledged. Read back the file and its revision before retrying.',
+          409
+        );
+      case 'write-failed':
+        throw new Error('Configuration save failed. Inspect the file before retrying.');
     }
   }
 
@@ -650,15 +841,14 @@ export class RuntimeConfigFileService {
   }
 
   /**
-   * Resolves and validates one config file id.
-   *
-   * @param id Runtime config file id.
-   * @param expectedKind Optional expected kind.
-   * @returns Resolved file spec.
+   * Resolves and scope-checks one config file id without touching the filesystem on Main.
+   * Final containment and symlink verification run inside the off-Main file worker.
    */
-  private resolveFileSpec(id: string, expectedKind?: RuntimeConfigFileKind): RuntimeConfigFileSpec {
-    const spec = parseFileId(id);
-
+  private resolveFileSpecWithoutFs(
+    id: string,
+    expectedKind?: RuntimeConfigFileKind
+  ): RuntimeConfigFileSpec {
+    const spec = parseFileIdOrThrow(id);
     if (expectedKind && spec.kind !== expectedKind) {
       throw new RuntimeConfigFileServiceError(
         'config_file_kind_mismatch',
@@ -666,31 +856,38 @@ export class RuntimeConfigFileService {
         400
       );
     }
-
     const absolutePath = isWorkspaceScopedKind(spec.kind)
       ? this.workspaceConfigPath(spec.workspaceId ?? '', spec.kind)
       : spec.kind === 'user'
         ? this.userConfigPath(spec.userId ?? '')
         : resolve(this.configRoot(), spec.relativePath);
+    if (isWorkspaceScopedKind(spec.kind)) {
+      if (!this.workspaceIds.includes(spec.workspaceId ?? '')) throw invalidPathError(id);
+    } else if (spec.kind === 'user') {
+      if (spec.userId !== this.userId) throw invalidPathError(id);
+    }
+    return { ...spec, absolutePath };
+  }
+
+  /**
+   * Resolves and validates one config file id.
+   *
+   * @param id Runtime config file id.
+   * @param expectedKind Optional expected kind.
+   * @returns Resolved file spec.
+   */
+  private resolveFileSpec(id: string, expectedKind?: RuntimeConfigFileKind): RuntimeConfigFileSpec {
+    const spec = this.resolveFileSpecWithoutFs(id, expectedKind);
 
     if (isWorkspaceScopedKind(spec.kind)) {
-      if (!this.workspaceIds.includes(spec.workspaceId ?? '')) {
-        throw invalidPathError(id);
-      }
-      this.assertInsideWorkspaceConfigRoot(spec.workspaceId ?? '', absolutePath, true);
+      this.assertInsideWorkspaceConfigRoot(spec.workspaceId ?? '', spec.absolutePath, true);
     } else if (spec.kind === 'user') {
-      if (spec.userId !== this.userId) {
-        throw invalidPathError(id);
-      }
-      this.assertInsideUserConfigRoot(spec.userId ?? '', absolutePath, true);
+      this.assertInsideUserConfigRoot(spec.userId ?? '', spec.absolutePath, true);
     } else {
-      this.assertInsideConfigRoot(absolutePath, true);
+      this.assertInsideConfigRoot(spec.absolutePath, true);
     }
 
-    return {
-      ...spec,
-      absolutePath,
-    };
+    return spec;
   }
 
   /**
@@ -710,11 +907,13 @@ export class RuntimeConfigFileService {
    *
    * @param spec Resolved file spec.
    * @param content Source content.
+   * @param preloaded Optional off-Main config tree snapshot so validation does zero sync fs on Main.
    * @returns File diagnostics.
    */
   private validateSingleFile(
     spec: RuntimeConfigFileSpec,
-    content: string
+    content: string,
+    preloaded?: ConfigFileTreeSnapshot
   ): RuntimeConfigFileDiagnostic[] {
     const errors: ParseError[] = [];
     const parsed = parse(content, errors, {
@@ -746,9 +945,30 @@ export class RuntimeConfigFileService {
             const skillIds = config.workspace.assistant.resources?.skillIds ?? [];
             if (skillIds.length === 0) return;
             const path = ['workspace', 'assistant', 'resources', 'skillIds'];
+            const workspaceId = spec.workspaceId ?? '';
+            if (preloaded) {
+              const available = preloaded.workspaceSkillIds[workspaceId];
+              if (!available) {
+                context.addIssue({
+                  code: 'custom',
+                  message: 'Current Workspace Skill catalog is unavailable.',
+                  path,
+                });
+                return;
+              }
+              const existing = new Set(available);
+              if (skillIds.some((id) => !existing.has(id))) {
+                context.addIssue({
+                  code: 'custom',
+                  message: 'Selected Skill IDs must exist in this Workspace catalog.',
+                  path,
+                });
+              }
+              return;
+            }
             try {
               // Catalog path helpers also provision directories; draft validation must only read.
-              const workspaceRoot = join(this.dataRoot, 'workspaces', spec.workspaceId ?? '');
+              const workspaceRoot = join(this.dataRoot, 'workspaces', workspaceId);
               const catalogRoot = join(workspaceRoot, 'catalog');
               for (const directory of [
                 this.dataRoot,
@@ -800,9 +1020,12 @@ export class RuntimeConfigFileService {
 
     if (result.success) {
       if (spec.kind === 'server' || spec.kind === 'user' || spec.kind === 'workspace') {
-        const retained = existsSync(spec.absolutePath)
-          ? parseJsoncObject(readCanonicalTextFile(spec.absolutePath))
-          : {};
+        const retainedText = preloaded
+          ? readContentFromTree(preloaded, spec)
+          : existsSync(spec.absolutePath)
+            ? readCanonicalTextFile(spec.absolutePath)
+            : null;
+        const retained = retainedText !== null ? parseJsoncObject(retainedText) : {};
         const binding = (document: Record<string, unknown>): unknown => {
           const owner = spec.kind === 'workspace' ? document.workspace : document;
           return owner && typeof owner === 'object'
@@ -812,7 +1035,7 @@ export class RuntimeConfigFileService {
         let retainedBinding: unknown;
         try {
           retainedBinding =
-            existsSync(spec.absolutePath) && (spec.kind === 'server' || spec.kind === 'workspace')
+            retainedText !== null && (spec.kind === 'server' || spec.kind === 'workspace')
               ? readRetainedV1(retained, (record) => binding(record as Record<string, unknown>))
               : binding(retained);
         } catch (error) {
@@ -912,7 +1135,8 @@ export class RuntimeConfigFileService {
    */
   private assertSupportedWorkspaceMaterialization(
     spec: RuntimeConfigFileSpec,
-    content: string
+    content: string,
+    preloaded?: ConfigFileTreeSnapshot
   ): void {
     const blocked = () =>
       new RuntimeConfigFileServiceError(
@@ -933,15 +1157,27 @@ export class RuntimeConfigFileService {
     const manifests =
       spec.kind === 'agent'
         ? [AuthoredAgentConfigSchema.parse(parse(content))]
-        : this.listDirectoryFiles('agents', '.agent.jsonc', 'agent').flatMap((file) => {
-            const result = AuthoredAgentConfigSchema.safeParse(
-              parse(this.readFile(file.id).content)
-            );
-            return result.success ? [result.data] : [];
-          });
-    const catalogs = this.listWorkspaceFiles()
-      .filter((file) => file.kind === 'data-source' && file.id !== spec.relativePath)
-      .map((file) => parseWorkspaceDataSourceCatalog(parse(this.readFile(file.id).content)));
+        : preloaded
+          ? preloaded.agents.flatMap((entry) => {
+              const result = AuthoredAgentConfigSchema.safeParse(parse(entry.content));
+              return result.success ? [result.data] : [];
+            })
+          : this.listDirectoryFiles('agents', '.agent.jsonc', 'agent').flatMap((file) => {
+              const result = AuthoredAgentConfigSchema.safeParse(
+                parse(this.readFile(file.id).content)
+              );
+              return result.success ? [result.data] : [];
+            });
+    const catalogs = preloaded
+      ? preloaded.workspaces.flatMap((entry) =>
+          entry.dataSources &&
+          `workspaces/${entry.workspaceId}/data-sources.jsonc` !== spec.relativePath
+            ? [parseWorkspaceDataSourceCatalog(parse(entry.dataSources.content))]
+            : []
+        )
+      : this.listWorkspaceFiles()
+          .filter((file) => file.kind === 'data-source' && file.id !== spec.relativePath)
+          .map((file) => parseWorkspaceDataSourceCatalog(parse(this.readFile(file.id).content)));
     if (spec.kind === 'data-source') catalogs.push(parseWorkspaceDataSourceCatalog(parse(content)));
     for (const manifest of manifests) {
       for (const input of manifest.workspace?.inputs ?? []) {
@@ -993,7 +1229,7 @@ export class RuntimeConfigFileService {
       targetPath: join(tempRoot, 'users', this.userId, 'config', 'user.jsonc'),
     });
     const drafts = input.files.map((file) => {
-      const spec = parseFileId(file.id);
+      const spec = parseFileIdOrThrow(file.id);
       const targetPath = isWorkspaceScopedKind(spec.kind)
         ? join(
             tempRoot,
@@ -1010,26 +1246,6 @@ export class RuntimeConfigFileService {
     populatePrivateOverlayContentsSync(sourceConfigRoot, tempConfigRoot, copies, drafts);
 
     return tempRoot;
-  }
-
-  /**
-   * Writes content to a file through a same-directory temporary file.
-   *
-   * Existing regular targets keep `mode & 0o777` on the replacement; nonexistent targets keep the writer default.
-   *
-   * @param spec Resolved file spec.
-   * @param content Source content to write.
-   */
-  private writeFileAtomically(spec: RuntimeConfigFileSpec, content: string): void {
-    writeRuntimeConfigFileAtomically(spec, content, (directory) => {
-      if (isWorkspaceScopedKind(spec.kind)) {
-        this.assertInsideWorkspaceConfigRoot(spec.workspaceId ?? '', directory, true);
-      } else if (spec.kind === 'user') {
-        this.assertInsideUserConfigRoot(spec.userId ?? '', directory, true);
-      } else {
-        this.assertInsideConfigRoot(directory, true);
-      }
-    });
   }
 
   /** Validates exact old/new binding authority and the Audit owner before file publication. */
@@ -1336,24 +1552,9 @@ export class RuntimeConfigFileService {
 
   /** Ensures one path remains inside its canonical personal User config root. */
   private assertInsideUserConfigRoot(userId: string, path: string, allowMissing = false): void {
-    const root = join(this.dataRoot, 'users', userId, 'config');
-    const resolvedRoot = existsSync(root) ? realpathSync(root) : resolve(root);
-    const realPath = existsSync(path)
-      ? realpathSync(path)
-      : allowMissing
-        ? resolve(resolvedRoot, relative(resolve(root), resolve(path)))
-        : path;
-    const relativePath = relative(resolvedRoot, realPath);
-    if (relativePath === '..' || relativePath.startsWith(`..${sep}`)) {
-      throw invalidPathError(`users/${userId}/user.jsonc`);
-    }
-    if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
-      throw new RuntimeConfigFileServiceError(
-        'config_symlink_not_allowed',
-        'User config files cannot be symlinks.',
-        400
-      );
-    }
+    wrapConfigFileOpError(() =>
+      assertInsideUserConfigSourceRoot(this.dataRoot, userId, path, allowMissing)
+    );
   }
 
   /**
@@ -1363,7 +1564,7 @@ export class RuntimeConfigFileService {
    * @param allowMissing Whether the path may not exist yet.
    */
   private assertInsideConfigRoot(path: string, allowMissing = false): void {
-    assertInsideRuntimeConfigRoot(this.dataRoot, path, allowMissing);
+    wrapConfigFileOpError(() => assertInsideRuntimeConfigRoot(this.dataRoot, path, allowMissing));
   }
 
   /**
@@ -1378,201 +1579,179 @@ export class RuntimeConfigFileService {
     path: string,
     allowMissing = false
   ): void {
-    assertInsideWorkspaceConfigSourceRoot(this.dataRoot, workspaceId, path, allowMissing);
-  }
-}
-
-function configRevisionConflict(id: string): RuntimeConfigFileServiceError {
-  return new RuntimeConfigFileServiceError(
-    'config_revision_conflict',
-    `Runtime config file ${id} changed on disk.`,
-    409
-  );
-}
-
-function isSupplyConfigFile(spec: RuntimeConfigFileSpec): boolean {
-  return spec.kind === 'provider' || spec.kind === 'gateway';
-}
-
-/** Shares the creation check with its repeat under the save worker's publication turn. */
-function assertConfigFileAbsent(spec: RuntimeConfigFileSpec): void {
-  if (existsSync(spec.absolutePath)) {
-    throw new RuntimeConfigFileServiceError(
-      'config_file_exists',
-      `${spec.relativePath} already exists.`,
-      409
+    wrapConfigFileOpError(() =>
+      assertInsideWorkspaceConfigSourceRoot(this.dataRoot, workspaceId, path, allowMissing)
     );
   }
 }
 
-/** Uses the canonical publisher and preserves creation and replacement permissions. */
-function writeRuntimeConfigFileAtomically(
-  spec: RuntimeConfigFileSpec,
-  content: string,
-  assertDirectory: (directory: string) => void
-): void {
-  // Historical kind normalization belongs to retained reads, never new writes.
-  if (spec.kind === 'provider' && !ProviderKindSchema.safeParse(parse(content).kind).success) {
-    throw new RuntimeConfigFileServiceError(
-      'config_file_invalid',
-      'Provider kind must use a current supported value.',
-      400
-    );
-  }
-  const directory = dirname(spec.absolutePath);
-  ensureCanonicalDirectory(directory, 0o777);
-  assertDirectory(directory);
-  let preservedMode: number | undefined;
-  if (existsSync(spec.absolutePath)) {
-    const current = lstatSync(spec.absolutePath);
-    if (current.isFile()) preservedMode = current.mode & 0o777;
-  }
-  writeFileAtomic(spec.absolutePath, content, preservedMode ?? 0o666 & ~process.umask());
+function refusalToServiceError(refusal: ConfigFileRefusal): RuntimeConfigFileServiceError {
+  return new RuntimeConfigFileServiceError(refusal.code, refusal.message, refusal.status);
 }
 
-type SupplyConfigSave = {
-  readonly dataRoot: string;
-  readonly spec: RuntimeConfigFileSpec;
-  readonly content: string;
-  readonly change:
-    | { readonly kind: 'create' }
-    | { readonly kind: 'update'; readonly expectedRevision: string | null | undefined };
-};
-
-type SupplyConfigSaveResult =
-  | { kind: 'saved'; file: RuntimeConfigFileSummary }
-  | { kind: 'refused'; code: string; message: string; status: number }
-  | { kind: 'unacknowledged-publication' }
-  | { kind: 'write-failed' };
-
-let supplyConfigMutation: Promise<void> = Promise.resolve();
-let supplyConfigWriter: Worker | undefined;
-
-/** Keeps a revision check and its write exclusive across file service instances and Provider deletion. */
-function serializeSupplyConfigMutation<T>(mutate: () => T | Promise<T>): Promise<T> {
-  const result = supplyConfigMutation.then(mutate);
-  supplyConfigMutation = result.then(
-    () => undefined,
-    () => undefined
-  );
-  return result;
-}
-
-/** Rechecks the already admitted path and owns the complete CAS and durability acknowledgement. */
-function saveSupplyConfigFileInWorker(input: SupplyConfigSave): SupplyConfigSaveResult {
-  const { spec, dataRoot, content, change } = input;
+function wrapConfigFileOpError<T>(run: () => T): T {
   try {
-    assertInsideRuntimeConfigRoot(dataRoot, spec.absolutePath, true);
-    if (change.kind === 'create') {
-      assertConfigFileAbsent(spec);
-    } else if (change.expectedRevision !== runtimeConfigFileSummary(spec).revision) {
-      throw configRevisionConflict(spec.relativePath);
-    }
-    writeRuntimeConfigFileAtomically(spec, content, (directory) =>
-      assertInsideRuntimeConfigRoot(dataRoot, directory, true)
-    );
+    return run();
   } catch (error) {
-    if (error instanceof RuntimeConfigFileServiceError) {
-      return { kind: 'refused', code: error.code, message: error.message, status: error.status };
+    if (error instanceof RuntimeConfigFileServiceError) throw error;
+    if (error instanceof Error) {
+      const coded = error as Error & { code?: unknown; status?: unknown };
+      if (typeof coded.code === 'string' && typeof coded.status === 'number') {
+        throw new RuntimeConfigFileServiceError(coded.code, error.message, coded.status, {
+          cause: error,
+        });
+      }
     }
-    if (error instanceof CanonicalPublicationError) return { kind: 'unacknowledged-publication' };
-    return { kind: 'write-failed' };
-  }
-  try {
-    return { kind: 'saved', file: runtimeConfigFileSummary(spec, content) };
-  } catch {
-    return { kind: 'unacknowledged-publication' };
+    throw error;
   }
 }
 
-/** Keeps the idle writer from holding NanoCore open. One serialized request owns each reply. */
-function startSupplyConfigWriter(): Worker {
-  const options = { workerData: { runtimeSupplyConfigWriter: true } };
-  const entry = new URL(import.meta.url);
-  const loader = entry.pathname.endsWith('.ts')
-    ? pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api'))
-    : null;
-  const worker = loader
-    ? new Worker(
-        `import(${JSON.stringify(loader.href)}).then(({register}) => {register(); return import(${JSON.stringify(entry.href)});});`,
-        { ...options, eval: true }
-      )
-    : new Worker(entry, options);
-  const forget = () => {
-    if (supplyConfigWriter === worker) supplyConfigWriter = undefined;
-  };
-  worker.once('error', forget);
-  worker.once('exit', forget);
-  return worker;
+function parseFileIdOrThrow(id: string): Omit<RuntimeConfigFileSpec, 'absolutePath'> {
+  return wrapConfigFileOpError(() => parseConfigFileId(id));
 }
 
-function saveSupplyConfigFile(input: SupplyConfigSave): Promise<RuntimeConfigFileSummary> {
-  return serializeSupplyConfigMutation(
-    () =>
-      new Promise((resolveWrite, rejectWrite) => {
-        supplyConfigWriter ??= startSupplyConfigWriter();
-        const worker = supplyConfigWriter;
-        const cleanup = () => {
-          worker.off('message', onReply);
-          worker.off('error', onFailure);
-          worker.off('exit', onFailure);
-          worker.unref();
-        };
-        const onFailure = () => {
-          cleanup();
-          rejectWrite(
-            new RuntimeConfigFileServiceError(
-              'config_file_write_unknown',
-              'The configuration save outcome is unknown. Inspect the file before retrying.',
-              409
-            )
+function readContentFromTree(
+  tree: ConfigFileTreeSnapshot,
+  spec: RuntimeConfigFileSpec
+): string | null {
+  switch (spec.kind) {
+    case 'server':
+      return tree.server?.content ?? null;
+    case 'gateway':
+      return tree.gateway?.content ?? null;
+    case 'model-catalog':
+      return tree.modelCatalog?.content ?? null;
+    case 'internal-role':
+      return tree.internalRoleProfiles?.content ?? null;
+    case 'provider': {
+      const fileName = basename(spec.relativePath);
+      return tree.providers.find((entry) => entry.fileName === fileName)?.content ?? null;
+    }
+    case 'agent': {
+      const fileName = basename(spec.relativePath);
+      return tree.agents.find((entry) => entry.fileName === fileName)?.content ?? null;
+    }
+    case 'user':
+      return tree.users.find((entry) => entry.userId === spec.userId)?.content ?? null;
+    case 'workspace':
+      return (
+        tree.workspaces.find((entry) => entry.workspaceId === spec.workspaceId)?.workspaceConfig
+          ?.content ?? null
+      );
+    case 'data-source':
+      return (
+        tree.workspaces.find((entry) => entry.workspaceId === spec.workspaceId)?.dataSources
+          ?.content ?? null
+      );
+  }
+}
+
+/** Overlays draft texts onto a pre-read off-Main config tree without writing temporary files. */
+function applyDraftsToConfigTree(
+  dataRoot: string,
+  base: ConfigFileTreeSnapshot,
+  drafts: readonly {
+    readonly file: { readonly id: string; readonly content: string };
+    readonly spec: RuntimeConfigFileSpec;
+  }[]
+): ConfigFileTreeSnapshot {
+  let server = base.server;
+  let gateway = base.gateway;
+  let modelCatalog = base.modelCatalog;
+  let internalRoleProfiles = base.internalRoleProfiles;
+  const providers = [...base.providers];
+  const agents = [...base.agents];
+  const users = [...base.users];
+  const workspaces = base.workspaces.map((entry) => ({ ...entry }));
+
+  for (const { file, spec } of drafts) {
+    const entry = { path: spec.absolutePath, content: file.content };
+    switch (spec.kind) {
+      case 'server':
+        server = entry;
+        break;
+      case 'gateway':
+        gateway = entry;
+        break;
+      case 'model-catalog':
+        modelCatalog = entry;
+        break;
+      case 'internal-role':
+        internalRoleProfiles = entry;
+        break;
+      case 'provider': {
+        const fileName = basename(spec.relativePath);
+        const index = providers.findIndex((item) => item.fileName === fileName);
+        if (index >= 0) providers[index] = { fileName, ...entry };
+        else {
+          providers.push({ fileName, ...entry });
+          providers.sort((a, b) =>
+            a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0
           );
-        };
-        const onReply = (result: SupplyConfigSaveResult) => {
-          cleanup();
-          switch (result.kind) {
-            case 'saved':
-              resolveWrite(result.file);
-              break;
-            case 'refused':
-              rejectWrite(
-                new RuntimeConfigFileServiceError(result.code, result.message, result.status)
-              );
-              break;
-            case 'unacknowledged-publication':
-              rejectWrite(
-                new RuntimeConfigFileServiceError(
-                  'recovery_required',
-                  'The configuration file was published, but the save could not be acknowledged. Read back the file and its revision before retrying.',
-                  409
-                )
-              );
-              break;
-            case 'write-failed':
-              rejectWrite(
-                new Error('Configuration save failed. Inspect the file before retrying.')
-              );
-              break;
-          }
-        };
-        worker.ref();
-        worker.once('message', onReply);
-        worker.once('error', onFailure);
-        worker.once('exit', onFailure);
-        try {
-          worker.postMessage(input);
-        } catch {
-          onFailure();
         }
-      })
-  );
-}
+        break;
+      }
+      case 'agent': {
+        const fileName = basename(spec.relativePath);
+        const index = agents.findIndex((item) => item.fileName === fileName);
+        if (index >= 0) agents[index] = { fileName, ...entry };
+        else {
+          agents.push({ fileName, ...entry });
+          agents.sort((a, b) => (a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0));
+        }
+        break;
+      }
+      case 'user': {
+        const userId = spec.userId ?? '';
+        const index = users.findIndex((item) => item.userId === userId);
+        if (index >= 0) users[index] = { userId, ...entry };
+        else {
+          users.push({ userId, ...entry });
+          users.sort((a, b) => compareCodeUnits(a.userId, b.userId));
+        }
+        break;
+      }
+      case 'workspace':
+      case 'data-source': {
+        const workspaceId = spec.workspaceId ?? '';
+        let target = workspaces.find((item) => item.workspaceId === workspaceId);
+        if (!target) {
+          target = {
+            workspaceId,
+            workspaceConfig: null,
+            dataSources: null,
+            resourceCatalog: null,
+          };
+          workspaces.push(target);
+          workspaces.sort((a, b) => compareCodeUnits(a.workspaceId, b.workspaceId));
+        }
+        if (spec.kind === 'workspace') {
+          target.workspaceConfig = {
+            path: join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
+            content: file.content,
+          };
+        } else {
+          target.dataSources = {
+            path: join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc'),
+            content: file.content,
+          };
+        }
+        break;
+      }
+    }
+  }
 
-if (!isMainThread && parentPort && workerData?.runtimeSupplyConfigWriter === true) {
-  const port = parentPort;
-  port.on('message', (input: SupplyConfigSave) =>
-    port.postMessage(saveSupplyConfigFileInWorker(input))
-  );
+  return {
+    server,
+    gateway,
+    modelCatalog,
+    internalRoleProfiles,
+    providers,
+    agents,
+    users,
+    workspaces,
+    workspaceSkillIds: base.workspaceSkillIds,
+  };
 }
 
 /** Exact config-source selectors; native callers cannot choose a path or a User preference file. */
@@ -1605,7 +1784,7 @@ export function readRuntimeConfigPolicySource(
         ? `workspaces/${owner.workspaceId}/workspace.jsonc`
         : null;
   if (id === null) throw invalidPathError('unsupported config source');
-  const parsed = parseFileId(id);
+  const parsed = parseFileIdOrThrow(id);
   const spec: RuntimeConfigFileSpec = {
     ...parsed,
     absolutePath:
@@ -1614,16 +1793,18 @@ export function readRuntimeConfigPolicySource(
         : resolve(join(dataRoot, CONFIG_ROOT), parsed.relativePath),
   };
   const assertPath = (allowMissing = false) => {
-    if (parsed.kind === 'workspace') {
-      assertInsideWorkspaceConfigSourceRoot(
-        dataRoot,
-        parsed.workspaceId!,
-        spec.absolutePath,
-        allowMissing
-      );
-    } else {
-      assertInsideRuntimeConfigRoot(dataRoot, spec.absolutePath, allowMissing);
-    }
+    wrapConfigFileOpError(() => {
+      if (parsed.kind === 'workspace') {
+        assertInsideWorkspaceConfigSourceRoot(
+          dataRoot,
+          parsed.workspaceId!,
+          spec.absolutePath,
+          allowMissing
+        );
+      } else {
+        assertInsideRuntimeConfigRoot(dataRoot, spec.absolutePath, allowMissing);
+      }
+    });
   };
   // Preserve the service's resolution check before its original missing-file/read check.
   assertPath(true);
@@ -1650,191 +1831,6 @@ function readRuntimeConfigFileSpec(
   });
 }
 
-/** Existing content-bound file summary; no loaded-state or authorization inference. */
-function runtimeConfigFileSummary(
-  spec: RuntimeConfigFileSpec,
-  content?: string
-): RuntimeConfigFileSummary {
-  const exists = existsSync(spec.absolutePath);
-  const stat = exists ? statSync(spec.absolutePath) : null;
-  const source = content ?? (exists ? readFileSync(spec.absolutePath, 'utf8') : undefined);
-
-  return {
-    id: spec.relativePath,
-    kind: spec.kind,
-    path: spec.relativePath,
-    exists,
-    revision: source !== undefined ? contentRevision(source) : null,
-    updatedAt: stat ? stat.mtime.toISOString() : null,
-  };
-}
-
-/** Resolves the original physical config root without loading or publishing configuration. */
-function runtimeConfigRootPath(dataRoot: string, allowMissing: boolean): string {
-  if (existsSync(join(dataRoot, CONFIG_ROOT))) {
-    return realpathSync(join(dataRoot, CONFIG_ROOT));
-  }
-
-  if (allowMissing) {
-    return resolve(join(dataRoot, CONFIG_ROOT));
-  }
-
-  throw new RuntimeConfigFileServiceError(
-    'config_root_not_found',
-    'DATA_ROOT/config does not exist.',
-    404
-  );
-}
-
-/** Original Server containment and symlink check shared by reads and writes. */
-function assertInsideRuntimeConfigRoot(dataRoot: string, path: string, allowMissing = false): void {
-  const root = runtimeConfigRootPath(dataRoot, allowMissing);
-  const realPath = existsSync(path)
-    ? realpathSync(path)
-    : allowMissing
-      ? resolve(root, relative(resolve(join(dataRoot, CONFIG_ROOT)), resolve(path)))
-      : path;
-  const relativePath = relative(root, realPath);
-
-  if (
-    relativePath.startsWith('..') ||
-    relativePath === '..' ||
-    relativePath.startsWith(`..${sep}`)
-  ) {
-    throw new RuntimeConfigFileServiceError(
-      'config_path_not_allowed',
-      'Runtime config paths must stay inside DATA_ROOT/config.',
-      400
-    );
-  }
-
-  if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
-    throw new RuntimeConfigFileServiceError(
-      'config_symlink_not_allowed',
-      'Runtime config files cannot be symlinks.',
-      400
-    );
-  }
-}
-
-/** Original Workspace containment and symlink check shared by reads and writes. */
-function assertInsideWorkspaceConfigSourceRoot(
-  dataRoot: string,
-  workspaceId: string,
-  path: string,
-  allowMissing = false
-): void {
-  const root = existsSync(join(dataRoot, 'workspaces', workspaceId, 'config'))
-    ? realpathSync(join(dataRoot, 'workspaces', workspaceId, 'config'))
-    : resolve(join(dataRoot, 'workspaces', workspaceId, 'config'));
-  const realPath = existsSync(path)
-    ? realpathSync(path)
-    : allowMissing
-      ? resolve(
-          root,
-          relative(resolve(join(dataRoot, 'workspaces', workspaceId, 'config')), resolve(path))
-        )
-      : path;
-  const relativePath = relative(root, realPath);
-
-  if (
-    relativePath.startsWith('..') ||
-    relativePath === '..' ||
-    relativePath.startsWith(`..${sep}`)
-  ) {
-    throw new RuntimeConfigFileServiceError(
-      'config_path_not_allowed',
-      'Workspace config paths must stay inside the workspace config root.',
-      400
-    );
-  }
-
-  if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
-    throw new RuntimeConfigFileServiceError(
-      'config_symlink_not_allowed',
-      'Workspace config files cannot be symlinks.',
-      400
-    );
-  }
-}
-
-interface RuntimeConfigFileSpec {
-  kind: RuntimeConfigFileKind;
-  relativePath: string;
-  absolutePath: string;
-  workspaceId?: string;
-  userId?: string;
-}
-
-/**
- * Parses one runtime config file id into a file spec without absolute path.
- *
- * @param id Runtime config file id.
- * @returns Partial file spec.
- */
-function parseFileId(id: string): Omit<RuntimeConfigFileSpec, 'absolutePath'> {
-  if (id === 'server.jsonc') {
-    return { kind: 'server', relativePath: id };
-  }
-  if (id === 'model-catalog.jsonc') {
-    return { kind: 'model-catalog', relativePath: id };
-  }
-  if (id === 'gateway.jsonc') {
-    return { kind: 'gateway', relativePath: id };
-  }
-  if (id === 'internal-role-profiles.jsonc') {
-    return { kind: 'internal-role', relativePath: id };
-  }
-
-  const parts = id.split('/');
-
-  if (
-    parts.length === 3 &&
-    parts[0] === 'workspaces' &&
-    (parts[2] === 'workspace.jsonc' || parts[2] === 'data-sources.jsonc') &&
-    parts[1] &&
-    VALID_FILE_NAME.test(parts[1]) &&
-    !parts[1].includes('..')
-  ) {
-    return {
-      kind: parts[2] === 'data-sources.jsonc' ? 'data-source' : 'workspace',
-      relativePath: id,
-      workspaceId: parts[1],
-    };
-  }
-
-  if (
-    parts.length === 3 &&
-    parts[0] === 'users' &&
-    parts[2] === 'user.jsonc' &&
-    parts[1] &&
-    VALID_FILE_NAME.test(parts[1]) &&
-    !parts[1].includes('..')
-  ) {
-    return { kind: 'user', relativePath: id, userId: parts[1] };
-  }
-
-  if (parts.length !== 2) {
-    throw invalidPathError(id);
-  }
-
-  const [directory, fileName] = parts;
-
-  if (!fileName || !VALID_FILE_NAME.test(fileName) || fileName.includes('..')) {
-    throw invalidPathError(id);
-  }
-
-  if (directory === 'providers' && fileName.endsWith('.provider.jsonc')) {
-    return { kind: 'provider', relativePath: id };
-  }
-
-  if (directory === 'agents' && fileName.endsWith('.agent.jsonc')) {
-    return { kind: 'agent', relativePath: id };
-  }
-
-  throw invalidPathError(id);
-}
-
 /**
  * Creates one invalid path service error.
  *
@@ -1847,16 +1843,6 @@ function invalidPathError(id: string): RuntimeConfigFileServiceError {
     `Runtime config file id is not allowed: ${id}.`,
     400
   );
-}
-
-/**
- * Computes one stable content revision.
- *
- * @param content File content.
- * @returns sha256-prefixed content revision.
- */
-function contentRevision(content: string): string {
-  return `sha256:${createHash('sha256').update(content).digest('hex')}`;
 }
 
 /**
@@ -1897,16 +1883,6 @@ function schemaForKind(kind: RuntimeConfigFileKind): z.ZodType {
   }
 
   return WorkspaceConfigSchema;
-}
-
-/**
- * Checks whether one runtime config kind is scoped to the current user's workspace config root.
- *
- * @param kind Runtime config file kind.
- * @returns True when the kind is workspace-scoped.
- */
-function isWorkspaceScopedKind(kind: RuntimeConfigFileKind): kind is 'workspace' | 'data-source' {
-  return kind === 'workspace' || kind === 'data-source';
 }
 
 /** Compares validated authored preferences only; it grants no Login use or activation authority. */

@@ -1,4 +1,3 @@
-import { Readable } from 'node:stream';
 import {
   type ApplyAdministrationConfigurationRequest,
   ApplyAdministrationConfigurationRequestSchema,
@@ -8,12 +7,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { PolicyWriteOutcomeV1Schema } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
-import {
-  importArtifact,
-  openArtifactContent,
-  readArtifact,
-  withUploadedFile,
-} from '../artifacts.js';
+import { openArtifactContent, readArtifact } from '../artifacts.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
   DeploymentAdminRequiredError,
@@ -28,9 +22,11 @@ import { OperationError } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import {
-  checkConfigApplyReceiptOffMain,
+  configApplyOutcomeArtifactId,
+  findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
+  storeConfigApplyOutcomeOffMain,
 } from '../policy/policy-storage.js';
 import {
   getThread,
@@ -85,11 +81,11 @@ async function readStreamUtf8(
  * the immutable outcome Artifact, and settles the Core receipt + Audit atomically.
  */
 export async function applyAdministrationConfiguration(
-  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'fileAdmission' | 'runtimeConfig'>,
+  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'runtimeConfig'>,
   unsafeRequest: ApplyAdministrationConfigurationRequest,
   context: AdmittedOperationContext
 ): Promise<ApplyAdministrationConfigurationResponse> {
-  const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
+  const { admission, dataRoot, runtimeConfig } = services;
   const actor = publicOperationActor(context);
   if (context.scope.kind !== 'workspace') {
     fail('configuration_target_not_found');
@@ -117,7 +113,7 @@ export async function applyAdministrationConfiguration(
     userId: actor.userId,
     runtimeConfigManager: runtimeConfig,
     readRuntimeConfigStatus: () => runtimeConfig.status(),
-  });
+  }).asyncView();
 
   const requireAdmin = () => {
     try {
@@ -244,16 +240,30 @@ export async function applyAdministrationConfiguration(
           request,
           actor: context.actorRef,
         };
+        const action =
+          body.targetFamily === 'policy'
+            ? ('policy.write' as const)
+            : ('administration.configuration.apply' as const);
+        const resource = `${body.targetFamily}:${body.targetId}`;
+        const expectedOutcomeArtifactId = configApplyOutcomeArtifactId({
+          actor: context.actorRef,
+          workspaceId,
+          requestId: request.requestId,
+        });
 
-        const check = await checkConfigApplyReceiptOffMain(dataRoot, {
+        const replay = await findConfigApplyReplayOffMain(dataRoot, {
           caller: context.caller,
+          sender,
           requestId: request.requestId,
           scope,
           semanticInput,
+          outcomeArtifactId: expectedOutcomeArtifactId,
+          action,
+          resource,
           signal: context.signal,
         });
-        if (check.status === 'hit') {
-          const replayed = await readReplayOutcome(check.outcomeArtifactId);
+        if (replay) {
+          const replayed = await readReplayOutcome(replay.outcomeArtifactId);
           await requireHome(threadId, turnId);
           return replayed;
         }
@@ -302,8 +312,7 @@ export async function applyAdministrationConfiguration(
           fail('configuration_candidate_conflict');
         }
 
-        const resource = `${body.targetFamily}:${body.targetId}`;
-        await recordConfigApplyStartOffMain(dataRoot, {
+        const { startAuditEventId } = await recordConfigApplyStartOffMain(dataRoot, {
           caller: context.caller,
           sender,
           requestId: request.requestId,
@@ -388,34 +397,16 @@ export async function applyAdministrationConfiguration(
             })
           : undefined;
 
-        const outcomeBytes = Buffer.from(JSON.stringify(result), 'utf8');
-        const outcomeDigest = `sha256:${sha256Hex(outcomeBytes)}`;
-        const { artifactId: outcomeArtifactId } = await withUploadedFile(
-          {
-            dataRoot,
-            workspaceId,
-            admission: fileAdmission,
-            source: Readable.from([outcomeBytes]),
-            byteLength: outcomeBytes.byteLength,
-            contentDigest: outcomeDigest,
-            signal: context.signal,
-          },
-          (payloadPath) =>
-            importArtifact(history, {
-              actor: context.actorRef,
-              requestId: request.requestId,
-              title: 'Configuration candidate and outcome',
-              mediaType: 'application/json',
-              byteLength: outcomeBytes.byteLength,
-              contentDigest: outcomeDigest,
-              payloadPath,
-            })
-        );
+        const { artifactId: outcomeArtifactId } = await storeConfigApplyOutcomeOffMain(dataRoot, {
+          workspaceId,
+          caller: context.caller,
+          actor: context.actorRef,
+          requestId: request.requestId,
+          title: 'Configuration candidate and outcome',
+          body: JSON.stringify(result),
+          signal: context.signal,
+        });
 
-        const action =
-          body.targetFamily === 'policy'
-            ? ('policy.write' as const)
-            : ('administration.configuration.apply' as const);
         const auditOutcome = policyWriteOutcome
           ? policyWriteOutcome.outcome === 'unknown'
             ? ('unknown' as const)
@@ -429,6 +420,7 @@ export async function applyAdministrationConfiguration(
         await finishConfigApplyOffMain(dataRoot, {
           caller: context.caller,
           sender,
+          startAuditEventId,
           requestId: request.requestId,
           scope,
           semanticInput,

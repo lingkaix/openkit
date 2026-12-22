@@ -1,15 +1,14 @@
-import { isDeepStrictEqual } from 'node:util';
 import type {
   AgentNativeEnvironmentResponse,
   RUNTIME_CONFIG_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import { parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
 import { INVALID_NATIVE_TLS_PAIR, LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { RuntimeConfigManager } from './runtime-config.js';
 import {
+  type AsyncRuntimeConfigFileService,
   type RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from './runtime-config-files.js';
@@ -22,7 +21,9 @@ export interface AgentNativeEnvironmentAdminService {
 
 /** Existing configuration owners; authority and request cancellation come from admitted context. */
 interface RuntimeConfigOperationServices {
-  readonly filesForActor: (actor: Actor) => RuntimeConfigFileService;
+  readonly filesForActor: (
+    actor: Actor
+  ) => RuntimeConfigFileService | AsyncRuntimeConfigFileService;
   readonly manager: RuntimeConfigManager;
   readonly nativeEnvironment?: AgentNativeEnvironmentAdminService | undefined;
   readonly onReloadApplied?: (() => void) | undefined;
@@ -70,16 +71,18 @@ export function createRuntimeConfigOperationImplementations(
     'runtime.file-create': (input, context) =>
       runConfigOperation(() => {
         const files = owner().filesForActor(publicOperationActor(context));
-        if (input.kind === 'workspace' && input.content !== undefined)
-          requireUnchangedResourcePolicy(undefined, input.content);
-        return files.createFile(input);
+        return files.createFile(
+          input,
+          input.kind === 'workspace' ? { requireUnchangedWorkspacePolicy: true } : undefined
+        );
       }),
     'runtime.file-update': (input, context) =>
       runConfigOperation(() => {
         const files = owner().filesForActor(publicOperationActor(context));
-        if (input.kind === 'workspace' && input.content !== undefined)
-          requireUnchangedResourcePolicy(files.readFile(input.id).content, input.content);
-        return files.updateFile(input);
+        return files.updateFile(
+          input,
+          input.kind === 'workspace' ? { requireUnchangedWorkspacePolicy: true } : undefined
+        );
       }),
     'runtime.file-delete': (input, context) =>
       runConfigOperation(async () => {
@@ -97,7 +100,7 @@ export function createRuntimeConfigOperationImplementations(
           (entry) => ({ entry, invalid: false }) as const,
           () => ({ entry: undefined, invalid: true }) as const
         );
-        const draft = service.filesForActor(publicOperationActor(context)).validate(input);
+        const draft = await service.filesForActor(publicOperationActor(context)).validate(input);
         if (tls.entry) {
           if (tls.entry.action === 'applied') draft.plan.applied.push(tls.entry);
           else draft.plan.requiresRestart.push(tls.entry);
@@ -135,23 +138,4 @@ async function runConfigOperation<T>(operation: () => T): Promise<Awaited<T>> {
       throw new OperationError(error.code, error.message, error.status, { cause: error });
     throw error;
   }
-}
-
-/** Reads the exact authored authority subtree without stripping unsupported configuration values. */
-function authoredResourcePolicy(content: string | undefined): unknown {
-  if (content === undefined) return undefined;
-  const root: unknown = parse(content);
-  if (!root || typeof root !== 'object') return undefined;
-  const workspace: unknown = Reflect.get(root, 'workspace');
-  return workspace && typeof workspace === 'object' ? Reflect.get(workspace, 'policy') : undefined;
-}
-
-/** Generic file editing cannot create, widen, revoke or remove resource authority without its confirmed request. */
-function requireUnchangedResourcePolicy(previous: string | undefined, next: string): void {
-  if (!isDeepStrictEqual(authoredResourcePolicy(previous), authoredResourcePolicy(next)))
-    throw new OperationError(
-      'resource_policy_confirmation_required',
-      'Change Workspace resource Policy through its approved request and confirmation.',
-      409
-    );
 }

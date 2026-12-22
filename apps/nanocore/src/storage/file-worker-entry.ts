@@ -20,6 +20,13 @@ import {
 import { applyEdits, modify } from 'jsonc-parser';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
+import {
+  deleteConfigFileSync,
+  listConfigFilesSync,
+  readConfigFileSync,
+  readConfigTreeSync,
+  saveConfigFileSync,
+} from '../config/runtime-config-file-ops.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseOkfDocument } from '../knowledge/okf.js';
 import type {
@@ -316,6 +323,21 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       matches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       return { matches };
     }
+
+    case 'config-list':
+      return listConfigFilesSync(request.input);
+
+    case 'config-read':
+      return readConfigFileSync(request.input);
+
+    case 'config-read-tree':
+      return readConfigTreeSync(request.input);
+
+    case 'config-save':
+      return saveConfigFileSync(request.input);
+
+    case 'config-delete':
+      return deleteConfigFileSync(request.input);
   }
 }
 

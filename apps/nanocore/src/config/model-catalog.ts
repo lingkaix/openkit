@@ -5,20 +5,32 @@ import { parseJsoncObject } from './jsonc.js';
 import type { ModelMetadataSource, ProviderProfile } from './providers-loader.js';
 import { type UnknownConfigKey, unknownConfigKeys } from './unknown-config-keys.js';
 
+/** Parses known deployment metadata from pre-read text without touching the filesystem. */
+export function parseModelCatalogFromText(
+  content: string | null,
+  path: string,
+  reportUnknownKey?: (key: UnknownConfigKey, path: string) => void
+): ModelCatalog {
+  const raw =
+    content !== null ? parseJsoncObject(content, path) : { schemaVersion: 1, providers: {} };
+  const catalog = ModelCatalogSchema.parse(raw);
+  for (const key of unknownConfigKeys('model-catalog', raw, catalog)) {
+    reportUnknownKey?.(key, path);
+  }
+  return catalog;
+}
+
 /** Loads known deployment metadata and reports discarded descriptive keys; absence means no extension metadata. */
 export function loadModelCatalog(
   dataRoot: string,
   reportUnknownKey?: (key: UnknownConfigKey, path: string) => void
 ): ModelCatalog {
   const path = join(dataRoot, 'config', 'model-catalog.jsonc');
-  const raw = existsSync(path)
-    ? parseJsoncObject(readFileSync(path, 'utf8'), path)
-    : { schemaVersion: 1, providers: {} };
-  const catalog = ModelCatalogSchema.parse(raw);
-  for (const key of unknownConfigKeys('model-catalog', raw, catalog)) {
-    reportUnknownKey?.(key, path);
-  }
-  return catalog;
+  return parseModelCatalogFromText(
+    existsSync(path) ? readFileSync(path, 'utf8') : null,
+    path,
+    reportUnknownKey
+  );
 }
 
 /** Projects exact catalog entries beneath profile leaves without modifying authored inputs. */

@@ -43,6 +43,7 @@ import { assertAppUpdateSecretPath } from '../app-update/host-transport.js';
 import { refuseScope } from '../bootstrap/readiness.js';
 import {
   loadWorkspaceResourceCatalog,
+  parseLoadedResourceCatalogText,
   projectEffectiveWorkspaceMcpCatalog,
 } from '../catalog/resource-catalog.js';
 import {
@@ -55,15 +56,17 @@ import { loadProviderRegistryFromDataRoot } from '../providers/data-root.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
-import { loadAgentManifests } from './agents-loader.js';
+import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
+import { loadAgentManifests, parseAgentManifestsFromEntries } from './agents-loader.js';
 import { parseJsoncObject } from './jsonc.js';
-import { loadModelCatalog } from './model-catalog.js';
+import { parseModelCatalogFromText } from './model-catalog.js';
 import {
-  loadOpenKitConfigWithDiagnostics,
   type OpenKitConfig,
   type OpenKitConfigDiagnostic,
+  parseOpenKitConfigWithDiagnosticsFromText,
 } from './openkit-config.js';
-import { loadProviderProfiles } from './providers-loader.js';
+import { parseProviderProfilesFromEntries } from './providers-loader.js';
+import { type ConfigFileTreeSnapshot, readConfigTreeSync } from './runtime-config-file-ops.js';
 import {
   type TolerantConfigKind,
   type UnknownConfigKey,
@@ -331,6 +334,11 @@ export interface RuntimeConfigManager {
     dataRoot: string,
     mode: RuntimeConfigReloadRequest['mode']
   ): { snapshot: RuntimeConfigSnapshot; plan: RuntimeConfigReloadPlan };
+  /** Plans a pre-read off-Main configuration tree without touching the filesystem on Main. */
+  prepareReloadCandidateFromTree(
+    tree: ConfigFileTreeSnapshot,
+    mode: RuntimeConfigReloadRequest['mode']
+  ): { snapshot: RuntimeConfigSnapshot; plan: RuntimeConfigReloadPlan };
   /** Checks listener material without modifying the running TLS contexts. */
   checkListenerTlsCandidate(): Promise<RuntimeConfigChange | undefined>;
   /** Reloads runtime config from the configured data root. */
@@ -408,17 +416,23 @@ export function resolveCaptureCoverageBinding(
 }
 
 /**
- * Loads one runtime config snapshot from a data root.
+ * Builds one runtime config snapshot from an off-Main-read raw file tree without filesystem I/O.
  *
  * @param dataRoot Data root that owns DATA_ROOT/config.
+ * @param tree Pre-read raw configuration file tree.
  * @param options Optional version and timestamp controls.
  * @returns Runtime config snapshot.
  */
-export function loadRuntimeConfig(
+export function loadRuntimeConfigFromTree(
   dataRoot: string,
+  tree: ConfigFileTreeSnapshot,
   options: LoadRuntimeConfigOptions = {}
 ): RuntimeConfigSnapshot {
-  const configLoadResult = loadOpenKitConfigWithDiagnostics(dataRoot);
+  const serverPath = tree.server?.path ?? join(dataRoot, 'config', 'server.jsonc');
+  const configLoadResult = parseOpenKitConfigWithDiagnosticsFromText(
+    tree.server?.content ?? null,
+    serverPath
+  );
   const authoredDiagnostics: RuntimeConfigDiagnostic[] = [];
   const reportUnknownKey = (key: UnknownConfigKey, path: string): void => {
     authoredDiagnostics.push({
@@ -428,47 +442,55 @@ export function loadRuntimeConfig(
       source: `DATA_ROOT/${relative(dataRoot, path)}`,
     });
   };
-  // Compose the existing loaders here so warning provenance is captured before metadata inheritance.
-  const modelCatalog = loadModelCatalog(dataRoot, reportUnknownKey);
-  const providerProfiles = loadProviderProfiles(dataRoot, modelCatalog, reportUnknownKey);
+  const modelCatalogPath =
+    tree.modelCatalog?.path ?? join(dataRoot, 'config', 'model-catalog.jsonc');
+  const modelCatalog = parseModelCatalogFromText(
+    tree.modelCatalog?.content ?? null,
+    modelCatalogPath,
+    reportUnknownKey
+  );
+  const providerProfiles = parseProviderProfilesFromEntries(
+    tree.providers,
+    modelCatalog,
+    reportUnknownKey
+  );
   const providerLoadResult = {
     modelCatalog,
     providerRegistry: new ProviderRegistry(providerProfiles.profiles),
     providerDiagnostics: createProviderDiagnostics(providerProfiles),
   };
-  const agentLoadResult = loadAgentManifests(dataRoot);
+  const agentLoadResult = parseAgentManifestsFromEntries(tree.agents);
   const gatewayDiagnostics: RuntimeConfigDiagnostic[] = [];
-  const gatewayConfig = loadServerScopedConfig(
-    join(dataRoot, 'config', 'gateway.jsonc'),
+  const gatewayConfig = parseServerScopedConfigText(
+    tree.gateway,
     GatewayConfigSchema,
     { schemaVersion: 1, enabled: true, logicalModels: [] },
     { diagnostics: gatewayDiagnostics, dataRoot, kind: 'gateway' }
   );
-  const internalRoleProfiles = loadServerScopedConfig(
-    join(dataRoot, 'config', 'internal-role-profiles.jsonc'),
+  const internalRoleProfiles = parseServerScopedConfigText(
+    tree.internalRoleProfiles,
     InternalRoleProfilesConfigSchema,
     { schemaVersion: 1, profiles: [] },
     { diagnostics: authoredDiagnostics, dataRoot, kind: 'internal-role' }
   );
-  const userConfigs = loadUserConfigs(dataRoot, authoredDiagnostics);
+  const userConfigs = parseUserConfigsFromTree(dataRoot, tree.users, authoredDiagnostics);
   const quarantinedWorkspaceIds = options.quarantineMalformedWorkspaceConfig
     ? new Set<string>()
     : undefined;
-  const workspaceConfigs = loadWorkspaceConfigs(
+  const workspaceConfigs = parseWorkspaceConfigsFromTree(
     dataRoot,
+    tree.workspaces,
     authoredDiagnostics,
-    undefined,
     quarantinedWorkspaceIds
   );
-  const workspaceDataSourceCatalogs = loadWorkspaceDataSourceCatalogs(
+  const workspaceDataSourceCatalogs = parseWorkspaceDataSourceCatalogsFromTree(
     dataRoot,
+    tree.workspaces,
     authoredDiagnostics,
-    undefined,
     quarantinedWorkspaceIds
   );
-  const workspaceMcpServerCatalogs = loadWorkspaceMcpServerCatalogs(
-    dataRoot,
-    undefined,
+  const workspaceMcpServerCatalogs = parseWorkspaceMcpServerCatalogsFromTree(
+    tree.workspaces,
     quarantinedWorkspaceIds
   );
   const diagnostics: RuntimeConfigDiagnostic[] = [
@@ -529,6 +551,24 @@ export function loadRuntimeConfig(
   });
 
   return Object.freeze(snapshot);
+}
+
+/**
+ * Loads one runtime config snapshot from a data root.
+ *
+ * @param dataRoot Data root that owns DATA_ROOT/config.
+ * @param options Optional version and timestamp controls.
+ * @returns Runtime config snapshot.
+ */
+export function loadRuntimeConfig(
+  dataRoot: string,
+  options: LoadRuntimeConfigOptions = {}
+): RuntimeConfigSnapshot {
+  return loadRuntimeConfigFromTree(
+    dataRoot,
+    readConfigTreeSync({ dataRoot, scope: 'all' }),
+    options
+  );
 }
 
 const gatewayCompositionCodes = {
@@ -664,14 +704,12 @@ export function createRuntimeConfigManager(
       throw new Error('channels.discord requires an active HTTPS App origin.');
   }
 
-  /** Uses the installed generation for restart-held fields before checking safe-mode compatibility. */
-  function prepareReloadCandidate(dataRoot: string, mode: RuntimeConfigReloadRequest['mode']) {
+  /** Plans a reload candidate from a candidate snapshot using the installed restart-held fields. */
+  function planCandidateSnapshot(
+    candidate: RuntimeConfigSnapshot,
+    mode: RuntimeConfigReloadRequest['mode']
+  ) {
     const previous = current;
-    const candidate = loadRuntimeConfig(dataRoot, {
-      version: previous.version + 1,
-      subscriptionAccounts: options.subscriptionAccounts,
-      providerCredentialConfigured: options.providerCredentialConfigured,
-    });
     const plan = diffRuntimeConfig(previous, candidate, options);
     const bind = plan.requiresRestart.find((entry) => entry.path === 'server.bind');
     const origin = plan.applied.find((entry) => entry.path === 'server.publicBaseUrl');
@@ -702,6 +740,29 @@ export function createRuntimeConfigManager(
         deferred: diagnostics.rejected.length > 0 ? [] : plan.deferred,
       },
     };
+  }
+
+  /** Uses the installed generation for restart-held fields before checking safe-mode compatibility. */
+  function prepareReloadCandidate(dataRoot: string, mode: RuntimeConfigReloadRequest['mode']) {
+    const candidate = loadRuntimeConfig(dataRoot, {
+      version: current.version + 1,
+      subscriptionAccounts: options.subscriptionAccounts,
+      providerCredentialConfigured: options.providerCredentialConfigured,
+    });
+    return planCandidateSnapshot(candidate, mode);
+  }
+
+  /** Plans one candidate directly from an off-Main-read raw configuration file tree. */
+  function prepareReloadCandidateFromTree(
+    tree: ConfigFileTreeSnapshot,
+    mode: RuntimeConfigReloadRequest['mode']
+  ) {
+    const candidate = loadRuntimeConfigFromTree(requireDataRoot(options.dataRoot), tree, {
+      version: current.version + 1,
+      subscriptionAccounts: options.subscriptionAccounts,
+      providerCredentialConfigured: options.providerCredentialConfigured,
+    });
+    return planCandidateSnapshot(candidate, mode);
   }
 
   /** Keep the privileged installation callback out of public plans and validation responses. */
@@ -842,8 +903,9 @@ export function createRuntimeConfigManager(
       return current;
     },
     prepareReloadCandidate,
+    prepareReloadCandidateFromTree,
     checkListenerTlsCandidate,
-    reload: (input) => {
+    reload: async (input) => {
       const startedAt = new Date().toISOString();
       let nextVersion = current.version + 1;
       const respond = (
@@ -889,14 +951,14 @@ export function createRuntimeConfigManager(
         return respond('failed', plan);
       };
 
-      const run = (tls?: Awaited<ReturnType<typeof stageListenerTls>>) => {
+      const run = (
+        tree: ConfigFileTreeSnapshot,
+        tls?: Awaited<ReturnType<typeof stageListenerTls>>
+      ) => {
         nextVersion = current.version + 1;
         try {
           const previous = current;
-          const { snapshot, plan } = prepareReloadCandidate(
-            requireDataRoot(options.dataRoot),
-            input.mode
-          );
+          const { snapshot, plan } = prepareReloadCandidateFromTree(tree, input.mode);
           assertNoBlockingDiagnostics(snapshot);
           if (tls) {
             if (tls.install) plan.applied.push(tls.entry);
@@ -976,7 +1038,17 @@ export function createRuntimeConfigManager(
           return failed(error);
         }
       };
-      return options.checkListenerTlsChange ? stageListenerTls().then(run, failed) : run();
+
+      try {
+        const dataRoot = requireDataRoot(options.dataRoot);
+        const [tree, tls] = await Promise.all([
+          fileWorkerReadConfigTree({ dataRoot, scope: 'all' }),
+          options.checkListenerTlsChange ? stageListenerTls() : Promise.resolve(undefined),
+        ]);
+        return await run(tree, tls);
+      } catch (error) {
+        return await failed(error);
+      }
     },
     bindNanoHostTransportFence: (fence) => {
       fenceNanoHostTransport = fence;
@@ -1860,9 +1932,9 @@ function snapshotSemanticSummary(snapshot: Omit<RuntimeConfigSnapshot, 'contentH
   };
 }
 
-/** Loads a Server-scoped JSONC file, preserving known-field validation and reporting supported additive-key warnings. */
-function loadServerScopedConfig<T>(
-  path: string,
+/** Parses a pre-read Server-scoped JSONC file without touching the filesystem. */
+function parseServerScopedConfigText<T>(
+  entry: { readonly path: string; readonly content: string } | null,
   schema: z.ZodType<T>,
   empty: unknown,
   warningContext?: {
@@ -1871,13 +1943,13 @@ function loadServerScopedConfig<T>(
     kind: TolerantConfigKind;
   }
 ): T {
-  if (!existsSync(path)) {
+  if (!entry) {
     return schema.parse(empty);
   }
-  const raw = parseJsoncObject(readFileSync(path, 'utf8'), path);
+  const raw = parseJsoncObject(entry.content, entry.path);
   const result = schema.safeParse(raw);
   if (!result.success) {
-    throw new Error(`Invalid runtime config ${path}: ${z.prettifyError(result.error)}`);
+    throw new Error(`Invalid runtime config ${entry.path}: ${z.prettifyError(result.error)}`);
   }
   if (warningContext)
     addUnknownConfigDiagnostics(
@@ -1886,41 +1958,136 @@ function loadServerScopedConfig<T>(
       raw,
       result.data,
       warningContext.dataRoot,
-      path
+      entry.path
     );
   return result.data;
 }
 
-/** Loads every personal User preference config under DATA_ROOT/users. */
-function loadUserConfigs(
+/** Parses pre-read personal User preference configs without touching the filesystem. */
+function parseUserConfigsFromTree(
   dataRoot: string,
+  entries: ConfigFileTreeSnapshot['users'],
   diagnostics: RuntimeConfigDiagnostic[]
 ): LoadedUserConfig[] {
-  const usersRoot = join(dataRoot, 'users');
-  if (!existsSync(usersRoot)) {
-    return [];
-  }
-
   const configs: LoadedUserConfig[] = [];
-  for (const userEntry of readdirSync(usersRoot, { withFileTypes: true }).sort((left, right) =>
-    compareCodeUnits(left.name, right.name)
-  )) {
-    if (!userEntry.isDirectory()) {
-      continue;
-    }
-    const path = join(usersRoot, userEntry.name, 'config', 'user.jsonc');
-    if (!existsSync(path)) {
-      continue;
-    }
-    const parsed = parseJsoncObject(readFileSync(path, 'utf8'), path);
+  for (const { userId, path, content } of entries) {
+    const parsed = parseJsoncObject(content, path);
     const result = UserConfigSchema.safeParse(parsed);
     if (!result.success) {
       throw new Error(`Invalid User config ${path}: ${z.prettifyError(result.error)}`);
     }
     addUnknownConfigDiagnostics(diagnostics, 'user', parsed, result.data, dataRoot, path);
-    configs.push({ userId: userEntry.name, path, config: result.data });
+    configs.push({ userId, path, config: result.data });
   }
   return configs;
+}
+
+/** Parses pre-read Workspace configs without touching the filesystem. */
+function parseWorkspaceConfigsFromTree(
+  dataRoot: string,
+  entries: ConfigFileTreeSnapshot['workspaces'],
+  diagnostics: RuntimeConfigDiagnostic[],
+  quarantinedWorkspaceIds?: Set<string>
+): LoadedWorkspaceConfig[] {
+  const configs: LoadedWorkspaceConfig[] = [];
+  for (const { workspaceId: id, workspaceConfig } of entries) {
+    if (!workspaceConfig) continue;
+    const configPath = workspaceConfig.path;
+    if (quarantinedWorkspaceIds) {
+      try {
+        const parsed = parseJsoncObject(workspaceConfig.content, configPath);
+        const result = readRetainedV1(parsed, (record) => WorkspaceConfigSchema.safeParse(record));
+        if (!result.success) {
+          quarantineMalformedWorkspaceConfig(dataRoot, id, quarantinedWorkspaceIds);
+          continue;
+        }
+        addUnknownConfigDiagnostics(
+          diagnostics,
+          'workspace',
+          parsed,
+          result.data,
+          dataRoot,
+          configPath
+        );
+        configs.push({ workspaceId: id, path: configPath, config: result.data });
+      } catch {
+        // Keep the original bytes. One Workspace cannot refuse the server load.
+        quarantineMalformedWorkspaceConfig(dataRoot, id, quarantinedWorkspaceIds);
+      }
+      continue;
+    }
+
+    const parsed = parseJsoncObject(workspaceConfig.content, configPath);
+    let result: ReturnType<typeof WorkspaceConfigSchema.safeParse>;
+    try {
+      result = readRetainedV1(parsed, (record) => WorkspaceConfigSchema.safeParse(record));
+    } catch (cause) {
+      throw new Error(
+        `Invalid workspace config ${configPath}: Unsupported retained record format.`,
+        { cause }
+      );
+    }
+    if (!result.success) {
+      throw new Error(`Invalid workspace config ${configPath}: ${z.prettifyError(result.error)}`);
+    }
+    addUnknownConfigDiagnostics(
+      diagnostics,
+      'workspace',
+      parsed,
+      result.data,
+      dataRoot,
+      configPath
+    );
+    configs.push({ workspaceId: id, path: configPath, config: result.data });
+  }
+  return configs;
+}
+
+/** Parses pre-read Workspace data source catalogs without touching the filesystem. */
+function parseWorkspaceDataSourceCatalogsFromTree(
+  dataRoot: string,
+  entries: ConfigFileTreeSnapshot['workspaces'],
+  diagnostics: RuntimeConfigDiagnostic[],
+  quarantinedWorkspaceIds?: ReadonlySet<string>
+): LoadedWorkspaceDataSourceCatalog[] {
+  const catalogs: LoadedWorkspaceDataSourceCatalog[] = [];
+  for (const { workspaceId: id, dataSources } of entries) {
+    if (quarantinedWorkspaceIds?.has(id) || !dataSources) continue;
+    const parsed = parseJsoncObject(dataSources.content, dataSources.path);
+    const catalog = parseWorkspaceDataSourceCatalog(parsed);
+    addUnknownConfigDiagnostics(
+      diagnostics,
+      'data-source',
+      parsed,
+      catalog,
+      dataRoot,
+      dataSources.path
+    );
+    catalogs.push({ workspaceId: id, path: dataSources.path, catalog });
+  }
+  return catalogs;
+}
+
+/** Parses pre-read Workspace MCP server catalogs without touching the filesystem. */
+function parseWorkspaceMcpServerCatalogsFromTree(
+  entries: ConfigFileTreeSnapshot['workspaces'],
+  quarantinedWorkspaceIds?: ReadonlySet<string>
+): LoadedWorkspaceMcpServerCatalog[] {
+  const catalogs: LoadedWorkspaceMcpServerCatalog[] = [];
+  for (const { workspaceId: id, resourceCatalog } of entries) {
+    if (quarantinedWorkspaceIds?.has(id) || !resourceCatalog) continue;
+    const document = parseLoadedResourceCatalogText(resourceCatalog.content, {
+      kind: 'workspace',
+      workspaceId: id,
+    });
+    catalogs.push({
+      workspaceId: id,
+      path: resourceCatalog.path,
+      catalog: projectEffectiveWorkspaceMcpCatalog(document),
+      entryIdentities: projectWorkspaceMcpEntryIdentities(document),
+    });
+  }
+  return catalogs;
 }
 
 /** Selects one admitted recovery target or the normal sorted Workspace directory census. */

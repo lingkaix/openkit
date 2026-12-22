@@ -328,6 +328,18 @@ function readResourceCatalog(
   return { ...EMPTY_RESOURCE_CATALOG, scope: owner.kind };
 }
 
+/** Parses and validates one pre-read resource catalog JSON text without touching the filesystem. */
+export function parseLoadedResourceCatalogText(
+  raw: string,
+  owner: ResourceCatalogOwner
+): ResourceCatalogDocument {
+  const catalog = parseResourceCatalogDocument(JSON.parse(raw));
+  assertCatalogScope(catalog, owner);
+  validateLightAppDefinitionCatalog(catalog);
+  validateConnectors(catalog, owner);
+  return ResourceCatalogDocumentViewSchema.parse(catalog);
+}
+
 /** Reads known catalog fields without forwarding retained descriptive additions into effects. */
 export function loadResourceCatalog(
   dataRoot: string,
