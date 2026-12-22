@@ -1,69 +1,55 @@
-import type {
-  ActivateWorkerEnvironmentRequest,
-  ActivateWorkerEnvironmentResponse,
-  PrepareWorkerEnvironmentRequest,
-  PrepareWorkerEnvironmentResponse,
-  WORKER_ENVIRONMENT_OPERATION_DEFINITIONS,
-  WorkerEnvironmentAccepted,
-  WorkerEnvironmentPreparationView,
-} from '@openkit/app-api-schemas';
-import type { ProductTurn } from '@openkit/protocol';
-import type { Actor } from '../auth/identity.js';
+import type { WORKER_ENVIRONMENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { DeploymentAdminRequiredError } from '../auth/operation-authorizer.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import {
+  WorkerImageSettlementConflict,
+  WorkerImageSettlementDeferred,
+} from '../runtime/execution-step-journal.js';
 import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import { WorkerStorageBindingError } from '../runtime/worker-storage-bindings.js';
+import type { WorkerEnvironmentActivation } from './worker-environment-activation.js';
 import {
   WorkerEnvironmentOperationError,
   type WorkerEnvironmentOperations,
 } from './worker-environment-operations.js';
+import type { WorkerEnvironmentPreparation } from './worker-environment-preparation.js';
 
-/** Joins public definitions to the same retained-storage, preparation and activation owners used by administration. */
+/** Joins public definitions to the off-Main retained-storage, preparation, and activation owners. */
 export function createWorkerEnvironmentOperationImplementations(dependencies: {
   readonly operations: WorkerEnvironmentOperations | null;
-  readonly observe?: (
-    actor: Actor,
-    input: { workspaceId: string; threadId: string; turnId: string },
-    turn: ProductTurn
-  ) => WorkerEnvironmentPreparationView | undefined;
-  readonly accept?: (
-    context: { actor: Actor },
-    request: Extract<PrepareWorkerEnvironmentRequest, { mode: 'prepare' }>
-  ) => Promise<WorkerEnvironmentAccepted>;
-  readonly prepare?: (
-    context: { actor: Actor },
-    request: PrepareWorkerEnvironmentRequest
-  ) => Promise<PrepareWorkerEnvironmentResponse>;
-  readonly activate?: (
-    context: { actor: Actor },
-    request: ActivateWorkerEnvironmentRequest
-  ) => Promise<ActivateWorkerEnvironmentResponse>;
+  readonly preparation?: Pick<WorkerEnvironmentPreparation, 'accept' | 'recover'> | null;
+  readonly activation?: Pick<WorkerEnvironmentActivation, 'activate'> | null;
 }) {
   /** Classifies only known owner refusals; unknown exceptions retain the shared error boundary. */
   async function run<T>(owner: (() => T | Promise<T>) | undefined): Promise<T> {
-    if (!owner)
+    if (!owner) {
       throw new OperationError(
         'worker_environment_unavailable',
         'Worker environment operations are not configured.',
         503
       );
+    }
     try {
       return await owner();
     } catch (error) {
-      if (error instanceof DeploymentAdminRequiredError)
+      if (error instanceof DeploymentAdminRequiredError) {
         throw new OperationError(
           'deployment_admin_required',
           'Current deployment administrator authority is required.',
           403,
           { cause: error }
         );
+      }
       if (
         error instanceof RuntimeConfigFileServiceError ||
-        error instanceof IdempotencyKeyConflictError
-      )
+        error instanceof IdempotencyKeyConflictError ||
+        error instanceof WorkerImageSettlementConflict ||
+        error instanceof WorkerImageSettlementDeferred
+      ) {
         throw new OperationError(error.code, error.message, error.status, { cause: error });
+      }
       if (error instanceof WorkerEnvironmentOperationError) {
         const status =
           error.code === 'workspace_access_denied'
@@ -77,16 +63,18 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
                   : 409;
         throw new OperationError(error.code, error.message, status, { cause: error });
       }
-      if (error instanceof WorkerStorageBindingError)
+      if (error instanceof WorkerStorageBindingError) {
         throw new OperationError(
           error.code,
           error.message,
           error.code === 'not_found' ? 404 : error.code === 'authorization_denied' ? 403 : 409,
           { cause: error }
         );
+      }
       throw error;
     }
   }
+
   return {
     'worker-environment.list': (input, context) => {
       const { workspaceId, ...request } = input;
@@ -94,7 +82,12 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
         dependencies.operations
           ? () =>
               dependencies.operations!.list(
-                { actor: publicOperationActor(context), workspaceId },
+                {
+                  actor: publicOperationActor(context),
+                  caller: context.caller,
+                  workspaceId,
+                  signal: context.signal,
+                },
                 request
               )
           : undefined
@@ -106,7 +99,12 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
         dependencies.operations
           ? () =>
               dependencies.operations!.select(
-                { actor: publicOperationActor(context), workspaceId },
+                {
+                  actor: publicOperationActor(context),
+                  caller: context.caller,
+                  workspaceId,
+                  signal: context.signal,
+                },
                 request
               )
           : undefined
@@ -117,7 +115,12 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
         dependencies.operations
           ? () =>
               dependencies.operations!.status(
-                { actor: publicOperationActor(context), workspaceId: input.workspaceId },
+                {
+                  actor: publicOperationActor(context),
+                  caller: context.caller,
+                  workspaceId: input.workspaceId,
+                  signal: context.signal,
+                },
                 input
               )
           : undefined
@@ -128,37 +131,57 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
         dependencies.operations
           ? () =>
               dependencies.operations!.purge(
-                { actor: publicOperationActor(context), workspaceId },
+                {
+                  actor: publicOperationActor(context),
+                  caller: context.caller,
+                  workspaceId,
+                  signal: context.signal,
+                },
                 request
               )
           : undefined
       );
     },
-    // Fixed internal modes preserve the canonical command and retained receipt normalization.
     'worker-environment.prepare': (input, context) =>
       run(
-        dependencies.accept
+        dependencies.preparation
           ? () =>
-              dependencies.accept!(
-                { actor: publicOperationActor(context) },
+              dependencies.preparation!.accept(
+                {
+                  actor: publicOperationActor(context),
+                  caller: context.caller,
+                  signal: context.signal,
+                },
                 { ...input, replaceNow: input.replaceNow ?? null, mode: 'prepare' }
               )
           : undefined
       ),
     'worker-environment.recover': (input, context) =>
       run(
-        dependencies.prepare
+        dependencies.preparation
           ? () =>
-              dependencies.prepare!(
-                { actor: publicOperationActor(context) },
+              dependencies.preparation!.recover(
+                {
+                  actor: publicOperationActor(context),
+                  caller: context.caller,
+                  signal: context.signal,
+                },
                 { ...input, mode: 'recover' }
               )
           : undefined
       ),
     'worker-environment.activate': (input, context) =>
       run(
-        dependencies.activate
-          ? () => dependencies.activate!({ actor: publicOperationActor(context) }, input)
+        dependencies.activation
+          ? () =>
+              dependencies.activation!.activate(
+                {
+                  actor: publicOperationActor(context),
+                  caller: context.caller,
+                  signal: context.signal,
+                },
+                input
+              )
           : undefined
       ),
   } satisfies FamilyImplementations<typeof WORKER_ENVIRONMENT_OPERATION_DEFINITIONS>;

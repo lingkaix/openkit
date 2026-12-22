@@ -1570,6 +1570,216 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
     },
   },
 
+  getMany: {
+    kind: 'read',
+    op: 'execution.volume.get-many',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): { readonly storageRefs: readonly string[] } => {
+      const obj = assertObject(payload, 'execution.volume.get-many');
+      if (!Array.isArray(obj.storageRefs) || obj.storageRefs.length > 256) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'storageRefs',
+          stage: 'validate',
+        });
+      }
+      const storageRefs = obj.storageRefs.map((ref) => assertNonEmptyString(ref, 'storageRef'));
+      return { storageRefs };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): (WorkerStorageBinding | null)[] =>
+      value as (WorkerStorageBinding | null)[],
+    handler: (
+      ctx,
+      p: { readonly storageRefs: readonly string[] }
+    ): (WorkerStorageBinding | null)[] =>
+      p.storageRefs.map((storageRef) => readVolumeBindingInTx(ctx.tx, storageRef)),
+  },
+
+  select: {
+    kind: 'read',
+    op: 'execution.volume.select',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): {
+      readonly adjudicatedThreadIds?: readonly string[] | undefined;
+      readonly expectedRevision: number;
+      readonly goalId?: string | null | undefined;
+      readonly purpose: 'work' | 'independent-review';
+      readonly responsibleUserId: string;
+      readonly storageRef: string;
+      readonly taskId?: string | null | undefined;
+      readonly threadId: string;
+      readonly workspaceId: string;
+    } => {
+      const obj = assertObject(payload, 'execution.volume.select');
+      const expectedRevision = obj.expectedRevision;
+      if (
+        typeof expectedRevision !== 'number' ||
+        !Number.isSafeInteger(expectedRevision) ||
+        expectedRevision < 1
+      ) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'expectedRevision',
+          stage: 'validate',
+        });
+      }
+      const purpose = obj.purpose;
+      if (purpose !== 'work' && purpose !== 'independent-review') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'purpose',
+          stage: 'validate',
+        });
+      }
+      const adjudicatedThreadIds = Array.isArray(obj.adjudicatedThreadIds)
+        ? obj.adjudicatedThreadIds.map((id) => assertNonEmptyString(id, 'adjudicatedThreadId'))
+        : undefined;
+      return {
+        ...(adjudicatedThreadIds !== undefined ? { adjudicatedThreadIds } : {}),
+        expectedRevision,
+        goalId: typeof obj.goalId === 'string' ? obj.goalId : null,
+        purpose,
+        responsibleUserId: assertNonEmptyString(obj.responsibleUserId, 'responsibleUserId'),
+        storageRef: assertNonEmptyString(obj.storageRef, 'storageRef'),
+        taskId: typeof obj.taskId === 'string' ? obj.taskId : null,
+        threadId: assertNonEmptyString(obj.threadId, 'threadId'),
+        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (
+      value: unknown
+    ): {
+      readonly binding: WorkerStorageBinding;
+      readonly refusal: {
+        readonly code: WorkerStorageBindingErrorCode;
+        readonly message: string;
+      } | null;
+    } | null =>
+      value as {
+        readonly binding: WorkerStorageBinding;
+        readonly refusal: {
+          readonly code: WorkerStorageBindingErrorCode;
+          readonly message: string;
+        } | null;
+      } | null,
+    handler: (ctx, p) => {
+      const binding = readVolumeBindingInTx(ctx.tx, p.storageRef);
+      if (!binding || binding.workspaceId !== p.workspaceId || binding.state === 'purged') {
+        return null;
+      }
+      const sameAudience = (contributor: WorkerStorageContributor) =>
+        contributor.workspaceId === p.workspaceId &&
+        contributor.responsibleUserId === p.responsibleUserId;
+      if (!binding.contributors.every(sameAudience)) return null;
+      try {
+        assertSelectable(binding, {
+          ...p,
+          layout: binding.layout,
+          authorizeContributor: sameAudience,
+        });
+        return { binding, refusal: null };
+      } catch (error) {
+        if (!(error instanceof WorkerStorageBindingError)) throw error;
+        return { binding, refusal: { code: error.code, message: error.message } };
+      }
+    },
+  },
+
+  residentGroup: {
+    kind: 'read',
+    op: 'execution.volume.resident-group',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): { readonly workspaceId: string; readonly threadId: string } => {
+      const obj = assertObject(payload, 'execution.volume.resident-group');
+      return {
+        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+        threadId: assertNonEmptyString(obj.threadId, 'threadId'),
+      };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly selected: {
+          readonly sandboxBindingRef: string;
+          readonly sandboxRuntimeId: string;
+          readonly threadId: string;
+          readonly turnId: string | null;
+        };
+        readonly memberRows: readonly {
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly turnId: string | null;
+        }[];
+        readonly binding: WorkerStorageBinding | null;
+      } | null,
+    handler: (ctx, p) => {
+      const selectedRows = ctx.tx.all<{
+        readonly threadId: string;
+        readonly turnId: string | null;
+        readonly sandboxRuntimeId: string;
+        readonly sandboxBindingRef: string;
+      }>(
+        `SELECT b.thread_id AS threadId, b.occupied_turn_id AS turnId,
+                s.sandbox_runtime_id AS sandboxRuntimeId,
+                s.sandbox_binding_ref AS sandboxBindingRef
+         FROM harness_residency b
+         JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+         WHERE b.workspace_id = ? AND b.thread_id = ? AND b.participant_state = 'claimed'`,
+        p.workspaceId,
+        p.threadId
+      );
+      if (selectedRows.length !== 1) return null;
+      const selected = selectedRows[0]!;
+      const memberRows = ctx.tx.all<{
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string | null;
+      }>(
+        `SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
+                b.occupied_turn_id AS turnId
+         FROM harness_residency b
+         JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+         WHERE h.sandbox_runtime_id = ? AND b.participant_state IS NOT NULL
+         ORDER BY b.thread_id, b.harness_handle_id`,
+        selected.sandboxRuntimeId
+      );
+      const bindingRow = ctx.tx.get<WorkerStorageBindingRow>(
+        'SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings WHERE current_sandbox_binding_ref = ?',
+        selected.sandboxBindingRef
+      );
+      const binding = bindingRow
+        ? projectWorkerStorageBindingRow(
+            bindingRow,
+            ctx.tx.all<WorkerStorageContributorRow>(
+              `SELECT * FROM worker_storage_contributors
+               WHERE storage_ref = ? ORDER BY attachment_generation`,
+              bindingRow.storage_ref
+            )
+          )
+        : null;
+      return { selected, memberRows, binding };
+    },
+  },
+
   mutate: {
     kind: 'write',
     op: 'execution.volume.mutate',
@@ -1704,6 +1914,71 @@ export async function listWorkerStorageBindingsOffMain(
     nanohostTarget(dataRoot),
     workerStorageBindingStorageOps.list,
     { workspaceId }
+  );
+}
+
+/** Reads multiple Volume bindings by storageRef in order off-Main. */
+export async function readWorkerStorageBindingsByRefsOffMain(
+  dataRoot: string,
+  storageRefs: readonly string[]
+): Promise<(WorkerStorageBinding | null)[]> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.getMany,
+    { storageRefs }
+  );
+}
+
+/** Evaluates explicit Volume selection for one Workspace and User off-Main. */
+export async function selectWorkerStorageBindingOffMain(
+  dataRoot: string,
+  input: {
+    readonly adjudicatedThreadIds?: readonly string[] | undefined;
+    readonly expectedRevision: number;
+    readonly goalId?: string | null | undefined;
+    readonly purpose: 'work' | 'independent-review';
+    readonly responsibleUserId: string;
+    readonly storageRef: string;
+    readonly taskId?: string | null | undefined;
+    readonly threadId: string;
+    readonly workspaceId: string;
+  }
+): Promise<{
+  readonly binding: WorkerStorageBinding;
+  readonly refusal: {
+    readonly code: WorkerStorageBindingErrorCode;
+    readonly message: string;
+  } | null;
+} | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.select,
+    input
+  );
+}
+
+/** Reads the resident Sandbox sharing group and attached Volume for one Thread off-Main. */
+export async function readWorkerEnvironmentGroupOffMain(
+  dataRoot: string,
+  input: { readonly workspaceId: string; readonly threadId: string }
+): Promise<{
+  readonly selected: {
+    readonly sandboxBindingRef: string;
+    readonly sandboxRuntimeId: string;
+    readonly threadId: string;
+    readonly turnId: string | null;
+  };
+  readonly memberRows: readonly {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string | null;
+  }[];
+  readonly binding: WorkerStorageBinding | null;
+} | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    workerStorageBindingStorageOps.residentGroup,
+    input
   );
 }
 

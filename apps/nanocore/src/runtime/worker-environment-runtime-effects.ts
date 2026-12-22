@@ -18,13 +18,12 @@ import {
 } from '@openkit/worker-protocol';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
-import { workerEnvironmentEffectRequestId as effectRequestId } from './nanohost-effect-identity.js';
-import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
 import {
+  workerEnvironmentEffectRequestId as effectRequestId,
   NanoHostEffectNotEnqueuedError,
-  type NanoHostSessionDispatch,
-} from './nanohost-session-dispatch.js';
-import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
+} from './nanohost-effect-identity.js';
+import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
+import { WorkerGovernanceCapacityUnavailableError } from './worker-sandbox-policy-schema.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
 
@@ -43,9 +42,7 @@ function projectWorkerReleaseIdentity(value: unknown): PresentReleaseIdentity | 
   return { sourceCommit: record.sourceCommit, releaseTag: record.releaseTag };
 }
 
-type HostStorageRunRequest = Parameters<
-  NonNullable<NanoHostSessionDispatch['objectExchange']>['runStorageObject']
->[0];
+type HostStorageRunRequest = Parameters<NanoHostObjectExchange['runStorageObject']>[0];
 
 /** Exact prepared image fact returned by the existing NanoHost image owner. */
 export interface PreparedWorkerEnvironmentImage {
@@ -136,9 +133,9 @@ export interface WorkerEnvironmentRuntimeEffects {
   }): Promise<{ readonly state: 'purged' | 'retained' | 'unknown'; readonly storageRef: string }>;
 }
 
-/** Creates the narrow environment-operation adapter over the existing NanoHost dispatcher. */
+/** Creates the narrow environment-operation adapter over the existing NanoHost object exchange. */
 export function createWorkerEnvironmentRuntimeEffects(
-  dispatch: NanoHostSessionDispatch,
+  dispatch: { readonly objectExchange?: NanoHostObjectExchange | undefined },
   _releaseIdentity?: ReleaseBuildIdentity
 ): BoundWorkerEnvironmentEffects {
   const effects: BoundWorkerEnvironmentEffects = {
@@ -173,10 +170,6 @@ export function createWorkerEnvironmentRuntimeEffects(
               objectId: effectRequestId(preparationId, 'image.acquire'),
               operation: 'image.acquire',
               spec: { operation: 'acquire', imageReference: image.ref },
-              imageExecution: {
-                actor: input.actor,
-                workId: input.workId,
-              },
               settlementMeta: {
                 operation: 'image.acquire',
                 ...imageSettlementIdentity(input.candidate, image),

@@ -49,6 +49,7 @@ import type {
 } from './types.js';
 import {
   type WorkerFilesystemGrant,
+  WorkerGovernanceCapacityUnavailableError,
   type WorkerNetworkEndpoint,
   WorkerNetworkEndpointSchema,
   WorkerSandboxPolicyIntentSchema,
@@ -230,18 +231,7 @@ export type WorkerGovernanceHarnessContinuityDisposition =
     }
   | 'absent';
 
-/** Signals that existing scheduler admission must remain queued for physical runtime capacity. */
-export class WorkerGovernanceCapacityUnavailableError extends Error {
-  /** Preserves the product-safe capacity or readiness reason while retaining scheduler queue semantics. */
-  public constructor(
-    message = 'Worker runtime capacity is saturated.',
-    readonly scope: 'backend' | 'placement' = 'backend',
-    options?: ErrorOptions
-  ) {
-    super(message, options);
-    this.name = 'WorkerGovernanceCapacityUnavailableError';
-  }
-}
+export { WorkerGovernanceCapacityUnavailableError };
 
 /** Original Workspace input could not be proved before Worker preparation or contact. */
 export class WorkerInputRecoveryRequiredError extends TurnStartValidationError {

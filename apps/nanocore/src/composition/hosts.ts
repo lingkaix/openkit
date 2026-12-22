@@ -17,6 +17,7 @@ import {
 import { prepareNanoHostTransportWriter } from '../auth/nanohost-transport-token-store.js';
 import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { OperationError } from '../operation-error.js';
+import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
@@ -296,8 +297,8 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     },
     stageTransferExport: transferStagers.stageTransferExport,
     stageTransferCollectCandidate: transferStagers.stageTransferCollectCandidate,
-    createNotEnqueuedError: (_operation, _objectId, message) =>
-      new NanoHostObjectExchangeError(409, 'nanohost_object_write_cancelled', message),
+    createNotEnqueuedError: (operation, objectId, message) =>
+      new NanoHostEffectNotEnqueuedError(operation, objectId, message),
   });
 
   return {

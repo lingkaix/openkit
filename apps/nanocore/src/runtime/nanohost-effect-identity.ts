@@ -7,6 +7,18 @@ import type { WorkerBackendSessionRecord } from './worker-backend-session-record
 
 export const NANOHOST_SANDBOX_DELETE_OPERATION = 'sandbox.delete' as const;
 
+/** Definite local refusal of this exact effect before it enters the object exchange. */
+export class NanoHostEffectNotEnqueuedError extends Error {
+  /** Creates a correlated refusal; timeouts and transport failures never use this proof. */
+  public constructor(
+    public readonly operation: string,
+    public readonly requestId: string,
+    message = `NanoHost effect ${operation} was not admitted.`
+  ) {
+    super(message);
+  }
+}
+
 /** Standing Sandbox lifecycle operations owned by the `sandbox` object (compare.md Correction 1). */
 export const NANOHOST_SANDBOX_OBJECT_OPERATIONS = [
   'sandbox.create',

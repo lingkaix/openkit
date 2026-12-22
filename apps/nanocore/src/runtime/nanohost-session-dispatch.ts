@@ -70,6 +70,7 @@ import {
   executionJournalProcessWitness,
 } from './execution-journal.js';
 import type { ExecutionStepRef } from './execution-step-journal.js';
+import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 import {
   type AdmittedNanoHostHarnessTurnLifecycle,
   dispatchNanoHostHarnessOperation,
@@ -214,17 +215,7 @@ function readHarnessPollProgress(value: Record<string, unknown>): Map<string, nu
   return progress;
 }
 
-/** Definite local refusal of this exact effect before it enters the object exchange. */
-export class NanoHostEffectNotEnqueuedError extends Error {
-  /** Creates a correlated refusal; timeouts and transport failures never use this proof. */
-  public constructor(
-    public readonly operation: string,
-    public readonly requestId: string,
-    message = `NanoHost effect ${operation} was not admitted.`
-  ) {
-    super(message);
-  }
-}
+export { NanoHostEffectNotEnqueuedError };
 
 /** Route families carried by one authoritative NanoHost session. */
 export type NanoHostSessionRouteFamily = 'capability' | 'inference' | 'worker-control';

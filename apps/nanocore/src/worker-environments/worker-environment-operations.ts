@@ -1,11 +1,7 @@
 import { createHash } from 'node:crypto';
-
 import {
   type GetWorkerEnvironmentStatusResponse,
   GetWorkerEnvironmentStatusResponseSchema,
-  type IdleStopWorkerEnvironmentRequest,
-  type IdleStopWorkerEnvironmentResponse,
-  IdleStopWorkerEnvironmentResponseSchema,
   type ListWorkerEnvironmentsQuery,
   type ListWorkerEnvironmentsResponse,
   ListWorkerEnvironmentsResponseSchema,
@@ -18,44 +14,46 @@ import {
   type WorkerEnvironmentSummary,
   WorkerEnvironmentSummarySchema,
 } from '@openkit/app-api-schemas';
-
-import { isSealedTurnTerminal } from '@openkit/protocol';
 import { ZodError } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import {
   isWorkspaceOperationAuthorized,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
-import { isThreadIdVisible } from '../auth/thread-visibility.js';
-import type { FsStore } from '../lib/store.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import {
-  IdempotencyKeyConflictError,
-  type InflightIdempotentCommand,
-  runIdempotentCommand,
-} from '../runtime/idempotent-command.js';
-import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
-  markWorkerStoragePurgePending,
-  settleWorkerStoragePurge,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageContributor,
-  type WriteNanoHostStoragePurge,
-  type WriteNanoHostStorageTransition,
 } from '../runtime/worker-storage-bindings.js';
-import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { CoreDb } from '../storage/db.js';
-import { requireNanoHostSnapshot } from '../storage/nanohost-observation.js';
+import { listWorkspaceSchedulerAdmissionsOffMain } from '../storage/scheduler-storage-ops.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
+import {
+  listWorkerStorageBindingsOffMain,
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+  selectWorkerStorageBindingOffMain,
+} from '../storage/worker-storage-binding-storage-ops.js';
+import {
+  checkWorkerEnvironmentPurgeReceiptOffMain,
+  readWorkerEnvironmentAudienceAndWorkOffMain,
+  recordWorkerEnvironmentPurgeReceiptOffMain,
+} from './worker-environment-storage-ops.js';
 
 /** Current user and target Workspace supplied to one in-process environment operation. */
 export interface WorkerEnvironmentOperationContext {
   /** Authenticated user whose current administration and audience authority is rechecked. */
   readonly actor: Actor;
+  /** Admitted storage caller passed into off-Main Workspace operations. */
+  readonly caller: StorageCaller;
   /** Exact target Workspace. */
   readonly workspaceId: string;
+  /** Optional request cancellation signal. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** Stable product-safe failure from the Worker environment operation owner. */
@@ -103,216 +101,157 @@ export interface WorkerEnvironmentOperations {
   ): Promise<PurgeWorkerEnvironmentResponse>;
 }
 
-/** Dependencies for the shared Worker environment operation owner. */
+/** Dependencies for the off-Main Worker environment operation owner. */
 export interface CreateWorkerEnvironmentOperationsInput {
-  /** Core storage and membership authority. */
-  readonly coreDb: CoreDb;
-  readonly readNanoHost?: NanoHostEnvironmentRead;
-  readonly purgeDecisions?: {
-    readonly markPending: (
-      input: Parameters<typeof markWorkerStoragePurgePending>[1]
-    ) => Promise<WorkerStorageBinding>;
-    readonly settle: (
-      input: Parameters<typeof settleWorkerStoragePurge>[1]
-    ) => Promise<WorkerStorageBinding>;
-  };
+  /** Data root owning Core, NanoHost, and Workspace databases. */
+  readonly dataRoot: string;
+  /** Core admission owner used for off-Main authority rechecks. */
+  readonly admission: OperationAdmissionOwner;
   /** Existing host effect adapter. */
   readonly runtimeEffects: WorkerEnvironmentRuntimeEffects;
-  /** Existing Thread owner used for current source-audience proof. */
-  readonly store: FsStore;
-  /** Process-local duplicate-collapse owner shared by public commands. */
-  readonly inflightCommands?: WeakMap<FsStore, Map<string, InflightIdempotentCommand>>;
 }
 
-/** Original-key, source-admitted preview. This is not durable retirement or absence proof. */
-export interface WorkerEnvironmentIdleStopPreview {
-  /** Exact original request, including on replay; a reused key cannot change its target. */
-  readonly request: IdleStopWorkerEnvironmentRequest;
-  /** Original association and writer generation, never a successor selected by storageRef. */
-  readonly binding: WorkerStorageBinding;
-  /** Safely admitted identities for the complete affected resident group. */
-  readonly affectedThreadIds: readonly string[];
-  /** Original retained result, if known; null requires the retirement owner to decide. */
-  readonly result: IdleStopWorkerEnvironmentResponse | null;
-  /** Rechecks current protected-source and affected-work authority, including replay disclosure. */
-  authorizeAffectedWork(): boolean;
-  /** Rechecks the complete original resident/Epoch/writer binding before a new effect. */
-  isCurrent(): boolean;
-}
-
-/** Existing retirement owner seam; B2/B3 must supply native drain and original-key settlement. */
-export interface WorkerEnvironmentIdleStopOwner {
-  /** Reads an original result or previews the exact current target without any mutation. */
-  inspect(
-    context: WorkerEnvironmentOperationContext,
-    request: IdleStopWorkerEnvironmentRequest
-  ): Promise<WorkerEnvironmentIdleStopPreview>;
-  /** Atomically drains only idle work and retires the original target at most once per original key. */
-  retire(input: {
-    readonly context: WorkerEnvironmentOperationContext;
-    readonly request: IdleStopWorkerEnvironmentRequest;
-    readonly preview: WorkerEnvironmentIdleStopPreview;
-    /** Must run at the effect boundary; preview alone grants no authority. */
-    readonly authorize: () => boolean;
-  }): Promise<IdleStopWorkerEnvironmentResponse>;
-}
-
-/** Standalone App command, separate from purge and configuration activation. */
-export type WorkerEnvironmentIdleStopOperation = (
-  context: WorkerEnvironmentOperationContext,
-  request: IdleStopWorkerEnvironmentRequest
-) => Promise<IdleStopWorkerEnvironmentResponse>;
-
-/** Stages Stop admission under the persistent-volume owner without installing a production effect path. */
-export function createWorkerEnvironmentIdleStopOperation(dependencies: {
-  readonly coreDb: CoreDb;
-  readonly retirementOwner: WorkerEnvironmentIdleStopOwner;
-}): WorkerEnvironmentIdleStopOperation {
-  return async (context, request) => {
-    const requireScope = () => {
-      if (
-        !isWorkspaceOperationAuthorized(dependencies.coreDb, context.actor, context.workspaceId, {
-          mutating: true,
-          policyOperation: 'workspace.write',
-        })
-      ) {
-        throw new WorkerEnvironmentOperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          WORKSPACE_ACCESS_DENIED.message
-        );
-      }
-    };
-    requireScope();
-    const preview = await dependencies.retirementOwner.inspect(context, request);
-    const requireAudience = () => {
-      requireScope();
-      if (preview.binding.workspaceId !== context.workspaceId || !preview.authorizeAffectedWork()) {
-        throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
-      }
-    };
-    requireAudience();
-    // The complete group must fit the public result before any retirement, never by truncation.
-    const affected = IdleStopWorkerEnvironmentResponseSchema.shape.affectedThreadIds.safeParse(
-      preview.affectedThreadIds
-    );
-    if (!affected.success) {
-      throw new WorkerEnvironmentOperationError(
-        'unavailable',
-        'The complete affected Worker group cannot be represented safely.'
-      );
-    }
-    if (
-      preview.request.requestId !== request.requestId ||
-      preview.request.storageRef !== request.storageRef ||
-      preview.request.expectedRevision !== request.expectedRevision
-    ) {
-      throw new IdempotencyKeyConflictError();
-    }
-    if (
-      preview.binding.storageRef !== request.storageRef ||
-      preview.binding.revision !== request.expectedRevision
-    ) {
-      throw new WorkerEnvironmentOperationError(
-        'revision_conflict',
-        'Worker environment revision changed.'
-      );
-    }
-    const requireCurrent = () => {
-      requireAudience();
-      if (!preview.isCurrent()) {
-        throw new WorkerEnvironmentOperationError(
-          'revision_conflict',
-          'Worker environment attachment changed.'
-        );
-      }
-    };
-    // Original-key replay never resolves storageRef to its current resident or repeats retirement.
-    let result = preview.result;
-    if (result === null) {
-      requireCurrent();
-      result = await dependencies.retirementOwner.retire({
-        context,
-        request,
-        preview,
-        authorize: () => {
-          try {
-            requireCurrent();
-            return true;
-          } catch {
-            return false;
-          }
-        },
-      });
-    }
-    requireAudience();
-    const response = IdleStopWorkerEnvironmentResponseSchema.parse(result);
-    // Membership is authority-bearing; a fresh preview's ordering is not the original receipt order.
-    const affectedThreads = new Set(affected.data);
-    if (
-      response.requestId !== request.requestId ||
-      response.storageRef !== request.storageRef ||
-      response.expectedRevision !== request.expectedRevision ||
-      new Set(response.affectedThreadIds).size !== affectedThreads.size ||
-      response.affectedThreadIds.some((id) => !affectedThreads.has(id))
-    ) {
-      throw new WorkerEnvironmentOperationError(
-        'unavailable',
-        'Idle-stop result does not match its original request.'
-      );
-    }
-    return response;
-  };
-}
-
-/** Joins purge to the admitted owner: the reservation rechecks Core in its commit, then the outcome settles. */
-export function admittedWorkerStoragePurgeDecisions(
-  coreDb: CoreDb,
-  owner: {
-    readonly reserveStoragePurge: WriteNanoHostStoragePurge;
-    readonly workerStorageBinding: WriteNanoHostStorageTransition;
-  }
-): NonNullable<CreateWorkerEnvironmentOperationsInput['purgeDecisions']> {
-  return {
-    markPending: (input) => markWorkerStoragePurgePending(coreDb, input, owner.reserveStoragePurge),
-    settle: (input) => settleWorkerStoragePurge(coreDb, input, owner.workerStorageBinding),
-  };
-}
-
-/** Creates the shared bounded Worker environment operation owner. */
+/** Creates the shared bounded off-Main Worker environment operation owner. */
 export function createWorkerEnvironmentOperations(
   dependencies: CreateWorkerEnvironmentOperationsInput
 ): WorkerEnvironmentOperations {
-  const inflightCommands =
-    dependencies.inflightCommands ?? new WeakMap<FsStore, Map<string, InflightIdempotentCommand>>();
+  const { dataRoot, admission, runtimeEffects } = dependencies;
   const activePurges = new Set<string>();
-  const readBinding = async (
+
+  async function requireOperationAuthority(
+    context: WorkerEnvironmentOperationContext,
+    mutating: boolean
+  ): Promise<void> {
+    await withWorkerWorkspaceMembership(
+      admission,
+      {
+        ...workspaceAuthority(admission, context.actor),
+        mode: 'workspace',
+        workspaceId: context.workspaceId,
+      },
+      () => {
+        try {
+          requireCurrentDeploymentAdmin(admission, context.actor);
+        } catch (cause) {
+          throw new WorkerEnvironmentOperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message,
+            { cause }
+          );
+        }
+        if (
+          !isWorkspaceOperationAuthorized(admission, context.actor, context.workspaceId, {
+            authentication: 'deployment-admin',
+            mutating,
+            policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
+          })
+        ) {
+          throw new WorkerEnvironmentOperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message
+          );
+        }
+      }
+    );
+  }
+
+  async function visibleThreadsFor(
+    context: WorkerEnvironmentOperationContext,
+    threadIds: readonly string[],
+    turnIds: readonly string[] = []
+  ): Promise<{ readonly visible: ReadonlySet<string>; readonly hasNonterminalTurn: boolean }> {
+    const result = await readWorkerEnvironmentAudienceAndWorkOffMain(dataRoot, {
+      workspaceId: context.workspaceId,
+      caller: context.caller,
+      threadIds,
+      turnIds,
+      signal: context.signal,
+    });
+    return {
+      visible: new Set(result.visibleThreadIds),
+      hasNonterminalTurn: result.hasNonterminalTurn,
+    };
+  }
+
+  function contributorIsAuthorized(
+    context: WorkerEnvironmentOperationContext,
+    visible: ReadonlySet<string>
+  ): (contributor: WorkerStorageContributor) => boolean {
+    return (contributor) =>
+      contributor.workspaceId === context.workspaceId &&
+      contributor.responsibleUserId === context.actor.userId &&
+      visible.has(contributor.threadId);
+  }
+
+  async function readAuthorizedBinding(
     context: WorkerEnvironmentOperationContext,
     storageRef: string,
     mutating: boolean
-  ) => {
-    requireOperationAuthority(dependencies.coreDb, context, mutating);
-    const binding = await requireNanoHostSnapshot(
-      dependencies.coreDb,
-      'nanohost.storage-binding-by-ref',
-      { storageRef },
-      dependencies.readNanoHost
+  ): Promise<WorkerStorageBinding> {
+    await requireOperationAuthority(context, mutating);
+    const binding = await readWorkerStorageBindingOffMain(dataRoot, storageRef);
+    await requireOperationAuthority(context, mutating);
+    if (!binding || binding.workspaceId !== context.workspaceId || binding.state === 'purged') {
+      throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
+    }
+    const { visible } = await visibleThreadsFor(
+      context,
+      binding.contributors.map((contributor) => contributor.threadId)
     );
-    requireOperationAuthority(dependencies.coreDb, context, mutating);
+    if (!binding.contributors.every(contributorIsAuthorized(context, visible))) {
+      throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
+    }
     return binding;
-  };
+  }
+
+  async function hasSurvivingWork(
+    context: WorkerEnvironmentOperationContext,
+    binding: WorkerStorageBinding
+  ): Promise<boolean> {
+    try {
+      const entries = await listWorkspaceSchedulerAdmissionsOffMain(dataRoot, {
+        workspaceId: binding.workspaceId,
+        statuses: ['queued', 'denied', 'admitted'],
+      });
+      const matching = entries.filter(
+        (entry) =>
+          entry.workerStorageChoice?.kind === 'selected' &&
+          entry.workerStorageChoice.storageRef === binding.storageRef
+      );
+      if (matching.length === 0) return false;
+      if (matching.some((entry) => entry.status !== 'admitted')) return true;
+      const { hasNonterminalTurn } = await visibleThreadsFor(
+        context,
+        [],
+        matching.map((entry) => entry.turnId)
+      );
+      return hasNonterminalTurn;
+    } catch (error) {
+      throw purgeDecisionError(error);
+    }
+  }
+
   return {
     async list(context, input) {
-      requireOperationAuthority(dependencies.coreDb, context, false);
-      const candidates = await requireNanoHostSnapshot(
-        dependencies.coreDb,
-        'nanohost.environment-list',
-        [context.workspaceId, context.actor.userId],
-        dependencies.readNanoHost
+      await requireOperationAuthority(context, false);
+      const allBindings = await listWorkerStorageBindingsOffMain(dataRoot, context.workspaceId);
+      await requireOperationAuthority(context, false);
+      const ownCandidates = allBindings.filter((binding) =>
+        binding.contributors.every(
+          (contributor) =>
+            contributor.workspaceId === context.workspaceId &&
+            contributor.responsibleUserId === context.actor.userId
+        )
       );
-      requireOperationAuthority(dependencies.coreDb, context, false);
-      const authorizeContributor = contributorAuthorizer(dependencies.store, context);
-      const items = candidates.filter((binding) =>
-        binding.contributors.every(authorizeContributor)
+      const threadIds = ownCandidates.flatMap((binding) =>
+        binding.contributors.map((contributor) => contributor.threadId)
+      );
+      const { visible } =
+        threadIds.length > 0
+          ? await visibleThreadsFor(context, threadIds)
+          : { visible: new Set<string>() };
+      const items = ownCandidates.filter((binding) =>
+        binding.contributors.every(contributorIsAuthorized(context, visible))
       );
       const start = input.after
         ? items.findIndex((binding) => binding.storageRef === input.after) + 1
@@ -329,40 +268,47 @@ export function createWorkerEnvironmentOperations(
     },
 
     async select(context, input) {
-      requireOperationAuthority(dependencies.coreDb, context, false);
-      requireThread(dependencies.store, context.workspaceId, input.threadId, context.actor.userId);
-      const selected = await requireNanoHostSnapshot(
-        dependencies.coreDb,
-        'nanohost.environment-selection',
-        [
-          {
-            adjudicatedThreadIds: input.adjudicatedThreadIds,
-            expectedRevision: input.expectedRevision,
-            goalId: input.goalId,
-            purpose: input.purpose,
-            responsibleUserId: context.actor.userId,
-            storageRef: input.storageRef,
-            taskId: input.taskId,
-            threadId: input.threadId,
-            workspaceId: context.workspaceId,
-          },
-        ],
-        dependencies.readNanoHost
-      );
-      requireOperationAuthority(dependencies.coreDb, context, false);
-      requireThread(dependencies.store, context.workspaceId, input.threadId, context.actor.userId);
-      if (
-        !selected ||
-        !selected.binding.contributors.every(contributorAuthorizer(dependencies.store, context))
-      )
+      await requireOperationAuthority(context, false);
+      const initialThreads = await visibleThreadsFor(context, [input.threadId]);
+      if (!initialThreads.visible.has(input.threadId)) {
         throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
-      if (selected.binding.layoutDigest !== input.layoutDigest)
+      }
+      const selected = await selectWorkerStorageBindingOffMain(dataRoot, {
+        ...(input.adjudicatedThreadIds !== undefined
+          ? { adjudicatedThreadIds: input.adjudicatedThreadIds }
+          : {}),
+        expectedRevision: input.expectedRevision,
+        goalId: input.goalId,
+        purpose: input.purpose,
+        responsibleUserId: context.actor.userId,
+        storageRef: input.storageRef,
+        taskId: input.taskId,
+        threadId: input.threadId,
+        workspaceId: context.workspaceId,
+      });
+      await requireOperationAuthority(context, false);
+      if (!selected) {
+        throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
+      }
+      const { visible } = await visibleThreadsFor(context, [
+        input.threadId,
+        ...selected.binding.contributors.map((contributor) => contributor.threadId),
+      ]);
+      if (
+        !visible.has(input.threadId) ||
+        !selected.binding.contributors.every(contributorIsAuthorized(context, visible))
+      ) {
+        throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
+      }
+      if (selected.binding.layoutDigest !== input.layoutDigest) {
         throw new WorkerEnvironmentOperationError(
           'invalid_request',
           'Worker environment layout does not match the requested layout.'
         );
-      if (selected.refusal)
+      }
+      if (selected.refusal) {
         throw new WorkerStorageBindingError(selected.refusal.code, selected.refusal.message);
+      }
       return SelectWorkerEnvironmentResponseSchema.parse({
         selected: projectBinding(selected.binding),
       });
@@ -370,15 +316,9 @@ export function createWorkerEnvironmentOperations(
 
     async status(context, input) {
       const storageRef = input.storageRef;
-      // The Host observation yields; current authority and the complete source audience must still hold.
-      const readCurrentBinding = async () =>
-        requireAuthorizedBinding(
-          await readBinding(context, storageRef, false),
-          context.workspaceId,
-          contributorAuthorizer(dependencies.store, context)
-        );
+      const readCurrentBinding = () => readAuthorizedBinding(context, storageRef, false);
       const binding = await readCurrentBinding();
-      const storage = await dependencies.runtimeEffects.inspectStorage({
+      const storage = await runtimeEffects.inspectStorage({
         authorize: async () => {
           try {
             const current = await readCurrentBinding();
@@ -396,11 +336,12 @@ export function createWorkerEnvironmentOperations(
         binding,
         commandRequestId: readRequestId('status', context, binding),
       });
-      if ((await readCurrentBinding()).revision !== binding.revision)
+      if ((await readCurrentBinding()).revision !== binding.revision) {
         throw new WorkerEnvironmentOperationError(
           'revision_conflict',
           'Worker environment changed during inspection.'
         );
+      }
       return GetWorkerEnvironmentStatusResponseSchema.parse({
         environment: projectBinding(binding),
         storage: {
@@ -423,301 +364,255 @@ export function createWorkerEnvironmentOperations(
     },
 
     async purge(context, input) {
-      requireOperationAuthority(dependencies.coreDb, context, true);
-      const response = await runIdempotentCommand({
-        command: 'worker_environment.purge',
-        execute: async (receipt) => {
-          const { storageRef } = input;
-          if (activePurges.has(storageRef))
-            throw new WorkerEnvironmentOperationError(
-              'candidate_conflict',
-              'Another purge decision is active for this Worker environment.'
-            );
-          activePurges.add(storageRef);
-          try {
-            const readCurrent = async () => {
-              try {
-                return requireAuthorizedBinding(
-                  await readBinding(context, storageRef, true),
-                  context.workspaceId,
-                  contributorAuthorizer(dependencies.store, context)
-                );
-              } catch (error) {
-                throw purgeDecisionError(error);
-              }
-            };
-            const binding = await readCurrent();
-            if (binding.revision !== input.expectedRevision) throw purgeRevisionConflict();
-            // A retained or unknown outcome must be representable before any purge I/O.
-            try {
-              projectBinding(binding);
-            } catch (error) {
-              if (!(error instanceof ZodError)) throw error;
-              throw new WorkerEnvironmentOperationError(
-                'unavailable',
-                'The complete Worker environment summary cannot be represented safely.',
-                { cause: error }
-              );
-            }
-            if (!dependencies.purgeDecisions) throw purgeDecisionError();
-            const { markPending, settle } = dependencies.purgeDecisions;
-            const inspectOnly = binding.state === 'purge-pending';
-            let refusal: WorkerEnvironmentOperationError | WorkerStorageBindingError | undefined;
-            const pending = inspectOnly
-              ? binding
-              : await markPending({
-                  authorizePurge: async () => {
-                    if (refusal) return false;
-                    try {
-                      await readCurrent();
-                      return true;
-                    } catch (error) {
-                      if (
-                        !(error instanceof WorkerEnvironmentOperationError) ||
-                        error.code !== 'workspace_access_denied'
-                      )
-                        refusal = purgeDecisionError(error);
-                      return false;
-                    }
-                  },
-                  purgeAuthority: {
-                    actor: context.actor,
-                    workspaceId: context.workspaceId,
-                  },
-                  deleteRequestId: input.requestId,
-                  expectedRevision: binding.revision,
-                  hasSurvivingReferences: () => hasSurvivingWork(dependencies, binding),
-                  storageRef,
-                }).catch((error: unknown) => {
-                  throw refusal ?? purgeWriteError(error);
-                });
-            const authorize = async (): Promise<boolean> => {
-              // A refusal at delivery stays decisive even if authority returns before the reply.
-              if (refusal) return false;
-              try {
-                const current = await readCurrent();
-                if (
-                  current.state !== 'purge-pending' ||
-                  current.revision !== pending.revision ||
-                  current.attachmentGeneration !== pending.attachmentGeneration ||
-                  current.runtimeTargetId !== pending.runtimeTargetId ||
-                  current.deploymentId !== pending.deploymentId ||
-                  current.scopeDigest !== pending.scopeDigest ||
-                  current.layoutDigest !== pending.layoutDigest
-                )
-                  throw purgeRevisionConflict();
-                if (
-                  current.currentSandboxBindingRef !== null ||
-                  current.reservationLaunchId !== null ||
-                  current.currentThreadId !== null ||
-                  current.currentWorkSlotRef !== null ||
-                  hasSurvivingWork(dependencies, current)
-                )
-                  throw new WorkerStorageBindingError(
-                    'purge_blocked',
-                    'Worker storage still has an attachment or surviving reference.'
-                  );
-                return true;
-              } catch (error) {
-                refusal = purgeDecisionError(error);
-                return false;
-              }
-            };
-            if (!(await authorize())) throw refusal;
-            let outcome: 'purged' | 'retained' | 'unknown';
-            try {
-              const effect = {
-                authorize,
-                binding: pending,
-                commandRequestId: input.requestId,
-              };
-              if (inspectOnly) {
-                const inspection = await dependencies.runtimeEffects.inspectStorage(effect);
-                outcome = classifyPendingPurgeInspection(pending, inspection);
-              } else {
-                const result = await dependencies.runtimeEffects.purgeStorage(effect);
-                outcome =
-                  result.storageRef !== storageRef
-                    ? 'unknown'
-                    : result.state === 'purged'
-                      ? 'purged'
-                      : result.state === 'retained'
-                        ? 'retained'
-                        : 'unknown';
-              }
-            } catch {
-              outcome = 'unknown';
-            }
-            if (!(await authorize())) throw refusal;
-            const deleteDeadlineMs = pending.deleteDeadlineAt
-              ? Date.parse(pending.deleteDeadlineAt)
-              : Number.NaN;
-            const v8DeadlineExpired =
-              Number.isFinite(deleteDeadlineMs) && deleteDeadlineMs <= Date.now();
-            let settled: WorkerStorageBinding;
-            let responseOutcome: 'purged' | 'retained' | 'unknown';
-            if (outcome === 'purged' || v8DeadlineExpired) {
-              responseOutcome = outcome === 'purged' ? 'purged' : 'unknown';
-              settled = await settle({
-                expectedRevision: pending.revision,
-                outcome: responseOutcome,
-                storageRef,
-                purgeAuthority: {
-                  actor: context.actor,
-                  workspaceId: context.workspaceId,
-                  expectedBinding: {
-                    revision: pending.revision,
-                    attachmentGeneration: pending.attachmentGeneration,
-                    runtimeTargetId: pending.runtimeTargetId,
-                    deploymentId: pending.deploymentId,
-                    scopeDigest: pending.scopeDigest,
-                    layoutDigest: pending.layoutDigest,
-                  },
-                },
-              }).catch((error: unknown) => {
-                throw refusal ?? purgeWriteError(error);
-              });
-            } else {
-              // V7/V8: without erasure proof or a V8 trigger, Deleting stays unchanged (no write).
-              settled = pending;
-              responseOutcome = outcome;
-            }
-            const response = purgeResponse(input.requestId, settled, responseOutcome);
-            if (dependencies.store.getDataRoot() !== null) {
-              const { responseKind, ...originalReceipt } = receipt;
-              const recordedState =
-                settled.state === 'purged' || settled.state === 'unknown'
-                  ? settled.state
-                  : 'purge-pending';
-              await dependencies.store.publishCommandReceipt({
-                ...originalReceipt,
-                command: 'worker_environment.purge',
-                scope: {
-                  actorId: context.actor.userId,
-                  storageRef,
-                  workspaceId: context.workspaceId,
-                },
-                response: {
-                  kind: 'worker_environment',
-                  id: response.storageRef,
-                  purgeResult: {
-                    outcome: responseOutcome,
-                    state: recordedState,
-                    revision: settled.revision,
-                    updatedAt: settled.updatedAt,
-                  },
-                },
-              });
-            }
-            return response;
-          } finally {
-            activePurges.delete(storageRef);
-          }
-        },
-        inflightCommands,
-        input,
-        replay: async (record) => {
-          if (record.response.kind !== 'worker_environment') {
-            throw new WorkerEnvironmentOperationError(
-              'unavailable',
-              'Worker environment purge receipt is inconsistent.'
-            );
-          }
-          const storageRef = record.response.id;
-          const binding = await readBinding(context, storageRef, true);
-          if (!binding || binding.workspaceId !== context.workspaceId) {
-            throw new WorkerEnvironmentOperationError(
-              'unavailable',
-              'Worker environment purge receipt is incomplete.'
-            );
-          }
-          const recorded = record.response.purgeResult;
-          const effectiveState = recorded ? recorded.state : binding.state;
-          if (
-            effectiveState !== 'purged' &&
-            !binding.contributors.every(contributorAuthorizer(dependencies.store, context))
-          ) {
+      await requireOperationAuthority(context, true);
+      const semanticInput: Readonly<Record<string, unknown>> = { ...input };
+      const replayed = await checkWorkerEnvironmentPurgeReceiptOffMain(dataRoot, {
+        workspaceId: context.workspaceId,
+        caller: context.caller,
+        storageRef: input.storageRef,
+        requestId: input.requestId,
+        semanticInput,
+        signal: context.signal,
+      });
+      if (replayed) {
+        const binding = await readWorkerStorageBindingOffMain(dataRoot, replayed.storageRef);
+        await requireOperationAuthority(context, true);
+        if (!binding || binding.workspaceId !== context.workspaceId) {
+          throw new WorkerEnvironmentOperationError(
+            'unavailable',
+            'Worker environment purge receipt is incomplete.'
+          );
+        }
+        if (binding.state !== 'purged') {
+          const { visible } = await visibleThreadsFor(
+            context,
+            binding.contributors.map((contributor) => contributor.threadId)
+          );
+          if (!binding.contributors.every(contributorIsAuthorized(context, visible))) {
             throw new WorkerEnvironmentOperationError(
               'not_found',
               'Worker environment was not found.'
             );
           }
-          if (recorded) {
-            return purgeResponse(
-              input.requestId,
-              {
-                ...binding,
-                state: recorded.state,
-                revision: recorded.revision,
-                updatedAt: recorded.updatedAt,
-              },
-              recorded.outcome
-            );
+        }
+        const outcome =
+          binding.state === 'purged'
+            ? 'purged'
+            : binding.state === 'unknown'
+              ? 'unknown'
+              : 'retained';
+        return purgeResponse(input.requestId, binding, outcome);
+      }
+
+      const { storageRef } = input;
+      if (activePurges.has(storageRef)) {
+        throw new WorkerEnvironmentOperationError(
+          'candidate_conflict',
+          'Another purge decision is active for this Worker environment.'
+        );
+      }
+      activePurges.add(storageRef);
+      try {
+        const readCurrent = async () => {
+          try {
+            return await readAuthorizedBinding(context, storageRef, true);
+          } catch (error) {
+            throw purgeDecisionError(error);
           }
-          const outcome =
-            binding.state === 'purged'
-              ? 'purged'
-              : binding.state === 'unknown'
-                ? 'unknown'
-                : 'retained';
-          return purgeResponse(input.requestId, binding, outcome);
-        },
-        requestId: input.requestId,
-        responseId: (result) => result.storageRef,
-        responseKind: 'worker_environment',
-        scope: {
-          actorId: context.actor.userId,
-          storageRef: input.storageRef,
-          workspaceId: context.workspaceId,
-        },
-        store: dependencies.store,
-      });
-      requireOperationAuthority(dependencies.coreDb, context, true);
-      if (response.environment !== null) {
-        const current = await readBinding(context, response.storageRef, true);
-        if (
-          !current ||
-          current.workspaceId !== context.workspaceId ||
-          !current.contributors.every(contributorAuthorizer(dependencies.store, context))
-        ) {
+        };
+        const binding = await readCurrent();
+        if (binding.revision !== input.expectedRevision) throw purgeRevisionConflict();
+        try {
+          projectBinding(binding);
+        } catch (error) {
+          if (!(error instanceof ZodError)) throw error;
           throw new WorkerEnvironmentOperationError(
-            'not_found',
-            'Worker environment was not found.'
+            'unavailable',
+            'The complete Worker environment summary cannot be represented safely.',
+            { cause: error }
           );
         }
+
+        const inspectOnly = binding.state === 'purge-pending';
+        let refusal: WorkerEnvironmentOperationError | WorkerStorageBindingError | undefined;
+        let pending: WorkerStorageBinding;
+        if (inspectOnly) {
+          pending = binding;
+        } else {
+          if (
+            binding.state !== 'idle' ||
+            binding.currentSandboxBindingRef !== null ||
+            binding.reservationLaunchId !== null ||
+            binding.currentThreadId !== null ||
+            binding.currentWorkSlotRef !== null ||
+            (await hasSurvivingWork(context, binding))
+          ) {
+            throw new WorkerStorageBindingError(
+              'purge_blocked',
+              'Worker storage still has an attachment or surviving reference.'
+            );
+          }
+          try {
+            pending = await mutateWorkerStorageBindingOffMain(dataRoot, {
+              kind: 'purge-pending',
+              storageRef,
+              expectedRevision: binding.revision,
+              deleteRequestId: input.requestId,
+            });
+          } catch (error) {
+            if (
+              error instanceof WorkerEnvironmentOperationError ||
+              error instanceof WorkerStorageBindingError ||
+              (error instanceof ControlStoreWorkerError &&
+                (error.commit === 'unknown' ||
+                  !['busy', 'owner-recovery-required', 'unavailable'].includes(error.code)))
+            ) {
+              throw error;
+            }
+            throw new WorkerEnvironmentOperationError(
+              'unavailable',
+              'Worker environment purge deciding storage is unavailable.',
+              { cause: error }
+            );
+          }
+        }
+
+        const authorize = async (): Promise<boolean> => {
+          if (refusal) return false;
+          try {
+            const current = await readCurrent();
+            if (
+              current.state !== 'purge-pending' ||
+              current.revision !== pending.revision ||
+              current.attachmentGeneration !== pending.attachmentGeneration ||
+              current.runtimeTargetId !== pending.runtimeTargetId ||
+              current.deploymentId !== pending.deploymentId ||
+              current.scopeDigest !== pending.scopeDigest ||
+              current.layoutDigest !== pending.layoutDigest
+            ) {
+              throw purgeRevisionConflict();
+            }
+            if (
+              current.currentSandboxBindingRef !== null ||
+              current.reservationLaunchId !== null ||
+              current.currentThreadId !== null ||
+              current.currentWorkSlotRef !== null ||
+              (await hasSurvivingWork(context, current))
+            ) {
+              throw new WorkerStorageBindingError(
+                'purge_blocked',
+                'Worker storage still has an attachment or surviving reference.'
+              );
+            }
+            return true;
+          } catch (error) {
+            refusal = purgeDecisionError(error);
+            return false;
+          }
+        };
+
+        if (!(await authorize())) throw refusal;
+        let outcome: 'purged' | 'retained' | 'unknown';
+        try {
+          const effect = {
+            authorize,
+            binding: pending,
+            commandRequestId: input.requestId,
+          };
+          if (inspectOnly) {
+            const inspection = await runtimeEffects.inspectStorage(effect);
+            outcome = classifyPendingPurgeInspection(pending, inspection);
+          } else {
+            const result = await runtimeEffects.purgeStorage(effect);
+            outcome =
+              result.storageRef !== storageRef
+                ? 'unknown'
+                : result.state === 'purged'
+                  ? 'purged'
+                  : result.state === 'retained'
+                    ? 'retained'
+                    : 'unknown';
+          }
+        } catch {
+          outcome = 'unknown';
+        }
+        if (!(await authorize())) throw refusal;
+
+        const deleteDeadlineMs = pending.deleteDeadlineAt
+          ? Date.parse(pending.deleteDeadlineAt)
+          : Number.NaN;
+        const v8DeadlineExpired =
+          Number.isFinite(deleteDeadlineMs) && deleteDeadlineMs <= Date.now();
+        let settled: WorkerStorageBinding;
+        let responseOutcome: 'purged' | 'retained' | 'unknown';
+        if (outcome === 'purged' || v8DeadlineExpired) {
+          responseOutcome = outcome === 'purged' ? 'purged' : 'unknown';
+          try {
+            settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
+              kind: 'purge-settle',
+              storageRef,
+              expectedRevision: pending.revision,
+              outcome: responseOutcome,
+              deleteRequestId: pending.deleteRequestId ?? input.requestId,
+            });
+          } catch (error) {
+            if (
+              error instanceof WorkerEnvironmentOperationError ||
+              error instanceof WorkerStorageBindingError ||
+              (error instanceof ControlStoreWorkerError &&
+                (error.commit === 'unknown' ||
+                  !['busy', 'owner-recovery-required', 'unavailable'].includes(error.code)))
+            ) {
+              throw error;
+            }
+            throw new WorkerEnvironmentOperationError(
+              'unavailable',
+              'Worker environment purge deciding storage is unavailable.',
+              { cause: error }
+            );
+          }
+        } else {
+          settled = pending;
+          responseOutcome = outcome;
+        }
+
+        const response = purgeResponse(input.requestId, settled, responseOutcome);
+        await recordWorkerEnvironmentPurgeReceiptOffMain(dataRoot, {
+          workspaceId: context.workspaceId,
+          caller: context.caller,
+          storageRef,
+          requestId: input.requestId,
+          semanticInput,
+          signal: context.signal,
+        });
+        await requireOperationAuthority(context, true);
+        if (response.environment !== null) {
+          await readAuthorizedBinding(context, response.storageRef, true);
+        }
+        return response;
+      } finally {
+        activePurges.delete(storageRef);
       }
-      return response;
     },
   };
 }
 
-/** Preserves deciding-owner refusals and bounds unreadable decision storage. */
 function purgeDecisionError(
   error?: unknown
 ): WorkerEnvironmentOperationError | WorkerStorageBindingError {
   if (
     error instanceof WorkerEnvironmentOperationError ||
     error instanceof WorkerStorageBindingError
-  )
+  ) {
     return error;
+  }
   return new WorkerEnvironmentOperationError(
     'unavailable',
-    'Worker environment purge deciding storage is unavailable.'
+    'Worker environment purge deciding storage is unavailable.',
+    error instanceof Error ? { cause: error } : undefined
   );
 }
 
-/** Keeps an uncertain writer acknowledgement distinct from a refused storage admission. */
-function purgeWriteError(error: unknown): unknown {
-  if (
-    error instanceof ControlStoreWorkerError &&
-    (error.commit === 'unknown' ||
-      !['busy', 'owner-recovery-required', 'unavailable'].includes(error.code))
-  )
-    return error;
-  return purgeDecisionError(error);
-}
-
-/** Reports when a purge can no longer use its exact observed association revision. */
 function purgeRevisionConflict(): WorkerEnvironmentOperationError {
   return new WorkerEnvironmentOperationError(
     'revision_conflict',
@@ -725,29 +620,6 @@ function purgeRevisionConflict(): WorkerEnvironmentOperationError {
   );
 }
 
-/** Rechecks durable future-work references for the exact purge decision. */
-function hasSurvivingWork(
-  dependencies: CreateWorkerEnvironmentOperationsInput,
-  binding: WorkerStorageBinding
-): boolean {
-  try {
-    const entries = listSchedulerAdmissionEntriesForWorkspace(dependencies.coreDb, {
-      statuses: ['queued', 'denied', 'admitted'],
-      workspaceId: binding.workspaceId,
-    });
-    return entries.some(
-      (entry) =>
-        entry.workerStorageChoice?.kind === 'selected' &&
-        entry.workerStorageChoice.storageRef === binding.storageRef &&
-        (entry.status !== 'admitted' ||
-          !isSealedTurnTerminal(dependencies.store.getTurnById(entry.turnId).status))
-    );
-  } catch (error) {
-    throw purgeDecisionError(error);
-  }
-}
-
-/** Classifies a pending-purge Host inspection into erasure proof (V7), exact retention, or unknown. */
 function classifyPendingPurgeInspection(
   pending: WorkerStorageBinding,
   inspection: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectStorage']>>
@@ -791,7 +663,6 @@ function classifyPendingPurgeInspection(
   return seenTargets.size === expectedTargets.size ? 'retained' : 'unknown';
 }
 
-/** Projects one durable purge settlement into its bounded command response. */
 function purgeResponse(
   requestId: string,
   binding: WorkerStorageBinding,
@@ -805,7 +676,6 @@ function purgeResponse(
   });
 }
 
-/** Converts one private binding into the bounded public summary. */
 function projectBinding(binding: WorkerStorageBinding): WorkerEnvironmentSummary {
   return WorkerEnvironmentSummarySchema.parse({
     attachmentGeneration: binding.attachmentGeneration,
@@ -833,76 +703,6 @@ function projectBinding(binding: WorkerStorageBinding): WorkerEnvironmentSummary
   });
 }
 
-/** Builds the fail-closed current source-audience predicate used by every binding read. */
-function contributorAuthorizer(
-  store: FsStore,
-  context: WorkerEnvironmentOperationContext
-): (contributor: WorkerStorageContributor) => boolean {
-  return (contributor) =>
-    contributor.workspaceId === context.workspaceId &&
-    contributor.responsibleUserId === context.actor.userId &&
-    isThreadIdVisible(store, context.workspaceId, contributor.threadId, context.actor.userId);
-}
-
-/** Reads one binding only after complete current audience admission. */
-function requireAuthorizedBinding(
-  binding: WorkerStorageBinding | null,
-  workspaceId: string,
-  authorizeContributor: (contributor: WorkerStorageContributor) => boolean
-): WorkerStorageBinding {
-  if (
-    !binding ||
-    binding.workspaceId !== workspaceId ||
-    binding.state === 'purged' ||
-    !binding.contributors.every(authorizeContributor)
-  ) {
-    throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
-  }
-  return binding;
-}
-
-/** Requires one currently visible target Thread without disclosing missing, foreign, or private lineage. */
-function requireThread(
-  store: FsStore,
-  workspaceId: string,
-  threadId: string,
-  userId: string
-): void {
-  if (!isThreadIdVisible(store, workspaceId, threadId, userId)) {
-    throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
-  }
-}
-
-/** Rechecks deployment administration and target Workspace policy for one call. */
-function requireOperationAuthority(
-  coreDb: CoreDb,
-  context: WorkerEnvironmentOperationContext,
-  mutating: boolean
-): void {
-  try {
-    requireCurrentDeploymentAdmin(coreDb, context.actor);
-  } catch (cause) {
-    throw new WorkerEnvironmentOperationError(
-      'workspace_access_denied',
-      'Workspace access denied.',
-      { cause }
-    );
-  }
-  if (
-    !isWorkspaceOperationAuthorized(coreDb, context.actor, context.workspaceId, {
-      authentication: 'deployment-admin',
-      mutating,
-      policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
-    })
-  ) {
-    throw new WorkerEnvironmentOperationError(
-      'workspace_access_denied',
-      'Workspace access denied.'
-    );
-  }
-}
-
-/** Derives one deterministic identity for a reissuable read-only host inspection. */
 function readRequestId(
   operation: 'status',
   context: WorkerEnvironmentOperationContext,

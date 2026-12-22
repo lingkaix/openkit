@@ -1,27 +1,219 @@
+import type { Actor } from '../auth/identity.js';
+import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
+import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAutomationOperationImplementations } from '../automation-operations.js';
+import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { AutomationStore } from '../lib/automation-store.js';
+import { workspaceAuthority } from '../operation-admission.js';
+import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
+import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import type { CoreDb } from '../storage/db.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import type { ReadTurnExecutionFacts } from '../turn-operations.js';
+import {
+  createWorkerEnvironmentActivation,
+  createWorkerEnvironmentAffectedStorageDeriver,
+} from '../worker-environments/worker-environment-activation.js';
+import { createWorkerEnvironmentOperationImplementations } from '../worker-environments/worker-environment-operation-implementations.js';
+import {
+  createWorkerEnvironmentOperations,
+  WorkerEnvironmentOperationError,
+} from '../worker-environments/worker-environment-operations.js';
+import { createWorkerEnvironmentPreparation } from '../worker-environments/worker-environment-preparation.js';
 import type { CoreModule, CoreServices } from './core-module.js';
+import type { HostsCoreModule } from './hosts.js';
 
 /** Live Execution objects exported to later owner modules as Execution grows. */
 export interface ExecutionCoreModule extends CoreModule {
   readonly automationStore: AutomationStore;
+  /** Reads Execution-owned Turn facts (`contextPackageDigest` and `preparation`) for `turn.read`. */
+  readonly readTurnFacts: ReadTurnExecutionFacts;
   /** Runs admitted Worker Turns. While it is absent, Turn admission refuses to start one. */
   readonly turnExecution?: TurnExecution | undefined;
 }
 
-/** Execution: Automations, Scheduler queue operations, and Worker execution loops. */
-export function createExecutionModule(services: CoreServices): ExecutionCoreModule {
-  const { dataRoot, runtimeConfig } = services;
+/** Execution: Automations, Scheduler queue operations, Worker environments, and Worker execution loops. */
+export function createExecutionModule(
+  services: CoreServices,
+  hosts: HostsCoreModule
+): ExecutionCoreModule {
+  const { admission, dataRoot, mode, releaseIdentity, runtimeConfig, shutdown } = services;
   const automationStore = new AutomationStore({ dataRoot } as CoreDb);
+
+  const requireCurrentAdministrator = async (actor: Actor): Promise<void> => {
+    await withWorkerWorkspaceMembership(
+      admission,
+      { ...workspaceAuthority(admission, actor), mode: 'all' },
+      () => {
+        requireAdministratorOperation(admission, actor, 'workspace.configure');
+      }
+    );
+  };
+
+  const isUserStillAdministrator = async (userId: string): Promise<boolean> => {
+    try {
+      const authority = await readCoreAuthorityOffMain(dataRoot, {
+        dataRoot,
+        mode: 'none',
+        extraUserIds: [userId],
+        includeAdminTokensForUserIds: [userId],
+      });
+      const user = authority.authority.users[userId];
+      if (!user?.active) return false;
+      if (mode === 'local') return true;
+      const tokens = authority.authority.adminTokensByUserId?.[userId] ?? [];
+      const nowMs = Date.now();
+      return tokens.some(
+        (token) =>
+          token.revokedAt === null &&
+          (token.expiresAt === null || Date.parse(token.expiresAt) > nowMs)
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const resolvePersonalWorkspaceId = async (userId: string): Promise<string> => {
+    const reader = admission.readers.personalWorkspace;
+    if (!reader) {
+      throw new OperationError(
+        'operation_unavailable',
+        'Personal Workspace reader is unavailable.',
+        503
+      );
+    }
+    return reader(userId);
+  };
+
+  const configFilesForUser = (userId: string, actor?: Actor) =>
+    new RuntimeConfigFileService({
+      actor: { kind: 'user', id: actor?.userId ?? userId },
+      dataRoot,
+      workspaceIds: [],
+      userId,
+      runtimeConfigManager: runtimeConfig,
+      readRuntimeConfigStatus: () => runtimeConfig.status(),
+    });
+
+  const workerEnvironmentRuntimeEffects = createWorkerEnvironmentRuntimeEffects(
+    { objectExchange: hosts.objectExchange },
+    releaseIdentity
+  );
+
+  const workerEnvironmentOperations = createWorkerEnvironmentOperations({
+    dataRoot,
+    admission,
+    runtimeEffects: workerEnvironmentRuntimeEffects,
+  });
+
+  const deriveAffectedStorage = createWorkerEnvironmentAffectedStorageDeriver({
+    dataRoot,
+    admission,
+  });
+
+  const workerEnvironmentPreparation = createWorkerEnvironmentPreparation({
+    dataRoot,
+    shutdown,
+    imageObjects: {
+      waitForReady: (signal) => hosts.objectExchange.waitForSessionReady(signal),
+      read: (objectId) => hosts.objectExchange.readImageObjectStatus(objectId),
+      describe(operation, image) {
+        return buildTurnImageObjectInput(
+          operation,
+          image.kind === 'reference'
+            ? { imageReference: image.ref }
+            : {
+                ...image,
+                dockerfile: image.input.content,
+                dockerfileDigest: image.input.digest,
+              }
+        );
+      },
+      async admit({ objectId, operation, spec, dockerfileBody, settlementMeta, authorize }) {
+        if (!(await authorize())) throw new Error('Worker image authorization changed.');
+        await hosts.objectExchange.admitImageObject({
+          objectId,
+          operation,
+          spec,
+          ...(dockerfileBody ? { dockerfileBody } : {}),
+          settlementMeta,
+        });
+      },
+      result({ objectId, targetId }) {
+        return hosts.objectExchange.waitForImageObject({
+          objectId,
+          targetId,
+          requireDurableSettlement: true,
+          observeHostLoss: true,
+          signal: shutdown,
+        });
+      },
+    },
+    requireCurrentAdministrator,
+    isUserStillAdministrator,
+    resolvePersonalWorkspaceId,
+    deriveAffectedStorage,
+    configFilesForUser: (userId) => configFilesForUser(userId),
+    runtimeEffects: workerEnvironmentRuntimeEffects,
+  });
+
+  const workerEnvironmentActivation = createWorkerEnvironmentActivation({
+    dataRoot,
+    admission,
+    runtimeEffects: workerEnvironmentRuntimeEffects,
+    configFilesForActor: (actor) => configFilesForUser(actor.userId, actor),
+    preparation: workerEnvironmentPreparation,
+    requireCurrentAdministrator,
+    reloadRuntimeConfig: () => runtimeConfig.reload({ dryRun: false, mode: 'safe' }),
+  });
+
+  const readTurnFacts: ReadTurnExecutionFacts = async (input, context) => {
+    const [checkpoint, preparation] = await Promise.all([
+      findWorkerCheckpointByTurnOffMain(dataRoot, input.workspaceId, input.turnId).catch(
+        () => null
+      ),
+      workerEnvironmentPreparation
+        .observe(
+          {
+            actor: publicOperationActor(context),
+            caller: context.caller,
+            signal: context.signal,
+          },
+          input
+        )
+        .catch((error: unknown) => {
+          if (error instanceof WorkerEnvironmentOperationError) {
+            const status =
+              error.code === 'workspace_access_denied'
+                ? 403
+                : error.code === 'invalid_request'
+                  ? 400
+                  : error.code === 'unavailable'
+                    ? 503
+                    : error.code === 'not_found'
+                      ? 404
+                      : 409;
+            throw new OperationError(error.code, error.message, status, { cause: error });
+          }
+          throw error;
+        }),
+    ]);
+    return {
+      contextPackageDigest: checkpoint?.contextDigest ?? null,
+      ...(preparation ? { preparation } : {}),
+    };
+  };
 
   return {
     owner: 'Execution',
     automationStore,
+    readTurnFacts,
     operations: {
       ...createAutomationOperationImplementations({
         automationStore,
@@ -30,6 +222,11 @@ export function createExecutionModule(services: CoreServices): ExecutionCoreModu
       ...createSchedulerAdmissionOperationImplementations({
         dataRoot,
         runtimeConfig,
+      }),
+      ...createWorkerEnvironmentOperationImplementations({
+        operations: workerEnvironmentOperations,
+        preparation: workerEnvironmentPreparation,
+        activation: workerEnvironmentActivation,
       }),
     },
     readers: {
@@ -44,6 +241,15 @@ export function createExecutionModule(services: CoreServices): ExecutionCoreModu
           threadId: checkpoint.threadId,
         };
       },
+    },
+    start: () => {
+      void activeWorkspaceTargets(dataRoot, shutdown)
+        .then((targets) =>
+          workerEnvironmentPreparation.resumePendingInWorkspaces(
+            targets.map((target) => target.workspaceId)
+          )
+        )
+        .catch(() => {});
     },
   };
 }

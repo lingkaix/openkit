@@ -19,6 +19,7 @@ import { threadTimelineOperations } from '../runtime/thread-timeline-read.js';
 import { turnCommandOperations } from '../runtime/turn-command-operations.js';
 import { turnObservationOperations } from '../runtime/turn-observations.js';
 import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
+import { workerEnvironmentHistoryStorageOperations } from '../worker-environments/worker-environment-storage-ops.js';
 
 /** Storage operation bundles that History registers in the storage worker. */
 export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
@@ -42,4 +43,5 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   threadTimelineOperations,
   turnCommandOperations,
   turnObservationOperations,
+  workerEnvironmentHistoryStorageOperations,
 ];

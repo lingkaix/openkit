@@ -1,11 +1,20 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { readRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type { HostDesiredObject } from '@openkit/worker-protocol';
+import {
+  canonicalNativeEnvironment,
+  type HostDesiredObject,
+  type NativeEnvironmentRecord,
+  NativeEnvironmentRecordSchema,
+} from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import {
   type WorkerImageSettlement,
   WorkerImageSettlementConflict,
+  type WorkerImageSettlementIdentity,
+  WorkerImageSettlementIdentitySchema,
   WorkerImageSettlementSchema,
 } from '../runtime/execution-step-journal.js';
 import { getCoreStorageClient } from './core-write-entry.js';
@@ -70,6 +79,113 @@ const RecordImageSettlementPayloadSchema = z.strictObject({
   settlement: WorkerImageSettlementSchema,
   nativeEnvironmentJson: z.string().nullable().optional(),
 });
+
+const AdmitImageEnvironmentPayloadSchema = z.strictObject({
+  candidate: WorkerImageSettlementIdentitySchema,
+  environment: NativeEnvironmentRecordSchema,
+});
+
+const ReadImageEnvironmentPayloadSchema = z.strictObject({
+  imageDigest: z
+    .string()
+    .regex(/^sha256:[0-9a-f]{64}$/)
+    .nullable(),
+  inputDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  mode: z.enum(['defaults', 'audience']),
+});
+
+/** Resident Harness environment row returned by `hosts.image-settlement.read-environment`. */
+export interface ResidentImageEnvironmentRow {
+  readonly schemaVersion: unknown;
+  readonly harnessSchemaVersion: unknown;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly participantState: string | null;
+  readonly cleanupState: string;
+  readonly harnessState: string;
+  readonly sandboxState: string | null;
+  readonly targetReady: number | null;
+  readonly physicalEpoch: string | null;
+  readonly originEpoch: string | null;
+  readonly environment: string;
+  readonly applied: number;
+}
+
+/** Result returned by `hosts.image-settlement.read-environment`. */
+export interface ReadWorkerImageEnvironmentResult {
+  readonly defaults: NativeEnvironmentRecord | null;
+  readonly rows: readonly ResidentImageEnvironmentRow[];
+}
+
+function checkedNativeEnvironment(value: unknown): NativeEnvironmentRecord {
+  const parsed = NativeEnvironmentRecordSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+      owner: 'Hosts',
+      check: 'hosts.image-settlement.environment-parse',
+      stage: 'handler',
+    });
+  }
+  const canonical = canonicalNativeEnvironment(parsed.data.values);
+  const actualDigest = `sha256:${createHash('sha256').update(canonical, 'utf8').digest('hex')}`;
+  if (actualDigest !== parsed.data.defaultsDigest) {
+    throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+      owner: 'Hosts',
+      check: 'hosts.image-settlement.environment-digest',
+      stage: 'handler',
+    });
+  }
+  return {
+    imageDigest: parsed.data.imageDigest,
+    defaultsDigest: parsed.data.defaultsDigest,
+    values: JSON.parse(canonical) as Record<string, string>,
+  };
+}
+
+function readAdmittedImageEnvironmentInTx(
+  readTx: StorageReadTx,
+  imageDigest: string
+): NativeEnvironmentRecord | null {
+  const rows = readTx.all<{ readonly schemaVersion: unknown; readonly environment: string }>(
+    `SELECT schema_version AS schemaVersion, native_environment_json AS environment
+     FROM worker_image_settlements
+     WHERE image_digest = ? AND outcome = 'success' AND native_environment_json IS NOT NULL`,
+    imageDigest
+  );
+  if (rows.length === 0) return null;
+  const records = rows.map((row) =>
+    readRetainedV1(row, () => {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(row.environment);
+      } catch (error) {
+        throw new StorageOperationRefusalError(
+          'nanohost_image_settlement_conflict',
+          {
+            owner: 'Hosts',
+            check: 'hosts.image-settlement.environment-json',
+            stage: 'handler',
+          },
+          { cause: error }
+        );
+      }
+      return checkedNativeEnvironment(parsedJson);
+    })
+  );
+  const first = records[0]!;
+  if (
+    records.some(
+      (record) => record.imageDigest !== imageDigest || !isDeepStrictEqual(record, first)
+    )
+  ) {
+    throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+      owner: 'Hosts',
+      check: 'hosts.image-settlement.environment-consistency',
+      stage: 'handler',
+    });
+  }
+  return first;
+}
 
 const EMPTY_DESIRED_FACTS: DesiredObjectFacts = {
   obligations: [],
@@ -878,6 +994,186 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
       return settlement;
     },
   },
+
+  admitImageEnvironment: {
+    kind: 'write',
+    op: 'hosts.image-settlement.admit-environment',
+    families: ['nanohost'],
+    validateInput: (payload: unknown) => {
+      const parsed = AdmitImageEnvironmentPayloadSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.admit-environment',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): NativeEnvironmentRecord =>
+      NativeEnvironmentRecordSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: z.infer<typeof AdmitImageEnvironmentPayloadSchema>) =>
+        input.environment.imageDigest,
+      key: (value: NativeEnvironmentRecord) => value.imageDigest,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: z.infer<typeof AdmitImageEnvironmentPayloadSchema>
+    ): NativeEnvironmentRecord => {
+      const environment = checkedNativeEnvironment(input.environment);
+      const bytes = JSON.stringify(environment);
+      const { candidate } = input;
+      const rows = ctx.readTx.all<{
+        readonly schemaVersion: unknown;
+        readonly requestId: string;
+        readonly nativeEnvironmentJson: string | null;
+      }>(
+        `SELECT schema_version AS schemaVersion, request_id AS requestId,
+                native_environment_json AS nativeEnvironmentJson
+         FROM worker_image_settlements
+         WHERE authored_artifact_id = ?
+           AND authored_artifact_version = ?
+           AND authored_content_digest = ?
+           AND input_digest = ?
+           AND outcome = 'success'
+           AND image_digest = ?
+         LIMIT 2`,
+        candidate.authoredArtifactId,
+        candidate.authoredArtifactVersion,
+        candidate.authoredContentDigest,
+        candidate.inputDigest,
+        environment.imageDigest
+      );
+      if (rows.length !== 1) {
+        throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.admit-environment.match',
+          stage: 'handler',
+        });
+      }
+      const row = readRetainedV1(rows[0]!, () => rows[0]!);
+      if (row.nativeEnvironmentJson !== null) {
+        let existingParsed: unknown;
+        try {
+          existingParsed = JSON.parse(row.nativeEnvironmentJson);
+        } catch (error) {
+          throw new StorageOperationRefusalError(
+            'nanohost_image_settlement_conflict',
+            {
+              owner: 'Hosts',
+              check: 'hosts.image-settlement.admit-environment.existing-json',
+              stage: 'handler',
+            },
+            { cause: error }
+          );
+        }
+        const existing = checkedNativeEnvironment(existingParsed);
+        if (!isDeepStrictEqual(existing, environment)) {
+          throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+            owner: 'Hosts',
+            check: 'hosts.image-settlement.admit-environment.replay',
+            stage: 'handler',
+          });
+        }
+        return existing;
+      }
+      const updated = ctx.tx.run(
+        `UPDATE worker_image_settlements
+         SET native_environment_json = ?
+         WHERE request_id = ? AND native_environment_json IS NULL`,
+        bytes,
+        row.requestId
+      );
+      if (updated.changes !== 1) {
+        throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.admit-environment.update',
+          stage: 'handler',
+        });
+      }
+      const admitted = readAdmittedImageEnvironmentInTx(ctx.readTx, environment.imageDigest);
+      if (!admitted || !isDeepStrictEqual(admitted, environment)) {
+        throw new StorageOperationRefusalError('nanohost_image_settlement_conflict', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.admit-environment.verify',
+          stage: 'handler',
+        });
+      }
+      return admitted;
+    },
+  },
+
+  readImageEnvironment: {
+    kind: 'read',
+    op: 'hosts.image-settlement.read-environment',
+    families: ['nanohost'],
+    validateInput: (payload: unknown) => {
+      const parsed = ReadImageEnvironmentPayloadSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.image-settlement.read-environment',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) => value as ReadWorkerImageEnvironmentResult,
+    handler: (
+      ctx,
+      input: z.infer<typeof ReadImageEnvironmentPayloadSchema>
+    ): ReadWorkerImageEnvironmentResult => {
+      let digest = input.imageDigest;
+      if (!digest) {
+        const matches = ctx.tx.all<{ readonly imageDigest: string }>(
+          `SELECT DISTINCT image_digest AS imageDigest
+           FROM worker_image_settlements
+           WHERE input_digest = ? AND outcome = 'success' AND native_environment_json IS NOT NULL
+           LIMIT 2`,
+          input.inputDigest
+        );
+        if (matches.length === 1) digest = matches[0]!.imageDigest;
+      }
+      const defaults = digest ? readAdmittedImageEnvironmentInTx(ctx.tx, digest) : null;
+      const rows =
+        !defaults || input.mode !== 'audience'
+          ? []
+          : ctx.tx.all<ResidentImageEnvironmentRow>(
+              `SELECT
+                 b.schema_version AS schemaVersion,
+                 h.schema_version AS harnessSchemaVersion,
+                 b.workspace_id AS workspaceId,
+                 b.thread_id AS threadId,
+                 b.participant_state AS participantState,
+                 b.cleanup_state AS cleanupState,
+                 h.lifecycle_state AS harnessState,
+                 s.lifecycle_state AS sandboxState,
+                 t.ready AS targetReady,
+                 t.physical_epoch AS physicalEpoch,
+                 s.origin_physical_epoch AS originEpoch,
+                 b.native_environment_json AS environment,
+                 b.native_environment_applied AS applied
+               FROM harness_residency b
+               JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+               LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
+               LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
+               WHERE b.native_environment_json IS NOT NULL`
+            );
+      return { defaults, rows };
+    },
+  },
 });
 
 /** Sealed operation tokens for Hosts desired objects and prepared-image settlements. */
@@ -1053,4 +1349,53 @@ export async function recordWorkerImageSettlementOffMain(
     }
     throw error;
   }
+}
+
+/** Admits human-confirmed non-secret image defaults on `worker_image_settlements` off-Main. */
+export async function admitWorkerImageEnvironmentOffMain(
+  dataRoot: string,
+  input: {
+    readonly candidate: WorkerImageSettlementIdentity;
+    readonly environment: NativeEnvironmentRecord;
+  },
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<NativeEnvironmentRecord> {
+  try {
+    const { value } = await getCoreStorageClient(dataRoot).write(
+      nanohostTarget(dataRoot),
+      hostsDesiredObjectsStorageOps.admitImageEnvironment,
+      input,
+      options
+    );
+    return value;
+  } catch (error) {
+    if (
+      (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
+      error.code === 'nanohost_image_settlement_conflict'
+    ) {
+      throw new WorkerImageSettlementConflict(
+        `Confirmed image defaults for ${input.environment.imageDigest} conflicted with stored image settlement.`,
+        { cause: error }
+      );
+    }
+    throw error;
+  }
+}
+
+/** Reads admitted image defaults (and optional resident environment rows) off-Main. */
+export async function readWorkerImageEnvironmentOffMain(
+  dataRoot: string,
+  input: {
+    readonly imageDigest: string | null;
+    readonly inputDigest: string;
+    readonly mode: 'defaults' | 'audience';
+  },
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<ReadWorkerImageEnvironmentResult> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.readImageEnvironment,
+    input,
+    options
+  );
 }

@@ -23,7 +23,7 @@ import { mayReadItem, workspaceHistory } from '../runtime/work-history.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadOperations } from '../thread-operations.js';
 import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-routes.js';
-import { createTurnOperations } from '../turn-operations.js';
+import { createTurnOperations, type ReadTurnExecutionFacts } from '../turn-operations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Reads the current Gate authority inside a request admitted by Core. */
@@ -42,7 +42,8 @@ export function authorityOf({
 
 /** History: Threads, Turns, Items, their events, and the requests that wait for a person. */
 export function createHistoryModule(
-  services: CoreServices
+  services: CoreServices,
+  readTurnExecutionFacts?: ReadTurnExecutionFacts
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -88,7 +89,7 @@ export function createHistoryModule(
             policyOperation,
           }) !== null,
       }),
-      ...createTurnOperations(dataRoot),
+      ...createTurnOperations(dataRoot, readTurnExecutionFacts),
       ...createPendingRequestOperationImplementations({
         dataRoot,
         resolveWorkspaceTarget: (workspaceId) => workspaceTarget(dataRoot, workspaceId),

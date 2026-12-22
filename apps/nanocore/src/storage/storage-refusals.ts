@@ -246,6 +246,10 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 404,
     message: 'Worker storage association was not found.',
   },
+  candidate_conflict: {
+    status: 409,
+    message: 'Worker environment candidate conflict.',
+  },
   worker_storage_unauthorized: {
     status: 403,
     message: 'Worker storage operation is not authorized.',

@@ -223,8 +223,6 @@ vault/vault-key-file.ts 2bc7e0c024f49dbd | The Vault key file owner handles caus
 vault/vault-operation-implementations.ts 532bbec445b28206 4909237efd72e5a0 | Credential recovery wraps combined or sanitized evidence. Keep the credential boundary until its owner reviews raw cause retention.
 vault/vault-store-directory.ts c6813efeb50600aa 6c2dede5e9c5d465 4e18cf4b9c3d8b5b | Vault directory validation uses the secure directory error factory.
 worker-environments/worker-environment-operations.ts 19b696ee97d75fcf 19b696ee97d75fcf | Environment purge uses its decision error mapper to preserve refusal semantics.
-worker-environments/worker-environment-preparation.ts 12e8a7edf13bde40 | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.
-worker-environments/worker-environment-preparation.ts 1a7a58f1e86deabb | The preparation owner classifies invalid candidate content via its conflict factory.
 workspace/repository-supply.ts 839ecdd1341aa6a7 | Repository acquisition delegates policy classification to the supply owner.
 `
     .trim()
