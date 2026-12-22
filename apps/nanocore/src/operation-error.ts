@@ -103,15 +103,14 @@ export class TurnStartValidationError extends Error {
 }
 
 /** Error raised when one idempotency key is reused for different command input. */
-export class IdempotencyKeyConflictError extends Error {
-  /** Stable protocol API error code. */
-  public readonly code = 'idempotency_key_conflict';
-  /** HTTP response status. */
-  public readonly status = 409;
-
+export class IdempotencyKeyConflictError extends OperationError {
   /** Creates an idempotency key conflict error. */
   public constructor() {
-    super('The requestId was already used for different command input.');
+    super(
+      'idempotency_key_conflict',
+      'The requestId was already used for different command input.',
+      409
+    );
     this.name = 'IdempotencyKeyConflictError';
   }
 }
