@@ -2127,7 +2127,8 @@ function readCurrentMcpSnapshotRowInTx(
   );
 }
 
-function readMcpToolDefinitionAdmissionInTx(
+/** Reads the definitions that a server gave last, and those that an administrator accepted last. */
+export function readMcpToolDefinitionAdmissionInTx(
   tx: StorageReadTx,
   workspaceId: string,
   catalogEntryId: string
@@ -3240,27 +3241,6 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     }),
   },
 
-  mcpSchemaApprove: {
-    kind: 'write',
-    op: 'gateway.mcp-schema.approve',
-    families: ['workspace'],
-    validateInput: (payload: unknown): z.infer<typeof McpSchemaApproveInputSchema> =>
-      McpSchemaApproveInputSchema.parse(payload),
-    bindSubject: (payload: z.infer<typeof McpSchemaApproveInputSchema>) =>
-      `workspace:${payload.workspaceId}`,
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as { readonly schemaSnapshotId: string },
-    answer: {
-      requested: (_ctx: StorageReadContext, payload: z.infer<typeof McpSchemaApproveInputSchema>) =>
-        payload.schemaSnapshotId,
-      key: (result: { readonly schemaSnapshotId: string }) => result.schemaSnapshotId,
-    },
-    receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof McpSchemaApproveInputSchema>) => ({
-      schemaSnapshotId: approveMcpDefinitionInTx(ctx.tx, payload),
-    }),
-  },
-
   mcpSchemaImport: {
     kind: 'write',
     op: 'gateway.mcp-schema.import',
@@ -3996,20 +3976,6 @@ export async function recordMcpToolSchemaSnapshotOffMain(
   const { value } = await getCoreStorageClient(dataRoot).write(
     target,
     gatewayOps.mcpSchemaRecord,
-    input
-  );
-  return value.schemaSnapshotId;
-}
-
-/** Off-Main wrapper for approving the current observed MCP definition candidate. */
-export async function approveMcpDefinitionOffMain(
-  dataRoot: string,
-  input: z.infer<typeof McpSchemaApproveInputSchema>
-): Promise<string> {
-  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    gatewayOps.mcpSchemaApprove,
     input
   );
   return value.schemaSnapshotId;

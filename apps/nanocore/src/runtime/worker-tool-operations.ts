@@ -17,7 +17,10 @@ import {
   createArtifact,
   parseArtifactInput,
 } from '../artifact-storage-operations.js';
-import { linkCapabilityCallInTx } from '../capability/gateway-storage.js';
+import {
+  linkCapabilityCallInTx,
+  readMcpToolDefinitionAdmissionInTx,
+} from '../capability/gateway-storage.js';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import {
   ANSWERS_NO_RECORD,
@@ -28,17 +31,25 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
-import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import {
+  DECIDABLE_TURN_STATES,
+  type StoredGateRow,
+} from '../storage/lifecycle-bindings-history.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import {
   authorizeWorkspaceCaller,
   mayReadThreadRecord,
   type StorageCaller,
 } from '../storage/storage-caller.js';
-import { createGateInTx, gateCreationEffects } from './gate.js';
+import { createGateInTx, gateCreationEffects, isResponsibleUserCurrent } from './gate.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import { putItems } from './history-items.js';
 import { readItemEntry, readThreadRow, readTurnRow, type TurnRow } from './history-records.js';
+import {
+  DEFINITION_REVIEW,
+  type DefinitionReview,
+  definitionReviewOf,
+} from './tool-definition-review.js';
 
 /*
  * What a running Worker adds to its Thread with a Tool of OpenKit.
@@ -105,7 +116,15 @@ const ApprovalInput = z.strictObject({
   canonicalArgumentsJson: z.string().min(2),
   argumentsDigest: z.string().min(1),
 });
+const ReviewInput = z.strictObject({
+  ...workerTurnShape,
+  requestItemId: z.string().min(1),
+  responsibleUserId: UserIdSchema,
+  serverId: z.string().min(1),
+  catalogDigest: z.string().min(1),
+});
 type Approval = z.output<typeof ApprovalInput>;
+type Review = z.output<typeof ReviewInput>;
 type Submit = z.output<typeof SubmitInput>;
 type Submitted = z.output<typeof SubmittedInput>;
 type Ask = z.output<typeof AskInput>;
@@ -239,6 +258,42 @@ function heldApproval(tx: StorageReadTx, input: Approval): HoldingRequest | null
         gate.responsible_user_id === input.responsibleUserId
     ) ?? null
   );
+}
+
+/** The review that the current definitions of a server need, unless one that can be decided waits. */
+function neededReview(tx: StorageReadTx, input: Review): DefinitionReview | null {
+  const { workspaceId, serverId, catalogDigest } = input;
+  const current = readMcpToolDefinitionAdmissionInTx(tx, workspaceId, serverId);
+  if (!current || current.approvedSchemaDigest === current.contentDigest) return null;
+  const waits = tx
+    .all<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE workspace_id = ? AND state = 'pending' AND server_id IS NULL
+         AND json_extract(governed_intent_json, '$.operation') = ?`,
+      workspaceId,
+      DEFINITION_REVIEW
+    )
+    .some((gate) => {
+      const review = definitionReviewOf(gate);
+      const raisedBy = readTurnRow(tx, ownerOf(input), gate.raising_turn_id);
+      return (
+        review?.catalogEntryId === serverId &&
+        review.catalogDigest === catalogDigest &&
+        review.schemaSnapshotId === current.schemaSnapshotId &&
+        raisedBy !== null &&
+        DECIDABLE_TURN_STATES.has(raisedBy.state) &&
+        isResponsibleUserCurrent(tx, gate)
+      );
+    });
+  return waits
+    ? null
+    : {
+        operation: DEFINITION_REVIEW,
+        catalogEntryId: serverId,
+        catalogDigest,
+        schemaSnapshotId: current.schemaSnapshotId,
+        schemaDigest: current.contentDigest,
+      };
 }
 
 /** Binds the answer of a raising write to the request that the call has once it is written. */
@@ -388,6 +443,49 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
         },
       });
       linkCapabilityCallInTx(ctx.tx, input.callId, { itemId: input.requestItemId });
+    },
+  },
+  /**
+   * Asks an administrator to accept the changed definitions of a server. One request serves the
+   * Workspace, because the decision is about the server and not about one Thread.
+   */
+  requestDefinitionReview: {
+    ...shared,
+    kind: 'write',
+    op: 'history.worker-tool.request-definition-review',
+    lifecycleObjects: ['Gate', 'Turn', 'Item'],
+    effects: (ctx: StorageReadContext, input: Review): LifecycleEffect[] =>
+      neededReview(ctx.tx, input) ? gateCreationEffects({ ...input, blocking: false }) : [],
+    validateInput: (payload: unknown) => parseArtifactInput(ReviewInput, payload),
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' as const },
+    handler: (ctx: StorageWriteContext, input: Review): null => {
+      const { revision } = requireRunningTurn(ctx.tx, input);
+      const review = neededReview(ctx.tx, input);
+      if (!review) return null;
+      const { workspaceId, threadId, serverId } = input;
+      createGateInTx(ctx, {
+        requestId: input.requestId,
+        workspaceId,
+        threadId,
+        raisingTurnId: input.turnId,
+        requestItemId: input.requestItemId,
+        kind: 'approval',
+        // Core asks because of what it read. The Agent did not, so the decision starts no work of it.
+        requesterKind: 'automation',
+        responsibleUserId: input.responsibleUserId,
+        expectedGeneration: ctx.generation ?? refuse('recovery_required', 'workspace-generation'),
+        expectedTurnRevision: revision,
+        blocking: false,
+        approval: {
+          kind: 'permission',
+          title: `Accept the changed Tools of ${serverId}`,
+          description: `The tool server ${serverId} describes its Tools in another way than an administrator accepted. No Agent gets a changed Tool until an administrator accepts exactly these definitions. That permits no use of a Tool.`,
+        },
+        governedIntent: review,
+      });
+      return null;
     },
   },
   /** Records a question for the person. The Worker goes on; the answer comes with a later Turn. */

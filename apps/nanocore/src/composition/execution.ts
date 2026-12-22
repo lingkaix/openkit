@@ -10,6 +10,7 @@ import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import {
   authorizeWorkspace,
+  isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
@@ -35,7 +36,8 @@ import { createExecutionAttentionSource } from '../runtime/execution-attention.j
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
-import { createTeamToolServers } from '../runtime/team-tools.js';
+import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
+import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
 import { admitStartedTurn, recordInputConsumed } from '../runtime/turn-commands.js';
 import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
@@ -751,6 +753,17 @@ export function createExecutionModule(
 
   return {
     owner: 'Execution',
+    commandIntentChecks: {
+      [DEFINITION_REVIEW]: async ({ workspaceId, governedIntent }, actor) => {
+        if (!isCurrentDeploymentAdministrator(admission, actor))
+          throw new OperationError(
+            'forbidden',
+            'Only an administrator can accept the Tools of a server.',
+            403
+          );
+        await requireCurrentDefinitionReview(dataRoot, workspaceId, governedIntent);
+      },
+    },
     automationStore,
     readTurnFacts,
     capturedCall: workerTools.capturedCall,

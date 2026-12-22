@@ -11,7 +11,6 @@ import { readWorkerRawOutput } from '../runtime/worker-raw-output.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
-  approveMcpDefinitionOffMain,
   assertWorkerRawOutputFinalStatusOffMain,
   checkWorkerRawOutputAdmissionOffMain,
   finishCapabilityCallOffMain,
@@ -384,21 +383,6 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
     expect(admissionDrifted.schemaSnapshotId).toBe(driftedSnapshotId);
     expect(admissionDrifted.contentDigest).not.toBe(admissionInitial.contentDigest);
     expect(admissionDrifted.approvedSchemaDigest).toBe(admissionInitial.contentDigest);
-
-    const approvedId = await approveMcpDefinitionOffMain(fixture.dataRoot, {
-      workspaceId: fixture.workspaceId,
-      catalogEntryId: 'docs-mcp',
-      schemaSnapshotId: driftedSnapshotId,
-      schemaDigest: admissionDrifted.contentDigest,
-    });
-    expect(approvedId).toBe(driftedSnapshotId);
-
-    const admissionAfter = (await readMcpToolSchemaSnapshotOffMain(fixture.dataRoot, {
-      kind: 'admission',
-      workspaceId: fixture.workspaceId,
-      catalogEntryId: 'docs-mcp',
-    })) as { approvedSchemaDigest: string | null };
-    expect(admissionAfter.approvedSchemaDigest).toBe(admissionDrifted.contentDigest);
   });
 
   it('tracks Worker raw-output watermarks, budget limits, settlement, and cache lineage off Main', async () => {

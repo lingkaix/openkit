@@ -48,6 +48,7 @@ import type { HistoryWriter } from './history-events.js';
 import { putItem } from './history-items.js';
 import { endTurn, endTurnEffects, isEndedTurn } from './history-turns.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
+import { acceptReviewedDefinition, definitionReviewOf } from './tool-definition-review.js';
 
 type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 
@@ -1931,13 +1932,13 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               });
             }
             assertLinkedRequestItemPresent(readTx, current);
-            const authorized = authorizeGateDecider(
-              readTx,
-              current,
-              input.actorId,
-              input.actorAuthority,
-              { requirePendingValidity: true }
-            );
+            const accepts = input.decision === 'granted' && definitionReviewOf(current) !== null;
+            const authorized =
+              authorizeGateDecider(readTx, current, input.actorId, input.actorAuthority, {
+                requirePendingValidity: true,
+              }) &&
+              // A tool server is the business of an administrator, also when a member asked.
+              (!accepts || input.actorAuthority.isDeploymentAdministrator);
             if (current.state !== 'pending') {
               return {
                 authorized,
@@ -1997,8 +1998,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
             let disposition: StoredGateRow['disposition'] = null;
             let dispositionReason: string | null = null;
             if (input.decision === 'granted') {
-              if (goalIntentOf(current)) {
-                // The Goal is in this database, so its command runs in this same write.
+              if (accepts || goalIntentOf(current)) {
+                // Its subject is in this database, so the command runs in this same write.
                 claim = 'finished';
                 disposition = 'approved-executed';
               } else if (isCommandIntent) {
@@ -2078,6 +2079,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           requestId: input.requestId,
           generation: input.expectedGeneration,
         });
+        if (input.decision === 'granted') acceptReviewedDefinition(ctx.tx, updatedRow);
 
         // Step 4: Ancillary audit event (non-protected table, zero protected permits open).
         const record = rowToGateRecord(updatedRow);

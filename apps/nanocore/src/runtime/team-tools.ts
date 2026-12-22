@@ -1,7 +1,7 @@
 import type { AgentEnvironmentPackage, ResolvedWorkspaceMcpServer } from '@openkit/config-schema';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
-import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText, deriveEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import {
@@ -16,12 +16,15 @@ import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { connectWorker } from './openkit-work-tools.js';
 import { openToolCredentials, type ToolServerOperation } from './team-tool-credentials.js';
+import { readDefinitionReview } from './tool-definition-review.js';
 import {
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
 } from './worker-mcp-gateway.js';
+import { workerToolOperations } from './worker-tool-operations.js';
 import type { ToolDescription, ToolServer, ToolUse } from './worker-tool-server.js';
 
 /*
@@ -70,6 +73,44 @@ export async function readTeamToolSupply(
       pinnedSchemaSnapshotId: server.pinnedSchemaSnapshotId,
     };
   });
+}
+
+/** The definitions that a server gave last in this Workspace, and those that were accepted last. */
+export const readToolDefinitions = async (
+  dataRoot: string,
+  workspaceId: string,
+  serverId: string
+): Promise<McpToolDefinitionAdmission | null> =>
+  (await readMcpToolSchemaSnapshotOffMain(dataRoot, {
+    kind: 'admission',
+    workspaceId,
+    catalogEntryId: serverId,
+  })) as McpToolDefinitionAdmission | null;
+
+/** Refuses a review whose server changed after the request, or whose definitions are not the last. */
+export async function requireCurrentDefinitionReview(
+  dataRoot: string,
+  workspaceId: string,
+  intent: Readonly<Record<string, unknown>> | null
+): Promise<void> {
+  const review = readDefinitionReview(intent);
+  if (!review) throw new OperationError('invalid_request', 'This is no review of Tools.', 400);
+  const { catalogEntryId: serverId, catalogDigest, schemaSnapshotId } = review;
+  const [catalog, definitions] = await Promise.all([
+    readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER),
+    readToolDefinitions(dataRoot, workspaceId, serverId),
+  ]);
+  if (
+    !catalog.servers.some(({ id, enabled }) => id === serverId && enabled) ||
+    resolveWorkspaceMcpServer({ catalog, serverId }).catalogDigest !== catalogDigest ||
+    definitions?.schemaSnapshotId !== schemaSnapshotId ||
+    definitions.approvedSchemaDigest === definitions.contentDigest
+  )
+    throw new OperationError(
+      'approval_preview_unavailable',
+      'The tool server or its Tools changed after this request. The next use of the server asks again.',
+      409
+    );
 }
 
 /** Opens the tool servers of the team for the package of one Worker. */
@@ -228,6 +269,27 @@ export function createTeamToolServers(
         throw error;
       }
       await finishCapabilityCallOffMain(owner, { callId, status: 'succeeded', errorCode: null });
+      await requestReview(callId, use);
+    }
+
+    /** Asks an administrator about changed definitions. Core knows then whether they need it. */
+    async function requestReview(callId: string, use: ToolUse): Promise<void> {
+      const worker = await use.authorize();
+      const { client, target, request } = await connectWorker(dataRoot, worker, use.signal);
+      const requestId = `ap_${callId}`;
+      await client.write(
+        target,
+        workerToolOperations.ops.requestDefinitionReview,
+        {
+          ...request,
+          requestId,
+          requestItemId: deriveEntityId('it', [requestId, 'request']),
+          responsibleUserId: worker.userId,
+          serverId,
+          catalogDigest: supplied.catalogDigest,
+        },
+        { signal: use.signal }
+      );
     }
 
     /** The definitions that this Turn is bound to, or null before its first use of the server. */
@@ -258,10 +320,7 @@ export function createTeamToolServers(
         await observe(use);
         bound = await readBound();
       }
-      const latest = (await readMcpToolSchemaSnapshotOffMain(dataRoot, {
-        ...place,
-        kind: 'admission',
-      })) as McpToolDefinitionAdmission | null;
+      const latest = await readToolDefinitions(dataRoot, workspaceId, serverId);
       if (!bound || !latest) return { schemaSnapshotId: '', tools: [] };
       if (schemaPolicy === 'pinned' && latest.schemaSnapshotId !== bound.schemaSnapshotId)
         throw drifted();
