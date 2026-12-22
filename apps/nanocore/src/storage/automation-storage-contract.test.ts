@@ -38,6 +38,7 @@ import {
   createAutomationTurn,
   createThread,
   createTurn,
+  endTurn,
   recordTurn,
 } from '../runtime/work-history-writes.js';
 import * as schedulerRecords from '../scheduler-records.js';
@@ -363,8 +364,30 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       (await store.occurrence(workspaceId, { queueEntryId: first.queueEntryId }))?.outcome
     ).toEqual(acceptedFirst?.outcome);
 
-    // 8. External event occurrence matches the accepted poll slot, rejects mismatched poll Turn/queue key, and deduplicates idempotently.
+    // 8. External event occurrence requires an admitted running poll slot, rejects mismatched poll Turn/queue key, and deduplicates idempotently.
     const eventThreadId = allocateEntityId('th');
+    await expect(
+      store.event(workspaceId, {
+        scheduleId: created.id,
+        eventKey: 'pr-before-running',
+        sourceTurnId: first.turnId,
+        queueEntryId: pollQueueEntry.queueEntryId,
+        threadId: eventThreadId,
+        prompt: 'Too early before poll Turn is running and admitted.',
+      })
+    ).rejects.toBeInstanceOf(AutomationMutationError);
+    await recordTurn(historyScope, first.turnId, { start: true });
+    await shutdownAllCoreStorageClients();
+    const coreAdmitFirst = new Database(coreDbPath(dataRoot));
+    try {
+      coreAdmitFirst
+        .prepare(
+          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+        )
+        .run(pollQueueEntry.queueEntryId);
+    } finally {
+      coreAdmitFirst.close();
+    }
     await expect(
       store.event(workspaceId, {
         scheduleId: created.id,
@@ -925,6 +948,21 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       await store.occurrence(workspaceId, { scheduleId: schedA.id, eventKey: 'ev-user-attempt' })
     ).toBeNull();
 
+    await recordTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), slot!.turnId, {
+      start: true,
+    });
+    await shutdownAllCoreStorageClients();
+    const coreAdmitSlot = new Database(coreDbPath(dataRoot));
+    try {
+      coreAdmitSlot
+        .prepare(
+          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+        )
+        .run(slot!.queueEntryId);
+    } finally {
+      coreAdmitSlot.close();
+    }
+
     const validEvent = await store.event(workspaceId, {
       scheduleId: schedA.id,
       eventKey: 'ev-core-1',
@@ -935,7 +973,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     });
     expect(validEvent.source.kind).toBe('event');
     await expect(
-      client.write(target, automationStorageOps.event, {
+      getCoreStorageClient(dataRoot).write(target, automationStorageOps.event, {
         workspaceId,
         caller: callerA,
         generation: 1,
@@ -1215,9 +1253,21 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       'admission_failed'
     );
 
-    // Separate case: Remove A BEFORE scan -> due slot at 01:10 is NOT promoted to runnable work, and event refuses!
+    // Separate case: Remove A BEFORE scan -> due slot at 01:10 is NOT promoted to runnable work, and event from running poll refuses!
     const afterRemoveCandidates = await store.collectScanCandidates('2026-12-22T01:10:30.000Z');
     expect(afterRemoveCandidates).toEqual([]);
+    await recordTurn(historyScope, slot1!.turnId, { start: true });
+    await shutdownAllCoreStorageClients();
+    const coreAdmitSlot1 = new Database(coreDbPath(dataRoot));
+    try {
+      coreAdmitSlot1
+        .prepare(
+          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+        )
+        .run(slot1!.queueEntryId);
+    } finally {
+      coreAdmitSlot1.close();
+    }
     await expect(
       store.event(workspaceId, {
         scheduleId: sched.id,
@@ -1283,7 +1333,12 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         shutdown: {} as unknown as CoreServices['shutdown'],
         invoke: async () => undefined,
       } as unknown as CoreServices,
-      { objectExchange: {} as never } as never
+      { objectExchange: {} as never } as never,
+      {
+        dispatcher: {} as never,
+        providerCredentialConfigured: () => false,
+        providerSubscriptionAccountManager: {} as never,
+      } as never
     );
     const ops = executionModule.operations!;
     let mainPrepares = 0;
@@ -2133,6 +2188,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         modelId: null,
         captureCoverage: { scope: 'server' as const, value: 'on' as const },
       }),
+      verifyPollWorker: (entry: { readonly turnId: string }, source: { readonly turnId: string }) =>
+        entry.turnId === source.turnId,
     };
 
     const pollPub = await publishAutomationOccurrence(deps, pollSlot!);
@@ -2222,5 +2279,479 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         prompt: 'Changed prompt for PR #101',
       })
     ).rejects.toMatchObject({ code: 'automation_conflict', status: 409 });
+  });
+
+  it('review2-n3-0cf0f2dc2 A1: unproved selection refusal holds an idle slot open across restart without committing refusal', async () => {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, threadId, coreDb, memberAuth } = fixture;
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T06:00:00.000Z');
+
+    const schedule = await store.createAutomation(memberAuth, {
+      workspaceId,
+      name: 'Idle selection hold check',
+      threadId,
+      intervalSeconds: 300,
+      prompt: 'Check idle slot selection hold.',
+    });
+    await store.updateAutomation(memberAuth, workspaceId, schedule.id, {
+      expectedRevision: 1,
+      status: 'active',
+      scheduledAt: '2026-12-22T06:00:00.000Z',
+    });
+    const [idleSlot] = await store.collectScanCandidates('2026-12-22T06:00:10.000Z');
+    expect(idleSlot).toBeDefined();
+
+    // Direct recordRefusal rejects an unsupported caller-only check option and refuses unproved pre-enqueue.
+    await expect(
+      store.recordRefusal(idleSlot!, { check: 'selection_unavailable' as never })
+    ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
+    await expect(store.recordRefusal(idleSlot!, { check: 'pre_enqueue' })).rejects.toBeInstanceOf(
+      AutomationMutationError
+    );
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: idleSlot!.queueEntryId }))?.outcome
+    ).toBeNull();
+
+    // Publisher receiving selection_unavailable returns held, leaves outcome null, and stays scannable across restart.
+    const pub = await publishAutomationOccurrence(
+      {
+        schedules: store,
+        resolveSelection: () => ({ kind: 'refused', reason: 'selection_unavailable' }),
+      },
+      idleSlot!
+    );
+    expect(pub.status).toBe('held');
+    expect(
+      (await store.occurrence(workspaceId, { queueEntryId: idleSlot!.queueEntryId }))?.outcome
+    ).toBeNull();
+
+    await shutdownAllCoreStorageClients();
+    const reopenedStore = new AutomationStore(coreDb, () => '2026-12-22T06:01:00.000Z');
+    const afterRestart = await reopenedStore.collectScanCandidates('2026-12-22T06:01:00.000Z');
+    expect(afterRestart.map((o) => o.id)).toContain(idleSlot!.id);
+    expect(
+      await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+        queueEntryId: idleSlot!.queueEntryId,
+        turnId: idleSlot!.turnId,
+      })
+    ).toEqual({ kind: 'none' });
+  });
+
+  it('review2-n3-0cf0f2dc2 A2 & B1: ended poll refuses unqueued events across restart and later polls, preserves queued work, and reports one concurrent winner', async () => {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, threadId, coreDb, memberAuth } = fixture;
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T07:00:00.000Z');
+    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+
+    const schedule = await store.createAutomation(memberAuth, {
+      workspaceId,
+      name: 'External poll lifecycle check',
+      threadId,
+      intervalSeconds: 300,
+      prompt: 'Poll upstream items.',
+    });
+    await store.updateAutomation(memberAuth, workspaceId, schedule.id, {
+      expectedRevision: 1,
+      status: 'active',
+      scheduledAt: '2026-12-22T07:00:00.000Z',
+    });
+    const [poll1] = await store.collectScanCandidates('2026-12-22T07:00:10.000Z');
+    expect(poll1).toBeDefined();
+
+    const readySelection = () => ({
+      kind: 'ready' as const,
+      agentId: 'agent-default',
+      profileRef: null,
+      modelId: null,
+      captureCoverage: { scope: 'server' as const, value: 'on' as const },
+    });
+    const deps = {
+      schedules: store,
+      now: () => '2026-12-22T07:00:15.000Z',
+      resolveSelection: readySelection,
+      verifyPollWorker: (entry: { readonly turnId: string }, source: { readonly turnId: string }) =>
+        entry.turnId === source.turnId,
+    };
+
+    const admitPollSlot = async (slot: NonNullable<typeof poll1>) => {
+      const pub = await publishAutomationOccurrence(deps, slot);
+      expect(pub.status).toBe('accepted');
+      await recordTurn(historyScope, slot.turnId, { start: true });
+      await shutdownAllCoreStorageClients();
+      const db = new Database(coreDbPath(dataRoot));
+      try {
+        db.prepare(
+          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
+        ).run(slot.queueEntryId);
+      } finally {
+        db.close();
+      }
+      return {
+        workspaceId,
+        threadId,
+        turnId: slot.turnId,
+        launchId: allocateEntityId('launch'),
+        packageSnapshotId: `pkg_${slot.turnId}`,
+        triggerActor: slot.snapshot.actor,
+      };
+    };
+
+    const poll1Source = await admitPollSlot(poll1!);
+
+    // B1: Two simultaneous submissions with the same live source, key, and prompt share one child Turn,
+    // with exactly one duplicate=false (original) and one duplicate=true (concurrent duplicate).
+    const [concA, concB] = await Promise.all([
+      submitExternalPollEvent(deps, {
+        source: poll1Source,
+        eventKey: 'github:pr-concurrent',
+        prompt: 'Concurrent PR work',
+      }),
+      submitExternalPollEvent(deps, {
+        source: poll1Source,
+        eventKey: 'github:pr-concurrent',
+        prompt: 'Concurrent PR work',
+      }),
+    ]);
+    expect(concA.status).toBe('accepted');
+    expect(concB.status).toBe('accepted');
+    if (concA.status !== 'accepted' || concB.status !== 'accepted') {
+      throw new Error('Expected both concurrent event calls to settle accepted.');
+    }
+    expect(concA.occurrence.id).toBe(concB.occurrence.id);
+    expect(concA.occurrence.snapshot.threadId).toBe(concB.occurrence.snapshot.threadId);
+    expect(concA.turn.id).toBe(concB.turn.id);
+    expect([concA.duplicate, concB.duplicate].sort()).toEqual([false, true]);
+
+    // A2a: Save an event while Poll 1 is running, stop before child Thread or reservation.
+    const unqueuedForScan = await store.event(workspaceId, {
+      scheduleId: schedule.id,
+      eventKey: 'github:pr-unqueued-scan',
+      sourceTurnId: poll1!.turnId,
+      queueEntryId: poll1!.queueEntryId,
+      threadId: allocateEntityId('th'),
+      prompt: 'Unqueued event for restart scan',
+    });
+    // A2b: Save a second event while Poll 1 is running for recovery through a later Poll 2.
+    const unqueuedForLaterPoll = await store.event(workspaceId, {
+      scheduleId: schedule.id,
+      eventKey: 'github:pr-unqueued-later-poll',
+      sourceTurnId: poll1!.turnId,
+      queueEntryId: poll1!.queueEntryId,
+      threadId: allocateEntityId('th'),
+      prompt: 'Unqueued event recovered by poll 2',
+    });
+    // A2c: Save a third event AND enqueue its scheduler reservation while Poll 1 is running (already queued!).
+    const queuedChildThreadId = allocateEntityId('th');
+    const alreadyQueuedEvent = await store.event(workspaceId, {
+      scheduleId: schedule.id,
+      eventKey: 'github:pr-already-queued',
+      sourceTurnId: poll1!.turnId,
+      queueEntryId: poll1!.queueEntryId,
+      threadId: queuedChildThreadId,
+      prompt: 'Already queued child work',
+    });
+    await createThread(historyScope, {
+      id: queuedChildThreadId,
+      owner: { kind: 'workspace', workspaceId },
+      parentThreadId: threadId,
+      name: null,
+      preview: 'Already queued child work',
+      status: 'active',
+      entryPath: 'conversation',
+      threadSource: 'worker',
+      visibility: 'workspace',
+      createdAt: '2026-12-22T07:00:20.000Z',
+      updatedAt: '2026-12-22T07:00:20.000Z',
+    });
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      {
+        queueEntryId: alreadyQueuedEvent.queueEntryId,
+        backendId: 'nanohost',
+        requestId: alreadyQueuedEvent.requestId,
+        workspaceId,
+        threadId: queuedChildThreadId,
+        turnId: alreadyQueuedEvent.turnId,
+        inputRef: {
+          owner: { kind: 'workspace', workspaceId },
+          inputId: deriveEntityId('it', ['task-user', alreadyQueuedEvent.turnId]),
+          digest: alreadyQueuedEvent.inputDigest,
+        },
+        workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
+        requestedAgentId: 'agent-default',
+        profileRef: null,
+        modelId: null,
+        triggerActor: alreadyQueuedEvent.snapshot.actor,
+        now: () => '2026-12-22T07:00:21.000Z',
+      },
+      CORE_CALLER
+    );
+
+    // End Poll 1 as completed, then restart the storage worker.
+    await endTurn(historyScope, poll1!.turnId, { outcome: 'completed' });
+    await shutdownAllCoreStorageClients();
+    const reopenedStore = new AutomationStore(coreDb, () => '2026-12-22T07:01:00.000Z');
+    const reopenedDeps = { ...deps, schedules: reopenedStore };
+
+    // A2 insertion guard: recording a new event against completed Poll 1 refuses automation_conflict.
+    await expect(
+      reopenedStore.event(workspaceId, {
+        scheduleId: schedule.id,
+        eventKey: 'github:pr-after-complete',
+        sourceTurnId: poll1!.turnId,
+        queueEntryId: poll1!.queueEntryId,
+        threadId: allocateEntityId('th'),
+        prompt: 'Too late after poll 1 completed',
+      })
+    ).rejects.toBeInstanceOf(AutomationMutationError);
+
+    // Start Poll 2 (live admitted running) BEFORE scanning so we can test later-poll recovery on unqueuedForLaterPoll first!
+    const poll2Candidates = await reopenedStore.collectScanCandidates('2026-12-22T07:05:10.000Z');
+    const poll2 = poll2Candidates.find(
+      (c) => c.source.kind === 'slot' && c.scheduleId === schedule.id
+    );
+    expect(poll2).toBeDefined();
+    const poll2Source = await admitPollSlot(poll2!);
+
+    // A2 recovery through later Poll 2: submitting the same eventKey recorded by ended Poll 1 refuses
+    // without creating a child Thread, reservation, or Turn.
+    const laterPollRecovery = await submitExternalPollEvent(reopenedDeps, {
+      source: poll2Source,
+      eventKey: 'github:pr-unqueued-later-poll',
+      prompt: 'Unqueued event recovered by poll 2',
+    });
+    expect(laterPollRecovery.duplicate).toBe(true);
+    expect(laterPollRecovery.status).toBe('refused');
+    expect(laterPollRecovery.occurrence.outcome?.kind).toBe('refused');
+    if (laterPollRecovery.occurrence.outcome?.kind === 'refused') {
+      expect(laterPollRecovery.occurrence.outcome.reason).toBe('admission_failed');
+    }
+    await expect(getThread(historyScope, unqueuedForLaterPoll.snapshot.threadId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+    await expect(getTurnMetadata(historyScope, unqueuedForLaterPoll.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+
+    // A2 scan recovery after restart: unqueuedForScan settles refused without child Thread/Turn,
+    // while alreadyQueuedEvent (reserved while Poll 1 was live) finishes publishing as accepted!
+    const scanResults = await runAutomationScanOnce({
+      schedules: reopenedStore,
+      now: () => '2026-12-22T07:05:20.000Z',
+      resolveSelection: readySelection,
+    });
+    const scanRefused = scanResults.find((r) => r.occurrence.id === unqueuedForScan.id);
+    expect(scanRefused?.status).toBe('refused');
+    expect(scanRefused?.occurrence.outcome?.kind).toBe('refused');
+    if (scanRefused?.occurrence.outcome?.kind === 'refused') {
+      expect(scanRefused.occurrence.outcome.reason).toBe('admission_failed');
+    }
+    await expect(getThread(historyScope, unqueuedForScan.snapshot.threadId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+    await expect(getTurnMetadata(historyScope, unqueuedForScan.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+    expect(
+      await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+        queueEntryId: unqueuedForScan.queueEntryId,
+        turnId: unqueuedForScan.turnId,
+      })
+    ).toEqual({ kind: 'none' });
+
+    const scanPreserved = scanResults.find((r) => r.occurrence.id === alreadyQueuedEvent.id);
+    expect(scanPreserved?.status).toBe('accepted');
+    expect(scanPreserved?.occurrence.outcome?.kind).toBe('accepted');
+    const preservedTurn = await getTurnMetadata(historyScope, alreadyQueuedEvent.turnId);
+    expect(preservedTurn.id).toBe(alreadyQueuedEvent.turnId);
+
+    // Next scan omits both settled events and leaves already-accepted concurrent child untouched.
+    const nextScan = await reopenedStore.collectScanCandidates('2026-12-22T07:05:30.000Z');
+    expect(nextScan.map((o) => o.id)).not.toContain(unqueuedForScan.id);
+    expect(nextScan.map((o) => o.id)).not.toContain(unqueuedForLaterPoll.id);
+    expect(nextScan.map((o) => o.id)).not.toContain(alreadyQueuedEvent.id);
+    expect((await getTurnMetadata(historyScope, concA.turn.id)).id).toBe(concA.turn.id);
+
+    // B3: Omitting verifyPollWorker refuses 403, and a poll caller that loses occupancy mid-call
+    // is refused 403 after waits on BOTH the publish path and the duplicate-read path.
+    await expect(
+      submitExternalPollEvent(
+        {
+          schedules: reopenedStore,
+          now: () => '2026-12-22T07:05:35.000Z',
+          resolveSelection: readySelection,
+        } as never,
+        {
+          source: poll2Source,
+          eventKey: 'github:pr-no-verifier',
+          prompt: 'Must refuse without occupancy verifier',
+        }
+      )
+    ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+
+    let publishVerifyCount = 0;
+    await expect(
+      submitExternalPollEvent(
+        {
+          ...reopenedDeps,
+          verifyPollWorker: () => {
+            publishVerifyCount += 1;
+            return publishVerifyCount === 1;
+          },
+        },
+        {
+          source: poll2Source,
+          eventKey: 'github:pr-caller-stops-on-publish',
+          prompt: 'Caller stops during publication',
+        }
+      )
+    ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+    expect(publishVerifyCount).toBe(2);
+
+    let duplicateVerifyCount = 0;
+    await expect(
+      submitExternalPollEvent(
+        {
+          ...reopenedDeps,
+          verifyPollWorker: () => {
+            duplicateVerifyCount += 1;
+            return duplicateVerifyCount === 1;
+          },
+        },
+        {
+          source: poll2Source,
+          eventKey: 'github:pr-concurrent',
+          prompt: 'Concurrent PR work',
+        }
+      )
+    ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+    expect(duplicateVerifyCount).toBe(2);
+  });
+
+  it('review2-n3-0cf0f2dc2 B2: History createAutomationTurn refuses mismatched model, requestId, and canonical inputId without leaving a Turn', async () => {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, threadId, coreDb, memberAuth } = fixture;
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T08:00:00.000Z');
+    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+
+    const makeSlot = async (label: string, minuteOffset: number) => {
+      const sched = await store.createAutomation(memberAuth, {
+        workspaceId,
+        name: label,
+        threadId,
+        intervalSeconds: 300,
+        prompt: `Prompt for ${label}.`,
+      });
+      await store.updateAutomation(memberAuth, workspaceId, sched.id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: `2026-12-22T08:${String(minuteOffset).padStart(2, '0')}:00.000Z`,
+      });
+      const candidates = await store.collectScanCandidates(
+        `2026-12-22T08:${String(minuteOffset + 1).padStart(2, '0')}:00.000Z`
+      );
+      const occ = candidates.find((c) => c.scheduleId === sched.id);
+      expect(occ).toBeDefined();
+      return occ!;
+    };
+
+    const baseEnqueue = (occ: Awaited<ReturnType<typeof makeSlot>>) => ({
+      queueEntryId: occ.queueEntryId,
+      backendId: 'nanohost',
+      requestId: occ.requestId,
+      workspaceId,
+      threadId,
+      turnId: occ.turnId,
+      inputRef: {
+        owner: { kind: 'workspace' as const, workspaceId },
+        inputId: deriveEntityId('it', ['task-user', occ.turnId]),
+        digest: occ.inputDigest,
+      },
+      workerStorageChoice: { kind: 'fresh' as const, goalId: null, taskId: null },
+      requestedAgentId: 'agent-default',
+      profileRef: null,
+      modelId: null,
+      triggerActor: occ.snapshot.actor,
+      now: () => '2026-12-22T08:05:00.000Z',
+    });
+
+    // 1. Schedule omitted modelId, enqueue specifies a concrete model -> conflict and no Turn.
+    const occModel = await makeSlot('B2 model mismatch', 0);
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      { ...baseEnqueue(occModel), modelId: 'gpt-override' },
+      CORE_CALLER
+    );
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: occModel.queueEntryId,
+        generation: occModel.generation,
+        turnId: occModel.turnId,
+        threadId: occModel.snapshot.threadId,
+        triggerActor: occModel.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: occModel.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(getTurnMetadata(historyScope, occModel.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+
+    // 2. Enqueue uses a different requestId -> conflict and no Turn.
+    const occReqId = await makeSlot('B2 requestId mismatch', 10);
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      { ...baseEnqueue(occReqId), requestId: '00000000-0000-7000-8000-000000009999' },
+      CORE_CALLER
+    );
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: occReqId.queueEntryId,
+        generation: occReqId.generation,
+        turnId: occReqId.turnId,
+        threadId: occReqId.snapshot.threadId,
+        triggerActor: occReqId.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: occReqId.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(getTurnMetadata(historyScope, occReqId.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
+
+    // 3. Enqueue uses a different canonical inputId -> conflict and no Turn.
+    const occInputId = await makeSlot('B2 inputId mismatch', 20);
+    const badInputEnqueue = baseEnqueue(occInputId);
+    await enqueueSchedulerAdmissionOffMain(
+      dataRoot,
+      {
+        ...badInputEnqueue,
+        inputRef: { ...badInputEnqueue.inputRef, inputId: 'it_wrong_canonical_input' },
+      },
+      CORE_CALLER
+    );
+    await expect(
+      createAutomationTurn(historyScope, {
+        captureCoverage: { scope: 'server', value: 'on' },
+        queueEntryId: occInputId.queueEntryId,
+        generation: occInputId.generation,
+        turnId: occInputId.turnId,
+        threadId: occInputId.snapshot.threadId,
+        triggerActor: occInputId.snapshot.actor,
+        agentId: 'agent-default',
+        agentProfileId: null,
+        requestId: occInputId.requestId,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    await expect(getTurnMetadata(historyScope, occInputId.turnId)).rejects.toThrow(
+      StoreRecordNotFoundError
+    );
   });
 });

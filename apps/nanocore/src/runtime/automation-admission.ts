@@ -5,10 +5,16 @@ import {
   deriveEntityId,
   type ReasoningEffort,
 } from '@openkit/protocol';
-import { AutomationRecordNotFoundError, type AutomationStore } from '../lib/automation-store.js';
+import {
+  AutomationMutationError,
+  AutomationRecordNotFoundError,
+  type AutomationStore,
+} from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { CoreSchedulerQueueEntry, SchedulerExecutionLineage } from '../scheduler-records.js';
+import { automationStorageOps } from '../storage/automation-storage-ops.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   decideOccurrenceAdmission,
   type OccurrenceAdmissionDecision,
@@ -23,6 +29,7 @@ import {
   findSchedulerAdmissionForTurnOffMain,
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnMetadata } from './history-records.js';
 import { getThread, getTurnMetadata, workspaceHistory } from './work-history.js';
 import {
@@ -64,6 +71,11 @@ export interface AutomationAdmissionDependencies {
     entry: CoreSchedulerQueueEntry,
     source: ExternalPollSourceContext
   ) => boolean | Promise<boolean>;
+}
+
+/** Dependencies for `submitExternalPollEvent`, requiring the Worker owner's live occupancy check. */
+export interface ExternalPollAdmissionDependencies extends AutomationAdmissionDependencies {
+  readonly verifyPollWorker: NonNullable<AutomationAdmissionDependencies['verifyPollWorker']>;
 }
 
 /** Authenticated lineage of a live scheduled poll submitting an external event. */
@@ -199,10 +211,26 @@ async function ensureEventChildThread(
   }
 }
 
+async function isResponsibleMemberActiveOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  userId: string
+): Promise<boolean | null> {
+  try {
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+    return await getCoreStorageClient(dataRoot).read(target, automationStorageOps.isActiveMember, {
+      workspaceId,
+      caller: CORE_CALLER,
+      userId,
+    });
+  } catch {
+    return null;
+  }
+}
+
 async function publishOccurrenceSerialized(
   deps: AutomationAdmissionDependencies,
-  initial: RecurringOccurrence,
-  eventParentThreadId?: string
+  initial: RecurringOccurrence
 ): Promise<AutomationPublicationResult> {
   const { schedules } = deps;
   const dataRoot = schedules.coreDb.dataRoot;
@@ -272,58 +300,121 @@ async function publishOccurrenceSerialized(
     return { status: 'held', occurrence, decision };
   }
 
+  // For unqueued event occurrences, derive the parent strictly from the stored original poll and
+  // verify that original poll is still admitted and running before first submission.
+  if (decision.state === 'eligible' && occurrence.source.kind === 'event') {
+    const sourceStatus = await inspectOriginalLivePollSource(schedules, occurrence);
+    if (sourceStatus.kind === 'ended') {
+      try {
+        const settled = await schedules.recordRefusal(occurrence, { check: 'pre_enqueue' });
+        return { status: 'refused', occurrence: settled };
+      } catch (error) {
+        if (!(error instanceof AutomationMutationError)) throw error;
+        const rechecked = await inspectStoredOccurrence(
+          schedules,
+          occurrence.workspaceId,
+          occurrence.queueEntryId
+        );
+        if (rechecked.occurrence && rechecked.decision) {
+          if (rechecked.decision.kind === 'accepted' && rechecked.turn) {
+            return { status: 'accepted', occurrence: rechecked.occurrence, turn: rechecked.turn };
+          }
+          if (rechecked.decision.kind === 'refused' && rechecked.occurrence.outcome !== null) {
+            return { status: 'refused', occurrence: rechecked.occurrence };
+          }
+          return { status: 'held', occurrence: rechecked.occurrence, decision: rechecked.decision };
+        }
+        return { status: 'held', occurrence, decision };
+      }
+    }
+    if (sourceStatus.kind === 'hold') {
+      return {
+        status: 'held',
+        occurrence,
+        decision: {
+          kind: 'undecided',
+          state: 'recovery_required',
+          reason: sourceStatus.reason,
+          publicationIssue: 'turn_contradictory',
+        },
+      };
+    }
+  }
+
   // Resolve selection and capture coverage before reserving or publishing.
   const selection = await deps.resolveSelection(occurrence);
   if (selection.kind === 'refused') {
     if (decision.state === 'eligible') {
-      const settled = await schedules.recordRefusal(occurrence, {
-        check:
-          selection.reason === 'selection_unavailable' ? 'selection_unavailable' : 'pre_enqueue',
-      });
-      return { status: 'refused', occurrence: settled };
-    }
-    // Reservation already exists; release this exact reservation first before closing refused.
-    if (reservation && reservation.status === 'queued') {
-      await cancelSchedulerAdmissionOffMain(dataRoot, {
-        workspaceId: occurrence.workspaceId,
-        queueEntryId: occurrence.queueEntryId,
-      });
-      const rechecked = await inspectStoredOccurrence(
-        schedules,
-        occurrence.workspaceId,
-        occurrence.queueEntryId
-      );
-      if (rechecked.occurrence && rechecked.decision?.kind === 'refused') {
-        const settled = await schedules.recordRefusal(rechecked.occurrence, {
-          check: 'reservation_closed',
-        });
+      try {
+        const settled = await schedules.recordRefusal(occurrence, { check: 'pre_enqueue' });
         return { status: 'refused', occurrence: settled };
+      } catch (error) {
+        if (error instanceof AutomationMutationError) {
+          // Worker did not prove a stored refusal (e.g. unproved selection_unavailable): hold!
+          return { status: 'held', occurrence, decision };
+        }
+        throw error;
       }
-      return {
-        status: 'held',
-        occurrence: rechecked.occurrence ?? occurrence,
-        decision: rechecked.decision ?? decision,
-      };
+    }
+    // Reservation already exists; cancel only if the worker proves responsible authority loss.
+    if (selection.reason === 'authority_denied' && reservation && reservation.status === 'queued') {
+      const activeMember = await isResponsibleMemberActiveOffMain(
+        dataRoot,
+        occurrence.workspaceId,
+        occurrence.snapshot.actor.responsibleUserId
+      );
+      if (activeMember === false) {
+        await cancelSchedulerAdmissionOffMain(dataRoot, {
+          workspaceId: occurrence.workspaceId,
+          queueEntryId: occurrence.queueEntryId,
+        });
+        const rechecked = await inspectStoredOccurrence(
+          schedules,
+          occurrence.workspaceId,
+          occurrence.queueEntryId
+        );
+        if (rechecked.occurrence && rechecked.decision?.kind === 'refused') {
+          const settled = await schedules.recordRefusal(rechecked.occurrence, {
+            check: 'reservation_closed',
+          });
+          return { status: 'refused', occurrence: settled };
+        }
+        return {
+          status: 'held',
+          occurrence: rechecked.occurrence ?? occurrence,
+          decision: rechecked.decision ?? decision,
+        };
+      }
     }
     return { status: 'held', occurrence, decision };
   }
 
   if (decision.state === 'eligible') {
     if (occurrence.source.kind === 'event') {
-      const parentThreadId =
-        eventParentThreadId ?? (await resolveOriginalPollParentThread(schedules, occurrence));
-      if (!parentThreadId) {
+      // Recheck original poll source after awaiting selection before creating child Thread/reservation.
+      const recheckedSource = await inspectOriginalLivePollSource(schedules, occurrence);
+      if (recheckedSource.kind === 'ended') {
+        try {
+          const settled = await schedules.recordRefusal(occurrence, { check: 'pre_enqueue' });
+          return { status: 'refused', occurrence: settled };
+        } catch (error) {
+          if (!(error instanceof AutomationMutationError)) throw error;
+          return { status: 'held', occurrence, decision };
+        }
+      }
+      if (recheckedSource.kind === 'hold') {
         return {
           status: 'held',
           occurrence,
           decision: {
             kind: 'undecided',
             state: 'recovery_required',
-            reason: 'event_source_poll_missing',
+            reason: recheckedSource.reason,
             publicationIssue: 'turn_contradictory',
           },
         };
       }
+      const parentThreadId = recheckedSource.parentThreadId;
       const validChild = await ensureEventChildThread(
         dataRoot,
         occurrence.workspaceId,
@@ -385,10 +476,14 @@ async function publishOccurrenceSerialized(
           rechecked.decision?.kind === 'undecided' &&
           rechecked.decision.state === 'eligible'
         ) {
-          const settled = await schedules.recordRefusal(rechecked.occurrence, {
-            check: 'pre_enqueue',
-          });
-          return { status: 'refused', occurrence: settled };
+          try {
+            const settled = await schedules.recordRefusal(rechecked.occurrence, {
+              check: 'pre_enqueue',
+            });
+            return { status: 'refused', occurrence: settled };
+          } catch (refusalError) {
+            if (!(refusalError instanceof AutomationMutationError)) throw refusalError;
+          }
         }
       }
       const rechecked = await inspectStoredOccurrence(
@@ -479,32 +574,69 @@ async function publishOccurrenceSerialized(
   }
 }
 
-async function resolveOriginalPollParentThread(
+type OriginalPollSourceStatus =
+  | { readonly kind: 'live'; readonly parentThreadId: string }
+  | { readonly kind: 'ended'; readonly parentThreadId: string }
+  | { readonly kind: 'hold'; readonly reason: string };
+
+async function inspectOriginalLivePollSource(
   schedules: AutomationStore,
   event: RecurringOccurrence
-): Promise<string | null> {
-  if (event.source.kind !== 'event') return null;
+): Promise<OriginalPollSourceStatus> {
+  if (event.source.kind !== 'event') {
+    return { kind: 'hold', reason: 'event_source_poll_missing' };
+  }
   const dataRoot = schedules.coreDb.dataRoot;
   const pollEntry = await findSchedulerAdmissionForStartOffMain(dataRoot, {
     turnId: event.source.sourceTurnId,
   }).catch(() => null);
-  if (!pollEntry || pollEntry.workspaceId !== event.workspaceId) return null;
+  if (!pollEntry || pollEntry.workspaceId !== event.workspaceId) {
+    return { kind: 'hold', reason: 'event_source_poll_missing' };
+  }
   const poll = await inspectStoredOccurrence(schedules, event.workspaceId, pollEntry.queueEntryId);
   if (
     !poll.occurrence ||
     poll.occurrence.source.kind !== 'slot' ||
-    poll.decision?.kind !== 'accepted'
+    poll.occurrence.scheduleId !== event.scheduleId ||
+    poll.occurrence.turnId !== event.source.sourceTurnId
   ) {
-    return null;
+    return { kind: 'hold', reason: 'event_source_poll_mismatch' };
   }
-  return pollEntry.threadId;
+  if (
+    poll.reservationAmbiguous ||
+    (poll.decision?.kind === 'undecided' && poll.decision.state === 'recovery_required')
+  ) {
+    return { kind: 'hold', reason: 'event_source_poll_recovery_required' };
+  }
+  const pollTurnEnded =
+    poll.turn !== null && poll.turn.status !== 'pending' && poll.turn.status !== 'running';
+  const pollReservationClosed =
+    poll.reservation !== null &&
+    (poll.reservation.status === 'cancelled' ||
+      poll.reservation.status === 'expired' ||
+      poll.reservation.status === 'denied');
+  if (
+    poll.occurrence.outcome?.kind === 'refused' ||
+    poll.decision?.kind === 'refused' ||
+    pollReservationClosed ||
+    pollTurnEnded
+  ) {
+    return { kind: 'ended', parentThreadId: pollEntry.threadId };
+  }
+  if (
+    poll.decision?.kind === 'accepted' &&
+    poll.reservation?.status === 'admitted' &&
+    poll.turn?.status === 'running'
+  ) {
+    return { kind: 'live', parentThreadId: pollEntry.threadId };
+  }
+  return { kind: 'hold', reason: 'event_source_poll_not_running' };
 }
 
 /** Publishes one Automation occurrence with per-occurrence in-flight producer exclusion. */
 export async function publishAutomationOccurrence(
   deps: AutomationAdmissionDependencies,
-  occurrence: RecurringOccurrence,
-  eventParentThreadId?: string
+  occurrence: RecurringOccurrence
 ): Promise<AutomationPublicationResult> {
   let map = inflightByStore.get(deps.schedules);
   if (!map) {
@@ -513,7 +645,7 @@ export async function publishAutomationOccurrence(
   }
   const existing = map.get(occurrence.queueEntryId);
   if (existing) return existing;
-  const work = publishOccurrenceSerialized(deps, occurrence, eventParentThreadId);
+  const work = publishOccurrenceSerialized(deps, occurrence);
   map.set(occurrence.queueEntryId, work);
   try {
     return await work;
@@ -542,31 +674,18 @@ export async function runAutomationScanOnce(
   return results;
 }
 
-/**
- * Admits or observes one deduplicated external-poll event occurrence from a verified running
- * scheduled poll Turn, using `decideOccurrenceAdmission` on both the source poll and the child.
- */
-export async function submitExternalPollEvent(
-  deps: AutomationAdmissionDependencies,
-  input: {
-    readonly source: ExternalPollSourceContext;
-    readonly eventKey: string;
-    readonly prompt: string;
+async function verifyLivePollCaller(
+  schedules: AutomationStore,
+  verifyPollWorker: AutomationAdmissionDependencies['verifyPollWorker'],
+  source: ExternalPollSourceContext
+): Promise<{
+  readonly pollEntry: CoreSchedulerQueueEntry;
+  readonly schedule: Awaited<ReturnType<AutomationStore['getAutomation']>>;
+}> {
+  if (!verifyPollWorker) {
+    throw deniedPollError();
   }
-): Promise<ExternalPollEventResult> {
-  const { schedules } = deps;
   const dataRoot = schedules.coreDb.dataRoot;
-  const { source, eventKey, prompt } = input;
-  if (
-    eventKey.length === 0 ||
-    eventKey.length > 1024 ||
-    prompt.trim().length === 0 ||
-    source.triggerActor.kind !== 'automation'
-  ) {
-    throw new OperationError('invalid_request', 'Invalid external event input.', 400);
-  }
-
-  // 1. Validate live source poll slot via the single admission decision function.
   const pollEntry = await findSchedulerAdmissionForTurnOffMain(dataRoot, source);
   if (
     !pollEntry ||
@@ -605,14 +724,47 @@ export async function submitExternalPollEvent(
   ) {
     throw deniedPollError();
   }
-  if (deps.verifyPollWorker && !(await deps.verifyPollWorker(pollEntry, source))) {
+  if (!(await verifyPollWorker(pollEntry, source))) {
     throw deniedPollError();
   }
+  return { pollEntry, schedule };
+}
+
+/**
+ * Admits or observes one deduplicated external-poll event occurrence from a verified running
+ * scheduled poll Turn, using `decideOccurrenceAdmission` on both the source poll and the child,
+ * and rechecking live poll caller occupancy after awaited reads and publication on both paths.
+ */
+export async function submitExternalPollEvent(
+  deps: ExternalPollAdmissionDependencies,
+  input: {
+    readonly source: ExternalPollSourceContext;
+    readonly eventKey: string;
+    readonly prompt: string;
+  }
+): Promise<ExternalPollEventResult> {
+  const { schedules } = deps;
+  const { source, eventKey, prompt } = input;
+  if (
+    eventKey.length === 0 ||
+    eventKey.length > 1024 ||
+    prompt.trim().length === 0 ||
+    source.triggerActor.kind !== 'automation'
+  ) {
+    throw new OperationError('invalid_request', 'Invalid external event input.', 400);
+  }
+
+  // 1. Validate live source poll slot and Worker occupancy via the single admission decision function.
+  const { pollEntry, schedule } = await verifyLivePollCaller(
+    schedules,
+    deps.verifyPollWorker,
+    source
+  );
 
   // 2. Permanent Workspace deduplication on (scheduleId, eventKey).
   const eventLookupKey = { scheduleId: schedule.id, eventKey };
   let record = await schedules.occurrence(source.workspaceId, eventLookupKey);
-  const duplicate = record !== null;
+  let duplicate = record !== null;
   if (record) {
     if (record.snapshot.prompt !== prompt) {
       throw new OperationError(
@@ -637,6 +789,7 @@ export async function submitExternalPollEvent(
       );
     }
     if (existingInspected.decision?.kind === 'accepted' && existingInspected.turn) {
+      await verifyLivePollCaller(schedules, deps.verifyPollWorker, source);
       return {
         duplicate: true,
         status: 'accepted',
@@ -648,6 +801,7 @@ export async function submitExternalPollEvent(
       existingInspected.decision?.kind === 'refused' &&
       existingInspected.occurrence?.outcome !== null
     ) {
+      await verifyLivePollCaller(schedules, deps.verifyPollWorker, source);
       return {
         duplicate: true,
         status: 'refused',
@@ -664,6 +818,7 @@ export async function submitExternalPollEvent(
       threadId: childThreadId,
       prompt,
     });
+    duplicate = record.snapshot.threadId !== childThreadId;
     if (record.snapshot.prompt !== prompt) {
       throw new OperationError(
         'automation_conflict',
@@ -673,7 +828,7 @@ export async function submitExternalPollEvent(
     }
   }
 
-  const published = await publishAutomationOccurrence(deps, record, pollEntry.threadId);
+  const published = await publishAutomationOccurrence(deps, record);
   if (
     published.status === 'held' &&
     published.decision.kind === 'undecided' &&
@@ -685,5 +840,6 @@ export async function submitExternalPollEvent(
       409
     );
   }
+  await verifyLivePollCaller(schedules, deps.verifyPollWorker, source);
   return { ...published, duplicate };
 }

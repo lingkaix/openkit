@@ -147,7 +147,7 @@ interface RecordEventPayload extends WorkspaceScopedPayload {
   readonly timestamp: string;
 }
 
-type RefusalCheckMode = 'pre_enqueue' | 'selection_unavailable' | 'reservation_closed';
+type RefusalCheckMode = 'pre_enqueue' | 'reservation_closed';
 
 interface RecordRefusalPayload extends WorkspaceScopedPayload {
   readonly queueEntryId: string;
@@ -219,11 +219,7 @@ const EVENT_ENVELOPE_KEYS = new Set([
   'timestamp',
 ]);
 const REFUSAL_ENVELOPE_KEYS = new Set(['workspaceId', 'caller', 'queueEntryId', 'check']);
-const VALID_REFUSAL_CHECKS = new Set<RefusalCheckMode>([
-  'pre_enqueue',
-  'selection_unavailable',
-  'reservation_closed',
-]);
+const VALID_REFUSAL_CHECKS = new Set<RefusalCheckMode>(['pre_enqueue', 'reservation_closed']);
 const FORBIDDEN_AUTH_METADATA_KEYS = new Set([
   'userId',
   'actor',
@@ -515,12 +511,39 @@ export function recordOccurrenceAcceptanceInTx(
   return settled;
 }
 
+function readSlotOccurrenceByTurnIdInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  scheduleId: string,
+  turnId: string
+): RecurringOccurrence | null {
+  const rows = tx.all<{ readonly schemaVersion: number; readonly record_json: string }>(
+    `SELECT schema_version AS schemaVersion, record_json
+     FROM recurring_occurrences
+     WHERE schedule_id = ? AND kind = 'slot' AND json_extract(record_json, '$.turnId') = ?
+     LIMIT 2`,
+    scheduleId,
+    turnId
+  );
+  if (rows.length !== 1) return null;
+  const row = rows[0]!;
+  const record = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+  if (
+    record.workspaceId !== workspaceId ||
+    record.scheduleId !== scheduleId ||
+    record.source.kind !== 'slot' ||
+    record.turnId !== turnId
+  ) {
+    return null;
+  }
+  return record;
+}
+
 function derivePreEnqueueRefusalReasonInTx(
   tx: StorageReadTx,
   coreTx: StorageReadTx,
   workspaceId: string,
-  occurrence: RecurringOccurrence,
-  check: RefusalCheckMode | undefined
+  occurrence: RecurringOccurrence
 ): OccurrenceRefusalReason | null {
   const responsibleUserId = occurrence.snapshot.actor.responsibleUserId;
   if (
@@ -531,6 +554,57 @@ function derivePreEnqueueRefusalReasonInTx(
     return 'authority_denied';
   }
   const owner = { kind: 'workspace' as const, workspaceId };
+  if (occurrence.source.kind === 'event') {
+    const sourcePoll = readSlotOccurrenceByTurnIdInTx(
+      tx,
+      workspaceId,
+      occurrence.scheduleId,
+      occurrence.source.sourceTurnId
+    );
+    if (!sourcePoll) {
+      return null;
+    }
+    const sourceEval = evaluateStoredOccurrenceInTx(tx, coreTx, workspaceId, sourcePoll);
+    if (
+      sourceEval.reservationAmbiguous ||
+      (sourceEval.decision.kind === 'undecided' &&
+        sourceEval.decision.state === 'recovery_required')
+    ) {
+      return null;
+    }
+    const sourceTurnStatus = sourceEval.turn?.turn.status ?? null;
+    const sourceTurnEnded =
+      sourceTurnStatus !== null && sourceTurnStatus !== 'pending' && sourceTurnStatus !== 'running';
+    const sourceReservationClosed =
+      sourceEval.reservation !== null &&
+      (sourceEval.reservation.status === 'cancelled' ||
+        sourceEval.reservation.status === 'expired' ||
+        sourceEval.reservation.status === 'denied');
+    if (
+      sourcePoll.outcome?.kind === 'refused' ||
+      sourceEval.decision.kind === 'refused' ||
+      sourceReservationClosed ||
+      sourceTurnEnded
+    ) {
+      return 'admission_failed';
+    }
+    const childThread = readThreadRow(tx, owner, occurrence.snapshot.threadId);
+    if (childThread) {
+      if (childThread.thread.status !== 'active') {
+        return 'admission_failed';
+      }
+      if (
+        childThread.thread.visibility === 'private' &&
+        childThread.thread.privateOwnerUserId !== responsibleUserId
+      ) {
+        return 'authority_denied';
+      }
+      if (readActiveTurnRow(tx, owner, occurrence.snapshot.threadId) !== null) {
+        return 'thread_busy';
+      }
+    }
+    return null;
+  }
   const thread = readThreadRow(tx, owner, occurrence.snapshot.threadId);
   if (!thread || thread.thread.status !== 'active') {
     return 'admission_failed';
@@ -543,9 +617,6 @@ function derivePreEnqueueRefusalReasonInTx(
   }
   if (readActiveTurnRow(tx, owner, occurrence.snapshot.threadId) !== null) {
     return 'thread_busy';
-  }
-  if (check === 'selection_unavailable') {
-    return 'selection_unavailable';
   }
   return null;
 }
@@ -594,13 +665,7 @@ function recordOccurrenceRefusalInTx(
     decision.state === 'eligible' &&
     payload.check !== 'reservation_closed'
   ) {
-    reason = derivePreEnqueueRefusalReasonInTx(
-      tx,
-      coreTx,
-      payload.workspaceId,
-      loaded.occurrence,
-      payload.check
-    );
+    reason = derivePreEnqueueRefusalReasonInTx(tx, coreTx, payload.workspaceId, loaded.occurrence);
   }
   if (!reason) {
     throw new StorageOperationRefusalError('automation_conflict', {
@@ -1147,7 +1212,11 @@ function recordEventOccurrenceInTx(
     });
   }
   const pollEval = evaluateStoredOccurrenceInTx(tx, coreTx, payload.workspaceId, poll);
-  if (pollEval.decision.kind !== 'accepted') {
+  if (
+    pollEval.decision.kind !== 'accepted' ||
+    pollEval.reservation?.status !== 'admitted' ||
+    pollEval.turn?.turn.status !== 'running'
+  ) {
     throw new StorageOperationRefusalError('automation_conflict', {
       owner: 'Execution',
       check: 'event-poll-admission-check',
