@@ -3,13 +3,14 @@ import {
   requireCredentialFreeHttpsGitLocator,
   resolveWorkspaceDataSourceReference,
 } from '@openkit/config-schema';
-import { type PolicyDocumentV1, ThreadSchema, workspaceIdForOwner } from '@openkit/protocol';
+import { ThreadSchema, workspaceIdForOwner } from '@openkit/protocol';
 import type { AgentManifest } from '../agents/manifest.js';
 import { readThreadPolicyAncestors } from '../auth/thread-policy-ancestors.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, openWorkspaceReadDb } from '../storage/db.js';
+import { hasUnprovedWorkspaceSourcePolicy } from '../workspace/repository-source.js';
 
 /** Operator exit when an attachment blocks future Worker starts. */
 export const WORKSPACE_REPOSITORY_RECOVERY =
@@ -56,53 +57,29 @@ export function assertWorkspaceSourcePolicy(
     );
   }
   const workspace = current.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId);
+  const threadContext =
+    threadId !== undefined && coreDb
+      ? {
+          threadId,
+          resolveThreadScopes: () => currentSourceThreadScopes(coreDb, workspaceId, threadId),
+        }
+      : undefined;
   if (
-    hasUnprovedSourcePolicy(
+    hasUnprovedWorkspaceSourcePolicy(
       current.openKitConfig.policy?.mediation,
       workspaceId,
-      threadId,
-      coreDb
+      threadContext
     ) ||
-    hasUnprovedSourcePolicy(
+    hasUnprovedWorkspaceSourcePolicy(
       workspace?.config.workspace.policy?.mediation,
       workspaceId,
-      threadId,
-      coreDb
+      threadContext
     )
   ) {
     throw blockedWorkspaceSource(
       `Current workspace source Policy intersection cannot be proved. ${recovery ?? 'Remove this source input and retry the remaining work, or ask an administrator for a supported source configuration.'}`
     );
   }
-}
-
-/** Skips only inactive statements and scopes proved unrelated to this source dispatch. */
-function hasUnprovedSourcePolicy(
-  policy: PolicyDocumentV1 | undefined,
-  workspaceId: string,
-  threadId: string | undefined,
-  coreDb: CoreDb | undefined
-): boolean {
-  let scopes: string[] | undefined;
-  return (
-    policy?.statements.some((statement) => {
-      if (statement.state !== 'active') return false;
-      if (statement.scope.resources.length === 0) return true;
-      return statement.scope.resources.some((resource) => {
-        if (resource.kind !== 'container') return true;
-        const { owner, kind, id } = resource.container;
-        if (owner.kind === 'workspace' && owner.workspaceId !== workspaceId) return false;
-        if (owner.kind === 'workspace' && kind === 'thread') {
-          // A Workspace attachment has no target Thread. Its future Thread cannot be proved unrelated.
-          if (threadId === undefined || id === threadId) return true;
-          if (!coreDb) return true;
-          scopes ??= currentSourceThreadScopes(coreDb, workspaceId, threadId);
-          return scopes.includes(id);
-        }
-        return true;
-      });
-    }) ?? false
-  );
 }
 
 /** Reuses native Thread ancestry so a parent's Policy can never look like an unrelated scope. */

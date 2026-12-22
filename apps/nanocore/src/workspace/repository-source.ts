@@ -5,6 +5,7 @@ import {
   type WorkspaceDataSource,
   type WorkspaceDataSourceCatalog,
 } from '@openkit/config-schema';
+import type { PolicyDocumentV1 } from '@openkit/protocol';
 
 export const WORKSPACE_REPOSITORY_SOURCE = 'workspace-repository';
 export const WORKSPACE_REPOSITORY_EXTENSION = 'openkit.workspace-repository';
@@ -83,4 +84,37 @@ export function isSuppliedWorkspaceRepositoryRoot(
   root: Pick<MaterializedWorkspaceRoot, 'id' | 'sourceKind'>
 ): boolean {
   return root.sourceKind === 'remote-git' && /^workspace-repository-[a-f0-9]{64}$/.test(root.id);
+}
+
+/**
+ * Pure source Policy decision shared by Workspace attachment and runtime Worker dispatch.
+ * Skips only inactive statements and scopes proved unrelated to this Workspace source dispatch.
+ */
+export function hasUnprovedWorkspaceSourcePolicy(
+  policy: PolicyDocumentV1 | undefined,
+  workspaceId: string,
+  threadContext?: {
+    readonly threadId: string;
+    readonly resolveThreadScopes: () => readonly string[];
+  }
+): boolean {
+  let scopes: readonly string[] | undefined;
+  return (
+    policy?.statements.some((statement) => {
+      if (statement.state !== 'active') return false;
+      if (statement.scope.resources.length === 0) return true;
+      return statement.scope.resources.some((resource) => {
+        if (resource.kind !== 'container') return true;
+        const { owner, kind, id } = resource.container;
+        if (owner.kind === 'workspace' && owner.workspaceId !== workspaceId) return false;
+        if (owner.kind === 'workspace' && kind === 'thread') {
+          // A Workspace attachment has no target Thread. Its future Thread cannot be proved unrelated.
+          if (!threadContext || id === threadContext.threadId) return true;
+          scopes ??= threadContext.resolveThreadScopes();
+          return scopes.includes(id);
+        }
+        return true;
+      });
+    }) ?? false
+  );
 }

@@ -8,10 +8,11 @@ import {
   parseWorkspaceDataSourceCatalog,
   requireCredentialFreeHttpsGitLocator,
 } from '@openkit/config-schema';
-import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { applyEdits, modify } from 'jsonc-parser';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
+import { recordWorkspaceAuditEvent } from '../audit-events.js';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { parseJsoncObject } from '../config/jsonc.js';
@@ -21,6 +22,7 @@ import {
   resolveDefaultAgentId,
 } from '../config/runtime-config.js';
 import {
+  type AsyncRuntimeConfigFileService,
   RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
@@ -35,9 +37,14 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { withTrackedFileWork } from '../storage/file-worker-client.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { resolveRepositoryCommit } from './repository-ref.js';
 import {
   admitsWorkspaceRepositoryGitRead,
+  hasUnprovedWorkspaceSourcePolicy,
   publicWorkspaceRepositoryUrl,
   requireWorkspaceRepositoryLocator,
   WORKSPACE_REPOSITORY_EXTENSION,
@@ -49,11 +56,11 @@ type RepositorySupplyView = NonNullable<OperationOutput<'workspace.read'>['repos
 const configureAccess = { policyOperation: 'workspace.configure', mutating: true } as const;
 const format = { insertSpaces: true, tabSize: 2 };
 
-/** Reads the exact catalog file and keeps the absent-file case distinct from a read failure. */
-function readCatalog(files: RuntimeConfigFileService, id: string) {
+/** Reads the exact catalog file off Main and keeps the absent-file case distinct from a read failure. */
+async function readCatalogAsync(files: AsyncRuntimeConfigFileService, id: string) {
   let file: RuntimeConfigFileReadResponse;
   try {
-    file = files.readFile(id);
+    file = await files.readFile(id);
   } catch (error) {
     if (error instanceof RuntimeConfigFileServiceError && error.code === 'config_file_not_found')
       return { revision: null, content: '{"schemaVersion":1,"sources":[]}', catalog: null };
@@ -77,33 +84,14 @@ function readCatalog(files: RuntimeConfigFileService, id: string) {
   }
 }
 
-function hasUnprovedWorkspacePolicy(
-  policy: PolicyDocumentV1 | undefined,
-  workspaceId: string
-): boolean {
-  return (
-    policy?.statements.some((statement) => {
-      if (statement.state !== 'active') return false;
-      if (statement.scope.resources.length === 0) return true;
-      return statement.scope.resources.some((resource) => {
-        if (resource.kind !== 'container') return true;
-        const { owner, kind } = resource.container;
-        if (owner.kind === 'workspace' && owner.workspaceId !== workspaceId) return false;
-        if (owner.kind === 'workspace' && kind === 'thread') return true;
-        return true;
-      });
-    }) ?? false
-  );
-}
-
 function assertWorkspaceAttachmentSourcePolicy(
   snapshot: RuntimeConfigSnapshot,
   workspaceId: string
 ): void {
   const workspace = snapshot.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId);
   if (
-    hasUnprovedWorkspacePolicy(snapshot.openKitConfig.policy?.mediation, workspaceId) ||
-    hasUnprovedWorkspacePolicy(workspace?.config.workspace.policy?.mediation, workspaceId)
+    hasUnprovedWorkspaceSourcePolicy(snapshot.openKitConfig.policy?.mediation, workspaceId) ||
+    hasUnprovedWorkspaceSourcePolicy(workspace?.config.workspace.policy?.mediation, workspaceId)
   ) {
     throw new TurnStartValidationError(
       'workspace_source_policy_blocked',
@@ -112,21 +100,36 @@ function assertWorkspaceAttachmentSourcePolicy(
   }
 }
 
-/** Performs repository configuration through the existing file, Audit and runtime snapshot owners. */
+/** Performs repository configuration through the off-Main file worker, durable Audit, Workspace freeze, and runtime snapshot owners. */
 export function createWorkspaceRepositoryOperations(dependencies: {
   readonly dataRoot: string;
   readonly runtimeConfig: RuntimeConfigManager;
 }) {
   const { dataRoot, runtimeConfig } = dependencies;
-  const filesForActor = (actor: Actor, workspaceId: string) =>
-    new RuntimeConfigFileService({
+  const filesForActor = (actor: Actor, workspaceId: string) => {
+    const authentication = auditAuthenticationFromActor(actor);
+    return new RuntimeConfigFileService({
       actor: { kind: 'user', id: actor.userId },
       dataRoot,
       userId: actor.userId,
       workspaceIds: [workspaceId],
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
-    });
+      onDataSourceAuthorityChange: async (change) => {
+        await recordWorkspaceAuditEvent(dataRoot, {
+          workspaceId: change.workspaceId,
+          category: 'system',
+          action: 'data_source_catalog.authority.update',
+          actor: { kind: 'user', id: actor.userId },
+          ...(authentication ? { authentication } : {}),
+          resource: `data-source-catalog:${change.sourceId}`,
+          outcome: 'succeeded',
+          severity: 'info',
+          summary: `Workspace data source catalog authority changed for ${change.sourceId}: ${change.fields.join(', ')}.${change.nextPublicCommit ? ` Public commit: ${change.nextPublicCommit}.` : ''}`,
+        });
+      },
+    }).asyncView();
+  };
   const canConfigure = (context: AdmittedOperationContext, workspaceId: string) =>
     isWorkspaceOperationAuthorized(
       { dataRoot },
@@ -142,13 +145,13 @@ export function createWorkspaceRepositoryOperations(dependencies: {
         .workspaceDataSourceCatalogs.find((entry) => entry.workspaceId === workspaceId)?.catalog
     );
 
-  function read(
+  async function read(
     workspaceId: string,
     context: AdmittedOperationContext
-  ): RepositorySupplyView | undefined {
+  ): Promise<RepositorySupplyView | undefined> {
     if (!canConfigure(context, workspaceId)) return;
     try {
-      const { catalog, revision } = readCatalog(
+      const { catalog, revision } = await readCatalogAsync(
         filesForActor(publicOperationActor(context), workspaceId),
         catalogId(workspaceId)
       );
@@ -194,19 +197,19 @@ export function createWorkspaceRepositoryOperations(dependencies: {
       const id = catalogId(workspaceId);
 
       try {
-        const current = readCatalog(files, id);
-        if (current.revision !== expectedRevision)
+        const initial = await readCatalogAsync(files, id);
+        if (initial.revision !== expectedRevision)
           throw new OperationError(
             'config_revision_conflict',
             'The repository configuration changed. Reload it before saving.',
             409
           );
 
-        const existing = workspaceRepositorySource(current.catalog ?? undefined);
-        const existingLocator = existing ? readRepositoryLocator(existing) : undefined;
+        const initialExisting = workspaceRepositorySource(initial.catalog ?? undefined);
+        const initialLocator = initialExisting ? readRepositoryLocator(initialExisting) : undefined;
         if (
-          current.catalog?.sources.length &&
-          (current.catalog.sources.length !== 1 || existingLocator?.url !== repository)
+          initial.catalog?.sources.length &&
+          (initial.catalog.sources.length !== 1 || initialLocator?.url !== repository)
         ) {
           throw new OperationError(
             'workspace_repository_unavailable',
@@ -215,8 +218,10 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           );
         }
 
-        const requireAttachmentPolicy = () => {
-          if (existing) return;
+        const requireAttachmentPolicy = (
+          existingSource: ReturnType<typeof workspaceRepositorySource>
+        ) => {
+          if (existingSource) return;
           const snapshot = runtimeConfig.current();
           try {
             assertWorkspaceAttachmentSourcePolicy(snapshot, workspaceId);
@@ -234,77 +239,118 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           )
             throw repositoryPolicyRefusal();
         };
-        requireAttachmentPolicy();
+        requireAttachmentPolicy(initialExisting);
         const commit = await resolveRepositoryCommit(repository, branch);
-        await context.recheckAdmission?.();
-        requireCurrentAuthority();
-        if (readCatalog(files, id).revision !== expectedRevision)
-          throw new OperationError(
-            'config_revision_conflict',
-            'The repository configuration changed. Reload it before saving.',
-            409
-          );
 
-        const locator = requireCredentialFreeHttpsGitLocator({ url: repository, commit });
-        if (existingLocator?.commit === commit)
-          return {
-            state: 'configured',
-            url: repository,
-            revision: current.revision!,
-            active: isDeepStrictEqual(existing, activeSource(workspaceId)),
-          } as const;
-
-        const content = applyEdits(
-          current.content,
-          existing
-            ? modify(current.content, ['sources', 0, 'locator'], locator, {
-                formattingOptions: format,
-              })
-            : modify(
-                current.content,
-                ['sources'],
-                [
-                  {
-                    id: WORKSPACE_REPOSITORY_SOURCE,
-                    kind: 'git',
-                    displayName: repository.split('/').at(-1)!.slice(0, -4),
-                    locator,
-                    access: 'read-write',
-                    sensitivity: 'public',
-                    allowedSlotKinds: ['worktree'],
-                    status: 'active',
-                    extensions: { [WORKSPACE_REPOSITORY_EXTENSION]: 1 },
-                  },
-                ],
-                { formattingOptions: format }
-              )
-        );
-        requireAttachmentPolicy();
-        const write = { id, kind: 'data-source' as const, content, expectedRevision };
-        const result =
-          current.revision === null ? await files.createFile(write) : await files.updateFile(write);
-        const revision = result.file.revision;
-        if (revision === null) throw new Error('Saved source catalog revision is unavailable.');
-
-        const verifySaved = () => {
-          requireCurrentAuthority();
-          requireAttachmentPolicy();
-          if (files.readFile(id).file.revision !== revision)
-            throw new Error('Source catalog changed.');
-        };
-        const catalog = parseWorkspaceDataSourceCatalog(parseJsoncObject(content, id));
-        let active = false;
+        // Enter shared Workspace writer admission BEFORE resolving the Workspace write target
+        // and hold it through catalog save, durable Audit, and runtime activation so a Workspace
+        // freeze can neither overlap publication nor observe partial state.
+        const leaveWorkspace = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
         try {
-          await context.recheckAdmission?.();
-          await runtimeConfig.publishWorkspaceSourceCatalog(workspaceId, catalog, verifySaved);
-          active = true;
-        } catch {
-          // The file and Audit completed. The separated activation outcome stays explicit.
+          return await withTrackedFileWork(async () => {
+            await context.recheckAdmission?.();
+            requireCurrentAuthority();
+            await workspaceTarget(dataRoot, workspaceId, {
+              access: 'write',
+              signal: context.signal,
+            });
+            const current = await readCatalogAsync(files, id);
+            if (current.revision !== expectedRevision)
+              throw new OperationError(
+                'config_revision_conflict',
+                'The repository configuration changed. Reload it before saving.',
+                409
+              );
+
+            const existing = workspaceRepositorySource(current.catalog ?? undefined);
+            const existingLocator = existing ? readRepositoryLocator(existing) : undefined;
+            if (
+              current.catalog?.sources.length &&
+              (current.catalog.sources.length !== 1 || existingLocator?.url !== repository)
+            ) {
+              throw new OperationError(
+                'workspace_repository_unavailable',
+                'This Workspace already has different source configuration.',
+                409
+              );
+            }
+
+            const locator = requireCredentialFreeHttpsGitLocator({ url: repository, commit });
+            if (existingLocator?.commit === commit)
+              return {
+                state: 'configured',
+                url: repository,
+                revision: current.revision!,
+                active: isDeepStrictEqual(existing, activeSource(workspaceId)),
+              } as const;
+
+            const content = applyEdits(
+              current.content,
+              existing
+                ? modify(current.content, ['sources', 0, 'locator'], locator, {
+                    formattingOptions: format,
+                  })
+                : modify(
+                    current.content,
+                    ['sources'],
+                    [
+                      {
+                        id: WORKSPACE_REPOSITORY_SOURCE,
+                        kind: 'git',
+                        displayName: repository.split('/').at(-1)!.slice(0, -4),
+                        locator,
+                        access: 'read-write',
+                        sensitivity: 'public',
+                        allowedSlotKinds: ['worktree'],
+                        status: 'active',
+                        extensions: { [WORKSPACE_REPOSITORY_EXTENSION]: 1 },
+                      },
+                    ],
+                    { formattingOptions: format }
+                  )
+            );
+            requireAttachmentPolicy(existing);
+            const write = { id, kind: 'data-source' as const, content, expectedRevision };
+            const result =
+              current.revision === null
+                ? await files.createFile(write)
+                : await files.updateFile(write);
+            const revision = result.file.revision;
+            if (revision === null) throw new Error('Saved source catalog revision is unavailable.');
+
+            const catalog = parseWorkspaceDataSourceCatalog(parseJsoncObject(content, id));
+            let active = false;
+            try {
+              await context.recheckAdmission?.();
+              const reread = await files.readFile(id);
+              if (reread.file.revision !== revision) {
+                throw new Error('Source catalog changed.');
+              }
+              const verifySaved = () => {
+                requireCurrentAuthority();
+                requireAttachmentPolicy(existing);
+              };
+              await runtimeConfig.publishWorkspaceSourceCatalog(workspaceId, catalog, verifySaved);
+              active = true;
+            } catch {
+              // The file and Audit completed. The separated activation outcome stays explicit.
+            }
+            return { state: 'configured', url: repository, revision, active } as const;
+          });
+        } finally {
+          leaveWorkspace();
         }
-        return { state: 'configured', url: repository, revision, active } as const;
       } catch (error) {
         if (error instanceof RuntimeConfigFileServiceError)
           throw new OperationError(error.code, error.message, error.status, { cause: error });
+        if (error instanceof ControlStoreWorkerError) {
+          throw new OperationError(
+            error.code === 'busy' ? 'workspace_storage_busy' : 'storage_unavailable',
+            error.code === 'busy' ? 'Workspace storage is busy.' : error.message,
+            503,
+            { cause: error }
+          );
+        }
         throw error;
       }
     },

@@ -591,6 +591,7 @@ export function createWorkspaceOperations(
         if (projection.kind !== 'ready') {
           throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
         }
+        const repositoryView = await repositorySupply.read(workspaceId, context);
         await context.recheckAdmission?.();
         const finalRelation = readWorkspaceRelationFromSnapshot(actor, workspaceId, true);
         if (relation.registryRevision !== finalRelation.registryRevision) throw accessDenied();
@@ -618,7 +619,6 @@ export function createWorkspaceOperations(
             artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
           },
         });
-        const repositoryView = repositorySupply.read(workspaceId, context);
         return WorkspaceReadResponseSchema.parse({
           ...workspaceRecord,
           ...(pending ? { deletionPending: true } : {}),
