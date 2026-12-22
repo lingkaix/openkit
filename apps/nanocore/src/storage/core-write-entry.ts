@@ -471,14 +471,15 @@ export class CoreStorageClient {
           return;
         }
         signal?.addEventListener('abort', onAbort, { once: true });
-        const remaining = remainingTimeMs(deadline);
-        if (remaining <= 0) {
-          finish(new ControlStoreWorkerError('busy', 'not-committed'));
-          return;
-        }
-        timer = scheduleMonotonicTimer(() => {
-          finish(new ControlStoreWorkerError('busy', 'not-committed'));
-        }, Math.ceil(remaining));
+        const armHoldTimeout = () => {
+          const remaining = remainingTimeMs(deadline);
+          if (remaining <= 0) {
+            finish(new ControlStoreWorkerError('busy', 'not-committed'));
+            return;
+          }
+          timer = scheduleMonotonicTimer(armHoldTimeout, Math.max(1, Math.ceil(remaining)));
+        };
+        armHoldTimeout();
         hold.then(
           () => finish(),
           () => finish()
@@ -591,22 +592,24 @@ export class CoreStorageClient {
         }
         options.signal.addEventListener('abort', onPostDispatchAbort, { once: true });
       }
-      const remaining = remainingTimeMs(options.deadline);
-      timer = scheduleMonotonicTimer(
-        () => {
-          const entry = slot.pending.get(request.id);
-          if (!entry) return;
-          slot.pending.delete(request.id);
-          entry.cleanup();
-          entry.reject(
-            new ControlStoreWorkerError(
-              options.mutating ? 'unavailable' : 'busy',
-              options.mutating ? 'unknown' : 'not-committed'
-            )
-          );
-        },
-        Math.max(0, Math.ceil(remaining))
-      );
+      const armTimeout = () => {
+        const remaining = remainingTimeMs(options.deadline);
+        if (remaining > 0) {
+          timer = scheduleMonotonicTimer(armTimeout, Math.max(1, Math.ceil(remaining)));
+          return;
+        }
+        const entry = slot.pending.get(request.id);
+        if (!entry) return;
+        slot.pending.delete(request.id);
+        entry.cleanup();
+        entry.reject(
+          new ControlStoreWorkerError(
+            options.mutating ? 'unavailable' : 'busy',
+            options.mutating ? 'unknown' : 'not-committed'
+          )
+        );
+      };
+      armTimeout();
     });
   }
 

@@ -890,6 +890,9 @@ export class ControlStore {
       this.sqlite.pragma(`busy_timeout = ${busyTimeoutMs}`);
       this.sqlite.exec('BEGIN IMMEDIATE');
       enteredTx = true;
+      if (deadline && !hasRemainingTime(deadline)) {
+        throw new ControlStoreBusyError();
+      }
 
       const result = apply(tx);
       assertSynchronousValue(result);
@@ -989,6 +992,9 @@ export class ControlStore {
     try {
       this.sqlite.pragma('query_only = ON');
       this.sqlite.exec('BEGIN');
+      if (options.deadline && !hasRemainingTime(options.deadline)) {
+        throw new ControlStoreBusyError();
+      }
       const result = select(tx);
       assertSynchronousValue(result);
       if (state.aborted || !this.sqlite.open || !this.sqlite.inTransaction) {
