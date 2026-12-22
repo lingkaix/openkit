@@ -26,8 +26,8 @@ Permission evaluation has these parts: subject, action, resource, context, Polic
 
 OpenKit Policy follows Next Generation Access Control (NGAC), the attribute-based access control standard from NIST. In NGAC terms, a user element represents an identified principal, including an agent; it does not imply a human.
 
-- The Policy Kernel MUST be a subset implementation of NGAC, not a separate OpenKit-designed policy language. An NGAC feature MAY be missing when it is explicitly out of scope, but every implemented NGAC concept MUST match the NGAC definitions, standard terms and described semantics. (`A-POL-1`; tier 2; enforced by: review)
-- Product adapters MAY expose friendlier names. The mapping MUST stay in the adapters and MUST NOT change the Policy Kernel concept definitions. Core MUST keep NGAC as the long-term standard and MUST NOT create a parallel OpenKit-specific authorization model. (`A-POL-2`; tier 2; enforced by: review)
+- The Policy Kernel MUST be a subset implementation of NGAC, not a separate OpenKit-designed policy language. An NGAC feature MAY be missing when it is explicitly out of scope, but every implemented NGAC concept MUST match the NGAC definitions, standard terms and described semantics. (`A-POL-1`; tier 1; enforced by: review)
+- Product adapters MAY expose friendlier names. The mapping MUST stay in the adapters and MUST NOT change the Policy Kernel concept definitions. Core MUST keep NGAC as the long-term standard and MUST NOT create a parallel OpenKit-specific authorization model. (`A-POL-2`; tier 1; enforced by: review)
 
 ## Subject
 

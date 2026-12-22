@@ -32,7 +32,7 @@ Every one of the 768 Core anchors across the ten anchored Core documents receive
 
 Future promises and guarantees of the same kind receive a tier under the same standard. Under the review rule in `docs/core/doctrine.md`, a review finding about a case already classified as `tier 3` is not a finding unless it supplies evidence that the case is not rare in the supported deployment, in which case the finding requests re-tiering rather than adding Tier 3 automation.
 
-Under `ENG-NO-CONVERSION-PRE020-1222` and the 2026-12-22 clean-base sprint ruling, v0.2.0 is a fresh-install breaking release with no real-use data requiring conversion; tables, stores, codecs, record kinds, older layers, disabled features, Tier 3 automatic machinery, and internal tests may be removed freely from branch `sprint/clean-base-1222` (anchored at tag `ref/pre-clean-20261222`), recording removed persisted record kinds and any Tier 1 regrowth items in the sprint ledger.
+Under `ENG-NO-CONVERSION-PRE020-1222` and the 2026-12-22 clean-base sprint rulings, v0.2.0 is a fresh-install breaking release with no real-use data requiring conversion; tables, stores, codecs, record kinds, older layers, disabled features, Tier 3 automatic machinery, and internal tests may be removed freely from branch `dev` (anchored at tag `ref/pre-clean-20261222`), recording removed persisted record kinds and any Tier 1 regrowth items in the sprint ledger. Mixed anchors follow the scoping rule in `docs/core/doctrine.md#guarantee-tiers`: ordinary obligations and authority rechecks stay enforced at Tier 1 or Tier 2, intra-process clauses never authorize distributed handoff or version-negotiation machinery, and genuinely rare failure paths stay visible with their existing human exit.
 
 ## Premises
 
