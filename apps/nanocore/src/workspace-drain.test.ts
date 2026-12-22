@@ -1,11 +1,12 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createGate, getGate } from './runtime/gate.js';
 import { goalOperations } from './runtime/goal-commands.js';
 import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
@@ -33,6 +34,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { disposeCores, ok, seedTeam, startCore } from './test-support/core-process.js';
 import {
   archiveWorkspaceOffMain,
   recoverWorkspaceLifecyclesOffMain,
@@ -43,6 +45,11 @@ import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
 } from './workspace-snapshot-service.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, rm: vi.fn(fs.rm) };
+});
 
 let dataRoot: string;
 let workspaceId: string;
@@ -245,80 +252,7 @@ it.each(['allocating', 'lost'])(
   async (state) => {
     await shutdownAllCoreStorageClients();
     await prepareDatabases(dataRoot, { freshInitialization: true });
-    const HOST = 'nh_lost';
-    const physicalEpoch = allocateEntityId('hepoch');
-    const sandbox = allocateEntityId('sbxi');
-    const target = { targetId: HOST, identityId: HOST, deploymentId: 'dep' };
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'allocate',
-      ...target,
-      observedAt: '2026-12-22T01:00:00.000Z',
-    });
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'ready',
-      ...target,
-      connectionGeneration: 1,
-      predecessorFenced: true,
-      ready: true,
-      freshEmpty: true,
-      physicalEpoch,
-      receiptStoreId: 'a'.repeat(64),
-      hostSequence: 1,
-      observedAt: '2026-12-22T01:00:05.000Z',
-    });
-    const work = {
-      workspaceId,
-      threadId: allocateEntityId('th'),
-      responsibleUserId: caller.userId,
-      purpose: 'work' as const,
-      layout: {
-        family: 'openkit-base',
-        version: '1',
-        uid: 1000,
-        gid: 1000,
-        workingDirectory: '/workspace',
-        platform: { architecture: 'x86_64', os: 'linux' },
-        targets: [{ target: '/workspace' }],
-      } satisfies WorkerStorageLayout,
-    };
-    const now = '2026-12-22T01:01:00.000Z';
-    const { contributorRef } = prepareWorkerStorageContributor(
-      { storageRef: 'vol_1', workspaceId: work.workspaceId, contributors: [] },
-      work,
-      now,
-      1
-    );
-    await mutateWorkerStorageBindingOffMain(dataRoot, {
-      kind: 'create-and-reserve',
-      ...work,
-      storageRef: 'vol_1',
-      expectedRevision: 1,
-      deploymentId: 'dep',
-      runtimeTargetId: HOST,
-      launchId: 'launch_1',
-      sandboxBindingRef: 'bind_1',
-      authorizedContributorRefs: [contributorRef],
-      sandboxAllocation: {
-        sandboxRuntimeId: sandbox,
-        sandboxBindingRef: 'bind_1',
-        sandboxIntegrationBindingRef: 'int_1',
-        sandboxCompatibilityKey: 'compat_1',
-        originPhysicalEpoch: physicalEpoch,
-        imageDigest: `sha256:${'b'.repeat(64)}`,
-        createRequestId: 'req_1',
-        allocDeadlineAt: '2026-12-22T01:10:00.000Z',
-        maxActiveTurns: 1,
-      },
-      now,
-    });
-
-    if (state === 'lost')
-      await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-        kind: 'lease-expired',
-        targetId: HOST,
-        expectedPhysicalEpoch: physicalEpoch,
-        observedAt: '2026-12-22T01:05:00.000Z',
-      });
+    await seedSandbox(dataRoot, workspaceId, caller.userId, state);
     await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
     expect(
       (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() }))
@@ -364,7 +298,7 @@ it('W8 follows W5 with one archive receipt and no separate delete command', asyn
   }
 });
 
-it('boot carries the W4 command from the W5 cut through W8', async () => {
+async function stageDeletion() {
   const client = getCoreStorageClient(dataRoot);
   const core = coreTarget(dataRoot);
   const adminCaller = caller;
@@ -413,6 +347,186 @@ it('boot carries the W4 command from the W5 cut through W8', async () => {
     );
     expect(finish.value.lifecycleState).toBe('archived');
   });
+  return deletionRequest;
+}
+
+it('boot never adopts a sealed preparation interrupted before W8', async () => {
+  const requestId = await stageDeletion();
+  const client = getCoreStorageClient(dataRoot);
+  const write = client.write.bind(client);
+  let interrupted = false;
+  const attempt = vi
+    .spyOn(client, 'write')
+    .mockImplementation(async (target, operation, input, options) => {
+      if (operation === workspaceStorageOperations.ops.lifecycleArchiveDelete) {
+        interrupted = true;
+        throw new Error('Interrupted after sealing.');
+      }
+      return write(target, operation, input, options);
+    });
+  try {
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  } finally {
+    attempt.mockRestore();
+  }
+  expect(interrupted).toBe(true);
+  const backups = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+  const closures = join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId);
+  const sealed = [readdirSync(backups), readdirSync(closures)];
+  expect(sealed.map((files) => files.length)).toEqual([1, 1]);
+  await shutdownAllCoreStorageClients();
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  expect(await lifecycleState()).toBe('archived');
+  expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(true);
+  expect([readdirSync(backups), readdirSync(closures)]).toEqual(sealed);
+  expect(
+    await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
+  ).toMatchObject({ state: 'archived', deletionPending: true });
+});
+
+it('a busy retired tree cannot break boot for healthy Workspaces', async () => {
+  await stageDeletion();
+  const healthy = await createWorkspaceOffMain(dataRoot, {
+    caller,
+    requestId: randomUUID(),
+    name: 'Other',
+  });
+  const root = join(dataRoot, 'workspaces', workspaceId);
+  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  let busy = 0;
+  const remove = vi.mocked(fsPromises.rm).mockImplementation(async (path, options) => {
+    if (path === root) {
+      busy++;
+      throw Object.assign(new Error('Busy.'), { code: 'EBUSY' });
+    }
+    return actual.rm(path, options);
+  });
+  try {
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  } finally {
+    remove.mockRestore();
+  }
+  expect(busy).toBeGreaterThan(0);
+  expect(await lifecycleState()).toBe('deleted');
+  expect(existsSync(root)).toBe(true);
+  expect(
+    await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId: healthy.id })
+  ).toMatchObject({ record: { lifecycleState: 'active' } });
+  await shutdownAllCoreStorageClients();
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  expect(existsSync(root)).toBe(false);
+});
+
+it('W9 admits only the delete chain on a blocked Archiving Workspace', async () => {
+  const team = await seedTeam();
+  try {
+    await seedSandbox(team.dataRoot, team.workspaceId, team.owner.userId, 'lost');
+    await shutdownAllCoreStorageClients();
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+    const target = { workspaceId: team.workspaceId };
+    for (const person of [team.owner, team.administrator]) {
+      const requestId = randomUUID();
+      const start = () =>
+        core.call(
+          'workspace.archive',
+          { ...target, deleteAfter: true },
+          team.owner.session,
+          requestId
+        );
+      expect((await start()).body.code).toBe('workspace_lifecycle_conflict');
+      expect((await start()).body.code).toBe('workspace_lifecycle_conflict');
+      expect((await core.call('workspace.read', target, person.session)).status).toBe(403);
+      expect((await core.call('workspace.unarchive', target, team.member.session)).status).toBe(
+        403
+      );
+      expect(ok(await core.call('workspace.unarchive', target, person.session))).toMatchObject({
+        state: 'active',
+      });
+    }
+  } finally {
+    await disposeCores();
+  }
+}, 60000);
+
+async function seedSandbox(dataRoot: string, workspaceId: string, userId: string, state: string) {
+  const HOST = 'nh_lost';
+  const physicalEpoch = allocateEntityId('hepoch');
+  const sandbox = allocateEntityId('sbxi');
+  const target = { targetId: HOST, identityId: HOST, deploymentId: 'dep' };
+  await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+    kind: 'allocate',
+    ...target,
+    observedAt: '2026-12-22T01:00:00.000Z',
+  });
+  await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+    kind: 'ready',
+    ...target,
+    connectionGeneration: 1,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: true,
+    physicalEpoch,
+    receiptStoreId: 'a'.repeat(64),
+    hostSequence: 1,
+    observedAt: '2026-12-22T01:00:05.000Z',
+  });
+  const work = {
+    workspaceId,
+    threadId: allocateEntityId('th'),
+    responsibleUserId: userId,
+    purpose: 'work' as const,
+    layout: {
+      family: 'openkit-base',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'x86_64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    } satisfies WorkerStorageLayout,
+  };
+  const now = '2026-12-22T01:01:00.000Z';
+  const { contributorRef } = prepareWorkerStorageContributor(
+    { storageRef: 'vol_1', workspaceId: work.workspaceId, contributors: [] },
+    work,
+    now,
+    1
+  );
+  await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'create-and-reserve',
+    ...work,
+    storageRef: 'vol_1',
+    expectedRevision: 1,
+    deploymentId: 'dep',
+    runtimeTargetId: HOST,
+    launchId: 'launch_1',
+    sandboxBindingRef: 'bind_1',
+    authorizedContributorRefs: [contributorRef],
+    sandboxAllocation: {
+      sandboxRuntimeId: sandbox,
+      sandboxBindingRef: 'bind_1',
+      sandboxIntegrationBindingRef: 'int_1',
+      sandboxCompatibilityKey: 'compat_1',
+      originPhysicalEpoch: physicalEpoch,
+      imageDigest: `sha256:${'b'.repeat(64)}`,
+      createRequestId: 'req_1',
+      allocDeadlineAt: '2026-12-22T01:10:00.000Z',
+      maxActiveTurns: 1,
+    },
+    now,
+  });
+
+  if (state === 'lost')
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'lease-expired',
+      targetId: HOST,
+      expectedPhysicalEpoch: physicalEpoch,
+      observedAt: '2026-12-22T01:05:00.000Z',
+    });
+}
+
+it('boot carries the W4 command from the W5 cut through W8', async () => {
+  const deletionRequest = await stageDeletion();
   await shutdownAllCoreStorageClients();
   await recoverWorkspaceLifecyclesOffMain(dataRoot);
   expect(await lifecycleState()).toBe('deleted');

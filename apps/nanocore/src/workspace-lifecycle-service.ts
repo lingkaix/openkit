@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { lstat, rm } from 'node:fs/promises';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
@@ -14,6 +14,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { workspaceDeletionClosureRoot } from './workspace-deletion-evidence.js';
 import {
   cleanupWorkspaceRestoreStagingIfPresent,
   readWorkspaceMemberStatusOffMain,
@@ -22,6 +23,7 @@ import {
 import {
   captureWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
+  workspaceBackupBundleDir,
 } from './workspace-snapshot-service.js';
 
 function deriveDeterministicPrefixedV7Id(prefix: string, seed: readonly string[]): string {
@@ -470,6 +472,21 @@ export async function deleteWorkspaceOffMain(
   );
 }
 
+// Only absence permits a first preparation. A prior cut is evidence for inspection, not authority to erase.
+async function requireAbsentPreparation(path: string) {
+  try {
+    await lstat(path);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new OperationError(
+    'recovery_required',
+    'Inspect the earlier deletion preparation before authorizing a new request.',
+    409
+  );
+}
+
 async function deleteUnderGate(
   dataRoot: string,
   input: ArchiveDelete,
@@ -557,7 +574,15 @@ async function deleteUnderGate(
         );
       }
 
-      // Capture a verified final operational backup (idempotent across crash/retry for same requestId).
+      if (reg.record.deleteAfter) {
+        await requireAbsentPreparation(
+          workspaceBackupBundleDir(dataRoot, input.workspaceId, recoveryBackupId)
+        );
+        await requireAbsentPreparation(
+          workspaceDeletionClosureRoot(dataRoot, input.workspaceId, closureId)
+        );
+      }
+      // The same publisher gate covers the absence checks and preparation.
       const backupReport = await captureWorkspaceBackupOffMain(dataRoot, {
         caller: CORE_CALLER,
         workspaceId: input.workspaceId,
@@ -587,7 +612,7 @@ async function deleteUnderGate(
     const deleteCaller = input.caller;
     const closedGeneration = reg.record.activeDbGeneration ?? 1;
     const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
-    await client.withWorkspaceFreeze(input.workspaceId, async () => {
+    const cleaned = await client.withWorkspaceFreeze(input.workspaceId, async () => {
       if (!isAlreadyDeleted && recoveryBackupManifestDigest !== null) {
         await client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
           caller: deleteCaller,
@@ -631,14 +656,21 @@ async function deleteUnderGate(
         check: 'retired',
       });
       invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-      await rm(workspaceRoot, { recursive: true, force: true });
+      // W8 has committed. A local cleanup failure leaves this root retired for boot, not a failed deletion.
+      try {
+        await rm(workspaceRoot, { recursive: true, force: true });
+        return true;
+      } catch {
+        console.warn('Workspace cleanup remains pending.', input.workspaceId);
+        return false;
+      }
     });
 
     return {
       workspaceId: input.workspaceId,
       requestId: input.requestId,
       status: 'deleted',
-      phase: existsSync(workspaceRoot) ? 'deleted' : 'cleaned',
+      phase: cleaned ? 'cleaned' : 'deleted',
       recoveryBackupId,
       closureId,
       retainedStaging: false,

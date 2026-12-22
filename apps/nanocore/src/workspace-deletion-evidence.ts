@@ -575,7 +575,7 @@ export function existingWorkspaceDeletionClosureRoot(
   return root;
 }
 
-function workspaceDeletionClosureRoot(
+export function workspaceDeletionClosureRoot(
   dataRoot: string,
   workspaceId: string,
   closureId: string

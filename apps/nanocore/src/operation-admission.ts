@@ -759,13 +759,17 @@ async function admitWorkspace(
   const registered = resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId];
   const terminal = registered?.lifecycleState === 'deleted';
   const pending = registered?.status === 'deleting' && registered.lifecycleState === 'archived';
-  const deletionAccess = terminal || pending;
+  const drainingDelete =
+    registered?.status === 'deleting' &&
+    registered.lifecycleState === 'archiving' &&
+    registered.deleteAfter === 1;
+  const deletionAccess = terminal || pending || drainingDelete;
   // Admission grants only the named operation. Storage binds replay to its original person and request.
   if (
     deletionAccess &&
     (entry.kind !== 'public' ||
       !(
-        id === 'workspace.delete' ||
+        (drainingDelete ? id === 'workspace.unarchive' : id === 'workspace.delete') ||
         id === 'workspace.archive' ||
         (pending && id === 'workspace.read')
       ) ||

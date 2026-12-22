@@ -142,7 +142,11 @@ function workspaceBackupParentDir(dataRoot: string, workspaceId: string): string
   return resolveDataRootPath(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
 }
 
-function workspaceBackupBundleDir(dataRoot: string, workspaceId: string, backupId: string): string {
+export function workspaceBackupBundleDir(
+  dataRoot: string,
+  workspaceId: string,
+  backupId: string
+): string {
   return join(workspaceBackupParentDir(dataRoot, workspaceId), backupId);
 }
 

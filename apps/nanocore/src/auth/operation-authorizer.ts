@@ -914,10 +914,14 @@ function readProductAuthorizationInput(
                   const row = workspaceRegistryRowFromAuthority(authority, target.workspaceId);
                   const pending = row?.status === 'deleting' && row.lifecycleState === 'archived';
                   const terminal = row?.lifecycleState === 'deleted';
+                  const drainingDelete =
+                    row?.status === 'deleting' &&
+                    row.lifecycleState === 'archiving' &&
+                    row.deleteAfter === 1;
                   return {
                     eligible:
                       !!row &&
-                      (pending || terminal) &&
+                      (pending || terminal || drainingDelete) &&
                       isUserActiveFromAuthority(authority, row.ownerUserId),
                     owner: row?.ownerUserId === actor.userId,
                     pending,
