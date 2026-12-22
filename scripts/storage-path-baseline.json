@@ -46,6 +46,7 @@
   "artifact-reviews.ts": {
     "native-database": 25,
     "transaction": 3,
+    "second-writer": 3,
     "retired-path": 1
   },
   "auth/access-token-lifecycle-native.ts": {
@@ -53,7 +54,8 @@
   },
   "auth/access-token-store.ts": {
     "native-database": 15,
-    "transaction": 1
+    "transaction": 1,
+    "second-writer": 5
   },
   "auth/admin-recovery-native.ts": {
     "native-database": 4
@@ -68,10 +70,12 @@
     "native-database": 4
   },
   "auth/bootstrap-token.ts": {
-    "native-database": 7
+    "native-database": 7,
+    "second-writer": 1
   },
   "auth/canonical-user-records.ts": {
-    "native-database": 3
+    "native-database": 3,
+    "second-writer": 1
   },
   "auth/identity-tx.ts": {
     "native-database": 3
@@ -95,26 +99,17 @@
     "retired-path": 1
   },
   "auth/nanohost-transport-token-store.ts": {
-    "native-database": 3,
     "retired-path": 1
   },
-  "auth/operation-authorizer.ts": {
-    "native-database": 6
-  },
-  "auth/user-disable-native.ts": {
-    "native-database": 6,
-    "receipt-write": 1
-  },
   "auth/user-lifecycle.ts": {
-    "native-database": 4
+    "native-database": 4,
+    "second-writer": 2
   },
   "auth/workspace-membership-native.ts": {
     "native-database": 13,
-    "transaction": 3,
-    "receipt-write": 3
-  },
-  "bootstrap/audit.ts": {
-    "retired-path": 1
+    "transaction": 2,
+    "receipt-write": 2,
+    "second-writer": 2
   },
   "bootstrap/boot-workspace-walk.ts": {
     "native-database": 1
@@ -142,9 +137,6 @@
     "native-database": 1
   },
   "config/administration-configuration.ts": {
-    "retired-path": 1
-  },
-  "config/runtime-config.ts": {
     "retired-path": 1
   },
   "config/worker-git-read-correction.ts": {
@@ -325,31 +317,11 @@
   "operation-composition.ts": {
     "retired-path": 1
   },
-  "operation-invocation.ts": {
-    "native-database": 1
-  },
-  "operation-json-routes.ts": {
-    "retired-path": 1
-  },
-  "operation-resolvers.ts": {
-    "native-database": 5,
-    "retired-path": 1
-  },
-  "policy/configuration.ts": {
-    "native-database": 1
-  },
   "policy/goal-domains.ts": {
-    "native-database": 2
+    "native-database": 1
   },
   "policy/permission-decisions.ts": {
-    "native-database": 17,
-    "transaction": 2
-  },
-  "policy/resource-policy-operations.ts": {
-    "native-database": 4
-  },
-  "policy/resource-policy-requests.ts": {
-    "native-database": 2
+    "native-database": 11
   },
   "policy/test-support/e10-agent-fixture.ts": {
     "native-database": 1,
@@ -430,7 +402,8 @@
   },
   "runtime/nanohost-harness-records.ts": {
     "native-database": 119,
-    "transaction": 1
+    "transaction": 1,
+    "second-writer": 11
   },
   "runtime/nanohost-harness.ts": {
     "retired-path": 1
@@ -466,7 +439,8 @@
     "retired-path": 1
   },
   "runtime/runtime-evidence.ts": {
-    "native-database": 8
+    "native-database": 8,
+    "second-writer": 1
   },
   "runtime/scheduler-admission-operations.ts": {
     "native-database": 4,
@@ -557,47 +531,22 @@
     "native-database": 6,
     "retired-path": 1
   },
-  "runtime/workspace-apply-plans.ts": {
-    "retired-path": 1
-  },
-  "runtime/workspace-backend-handoff.ts": {
-    "retired-path": 1
-  },
-  "runtime/workspace-baseline-publication.ts": {
-    "retired-path": 1
-  },
-  "runtime/workspace-capture-publication.ts": {
-    "retired-path": 1
-  },
   "runtime/workspace-filesystem-staging.ts": {
     "native-database": 2
-  },
-  "runtime/workspace-reconciliation-read.ts": {
-    "native-database": 2
-  },
-  "runtime/workspace-reconciliation-records.ts": {
-    "retired-path": 1
   },
   "runtime/workspace-source-admission.ts": {
     "native-database": 2
   },
-  "runtime/workspace-stage-review.ts": {
-    "retired-path": 1
-  },
   "runtime/workspace-sync-operations.ts": {
-    "native-database": 19,
-    "retired-path": 1
-  },
-  "runtime/workspace-sync-records.ts": {
-    "native-database": 1,
-    "transaction": 1
+    "native-database": 1
   },
   "scheduler-records.ts": {
-    "native-database": 22,
-    "transaction": 3
+    "native-database": 15,
+    "second-writer": 2
   },
   "storage/access-token-revocation-records.ts": {
-    "native-database": 1
+    "native-database": 1,
+    "second-writer": 1
   },
   "storage/app-db.ts": {
     "native-database": 6
@@ -725,7 +674,8 @@
     "native-database": 4
   },
   "storage/test-support/vault-retained-fixtures.ts": {
-    "native-database": 5
+    "native-database": 5,
+    "second-writer": 2
   },
   "storage/test-support/workspace-deletion-routes.fixture.ts": {
     "native-database": 2
@@ -759,7 +709,8 @@
     "transaction": 1
   },
   "storage/vault-home-writer.ts": {
-    "native-database": 1
+    "native-database": 1,
+    "second-writer": 1
   },
   "storage/vault-homes.ts": {
     "native-database": 6
@@ -807,22 +758,12 @@
     "native-database": 20,
     "retired-path": 1
   },
-  "storage/workspace-materialization-records.ts": {
-    "native-database": 8
-  },
   "storage/workspace-owner-records.ts": {
     "native-database": 6,
     "transaction": 1
   },
-  "storage/workspace-reconciliation-records.ts": {
-    "native-database": 4,
-    "transaction": 2
-  },
   "storage/workspace-restore-inventory.ts": {
     "native-database": 1
-  },
-  "storage/workspace-review-publication.ts": {
-    "retired-path": 1
   },
   "storage/workspace-review-records.ts": {
     "native-database": 7
@@ -913,6 +854,7 @@
     "retired-path": 1
   },
   "workspace-sharing.ts": {
-    "native-database": 17
+    "native-database": 17,
+    "second-writer": 8
   }
 }

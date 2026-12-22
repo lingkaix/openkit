@@ -4,7 +4,7 @@
  *
  * Main asks the storage worker through registered operations. Production code outside the storage
  * mechanism therefore opens no database, starts no transaction, and writes no receipt or audit row of
- * its own. Code that still does is listed with its count in `storage-path-baseline.json`; a file may
+ * its own, and a table that a registered write changes has no other writer. Code that still does is listed with its count in `storage-path-baseline.json`; a file may
  * only lose entries. `--update` records lower counts and never higher ones.
  */
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -49,6 +49,10 @@ const RULES = {
     say: 'use appendAuditEvent inside the write, or recordServerAuditEvent and its siblings',
     owners: ['audit-events.ts'],
   },
+  'second-writer': {
+    say: 'a registered write owns this table; delete this statement or move it into that write',
+    owners: ['storage/migrate.ts'],
+  },
   'retired-path': {
     find: /\/(?:control-store-worker(?:-client)?|core-write-ports|control-store-admission\w*)\.js'/g,
     say: 'this module is deleted; use the registered operation of the owner',
@@ -62,8 +66,21 @@ function withoutComments(text) {
   );
 }
 
+const WRITE =
+  /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+[`"]?([a-z]\w+)/g;
+
+/** Splits write statements: one that is prepared runs on a raw handle, any other in a storage write. */
+function writeStatements(text) {
+  return [...text.matchAll(WRITE)].map((match) => ({
+    index: match.index,
+    table: match[1],
+    raw: /\.prepare(?:<[^(]*>)?\(\s*[`'"]\s*$/.test(text.slice(0, match.index)),
+  }));
+}
+
 const found = {};
 const places = {};
+const sources = new Map();
 for (const entry of readdirSync(source, { recursive: true, withFileTypes: true })) {
   if (!entry.isFile() || !entry.name.endsWith('.ts') || /\.(?:test|bench)\.ts$/.test(entry.name)) {
     continue;
@@ -71,12 +88,19 @@ for (const entry of readdirSync(source, { recursive: true, withFileTypes: true }
   const path = join(entry.parentPath, entry.name);
   const file = relative(source, path);
   if (file.startsWith('test-support/')) continue;
-  const text = withoutComments(readFileSync(path, 'utf8'));
+  sources.set(file, withoutComments(readFileSync(path, 'utf8')));
+}
+const statements = new Map([...sources].map(([file, text]) => [file, writeStatements(text)]));
+const ownedTables = new Set(
+  [...statements.values()].flat().flatMap(({ raw, table }) => (raw ? [] : [table]))
+);
+for (const [file, text] of sources) {
   for (const [rule, { find, owners }] of Object.entries(RULES)) {
     if (owners.includes(file)) continue;
-    const lines = [...text.matchAll(find)].map(
-      (match) => text.slice(0, match.index).split('\n').length
-    );
+    const matches = find
+      ? [...text.matchAll(find)]
+      : statements.get(file).filter(({ raw, table }) => raw && ownedTables.has(table));
+    const lines = matches.map(({ index }) => text.slice(0, index).split('\n').length);
     if (lines.length === 0) continue;
     found[file] ??= {};
     found[file][rule] = lines.length;
