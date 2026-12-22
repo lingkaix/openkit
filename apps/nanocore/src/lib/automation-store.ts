@@ -24,7 +24,7 @@ import type { CoreDb } from '../storage/db.js';
 import { ControlStoreWorkerError } from '../storage/lifecycle-commit-p03.js';
 import {
   canonicalScheduledTurnPublicationIssue,
-  decideProvedOccurrenceSettlement,
+  matchesOccurrence,
   type RecurringOccurrence,
   type Schedule,
 } from '../storage/recurring-records.js';
@@ -403,25 +403,6 @@ export class AutomationStore {
       return value;
     });
   }
-
-  async settle(
-    r: RecurringOccurrence,
-    outcome: NonNullable<RecurringOccurrence['outcome']>
-  ): Promise<RecurringOccurrence> {
-    return this.withWorkspaceGate(r.workspaceId, 'write', async (target) => {
-      const { value } = await getCoreStorageClient(this.coreDb.dataRoot).write(
-        target,
-        automationStorageOps.outcome,
-        {
-          workspaceId: r.workspaceId,
-          caller: CORE_CALLER,
-          queueEntryId: r.queueEntryId,
-          outcome,
-        }
-      );
-      return value;
-    });
-  }
 }
 
 /** Verifies off-Main that an automation queue entry matches its Core reservation, live canonical User + membership, accepted Workspace occurrence, and canonical Turn before dispatch. */
@@ -480,7 +461,12 @@ export async function verifyAutomationQueueEntryForDispatch(
     if (!(error instanceof StoreRecordNotFoundError)) throw error;
     turn = null;
   }
-  const proved = decideProvedOccurrenceSettlement(occurrence, liveEntry, turn);
-  if (proved.kind !== 'accepted') return null;
+  if (
+    occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
+    !matchesOccurrence(occurrence, liveEntry) ||
+    canonicalScheduledTurnPublicationIssue(liveEntry, turn) !== null
+  ) {
+    return null;
+  }
   return { occurrence };
 }

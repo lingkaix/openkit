@@ -161,76 +161,8 @@ export function canonicalScheduledTurnPublicationIssue(
   return null;
 }
 
-/** Proved settlement outcome derived strictly from the stored reservation and canonical Turn. */
-export type ProvedOccurrenceSettlement =
-  | { readonly kind: 'accepted' }
-  | { readonly kind: 'refused' }
-  | { readonly kind: 'contradiction'; readonly reason: string };
-
-/**
- * Single authoritative decision returning the settlement outcome proved by the stored Core
- * reservation and canonical Workspace Turn, or the contradiction between them.
- */
-export function decideProvedOccurrenceSettlement(
-  occurrence: RecurringOccurrence,
-  reservation: CoreSchedulerQueueEntry | null,
-  turn: ScheduledTurnMetadataLike | null
-): ProvedOccurrenceSettlement {
-  if (!turn && (!reservation || reservation.status === 'cancelled')) {
-    return { kind: 'refused' };
-  }
-  if (!reservation) {
-    return { kind: 'contradiction', reason: 'turn_without_reservation' };
-  }
-  if (reservation.status !== 'queued' && reservation.status !== 'admitted') {
-    return { kind: 'contradiction', reason: `reservation_status_${reservation.status}` };
-  }
-  if (
-    occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
-    !matchesOccurrence(occurrence, reservation)
-  ) {
-    return { kind: 'contradiction', reason: 'reservation_occurrence_mismatch' };
-  }
-  const issue = canonicalScheduledTurnPublicationIssue(reservation, turn);
-  if (issue !== null) {
-    return { kind: 'contradiction', reason: issue };
-  }
-  return { kind: 'accepted' };
-}
-
-/** Unified settlement decision covering first acceptance, refusal, replay, and contradiction. */
-export function decideOccurrenceSettlement(input: {
-  readonly occurrence: RecurringOccurrence;
-  readonly requested: NonNullable<RecurringOccurrence['outcome']>;
-  readonly reservation: CoreSchedulerQueueEntry | null;
-  readonly turn: ScheduledTurnMetadataLike | null;
-}):
-  | { readonly action: 'replay'; readonly occurrence: RecurringOccurrence }
-  | { readonly action: 'commit'; readonly outcome: NonNullable<RecurringOccurrence['outcome']> }
-  | { readonly action: 'conflict'; readonly reason: string } {
-  if (input.occurrence.outcome !== null) {
-    return isDeepStrictEqual(input.occurrence.outcome, input.requested)
-      ? { action: 'replay', occurrence: input.occurrence }
-      : { action: 'conflict', reason: 'outcome_contradiction' };
-  }
-  const proved = decideProvedOccurrenceSettlement(input.occurrence, input.reservation, input.turn);
-  if (proved.kind !== input.requested.kind) {
-    return {
-      action: 'conflict',
-      reason: proved.kind === 'contradiction' ? proved.reason : `proved_${proved.kind}`,
-    };
-  }
-  return { action: 'commit', outcome: input.requested };
-}
-
 type Owner = Pick<WorkspaceDb, 'sqlite' | 'workspaceId'>;
 type Row = { schemaVersion: number; record_json: string };
-export function findRecurringAutomationFromDb(db: Owner, id: string) {
-  const row = drizzle(db.sqlite).get<Row>(
-    sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_schedules WHERE id=${id} AND workspace_id=${db.workspaceId}`
-  );
-  return row ? readRetainedV1(row, () => readRecurringSchedule(row.record_json)) : null;
-}
 export function findOccurrence(
   db: Owner,
   key: { queueEntryId: string } | { scheduleId: string; eventKey: string }

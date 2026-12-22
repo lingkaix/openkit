@@ -20,7 +20,6 @@ import {
   recurringPrefixThrough,
 } from '../lib/recurring-cadence.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { readTurnRow } from '../runtime/history-records.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -29,7 +28,6 @@ import {
   type StorageWriteTx,
 } from './core-write-operation-table.js';
 import {
-  decideOccurrenceSettlement,
   type ExpiredOccurrenceRange,
   ExpiredOccurrenceRangeSchema,
   occurrenceIdentity,
@@ -39,7 +37,6 @@ import {
   readRecurringSchedule,
   type Schedule,
 } from './recurring-records.js';
-import { readSchedulerAdmissionByIdInTx } from './scheduler-storage-ops.js';
 import {
   authorizeWorkspaceCaller,
   CORE_CALLER,
@@ -139,11 +136,6 @@ interface RecordEventPayload extends WorkspaceScopedPayload {
   readonly timestamp: string;
 }
 
-interface SettleOutcomePayload extends WorkspaceScopedPayload {
-  readonly queueEntryId: string;
-  readonly outcome: NonNullable<RecurringOccurrence['outcome']>;
-}
-
 interface IsActiveMemberPayload extends WorkspaceScopedPayload {
   readonly userId: string;
 }
@@ -207,15 +199,6 @@ const EVENT_ENVELOPE_KEYS = new Set([
   'threadId',
   'prompt',
   'timestamp',
-]);
-const OUTCOME_ENVELOPE_KEYS = new Set(['workspaceId', 'caller', 'queueEntryId', 'outcome']);
-const ACCEPTED_OUTCOME_KEYS = new Set(['kind', 'at']);
-const REFUSED_OUTCOME_KEYS = new Set(['kind', 'at', 'reason']);
-const VALID_REFUSAL_REASONS = new Set([
-  'thread_busy',
-  'authority_denied',
-  'selection_unavailable',
-  'admission_failed',
 ]);
 const FORBIDDEN_AUTH_METADATA_KEYS = new Set([
   'userId',
@@ -937,63 +920,6 @@ function recordEventOccurrenceInTx(
   return occurrence;
 }
 
-function settleOutcomeInTx(
-  tx: StorageWriteTx,
-  coreTx: StorageReadTx,
-  payload: SettleOutcomePayload
-): RecurringOccurrence {
-  const existing = readOccurrenceByKey(tx, payload.workspaceId, {
-    queueEntryId: payload.queueEntryId,
-  });
-  if (!existing) {
-    throw new StorageOperationRefusalError('automation_not_found', {
-      owner: 'Execution',
-      check: 'outcome-occurrence',
-      stage: 'execute',
-    });
-  }
-  const reservation = readSchedulerAdmissionByIdInTx(
-    coreTx,
-    existing.queueEntryId,
-    payload.workspaceId
-  );
-  const turnRow = readTurnRow(
-    tx,
-    { kind: 'workspace', workspaceId: payload.workspaceId },
-    existing.turnId
-  );
-  const decision = decideOccurrenceSettlement({
-    occurrence: existing,
-    requested: payload.outcome,
-    reservation,
-    turn: turnRow?.turn ?? null,
-  });
-  if (decision.action === 'replay') {
-    return decision.occurrence;
-  }
-  if (decision.action === 'conflict') {
-    throw new StorageOperationRefusalError('automation_conflict', {
-      owner: 'Execution',
-      check: `outcome-${decision.reason}`,
-      stage: 'execute',
-    });
-  }
-  const settled: RecurringOccurrence = {
-    ...existing,
-    outcome: decision.outcome,
-  };
-  const env = writeRetainedV1(settled);
-  tx.run(
-    `UPDATE recurring_occurrences
-     SET record_json = ?, schema_version = ?
-     WHERE id = ?`,
-    JSON.stringify(settled),
-    env.schemaVersion,
-    settled.id
-  );
-  return settled;
-}
-
 /** Sealed Execution operations for recurring automations. */
 export const automationStorageOperations = defineOwnerStorageOperations('Execution', {
   isActiveMember: {
@@ -1490,75 +1416,6 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     receipt: { mode: 'none' },
     handler: (ctx, p: RecordEventPayload): RecurringOccurrence =>
       recordEventOccurrenceInTx(ctx.tx, ctx.coreTx!, p),
-  },
-
-  outcome: {
-    kind: 'write',
-    op: 'execution.automation.outcome',
-    families: ['workspace'],
-    readsCore: true,
-    validateInput: (payload: unknown): SettleOutcomePayload => {
-      const { workspaceId, caller, raw } = parseWorkspaceScope(
-        payload,
-        'execution.automation.outcome'
-      );
-      assertAllowedKeys(raw, OUTCOME_ENVELOPE_KEYS, 'outcome-envelope-keys');
-      const outObj = assertObject(raw.outcome, 'outcome');
-      let outcome: NonNullable<RecurringOccurrence['outcome']>;
-      if (outObj.kind === 'accepted') {
-        assertAllowedKeys(outObj, ACCEPTED_OUTCOME_KEYS, 'outcome-accepted-keys');
-        const at = assertNonEmptyString(outObj.at, 'outcome.at');
-        if (!Number.isFinite(Date.parse(at))) {
-          throw new StorageOperationRefusalError('invalid_request', {
-            owner: 'Execution',
-            check: 'outcome.at',
-            stage: 'validate',
-          });
-        }
-        outcome = { kind: 'accepted', at };
-      } else if (outObj.kind === 'refused') {
-        assertAllowedKeys(outObj, REFUSED_OUTCOME_KEYS, 'outcome-refused-keys');
-        const at = assertNonEmptyString(outObj.at, 'outcome.at');
-        const reason = assertNonEmptyString(outObj.reason, 'outcome.reason');
-        if (!Number.isFinite(Date.parse(at)) || !VALID_REFUSAL_REASONS.has(reason)) {
-          throw new StorageOperationRefusalError('invalid_request', {
-            owner: 'Execution',
-            check: 'outcome.reason',
-            stage: 'validate',
-          });
-        }
-        outcome = {
-          kind: 'refused',
-          at,
-          reason: reason as Extract<
-            NonNullable<RecurringOccurrence['outcome']>,
-            { readonly kind: 'refused' }
-          >['reason'],
-        };
-      } else {
-        throw new StorageOperationRefusalError('invalid_request', {
-          owner: 'Execution',
-          check: 'outcome.kind',
-          stage: 'validate',
-        });
-      }
-      return {
-        workspaceId,
-        caller,
-        queueEntryId: assertNonEmptyString(raw.queueEntryId, 'queueEntryId'),
-        outcome,
-      };
-    },
-    bindSubject: (p: SettleOutcomePayload) => `workspace:${p.workspaceId}`,
-    authorize: (_ctx, p: SettleOutcomePayload) => authorizeCoreOnly(p.caller),
-    validateOutput: (value: unknown): RecurringOccurrence => value as RecurringOccurrence,
-    answer: {
-      requested: (_ctx, p: SettleOutcomePayload) => p.queueEntryId,
-      key: (occurrence: RecurringOccurrence) => occurrence.queueEntryId,
-    },
-    receipt: { mode: 'none' },
-    handler: (ctx, p: SettleOutcomePayload): RecurringOccurrence =>
-      settleOutcomeInTx(ctx.tx, ctx.coreTx!, p),
   },
 });
 

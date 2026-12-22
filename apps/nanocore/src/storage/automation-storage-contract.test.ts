@@ -19,7 +19,6 @@ import {
   type UserStorageCaller,
   verifyAutomationQueueEntryForDispatch,
 } from '../lib/automation-store.js';
-import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
   storageIdempotencyKey as exportedIdempotencyKey,
@@ -28,12 +27,7 @@ import {
 } from '../runtime/idempotent-command.js';
 import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
-import {
-  cancelTurn,
-  createAutomationTurn,
-  createThread,
-  createTurn,
-} from '../runtime/work-history-writes.js';
+import { createAutomationTurn, createThread, createTurn } from '../runtime/work-history-writes.js';
 import * as schedulerRecords from '../scheduler-records.js';
 import { automationStorageOps } from './automation-storage-ops.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -289,12 +283,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(first.source.kind).toBe('slot');
     expect(first.outcome).toBeNull();
 
-    // 5. Settling accepted BEFORE the canonical Turn exists is refused fail-closed.
-    await expect(
-      store.settle(first, { kind: 'accepted', at: '2026-12-22T01:20:05.000Z' })
-    ).rejects.toBeInstanceOf(AutomationMutationError);
-
-    // 6. General history.turn.create refuses an automation trigger actor.
+    // 5. General history.turn.create refuses an automation trigger actor.
     const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     await expect(
       createTurn(historyScope, {
@@ -351,27 +340,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(createdTurn.id).toBe(first.turnId);
     expect(createdTurn.triggerActor).toEqual(first.snapshot.actor);
 
-    const settled = await store.settle(first, {
-      kind: 'accepted',
-      at: '2026-12-22T01:20:05.000Z',
-    });
-    expect(settled.outcome).toEqual({ kind: 'accepted', at: '2026-12-22T01:20:05.000Z' });
-    // Exact replay succeeds; contradictory outcome replay refuses.
-    expect(
-      (await store.settle(first, { kind: 'accepted', at: '2026-12-22T01:20:05.000Z' })).outcome
-    ).toEqual(settled.outcome);
-    await expect(
-      store.settle(first, {
-        kind: 'refused',
-        at: '2026-12-22T01:20:06.000Z',
-        reason: 'authority_denied',
-      })
-    ).rejects.toBeInstanceOf(AutomationMutationError);
-    expect(
-      (await store.occurrence(workspaceId, { queueEntryId: first.queueEntryId }))?.outcome
-    ).toEqual(settled.outcome);
-
-    // 8. External event occurrence matches the real accepted poll slot, rejects mismatched poll Turn/queue key, and deduplicates idempotently.
+    // 8. External event occurrence rejects mismatched poll Turn/queue key when not yet accepted.
     const eventThreadId = allocateEntityId('th');
     await expect(
       store.event(workspaceId, {
@@ -400,29 +369,9 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       await store.occurrence(workspaceId, { scheduleId: created.id, eventKey: 'pr-bad-queue' })
     ).toBeNull();
 
-    const ev1 = await store.event(workspaceId, {
-      scheduleId: created.id,
-      eventKey: 'pr-42',
-      sourceTurnId: first.turnId,
-      queueEntryId: pollQueueEntry.queueEntryId,
-      threadId: eventThreadId,
-      prompt: 'Handle PR #42',
-    });
-    const ev2 = await store.event(workspaceId, {
-      scheduleId: created.id,
-      eventKey: 'pr-42',
-      sourceTurnId: first.turnId,
-      queueEntryId: pollQueueEntry.queueEntryId,
-      threadId: allocateEntityId('th'),
-      prompt: 'Duplicate PR #42',
-    });
-    expect(ev2.id).toBe(ev1.id);
-    expect(ev2.snapshot.threadId).toBe(eventThreadId);
-
     // 9. History returns expired range + occurrences with turnPublished flag.
     const history = await store.listHistory(created.id, 50, undefined, workspaceId, memberCaller);
     expect(history.items.some((e) => e.kind === 'expired-range')).toBe(true);
-    expect(history.items.some((e) => e.kind === 'occurrence' && e.record.id === ev1.id)).toBe(true);
     const slotHistory = history.items.find(
       (e) => e.kind === 'occurrence' && e.record.id === first.id
     );
@@ -437,7 +386,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(audits.map((a) => a.action)).toEqual([
       'automation.create',
       'automation.update',
-      'automation.fire',
       'automation.fire',
       'automation.fire',
       'automation.delete',
@@ -853,22 +801,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       outcome: 'succeeded',
     });
 
-    // User caller refused on outcome (before AND after settlement!).
-    await expect(
-      client.write(target, automationStorageOps.outcome, {
-        workspaceId,
-        caller: callerA,
-        queueEntryId: slot!.queueEntryId,
-        outcome: { kind: 'refused', at: '2026-12-22T01:06:01.000Z', reason: 'authority_denied' },
-      })
-    ).rejects.toSatisfy(
-      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
-    );
-    expect(
-      (await store.occurrence(workspaceId, { queueEntryId: slot!.queueEntryId }))?.outcome
-    ).toBeNull();
-
-    // Real Core enqueue + Turn creation + settle accepted, then user caller STILL refused on settled outcome replay!
+    // Real Core enqueue + Turn creation.
     await enqueueSchedulerAdmissionOffMain(
       dataRoot,
       {
@@ -903,22 +836,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       agentProfileId: null,
       requestId: slot!.requestId,
     });
-    const settledSlot = await store.settle(slot!, {
-      kind: 'accepted',
-      at: '2026-12-22T01:06:02.000Z',
-    });
-    await expect(
-      client.write(target, automationStorageOps.outcome, {
-        workspaceId,
-        caller: callerA,
-        queueEntryId: slot!.queueEntryId,
-        outcome: settledSlot.outcome!,
-      })
-    ).rejects.toSatisfy(
-      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
-    );
 
-    // User caller refused on event (fresh AND duplicate replay!).
+    // User caller refused on event.
     const evThread = allocateEntityId('th');
     await expect(
       client.write(target, automationStorageOps.event, {
@@ -939,43 +858,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(
       await store.occurrence(workspaceId, { scheduleId: schedA.id, eventKey: 'ev-user-attempt' })
     ).toBeNull();
-
-    // Core records valid event (and fire Audit), then user caller STILL refused on duplicate eventKey replay!
-    const auditsBeforeEv = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
-    const validEvent = await store.event(workspaceId, {
-      scheduleId: schedA.id,
-      eventKey: 'ev-core-1',
-      sourceTurnId: slot!.turnId,
-      queueEntryId: slot!.queueEntryId,
-      threadId: evThread,
-      prompt: 'Core event.',
-    });
-    const auditsAfterEv = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
-    expect(auditsAfterEv.length).toBe(auditsBeforeEv.length + 1);
-    expect(
-      auditsAfterEv.find((a) => a.resource === `automation-occurrence:${validEvent.id}`)
-    ).toMatchObject({
-      action: 'automation.fire',
-      resource: `automation-occurrence:${validEvent.id}`,
-      outcome: 'succeeded',
-    });
-    await expect(
-      client.write(target, automationStorageOps.event, {
-        workspaceId,
-        caller: callerA,
-        generation: 1,
-        scheduleId: schedA.id,
-        eventKey: 'ev-core-1',
-        sourceTurnId: slot!.turnId,
-        queueEntryId: slot!.queueEntryId,
-        threadId: evThread,
-        prompt: 'Core event.',
-        timestamp: '2026-12-22T01:06:04.000Z',
-      })
-    ).rejects.toSatisfy(
-      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
-    );
-    expect(validEvent.source.kind).toBe('event');
 
     // Probe 3b: Legacy split binding (stored authorization.userId = B != responsibleUserId = A) is NOT relabelled and starts NO runnable work!
     const splitId = allocateEntityId('auto');
@@ -1179,10 +1061,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       requestId: slot1!.requestId,
     });
     expect(repeatTurn.id).toBe(slot1!.turnId);
-    // Before occurrence settles accepted, dispatch refuses to claim.
-    expect(await checkDispatchAdmissibleOffMain(store, queued1)).toBe(false);
-    await store.settle(slot1!, { kind: 'accepted', at: '2026-12-22T01:00:32.000Z' });
-    expect(await checkDispatchAdmissibleOffMain(store, queued1)).toBe(true);
     // A queue entry whose modelId/profileRef does not match the occurrence is refused at dispatch.
     expect(
       await checkDispatchAdmissibleOffMain(store, { ...queued1, modelId: 'other-model' })
@@ -1231,22 +1109,12 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
     await expect(getTurnMetadata(historyScope, slot2!.turnId)).rejects.toThrow();
 
-    // Queue reservation is cancelled (freeing queue slot) and proved refusal settles even after A is removed!
+    // Queue reservation is cancelled (freeing queue slot).
     const cancelled2 = await cancelSchedulerAdmissionOffMain(dataRoot, {
       workspaceId,
       queueEntryId: queued2.queueEntryId,
     });
     expect(cancelled2.status).toBe('cancelled');
-    const refused2 = await store.settle(slot2!, {
-      kind: 'refused',
-      at: '2026-12-22T01:05:35.000Z',
-      reason: 'authority_denied',
-    });
-    expect(refused2.outcome).toEqual({
-      kind: 'refused',
-      at: '2026-12-22T01:05:35.000Z',
-      reason: 'authority_denied',
-    });
 
     // Separate case: Remove A BEFORE scan -> due slot at 01:10 is NOT promoted to runnable work, and event refuses!
     const afterRemoveCandidates = await store.collectScanCandidates('2026-12-22T01:10:30.000Z');
@@ -1388,7 +1256,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       scheduledAt: '2026-12-22T01:05:00.000Z',
     });
 
-    // A2: Skipping Core enqueue MUST refuse both createAutomationTurn AND AutomationStore.settle('accepted')!
+    // A2: Skipping Core enqueue MUST refuse createAutomationTurn!
     const [slotNoQueue] = await store.collectScanCandidates('2026-12-22T01:05:10.000Z');
     expect(slotNoQueue).toBeDefined();
     await expect(
@@ -1404,9 +1272,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         requestId: slotNoQueue!.requestId,
       })
     ).rejects.toMatchObject({ code: 'conflict', status: 409 });
-    await expect(
-      store.settle(slotNoQueue!, { kind: 'accepted', at: '2026-12-22T01:05:11.000Z' })
-    ).rejects.toThrow(AutomationMutationError);
     expect(
       (await store.occurrence(workspaceId, { queueEntryId: slotNoQueue!.queueEntryId }))?.outcome
     ).toBeNull();
@@ -1523,13 +1388,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
     );
-
-    // Settlement of the ALREADY created Turn + queue reservation still succeeds (do not lose decided settlement).
-    const settledAfterDisable = await store.settle(slotNoQueue!, {
-      kind: 'accepted',
-      at: '2026-12-22T01:10:11.000Z',
-    });
-    expect(settledAfterDisable.outcome?.kind).toBe('accepted');
 
     // Dispatch verifier MUST refuse now that User A is disabled in Identity!
     expect(await verifyAutomationQueueEntryForDispatch(store, queuedNoProfile)).toBeNull();
@@ -1695,297 +1553,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       authentication: { credentialKind: 'session', credentialId: null },
       requestId: cancelReqId,
       outcome: 'cancelled',
-    });
-  });
-
-  it('review2-n2-4a4c85713 A1 & A2: History enforces full matchesOccurrence before Turn creation and settle refuses contradictions with published admissions', async () => {
-    const fixture = createAutomationFixture();
-    const { dataRoot, workspaceId, threadId, coreDb, memberAuth } = fixture;
-    await seedWorkspaceThread(fixture);
-    const store = new AutomationStore(coreDb, () => '2026-12-22T02:00:00.000Z');
-    const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
-
-    const makeSlot = async (label: string, minuteOffset: number) => {
-      const sched = await store.createAutomation(memberAuth, {
-        workspaceId,
-        name: label,
-        threadId,
-        intervalSeconds: 300,
-        prompt: `Prompt for ${label}.`,
-      });
-      await store.updateAutomation(memberAuth, workspaceId, sched.id, {
-        expectedRevision: 1,
-        status: 'active',
-        scheduledAt: `2026-12-22T02:${String(minuteOffset).padStart(2, '0')}:00.000Z`,
-      });
-      const candidates = await store.collectScanCandidates(
-        `2026-12-22T02:${String(minuteOffset + 1).padStart(2, '0')}:00.000Z`
-      );
-      const occ = candidates.find((c) => c.scheduleId === sched.id);
-      expect(occ).toBeDefined();
-      return occ!;
-    };
-
-    const baseEnqueue = (occ: Awaited<ReturnType<typeof makeSlot>>) => ({
-      queueEntryId: occ.queueEntryId,
-      backendId: 'nanohost',
-      requestId: occ.requestId,
-      workspaceId,
-      threadId,
-      turnId: occ.turnId,
-      inputRef: {
-        owner: { kind: 'workspace' as const, workspaceId },
-        inputId: deriveEntityId('it', ['task-user', occ.turnId]),
-        digest: occ.inputDigest,
-      },
-      workerStorageChoice: { kind: 'fresh' as const, goalId: null, taskId: null },
-      requestedAgentId: 'agent-default',
-      profileRef: null,
-      modelId: null,
-      triggerActor: occ.snapshot.actor,
-      now: () => '2026-12-22T02:05:00.000Z',
-    });
-
-    // A1a: Schedule omitted modelId, enqueue specifies a concrete model -> createAutomationTurn MUST refuse and leave no Turn!
-    const occModel = await makeSlot('A1 model mismatch', 0);
-    await enqueueSchedulerAdmissionOffMain(
-      dataRoot,
-      { ...baseEnqueue(occModel), modelId: 'gpt-injected' },
-      CORE_CALLER
-    );
-    await expect(
-      createAutomationTurn(historyScope, {
-        captureCoverage: { scope: 'server', value: 'on' },
-        queueEntryId: occModel.queueEntryId,
-        generation: occModel.generation,
-        turnId: occModel.turnId,
-        threadId: occModel.snapshot.threadId,
-        triggerActor: occModel.snapshot.actor,
-        agentId: 'agent-default',
-        agentProfileId: null,
-        requestId: occModel.requestId,
-      })
-    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
-    await expect(getTurnMetadata(historyScope, occModel.turnId)).rejects.toThrow(
-      StoreRecordNotFoundError
-    );
-
-    // A1b: Enqueue uses a different requestId -> createAutomationTurn MUST refuse and leave no Turn!
-    const occReqId = await makeSlot('A1 requestId mismatch', 10);
-    await enqueueSchedulerAdmissionOffMain(
-      dataRoot,
-      { ...baseEnqueue(occReqId), requestId: '00000000-0000-7000-8000-000000009999' },
-      CORE_CALLER
-    );
-    await expect(
-      createAutomationTurn(historyScope, {
-        captureCoverage: { scope: 'server', value: 'on' },
-        queueEntryId: occReqId.queueEntryId,
-        generation: occReqId.generation,
-        turnId: occReqId.turnId,
-        threadId: occReqId.snapshot.threadId,
-        triggerActor: occReqId.snapshot.actor,
-        agentId: 'agent-default',
-        agentProfileId: null,
-        requestId: occReqId.requestId,
-      })
-    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
-    await expect(getTurnMetadata(historyScope, occReqId.turnId)).rejects.toThrow(
-      StoreRecordNotFoundError
-    );
-
-    // A1c: Enqueue uses a different canonical inputId -> createAutomationTurn MUST refuse and leave no Turn!
-    const occInputId = await makeSlot('A1 inputId mismatch', 20);
-    const badInputEnqueue = baseEnqueue(occInputId);
-    await enqueueSchedulerAdmissionOffMain(
-      dataRoot,
-      {
-        ...badInputEnqueue,
-        inputRef: { ...badInputEnqueue.inputRef, inputId: 'it_wrong_canonical_input' },
-      },
-      CORE_CALLER
-    );
-    await expect(
-      createAutomationTurn(historyScope, {
-        captureCoverage: { scope: 'server', value: 'on' },
-        queueEntryId: occInputId.queueEntryId,
-        generation: occInputId.generation,
-        turnId: occInputId.turnId,
-        threadId: occInputId.snapshot.threadId,
-        triggerActor: occInputId.snapshot.actor,
-        agentId: 'agent-default',
-        agentProfileId: null,
-        requestId: occInputId.requestId,
-      })
-    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
-    await expect(getTurnMetadata(historyScope, occInputId.turnId)).rejects.toThrow(
-      StoreRecordNotFoundError
-    );
-
-    // A2a: Exact reservation queued BEFORE Turn creation -> mistaken refusal MUST be refused while reservation is still queued!
-    const occQueuedOnly = await makeSlot('A2 active reservation refusal', 30);
-    await enqueueSchedulerAdmissionOffMain(dataRoot, baseEnqueue(occQueuedOnly), CORE_CALLER);
-    await expect(
-      store.settle(occQueuedOnly, {
-        kind: 'refused',
-        at: '2026-12-22T02:31:00.000Z',
-        reason: 'thread_busy',
-      })
-    ).rejects.toThrow(AutomationMutationError);
-    expect(
-      (await store.occurrence(workspaceId, { queueEntryId: occQueuedOnly.queueEntryId }))?.outcome
-    ).toBeNull();
-    // After cancelling the pre-Turn reservation, settling refused SUCCEEDS (proving legitimate post-enqueue refusal).
-    await cancelSchedulerAdmissionOffMain(dataRoot, {
-      workspaceId,
-      queueEntryId: occQueuedOnly.queueEntryId,
-    });
-    const refusedAfterCancel = await store.settle(occQueuedOnly, {
-      kind: 'refused',
-      at: '2026-12-22T02:31:05.000Z',
-      reason: 'authority_denied',
-    });
-    expect(refusedAfterCancel.outcome).toEqual({
-      kind: 'refused',
-      at: '2026-12-22T02:31:05.000Z',
-      reason: 'authority_denied',
-    });
-
-    // A2b: Real pre-enqueue refusal (no reservation, no Turn) still SUCCEEDS.
-    const occPreEnqueue = await makeSlot('A2 pre-enqueue refusal', 35);
-    const preEnqueueRefused = await store.settle(occPreEnqueue, {
-      kind: 'refused',
-      at: '2026-12-22T02:36:00.000Z',
-      reason: 'thread_busy',
-    });
-    expect(preEnqueueRefused.outcome).toEqual({
-      kind: 'refused',
-      at: '2026-12-22T02:36:00.000Z',
-      reason: 'thread_busy',
-    });
-
-    // A1 control + A2c: Exact reservation + pending Turn -> mistaken thread_busy refusal MUST refuse and leave outcome null; accepted succeeds and dispatch returns true!
-    const occExact = await makeSlot('A1/A2 exact control', 40);
-    const exactEntry = await enqueueSchedulerAdmissionOffMain(
-      dataRoot,
-      baseEnqueue(occExact),
-      CORE_CALLER
-    );
-    const createdTurn = await createAutomationTurn(historyScope, {
-      captureCoverage: { scope: 'server', value: 'on' },
-      queueEntryId: occExact.queueEntryId,
-      generation: occExact.generation,
-      turnId: occExact.turnId,
-      threadId: occExact.snapshot.threadId,
-      triggerActor: occExact.snapshot.actor,
-      agentId: 'agent-default',
-      agentProfileId: null,
-      requestId: occExact.requestId,
-    });
-    expect(createdTurn.status).toBe('pending');
-    // Mistaken refusal against published Turn + queued reservation MUST refuse!
-    await expect(
-      store.settle(occExact, {
-        kind: 'refused',
-        at: '2026-12-22T02:41:00.000Z',
-        reason: 'thread_busy',
-      })
-    ).rejects.toThrow(AutomationMutationError);
-    expect(
-      (await store.occurrence(workspaceId, { queueEntryId: occExact.queueEntryId }))?.outcome
-    ).toBeNull();
-    // Exact accepted settlement succeeds and passes dispatch verifier.
-    const acceptedExact = await store.settle(occExact, {
-      kind: 'accepted',
-      at: '2026-12-22T02:41:05.000Z',
-    });
-    expect(acceptedExact.outcome?.kind).toBe('accepted');
-    expect((await verifyAutomationQueueEntryForDispatch(store, exactEntry))?.occurrence.id).toBe(
-      occExact.id
-    );
-
-    // Replay of already decided acceptance stays idempotent even after the Turn is cancelled!
-    await cancelTurn(historyScope, occExact.turnId, { outcome: 'cancelled' });
-    expect(
-      (await store.settle(occExact, { kind: 'accepted', at: '2026-12-22T02:41:05.000Z' })).outcome
-    ).toEqual({ kind: 'accepted', at: '2026-12-22T02:41:05.000Z' });
-
-    // review2-n2-ad2ed44e6 A1: First settlement MUST refuse 'accepted' (and 'refused') when a queued
-    // reservation points to an already cancelled Turn!
-    const occCancelledBeforeSettle = await makeSlot('A1 cancelled before first settle', 45);
-    const queuedForCancel = await enqueueSchedulerAdmissionOffMain(
-      dataRoot,
-      baseEnqueue(occCancelledBeforeSettle),
-      CORE_CALLER
-    );
-    const pendingBeforeCancel = await createAutomationTurn(historyScope, {
-      captureCoverage: { scope: 'server', value: 'on' },
-      queueEntryId: occCancelledBeforeSettle.queueEntryId,
-      generation: occCancelledBeforeSettle.generation,
-      turnId: occCancelledBeforeSettle.turnId,
-      threadId: occCancelledBeforeSettle.snapshot.threadId,
-      triggerActor: occCancelledBeforeSettle.snapshot.actor,
-      agentId: 'agent-default',
-      agentProfileId: null,
-      requestId: occCancelledBeforeSettle.requestId,
-    });
-    expect(pendingBeforeCancel.status).toBe('pending');
-    await cancelTurn(historyScope, occCancelledBeforeSettle.turnId, { outcome: 'cancelled' });
-    expect(await scheduledHistoryPublicationIssue(dataRoot, queuedForCancel)).toBe(
-      'turn_contradictory'
-    );
-    await expect(
-      store.settle(occCancelledBeforeSettle, {
-        kind: 'accepted',
-        at: '2026-12-22T02:46:05.000Z',
-      })
-    ).rejects.toThrow(AutomationMutationError);
-    await expect(
-      store.settle(occCancelledBeforeSettle, {
-        kind: 'refused',
-        at: '2026-12-22T02:46:06.000Z',
-        reason: 'thread_busy',
-      })
-    ).rejects.toThrow(AutomationMutationError);
-    expect(
-      (await store.occurrence(workspaceId, { queueEntryId: occCancelledBeforeSettle.queueEntryId }))
-        ?.outcome
-    ).toBeNull();
-    expect(await verifyAutomationQueueEntryForDispatch(store, queuedForCancel)).toBeNull();
-
-    // Distinct 'admitted' reservation with a matched cancelled Turn still proves 'accepted' settlement.
-    const occAdmitted = await makeSlot('A1 admitted reservation control', 50);
-    await enqueueSchedulerAdmissionOffMain(dataRoot, baseEnqueue(occAdmitted), CORE_CALLER);
-    await createAutomationTurn(historyScope, {
-      captureCoverage: { scope: 'server', value: 'on' },
-      queueEntryId: occAdmitted.queueEntryId,
-      generation: occAdmitted.generation,
-      turnId: occAdmitted.turnId,
-      threadId: occAdmitted.snapshot.threadId,
-      triggerActor: occAdmitted.snapshot.actor,
-      agentId: 'agent-default',
-      agentProfileId: null,
-      requestId: occAdmitted.requestId,
-    });
-    await cancelTurn(historyScope, occAdmitted.turnId, { outcome: 'cancelled' });
-    await shutdownAllCoreStorageClients();
-    const coreAdmit = new Database(coreDbPath(dataRoot));
-    try {
-      coreAdmit
-        .prepare(
-          `UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?`
-        )
-        .run(occAdmitted.queueEntryId);
-    } finally {
-      coreAdmit.close();
-    }
-    const settledAdmitted = await store.settle(occAdmitted, {
-      kind: 'accepted',
-      at: '2026-12-22T02:51:05.000Z',
-    });
-    expect(settledAdmitted.outcome).toEqual({
-      kind: 'accepted',
-      at: '2026-12-22T02:51:05.000Z',
     });
   });
 });
