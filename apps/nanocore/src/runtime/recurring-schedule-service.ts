@@ -1,14 +1,12 @@
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { deriveEntityId } from '@openkit/protocol';
-import {
-  canPublishScheduledEvent,
-  currentWorkspaceAuthority,
-} from '../auth/operation-authorizer.js';
+import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { type AutomationStore, scheduledHistoryPublicationIssue } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { canPublishScheduledEvent } from '../policy/worker-lineage-authorizer.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
 import { findSchedulerAdmissionForStartOffMain } from '../storage/scheduler-storage-ops.js';
@@ -174,7 +172,7 @@ export async function validatePollSource(
     session.id !== source.launchId ||
     session.environmentPackageSnapshotId !== source.packageSnapshotId ||
     session.agentId !== turn.agentId ||
-    !canPublishScheduledEvent(coreDb, input.store, source)
+    !canPublishScheduledEvent(coreDb, input.store, entry, source.triggerActor)
   )
     throw deniedPoll();
 }

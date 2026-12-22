@@ -8,7 +8,7 @@ import {
   UpdateAutomationRequestSchema,
 } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import {
@@ -243,6 +243,21 @@ export class AutomationStore {
     mutation: AutomationDefinitionMutation,
     auth?: Auth
   ): Promise<Schedule | null> {
+    if (
+      (auth?.actor !== undefined && auth.actor.userId !== userId) ||
+      (auth?.caller !== undefined && (auth.caller.kind !== 'user' || auth.caller.userId !== userId))
+    ) {
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    }
+    const caller: StorageCaller = auth?.caller ?? {
+      kind: 'user',
+      userId,
+      isDeploymentAdministrator: false,
+    };
     const record = await this.withWorkspaceGate(
       workspaceId,
       'write',
@@ -252,11 +267,7 @@ export class AutomationStore {
           automationStorageOps.define,
           {
             workspaceId,
-            caller: auth?.caller ?? {
-              kind: 'user',
-              userId,
-              isDeploymentAdministrator: false,
-            },
+            caller,
             timestamp: this.now(),
             userId,
             mutation,

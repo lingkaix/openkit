@@ -9,7 +9,6 @@ import {
   ReasoningEffortSchema,
   readRetainedV1,
   UserIdSchema,
-  writeRetainedV1,
 } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -327,83 +326,6 @@ function workspaceQueueInputRef(workspaceId: string, ref: WorkInputRef): WorkInp
   )
     throw new SchedulerAdmissionTransitionError('Scheduler admission input reference is invalid.');
   return { owner: { kind: 'workspace', workspaceId }, inputId: ref.inputId, digest: ref.digest };
-}
-
-/**
- * Creates one queued scheduler admission entry.
- *
- * @param coreDb Open Core database handle.
- * @param input Admission metadata.
- * @returns Stored admission entry.
- * @throws SchedulerAdmissionTransitionError on changed-input replay or the internal queue bound.
- */
-export function createSchedulerAdmissionEntry(
-  coreDb: CoreDb,
-  input: CreateSchedulerAdmissionEntryInput
-): CoreSchedulerQueueEntry {
-  const timestamp = input.now?.() ?? new Date().toISOString();
-  const triggerActor = ActorRefSchema.parse(input.triggerActor);
-  const storageChoice = input.workerStorageChoice
-    ? parseSchedulerWorkerStorageChoice(input.workerStorageChoice)
-    : null;
-  if (!input.backendId)
-    throw new SchedulerAdmissionTransitionError('Configured backend identity is required.');
-  const inputHash = schedulerAdmissionInputHash({
-    ...input,
-    triggerActor,
-    workerStorageChoice: storageChoice,
-  });
-  const entry = findSchedulerAdmissionForStart(coreDb, input);
-  if (entry) {
-    if (entry.queueEntryId !== input.queueEntryId || entry.inputHash !== inputHash)
-      throw new SchedulerAdmissionTransitionError(
-        'Scheduler admission request conflicts with its retained input.'
-      );
-    return entry;
-  }
-  const queued = coreDb.sqlite
-    .prepare("SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'")
-    .get() as { count: number };
-  if (queued.count >= 20)
-    throw new SchedulerAdmissionTransitionError('Scheduler admission queue is full.', 'queue-full');
-  coreDb.sqlite
-    .prepare(`INSERT INTO scheduler_admission_entries (
-      queue_entry_id, backend_id, input_hash, request_id, workspace_id, thread_id, turn_id,
-      input_id, input_digest,
-      worker_storage_choice_json, requested_agent_id, profile_ref, model_id, reasoning_effort,
-      enqueued_at, status, denial_reason, trigger_actor_json,
-      server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json, schema_version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(
-      input.queueEntryId,
-      input.backendId,
-      inputHash,
-      input.requestId ?? null,
-      input.workspaceId,
-      input.threadId,
-      input.turnId,
-      input.inputRef.inputId,
-      input.inputRef.digest,
-      storageChoice ? JSON.stringify(storageChoice) : null,
-      input.requestedAgentId,
-      input.profileRef ?? null,
-      input.modelId ?? null,
-      input.reasoningEffort !== undefined
-        ? ReasoningEffortSchema.parse(input.reasoningEffort)
-        : null,
-      timestamp,
-      'queued',
-      null,
-      JSON.stringify(triggerActor),
-      input.serverAdminTokenId ?? null,
-      input.credentialRef
-        ? JSON.stringify(SchedulerCredentialRefSchema.parse(input.credentialRef))
-        : null,
-      input.workspaceCwd ?? null,
-      JSON.stringify(input.workspaceRoots ?? []),
-      writeRetainedV1({}).schemaVersion
-    );
-  return requireSchedulerAdmissionEntry(coreDb, input.queueEntryId);
 }
 
 /**

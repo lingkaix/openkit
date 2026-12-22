@@ -18,6 +18,7 @@ import {
   recurringNominalMatches,
   recurringPrefixThrough,
 } from '../lib/recurring-cadence.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -274,11 +275,14 @@ function buildSnapshotFromSchedule(
   };
 }
 
-function defineScheduleInTx(tx: StorageWriteTx, payload: DefineSchedulePayload): Schedule | null {
-  const { workspaceId, timestamp, userId, mutation, actor, authentication } = payload;
-  const auditActor = actor
-    ? ({ kind: 'user', id: actor.userId } as const)
-    : ({ kind: 'user', id: userId } as const);
+function defineScheduleInTx(
+  tx: StorageWriteTx,
+  payload: DefineSchedulePayload,
+  grant: StorageCaller
+): Schedule | null {
+  const { workspaceId, timestamp, mutation, authentication } = payload;
+  const actingUserId = grant.kind === 'user' ? grant.userId : payload.userId;
+  const auditActor = { kind: 'user', id: actingUserId } as const;
 
   if (mutation.action === 'create') {
     const input = CreateAutomationRequestSchema.strict().parse(mutation.input);
@@ -300,8 +304,8 @@ function defineScheduleInTx(tx: StorageWriteTx, payload: DefineSchedulePayload):
       ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
       ...(input.profileId !== undefined ? { profileId: input.profileId } : {}),
       ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
-      responsibleUserId: userId,
-      actor: { kind: 'automation', id: mutation.id, responsibleUserId: userId },
+      responsibleUserId: actingUserId,
+      actor: { kind: 'automation', id: mutation.id, responsibleUserId: actingUserId },
       status: 'paused',
       revision: 1,
       authorization: null,
@@ -397,7 +401,7 @@ function defineScheduleInTx(tx: StorageWriteTx, payload: DefineSchedulePayload):
     nextScheduledAt = null;
     authorization = null;
   } else {
-    authorization = { userId, revision: nextRevision };
+    authorization = { userId: actingUserId, revision: nextRevision };
     if (input.scheduledAt !== undefined) {
       const scheduledMs = Date.parse(input.scheduledAt);
       if (
@@ -1086,15 +1090,27 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
       };
     },
     bindSubject: (p: DefineSchedulePayload) => `workspace:${p.workspaceId}`,
-    authorize: (ctx, p: DefineSchedulePayload) =>
-      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    authorize: (ctx, p: DefineSchedulePayload) => {
+      if (p.caller.kind === 'user') {
+        if (
+          p.userId !== p.caller.userId ||
+          (p.actor !== undefined && p.actor.userId !== p.caller.userId)
+        ) {
+          return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+      } else if (p.actor !== undefined && p.actor.userId !== p.userId) {
+        return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller);
+    },
     validateOutput: (value: unknown): Schedule | null => value as Schedule | null,
     answer: {
       requested: (_ctx, p: DefineSchedulePayload) => p.mutation.id,
       key: (schedule: Schedule | null) => schedule?.id ?? null,
     },
     receipt: { mode: 'none' },
-    handler: (ctx, p: DefineSchedulePayload): Schedule | null => defineScheduleInTx(ctx.tx, p),
+    handler: (ctx, p: DefineSchedulePayload, grant: StorageCaller): Schedule | null =>
+      defineScheduleInTx(ctx.tx, p, grant),
   },
 
   scan: {

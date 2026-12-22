@@ -15,7 +15,9 @@ import {
   type IdempotentCommandStoreLike,
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import * as schedulerRecords from '../scheduler-records.js';
+import { automationStorageOps } from './automation-storage-ops.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { storageIdempotencyKey } from './core-write-operation-table.js';
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
@@ -30,6 +32,7 @@ import {
   retryDeniedSchedulerAdmissionOffMain,
 } from './scheduler-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -269,6 +272,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
   });
 
   it('runs scheduler admissions and automation.history completely off-Main without Main SQLite handles', async () => {
+    expect('createSchedulerAdmissionEntry' in schedulerRecords).toBe(false);
     const { dataRoot, workspaceId, userId, threadId, coreDb } = createAutomationFixture();
     const store = new AutomationStore(coreDb, () => '2026-12-22T01:00:00.000Z');
     const created = await store.createAutomation(userId, {
@@ -412,6 +416,74 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     await expect(store.listAuthorizedAutomations([workspaceId], nonMemberCaller)).rejects.toSatisfy(
       (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
     );
+
+    // Mismatched (userId, auth.actor, auth.caller) is refused fail-closed before touching schedules or audits.
+    await expect(
+      store.createAutomation(
+        nonMemberUserId,
+        {
+          workspaceId,
+          name: 'Mismatched caller',
+          threadId,
+          intervalSeconds: 300,
+          prompt: 'Must refuse.',
+        },
+        {
+          actor: { kind: 'session', userId: nonMemberUserId, sessionId: 'sess_1' },
+          authentication: { method: 'session', sessionId: 'sess_1' },
+          caller: memberCaller,
+        }
+      )
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
+    );
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    await expect(
+      getCoreStorageClient(dataRoot).write(target, automationStorageOps.define, {
+        workspaceId,
+        caller: memberCaller,
+        timestamp: '2026-12-22T01:00:00.000Z',
+        userId: nonMemberUserId,
+        actor: { kind: 'session', userId: nonMemberUserId, sessionId: 'sess_1' },
+        mutation: {
+          action: 'create',
+          id: allocateEntityId('auto'),
+          input: {
+            workspaceId,
+            name: 'Direct mismatched caller',
+            threadId,
+            intervalSeconds: 300,
+            prompt: 'Must refuse.',
+          },
+        },
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
+    );
+    await expect(
+      getCoreStorageClient(dataRoot).write(target, automationStorageOps.define, {
+        workspaceId,
+        caller: memberCaller,
+        timestamp: '2026-12-22T01:00:00.000Z',
+        userId,
+        actor: { kind: 'session', userId: nonMemberUserId, sessionId: 'sess_1' },
+        mutation: {
+          action: 'create',
+          id: allocateEntityId('auto'),
+          input: {
+            workspaceId,
+            name: 'Direct mismatched actor',
+            threadId,
+            intervalSeconds: 300,
+            prompt: 'Must refuse.',
+          },
+        },
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
+    );
+    expect(await store.listAuthorizedAutomations([workspaceId], memberCaller)).toEqual([]);
+    expect(await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)).toEqual([]);
 
     // Active member succeeds.
     const created = await store.createAutomation(userId, {
