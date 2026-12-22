@@ -187,7 +187,7 @@ interface StoredCandidateSetRow {
   readonly payloadJson: string;
 }
 
-function parseCandidateSetRow(
+export function parseCandidateSetRow(
   workspaceId: string,
   row: StoredCandidateSetRow
 ): { readonly raw: Record<string, unknown>; readonly record: CandidateSetRecord } {

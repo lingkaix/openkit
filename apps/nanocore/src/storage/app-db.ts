@@ -139,19 +139,19 @@ export function assertAppDefinitionMatches(db: AppDb): void {
   const row = db.sqlite
     .prepare('SELECT schema_digest AS schemaDigest FROM app_metadata LIMIT 1')
     .get() as { schemaDigest: string } | undefined;
-  readVerifiedAppDefinition(db, row?.schemaDigest);
+  readVerifiedAppDefinition(lightAppRoot(db.dataRoot, db.workspaceId, db.appId), row?.schemaDigest);
 }
 
-/** Rechecks exact retained definition authority without reopening or retaining a SQLite handle. */
+/** Reads the definition that an app names by its digest, from the directory of that app. */
 export function readVerifiedAppDefinition(
-  db: Pick<AppDb, 'dataRoot' | 'workspaceId' | 'appId'>,
+  appRoot: string,
   schemaDigest: string | undefined
 ): Buffer {
   if (!schemaDigest || !/^sha256:[0-9a-f]{64}$/.test(schemaDigest)) {
     throw new KernelCommandError('unavailable', 'App authority is incomplete.');
   }
   const definitionPath = join(
-    lightAppRoot(db.dataRoot, db.workspaceId, db.appId),
+    appRoot,
     'definitions',
     `${schemaDigest.slice('sha256:'.length)}.json`
   );

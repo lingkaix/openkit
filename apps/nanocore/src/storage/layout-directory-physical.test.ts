@@ -62,8 +62,8 @@ it('keeps earlier Workspace directories and never creates later paths after nati
   expect(caught(() => ensureWorkspaceLayoutRoot(root))).toBe(effect.failure);
 
   expect(statSync(root).isDirectory()).toBe(true);
-  expect(readdirSync(root).sort()).toEqual(['data', 'db', 'files']);
-  for (const name of ['data', 'db', 'files']) {
+  expect(readdirSync(root).sort()).toEqual(['db', 'files']);
+  for (const name of ['db', 'files']) {
     expect(statSync(join(root, name)).isDirectory()).toBe(true);
     expect(readdirSync(join(root, name))).toEqual([]);
   }

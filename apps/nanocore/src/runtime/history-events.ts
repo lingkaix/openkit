@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { type Item, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
 import {
   CONTENT_BODY_LIMITS,
+  type ContentBody,
   ContentBodySchema,
   type ContentOwner,
   readInlineContentBody,
@@ -111,7 +112,12 @@ export function readStoredItemBody(reader: HistoryReader, row: StoredItemColumns
   >;
   const content = ContentBodySchema.safeParse(descriptor);
   if (!content.success) throw historyIntegrityError('item-body');
-  const inline = readInlineContentBody(reader.owner, content.data);
+  return readBody(reader, content.data);
+}
+
+/** Reads the exact text of one stored body, from its row or from its file. */
+export function readBody(reader: HistoryReader, content: ContentBody): string {
+  const inline = readInlineContentBody(reader.owner, content);
   if (inline === undefined && reader.contentRoot === null) {
     throw historyIntegrityError('item-body-root');
   }
@@ -121,7 +127,7 @@ export function readStoredItemBody(reader: HistoryReader, row: StoredItemColumns
       readImmutableContentBytes(
         { root: reader.contentRoot as string, knowledgeBaseId: null, mount: 'backend-evidence' },
         reader.owner,
-        content.data,
+        content,
         CONTENT_BODY_LIMITS.fileBytes
       )
     )

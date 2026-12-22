@@ -229,7 +229,7 @@ export const METADATA_SQL = `SELECT
 /** One physical app, one admissible metadata row and the exact retained definition. */
 export function verifyMetadata(
   rows: AppMetadataRow[],
-  dataRoot: string,
+  appRoot: string,
   workspaceId: string,
   appId: string
 ): AppMetadataRow {
@@ -257,7 +257,7 @@ export function verifyMetadata(
       'unavailable',
       'Light App definition does not match its metadata.'
     );
-  readVerifiedAppDefinition({ dataRoot, workspaceId, appId }, row.schemaDigest);
+  readVerifiedAppDefinition(appRoot, row.schemaDigest);
   return row;
 }
 

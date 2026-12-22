@@ -518,7 +518,14 @@ function readResourceCatalog(
   dataRoot: string,
   owner: ResourceCatalogOwner
 ): ResourceCatalogDocument {
-  const path = resourceCatalogDocumentPath(dataRoot, owner);
+  return readResourceCatalogAt(resourceCatalogDocumentPath(dataRoot, owner), owner);
+}
+
+/** Reads a catalog from the file that holds it, so that a copy is read as the original is. */
+export function readResourceCatalogAt(
+  path: string,
+  owner: ResourceCatalogOwner
+): ResourceCatalogDocument {
   if (existsSync(path)) {
     const catalog = parseResourceCatalogDocument(JSON.parse(readFileSync(path, 'utf8')));
     assertCatalogScope(catalog, owner);
@@ -526,7 +533,7 @@ function readResourceCatalog(
     validateConnectors(catalog, owner);
     return catalog;
   }
-  if (catalogHasPublishedResidue(dataRoot, owner)) {
+  if (catalogHasPublishedResidue(dirname(path))) {
     throw new CatalogIntegrityError('Catalog authority is missing after publication.');
   }
   return { ...EMPTY_RESOURCE_CATALOG, scope: owner.kind };
@@ -1212,18 +1219,26 @@ export function readWorkspaceSkillSnapshot(input: {
 
 /** Rejects missing, unsafe or changed retained content before selection or disclosure. */
 function verifySkillSnapshot(
-  input: { readonly dataRoot: string; readonly workspaceId: string },
+  { dataRoot, workspaceId }: { readonly dataRoot: string; readonly workspaceId: string },
+  version: SkillVersionRecord
+): readonly OpenKitTreeEntry[] {
+  return verifySkillSnapshotAt(dirname(catalogDocumentPath(dataRoot, workspaceId)), version);
+}
+
+/** Proves that a catalog directory holds one Skill version exactly as its record describes it. */
+export function verifySkillSnapshotAt(
+  catalogRoot: string,
   version: SkillVersionRecord
 ): readonly OpenKitTreeEntry[] {
   if (version.contentState === 'purged')
     throw new CatalogContentUnavailableError(
       `Skill content was purged: ${version.entryId}/${version.digest}`
     );
-  const path = skillSnapshotPath(
-    input.dataRoot,
-    input.workspaceId,
+  const path = join(
+    catalogRoot,
+    'skill-snapshots',
     version.entryId,
-    version.digest
+    version.digest.slice('sha256:'.length)
   );
   if (!existsSync(path))
     throw new CatalogContentUnavailableError(
@@ -2047,8 +2062,7 @@ export function resourceCatalogDocumentPath(dataRoot: string, owner: ResourceCat
 }
 
 /** Returns true when canonical payloads survive without their owner document. */
-function catalogHasPublishedResidue(dataRoot: string, owner: ResourceCatalogOwner): boolean {
-  const root = dirname(resourceCatalogDocumentPath(dataRoot, owner));
+function catalogHasPublishedResidue(root: string): boolean {
   return ['skill-snapshots', 'plugin-snapshots', 'mcp-data'].some((name) =>
     directoryContainsFiles(join(root, name))
   );

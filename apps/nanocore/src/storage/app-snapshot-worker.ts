@@ -33,14 +33,15 @@ function highestRevision(request: SnapshotRequest, app: AppMetadataRow, activati
   const versions = new Map([[app.schemaRevision, app.schemaDigest]]);
   let highest = app.schemaRevision;
   for (const { schemaRevision, definitionVersion } of readLightAppSnapshots(
-    dataRoot,
-    workspaceId,
-    appId
+    snapshotRoot(dataRoot, workspaceId, appId)
   )) {
     const known = versions.get(schemaRevision);
     if (known === definitionVersion) continue;
     if (known) throw new Error('Conflicting retained Light App definitions.');
-    const bytes = readVerifiedAppDefinition(request, definitionVersion);
+    const bytes = readVerifiedAppDefinition(
+      lightAppRoot(dataRoot, workspaceId, appId),
+      definitionVersion
+    );
     const retained = LightAppAdmittedSchemaSchema.parse(JSON.parse(bytes.toString('utf8')));
     if (retained.appId !== appId || retained.schemaRevision !== schemaRevision)
       throw new Error('Wrong retained Light App definition.');
@@ -56,9 +57,7 @@ async function verifySelected(request: SnapshotRequest, snapshotId: string) {
   const { dataRoot, workspaceId, appId } = request;
   const root = snapshotRoot(dataRoot, workspaceId, appId);
   if (realpathSync(root) !== root) throw new Error('Invalid snapshot root.');
-  const metadata = readLightAppSnapshots(dataRoot, workspaceId, appId).find(
-    (m) => m.snapshotId === snapshotId
-  );
+  const metadata = readLightAppSnapshots(root).find((m) => m.snapshotId === snapshotId);
   if (!metadata) throw new Error('Missing snapshot.');
   const sourcePath = join(root, `${snapshotId}.sqlite`);
   if (statSync(sourcePath).size > MAX_RESTORE_BYTES) throw new TooLarge();
@@ -75,7 +74,7 @@ async function verifySelected(request: SnapshotRequest, snapshotId: string) {
     assertSnapshotRelations(candidate);
     const app = verifyMetadata(
       candidate.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
-      dataRoot,
+      lightAppRoot(dataRoot, workspaceId, appId),
       workspaceId,
       appId
     );
@@ -124,7 +123,7 @@ async function copy(request: SnapshotRequest) {
     assertSnapshotRelations(copy);
     app = verifyMetadata(
       copy.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
-      dataRoot,
+      lightAppRoot(dataRoot, workspaceId, appId),
       workspaceId,
       appId
     );

@@ -473,7 +473,7 @@ function casUpdateHeadInTx(
   }
 }
 
-function decodeRawProposalRow(
+export function decodeRawProposalRow(
   workspaceId: string,
   row: RawProposalRow
 ): {

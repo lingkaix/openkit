@@ -27,7 +27,7 @@ export interface ExportedWorkspaceApplyResult extends WorkspaceApplyResult {
   readonly requestId: string;
 }
 
-interface WorkspaceApplyResultRow {
+export interface WorkspaceApplyResultRow {
   readonly schemaVersion: unknown;
   readonly apply_result_id: string;
   readonly workspace_id: string;
@@ -365,7 +365,7 @@ function requireMatchingWorkspaceApplyResultReplay(
  * @param row Workspace apply result database row.
  * @returns Public workspace apply result.
  */
-function mapWorkspaceApplyResultRow(row: WorkspaceApplyResultRow): WorkspaceApplyResult {
+export function mapWorkspaceApplyResultRow(row: WorkspaceApplyResultRow): WorkspaceApplyResult {
   return readRetainedV1(row, () =>
     StoredWorkspaceApplyResultV1Schema.parse({
       id: row.apply_result_id,

@@ -730,28 +730,28 @@ export type RawWorkspaceCapture = z.infer<typeof RawWorkspaceCaptureV1Schema> & 
   candidate: Buffer;
 };
 /** Resolves only a caller-derived exact original collection key. */
-function captureSourceRoot(dataRoot: string, identity: WorkspaceCollectionIdentity): string {
+function captureSourceRoot(workspaceRoot: string, identity: WorkspaceCollectionIdentity): string {
   WorkspaceCollectionIdentitySchema.parse(identity);
   if (!/^(turn-end|release|successor|launch)-[0-9a-f]{64}$/.test(identity.collectionId))
     throw new Error('Workspace capture requires an exact code-owned boundary key.');
-  return join(
-    dataRoot,
-    'workspaces',
-    identity.workspaceId,
-    'evidence',
-    'backend',
-    'workspace-capture',
-    identity.collectionId
-  );
+  return join(workspaceRoot, 'evidence', 'backend', 'workspace-capture', identity.collectionId);
 }
 /** Revalidates bounded immutable source bytes against independently supplied original lineage. */
-export async function readRawWorkspaceCapture(
+export function readRawWorkspaceCapture(
   dataRoot: string,
   identity: WorkspaceCollectionIdentity
 ): Promise<RawWorkspaceCapture | null> {
-  const root = captureSourceRoot(dataRoot, identity);
+  return readRawWorkspaceCaptureAt(join(dataRoot, 'workspaces', identity.workspaceId), identity);
+}
+
+/** Reads the same bytes from a Workspace that is not at its place, such as a copy. */
+export async function readRawWorkspaceCaptureAt(
+  workspaceRoot: string,
+  identity: WorkspaceCollectionIdentity
+): Promise<RawWorkspaceCapture | null> {
+  const root = captureSourceRoot(workspaceRoot, identity);
   for (const path of [
-    join(dataRoot, 'workspaces', identity.workspaceId),
+    workspaceRoot,
     dirname(dirname(dirname(root))),
     dirname(dirname(root)),
     dirname(root),
@@ -799,7 +799,10 @@ export async function preserveRawWorkspaceCapture(input: {
   admission: FileStorageAdmission | undefined;
 }): Promise<RawWorkspaceCapture> {
   const staged = input.staged;
-  const root = captureSourceRoot(input.dataRoot, input.identity);
+  const root = captureSourceRoot(
+    join(input.dataRoot, 'workspaces', input.identity.workspaceId),
+    input.identity
+  );
   const existing = await readRawWorkspaceCapture(input.dataRoot, input.identity);
   const source = RawWorkspaceCaptureV1Schema.parse({
     identity: input.identity,

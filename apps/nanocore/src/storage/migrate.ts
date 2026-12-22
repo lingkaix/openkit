@@ -1345,6 +1345,32 @@ export function withReadOnlyTxInWorker<T>(sqlitePath: string, fn: (tx: StorageRe
 }
 
 /**
+ * Reads the database of a closed Workspace copy.
+ *
+ * An older Core may have written it. Core then reads it in its current form from memory, and the
+ * file stays as it is.
+ */
+export async function readWorkspaceCopyDatabase<T>(
+  path: string,
+  read: (tx: StorageReadTx) => Promise<T>
+): Promise<T> {
+  let sqlite = new Database(path, { fileMustExist: true, readonly: true });
+  try {
+    assertSupportedNativeLedger(sqlite, 'workspace');
+    const { sequence } = readShippedNativeLedgerMetadata('workspace');
+    if (readNativeLedgerRows(sqlite).length < sequence.length) {
+      const older = sqlite;
+      sqlite = new Database(older.serialize());
+      older.close();
+      applyNativeScopeMigrations(sqlite, 'workspace');
+    }
+    return await read(createStagingReadTx(sqlite));
+  } finally {
+    sqlite.close();
+  }
+}
+
+/**
  * Reads all active legal-hold record IDs (`evidence_bundles` + `workspace_quarantine_records`)
  * from a specific Workspace generation DB strictly read-only inside the storage worker (RG-A3).
  */

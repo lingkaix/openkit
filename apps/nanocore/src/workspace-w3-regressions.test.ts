@@ -1175,9 +1175,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const wsRoot = join(dataRoot, 'workspaces', workspaceId);
 
     // Seed hidden file, custom user root, empty dir with mode, suffix lookalikes, user .sqlite, and disposable projection.
-    mkdirSync(join(wsRoot, 'custom-notes', 'empty-bucket'), { recursive: true, mode: 0o750 });
-    chmodSync(join(wsRoot, 'custom-notes', 'empty-bucket'), 0o750);
-    const hiddenPath = join(wsRoot, 'custom-notes', '.hidden-env');
+    mkdirSync(join(wsRoot, 'files', 'custom-notes', 'empty-bucket'), {
+      recursive: true,
+      mode: 0o750,
+    });
+    chmodSync(join(wsRoot, 'files', 'custom-notes', 'empty-bucket'), 0o750);
+    const hiddenPath = join(wsRoot, 'files', 'custom-notes', '.hidden-env');
     writeFileSync(hiddenPath, 'SECRET_LIKE_USER_NOTE=1\n');
     chmodSync(hiddenPath, 0o640);
     mkdirSync(join(wsRoot, 'files'), { recursive: true });
@@ -1185,8 +1188,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     writeFileSync(join(wsRoot, 'files', 'notes-journal'), 'user-journal-lookalike');
     writeFileSync(join(wsRoot, 'files', 'draft.creating'), 'user-creating-lookalike');
     writeFileSync(join(wsRoot, 'files', 'user-export.sqlite'), 'plain-user-sqlite-bytes');
-    mkdirSync(join(wsRoot, 'catalog', 'mcp-data'), { recursive: true });
-    writeFileSync(join(wsRoot, 'catalog', 'mcp-data', 'cache-shm'), 'user-shm-lookalike');
+    writeFileSync(join(wsRoot, 'files', 'cache-shm'), 'user-shm-lookalike');
     mkdirSync(join(wsRoot, 'indexes'), { recursive: true });
     writeFileSync(join(wsRoot, 'indexes', 'disposable.idx'), 'projection-bytes');
 
@@ -1215,16 +1217,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(manifest.request?.requestId).toBe(requestId);
     expect(manifest.request?.actorId).toBe(adminId);
     const paths = new Set(manifest.inventory.map((entry) => entry.path));
-    expect(paths.has('custom-notes/.hidden-env')).toBe(true);
+    expect(paths.has('files/custom-notes/.hidden-env')).toBe(true);
     expect(paths.has('files/report-wal')).toBe(true);
     expect(paths.has('files/notes-journal')).toBe(true);
     expect(paths.has('files/draft.creating')).toBe(true);
     expect(paths.has('files/user-export.sqlite')).toBe(true);
-    expect(paths.has('catalog/mcp-data/cache-shm')).toBe(true);
+    expect(paths.has('files/cache-shm')).toBe(true);
     expect(paths.has('indexes/disposable.idx')).toBe(false);
-    expect(manifest.directories.find((dir) => dir.path === 'custom-notes/empty-bucket')?.mode).toBe(
-      0o750
-    );
+    expect(
+      manifest.directories.find((dir) => dir.path === 'files/custom-notes/empty-bucket')?.mode
+    ).toBe(0o750);
     expect(manifest.omissions).toContainEqual({
       what: 'projection:indexes',
       reason: 'reconstructible-projection',
@@ -1563,9 +1565,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const wsRoot = workspaceLiveDir(dataRoot, workspaceId);
 
     // Seed custom user root, empty dir with mode, shared file, and a paused schedule with stale authorization.
-    mkdirSync(join(wsRoot, 'custom-notes', 'empty-v1'), { recursive: true, mode: 0o750 });
-    chmodSync(join(wsRoot, 'custom-notes', 'empty-v1'), 0o750);
-    writeFileSync(join(wsRoot, 'custom-notes', 'only-in-backup.txt'), 'v1-only');
+    mkdirSync(join(wsRoot, 'files', 'custom-notes', 'empty-v1'), { recursive: true, mode: 0o750 });
+    chmodSync(join(wsRoot, 'files', 'custom-notes', 'empty-v1'), 0o750);
+    writeFileSync(join(wsRoot, 'files', 'custom-notes', 'only-in-backup.txt'), 'v1-only');
     mkdirSync(join(wsRoot, 'files'), { recursive: true });
     writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'v1-shared-bytes');
     await shutdownAllCoreStorageClients();
@@ -1575,19 +1577,33 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         .prepare(
           `INSERT INTO recurring_schedules (
              schema_version, id, workspace_id, responsible_user_id, status, revision, next_scheduled_at, record_json
-           ) VALUES (1, 'sch_01a29bf6-0000-7000-8000-000000000001', ?, ?, 'paused', 1, NULL, ?)`
+           ) VALUES (1, 'auto_01a29bf6-0000-7000-8000-000000000001', ?, ?, 'active', 1, NULL, ?)`
         )
         .run(
           workspaceId,
           adminId,
           JSON.stringify({
             schemaVersion: 1,
-            id: 'sch_01a29bf6-0000-7000-8000-000000000001',
+            id: 'auto_01a29bf6-0000-7000-8000-000000000001',
             workspaceId,
-            status: 'paused',
+            name: 'Daily report',
+            threadId: allocateEntityId('th'),
+            intervalSeconds: 86_400,
+            prompt: 'Write the daily report.',
+            responsibleUserId: adminId,
+            actor: {
+              kind: 'automation',
+              id: 'auto_01a29bf6-0000-7000-8000-000000000001',
+              responsibleUserId: adminId,
+            },
+            status: 'active',
             revision: 1,
+            authorization: { userId: adminId, revision: 1 },
             nextScheduledAt: null,
-            authorization: { approvedBy: adminId, approvedAt: '2026-12-22T00:00:00.000Z' },
+            greatestAccountedScheduledAt: null,
+            createdAt: '2026-12-22T00:00:00.000Z',
+            updatedAt: '2026-12-22T00:00:00.000Z',
+            deletedAt: null,
           })
         );
     } finally {
@@ -1607,9 +1623,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Mutate live tree post-backup: overwrite shared.txt, remove only-in-backup.txt, add extra-root/later-only.txt.
     writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'v2-post-backup-bytes');
-    unlinkSync(join(wsRoot, 'custom-notes', 'only-in-backup.txt'));
-    mkdirSync(join(wsRoot, 'extra-root'), { recursive: true });
-    writeFileSync(join(wsRoot, 'extra-root', 'later-only.txt'), 'must-disappear-after-restore');
+    unlinkSync(join(wsRoot, 'files', 'custom-notes', 'only-in-backup.txt'));
+    mkdirSync(join(wsRoot, 'files', 'extra-root'), { recursive: true });
+    writeFileSync(
+      join(wsRoot, 'files', 'extra-root', 'later-only.txt'),
+      'must-disappear-after-restore'
+    );
 
     await archiveWorkspaceOffMain(dataRoot, {
       caller: admin,
@@ -1633,22 +1652,22 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Whole-root verification: backup content returned, post-backup root completely gone, gen 2 active, gen 1 gone from L.
     expect(readFileSync(join(wsRoot, 'files', 'shared.txt'), 'utf8')).toBe('v1-shared-bytes');
-    expect(readFileSync(join(wsRoot, 'custom-notes', 'only-in-backup.txt'), 'utf8')).toBe(
+    expect(readFileSync(join(wsRoot, 'files', 'custom-notes', 'only-in-backup.txt'), 'utf8')).toBe(
       'v1-only'
     );
-    expect(existsSync(join(wsRoot, 'extra-root'))).toBe(false);
+    expect(existsSync(join(wsRoot, 'files', 'extra-root'))).toBe(false);
     expect(existsSync(workspaceGenerationPath(wsRoot, workspaceId, 2))).toBe(true);
     expect(existsSync(workspaceGenerationPath(wsRoot, workspaceId, 1))).toBe(false);
     expect(existsSync(join(dataRoot, 'workspaces', '.restore', workspaceId))).toBe(false);
 
-    // Paused schedule's stale $.authorization must be cleared on restore.
+    // A restored schedule does not run again before a person turns it on.
     await shutdownAllCoreStorageClients();
     const wsDb2 = new Database(workspaceGenerationPath(wsRoot, workspaceId, 2), { readonly: true });
     try {
       const sch = wsDb2
         .prepare('SELECT record_json FROM recurring_schedules WHERE id = ?')
-        .get('sch_01a29bf6-0000-7000-8000-000000000001') as { record_json: string };
-      expect(JSON.parse(sch.record_json).authorization).toBeNull();
+        .get('auto_01a29bf6-0000-7000-8000-000000000001') as { record_json: string };
+      expect(JSON.parse(sch.record_json)).toMatchObject({ status: 'paused', authorization: null });
     } finally {
       wsDb2.close();
     }
@@ -1709,7 +1728,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     expect(presManifest.purpose).toBe('preservation');
     expect(presManifest.sourceGeneration).toBe(1);
-    expect(readFileSync(join(presDir, 'extra-root', 'later-only.txt'), 'utf8')).toBe(
+    expect(readFileSync(join(presDir, 'files', 'extra-root', 'later-only.txt'), 'utf8')).toBe(
       'must-disappear-after-restore'
     );
 
@@ -2442,7 +2461,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       name: 'A5 B2 Modes and Stream',
     });
     const wsRoot = workspaceLiveDir(dataRoot, ws.id);
-    const notesDir = join(wsRoot, 'custom-notes');
+    const notesDir = join(wsRoot, 'files', 'custom-notes');
     const nestedDir = join(notesDir, 'nested');
     mkdirSync(nestedDir, { recursive: true });
     const noteFile = join(nestedDir, 'entry.txt');
@@ -2462,7 +2481,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Sealed bundle directories preserve 0o750 on disk and verify checks exact directory modes.
     const bundleDir = join(dataRoot, 'server', 'backups', 'workspaces', ws.id, bakId);
-    const bundleNotesDir = join(bundleDir, 'custom-notes');
+    const bundleNotesDir = join(bundleDir, 'files', 'custom-notes');
     const bundleNestedDir = join(bundleNotesDir, 'nested');
     expect(lstatSync(bundleNotesDir).mode & 0o777).toBe(0o750);
     expect(lstatSync(bundleNestedDir).mode & 0o777).toBe(0o750);
@@ -2501,8 +2520,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       }
       offset += 512 + Math.ceil(size / 512) * 512;
     }
-    expect(tarDirModes.get('custom-notes/')).toBe(0o750);
-    expect(tarDirModes.get('custom-notes/nested/')).toBe(0o750);
+    expect(tarDirModes.get('files/custom-notes/')).toBe(0o750);
+    expect(tarDirModes.get('files/custom-notes/nested/')).toBe(0o750);
 
     // B2 + review2-n1-8e7dd44fa A2: same-size mutation between off-Main prepare and reading the
     // member fails the stream strictly inside the file worker (no Main-thread hashing).
@@ -3529,7 +3548,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(readdirSync(backupsRoot)).toEqual([bak1]);
   });
 
-  it('review2-n1-a39ecfd4d A1: verifies retained Worker transcript, capture-raw, observation-body, and AEP snapshot files against owner digests while preserving absent, failed, withheld, quarantined, and expired records', async () => {
+  it('review2-n1-a39ecfd4d A1: verifies retained Worker transcript, capture-raw, and AEP snapshot files against owner digests while preserving absent, failed, withheld, quarantined, and expired records', async () => {
     const { dataRoot, seedUser } = createTestRoot();
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev-a39e-a1@example.com');
@@ -3738,7 +3757,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     writeFileSync(aepPath, origAepBytes);
 
-    // 2. Seed retained Worker transcript files (verified + quarantined + withheld) + capture-raw + observation-body.
+    // 2. Seed retained Worker transcript files (verified + quarantined + withheld) + capture-raw.
     const verifiedBundleId = `evb_${sha256Hex(`worker-transcript:${packageSnapshotId}`).slice(0, 24)}`;
     const eventsBytes = Buffer.from(
       '{"type":"turn.started","seq":1}\n{"type":"turn.done","seq":2}\n'
@@ -3797,14 +3816,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       ),
       'utf8'
     );
-
-    // Promoted work-observation-body bundle (bare 64-hex digest).
-    const obsBundleId = `evb_work_${sha256Hex('obs-body-test')}`;
-    const obsBytes = Buffer.from('restricted-work-observation-body');
-    const obsHex = sha256Hex(obsBytes);
-    const obsDir = join(wsLiveRoot, 'evidence', 'backend', obsBundleId, 'raw');
-    mkdirSync(obsDir, { recursive: true });
-    writeFileSync(join(obsDir, 'content'), obsBytes);
 
     // Expired bundle (no raw files on disk, rawEvidenceRefs = []).
     const expiredBundleId = `evb_${sha256Hex('expired-bundle').slice(0, 24)}`;
@@ -3896,31 +3907,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         now
       );
       insertBundle.run(
-        obsBundleId,
-        ws.id,
-        threadId,
-        turnId,
-        null,
-        'work-observation-body',
-        'Restricted admitted work content.',
-        JSON.stringify([{ kind: 'work-observation-body', ref: 'raw/content' }]),
-        JSON.stringify([obsHex]),
-        'restricted-raw',
-        'restricted',
-        'promoted',
-        JSON.stringify(['openkit.work-observations.v1']),
-        now
-      );
-      insertBundle.run(
         expiredBundleId,
         ws.id,
         threadId,
         turnId,
         null,
-        'work-observation-body',
-        'Expired observation body',
+        'worker-transcript',
+        'Expired transcript',
         JSON.stringify([]),
-        JSON.stringify([obsHex]),
+        JSON.stringify([`sha256:${sha256Hex('expired transcript')}`]),
         'restricted-raw',
         'restricted',
         'expired',

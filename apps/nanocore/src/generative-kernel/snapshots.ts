@@ -15,7 +15,6 @@ import {
   TimestampSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
 import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 import { syncCanonicalDirectory } from '@openkit/storage';
 import type Database from 'better-sqlite3';
@@ -130,17 +129,10 @@ export function publishSnapshot(
 /**
  * Lists published recovery copies without opening or migrating app authority.
  *
- * @param dataRoot Data root.
- * @param workspaceId Owning Workspace.
- * @param appId App identity.
+ * @param root Directory of the recovery copies of one app.
  * @returns Published recovery metadata.
  */
-export function readLightAppSnapshots(
-  dataRoot: string,
-  workspaceId: string,
-  appId: string
-): LightAppSnapshot[] {
-  const root = snapshotRoot(dataRoot, workspaceId, appId);
+export function readLightAppSnapshots(root: string): LightAppSnapshot[] {
   if (!existsSync(root)) return [];
   return readdirSync(root)
     .filter((name) => /^[a-f0-9-]{36}\.json$/.test(name))
@@ -163,42 +155,9 @@ export function readLightAppSnapshots(
     );
 }
 
-/**
- * Reads and verifies the exact bytes of one explicitly selected recovery copy.
- *
- * @param dataRoot Data root.
- * @param workspaceId Owning Workspace.
- * @param appId App identity.
- * @param snapshotId Selected recovery copy.
- * @returns Verified bytes and metadata.
- */
-export function readLightAppSnapshot(
-  dataRoot: string,
-  workspaceId: string,
-  appId: string,
-  snapshotId: string
-): { bytes: Buffer; metadata: LightAppSnapshot } {
-  const metadata = readLightAppSnapshots(dataRoot, workspaceId, appId).find(
-    (snapshot) => snapshot.snapshotId === snapshotId
-  );
-  if (!metadata) throw new KernelCommandError('not_found', 'App snapshot was not found.');
-  const bytes = readFileSync(
-    join(snapshotRoot(dataRoot, workspaceId, appId), `${metadata.snapshotId}.sqlite`)
-  );
-  if (sqliteDigest(bytes) !== metadata.digest) {
-    throw new KernelCommandError('unavailable', 'App snapshot digest does not match.');
-  }
-  return { bytes, metadata };
-}
-
 /** Returns the directory owned by one app's recovery copies. */
 export function snapshotRoot(dataRoot: string, workspaceId: string, appId: string): string {
   return join(lightAppRoot(dataRoot, workspaceId, appId), 'snapshots');
-}
-
-/** Returns a SHA-256 digest of exact SQLite bytes. */
-function sqliteDigest(bytes: Buffer): string {
-  return `sha256:${sha256Hex(bytes)}`;
 }
 
 /** Checks a restored candidate before publication, including relational integrity. */

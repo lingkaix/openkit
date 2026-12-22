@@ -127,6 +127,11 @@ function retained(reader: HistoryReader, presentationId: string) {
     presentationId
   );
   if (!row) hidden();
+  return readKeptPresentation(row);
+}
+
+/** Reads one kept presentation from its row. */
+export function readKeptPresentation(row: Record<string, unknown>) {
   readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
   const body = GenerativePresentationSchema.parse({
     id: row.presentation_id,

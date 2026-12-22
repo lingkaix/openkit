@@ -979,6 +979,20 @@ function decode<T>(schema: z.ZodType<T>, bytes: string): T {
   return schema.parse(JSON.parse(bytes));
 }
 
+/** Reads one stored execution and one stored step without asking who may continue them. */
+export function readKeptExecution(value: unknown): void {
+  const row = rootRowSchema.parse(value);
+  decode(ownerSchema, row.owner_json);
+  decode(spanSchema, row.span_json);
+  decode(z.array(text), row.exclusion_refs_json);
+}
+export function readKeptExecutionStep(value: unknown): void {
+  const row = stepRowSchema.parse(value);
+  decode(controlSchema, row.control_json);
+  decode(invocationSchema, row.invocation_json);
+  decode(spanSchema, row.span_json);
+}
+
 /** Enforces the physical owner and prevents a primitive from opening its own transaction. */
 function requireWriter(db: CoreDb | WorkspaceDb, ref: ExecutionJournalRef): void {
   requireScope(db, ref.owner);

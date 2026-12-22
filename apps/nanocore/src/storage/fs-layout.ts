@@ -174,8 +174,6 @@ export interface WorkspaceLayoutPaths {
   root: string;
   /** Workspace-owned file directory. */
   files: string;
-  /** Workspace-owned durable data directory. */
-  data: string;
   /** Workspace-owned SQLite directory. */
   db: string;
   /** Workspace-owned log directory. */
@@ -190,22 +188,12 @@ export interface WorkspaceLayoutPaths {
   artifacts: string;
   /** Workspace knowledge directory. */
   knowledge: string;
-  /** Workspace source evidence directory. */
-  sources: string;
-  /** Workspace threads directory. */
-  threads: string;
   /** Workspace runtime output directory. */
   runtime: string;
   /** Workspace launch runtime directory. */
   runtimeLaunches: string;
-  /** Workspace review directory. */
-  reviews: string;
-  /** Workspace change-review directory. */
-  reviewsWorkspace: string;
   /** Workspace evidence directory. */
   evidence: string;
-  /** Workspace evidence bundle directory. */
-  evidenceBundles: string;
   /** Workspace backend evidence directory. */
   evidenceBackend: string;
   /** Workspace derived indexes directory. */
@@ -404,7 +392,6 @@ export function ensureWorkspaceLayoutRoot(workspaceRoot: string): WorkspaceLayou
   const paths: WorkspaceLayoutPaths = {
     root: workspaceRoot,
     files: join(workspaceRoot, 'files'),
-    data: join(workspaceRoot, 'data'),
     db: join(workspaceRoot, 'db'),
     logs: join(workspaceRoot, 'logs'),
     logsNanocore: join(workspaceRoot, 'logs', 'nanocore'),
@@ -412,14 +399,9 @@ export function ensureWorkspaceLayoutRoot(workspaceRoot: string): WorkspaceLayou
     config: join(workspaceRoot, 'config'),
     artifacts: join(workspaceRoot, 'artifacts'),
     knowledge: join(workspaceRoot, 'knowledge'),
-    sources: join(workspaceRoot, 'sources'),
-    threads: join(workspaceRoot, 'threads'),
     runtime: join(workspaceRoot, 'runtime'),
     runtimeLaunches: join(workspaceRoot, 'runtime', 'launches'),
-    reviews: join(workspaceRoot, 'reviews'),
-    reviewsWorkspace: join(workspaceRoot, 'reviews', 'workspace'),
     evidence: join(workspaceRoot, 'evidence'),
-    evidenceBundles: join(workspaceRoot, 'evidence', 'bundles'),
     evidenceBackend: join(workspaceRoot, 'evidence', 'backend'),
     indexes: join(workspaceRoot, 'indexes'),
     catalog: join(workspaceRoot, 'catalog'),

@@ -16,6 +16,7 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import { mayReadThreadRecord } from '../storage/storage-caller.js';
+import { type HistoryReader, readBody } from './history-events.js';
 import {
   authorizeHistoryCaller,
   type HistoryRequest,
@@ -110,6 +111,12 @@ function parseAppend(payload: unknown): AppendInput {
     turnId: parseTurnId(payload),
     observations: observations.data,
   };
+}
+
+/** Reads one kept observation, with a body that is kept beside it. */
+export function readKeptObservation(reader: HistoryReader, recordJson: string): void {
+  const { body } = StoredTurnObservationSchema.parse(JSON.parse(recordJson));
+  if (body) readBody(reader, body);
 }
 
 const RECORD_COLUMNS =

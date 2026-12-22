@@ -130,7 +130,7 @@ interface StoredThreadColumns {
 const SELECT_THREAD = `SELECT id, workspace_id, status, schema_version, revision, record_json
   FROM control_threads`;
 
-function decodeThreadRow(owner: ContentOwner, row: StoredThreadColumns): ThreadRow {
+export function decodeThreadRow(owner: ContentOwner, row: StoredThreadColumns): ThreadRow {
   return checked('thread-record', () => {
     const record = JSON.parse(row.record_json) as Record<string, unknown>;
     const features = record.requiredFeatures;
@@ -256,7 +256,7 @@ export function listTurnRowsBefore(
     .map((row) => decodeTurnRow(owner, row));
 }
 
-function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): TurnRow {
+export function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): TurnRow {
   return checked('turn-record', () => {
     const record = JSON.parse(row.record_json) as Record<string, unknown>;
     const stored = readRetainedV1(record, (value) => StoredTurnRowV1Schema.parse(value));

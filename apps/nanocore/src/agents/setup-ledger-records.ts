@@ -36,7 +36,7 @@ export interface ResolvedAgentSetupRecord {
   readonly createdAt: string;
 }
 
-interface ResolvedAgentSetupRow {
+export interface ResolvedAgentSetupRow {
   readonly schemaVersion: unknown;
   readonly setup_record_id: string;
   readonly workspace_id: string;
@@ -132,7 +132,7 @@ export function listExportableResolvedAgentSetups(
  * @param row Resolved setup row.
  * @returns Parsed resolved setup record.
  */
-function resolvedAgentSetupFromRow(row: ResolvedAgentSetupRow): ResolvedAgentSetupRecord {
+export function resolvedAgentSetupFromRow(row: ResolvedAgentSetupRow): ResolvedAgentSetupRecord {
   return readRetainedV1(row, () => ({
     id: row.setup_record_id,
     workspaceId: row.workspace_id,

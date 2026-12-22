@@ -1185,14 +1185,6 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
   readonly expectedSourceGeneration?: number | undefined;
   readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
   readonly verifySqlite?: ((sqlitePath: string, scope: 'workspace' | 'app') => void) | undefined;
-  readonly verifyClosure?:
-    | ((input: {
-        readonly bundleDir: string;
-        readonly workspaceId: string;
-        readonly manifest: ServerWorkspaceBackupManifest;
-        readonly inventoryPathSet: ReadonlySet<string>;
-      }) => void)
-    | undefined;
 }): VerifiedServerWorkspaceBackup {
   const { bundleDir } = input;
   const rootStat = lstatSync(bundleDir, { throwIfNoEntry: false });
@@ -1358,15 +1350,6 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
         input.verifySqlite(filePath, 'app');
       }
     }
-  }
-
-  if (input.verifyClosure) {
-    input.verifyClosure({
-      bundleDir,
-      workspaceId: input.expectedWorkspaceId,
-      manifest,
-      inventoryPathSet,
-    });
   }
 
   return {

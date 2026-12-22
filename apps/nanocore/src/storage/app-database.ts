@@ -32,7 +32,7 @@ import {
   type SnapshotProof,
   snapshotStage,
 } from '../generative-kernel/snapshots.js';
-import { openAppDbReadOnly, writeDurableFile } from './app-db.js';
+import { lightAppRoot, openAppDbReadOnly, writeDurableFile } from './app-db.js';
 import { changeTables, configureOwnedSqlite } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -214,7 +214,7 @@ export function restoreSnapshot(
   try {
     const saved = verifyMetadata(
       source.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
-      dataRoot,
+      lightAppRoot(dataRoot, workspaceId, appId),
       workspaceId,
       appId
     );

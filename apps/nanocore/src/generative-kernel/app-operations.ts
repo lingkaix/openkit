@@ -61,6 +61,7 @@ import {
   readLightAppSnapshots,
   SnapshotProofSchema,
   StoredLightAppSnapshotV1Schema,
+  snapshotRoot,
 } from './snapshots.js';
 import { allocateAppId, allocateRecordId } from './uuid.js';
 
@@ -216,7 +217,12 @@ function authorizeApp(ctx: StorageReadContext, request: Read<AppInput>) {
   if (!decision.allowed) return decision;
   const { workspaceId, appId } = request.input;
   const grant = kernel(() =>
-    verifyMetadata(ctx.tx.all<AppMetadataRow>(METADATA_SQL), root(ctx), workspaceId, appId)
+    verifyMetadata(
+      ctx.tx.all<AppMetadataRow>(METADATA_SQL),
+      lightAppRoot(root(ctx), workspaceId, appId),
+      workspaceId,
+      appId
+    )
   );
   return { allowed: true as const, grant };
 }
@@ -560,7 +566,7 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
     handler: (ctx: StorageReadContext, { input }: Read<AppInput>) =>
       kernel(() =>
         boundedKernelResponse({
-          snapshots: readLightAppSnapshots(root(ctx), input.workspaceId, input.appId),
+          snapshots: readLightAppSnapshots(snapshotRoot(root(ctx), input.workspaceId, input.appId)),
         })
       ),
   },
@@ -586,7 +592,9 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
       kernel(() => {
         const meta = metadata(ctx.tx);
         const app = projectApp(meta);
-        const snapshots = readLightAppSnapshots(root(ctx), input.workspaceId, input.appId);
+        const snapshots = readLightAppSnapshots(
+          snapshotRoot(root(ctx), input.workspaceId, input.appId)
+        );
         const records: Array<
           LightAppRecord & { readonly appId: string; readonly collection: string }
         > = [];

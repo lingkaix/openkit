@@ -56,7 +56,7 @@ const StoredApplyPlanViewV1Schema = StoredWorkspaceApplyPlanV1Schema.strip().ext
 });
 
 /** Checks the native row header before decoding its owned Plan payload. */
-function readStoredApplyPlanV1(
+export function readStoredApplyPlanV1(
   row: WorkspaceApplyPlanRow
 ): z.infer<typeof StoredWorkspaceApplyPlanV1Schema> {
   return readRetainedV1(row, () =>

@@ -259,7 +259,7 @@ function canonicalFilesystemRoot(path: string): {
  * @returns Filesystem snapshot plus root identities.
  * @throws SyntaxError or ZodError for invalid retained payload bytes or known fields.
  */
-function createFilesystemStagingPayloadFromJson(json: string): {
+export function createFilesystemStagingPayloadFromJson(json: string): {
   readonly before: FilesystemSnapshotManifest;
   readonly stagingRootIdentity: string;
   readonly targetRootIdentity: string;
