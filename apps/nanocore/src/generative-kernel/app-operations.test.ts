@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, truncateSync } from 'node:fs';
+import { join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { lightAppRoot } from '../storage/app-db.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createKernelOperations } from './commands.js';
+import { MAX_RESTORE_BYTES, snapshotRoot } from './snapshots.js';
 import { allocateAppId } from './uuid.js';
 
 const userId = allocateEntityId('usr');
@@ -174,6 +177,132 @@ it('A-GEN-20: a schema change publishes a consistent recovery copy and replays w
     operations['kernel.records.list']({ ...target, schemaRevision: 2 }, caller)
   ).resolves.toMatchObject({ items: [{ data: { note: 'before', comment: null } }] });
 });
+
+async function twoRevisions() {
+  const target = await log();
+  const { workspaceId, appId } = target;
+  const key = { workspaceId, appId };
+  const create = { ...target, requestId: randomUUID(), data: { note: 'saved' } };
+  const record = await operations['kernel.records.create'](create, caller);
+  const current = await operations['kernel.apps.get'](key, caller);
+  const { appId: _app, schemaRevision: _revision, ...schema } = current.schema!;
+  await operations['kernel.schema.update'](
+    {
+      ...key,
+      requestId: randomUUID(),
+      schema: { ...schema, title: 'New title' },
+      expectedAppRevision: 1,
+      expectedSchemaRevision: 1,
+    },
+    caller
+  );
+  const {
+    snapshots: [snapshot],
+  } = await operations['kernel.snapshots.list'](key, caller);
+  await operations['kernel.records.update'](
+    {
+      ...target,
+      requestId: randomUUID(),
+      schemaRevision: 2,
+      recordId: record.id,
+      expectedRecordRevision: 1,
+      data: { note: 'later' },
+    },
+    caller
+  );
+  const restore = {
+    ...key,
+    requestId: randomUUID(),
+    snapshotId: snapshot!.snapshotId,
+    expectedAppRevision: 2,
+  };
+  return { key, restore, target, create, record };
+}
+
+it('A-GEN-21: restores once, keeps receipts, and can undo a rollback', async () => {
+  const { key, restore, target, create, record } = await twoRevisions();
+  const result = await operations['kernel.snapshots.rollback'](restore, caller);
+  expect(result).toMatchObject({ appRevision: 3, schemaRevision: 1, title: 'Log' });
+  expect(await operations['kernel.snapshots.rollback'](restore, caller)).toEqual(result);
+  expect(await operations['kernel.records.create'](create, caller)).toEqual(record);
+  const { snapshots } = await operations['kernel.snapshots.list'](key, caller);
+  expect(snapshots).toHaveLength(2);
+  await operations['kernel.snapshots.rollback'](
+    {
+      ...key,
+      requestId: randomUUID(),
+      snapshotId: snapshots[1]!.snapshotId,
+      expectedAppRevision: 3,
+    },
+    caller
+  );
+  expect(
+    await operations['kernel.records.list']({ ...target, schemaRevision: 2 }, caller)
+  ).toMatchObject({ items: [{ data: { note: 'later' } }] });
+}, 15000);
+
+it('A-GEN-21/29: a failure writing the rollback Audit also rolls back the restored tables, metadata and receipt', async () => {
+  const { key, restore, target } = await twoRevisions();
+  const file = join(lightAppRoot(fixture.dataRoot, key.workspaceId, key.appId), 'data.sqlite');
+  const live = new Database(file, { fileMustExist: true });
+  try {
+    live.exec(
+      `CREATE TRIGGER fail_restore BEFORE INSERT ON audit_events WHEN NEW.action='kernel.snapshots.rollback' BEGIN SELECT RAISE(ABORT,'rollback audit failed'); END`
+    );
+    await expect(operations['kernel.snapshots.rollback'](restore, caller)).rejects.toThrow();
+    expect((await operations['kernel.apps.get'](key, caller)).appRevision).toBe(2);
+    expect(
+      await operations['kernel.records.list']({ ...target, schemaRevision: 2 }, caller)
+    ).toMatchObject({ items: [{ data: { note: 'later' } }] });
+    expect(
+      live
+        .prepare('SELECT count(*) FROM idempotency_requests WHERE request_id=?')
+        .pluck()
+        .get(restore.requestId)
+    ).toBe(0);
+    live.exec('DROP TRIGGER fail_restore');
+    await expect(operations['kernel.snapshots.rollback'](restore, caller)).resolves.toMatchObject({
+      appRevision: 3,
+    });
+    expect(
+      live
+        .prepare('SELECT count(*) FROM audit_events WHERE request_id=?')
+        .pluck()
+        .get(restore.requestId)
+    ).toBe(1);
+  } finally {
+    live.close();
+  }
+}, 15000);
+
+it('A-GEN-21: refuses a valid copy of a different app, a modified file and an oversized copy before publication', async () => {
+  const { key, restore } = await twoRevisions();
+  const { appId } = await operations['kernel.apps.create'](
+    { ...proposal, requestId: randomUUID() },
+    caller
+  );
+  const source = snapshotRoot(fixture.dataRoot, key.workspaceId, key.appId);
+  const destination = snapshotRoot(fixture.dataRoot, key.workspaceId, appId);
+  mkdirSync(destination, { recursive: true });
+  for (const ext of ['json', 'sqlite']) {
+    const file = `${restore.snapshotId}.${ext}`;
+    copyFileSync(join(source, file), join(destination, file));
+  }
+  await expect(
+    operations['kernel.snapshots.rollback']({ ...restore, appId, expectedAppRevision: 1 }, caller)
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+  const selected = join(source, `${restore.snapshotId}.sqlite`);
+  truncateSync(selected, 100);
+  await expect(operations['kernel.snapshots.rollback'](restore, caller)).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
+  truncateSync(selected, MAX_RESTORE_BYTES + 1);
+  await expect(operations['kernel.snapshots.rollback'](restore, caller)).rejects.toMatchObject({
+    code: 'limit_exceeded',
+  });
+  expect((await operations['kernel.snapshots.list'](key, caller)).snapshots).toHaveLength(1);
+  expect((await operations['kernel.apps.get'](key, caller)).appRevision).toBe(2);
+}, 15000);
 
 it('A-GEN-19: creation cannot replace an incomplete directory', async () => {
   const { workspaceId, dataRoot } = fixture;

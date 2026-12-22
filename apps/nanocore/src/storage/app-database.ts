@@ -18,14 +18,163 @@ import { type AuditEventInput, appendAuditEvent, prepareAuditEvent } from '../au
 import {
   type AppMetadataRow,
   METADATA_SQL,
+  parseSchema,
   projectApp,
   verifyMetadata,
 } from '../generative-kernel/app-model.js';
-import { createSchemaDdl } from '../generative-kernel/native.js';
+import {
+  collectionTableName,
+  createSchemaDdl,
+  fieldColumnName,
+  quoteIdent,
+} from '../generative-kernel/native.js';
 import { admitLightAppSchema } from '../generative-kernel/schema.js';
-import { lightAppRoot, lightAppsRoot, openExistingAppDb, writeDurableFile } from './app-db.js';
-import { StorageOperationRefusalError } from './core-write-operation-table.js';
+import {
+  MAX_RESTORE_BYTES,
+  publishSnapshot,
+  type SnapshotProof,
+  snapshotStage,
+} from '../generative-kernel/snapshots.js';
+import {
+  lightAppRoot,
+  lightAppsRoot,
+  openAppDbReadOnly,
+  openExistingAppDb,
+  writeDurableFile,
+} from './app-db.js';
+import { changeTables } from './control-store.js';
+import {
+  StorageOperationRefusalError,
+  type StorageWriteContext,
+  type StorageWriteTx,
+} from './core-write-operation-table.js';
 import { applyAppMigrations } from './migrate.js';
+
+/** Restore only the admitted collection rows. Neither receipts nor Audit are read from the copy. */
+function copyCollections(
+  tx: StorageWriteTx,
+  source: Database.Database,
+  current: AppMetadataRow,
+  saved: AppMetadataRow
+) {
+  const next = parseSchema(saved);
+  changeTables(
+    tx,
+    parseSchema(current).collections.map(
+      (c) => `DROP TABLE ${quoteIdent(collectionTableName(c.id))}`
+    )
+  );
+  changeTables(tx, createSchemaDdl(next));
+  for (const collection of next.collections) {
+    const table = quoteIdent(collectionTableName(collection.id));
+    const names = [
+      'id',
+      'revision',
+      'created',
+      'updated',
+      'creator_json',
+      'last_mutator_json',
+      'create_request_id',
+      'last_request_id',
+      'write_schema_revision',
+      ...collection.fields.map((f) => fieldColumnName(f.id)),
+    ];
+    const columns = names.map(quoteIdent).join(',');
+    const row = `(${names.map(() => '?').join(',')})`;
+    const batch: unknown[][] = [];
+    function flush() {
+      if (!batch.length) return;
+      const inserted = tx.run(
+        `INSERT INTO ${table} (${columns}) VALUES ${batch.map(() => row).join(',')}`,
+        ...batch.flat()
+      );
+      if (inserted.changes !== batch.length) damaged();
+      batch.length = 0;
+    }
+    for (const values of source
+      .prepare<[], unknown[]>(`SELECT ${columns} FROM ${table}`)
+      .raw()
+      .iterate()) {
+      batch.push(values);
+      if (batch.length === 64) flush();
+    }
+    flush();
+  }
+}
+
+/** A-GEN-21: restore from the verified private file inside the live app's one transaction. */
+export function restoreSnapshot(
+  ctx: StorageWriteContext,
+  app: AppMetadataRow,
+  input: {
+    requestId: string;
+    expectedAppRevision: number;
+    snapshotId: string;
+    proof: SnapshotProof | null;
+  },
+  sender: { actor: ActorRef }
+) {
+  const { proof } = input;
+  const { tx, dataRoot } = ctx;
+  if (app.appRevision !== input.expectedAppRevision || app.lifecycle !== 'active')
+    throw new StorageOperationRefusalError('conflict');
+  if (!dataRoot || !proof?.restore || proof.restore.metadata.snapshotId !== input.snapshotId)
+    damaged();
+  const { workspaceId, appId } = app;
+  const path = join(
+    dirname(snapshotStage({ dataRoot, workspaceId, appId, snapshotId: proof.metadata.snapshotId })),
+    'restore'
+  );
+  const stat = lstatSync(path);
+  if (
+    !stat.isFile() ||
+    realpathSync(path) !== path ||
+    stat.size !== proof.restore.bytes ||
+    stat.ctimeMs !== proof.restore.ctimeMs ||
+    `${stat.dev}:${stat.ino}` !== proof.restore.identity
+  )
+    damaged();
+  if (proof.bytes > MAX_RESTORE_BYTES || stat.size > MAX_RESTORE_BYTES)
+    throw new StorageOperationRefusalError('limit_exceeded');
+  const source = openAppDbReadOnly(path);
+  try {
+    const saved = verifyMetadata(
+      source.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      dataRoot,
+      workspaceId,
+      appId
+    );
+    const expected = proof.restore.metadata;
+    if (
+      saved.schemaDigest !== expected.definitionVersion ||
+      saved.schemaRevision !== expected.schemaRevision ||
+      saved.appRevision !== expected.appRevision ||
+      saved.lifecycle !== 'active'
+    )
+      damaged();
+    publishSnapshot(dataRoot, tx, app, proof);
+    copyCollections(tx, source, app, saved);
+    const changed = tx.run(
+      `UPDATE app_metadata SET title=?,purpose=?,app_revision=app_revision+1,schema_revision=?,schema_json=?,schema_digest=?,kernel_format_version=?,definition_source_json=?,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND app_revision=? AND lifecycle='active'`,
+      saved.title,
+      saved.purpose,
+      saved.schemaRevision,
+      saved.schemaJson,
+      saved.schemaDigest,
+      saved.kernelFormatVersion,
+      saved.definitionSourceJson,
+      ctx.now,
+      JSON.stringify(sender.actor),
+      input.requestId,
+      appId,
+      input.expectedAppRevision
+    );
+    if (changed.changes !== 1) damaged();
+    return app.appRevision + 1;
+  } finally {
+    source.close();
+  }
+}
 
 /** Only the registered Workspace create operation publishes an app directory. */
 export interface AppCreation {

@@ -223,12 +223,23 @@ export function createKernelOperations(dataRoot: string) {
         400
       );
     },
-    'kernel.snapshots.rollback': () => {
-      throw new OperationError(
-        'unsupported_operation',
-        'Restoring a Light App snapshot is not available.',
-        400
-      );
+    'kernel.snapshots.rollback': async (input, context) => {
+      const { workspaceId, appId, snapshotId } = input;
+      const current = await inspect(scope(workspaceId, context), appId);
+      const commit = async (proof: SnapshotProof | null) => {
+        await context.recheckAdmission?.();
+        return (
+          await client().write(
+            await app(input, context, 'write'),
+            operations.rollback,
+            command({ ...input, proof }, context),
+            { signal: context.signal }
+          )
+        ).value;
+      };
+      if (current.lifecycle !== 'active' || current.appRevision !== input.expectedAppRevision)
+        return commit(null);
+      return withSnapshot(dataRoot, workspaceId, appId, context.signal, commit, snapshotId);
     },
     'kernel.snapshots.list': async (input, context) =>
       client().read(

@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { OperationError } from '../operation-error.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   type SnapshotProof,
   SnapshotProofSchema,
@@ -50,6 +51,18 @@ async function snapshot(
       worker.once('exit', () => reject(unavailable()));
       if (signal?.aborted) stop();
     });
+    if (reply === 'limit_exceeded')
+      throw new OperationError(
+        'limit_exceeded',
+        'Restoring an app requires both recovery copies to fit in 16 MiB each.',
+        400
+      );
+    if (reply === null && request.restoreId)
+      throw new OperationError(
+        'recovery_required',
+        'The selected recovery copy could not be verified.',
+        409
+      );
     const parsed = SnapshotProofSchema.safeParse(reply);
     if (
       !parsed.success ||
@@ -71,7 +84,8 @@ export async function withSnapshot<T>(
   workspaceId: string,
   appId: string,
   signal: AbortSignal | undefined,
-  apply: (proof: SnapshotProof) => Promise<T>
+  apply: (proof: SnapshotProof) => Promise<T>,
+  restoreId?: string
 ): Promise<T> {
   const key = JSON.stringify([dataRoot, workspaceId, appId]);
   if (active.has(key) || active.size >= 2) throw unavailable();
@@ -82,15 +96,25 @@ export async function withSnapshot<T>(
       workspaceId,
       appId,
       snapshotId: randomUUID(),
+      restoreId,
       deadline: Date.now() + 30_000,
     };
     const stage = dirname(snapshotStage(request));
     if ((await realpath(dirname(stage))) !== dirname(stage)) throw unavailable();
     await mkdir(stage, { mode: 0o700 });
+    const owned = await lstat(stage);
+    let unknown = false;
     try {
       return await apply(await snapshot(request, signal));
+    } catch (error) {
+      unknown = error instanceof ControlStoreWorkerError && error.commit === 'unknown';
+      throw error;
     } finally {
-      await rm(stage, { recursive: true, force: true });
+      if (!unknown) {
+        const current = await lstat(stage);
+        if (current.dev === owned.dev && current.ino === owned.ino)
+          await rm(stage, { recursive: true });
+      }
     }
   } finally {
     active.delete(key);

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, realpathSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
-import { syncVerifiedFile } from '@openkit/storage';
+import { copyVerifiedFile, syncVerifiedFile } from '@openkit/storage';
 import {
   type AppMetadataRow,
   METADATA_SQL,
@@ -9,16 +10,64 @@ import {
 } from '../generative-kernel/app-model.js';
 import {
   assertSnapshotRelations,
+  MAX_RESTORE_BYTES,
+  readLightAppSnapshots,
   type SnapshotRequest,
+  snapshotRoot,
   snapshotStage,
 } from '../generative-kernel/snapshots.js';
 import { lightAppRoot, openAppDbReadOnly, openExistingAppDb } from './app-db.js';
+
+class TooLarge extends Error {}
+
+/** Verify an independent copy. No SQL from a selected snapshot is run on the live database. */
+async function verifySelected(request: SnapshotRequest, snapshotId: string) {
+  const { dataRoot, workspaceId, appId } = request;
+  const root = snapshotRoot(dataRoot, workspaceId, appId);
+  if (realpathSync(root) !== root) throw new Error('Invalid snapshot root.');
+  const metadata = readLightAppSnapshots(dataRoot, workspaceId, appId).find(
+    (m) => m.snapshotId === snapshotId
+  );
+  if (!metadata) throw new Error('Missing snapshot.');
+  const sourcePath = join(root, `${snapshotId}.sqlite`);
+  if (statSync(sourcePath).size > MAX_RESTORE_BYTES) throw new TooLarge();
+  const destinationPath = join(dirname(snapshotStage(request)), 'restore');
+  await copyVerifiedFile({
+    sourcePath,
+    destinationPath,
+    maxBytes: MAX_RESTORE_BYTES,
+    expectedSha256: metadata.digest,
+    mode: 0o600,
+  });
+  const candidate = openAppDbReadOnly(destinationPath);
+  try {
+    assertSnapshotRelations(candidate);
+    const app = verifyMetadata(
+      candidate.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      dataRoot,
+      workspaceId,
+      appId
+    );
+    if (
+      app.appRevision !== metadata.appRevision ||
+      app.schemaRevision !== metadata.schemaRevision ||
+      app.schemaDigest !== metadata.definitionVersion ||
+      app.kernelFormatVersion !== metadata.kernelFormatVersion
+    )
+      throw new Error('Mismatched snapshot.');
+  } finally {
+    candidate.close();
+  }
+  const file = statSync(destinationPath);
+  return { identity: `${file.dev}:${file.ino}`, bytes: file.size, ctimeMs: file.ctimeMs, metadata };
+}
 
 /** The backup observes committed WAL pages, never the uncommitted writer. Verify the copy, not a prior read. */
 async function copy(request: SnapshotRequest) {
   const { dataRoot, workspaceId, appId, snapshotId } = request;
   const root = lightAppRoot(dataRoot, workspaceId, appId);
   if (realpathSync(root) !== root) throw new Error('Light App path changed.');
+  const restore = request.restoreId ? await verifySelected(request, request.restoreId) : undefined;
   const path = snapshotStage(request);
   const source = openExistingAppDb(dataRoot, workspaceId, appId);
   try {
@@ -50,6 +99,7 @@ async function copy(request: SnapshotRequest) {
     copy.close();
   }
   const file = statSync(path);
+  if (restore && file.size > MAX_RESTORE_BYTES) throw new TooLarge();
   const identity = `${file.dev}:${file.ino}`;
   await syncVerifiedFile({
     path,
@@ -66,6 +116,7 @@ async function copy(request: SnapshotRequest) {
     bytes: file.size,
     mtimeMs: file.mtimeMs,
     lastEvent,
+    restore,
     metadata: {
       snapshotId,
       createdAt: new Date().toISOString(),
@@ -80,6 +131,6 @@ async function copy(request: SnapshotRequest) {
 }
 try {
   parentPort!.postMessage(await copy(workerData));
-} catch {
-  parentPort!.postMessage(null);
+} catch (error) {
+  parentPort!.postMessage(error instanceof TooLarge ? 'limit_exceeded' : null);
 }

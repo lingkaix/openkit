@@ -46,12 +46,23 @@ export interface SnapshotRequest {
   appId: string;
   snapshotId: string;
   deadline: number;
+  restoreId?: string | undefined;
 }
+/** Bounds time spent rebuilding collection tables in the one worker shared by all databases. */
+export const MAX_RESTORE_BYTES = 16 * 1024 * 1024;
 export const SnapshotProofSchema = z.strictObject({
   identity: z.string().regex(/^\d+:\d+$/),
   bytes: z.int().positive(),
   mtimeMs: z.number(),
   lastEvent: z.string().min(1),
+  restore: z
+    .strictObject({
+      identity: z.string(),
+      bytes: z.int().positive().max(MAX_RESTORE_BYTES),
+      ctimeMs: z.number(),
+      metadata: StoredLightAppSnapshotV1Schema,
+    })
+    .optional(),
   metadata: StoredLightAppSnapshotV1Schema,
 });
 export type SnapshotProof = z.output<typeof SnapshotProofSchema>;
@@ -180,7 +191,7 @@ export function readLightAppSnapshot(
 }
 
 /** Returns the directory owned by one app's recovery copies. */
-function snapshotRoot(dataRoot: string, workspaceId: string, appId: string): string {
+export function snapshotRoot(dataRoot: string, workspaceId: string, appId: string): string {
   return join(lightAppRoot(dataRoot, workspaceId, appId), 'snapshots');
 }
 

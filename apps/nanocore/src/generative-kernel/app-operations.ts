@@ -20,7 +20,7 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { publishNewApp } from '../storage/app-database.js';
+import { publishNewApp, restoreSnapshot } from '../storage/app-database.js';
 import { lightAppRoot, lightAppsRoot } from '../storage/app-db.js';
 import {
   defineOwnerStorageOperations,
@@ -511,6 +511,28 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
         })
       ),
   },
+  rollback: appWrite(
+    'kernel.snapshots.rollback',
+    {
+      inputSchema: z.strictObject({
+        ...appKey,
+        ...request,
+        expectedAppRevision: revision,
+        snapshotId: z.uuid(),
+        proof: SnapshotProofSchema.nullable(),
+      }),
+      outputSchema: CreateLightAppResponseSchema,
+    },
+    {
+      changesTables: true,
+      responseKind: 'light_app',
+      id: (input) => input.appId,
+      key: (result) => result.appId,
+      semanticInput: ({ proof: _proof, ...input }) => input,
+      apply: restoreSnapshot,
+      project: (_tx, app) => projectApp(app),
+    }
+  ),
   updateSchema: appWrite(
     'kernel.schema.update',
     {
