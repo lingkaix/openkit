@@ -265,7 +265,8 @@
         "apps/nanocore/src/storage/context-handoff-snapshots.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts",
         "apps/nanocore/src/storage/workspace-mutation-admission.ts",
-        "apps/nanocore/src/storage/join-r3-main-sync-baseline.json"
+        "apps/nanocore/src/storage/join-r3-main-sync-baseline.json",
+        "apps/nanocore/src/storage/storage-worker.ts"
       ],
       "ports": [
         {
@@ -321,8 +322,16 @@
         },
         {
           "id": "P03",
-          "path": "apps/nanocore/src/storage/control-store-worker-client.ts",
-          "exports": ["DatabasePort", "getControlStoreWorkerClient", "CoreWriteCallOptions"]
+          "path": "apps/nanocore/src/storage/core-write-entry.ts",
+          "exports": [
+            "CoreStorageClient",
+            "StorageDbTarget",
+            "CoreStorageWriteOptions",
+            "CoreStorageReadOptions",
+            "getCoreStorageClient",
+            "shutdownCoreStorageClient",
+            "shutdownAllCoreStorageClients"
+          ]
         },
         {
           "id": "P106",
@@ -358,7 +367,11 @@
             "releasedPreT1BindSubquerySql",
             "readParticipantIdsClosedByCoverKey",
             "readTurnT1RunningOriginalCommits",
-            "hasTurnSettledWithoutAdmitCommit"
+            "hasTurnSettledWithoutAdmitCommit",
+            "runLifecycleTransition",
+            "runObjectFactWrite",
+            "LifecycleTransitionSpec",
+            "ObjectFactWriteSpec"
           ]
         },
         {
@@ -721,6 +734,40 @@
           "id": "P172",
           "path": "apps/nanocore/src/lib/store-errors.ts",
           "exports": ["StoreRecordNotFoundError"]
+        },
+        {
+          "id": "P188",
+          "path": "apps/nanocore/src/storage/core-write-operation-table.ts",
+          "exports": [
+            "SyncValue",
+            "StorageScope",
+            "StorageWriteIdempotency",
+            "StorageWriteContext",
+            "StorageReadContext",
+            "StorageWriteHandler",
+            "StorageReplayAuthorizer",
+            "StorageReadHandler",
+            "StorageWriteSpec",
+            "StorageReadSpec",
+            "StorageWriteOperationToken",
+            "StorageReadOperationToken",
+            "OwnerStorageOperationBundle",
+            "StorageOperationRegistry",
+            "defineOwnerStorageOperations",
+            "createStorageOperationRegistry",
+            "SerializedStorageError",
+            "OperationRefusalMapper",
+            "storageIdempotencyKey",
+            "executeRegisteredStorageWrite",
+            "executeRegisteredStorageRead",
+            "serializeStorageError",
+            "deserializeStorageError"
+          ]
+        },
+        {
+          "id": "P189",
+          "path": "apps/nanocore/src/storage/storage-worker.ts",
+          "exports": ["StorageWorkerRequest", "StorageWorkerReply", "wireStorageWorker"]
         }
       ]
     },
@@ -1057,7 +1104,8 @@
         "apps/nanocore/src/storage/workspace-agent-bootstrap.ts",
         "apps/nanocore/src/storage/workspace-task-native.ts",
         "apps/nanocore/src/storage/work-turn-admission-read.ts",
-        "apps/nanocore/src/storage/workspace-terminal-publication.ts"
+        "apps/nanocore/src/storage/workspace-terminal-publication.ts",
+        "apps/nanocore/src/runtime/gate.ts"
       ],
       "ports": [
         {
@@ -1221,6 +1269,37 @@
             "readAdmittedObservationCutoff",
             "readControlWorkObservationTurnBinding",
             "readControlWorkObservations"
+          ]
+        },
+        {
+          "id": "P190",
+          "path": "apps/nanocore/src/runtime/gate.ts",
+          "exports": [
+            "gateStorageOperations",
+            "gateStorageOps",
+            "GateActorAuthority",
+            "GateRecord",
+            "PendingRequestRecord",
+            "GateLineage",
+            "GateParentTurnView",
+            "CreateGateInput",
+            "RespondGateInput",
+            "AnswerGateInput",
+            "WithdrawGateInput",
+            "ExpireGateInput",
+            "projectApprovalRequest",
+            "projectGateOutcome",
+            "preflightPendingRequest",
+            "workspaceStorageTarget",
+            "createGate",
+            "respondGate",
+            "answerGate",
+            "withdrawGate",
+            "expireGate",
+            "getGate",
+            "listGates",
+            "readGateLineage",
+            "readGateParentTurn"
           ]
         }
       ]
@@ -2602,7 +2681,8 @@
         "apps/nanocore/src/turn-event-routes.ts",
         "apps/nanocore/src/turn-routes.ts",
         "apps/nanocore/src/worker-mcp-routes.ts",
-        "packages/core-client/**"
+        "packages/core-client/**",
+        "apps/nanocore/src/storage-worker-entry.ts"
       ],
       "ports": [
         {
@@ -3129,10 +3209,7 @@
     {
       "from": "Database",
       "to": "History",
-      "importers": [
-        "apps/nanocore/src/storage/control-store-worker-protocol.ts",
-        "apps/nanocore/src/storage/core-write-entry.ts"
-      ],
+      "importers": ["apps/nanocore/src/storage/control-store-worker-protocol.ts"],
       "targets": [
         "apps/nanocore/src/runtime/pending-request-error.ts",
         "apps/nanocore/src/storage/work-observation-codecs.ts"
@@ -3203,7 +3280,8 @@
         "apps/nanocore/src/storage/control-store-config.ts",
         "apps/nanocore/src/storage/core-write-ports.ts",
         "apps/nanocore/src/storage/core-write-types.ts",
-        "apps/nanocore/src/storage/server-owner-bindings.ts"
+        "apps/nanocore/src/storage/server-owner-bindings.ts",
+        "apps/nanocore/src/storage/core-write-entry.ts"
       ]
     },
     {
@@ -3374,6 +3452,15 @@
       "to": "Entry",
       "importers": ["apps/nanocore/src/lib/native-product-reads.ts"],
       "targets": ["apps/nanocore/src/bootstrap/readiness.ts"]
+    },
+    {
+      "from": "Entry",
+      "to": "Database",
+      "importers": ["apps/nanocore/src/storage-worker-entry.ts"],
+      "targets": [
+        "apps/nanocore/src/storage/core-write-operation-table.ts",
+        "apps/nanocore/src/storage/storage-worker.ts"
+      ]
     }
   ],
   "bridgeFiles": [
@@ -3403,11 +3490,11 @@
   ],
   "operations": {
     "registry": {
-      "path": "apps/nanocore/src/storage/control-store-worker.ts",
-      "name": "transactionHandlers",
-      "acknowledgement": "flush",
-      "transaction": "commitWithDecisionWord",
-      "routes": ["maintainDatabase"]
+      "path": "apps/nanocore/src/storage-worker-entry.ts",
+      "name": "storageOperationRegistry",
+      "acknowledgement": "wireStorageWorker",
+      "transaction": "executeRegisteredStorageWrite",
+      "routes": []
     },
     "families": [
       "app",
@@ -3892,6 +3979,42 @@
       "write": {
         "owner": "Database",
         "files": ["app", "core", "unscoped", "user", "workspace"]
+      },
+      "gate.create": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.respond": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.answer": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.withdraw": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.expire": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.get": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.list": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.lineage": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "gate.read-turn": {
+        "owner": "History",
+        "files": ["workspace"]
       }
     }
   }

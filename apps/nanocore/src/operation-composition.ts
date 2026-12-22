@@ -72,10 +72,7 @@ import {
   type EntryPort,
 } from './operation-invocation.js';
 import { createPendingRequestOperationImplementations } from './pending-request-operations.js';
-import {
-  checkResourcePolicyOperationIntent,
-  createResourcePolicyOperationImplementations,
-} from './policy/resource-policy-operations.js';
+import { createResourcePolicyOperationImplementations } from './policy/resource-policy-operations.js';
 import type { RegistryGatewayProviderResolver } from './providers/llm-config.js';
 import type { ProviderCredentialConfigured } from './providers/registry.js';
 import { createEnvironmentOperationImplementations } from './runtime/environment-operation-implementations.js';
@@ -197,10 +194,9 @@ export interface OperationInvocationDependencies {
   /** Existing bounded Task admission command. */
   readonly taskStart?: ReturnType<typeof createTaskStartOperation>;
   /** Existing captured-call and pending outcome delivery dependencies. */
-  readonly pendingRequestServices?: Omit<
-    Parameters<typeof createPendingRequestOperationImplementations>[0],
-    'store'
-  >;
+  readonly pendingRequestServices?: Parameters<
+    typeof createPendingRequestOperationImplementations
+  >[0];
   readonly goalServices?: GoalOwnerServices;
   readonly runtimeConfigManager?: RuntimeConfigManager;
   /** The app-owned operation interception owner, shared with MCP and default callers. */
@@ -389,16 +385,9 @@ export function createOperationImplementations(dependencies: OperationInvocation
     createLocalAiOperationImplementations(),
     createPendingRequestOperationImplementations({
       ...dependencies.pendingRequestServices!,
-      store: dependencies.store!,
-      checkCommandIntent: (sqlite, record, actor, memoryUser) => {
+      checkCommandIntent: async (record, actor) => {
         checkVaultGrantCommandIntent(dependencies, record, actor);
-        checkResourcePolicyOperationIntent(dependencies, sqlite, record, actor);
-        dependencies.pendingRequestServices?.checkCommandIntent?.(
-          sqlite,
-          record,
-          actor,
-          memoryUser
-        );
+        await dependencies.pendingRequestServices?.checkCommandIntent?.(record, actor);
       },
     }),
     createNanoHostOperationImplementations({

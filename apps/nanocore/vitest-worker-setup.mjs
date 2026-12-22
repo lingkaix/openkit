@@ -64,16 +64,11 @@ export default async function setup() {
       format: 'esm',
       logLevel: 'warning',
     }),
-    buildControlStoreWorker(join(root, 'dist', 'storage', 'storage-worker.bundle.mjs')),
+    buildControlStoreWorker(join(root, 'dist', 'storage', 'storage-worker-entry.bundle.mjs')),
     build({
       ...options,
-      entryPoints: ['src/storage/storage-worker.ts'],
-      outfile: join(root, 'dist', 'storage', 'storage-worker.mjs'),
-    }),
-    build({
-      ...options,
-      entryPoints: ['src/storage/workspace-backup-worker.ts'],
-      outfile: join(root, 'dist/storage/workspace-backup-worker.mjs'),
+      entryPoints: ['src/storage-worker-entry.ts'],
+      outfile: join(root, 'dist', 'storage', 'storage-worker-entry.mjs'),
     }),
   ]);
 }

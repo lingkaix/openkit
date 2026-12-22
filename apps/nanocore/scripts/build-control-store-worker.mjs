@@ -115,18 +115,16 @@ async function buildNativeWorkerBundle({ entryPoint, outfile, allowPdfDynamicImp
 }
 
 /**
- * Builds the shipped native writer entry with one internal module instance, including lazy imports.
+ * Builds the shipped Entry-composed off-Main storage worker with one internal module instance.
  *
- * The optional output path lets the compiled-entry regression relocate the same artifact.
- * It does not change the production graph or add a runtime setting.
  * @param {string} [outfile] Destination in a dist/storage-shaped directory.
  * @returns {Promise<import('esbuild').BuildResult>} Build metadata for closed-graph verification.
  */
 export async function buildControlStoreWorker(
-  outfile = join(storageOutput, 'storage-worker.bundle.mjs')
+  outfile = join(storageOutput, 'storage-worker-entry.bundle.mjs')
 ) {
   return buildNativeWorkerBundle({
-    entryPoint: 'src/storage/storage-worker.ts',
+    entryPoint: 'src/storage-worker-entry.ts',
     outfile,
     allowPdfDynamicImport: true,
   });

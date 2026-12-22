@@ -12,7 +12,9 @@ import {
 } from './operation-error.js';
 import {
   answerGate,
+  type GateActorAuthority,
   type GateRecord,
+  getGate,
   type PendingRequestRecord,
   preflightPendingRequest,
   projectApprovalRequest,
@@ -20,34 +22,68 @@ import {
   readGateLineage,
   respondGate,
   withdrawGate,
-  workspaceStorageTarget,
 } from './runtime/gate.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import type { StorageDbTarget } from './storage/core-write-entry.js';
 
-export type { GateRecord, PendingRequestRecord };
+export type { GateActorAuthority, GateRecord, PendingRequestRecord };
 
-/** Resolves the active Workspace SQLite target for off-Main Gate reads and writes. */
-export type ResolveWorkspaceStorageTarget = (workspaceId: string) => StorageDbTarget;
+/** Resolves the active selected Workspace SQLite target (path + generation) for off-Main Gate ops. */
+export type ResolveWorkspaceStorageTarget = (workspaceId: string) => StorageDbTarget<'workspace'>;
+
+/** Evaluates live deciding authority on Main from authenticated Actor + Core/Policy state. */
+export type EvaluateGateActorAuthority = (input: {
+  readonly actor: Actor;
+  readonly workspaceId: string;
+  readonly policyOperation: 'approval.respond';
+}) => GateActorAuthority | Promise<GateActorAuthority>;
+
+export interface PendingRequestOperationDependencies {
+  readonly dataRoot: string;
+  readonly resolveWorkspaceTarget: ResolveWorkspaceStorageTarget;
+  readonly evaluateActorAuthority: EvaluateGateActorAuthority;
+  readonly checkCommandIntent?:
+    | ((record: GateRecord, actor: Actor) => void | Promise<void>)
+    | undefined;
+}
 
 /**
  * Joins `approval.respond`, `question.answer`, and `pending-request.withdraw` directly onto the
  * single generic off-Main write transport and table-driven lifecycle runner (`runtime/gate.ts`).
  *
- * Zero `FsStore`, zero per-domain worker messages, zero Main-thread SQLite I/O.
+ * Supplies real deciding authority (responsibility, current administrator eligibility, Policy) and
+ * independent version/generation evidence under admission. Zero `FsStore`, zero per-domain worker
+ * messages, zero Main-thread SQLite I/O.
  */
 export function createPendingRequestOperationImplementations({
   dataRoot,
   resolveWorkspaceTarget,
-}: {
-  readonly dataRoot: string;
-  readonly resolveWorkspaceTarget: ResolveWorkspaceStorageTarget;
-}) {
+  evaluateActorAuthority,
+  checkCommandIntent,
+}: PendingRequestOperationDependencies) {
   return {
     'approval.respond': async (input, context) => {
       const actor = context.actor as Actor;
       try {
         const target = resolveWorkspaceTarget(input.workspaceId);
+        const actorAuthority = await evaluateActorAuthority({
+          actor,
+          workspaceId: input.workspaceId,
+          policyOperation: 'approval.respond',
+        });
+        if (!actorAuthority.policyPermits) {
+          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+        }
+        const lineage = await readGateLineage(dataRoot, target, input.approvalRequestId);
+        if (!lineage || lineage.workspaceId !== input.workspaceId) {
+          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+        }
+        if (checkCommandIntent && input.decision === 'granted' && lineage.state === 'pending') {
+          const current = await getGate(dataRoot, target, input.approvalRequestId);
+          if (current) {
+            await checkCommandIntent(current, actor);
+          }
+        }
         const { record } = await respondGate(dataRoot, target, {
           approvalRequestId: input.approvalRequestId,
           workspaceId: input.workspaceId,
@@ -55,7 +91,11 @@ export function createPendingRequestOperationImplementations({
           turnId: input.turnId,
           decision: input.decision,
           actorId: actor.userId,
+          actorAuthority,
           requestId: input.requestId,
+          expectedUpdatedAt: lineage.updatedAt,
+          expectedGeneration: target.generation,
+          expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
         const projected = projectApprovalRequest(record);
         if (!projected) {
@@ -75,13 +115,33 @@ export function createPendingRequestOperationImplementations({
       const actor = context.actor as Actor;
       try {
         const target = resolveWorkspaceTarget(input.workspaceId);
+        const actorAuthority = await evaluateActorAuthority({
+          actor,
+          workspaceId: input.workspaceId,
+          policyOperation: 'approval.respond',
+        });
+        if (!actorAuthority.policyPermits) {
+          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+        }
+        const lineage = await readGateLineage(dataRoot, target, input.userInputRequestId);
+        if (!lineage || lineage.workspaceId !== input.workspaceId) {
+          throw new PendingRequestCommandError(
+            'recovery_required',
+            'The pending request is missing.',
+            409
+          );
+        }
         const { record } = await answerGate(dataRoot, target, {
           userInputRequestId: input.userInputRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
           answers: input.answers,
           actorId: actor.userId,
+          actorAuthority,
           requestId: input.requestId,
+          expectedUpdatedAt: lineage.updatedAt,
+          expectedGeneration: target.generation,
+          expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
         return PendingRequestOutcomeSchema.parse(projectGateOutcome(record));
       } catch (error) {
@@ -93,12 +153,32 @@ export function createPendingRequestOperationImplementations({
       const actor = context.actor as Actor;
       try {
         const target = resolveWorkspaceTarget(input.workspaceId);
+        const actorAuthority = await evaluateActorAuthority({
+          actor,
+          workspaceId: input.workspaceId,
+          policyOperation: 'approval.respond',
+        });
+        if (!actorAuthority.policyPermits) {
+          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+        }
+        const lineage = await readGateLineage(dataRoot, target, input.pendingRequestId);
+        if (!lineage || lineage.workspaceId !== input.workspaceId) {
+          throw new PendingRequestCommandError(
+            'recovery_required',
+            'The pending request is missing.',
+            409
+          );
+        }
         const { record } = await withdrawGate(dataRoot, target, {
           pendingRequestId: input.pendingRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
           actorId: actor.userId,
+          actorAuthority,
           requestId: input.requestId,
+          expectedUpdatedAt: lineage.updatedAt,
+          expectedGeneration: target.generation,
+          expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
         return PendingRequestOutcomeSchema.parse(projectGateOutcome(record));
       } catch (error) {
@@ -129,11 +209,10 @@ function pendingCommandFailure(error: unknown, code: string): OperationError {
 /** Reads selected-Workspace minimal Gate lineage off the Main loop. */
 export async function readPendingOperationLineage(
   dataRoot: string,
-  workspaceId: string,
-  workspaceDbPath: string,
+  target: StorageDbTarget<'workspace'>,
   childId: string
 ) {
-  return readGateLineage(dataRoot, workspaceStorageTarget(workspaceId, workspaceDbPath), childId);
+  return readGateLineage(dataRoot, target, childId);
 }
 
 /** Pending-owned Tool preflight translates only its known command refusal. */

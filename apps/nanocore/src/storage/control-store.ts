@@ -28,10 +28,35 @@ export {
   controlStoreDriverFailure,
 };
 
+/** Excludes Promise / thenable values from synchronous SQLite callback return types (A-STO-10/12). */
+export type SyncValue<T> = T extends PromiseLike<unknown> ? never : T;
+
+/** Runtime detector for Promises or custom thenables returned from synchronous SQLite callbacks. */
+export function isThenable(value: unknown): boolean {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    'then' in value &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+/** Throws if a synchronous SQLite callback returned a Promise or thenable. */
+export function assertSynchronousValue(value: unknown): void {
+  if (isThenable(value)) {
+    throw new Error('Control database callbacks must be synchronous.');
+  }
+}
+
 /** Options bounding one synchronous single-file write transaction inside `ControlStore.write`. */
 export interface ControlStoreWriteOptions {
   readonly deadline?: AbsoluteMonotonicDeadline | undefined;
   readonly localLockCapMs?: number | undefined;
+}
+
+/** Options bounding one synchronous single-file read transaction inside `ControlStore.read`. */
+export interface ControlStoreReadOptions {
+  readonly deadline?: AbsoluteMonotonicDeadline | undefined;
 }
 
 /** Recognizes only actual filesystem or SQLite capacity failures, without causal inference. */
@@ -75,7 +100,8 @@ export function controlStoreFor(
  *
  * Derived from `apps/nanocore/src/storage/control-store.ts` at `ref/pre-clean-20261222`,
  * without SharedArrayBuffer in-process lost-reply machinery. Runs exclusively on the off-Main
- * storage worker thread so the NanoCore main loop stays within its p99 <= 20 ms budget.
+ * storage worker thread so the NanoCore main loop stays within its p99 <= 20 ms / p99.9 <= 50 ms
+ * budget.
  */
 export class ControlStore {
   private active = false;
@@ -131,11 +157,14 @@ export class ControlStore {
   /**
    * Executes one bounded synchronous `BEGIN IMMEDIATE` ... `COMMIT` transaction on this SQLite file.
    *
-   * Returns only after durable `COMMIT` (WAL + `synchronous=FULL`). Any thrown error rolls back
-   * before rethrowing. Capacity failures throw `ControlStoreNoSpaceError`; WAL backpressure throws
-   * `ControlStoreBusyError`.
+   * Returns only after durable `COMMIT` (WAL + `synchronous=FULL`). Any thrown error or thenable
+   * callback return rolls back before rethrowing. Capacity failures throw `ControlStoreNoSpaceError`;
+   * WAL backpressure or expired deadlines before `BEGIN IMMEDIATE` throw `ControlStoreBusyError`.
    */
-  write<T>(apply: (sqlite: Database.Database) => T, options: ControlStoreWriteOptions = {}): T {
+  write<T>(
+    apply: (sqlite: Database.Database) => SyncValue<T>,
+    options: ControlStoreWriteOptions = {}
+  ): SyncValue<T> {
     this.assertIdle();
     const { deadline, localLockCapMs = 5_000 } = options;
     if (deadline && !hasRemainingTime(deadline)) {
@@ -148,6 +177,9 @@ export class ControlStore {
       pressure.walAgeMs >= this.budget.checkpointAgeMs
     ) {
       pressure = this.checkpoint();
+    }
+    if (deadline && !hasRemainingTime(deadline)) {
+      throw new ControlStoreBusyError();
     }
     if (
       pressure.walBytes >= this.budget.maxWalBytes ||
@@ -166,7 +198,7 @@ export class ControlStore {
       this.sqlite.pragma(`busy_timeout = ${busyTimeoutMs}`);
       this.sqlite.exec('BEGIN IMMEDIATE');
       const result = apply(this.sqlite);
-      this.assertSynchronous(result);
+      assertSynchronousValue(result);
       this.uncheckpointedSince ??= performance.now();
       const enteredCommit = performance.now();
       this.sqlite.exec('COMMIT');
@@ -203,8 +235,14 @@ export class ControlStore {
   /**
    * Executes one bounded synchronous read transaction with `query_only = ON`.
    */
-  read<T>(select: (sqlite: Database.Database) => T): T {
+  read<T>(
+    select: (sqlite: Database.Database) => SyncValue<T>,
+    options: ControlStoreReadOptions = {}
+  ): SyncValue<T> {
     this.assertIdle();
+    if (options.deadline && !hasRemainingTime(options.deadline)) {
+      throw new ControlStoreBusyError();
+    }
     const queryOnly = this.sqlite.pragma('query_only', { simple: true });
     this.active = true;
     const started = performance.now();
@@ -212,7 +250,7 @@ export class ControlStore {
       this.sqlite.pragma('query_only = ON');
       this.sqlite.exec('BEGIN');
       const result = select(this.sqlite);
-      this.assertSynchronous(result);
+      assertSynchronousValue(result);
       if (performance.now() - started > this.budget.maxReadMs) {
         throw new Error('Control database read exceeded its page budget.');
       }
@@ -260,12 +298,6 @@ export class ControlStore {
   private assertIdle(): void {
     if (this.active || this.sqlite.inTransaction) {
       throw new Error('Control database operation cannot nest an existing transaction.');
-    }
-  }
-
-  private assertSynchronous(value: unknown): void {
-    if (value !== null && typeof value === 'object' && 'then' in value) {
-      throw new Error('Control database callbacks must be synchronous.');
     }
   }
 }

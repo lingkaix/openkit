@@ -78,6 +78,9 @@ export interface OperationAdmissionDependencies {
   readonly store?: FsStore;
   readonly automationStore?: AutomationStore;
   readonly repositoryWorkspaceDb?: (workspaceId: string) => WorkspaceDb;
+  readonly resolveWorkspaceTarget?: (
+    workspaceId: string
+  ) => import('./storage/core-write-entry.js').StorageDbTarget<'workspace'>;
   readonly readRuntimePolicy?: () => unknown;
   readonly runtimeConfigManager?: Pick<
     import('./config/runtime-config.js').RuntimeConfigManager,
@@ -629,15 +632,17 @@ export async function admitOperation(
         switch (definition.scope.childOwner) {
           case 'automation':
             break;
-          case 'pending-request':
+          case 'pending-request': {
+            const target = dependencies.resolveWorkspaceTarget?.(workspaceId);
+            if (!target) throw denied();
             resolvedLineage =
-              readPendingOperationLineage(
-                dependencies.repositoryWorkspaceDb!,
-                store,
-                workspaceId,
+              (await readPendingOperationLineage(
+                coreDb.dataRoot,
+                target,
                 selector(input, definition.scope.childField)
-              ) ?? undefined;
+              )) ?? undefined;
             break;
+          }
           case 'turn':
           case 'scheduler-attempt':
             break;
