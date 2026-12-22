@@ -17,7 +17,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { appendAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   type ControlKnowledgeHead,
   type ControlKnowledgeProposal,
