@@ -382,24 +382,25 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     // Walk W4 -> Archiving -> W5 -> Archived -> W6 -> Active -> W4 -> W9 -> Active -> W4 -> W5 -> W8 -> Deleted.
     const core = coreTarget(dataRoot);
     let rev = afterRace.kind === 'registry' ? afterRace.record!.registryRevision : 0;
-    const drained = {
-      kind: 'drained',
-      generation: 1,
+    const examined = () => ({ workspaceId: created.id, registryRevision: rev, generation: 1 });
+    const drained = () => ({
+      ...examined(),
+      kind: 'drained' as const,
       unfinishedWork: 0,
       unfinishedHosting: 0,
       databaseClosed: true,
-    } as const;
+    });
     const enough = {
-      W4: undefined,
+      W4: () => undefined,
       W5: drained,
-      W6: { kind: 'readable', generation: 1 },
-      W8: { kind: 'closed', generation: 1 },
-      W9: { kind: 'readable', generation: 1 },
-    } as const;
+      W6: () => ({ ...examined(), kind: 'readable' as const }),
+      W8: () => ({ ...examined(), kind: 'closed' as const }),
+      W9: () => ({ ...examined(), kind: 'readable' as const }),
+    };
     const step = async (
       edgeId: 'W4' | 'W5' | 'W6' | 'W8' | 'W9',
       deleteAfter?: boolean,
-      evidence: WorkspaceEdgeEvidence | undefined = enough[edgeId]
+      evidence: WorkspaceEdgeEvidence | undefined = enough[edgeId]()
     ) => {
       const out = await client.write(core, workspaceStorageOperations.ops.lifecycleTransition, {
         caller: CORE_CALLER,
@@ -419,12 +420,15 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect((await step('W4', false)).lifecycleState).toBe('archiving');
     // Archiving ends only on an examination of this database that found nothing unfinished.
     for (const evidence of [
-      { kind: 'readable', generation: 1 },
-      { ...drained, generation: 2 },
-      { ...drained, unfinishedWork: 1 },
-      { ...drained, unfinishedHosting: 1 },
-      { ...drained, databaseClosed: false },
-    ] as const) {
+      { ...examined(), kind: 'readable' as const },
+      { ...drained(), generation: 2 },
+      { ...drained(), unfinishedWork: 1 },
+      { ...drained(), unfinishedHosting: 1 },
+      { ...drained(), databaseClosed: false },
+      // Every new Workspace starts at generation 1, so the generation alone does not name one.
+      { ...drained(), workspaceId: allocateEntityId('ws') },
+      { ...drained(), registryRevision: rev - 1 },
+    ]) {
       await expect(step('W5', undefined, evidence)).rejects.toThrow(LifecycleGateError);
     }
     expect((await step('W5')).lifecycleState).toBe('archived');
@@ -483,7 +487,12 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         edgeId: 'W7',
         expectedRegistryRevision: archivedRev,
         originalKey: `w7-test:${created.id}`,
-        evidence: { kind: 'readable', generation: 1 },
+        evidence: {
+          kind: 'readable',
+          workspaceId: created.id,
+          registryRevision: archivedRev,
+          generation: 1,
+        },
       },
     });
     expect(w7.value.lifecycleState).toBe('restoring');

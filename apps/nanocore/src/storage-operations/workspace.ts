@@ -1027,22 +1027,36 @@ const WorkspaceOwnershipTransferPayloadSchema = z.strictObject({
   expectedRegistryRevision: z.number().int().positive(),
 });
 
+const examinedWorkspaceDatabase = {
+  workspaceId: WorkspaceIdSchema,
+  registryRevision: z.number().int().positive(),
+  generation: z.number().int().positive(),
+};
+
 const WorkspaceEdgeEvidenceSchema: z.ZodType<WorkspaceEdgeEvidence> = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('staged'),
-    generation: z.number().int().positive(),
+    ...examinedWorkspaceDatabase,
     replaces: z.number().int().positive().nullable(),
   }),
   z.strictObject({
     kind: z.literal('drained'),
-    generation: z.number().int().positive(),
+    ...examinedWorkspaceDatabase,
     unfinishedWork: z.number().int().nonnegative(),
     unfinishedHosting: z.number().int().nonnegative(),
     databaseClosed: z.boolean(),
   }),
-  z.strictObject({ kind: z.literal('readable'), generation: z.number().int().positive() }),
-  z.strictObject({ kind: z.literal('closed'), generation: z.number().int().positive() }),
+  z.strictObject({ kind: z.literal('readable'), ...examinedWorkspaceDatabase }),
+  z.strictObject({ kind: z.literal('closed'), ...examinedWorkspaceDatabase }),
 ]);
+
+/** Names the registry row whose database a transition examined in the same step. */
+function examinedDatabaseOf(
+  row: { readonly workspace_id: string; readonly revision: number },
+  generation: number
+) {
+  return { workspaceId: row.workspace_id, registryRevision: row.revision, generation };
+}
 
 const WorkspaceLifecycleTransitionPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
@@ -3295,7 +3309,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         subjectKey: { workspaceId: activate.workspaceId },
         expectedVersion: activate.expectedRegistryRevision,
         // This operation finishes a first creation. A Workspace that already had a database refuses.
-        evidence: { kind: 'staged', generation: activate.generation, replaces: null },
+        evidence: {
+          kind: 'staged',
+          ...examinedDatabaseOf(row, activate.generation),
+          replaces: null,
+        },
         originalKey: `workspace-w1:${activate.workspaceId}:gen${activate.generation}:rev${activate.expectedRegistryRevision}`,
         requestId: activate.requestId ?? createAuditRequestId ?? null,
         committedAt: ctx.now,
@@ -3442,7 +3460,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (!readable) {
           throw refusal('recovery_required', 'workspace-abort-predecessor-unreadable', 'execute');
         }
-        evidence = { kind: 'readable', generation: predecessorGeneration };
+        evidence = { kind: 'readable', ...examinedDatabaseOf(row, predecessorGeneration) };
       }
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
@@ -4014,7 +4032,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (!readable) {
           throw refusal('recovery_required', 'workspace-unarchive-unreadable', 'execute');
         }
-        evidence = { kind: 'readable', generation: row.active_db_generation };
+        evidence = { kind: 'readable', ...examinedDatabaseOf(row, row.active_db_generation) };
       }
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
@@ -4349,7 +4367,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         expectedVersion: start.expectedRegistryRevision,
         originalKey: `workspace-w7:${start.workspaceId}:${start.requestId}`,
         requestId: start.requestId,
-        evidence: { kind: 'readable', generation: row.active_db_generation },
+        evidence: { kind: 'readable', ...examinedDatabaseOf(row, row.active_db_generation) },
         committedAt: ctx.now,
         decide: () => ({
           authorized: true,
@@ -4516,7 +4534,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         expectedVersion: activate.expectedRegistryRevision,
         evidence: {
           kind: 'staged',
-          generation: activate.generation,
+          ...examinedDatabaseOf(row, activate.generation),
           replaces: row.active_db_generation,
         },
         originalKey: `workspace-w1-restore:${activate.workspaceId}:gen${activate.generation}:${activate.requestId}`,

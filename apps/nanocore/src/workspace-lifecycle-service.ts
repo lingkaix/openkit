@@ -6,6 +6,7 @@ import { refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
+import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
@@ -58,15 +59,10 @@ async function requireOwnerOrAdminForLifecycle(
 
 async function measureWorkspaceDrainEvidenceOffMain(
   dataRoot: string,
-  workspaceId: string,
+  record: { readonly workspaceId: string; readonly registryRevision: number },
   generation: number
-): Promise<{
-  readonly kind: 'drained';
-  readonly generation: number;
-  readonly unfinishedWork: number;
-  readonly unfinishedHosting: number;
-  readonly databaseClosed: true;
-}> {
+): Promise<WorkspaceEdgeEvidence> {
+  const { workspaceId, registryRevision } = record;
   const client = getCoreStorageClient(dataRoot);
   const wsReadTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
   const work = await client.read(wsReadTarget, workspaceStorageOperations.ops.drainWorkCensusRead, {
@@ -85,6 +81,8 @@ async function measureWorkspaceDrainEvidenceOffMain(
   }
   return {
     kind: 'drained',
+    workspaceId,
+    registryRevision,
     generation,
     unfinishedWork: work.unfinishedWork,
     unfinishedHosting,
@@ -165,7 +163,7 @@ export async function archiveWorkspaceOffMain(
         }
         const drained = await measureWorkspaceDrainEvidenceOffMain(
           dataRoot,
-          input.workspaceId,
+          currentRecord,
           currentRecord.activeDbGeneration
         );
         await client.withDatabaseHold(
@@ -411,6 +409,8 @@ export async function deleteWorkspaceOffMain(
               closureId,
               evidence: {
                 kind: 'closed',
+                workspaceId: input.workspaceId,
+                registryRevision: input.expectedRegistryRevision,
                 generation: closedGeneration,
               },
             },
@@ -459,7 +459,7 @@ export async function recoverWorkspaceLifecyclesOffMain(dataRoot: string): Promi
       try {
         const drained = await measureWorkspaceDrainEvidenceOffMain(
           dataRoot,
-          record.workspaceId,
+          record,
           record.activeDbGeneration
         );
         await client.withDatabaseHold(

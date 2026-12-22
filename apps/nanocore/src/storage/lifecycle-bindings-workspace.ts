@@ -42,15 +42,21 @@ export interface WorkspaceTransitionPatch {
 /**
  * What was established about a Workspace database, which the registry cannot see.
  *
- * `generation` is the database file that was examined. The guard compares it with the registry row.
+ * It names the Workspace and the registry revision that were examined, and `generation` is the examined file. Generation numbers repeat across Workspaces, so the guard compares all three with the registry row.
  */
-export type WorkspaceEdgeEvidence =
-  /** A complete file is ready to be selected. `replaces` is the generation that it was made to follow. */
-  | { readonly kind: 'staged'; readonly generation: number; readonly replaces: number | null }
-  /** New work is refused, everything has ended, and the database is closed. */
+export type WorkspaceEdgeEvidence = {
+  readonly workspaceId: string;
+  readonly registryRevision: number;
+  readonly generation: number;
+} & (
   | {
+      /** A complete file is ready to be selected. `replaces` is the generation that it was made to follow. */
+      readonly kind: 'staged';
+      readonly replaces: number | null;
+    }
+  | {
+      /** New work is refused, everything has ended, and the database is closed. */
       readonly kind: 'drained';
-      readonly generation: number;
       /** Goals, Tasks, Turns, Items, Gates and Agents that had not ended. */
       readonly unfinishedWork: number;
       /** Sandboxes that are not stopped, Volumes being deleted, and open participant claims. */
@@ -58,9 +64,10 @@ export type WorkspaceEdgeEvidence =
       readonly databaseClosed: boolean;
     }
   /** The selected file was opened read-only and is sound. */
-  | { readonly kind: 'readable'; readonly generation: number }
+  | { readonly kind: 'readable' }
   /** Every writable handle is closed and none can open. */
-  | { readonly kind: 'closed'; readonly generation: number };
+  | { readonly kind: 'closed' }
+);
 
 export interface WorkspaceFactPatch {
   readonly ownerUserId?: string | undefined;
@@ -176,6 +183,15 @@ function decodeWorkspaceStateStrict(
   return mapped;
 }
 
+/** Refuses what was established about another Workspace, or before the last change of this one. */
+const examined =
+  (guard: EdgeGuard<'Workspace'>): EdgeGuard<'Workspace'> =>
+  (input) =>
+    input.evidence?.workspaceId !== input.current.workspace_id ||
+    input.evidence.registryRevision !== input.current.revision
+      ? 'an examination of this Workspace at its current registry revision'
+      : guard(input);
+
 /** A new file takes over only from the generation that it was made to follow. */
 const stagedFileFollowsSelectedOne: EdgeGuard<'Workspace'> = ({ current, patch, evidence }) =>
   evidence?.kind !== 'staged' || evidence.generation !== patch.activeDbGeneration
@@ -229,16 +245,16 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
     return row.revision;
   },
   guards: {
-    W1: stagedFileFollowsSelectedOne,
-    W2: selectedDatabaseIs('readable'),
+    W1: examined(stagedFileFollowsSelectedOne),
+    W2: examined(selectedDatabaseIs('readable')),
     W3: ({ current }) =>
       current.active_db_generation === null ? null : 'a Workspace that never had a database',
     W4: startStateOnly,
-    W5: allWorkHasEnded,
-    W6: selectedDatabaseIs('readable'),
-    W7: selectedDatabaseIs('readable'),
-    W8: selectedDatabaseIs('closed'),
-    W9: selectedDatabaseIs('readable'),
+    W5: examined(allWorkHasEnded),
+    W6: examined(selectedDatabaseIs('readable')),
+    W7: examined(selectedDatabaseIs('readable')),
+    W8: examined(selectedDatabaseIs('closed')),
+    W9: examined(selectedDatabaseIs('readable')),
   },
   buildCreateStatement: (_readTx, key, initialState, data) => {
     if (initialState !== 'Restoring') {
