@@ -27,10 +27,7 @@ import {
   type RecurringOccurrence,
   type Schedule,
 } from '../storage/recurring-records.js';
-import {
-  enterWorkspaceMutationGate,
-  isWorkspaceMutationGateClosed,
-} from '../storage/server-owner-bindings.js';
+import { findSchedulerAdmissionForStartOffMain } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { StoreRecordNotFoundError } from './store-errors.js';
@@ -65,6 +62,7 @@ export async function scheduledHistoryPublicationIssue(
     workspaceIdForOwner(turn.owner) !== entry.workspaceId ||
     turn.threadId !== entry.threadId ||
     turn.agentId !== entry.requestedAgentId ||
+    (turn.agentProfileId ?? null) !== entry.profileRef ||
     !isDeepStrictEqual(turn.triggerActor, entry.triggerActor) ||
     (entry.reasoningEffort !== undefined && turn.reasoningEffort !== entry.reasoningEffort) ||
     (entry.status === 'queued' && turn.status !== 'pending')
@@ -76,8 +74,8 @@ export async function scheduledHistoryPublicationIssue(
 
 /** A fenced schedule read cannot run until capture releases the Workspace. */
 export class AutomationScheduleUnavailableError extends Error {
-  constructor() {
-    super('Workspace schedules are temporarily unavailable.');
+  constructor(options?: ErrorOptions) {
+    super('Workspace schedules are temporarily unavailable.', options);
     this.name = 'AutomationScheduleUnavailableError';
   }
 }
@@ -87,18 +85,6 @@ export interface AutomationPersonAuth {
   readonly caller: UserStorageCaller;
   readonly authentication?: AuditEvent['authentication'] | undefined;
   readonly revalidate?: (() => Promise<void>) | undefined;
-}
-
-function mapAutomationError(error: unknown): Error {
-  if (error instanceof OperationError) {
-    if (error.code === 'automation_conflict') return new AutomationMutationError(error.message);
-    if (error.code === 'automation_not_found')
-      return new AutomationRecordNotFoundError(error.message);
-    if (error.code === 'automation_unavailable' || error.code === 'workspace_frozen') {
-      return new AutomationScheduleUnavailableError();
-    }
-  }
-  return error instanceof Error ? error : new Error(String(error));
 }
 
 /** The registry selects the owner. Only the selected Workspace reads or writes a schedule. */
@@ -132,20 +118,25 @@ export class AutomationStore {
     revalidate?: () => Promise<void>
   ): Promise<T> {
     const { dataRoot } = this.coreDb;
-    const release = enterWorkspaceMutationGate(null, dataRoot, workspaceId);
-    if (!release) {
-      if (mode === 'read') throw new AutomationScheduleUnavailableError();
-      throw new AutomationMutationError('Workspace mutations are fenced.');
-    }
     try {
       const target = await workspaceTarget(dataRoot, workspaceId, { access: mode });
       await revalidate?.();
       return await run(target);
     } catch (error) {
-      throw mapAutomationError(error);
+      if (error instanceof OperationError) {
+        if (error.code === 'automation_conflict') {
+          throw new AutomationMutationError(error.message, { cause: error });
+        }
+        if (error.code === 'automation_not_found') {
+          throw new AutomationRecordNotFoundError(error.message, { cause: error });
+        }
+        if (error.code === 'automation_unavailable' || error.code === 'workspace_frozen') {
+          throw new AutomationScheduleUnavailableError({ cause: error });
+        }
+      }
+      throw error;
     } finally {
       if (mode === 'write') this.wakes.delete(workspaceId);
-      release();
     }
   }
 
@@ -191,17 +182,6 @@ export class AutomationStore {
     const lineage = await this.getAutomationLineage(id);
     if (!lineage) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
     return lineage.workspaceId;
-  }
-
-  /** Refuses a held capture before any Workspace metadata read. Does not take the lease. */
-  refuseFencedScheduleRead(workspaceIds: readonly string[]): void {
-    if (
-      workspaceIds.some((workspaceId) =>
-        isWorkspaceMutationGateClosed(null, this.coreDb.dataRoot, workspaceId)
-      )
-    ) {
-      throw new AutomationScheduleUnavailableError();
-    }
   }
 
   async listAuthorizedAutomations(
@@ -456,12 +436,46 @@ export class AutomationStore {
   }
 }
 
-/** Verifies off-Main that an automation queue entry matches its accepted Workspace occurrence and canonical Turn before dispatch. */
+/** Verifies off-Main that an automation queue entry matches its Core reservation, live canonical User + membership, accepted Workspace occurrence, and canonical Turn before dispatch. */
 export async function verifyAutomationQueueEntryForDispatch(
   schedules: AutomationStore,
   entry: CoreSchedulerQueueEntry
 ): Promise<{ readonly occurrence: RecurringOccurrence } | null> {
   if (entry.triggerActor.kind !== 'automation') return null;
+  const dataRoot = schedules.coreDb.dataRoot;
+  const liveEntry = await findSchedulerAdmissionForStartOffMain(dataRoot, {
+    queueEntryId: entry.queueEntryId,
+    turnId: entry.turnId,
+  });
+  if (
+    !liveEntry ||
+    liveEntry.queueEntryId !== entry.queueEntryId ||
+    liveEntry.workspaceId !== entry.workspaceId ||
+    liveEntry.threadId !== entry.threadId ||
+    liveEntry.turnId !== entry.turnId ||
+    liveEntry.requestedAgentId !== entry.requestedAgentId ||
+    liveEntry.profileRef !== entry.profileRef ||
+    liveEntry.modelId !== entry.modelId ||
+    liveEntry.inputRef.digest !== entry.inputRef.digest ||
+    !isDeepStrictEqual(liveEntry.triggerActor, entry.triggerActor) ||
+    (liveEntry.status !== 'queued' && liveEntry.status !== 'admitted')
+  ) {
+    return null;
+  }
+  const wsTarget = await workspaceTarget(dataRoot, entry.workspaceId, { access: 'read' }).catch(
+    () => null
+  );
+  if (!wsTarget) return null;
+  const activeMember = await getCoreStorageClient(dataRoot).read(
+    wsTarget,
+    automationStorageOps.isActiveMember,
+    {
+      workspaceId: entry.workspaceId,
+      caller: CORE_CALLER,
+      userId: entry.triggerActor.responsibleUserId,
+    }
+  );
+  if (!activeMember) return null;
   const occurrence = await schedules.occurrence(entry.workspaceId, {
     queueEntryId: entry.queueEntryId,
   });
@@ -469,15 +483,11 @@ export async function verifyAutomationQueueEntryForDispatch(
     !occurrence ||
     occurrence.outcome?.kind !== 'accepted' ||
     occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
-    !matchesOccurrence(occurrence, entry)
+    !matchesOccurrence(occurrence, liveEntry)
   ) {
     return null;
   }
-  const issue = await scheduledHistoryPublicationIssue(
-    schedules.coreDb.dataRoot,
-    entry,
-    CORE_CALLER
-  );
+  const issue = await scheduledHistoryPublicationIssue(dataRoot, liveEntry, CORE_CALLER);
   if (issue !== null) return null;
   return { occurrence };
 }

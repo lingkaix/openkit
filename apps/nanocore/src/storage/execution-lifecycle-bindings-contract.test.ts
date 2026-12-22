@@ -1539,6 +1539,11 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     try {
+      fixture.core
+        .prepare(
+          `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Scheduler User', ?, 'active')`
+        )
+        .run(userId, `${userId}@example.invalid`);
       const threadId = allocateEntityId('th');
       const turnId = allocateEntityId('tu');
       const queueEntryId = 'sqe_sched_1';

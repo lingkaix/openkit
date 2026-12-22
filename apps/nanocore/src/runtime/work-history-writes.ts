@@ -92,7 +92,7 @@ export interface NewAutomationTurn {
   readonly requestId?: string | null | undefined;
 }
 
-/** Admits one Automation Turn strictly from its committed Workspace occurrence after live membership verification. */
+/** Admits one Automation Turn strictly from its committed Core queue reservation and Workspace occurrence after live User and membership verification. */
 export async function createAutomationTurn(
   scope: HistoryScope,
   input: NewAutomationTurn

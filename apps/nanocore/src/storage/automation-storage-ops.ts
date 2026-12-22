@@ -13,6 +13,7 @@ import {
   UpdateAutomationRequestSchema,
 } from '@openkit/protocol/retained';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import {
   nextRecurringNominal,
   recurringNominalMatches,
@@ -30,6 +31,7 @@ import {
 import {
   type ExpiredOccurrenceRange,
   ExpiredOccurrenceRangeSchema,
+  matchesOccurrence,
   occurrenceIdentity,
   RECURRING_DEADLINE_MS,
   type RecurringOccurrence,
@@ -37,6 +39,7 @@ import {
   readRecurringSchedule,
   type Schedule,
 } from './recurring-records.js';
+import { readSchedulerAdmissionByIdInTx } from './scheduler-storage-ops.js';
 import {
   authorizeWorkspaceCaller,
   CORE_CALLER,
@@ -50,16 +53,16 @@ export type UserStorageCaller = Extract<StorageCaller, { readonly kind: 'user' }
 
 /** Raised when an Automation definition edit conflicts with current state or revision. */
 export class AutomationMutationError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'AutomationMutationError';
   }
 }
 
 /** Raised when a requested Automation schedule does not exist in its admitted Workspace. */
 export class AutomationRecordNotFoundError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'AutomationRecordNotFoundError';
   }
 }
@@ -139,6 +142,10 @@ interface RecordEventPayload extends WorkspaceScopedPayload {
 interface SettleOutcomePayload extends WorkspaceScopedPayload {
   readonly queueEntryId: string;
   readonly outcome: NonNullable<RecurringOccurrence['outcome']>;
+}
+
+interface IsActiveMemberPayload extends WorkspaceScopedPayload {
+  readonly userId: string;
 }
 
 function assertObject(value: unknown, check: string): Record<string, unknown> {
@@ -226,6 +233,7 @@ function authorizeCoreOnly(caller: StorageCaller): StorageAuthorityDecision<Stor
 
 function scheduleHasAuthoritativeBindingInTx(
   tx: StorageReadTx,
+  coreTx: StorageReadTx,
   workspaceId: string,
   schedule: Schedule
 ): boolean {
@@ -241,6 +249,9 @@ function scheduleHasAuthoritativeBindingInTx(
     schedule.authorization.userId !== schedule.responsibleUserId ||
     schedule.authorization.revision !== schedule.revision
   ) {
+    return false;
+  }
+  if (!isCanonicalUserActiveInTx(coreTx, schedule.responsibleUserId)) {
     return false;
   }
   return readActiveMemberRevision(tx, workspaceId, schedule.responsibleUserId) !== null;
@@ -369,6 +380,7 @@ function defineScheduleInTx(
   const { workspaceId, timestamp, mutation, authentication } = payload;
   const actingUserId = grant.userId;
   const auditActor = { kind: 'user', id: actingUserId } as const;
+  const auditNow = Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp) : undefined;
 
   if (mutation.action === 'create') {
     const input = CreateAutomationRequestSchema.strict().parse(mutation.input);
@@ -416,6 +428,7 @@ function defineScheduleInTx(
         outcome: 'succeeded',
         severity: 'info',
         summary: `Automation ${schedule.id} created in paused state.`,
+        ...(auditNow ? { now: auditNow } : {}),
       })
     );
     return schedule;
@@ -455,6 +468,7 @@ function defineScheduleInTx(
         outcome: 'succeeded',
         severity: 'info',
         summary: `Automation ${deleted.id} deleted.`,
+        ...(auditNow ? { now: auditNow } : {}),
       })
     );
     return deleted;
@@ -573,6 +587,7 @@ function defineScheduleInTx(
       outcome: 'succeeded',
       severity: 'info',
       summary: `Automation ${updated.id} updated to revision ${updated.revision} (${updated.status}).`,
+      ...(auditNow ? { now: auditNow } : {}),
     })
   );
   return updated;
@@ -582,6 +597,7 @@ const SCAN_PAGE_LIMIT = 64;
 
 function scanWorkspaceSchedulesInTx(
   tx: StorageWriteTx,
+  coreTx: StorageReadTx,
   payload: ScanPayload
 ): {
   readonly occurrences: RecurringOccurrence[];
@@ -661,8 +677,8 @@ function scanWorkspaceSchedulesInTx(
       }
     }
 
-    // Check current authoritative binding + live responsible-person membership before promoting due slots.
-    const authoritative = scheduleHasAuthoritativeBindingInTx(tx, workspaceId, schedule);
+    // Check current authoritative binding + live canonical User + live Workspace membership before promoting due slots.
+    const authoritative = scheduleHasAuthoritativeBindingInTx(tx, coreTx, workspaceId, schedule);
 
     // Materialize live due slot occurrences within the admission deadline window.
     let emitted = 0;
@@ -700,7 +716,7 @@ function scanWorkspaceSchedulesInTx(
       };
       const occKey = JSON.stringify(['slot', scheduledIso]);
       const env = writeRetainedV1(occurrence);
-      tx.run(
+      const inserted = tx.run(
         `INSERT OR IGNORE INTO recurring_occurrences (
            id, schedule_id, occurrence_key, kind, scheduled_at, record_json, schema_version
          ) VALUES (?, ?, ?, 'slot', ?, ?, ?)`,
@@ -711,6 +727,29 @@ function scanWorkspaceSchedulesInTx(
         JSON.stringify(occurrence),
         env.schemaVersion
       );
+      if (inserted.changes === 1) {
+        appendAuditEvent(
+          tx,
+          prepareAuditEvent({
+            workspaceId,
+            threadId: occurrence.snapshot.threadId,
+            turnId: occurrence.turnId,
+            requestId: occurrence.requestId,
+            actor: occurrence.snapshot.actor,
+            category: 'system',
+            action: 'automation.fire',
+            resource: `automation-occurrence:${occurrence.id}`,
+            resourceRevision: schedule.revision,
+            outcome: authoritative ? 'succeeded' : 'denied',
+            severity: authoritative ? 'info' : 'warning',
+            ...(authoritative ? {} : { errorCode: 'authority_denied' }),
+            summary: authoritative
+              ? `Automation ${schedule.id} fired due slot ${scheduledIso}.`
+              : `Automation ${schedule.id} refused due slot ${scheduledIso}: authority denied.`,
+            now: new Date(timestamp),
+          })
+        );
+      }
       greatestMs = greatestMs === null ? cursorMs : Math.max(greatestMs, cursorMs);
       cursorMs = nextRecurringNominal(cadence, cursorMs);
       emitted += 1;
@@ -774,6 +813,7 @@ function scanWorkspaceSchedulesInTx(
 
 function recordEventOccurrenceInTx(
   tx: StorageWriteTx,
+  coreTx: StorageReadTx,
   payload: RecordEventPayload
 ): RecurringOccurrence {
   const poll = readOccurrenceByKey(tx, payload.workspaceId, {
@@ -815,7 +855,7 @@ function recordEventOccurrenceInTx(
       stage: 'execute',
     });
   }
-  if (!scheduleHasAuthoritativeBindingInTx(tx, payload.workspaceId, schedule)) {
+  if (!scheduleHasAuthoritativeBindingInTx(tx, coreTx, payload.workspaceId, schedule)) {
     throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
       owner: 'Execution',
       check: 'event-responsible-member',
@@ -876,10 +916,32 @@ function recordEventOccurrenceInTx(
     JSON.stringify(occurrence),
     env.schemaVersion
   );
+  appendAuditEvent(
+    tx,
+    prepareAuditEvent({
+      workspaceId: payload.workspaceId,
+      threadId: occurrence.snapshot.threadId,
+      turnId: occurrence.turnId,
+      requestId: occurrence.requestId,
+      actor: occurrence.snapshot.actor,
+      category: 'system',
+      action: 'automation.fire',
+      resource: `automation-occurrence:${occurrence.id}`,
+      resourceRevision: schedule.revision,
+      outcome: 'succeeded',
+      severity: 'info',
+      summary: `Automation ${schedule.id} fired event ${payload.eventKey}.`,
+      now: new Date(payload.timestamp),
+    })
+  );
   return occurrence;
 }
 
-function settleOutcomeInTx(tx: StorageWriteTx, payload: SettleOutcomePayload): RecurringOccurrence {
+function settleOutcomeInTx(
+  tx: StorageWriteTx,
+  coreTx: StorageReadTx,
+  payload: SettleOutcomePayload
+): RecurringOccurrence {
   const existing = readOccurrenceByKey(tx, payload.workspaceId, {
     queueEntryId: payload.queueEntryId,
   });
@@ -901,6 +963,22 @@ function settleOutcomeInTx(tx: StorageWriteTx, payload: SettleOutcomePayload): R
     });
   }
   if (payload.outcome.kind === 'accepted') {
+    const reservation = readSchedulerAdmissionByIdInTx(
+      coreTx,
+      existing.queueEntryId,
+      payload.workspaceId
+    );
+    if (
+      !reservation ||
+      (reservation.status !== 'queued' && reservation.status !== 'admitted') ||
+      !matchesOccurrence(existing, reservation)
+    ) {
+      throw new StorageOperationRefusalError('automation_conflict', {
+        owner: 'Execution',
+        check: 'outcome-queue-reservation-proof',
+        stage: 'execute',
+      });
+    }
     const turnRow = readTurnRow(
       tx,
       { kind: 'workspace', workspaceId: payload.workspaceId },
@@ -908,8 +986,14 @@ function settleOutcomeInTx(tx: StorageWriteTx, payload: SettleOutcomePayload): R
     );
     if (
       !turnRow ||
+      turnRow.turn.id !== existing.turnId ||
       turnRow.turn.threadId !== existing.snapshot.threadId ||
-      !isDeepStrictEqual(turnRow.turn.triggerActor, existing.snapshot.actor)
+      !isDeepStrictEqual(turnRow.turn.triggerActor, existing.snapshot.actor) ||
+      turnRow.turn.agentId !== reservation.requestedAgentId ||
+      (existing.snapshot.agentId !== undefined &&
+        turnRow.turn.agentId !== existing.snapshot.agentId) ||
+      (turnRow.turn.agentProfileId ?? null) !== (existing.snapshot.profileId ?? null) ||
+      (turnRow.turn.agentProfileId ?? null) !== reservation.profileRef
     ) {
       throw new StorageOperationRefusalError('automation_conflict', {
         owner: 'Execution',
@@ -936,6 +1020,30 @@ function settleOutcomeInTx(tx: StorageWriteTx, payload: SettleOutcomePayload): R
 
 /** Sealed Execution operations for recurring automations. */
 export const automationStorageOperations = defineOwnerStorageOperations('Execution', {
+  isActiveMember: {
+    kind: 'read',
+    op: 'execution.automation.is-active-member',
+    families: ['workspace'],
+    readsCore: true,
+    validateInput: (payload: unknown): IsActiveMemberPayload => {
+      const { workspaceId, caller, raw } = parseWorkspaceScope(
+        payload,
+        'execution.automation.is-active-member'
+      );
+      return {
+        workspaceId,
+        caller,
+        userId: assertNonEmptyString(raw.userId, 'userId'),
+      };
+    },
+    bindSubject: (p: IsActiveMemberPayload) => `workspace:${p.workspaceId}`,
+    authorize: (_ctx, p: IsActiveMemberPayload) => authorizeCoreOnly(p.caller),
+    validateOutput: (value: unknown): boolean => Boolean(value),
+    handler: (ctx, p: IsActiveMemberPayload): boolean =>
+      isCanonicalUserActiveInTx(ctx.coreTx!, p.userId) &&
+      readActiveMemberRevision(ctx.tx, p.workspaceId, p.userId) !== null,
+  },
+
   activeWorkspaces: {
     kind: 'read',
     op: 'execution.automation.active-workspaces',
@@ -1218,6 +1326,7 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     kind: 'write',
     op: 'execution.automation.define',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown): DefineSchedulePayload => {
       const { workspaceId, caller, raw } = parseWorkspaceScope(
         payload,
@@ -1281,6 +1390,9 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
       if (p.caller.kind !== 'user') {
         return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
+      if (!isCanonicalUserActiveInTx(ctx.coreTx!, p.caller.userId)) {
+        return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
       if (readActiveMemberRevision(ctx.tx, p.workspaceId, p.caller.userId) === null) {
         return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
@@ -1300,6 +1412,7 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     kind: 'write',
     op: 'execution.automation.scan',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown): ScanPayload => {
       const { workspaceId, caller, raw } = parseWorkspaceScope(
         payload,
@@ -1355,13 +1468,14 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           : null,
     },
     receipt: { mode: 'none' },
-    handler: (ctx, p: ScanPayload) => scanWorkspaceSchedulesInTx(ctx.tx, p),
+    handler: (ctx, p: ScanPayload) => scanWorkspaceSchedulesInTx(ctx.tx, ctx.coreTx!, p),
   },
 
   event: {
     kind: 'write',
     op: 'execution.automation.event',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown): RecordEventPayload => {
       const { workspaceId, caller, raw } = parseWorkspaceScope(
         payload,
@@ -1399,13 +1513,14 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     },
     receipt: { mode: 'none' },
     handler: (ctx, p: RecordEventPayload): RecurringOccurrence =>
-      recordEventOccurrenceInTx(ctx.tx, p),
+      recordEventOccurrenceInTx(ctx.tx, ctx.coreTx!, p),
   },
 
   outcome: {
     kind: 'write',
     op: 'execution.automation.outcome',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown): SettleOutcomePayload => {
       const { workspaceId, caller, raw } = parseWorkspaceScope(
         payload,
@@ -1466,7 +1581,8 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
       key: (occurrence: RecurringOccurrence) => occurrence.queueEntryId,
     },
     receipt: { mode: 'none' },
-    handler: (ctx, p: SettleOutcomePayload): RecurringOccurrence => settleOutcomeInTx(ctx.tx, p),
+    handler: (ctx, p: SettleOutcomePayload): RecurringOccurrence =>
+      settleOutcomeInTx(ctx.tx, ctx.coreTx!, p),
   },
 });
 

@@ -9,9 +9,10 @@ import type { Actor } from '../auth/identity.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { scheduledHistoryPublicationIssue } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import type {
-  OperationImplementations,
-  OperationInvocationContext,
+import {
+  type OperationImplementations,
+  type OperationInvocationContext,
+  publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import {
@@ -294,6 +295,9 @@ export function createSchedulerAdmissionOperationImplementations(
       try {
         const dataRoot = resolveDataRoot();
         const { workspaceId, queueEntryId } = input;
+        const actingActor = publicOperationActor(context);
+        const auditRequestId =
+          context.publicRequestId ?? ('requestId' in context ? context.requestId : null);
         await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
         const published = await admitCoreScheduler(
           { dataRoot },
@@ -308,7 +312,9 @@ export function createSchedulerAdmissionOperationImplementations(
           workspaceId,
           threadId: retried.threadId,
           turnId: retried.turnId,
-          requestId: retried.requestId,
+          actor: { kind: 'user', id: actingActor.userId },
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: auditRequestId,
           action: 'scheduler.admission.retry',
           resource: `scheduler-admission:${retried.queueEntryId}`,
           outcome: 'succeeded',
@@ -338,6 +344,9 @@ export function createSchedulerAdmissionOperationImplementations(
       try {
         const dataRoot = resolveDataRoot();
         const { workspaceId, queueEntryId } = input;
+        const actingActor = publicOperationActor(context);
+        const auditRequestId =
+          context.publicRequestId ?? ('requestId' in context ? context.requestId : null);
         const entry = await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
         const publicationIssue =
           entry.triggerActor.kind === 'automation' &&
@@ -365,14 +374,21 @@ export function createSchedulerAdmissionOperationImplementations(
             });
           } catch (error) {
             // If no product Turn was created yet (pre-anchor cancel), cancelling the queue entry suffices.
-            if (!(error instanceof StoreRecordNotFoundError)) throw error;
+            if (
+              !(error instanceof StoreRecordNotFoundError) &&
+              !(error instanceof OperationError && error.code === 'not_found')
+            ) {
+              throw error;
+            }
           }
         }
         await recordWorkspaceAuditEvent(dataRoot, {
           workspaceId,
           threadId: cancelled.threadId,
           turnId: publicationIssue ? null : cancelled.turnId,
-          requestId: cancelled.requestId,
+          actor: { kind: 'user', id: actingActor.userId },
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          requestId: auditRequestId,
           action: 'scheduler.admission.cancel',
           resource: `scheduler-admission:${cancelled.queueEntryId}`,
           outcome: 'cancelled',

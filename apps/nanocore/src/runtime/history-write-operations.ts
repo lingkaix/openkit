@@ -14,6 +14,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   defineOwnerStorageOperations,
@@ -26,6 +27,7 @@ import {
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { StoredTaskSteerDispositionV1Schema } from '../storage/retained-work-items-v1.js';
 import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
+import { readSchedulerAdmissionByIdInTx } from '../storage/scheduler-storage-ops.js';
 import {
   mayReadThreadRecord,
   readActiveMemberRevision,
@@ -184,6 +186,7 @@ const CommittedAutomationOccurrenceSchema = z
     initiatedBy: z.string().min(1),
     turnId: TurnIdSchema,
     queueEntryId: z.string().min(1),
+    inputDigest: z.string().min(1),
     source: z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('slot') }).passthrough(),
       z.object({ kind: z.literal('event') }).passthrough(),
@@ -201,6 +204,7 @@ const CommittedAutomationOccurrenceSchema = z
         prompt: z.string().min(1),
         agentId: z.string().min(1).optional(),
         profileId: z.string().min(1).optional(),
+        modelId: z.string().min(1).optional(),
       })
       .passthrough(),
     outcome: z
@@ -391,6 +395,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
   turnCreateForAutomation: {
     kind: 'write' as const,
     families: ['workspace'] as const,
+    readsCore: true,
     bindSubject: (request: CreateAutomationTurnInput) => historyDbKey(request.owner),
     receipt: { mode: 'none' as const },
     op: 'history.turn.create-for-automation',
@@ -469,7 +474,14 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       if (occurrence.outcome?.kind === 'refused') {
         refuseHistoryConflict('automation-occurrence-refused');
       }
+      const reservation = readSchedulerAdmissionByIdInTx(
+        ctx.coreTx!,
+        input.queueEntryId,
+        workspaceId
+      );
       if (
+        !reservation ||
+        (reservation.status !== 'queued' && reservation.status !== 'admitted') ||
         occurrence.generation !== input.generation ||
         occurrence.turnId !== input.turnId ||
         occurrence.snapshot.threadId !== input.threadId ||
@@ -478,23 +490,40 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         occurrence.initiatedBy !== occurrence.snapshot.actor.responsibleUserId ||
         (occurrence.snapshot.agentId !== undefined &&
           occurrence.snapshot.agentId !== input.agentId) ||
-        (occurrence.snapshot.profileId !== undefined &&
-          occurrence.snapshot.profileId !== input.agentProfileId)
+        (occurrence.snapshot.profileId ?? null) !== input.agentProfileId ||
+        reservation.queueEntryId !== occurrence.queueEntryId ||
+        reservation.turnId !== occurrence.turnId ||
+        reservation.threadId !== occurrence.snapshot.threadId ||
+        reservation.inputRef.digest !== occurrence.inputDigest ||
+        !isDeepStrictEqual(reservation.triggerActor, occurrence.snapshot.actor) ||
+        reservation.requestedAgentId !== input.agentId ||
+        reservation.profileRef !== (occurrence.snapshot.profileId ?? null) ||
+        (occurrence.snapshot.modelId !== undefined &&
+          reservation.modelId !== occurrence.snapshot.modelId) ||
+        (reservation.reasoningEffort !== undefined &&
+          reservation.reasoningEffort !== input.reasoningEffort)
       ) {
         refuseHistoryConflict('automation-occurrence-mismatch');
       }
+      const resolvedAgentId = occurrence.snapshot.agentId ?? input.agentId;
+      const resolvedProfileId = occurrence.snapshot.profileId ?? null;
       const existing = readTurnRow(ctx.tx, input.owner, occurrence.turnId);
       if (existing) {
         if (
           existing.turn.threadId !== occurrence.snapshot.threadId ||
-          !isDeepStrictEqual(existing.turn.triggerActor, occurrence.snapshot.actor)
+          !isDeepStrictEqual(existing.turn.triggerActor, occurrence.snapshot.actor) ||
+          existing.turn.agentId !== resolvedAgentId ||
+          (existing.turn.agentProfileId ?? null) !== resolvedProfileId
         ) {
           refuseHistoryConflict('turn-identity');
         }
         return;
       }
       const responsibleUserId = occurrence.snapshot.actor.responsibleUserId;
-      if (readActiveMemberRevision(ctx.tx, workspaceId, responsibleUserId) === null) {
+      if (
+        !isCanonicalUserActiveInTx(ctx.coreTx!, responsibleUserId) ||
+        readActiveMemberRevision(ctx.tx, workspaceId, responsibleUserId) === null
+      ) {
         throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
           owner: 'History',
           check: 'automation-turn-member',
@@ -527,8 +556,8 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
           threadId: occurrence.snapshot.threadId,
           triggerActor: occurrence.snapshot.actor,
           error: null,
-          agentId: occurrence.snapshot.agentId ?? input.agentId,
-          agentProfileId: occurrence.snapshot.profileId ?? input.agentProfileId,
+          agentId: resolvedAgentId,
+          agentProfileId: resolvedProfileId,
           triggerSource,
           configVersion: null,
           startedAt: null,

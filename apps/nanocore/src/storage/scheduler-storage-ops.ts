@@ -1,4 +1,10 @@
-import { ActorRefSchema, ReasoningEffortSchema, writeRetainedV1 } from '@openkit/protocol';
+import {
+  ActorRefSchema,
+  ReasoningEffortSchema,
+  responsibleUserIdForActor,
+  writeRetainedV1,
+} from '@openkit/protocol';
+import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   type CancelSchedulerAdmissionEntryInput,
@@ -79,7 +85,8 @@ const VALID_STATUSES = new Set<SchedulerAdmissionStatus>([
   'expired',
 ]);
 
-function readEntryByIdInTx(
+/** Reads one scheduler admission entry by queue key inside a Core read transaction. */
+export function readSchedulerAdmissionByIdInTx(
   tx: StorageReadTx,
   queueEntryId: string,
   workspaceId?: string
@@ -92,6 +99,8 @@ function readEntryByIdInTx(
   if (workspaceId !== undefined && row.workspace_id !== workspaceId) return null;
   return mapSchedulerAdmissionEntryRow(row);
 }
+
+const readEntryByIdInTx = readSchedulerAdmissionByIdInTx;
 
 function readEntryForStartInTx(
   tx: StorageReadTx,
@@ -309,15 +318,22 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
       };
     },
     bindSubject: () => 'core',
-    authorize: (_ctx, p: EnqueueAdmissionPayload): StorageAuthorityDecision<StorageCaller> => {
+    authorize: (ctx, p: EnqueueAdmissionPayload): StorageAuthorityDecision<StorageCaller> => {
       const { triggerActor } = p.input;
       if (triggerActor.kind === 'user') {
         if (p.caller.kind !== 'user' || p.caller.userId !== triggerActor.id) {
           return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
         }
+        if (!isCanonicalUserActiveInTx(ctx.tx, triggerActor.id)) {
+          return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
         return { allowed: true, grant: p.caller };
       }
       if (p.caller.kind !== 'core') {
+        return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      const responsibleUserId = responsibleUserIdForActor(triggerActor);
+      if (responsibleUserId && !isCanonicalUserActiveInTx(ctx.tx, responsibleUserId)) {
         return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
       return { allowed: true, grant: CORE_CALLER };

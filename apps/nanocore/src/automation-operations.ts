@@ -2,7 +2,7 @@ import type {
   AUTOMATION_OPERATION_DEFINITIONS,
   AutomationHistoryResponse,
 } from '@openkit/app-api-schemas';
-import { verifyCurrentDeploymentAdminOffMain } from './auth/nanohost-transport-native.js';
+import { isCanonicalUserActiveOffMain } from './auth/identity-port.js';
 import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
@@ -18,7 +18,7 @@ import { getThread, workspaceHistory } from './runtime/work-history.js';
 import type { CoreDb } from './storage/db.js';
 import { matchesOccurrence, RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
 import { findSchedulerAdmissionForStartOffMain } from './storage/scheduler-storage-ops.js';
-import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
+import type { StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
 /** Off-Main dependencies for Automation JSON operations. */
@@ -34,23 +34,14 @@ export function createAutomationOperationImplementations(
 ) {
   const store = dependencies.automationStore!;
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot ?? store.coreDb.dataRoot;
-  const resolveCaller = async (
+  const resolveCaller = (
     context: Parameters<OperationImplementations['automation.list']>[1]
-  ): Promise<StorageCaller> => {
-    if (context.kind !== 'public') return CORE_CALLER;
-    const isAdmin = (await verifyCurrentDeploymentAdminOffMain(dataRoot, context.actor))
-      .isDeploymentAdministrator;
-    return {
-      kind: 'user',
-      userId: context.actor.userId,
-      isDeploymentAdministrator: isAdmin,
-    };
-  };
+  ): StorageCaller => context.caller;
   const requirePersonCaller = async (
     context: Parameters<OperationImplementations['automation.create']>[1]
   ): Promise<UserStorageCaller> => {
-    const caller = await resolveCaller(context);
-    if (caller.kind !== 'user') {
+    const caller = resolveCaller(context);
+    if (caller.kind !== 'user' || !(await isCanonicalUserActiveOffMain(dataRoot, caller.userId))) {
       throw new OperationError(
         WORKSPACE_ACCESS_DENIED.code,
         WORKSPACE_ACCESS_DENIED.message,
@@ -63,12 +54,9 @@ export function createAutomationOperationImplementations(
     'automation.list': async (_input, context) => {
       const workspaceIds =
         context.scope.kind === 'authorized-workspace-set' ? context.scope.workspaceIds : [];
-      // Authorization has already selected these Workspaces. Refuse a held fence
-      // before metadata reads; the store repeats the lease check before OPEN.
       try {
-        store.refuseFencedScheduleRead(workspaceIds);
         await requireWorkspaceRecords(workspaceIds);
-        const caller = await resolveCaller(context);
+        const caller = resolveCaller(context);
         return {
           items: await store.listAuthorizedAutomations(workspaceIds, caller),
         };
@@ -80,7 +68,7 @@ export function createAutomationOperationImplementations(
     },
     'automation.history': async (input, context) => {
       await requireAdmittedSchedule(input.automationId, context);
-      const caller = await resolveCaller(context);
+      const caller = resolveCaller(context);
       let history: Awaited<ReturnType<typeof store.listHistory>>;
       try {
         history = await store.listHistory(
