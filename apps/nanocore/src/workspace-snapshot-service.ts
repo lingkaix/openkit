@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
@@ -12,6 +13,7 @@ import {
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
+import { refuseScope } from './bootstrap/readiness.js';
 import { OperationError } from './operation-error.js';
 import {
   FileAdmissionError,
@@ -23,11 +25,14 @@ import {
   fileWorkerCaptureWorkspaceBackup,
   fileWorkerEstimateWorkspaceBackup,
   fileWorkerInspectAndReverseWorkspaceRestore,
+  fileWorkerReadWorkspaceConfigFiles,
   fileWorkerRetireWorkspaceRestoreSlot,
   fileWorkerStageWorkspaceRestoreTree,
   fileWorkerSwapWorkspaceRestoreRoots,
+  fileWorkerVerifyPlacedWorkspaceRestore,
   fileWorkerVerifyWorkspaceBackup,
 } from './storage/file-worker-client.js';
+import type { RawWorkspaceConfigFiles } from './storage/file-worker-protocol.js';
 import { resolveDataRootPath, workspaceRestoreSlotDir } from './storage/fs-layout.js';
 import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from './storage/migrate.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
@@ -45,11 +50,13 @@ import {
 import { coreTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
 import { throwWorkspaceError, withWorkspaceMembershipGate } from './workspace-provisioning.js';
 
 const STREAM_CHUNK_BYTES = 65_536;
+const DEFAULT_WORKSPACE_RESTORE_BUDGET_MS = 120_000;
 
 const dataRootPublisherGates = new Map<string, Promise<void>>();
 
@@ -632,7 +639,10 @@ export async function restoreWorkspaceBackupOffMain(
     readonly requestId: string;
     readonly acknowledgeLostSafety: boolean;
     readonly fileAdmission?: FileStorageAdmission | undefined;
-    readonly reloadRecoveredWorkspace?: ((workspaceId: string) => void) | undefined;
+    readonly reloadRecoveredWorkspace?:
+      | ((workspaceId: string, configFiles: RawWorkspaceConfigFiles) => void | Promise<void>)
+      | undefined;
+    readonly restoreBudgetMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<WorkspaceSnapshotReport> {
@@ -752,40 +762,41 @@ export async function restoreWorkspaceBackupOffMain(
             backupId: input.backupId,
             acknowledgeLostSafety: true,
           });
-          const restoreOriginalKey = `workspace-w7:${input.workspaceId}:${requestId}`;
-
-          // Transition W7: Archived -> Restoring (retaining predecessor generation n).
-          const restoring = await client.write(
-            core,
-            workspaceStorageOperations.ops.restoreStartCommit,
-            {
-              caller: restoreCaller,
-              start: {
-                dataRoot,
-                workspaceId: input.workspaceId,
-                expectedRegistryRevision: preflight.record.registryRevision,
-                requestId,
-                sourceBackupId: input.backupId,
-                sourceManifestDigest: verified.manifestDigest,
-                preservationBackupId,
-              },
-            }
+          const restoreOriginalKey = workspaceRestoreW7OriginalKey(
+            input.workspaceId,
+            restoreCaller.userId,
+            requestId
           );
-          const restoringRecord = restoring.value;
-          const previousGeneration = restoringRecord.activeDbGeneration;
-          if (previousGeneration === null) {
-            throw new OperationError(
-              'recovery_required',
-              'Archived Workspace has no predecessor generation.',
-              500
-            );
-          }
-          const w7Revision = restoringRecord.registryRevision;
-          const nextGeneration = previousGeneration + 1;
+
+          // Enforce one monotonic elapsed budget from W7 through W1 (review2-n1-b3b95754f A2).
+          const budgetMs = input.restoreBudgetMs ?? DEFAULT_WORKSPACE_RESTORE_BUDGET_MS;
+          const restoreDeadlineMonoMs = performance.now() + budgetMs;
+          const assertBudgetRemaining = (): number => {
+            const remaining = Math.floor(restoreDeadlineMonoMs - performance.now());
+            if (remaining <= 0) {
+              throw new OperationError(
+                'recovery_required',
+                'Workspace restore exceeded its monotonic budget before W1 commit.',
+                409
+              );
+            }
+            return remaining;
+          };
+          const budgetedSignal = (): AbortSignal => {
+            const remaining = assertBudgetRemaining();
+            const timeoutSignal = AbortSignal.timeout(remaining);
+            return input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal;
+          };
+
+          let w7Dispatched = false;
+          let w7Revision: number | null = null;
+          let previousGeneration: number | null = preflight.record.activeDbGeneration;
           let w1Dispatched = false;
           let stagedInterruptedTurnIds: readonly string[] = [];
 
           const finishCommittedW1 = async (
+            committedW7Rev: number,
+            committedPrevGen: number,
             currentRevision: number,
             interruptedTurnIds: readonly string[]
           ): Promise<WorkspaceSnapshotReport> => {
@@ -793,17 +804,35 @@ export async function restoreWorkspaceBackupOffMain(
             await fileWorkerRetireWorkspaceRestoreSlot({
               dataRoot,
               workspaceId: input.workspaceId,
-              w7Revision,
+              w7Revision: committedW7Rev,
               victim: 'predecessor',
-              expectedGeneration: previousGeneration,
+              expectedGeneration: committedPrevGen,
             }).catch(() => undefined);
             invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-            if (input.reloadRecoveredWorkspace) {
-              try {
-                input.reloadRecoveredWorkspace(input.workspaceId);
-              } catch {
-                // Reload failure after W1 commit never reverses W1.
+            // Load restored Workspace config & catalog strictly off-Main (review2-n1-b3b95754f A1).
+            // Never swallow a post-W1 reload failure: keep committed W1, fence ONLY this Workspace,
+            // and return an explicit recovery outcome so stale in-memory config cannot stay in service.
+            try {
+              const configFiles = await fileWorkerReadWorkspaceConfigFiles({
+                dataRoot,
+                workspaceId: input.workspaceId,
+              });
+              if (input.reloadRecoveredWorkspace) {
+                await input.reloadRecoveredWorkspace(input.workspaceId, configFiles);
               }
+            } catch (reloadError) {
+              refuseScope(dataRoot, {
+                scope: 'workspace',
+                id: input.workspaceId,
+                check: 'recovery',
+                cause: reloadError,
+              });
+              throw new OperationError(
+                'recovery_required',
+                'Workspace restored, but runtime configuration refresh failed; scope is fenced until recovery.',
+                409,
+                { cause: reloadError }
+              );
             }
             return buildSnapshotReport({
               command: 'restore',
@@ -815,34 +844,70 @@ export async function restoreWorkspaceBackupOffMain(
             });
           };
 
-          const reverseUncommittedW7 = async (): Promise<void> => {
+          const reverseUncommittedW7 = async (
+            targetW7Rev: number,
+            targetPrevGen: number
+          ): Promise<void> => {
+            const targetNextGen = targetPrevGen + 1;
             await fileWorkerInspectAndReverseWorkspaceRestore({
               dataRoot,
               workspaceId: input.workspaceId,
-              w7Revision,
-              predecessorGeneration: previousGeneration,
-              candidateGeneration: nextGeneration,
+              w7Revision: targetW7Rev,
+              predecessorGeneration: targetPrevGen,
+              candidateGeneration: targetNextGen,
             });
             await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
               caller: CORE_CALLER,
               abort: {
                 dataRoot,
                 workspaceId: input.workspaceId,
-                expectedRegistryRevision: w7Revision,
+                expectedRegistryRevision: targetW7Rev,
               },
             });
             // Retire ONLY private candidate S AFTER W2 commits.
             await fileWorkerRetireWorkspaceRestoreSlot({
               dataRoot,
               workspaceId: input.workspaceId,
-              w7Revision,
+              w7Revision: targetW7Rev,
               victim: 'candidate',
-              expectedGeneration: nextGeneration,
+              expectedGeneration: targetNextGen,
             }).catch(() => undefined);
             invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
           };
 
           try {
+            assertBudgetRemaining();
+            // Transition W7: Archived -> Restoring (retaining predecessor generation n).
+            // Inside try/catch so a lost W7 reply triggers ordered Core inspection + live reversal.
+            w7Dispatched = true;
+            const restoring = await client.write(
+              core,
+              workspaceStorageOperations.ops.restoreStartCommit,
+              {
+                caller: restoreCaller,
+                start: {
+                  dataRoot,
+                  workspaceId: input.workspaceId,
+                  expectedRegistryRevision: preflight.record.registryRevision,
+                  requestId,
+                  sourceBackupId: input.backupId,
+                  sourceManifestDigest: verified.manifestDigest,
+                  preservationBackupId,
+                },
+              }
+            );
+            const restoringRecord = restoring.value;
+            previousGeneration = restoringRecord.activeDbGeneration;
+            if (previousGeneration === null) {
+              throw new OperationError(
+                'recovery_required',
+                'Archived Workspace has no predecessor generation.',
+                500
+              );
+            }
+            w7Revision = restoringRecord.registryRevision;
+            const nextGeneration = previousGeneration + 1;
+
             // Step A: Capture a fresh verified preservation backup of predecessor n BEFORE moving L.
             const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
               caller: CORE_CALLER,
@@ -857,7 +922,7 @@ export async function restoreWorkspaceBackupOffMain(
               },
               fileAdmission: input.fileAdmission,
               withinFreeze: freeze,
-              signal: input.signal,
+              signal: budgetedSignal(),
             });
             const preservationManifestDigest = preservation.capture?.manifestDigest;
             if (!preservationManifestDigest) {
@@ -868,17 +933,20 @@ export async function restoreWorkspaceBackupOffMain(
               );
             }
 
-            // Step B: Reserve destination capacity and stage complete candidate tree S off-Main FIRST.
+            // Step B + C: Reserve destination capacity covering ALL files INCLUDING portable DB copy
+            // and keep reservation held through actual DB placement & sanitation (review2-n1-b3b95754f B1).
+            assertBudgetRemaining();
             const slotDir = workspaceRestoreSlotDir(dataRoot, input.workspaceId, w7Revision);
+            const dbReserveSlack = Math.max(4 * 1024 * 1024, verified.totalBytes);
             const reservation = input.fileAdmission
               ? await input.fileAdmission.forPath(slotDir).reserveAsync(
                   {
                     stagingBytes: BigInt(verified.totalBytes),
                     extractionBytes: 0n,
                     derivativeBytes: 0n,
-                    publicationBytes: BigInt(verified.totalBytes + 4 * 1024 * 1024),
+                    publicationBytes: BigInt(verified.totalBytes + dbReserveSlack),
                   },
-                  input.signal ? { signal: input.signal } : undefined
+                  { signal: budgetedSignal() }
                 )
               : null;
             let stagedTree: Awaited<ReturnType<typeof fileWorkerStageWorkspaceRestoreTree>>;
@@ -891,48 +959,79 @@ export async function restoreWorkspaceBackupOffMain(
                   w7Revision,
                   nextGeneration,
                   expectedPurposes: ['backup', 'preservation'],
-                  ...(reservation
-                    ? { maxAllowedBytes: verified.totalBytes + 4 * 1024 * 1024 }
-                    : {}),
+                  ...(reservation ? { maxAllowedBytes: verified.totalBytes + dbReserveSlack } : {}),
                 },
-                input.signal
+                budgetedSignal()
               );
               reservation?.recordWritten(stagedTree.totalBytes);
+
+              // Step C: Sanitize the file-worker pre-copied candidate DB using ONLY S/content (no bulk copy on storage worker).
+              assertBudgetRemaining();
+              const stagedDb = await client.write(
+                core,
+                workspaceStorageOperations.ops.backupSnapshotWorkerStage,
+                {
+                  caller: CORE_CALLER,
+                  task: {
+                    kind: 'stage-restore',
+                    actorUserId: restoreCaller.userId,
+                    sourcePortablePath: join(
+                      verified.bundleDir,
+                      PORTABLE_WORKSPACE_DB_RELATIVE_PATH
+                    ),
+                    targetGenPath: stagedTree.targetGenPath,
+                    stageDir: stagedTree.stageDir,
+                    workspaceId: input.workspaceId,
+                    currentMembers: preflight.currentMembers,
+                    currentInvitations: preflight.currentInvitations,
+                    pauseAutomations: true,
+                    preCopiedUnfinished: true,
+                  },
+                }
+              );
+              stagedInterruptedTurnIds = [...(stagedDb.value.interruptedTurnIds ?? [])];
             } finally {
               reservation?.release();
             }
 
-            // Step C: Stage and sanitize candidate DB S/db/ws_<id>.gen_<n+1>.sqlite using ONLY S/content.
-            const stagedDb = await client.write(
-              core,
-              workspaceStorageOperations.ops.backupSnapshotWorkerStage,
+            // Pre-validate candidate Workspace configuration & catalog off-Main BEFORE touching live L (A1).
+            await fileWorkerReadWorkspaceConfigFiles(
               {
-                caller: CORE_CALLER,
-                task: {
-                  kind: 'stage-restore',
-                  actorUserId: restoreCaller.userId,
-                  sourcePortablePath: join(verified.bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
-                  targetGenPath: stagedTree.targetGenPath,
-                  stageDir: stagedTree.stageDir,
-                  workspaceId: input.workspaceId,
-                  currentMembers: preflight.currentMembers,
-                  currentInvitations: preflight.currentInvitations,
-                  pauseAutomations: true,
-                },
-              }
+                dataRoot,
+                workspaceId: input.workspaceId,
+                rootDir: stagedTree.stageDir,
+              },
+              budgetedSignal()
             );
-            stagedInterruptedTurnIds = [...(stagedDb.value.interruptedTurnIds ?? [])];
 
             // Step D: Atomic whole-root swap off-Main (L -> P, sync both; S -> L, sync both).
-            await fileWorkerSwapWorkspaceRestoreRoots({
-              dataRoot,
-              workspaceId: input.workspaceId,
-              w7Revision,
-              previousGeneration,
-              nextGeneration,
-            });
+            assertBudgetRemaining();
+            await fileWorkerSwapWorkspaceRestoreRoots(
+              {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                w7Revision,
+                previousGeneration,
+                nextGeneration,
+              },
+              budgetedSignal()
+            );
 
-            // Step E: Publish W1 atomically with preservation & candidate proofs.
+            // Step D2: Verify complete placed inventory & reference closure at L off-Main before W1 (A3).
+            const placedProof = await fileWorkerVerifyPlacedWorkspaceRestore(
+              {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                backupId: input.backupId,
+                nextGeneration,
+                expectedManifestDigest: verified.manifestDigest,
+                expectedPurposes: ['backup', 'preservation'],
+              },
+              budgetedSignal()
+            );
+
+            // Step E: Enforce remaining monotonic budget immediately before publishing W1 atomically.
+            assertBudgetRemaining();
             w1Dispatched = true;
             const activated = await client.write(
               core,
@@ -947,6 +1046,7 @@ export async function restoreWorkspaceBackupOffMain(
                   preservationBackupId,
                   preservationManifestDigest,
                   restoreOriginalKey,
+                  placedInventoryDigest: placedProof.placedInventoryDigest,
                   acknowledgeLostSafety: true,
                   generation: nextGeneration,
                   expectedRegistryRevision: w7Revision,
@@ -956,38 +1056,56 @@ export async function restoreWorkspaceBackupOffMain(
               }
             );
             return await finishCommittedW1(
+              w7Revision,
+              previousGeneration,
               activated.value.registryRevision,
               stagedInterruptedTurnIds
             );
           } catch (error) {
-            // Ordered Core readback behind the storage worker inside the SAME freeze:
-            // NEVER roll back if W1 committed (including on lost W1 reply)!
-            if (w1Dispatched) {
+            // Ordered Core readback behind the storage worker inside the SAME freeze for BOTH
+            // uncertain W7 and uncertain W1 replies (review2-n1-b3b95754f A2).
+            if (w1Dispatched || w7Dispatched) {
               const inspection = await client
                 .read(core, workspaceStorageOperations.ops.restoreOriginalLookup, {
                   caller: CORE_CALLER,
                   query: {
                     workspaceId: input.workspaceId,
-                    w7Revision,
+                    ...(w7Revision !== null ? { w7Revision } : {}),
                     restoreOriginalKey,
+                    actorUserId: restoreCaller.userId,
                   },
                 })
                 .catch(() => null);
-              if (inspection?.w1) {
+              // Preserve uncertainty when ordered inspection itself cannot decide.
+              if (!inspection) {
+                throw error;
+              }
+              // NEVER roll back if W1 committed (including on lost W1 reply)!
+              if (inspection.w1) {
+                const committedW7Rev =
+                  w7Revision ?? inspection.w7?.toRevision ?? inspection.w1.toRevision - 1;
+                const committedPrevGen = previousGeneration ?? inspection.w1.fromGeneration;
                 return await finishCommittedW1(
+                  committedW7Rev,
+                  committedPrevGen,
                   inspection.record?.registryRevision ?? inspection.w1.toRevision,
                   inspection.w1.interruptedTurnIds
                 );
               }
+              // If our exact W7 committed and is still current in Core, reverse it LIVE under this freeze!
               if (
-                !inspection?.record ||
-                inspection.record.lifecycleState !== 'restoring' ||
-                inspection.record.registryRevision !== w7Revision
+                inspection.w7 &&
+                inspection.w7.originalKey === restoreOriginalKey &&
+                inspection.record?.lifecycleState === 'restoring' &&
+                inspection.record.registryRevision === inspection.w7.toRevision
               ) {
-                throw error;
+                await reverseUncommittedW7(
+                  inspection.w7.toRevision,
+                  inspection.w7.fromGeneration
+                ).catch(() => undefined);
               }
+              // If inspection.w7 is null, W7 never committed -> nothing to reverse.
             }
-            await reverseUncommittedW7().catch(() => undefined);
             throw error;
           }
         },

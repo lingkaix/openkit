@@ -127,6 +127,7 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import {
+  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   type RestoredWorkspaceInvitationSeed,
   type RestoredWorkspaceMemberSeed,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
@@ -168,6 +169,7 @@ import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-o
 import {
   ServerWorkspaceBackupPurposeSchema,
   verifyServerWorkspaceBackupBundleSync,
+  verifyServerWorkspaceBackupSealSync,
 } from '../storage/workspace-backup-bundle.js';
 import type {
   WorkspaceProductProjectionInput,
@@ -1344,10 +1346,30 @@ const WorkspaceRestorePreflightReadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
 });
 
+/** Actor-scoped W7 restore original key so distinct admins sharing a caller-local requestId never collide (review2-n1-b3b95754f B2). */
+export function workspaceRestoreW7OriginalKey(
+  workspaceId: string,
+  actorUserId: string,
+  requestId: string
+): string {
+  return `workspace-w7:${workspaceId}:${actorUserId}:${requestId}`;
+}
+
+/** Actor-scoped W1 restore original key matching the Core receipt actor+Workspace scope. */
+export function workspaceRestoreW1OriginalKey(
+  workspaceId: string,
+  generation: number,
+  actorUserId: string,
+  requestId: string
+): string {
+  return `workspace-w1-restore:${workspaceId}:gen${generation}:${actorUserId}:${requestId}`;
+}
+
 const WorkspaceRestoreOriginalLookupSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   w7Revision: z.number().int().positive().optional(),
   restoreOriginalKey: z.string().min(1).optional(),
+  actorUserId: UserIdSchema.optional(),
 });
 
 const WorkspaceRestoreStartCommitSchema = z.strictObject({
@@ -1368,6 +1390,7 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   preservationBackupId: WorkspaceBackupIdSchema,
   preservationManifestDigest: SealedBackupDigestSchema,
   restoreOriginalKey: z.string().min(1),
+  placedInventoryDigest: SealedBackupDigestSchema,
   acknowledgeLostSafety: z.literal(true),
   generation: z.number().int().positive(),
   expectedRegistryRevision: z.number().int().positive(),
@@ -1397,6 +1420,7 @@ const WorkspaceBackupWorkerTaskSchema = z.discriminatedUnion('kind', [
     currentMembers: z.array(RestoredWorkspaceMemberSeedSchema),
     currentInvitations: z.array(RestoredWorkspaceInvitationSeedSchema),
     pauseAutomations: z.boolean(),
+    preCopiedUnfinished: z.boolean().optional(),
   }),
 ]);
 
@@ -5454,10 +5478,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
              AND edge_id = 'W1'
              AND request_id = ?
              AND original_key LIKE ?
+             AND json_extract(intent_json, '$.actor.id') = ?
            ORDER BY committed_at DESC
            LIMIT 1`,
           input.query.requestId,
-          `workspace-w1-restore:${input.query.workspaceId}:%`
+          `workspace-w1-restore:${input.query.workspaceId}:%`,
+          input.caller.userId
         );
       if (receipt) {
         if (
@@ -6187,11 +6213,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           'execute'
         );
       }
-      // Verify the source backup seal and digest under the worker before committing W7 (design-ws-restore-1222.md).
+      // Fast metadata-only seal and digest proof on the shared writer (full verification ran on the file worker).
       let verifiedSource: { readonly manifestDigest: string };
       try {
         const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
-        verifiedSource = verifyServerWorkspaceBackupBundleSync({
+        verifiedSource = verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
             'server',
@@ -6204,8 +6230,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedBackupId: start.sourceBackupId,
           expectedDeploymentId,
           expectedPurposes: ['backup', 'preservation'],
-          verifySqlite: verifyPortableSqliteIntegrity,
-          verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
+          expectedManifestDigest: start.sourceManifestDigest,
         });
       } catch {
         throw refusal('invalid_request', 'workspace-restore-start-source-unverified', 'execute');
@@ -6225,7 +6250,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         edgeId: 'W7',
         subjectKey: { workspaceId: start.workspaceId },
         expectedVersion: start.expectedRegistryRevision,
-        originalKey: `workspace-w7:${start.workspaceId}:${start.requestId}`,
+        originalKey: workspaceRestoreW7OriginalKey(start.workspaceId, actorUserId, start.requestId),
         requestId: start.requestId,
         evidence: {
           kind: 'readable',
@@ -6378,9 +6403,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
              AND edge_id = 'W1'
              AND request_id = ?
              AND original_key LIKE ?
+             AND json_extract(intent_json, '$.actor.id') = ?
            LIMIT 1`,
           input.activate.requestId,
-          `workspace-w1-restore:${input.activate.workspaceId}:%`
+          `workspace-w1-restore:${input.activate.workspaceId}:%`,
+          input.caller.userId
         );
         if (prior) {
           throw refusal('recovery_required', 'workspace-restore-prior', 'receipt');
@@ -6487,10 +6514,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         );
       }
 
-      // Verify the fresh preservation backup of predecessor generation n through the single canonical verifier.
+      // Fast metadata-only seal and identity proof on the shared writer (full verification ran on the file worker).
+      const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
       try {
-        const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
-        const verifiedPreservation = verifyServerWorkspaceBackupBundleSync({
+        verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
             'server',
@@ -6504,18 +6531,50 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedDeploymentId,
           expectedPurposes: ['preservation'],
           expectedSourceGeneration: row.active_db_generation,
-          verifySqlite: verifyPortableSqliteIntegrity,
-          verifyClosure: verifyWorkspaceBackupLocalReferenceClosureSync,
+          expectedManifestDigest: activate.preservationManifestDigest,
         });
-        if (verifiedPreservation.manifestDigest !== activate.preservationManifestDigest) {
-          throw new Error('Preservation backup manifest digest mismatch.');
-        }
       } catch {
         throw refusal('recovery_required', 'workspace-restore-preservation-unverified', 'execute');
       }
 
-      // Verify placed candidate n+1 at L: clean sidecars, matching kind, and zero unfinished work.
+      // Bind final placed inventory at L directly to the sealed source backup manifest (review2-n1-b3b95754f A3):
+      // full byte/digest/closure verification ran on the file worker; verify every expected non-DB file exists
+      // with exact size at L right before W1 commits so no incomplete placement can ever pass W1.
       const workspaceRoot = workspaceLiveDir(dataRoot, activate.workspaceId);
+      try {
+        const sourceSeal = verifyServerWorkspaceBackupSealSync({
+          bundleDir: resolveDataRootPath(
+            dataRoot,
+            'server',
+            'backups',
+            'workspaces',
+            activate.workspaceId,
+            activate.backupId
+          ),
+          expectedWorkspaceId: activate.workspaceId,
+          expectedBackupId: activate.backupId,
+          expectedDeploymentId,
+          expectedPurposes: ['backup', 'preservation'],
+          expectedManifestDigest: activate.sourceManifestDigest,
+        });
+        for (const entry of sourceSeal.manifest.inventory) {
+          if (entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH) continue;
+          const placedPath = join(workspaceRoot, ...entry.path.split('/'));
+          const placedStat = lstatSync(placedPath, { throwIfNoEntry: false });
+          if (
+            !placedStat ||
+            !placedStat.isFile() ||
+            placedStat.isSymbolicLink() ||
+            placedStat.size !== entry.bytes
+          ) {
+            throw new Error(`Placed restored Workspace file missing or changed: ${entry.path}`);
+          }
+        }
+      } catch {
+        throw refusal('recovery_required', 'workspace-restore-placed-inventory', 'execute');
+      }
+
+      // Verify placed candidate n+1 at L: clean sidecars, matching kind, and zero unfinished work.
       const targetPath = workspaceGenerationPath(
         workspaceRoot,
         activate.workspaceId,
@@ -6574,7 +6633,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           legalHoldsCheckedZero: true,
           restoreVerified: true,
         },
-        originalKey: `workspace-w1-restore:${activate.workspaceId}:gen${activate.generation}:${activate.requestId}`,
+        originalKey: workspaceRestoreW1OriginalKey(
+          activate.workspaceId,
+          activate.generation,
+          actorUserId,
+          activate.requestId
+        ),
         requestId: activate.requestId,
         committedAt: ctx.now,
         decide: () => ({
@@ -6600,6 +6664,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           sourceManifestDigest: activate.sourceManifestDigest,
           preservationBackupId: activate.preservationBackupId,
           preservationManifestDigest: activate.preservationManifestDigest,
+          placedInventoryDigest: activate.placedInventoryDigest,
           interruptedTurnIds: [...activate.interruptedTurnIds],
         }),
         audit: (tx) => {
@@ -7745,6 +7810,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             currentMembers: task.currentMembers,
             currentInvitations: task.currentInvitations,
             pauseAutomations: task.pauseAutomations,
+            preCopiedUnfinished: task.preCopiedUnfinished,
             afterStage: (tx, now) =>
               settleRestoredWork(
                 {

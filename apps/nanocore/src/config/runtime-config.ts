@@ -329,6 +329,17 @@ export interface RuntimeConfigManager {
    * Workspace; it runs immediately before the swap.
    */
   reloadRecoveredWorkspace(workspaceId: string, assertCurrent: () => void): RuntimeConfigSnapshot;
+  /**
+   * Installs the configuration of one restored Workspace from pre-read off-Main files without any
+   * Main-thread filesystem I/O. Optionally forces restored catalog MCP execution disabled pending
+   * current authorization.
+   */
+  reloadRecoveredWorkspaceFromFiles(
+    workspaceId: string,
+    files: ConfigFileTreeSnapshot['workspaces'][number],
+    assertCurrent: () => void,
+    options?: { readonly disableCatalogExecution?: boolean | undefined }
+  ): RuntimeConfigSnapshot;
   /** Plans the draft or saved candidate with the same checks and live supply predicates. */
   prepareReloadCandidate(
     dataRoot: string,
@@ -869,6 +880,60 @@ export function createRuntimeConfigManager(
       if (configs.length !== 1) throw new Error('Restored Workspace configuration is unavailable.');
       const dataSources = loadWorkspaceDataSourceCatalogs(dataRoot, diagnostics, workspaceId);
       const mcpServers = loadWorkspaceMcpServerCatalogs(dataRoot, workspaceId);
+      const sources = new Set([
+        `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
+        `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,
+        `DATA_ROOT/workspaces/${workspaceId}/catalog/catalog.json`,
+      ]);
+      const next = createRuntimeConfigSnapshot({
+        ...current,
+        dataRoot,
+        version: current.version + 1,
+        loadedAt: new Date().toISOString(),
+        workspaceConfigs: replaceWorkspaceConfigEntries(
+          current.workspaceConfigs,
+          configs,
+          workspaceId
+        ),
+        workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
+          current.workspaceDataSourceCatalogs,
+          dataSources,
+          workspaceId
+        ),
+        workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+          current.workspaceMcpServerCatalogs,
+          mcpServers,
+          workspaceId
+        ),
+        diagnostics: [
+          ...current.diagnostics.filter((entry) => !sources.has(entry.source)),
+          ...diagnostics,
+        ],
+      });
+      installSnapshot(next, assertCurrent);
+      return current;
+    },
+    reloadRecoveredWorkspaceFromFiles: (workspaceId, files, assertCurrent, reloadOptions) => {
+      WorkspaceIdSchema.parse(workspaceId);
+      if (files.workspaceId !== workspaceId) {
+        throw new Error('Recovered Workspace configuration files do not match target Workspace.');
+      }
+      const dataRoot = requireDataRoot(options.dataRoot);
+      const diagnostics: RuntimeConfigDiagnostic[] = [];
+      const entries = [files];
+      const configs = parseWorkspaceConfigsFromTree(dataRoot, entries, diagnostics);
+      if (configs.length !== 1) throw new Error('Restored Workspace configuration is unavailable.');
+      const dataSources = parseWorkspaceDataSourceCatalogsFromTree(dataRoot, entries, diagnostics);
+      const rawMcpServers = parseWorkspaceMcpServerCatalogsFromTree(entries);
+      const mcpServers = reloadOptions?.disableCatalogExecution
+        ? rawMcpServers.map((entry) => ({
+            ...entry,
+            catalog: {
+              ...entry.catalog,
+              servers: entry.catalog.servers.map((server) => ({ ...server, enabled: false })),
+            },
+          }))
+        : rawMcpServers;
       const sources = new Set([
         `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
         `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,

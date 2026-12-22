@@ -5,6 +5,7 @@ import type {
   ConfigReadInput,
   ConfigReadTreeInput,
   ConfigSaveInput,
+  RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type {
   WorkspaceExportSnapshotOutput,
@@ -308,6 +309,23 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'list-workspace-restore-slots';
       readonly dataRoot: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'verify-placed-workspace-restore';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly backupId: string;
+      readonly nextGeneration: number;
+      readonly expectedManifestDigest: string;
+      readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-workspace-config-files';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly rootDir?: string | undefined;
     };
 
 /** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
@@ -379,6 +397,15 @@ export interface FileWorkerWorkspaceRestoreSlotEntry {
   readonly hasCandidate: boolean;
   readonly hasPredecessor: boolean;
 }
+
+/** Result of off-Main final post-swap inventory and reference-closure proof before W1. */
+export interface FileWorkerVerifyPlacedRestoreResult {
+  readonly placedInventoryDigest: string;
+  readonly fileCount: number;
+  readonly totalBytes: number;
+}
+
+export type { RawWorkspaceConfigFiles };
 
 /** Result of off-Main Workspace export verification before archive streaming. */
 export interface FileWorkerWorkspaceExportVerifyResult {

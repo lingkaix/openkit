@@ -24,6 +24,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { parentPort } from 'node:worker_threads';
 import {
   type AgentEnvironmentPackage,
+  parseWorkspaceDataSourceCatalog,
   parseWorkspaceExportManifest,
   type RequiredFeatureId,
   RetainedAgentEnvironmentPackageSchema,
@@ -72,6 +73,7 @@ import {
   skillPayloadExportPath,
   WORKSPACE_EXPORT_CATALOG_FEATURE,
 } from '../catalog/catalog-portability.js';
+import { parseLoadedResourceCatalogText } from '../catalog/resource-catalog.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
 import {
@@ -102,12 +104,14 @@ import type {
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerSwapWorkspaceRestoreResult,
+  FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
   FileWorkerWorkspaceRestoreSlotEntry,
+  RawWorkspaceConfigFiles,
   WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
 import {
@@ -134,6 +138,7 @@ import {
   snapshotSqliteToPortableCopy,
   verifyPortableSqliteIntegrity,
   verifyWorkspaceBackupLocalReferenceClosureSync,
+  verifyWorkspaceTreeLocalReferenceClosureSync,
 } from './migrate.js';
 import {
   RECURRING_PORTABLE_FEATURE,
@@ -155,6 +160,7 @@ import {
   type ServerWorkspaceBackupRequestBinding,
   ServerWorkspaceBackupSealSchema,
   verifyServerWorkspaceBackupBundleSync,
+  verifyServerWorkspaceBackupSealSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
   WORKSPACE_BACKUP_MAX_METADATA_BYTES,
   WORKSPACE_BACKUP_SEAL_FILE,
@@ -2459,21 +2465,26 @@ async function stageWorkspaceRestoreTreeAsync(input: {
   }
 
   mkdirSync(stageDir, { mode: 0o700 });
+  const targetGenPath = workspaceGenerationPath(stageDir, input.workspaceId, input.nextGeneration);
+  const preCopiedDbPath = `${targetGenPath}.creating`;
   let copiedBytes = 0;
   let copiedFiles = 0;
 
   for (const entry of verified.manifest.inventory) {
-    if (entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH) continue;
     const srcPath = join(verified.bundleDir, ...entry.path.split('/'));
-    const dstPath = join(stageDir, ...entry.path.split('/'));
+    const isPortableWsDb = entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH;
+    const dstPath = isPortableWsDb ? preCopiedDbPath : join(stageDir, ...entry.path.split('/'));
     ensureCanonicalDirectory(dirname(dstPath));
     await verifyPrivateFileCopy(
       srcPath,
       { byteLength: entry.bytes, contentDigest: entry.sha256 },
       dstPath
     );
-    // Preserve exact user modes; enforce 0o600 only for live Light App SQLite stores (not user .sqlite files).
-    chmodSync(dstPath, isLiveLightAppBackupDbPath(entry.path) ? 0o600 : entry.mode);
+    // Preserve exact user modes; enforce 0o600 for Workspace DB and live Light App SQLite stores.
+    chmodSync(
+      dstPath,
+      isPortableWsDb || isLiveLightAppBackupDbPath(entry.path) ? 0o600 : entry.mode
+    );
     syncInstalledFile(dstPath);
     copiedBytes += entry.bytes;
     copiedFiles += 1;
@@ -2518,9 +2529,312 @@ async function stageWorkspaceRestoreTreeAsync(input: {
 
   return {
     stageDir,
-    targetGenPath: workspaceGenerationPath(stageDir, input.workspaceId, input.nextGeneration),
+    targetGenPath,
     totalBytes: copiedBytes,
     fileCount: copiedFiles,
+  };
+}
+
+const SANITIZED_CONTENT_BLOB_PATTERN = /^content\/sha256\/[0-9a-f]{64}$/;
+
+/**
+ * Verifies the complete placed restored Workspace tree at live root `L` off-Main immediately before
+ * W1 commits (review2-n1-b3b95754f A3, A-STO-57): confirms exact post-swap file bytes, digests,
+ * modes, directories, clean SQLite generation `nextGeneration` with zero dirty sidecars, zero
+ * unexpected files, and complete local reference closure, returning a pinned `placedInventoryDigest`.
+ */
+function verifyPlacedWorkspaceRestoreSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly backupId: string;
+  readonly nextGeneration: number;
+  readonly expectedManifestDigest: string;
+  readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+}): FileWorkerVerifyPlacedRestoreResult {
+  const marker = readDataRootLayoutMarker(input.dataRoot);
+  const bundleDir = resolveDataRootPath(
+    input.dataRoot,
+    'server',
+    'backups',
+    'workspaces',
+    input.workspaceId,
+    input.backupId
+  );
+  const sealed = verifyServerWorkspaceBackupSealSync({
+    bundleDir,
+    expectedWorkspaceId: input.workspaceId,
+    expectedBackupId: input.backupId,
+    expectedDeploymentId: marker.deploymentId,
+    expectedPurposes: input.expectedPurposes,
+    expectedManifestDigest: input.expectedManifestDigest,
+  });
+
+  const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
+  const liveStat = lstatSync(liveDir, { throwIfNoEntry: false });
+  if (!liveStat || !liveStat.isDirectory() || liveStat.isSymbolicLink()) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Placed restored Workspace root is missing or not a canonical directory.'
+    );
+  }
+  assertCanonicalDirectory(liveDir);
+  assertCleanStagedDatabaseTreeSync(liveDir, input.workspaceId, input.nextGeneration);
+
+  const rootDev = liveStat.dev;
+  const dbAbs = workspaceGenerationPath(liveDir, input.workspaceId, input.nextGeneration);
+  const expectedGenRel = relative(liveDir, dbAbs).replaceAll(sep, '/');
+  const expectedFiles = new Map(
+    sealed.manifest.inventory
+      .filter((entry) => entry.path !== PORTABLE_WORKSPACE_DB_RELATIVE_PATH)
+      .map((entry) => [entry.path, entry])
+  );
+  const expectedDirs = new Map(
+    sealed.manifest.directories.map((dir) => [
+      dir.path,
+      dir.path === 'db' || dir.path === 'content' || dir.path === 'evidence'
+        ? dir.mode | 0o700
+        : dir.mode,
+    ])
+  );
+  const permittedExtraEmptyDirs = new Set<string>(REQUIRED_WORKSPACE_LAYOUT_DIRS);
+
+  const actualFiles: string[] = [];
+  const actualDirs = new Map<string, number>();
+  const walkPlaced = (dirAbs: string, relPrefix: string): void => {
+    const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    );
+    for (const entry of entries) {
+      const childAbs = join(dirAbs, entry.name);
+      const childRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const meta = lstatSync(childAbs);
+      if (meta.dev !== rootDev) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Placed Workspace crosses a filesystem mount at ${childRel}.`
+        );
+      }
+      if (meta.isSymbolicLink()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Placed Workspace contains a symbolic link: ${childRel}.`
+        );
+      }
+      if (meta.isDirectory()) {
+        actualDirs.set(childRel, meta.mode & 0o777);
+        walkPlaced(childAbs, childRel);
+      } else if (meta.isFile()) {
+        actualFiles.push(childRel);
+      } else {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Placed Workspace contains an unsupported special file: ${childRel}.`
+        );
+      }
+    }
+  };
+  walkPlaced(liveDir, '');
+
+  for (const [dirPath, expectedMode] of expectedDirs) {
+    const actualMode = actualDirs.get(dirPath);
+    if (actualMode === undefined || actualMode !== expectedMode) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Placed Workspace directory missing or mode mismatch: ${dirPath}.`
+      );
+    }
+  }
+  for (const dirPath of actualDirs.keys()) {
+    if (expectedDirs.has(dirPath)) continue;
+    if (permittedExtraEmptyDirs.has(dirPath)) continue;
+    if (dirPath === 'content/sha256') continue;
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Placed Workspace contains unexpected directory: ${dirPath}.`
+    );
+  }
+
+  const actualFileSet = new Set(actualFiles);
+  if (!actualFileSet.has(expectedGenRel)) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Placed Workspace omits selected database generation: ${expectedGenRel}.`
+    );
+  }
+
+  const verifiedInventory: Array<{
+    readonly path: string;
+    readonly bytes: number;
+    readonly sha256: string;
+  }> = [];
+  let totalBytes = 0;
+
+  for (const [relPath, expected] of expectedFiles) {
+    if (!actualFileSet.has(relPath)) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Placed restored Workspace omits expected file: ${relPath}.`
+      );
+    }
+    const fileAbs = join(liveDir, ...relPath.split('/'));
+    const stat = lstatSync(fileAbs);
+    const measured = measureCanonicalFile(fileAbs);
+    const expectedMode = isLiveLightAppBackupDbPath(relPath) ? 0o600 : expected.mode;
+    if (
+      measured.byteLength !== expected.bytes ||
+      measured.contentDigest !== expected.sha256 ||
+      (stat.mode & 0o777) !== expectedMode
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Placed restored Workspace file failed integrity check: ${relPath}.`
+      );
+    }
+    verifiedInventory.push({
+      path: relPath,
+      bytes: measured.byteLength,
+      sha256: measured.contentDigest,
+    });
+    totalBytes += measured.byteLength;
+  }
+
+  for (const relPath of actualFiles) {
+    if (relPath === expectedGenRel || expectedFiles.has(relPath)) continue;
+    if (SANITIZED_CONTENT_BLOB_PATTERN.test(relPath)) {
+      const measured = measureCanonicalFile(join(liveDir, ...relPath.split('/')));
+      verifiedInventory.push({
+        path: relPath,
+        bytes: measured.byteLength,
+        sha256: measured.contentDigest,
+      });
+      totalBytes += measured.byteLength;
+      continue;
+    }
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Placed restored Workspace contains unexpected file: ${relPath}.`
+    );
+  }
+
+  const dbMeasured = measureCanonicalFile(dbAbs);
+  verifiedInventory.push({
+    path: expectedGenRel,
+    bytes: dbMeasured.byteLength,
+    sha256: dbMeasured.contentDigest,
+  });
+  totalBytes += dbMeasured.byteLength;
+
+  verifyWorkspaceTreeLocalReferenceClosureSync({
+    treeDir: liveDir,
+    workspaceDbPath: dbAbs,
+    workspaceId: input.workspaceId,
+    filePathSet: actualFileSet,
+  });
+
+  verifiedInventory.sort((a, b) => compareCodeUnits(a.path, b.path));
+  const placedInventoryDigest = `sha256:${sha256CanonicalJson({
+    workspaceId: input.workspaceId,
+    generation: input.nextGeneration,
+    sourceManifestDigest: sealed.manifestDigest,
+    files: verifiedInventory,
+  })}`;
+
+  return {
+    placedInventoryDigest,
+    fileCount: verifiedInventory.length,
+    totalBytes,
+  };
+}
+
+/**
+ * Reads and validates one Workspace's configuration and catalog files strictly off-Main
+ * (review2-n1-b3b95754f A1) so Main-thread restore refresh performs zero filesystem I/O.
+ */
+function readWorkspaceConfigFilesSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly rootDir?: string | undefined;
+}): RawWorkspaceConfigFiles {
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  const sourceRoot = input.rootDir ?? workspaceLiveDir(input.dataRoot, workspaceId);
+  const liveRoot = workspaceLiveDir(input.dataRoot, workspaceId);
+  assertCanonicalDirectory(sourceRoot);
+
+  const configDir = join(sourceRoot, 'config');
+  assertCanonicalDirectory(configDir);
+  const wsConfigAbs = join(configDir, 'workspace.jsonc');
+  const wsConfigStat = lstatSync(wsConfigAbs, { throwIfNoEntry: false });
+  if (!wsConfigStat || !wsConfigStat.isFile() || wsConfigStat.isSymbolicLink()) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Restored Workspace configuration file is missing or unsafe.'
+    );
+  }
+  const wsConfigText = readCanonicalTextFile(wsConfigAbs);
+  const parsedWs = parseJsoncObject(wsConfigText, wsConfigAbs);
+  const validatedWs = readRetainedV1(parsedWs, (record) => WorkspaceConfigSchema.safeParse(record));
+  if (!validatedWs.success) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Restored Workspace configuration failed schema validation.'
+    );
+  }
+
+  let dataSources: RawWorkspaceConfigFiles['dataSources'] = null;
+  const dsAbs = join(configDir, 'data-sources.jsonc');
+  const dsStat = lstatSync(dsAbs, { throwIfNoEntry: false });
+  if (dsStat) {
+    if (!dsStat.isFile() || dsStat.isSymbolicLink()) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Restored Workspace data-sources configuration is unsafe.'
+      );
+    }
+    const dsText = readCanonicalTextFile(dsAbs);
+    parseWorkspaceDataSourceCatalog(parseJsoncObject(dsText, dsAbs));
+    dataSources = {
+      path: join(liveRoot, 'config', 'data-sources.jsonc'),
+      content: dsText,
+    };
+  }
+
+  let resourceCatalog: RawWorkspaceConfigFiles['resourceCatalog'] = null;
+  const catalogDir = join(sourceRoot, 'catalog');
+  const catalogDirStat = lstatSync(catalogDir, { throwIfNoEntry: false });
+  if (catalogDirStat) {
+    if (!catalogDirStat.isDirectory() || catalogDirStat.isSymbolicLink()) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'Restored Workspace catalog directory is unsafe.'
+      );
+    }
+    assertCanonicalDirectory(catalogDir);
+    const catalogAbs = join(catalogDir, 'catalog.json');
+    const catalogStat = lstatSync(catalogAbs, { throwIfNoEntry: false });
+    if (catalogStat) {
+      if (!catalogStat.isFile() || catalogStat.isSymbolicLink()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          'Restored Workspace catalog document is unsafe.'
+        );
+      }
+      const catalogText = readCanonicalTextFile(catalogAbs);
+      parseLoadedResourceCatalogText(catalogText, { kind: 'workspace', workspaceId });
+      resourceCatalog = {
+        path: join(liveRoot, 'catalog', 'catalog.json'),
+        content: catalogText,
+      };
+    }
+  }
+
+  return {
+    workspaceId,
+    workspaceConfig: {
+      path: join(liveRoot, 'config', 'workspace.jsonc'),
+      content: wsConfigText,
+    },
+    dataSources,
+    resourceCatalog,
   };
 }
 
@@ -3551,6 +3865,14 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'list-workspace-restore-slots': {
       return listWorkspaceRestoreSlotsSync(request);
+    }
+
+    case 'verify-placed-workspace-restore': {
+      return verifyPlacedWorkspaceRestoreSync(request);
+    }
+
+    case 'read-workspace-config-files': {
+      return readWorkspaceConfigFilesSync(request);
     }
   }
 }

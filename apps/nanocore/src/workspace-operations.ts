@@ -1584,8 +1584,13 @@ export function createWorkspaceOperations(
           requestId: value.requestId,
           acknowledgeLostSafety: value.acknowledgeLostSafety,
           fileAdmission,
-          reloadRecoveredWorkspace: (workspaceId) => {
-            runtimeConfig.reloadRecoveredWorkspace(workspaceId, () => undefined);
+          reloadRecoveredWorkspace: (workspaceId, configFiles) => {
+            runtimeConfig.reloadRecoveredWorkspaceFromFiles(
+              workspaceId,
+              configFiles,
+              () => undefined,
+              { disableCatalogExecution: true }
+            );
           },
           signal: context.signal,
         });

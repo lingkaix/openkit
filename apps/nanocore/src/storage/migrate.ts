@@ -1010,27 +1010,37 @@ export function stageRestoredWorkspaceGeneration(input: {
   readonly currentMembers: readonly RestoredWorkspaceMemberSeed[];
   readonly currentInvitations: readonly RestoredWorkspaceInvitationSeed[];
   readonly pauseAutomations: boolean;
+  readonly preCopiedUnfinished?: boolean | undefined;
   readonly afterStage?: ((tx: StorageWriteTx, nowIso: string) => readonly string[]) | undefined;
 }): { readonly interruptedTurnIds: readonly string[] } {
   mkdirSync(dirname(input.targetGenPath), { recursive: true });
   const unfinished = `${input.targetGenPath}.creating`;
   // Exclusive destination: never overwrite an existing generation file or leftover staging artifact (gaps-ws-restore-1222.md).
-  for (const existing of [
+  const forbiddenPaths = [
     input.targetGenPath,
     `${input.targetGenPath}-wal`,
     `${input.targetGenPath}-shm`,
     `${input.targetGenPath}-journal`,
-    unfinished,
+    ...(input.preCopiedUnfinished ? [] : [unfinished]),
     `${unfinished}-wal`,
     `${unfinished}-shm`,
     `${unfinished}-journal`,
-  ]) {
+  ];
+  for (const existing of forbiddenPaths) {
     if (existsSync(existing)) {
       throw new Error(`Staged restore destination collision: ${existing}`);
     }
   }
-  copyFileSync(input.sourcePortablePath, unfinished);
-  chmodSync(unfinished, 0o600);
+  if (input.preCopiedUnfinished) {
+    const preStat = lstatSync(unfinished, { throwIfNoEntry: false });
+    if (!preStat || !preStat.isFile() || preStat.isSymbolicLink() || preStat.size === 0) {
+      throw new Error(`Pre-copied staged Workspace database is missing or invalid: ${unfinished}`);
+    }
+    chmodSync(unfinished, 0o600);
+  } else {
+    copyFileSync(input.sourcePortablePath, unfinished);
+    chmodSync(unfinished, 0o600);
+  }
   const sqlite = new Database(unfinished, { fileMustExist: true });
   let interruptedTurnIds: readonly string[] = [];
   const nowIso = new Date().toISOString();
@@ -1421,20 +1431,26 @@ export function readWorkspaceMemberStatusInGenerationReadOnly(
 }
 
 /**
- * Verifies complete local reference closure of one sealed or staged server Workspace backup bundle
- * (review2-n1-93062c5e2 A1, A-STO-30): every installed Light App (`light-apps/<appId>/` and
- * `generative_presentations`) MUST include its verified `data.sqlite` with matching
- * `(workspace_id, app_id)` identity and intact `snapshots/` pairs; every retained Catalog
- * Skill/Plugin version MUST include its verified snapshot tree matching digest and inventory; every
- * committed Artifact version head, Knowledge Notebook head, and file-backed content body MUST be
- * present in `inventoryPathSet`.
+ * Shared local reference closure verifier for both server Workspace backup bundles and placed
+ * restored Workspace roots (review2-n1-93062c5e2 A1, review2-n1-b3b95754f A3, A-STO-30/57):
+ * every installed Light App (`light-apps/<appId>/` and `generative_presentations`) MUST include
+ * its verified `data.sqlite` with matching `(workspace_id, app_id)` identity and intact
+ * `snapshots/` pairs; every retained Catalog Skill/Plugin version MUST include its verified
+ * snapshot tree matching digest and inventory; every committed Artifact version head, Knowledge
+ * Notebook head, and file-backed content body MUST be present in `filePathSet`.
  */
-export function verifyWorkspaceBackupLocalReferenceClosureSync(input: {
-  readonly bundleDir: string;
+export function verifyWorkspaceTreeLocalReferenceClosureSync(input: {
+  readonly treeDir: string;
+  readonly workspaceDbPath: string;
   readonly workspaceId: string;
-  readonly inventoryPathSet: ReadonlySet<string>;
+  readonly filePathSet: ReadonlySet<string>;
 }): void {
-  const { bundleDir, workspaceId, inventoryPathSet } = input;
+  const {
+    treeDir: bundleDir,
+    workspaceDbPath: wsDbPath,
+    workspaceId,
+    filePathSet: inventoryPathSet,
+  } = input;
   const requiredLightAppIds = new Set<string>();
 
   // 1. Every entry under bundleDir/light-apps/ represents an installed Light App directory whose
@@ -1514,8 +1530,7 @@ export function verifyWorkspaceBackupLocalReferenceClosureSync(input: {
     }
   }
 
-  // 3. Inspect the portable Workspace DB read-only for every local owner reference closure.
-  const wsDbPath = join(bundleDir, ...PORTABLE_WORKSPACE_DB_RELATIVE_PATH.split('/'));
+  // 3. Inspect the selected Workspace DB read-only for every local owner reference closure.
   withReadOnlySqliteInWorker(wsDbPath, (sqlite) => {
     const wsRow = sqlite
       .prepare('SELECT id FROM control_workspaces WHERE id = ?')
@@ -1689,6 +1704,20 @@ export function verifyWorkspaceBackupLocalReferenceClosureSync(input: {
       }
     }
   }
+}
+
+/** Verifies complete local reference closure of one sealed or staged server Workspace backup bundle. */
+export function verifyWorkspaceBackupLocalReferenceClosureSync(input: {
+  readonly bundleDir: string;
+  readonly workspaceId: string;
+  readonly inventoryPathSet: ReadonlySet<string>;
+}): void {
+  verifyWorkspaceTreeLocalReferenceClosureSync({
+    treeDir: input.bundleDir,
+    workspaceDbPath: join(input.bundleDir, ...PORTABLE_WORKSPACE_DB_RELATIVE_PATH.split('/')),
+    workspaceId: input.workspaceId,
+    filePathSet: input.inventoryPathSet,
+  });
 }
 
 /** Extracts only a bounded SQLite code, never native SQL, parameters or error text. */

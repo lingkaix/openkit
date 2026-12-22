@@ -17,6 +17,7 @@ import type {
   ConfigReadTreeInput,
   ConfigSaveInput,
   ConfigSaveResult,
+  RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type {
   WorkspaceExportSnapshotOutput,
@@ -31,6 +32,7 @@ import type {
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerSwapWorkspaceRestoreResult,
+  FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceExportEstimateResult,
@@ -99,7 +101,9 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'swap-workspace-restore-roots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'inspect-and-reverse-workspace-restore' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'retire-workspace-restore-slot' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-restore-slots' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-restore-slots' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'verify-placed-workspace-restore' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -837,6 +841,37 @@ export function fileWorkerListWorkspaceRestoreSlots(
 ): Promise<readonly FileWorkerWorkspaceRestoreSlotEntry[]> {
   return sharedFileWorker.call<readonly FileWorkerWorkspaceRestoreSlotEntry[]>(
     { kind: 'list-workspace-restore-slots', ...input },
+    signal
+  );
+}
+
+export function fileWorkerVerifyPlacedWorkspaceRestore(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly backupId: string;
+    readonly nextGeneration: number;
+    readonly expectedManifestDigest: string;
+    readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerVerifyPlacedRestoreResult> {
+  return sharedFileWorker.call<FileWorkerVerifyPlacedRestoreResult>(
+    { kind: 'verify-placed-workspace-restore', ...input },
+    signal
+  );
+}
+
+export function fileWorkerReadWorkspaceConfigFiles(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly rootDir?: string | undefined;
+  },
+  signal?: AbortSignal
+): Promise<RawWorkspaceConfigFiles> {
+  return sharedFileWorker.call<RawWorkspaceConfigFiles>(
+    { kind: 'read-workspace-config-files', ...input },
     signal
   );
 }

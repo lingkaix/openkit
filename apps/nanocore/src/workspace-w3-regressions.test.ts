@@ -18,12 +18,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { zstdDecompressSync } from 'node:zlib';
+import { parseWorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
-import { importWorkspaceSkill, readWorkspaceResourceCatalog } from './catalog/resource-catalog.js';
+import {
+  importWorkspaceSkill,
+  readWorkspaceResourceCatalog,
+  replaceWorkspaceEffectiveMcpCatalog,
+} from './catalog/resource-catalog.js';
+import { createRuntimeConfigManager } from './config/runtime-config.js';
 import { createKernelOperations } from './generative-kernel/commands.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
@@ -39,6 +45,7 @@ import { prepareDatabases } from './storage/boot-preparation.js';
 import { controlStoreFor } from './storage/control-store.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
+import { storageIdempotencyKey } from './storage/core-write-operation-table.js';
 import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
 import { openCoreDb } from './storage/db.js';
 import * as fileWorkerClient from './storage/file-worker-client.js';
@@ -63,6 +70,7 @@ import {
 import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
 import {
@@ -1666,7 +1674,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         actor: { kind: 'user', id: adminId },
         fromGeneration: 1,
         toGeneration: 2,
-        restoreOriginalKey: `workspace-w7:${workspaceId}:${restoreReqId}`,
+        restoreOriginalKey: workspaceRestoreW7OriginalKey(workspaceId, adminId, restoreReqId),
         sourceBackupId: backupId,
         preservationBackupId,
       });
@@ -1836,6 +1844,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           currentMembers: pre.currentMembers,
           currentInvitations: pre.currentInvitations,
           pauseAutomations: true,
+          preCopiedUnfinished: true,
         },
       });
       return { workspaceId: ws.id, w7Rev, wsRoot, bakId, cap };
@@ -2524,5 +2533,454 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     expect(lstatSync(notesDir).mode & 0o777).toBe(0o750);
     expect(lstatSync(nestedDir).mode & 0o777).toBe(0o750);
+  });
+
+  it('review2-n1-b3b95754f A1: loads restored config off-Main with MCP execution disabled, and fences scope with recovery_required when post-W1 reload fails', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev-b3b9-a1@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Restore Config Off-Main',
+    });
+    // Write a valid Workspace MCP server catalog with an enabled HTTP server before backup.
+    replaceWorkspaceEffectiveMcpCatalog({
+      dataRoot,
+      workspaceId: ws.id,
+      catalog: parseWorkspaceMcpServerCatalog({
+        schemaVersion: 1,
+        servers: [
+          {
+            id: 'mcp-echo',
+            enabled: true,
+            allowedTools: ['echo'],
+            credentialBindings: [],
+            componentVersionDigest: `sha256:${'1'.repeat(64)}`,
+            bindingRevision: 1,
+            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
+            schemaPolicy: 'tracking',
+            timeoutMs: 30_000,
+            transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
+          },
+        ],
+      }),
+    });
+
+    const bakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    const configManager = createRuntimeConfigManager({ dataRoot });
+    expect(
+      configManager
+        .current()
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(true);
+
+    // Part 1: Normal restore uses pre-read off-Main files and disables restored MCP execution.
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      requestId: randomUUID(),
+    });
+    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      requestId: randomUUID(),
+      acknowledgeLostSafety: true,
+      reloadRecoveredWorkspace: (id, configFiles) => {
+        configManager.reloadRecoveredWorkspaceFromFiles(id, configFiles, () => undefined, {
+          disableCatalogExecution: true,
+        });
+      },
+    });
+    expect(restored.disposition).toBe('restored');
+    expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(true);
+    expect(
+      configManager
+        .current()
+        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
+        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+    ).toBe(false);
+
+    // Part 2: Forced reload failure after W1 keeps W1 committed (Active gen 3), fences ONLY this
+    // Workspace, and throws explicit 409 recovery_required instead of reporting success.
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      requestId: randomUUID(),
+    });
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bakId,
+        requestId: randomUUID(),
+        acknowledgeLostSafety: true,
+        reloadRecoveredWorkspace: () => {
+          throw new Error('forced reload failure');
+        },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    const regAfter = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfter.kind === 'registry' && regAfter.record?.lifecycleState).toBe('active');
+    expect(regAfter.kind === 'registry' && regAfter.record?.activeDbGeneration).toBe(3);
+    expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(false);
+  });
+
+  it('review2-n1-b3b95754f A2: reverses a lost W7 reply live under freeze and enforces monotonic restore budget before W1', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev-b3b9-a2@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Lost W7 And Budget',
+    });
+    const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    writeFileSync(join(wsRoot, 'files', 'note.txt'), 'backup-v1');
+    const bakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    writeFileSync(join(wsRoot, 'files', 'note.txt'), 'predecessor-v2');
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      requestId: randomUUID(),
+    });
+
+    // Part 1: Lost W7 reply (W7 commits, then write throws unknown worker-stopped) ->
+    // ordered inspection matches exact W7 original and reverses LIVE back to Archived gen 1!
+    const client = getCoreStorageClient(dataRoot);
+    const origWrite = client.write.bind(client);
+    let droppedW7 = false;
+    const w7Spy = vi
+      .spyOn(client, 'write')
+      .mockImplementation(async (target, op, payload, opts) => {
+        const res = await origWrite(target, op, payload, opts);
+        if (op.op === workspaceStorageOperations.ops.restoreStartCommit.op && !droppedW7) {
+          droppedW7 = true;
+          throw new ControlStoreWorkerError('worker-stopped', 'unknown');
+        }
+        return res;
+      });
+    try {
+      await expect(
+        restoreWorkspaceBackupOffMain(dataRoot, {
+          caller: admin,
+          workspaceId: ws.id,
+          backupId: bakId,
+          requestId: randomUUID(),
+          acknowledgeLostSafety: true,
+        })
+      ).rejects.toThrow();
+      expect(droppedW7).toBe(true);
+    } finally {
+      w7Spy.mockRestore();
+    }
+    const regAfterLostW7 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfterLostW7.kind === 'registry' && regAfterLostW7.record?.lifecycleState).toBe(
+      'archived'
+    );
+    expect(regAfterLostW7.kind === 'registry' && regAfterLostW7.record?.activeDbGeneration).toBe(1);
+    expect(readFileSync(join(wsRoot, 'files', 'note.txt'), 'utf8')).toBe('predecessor-v2');
+
+    // Part 2: Monotonic restore budget expiry before W1 reverses cleanly back to Archived gen 1.
+    const origStage = fileWorkerClient.fileWorkerStageWorkspaceRestoreTree;
+    const slowStageSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerStageWorkspaceRestoreTree')
+      .mockImplementationOnce(async (req, signal) => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return origStage(req, signal);
+      });
+    try {
+      await expect(
+        restoreWorkspaceBackupOffMain(dataRoot, {
+          caller: admin,
+          workspaceId: ws.id,
+          backupId: bakId,
+          requestId: randomUUID(),
+          acknowledgeLostSafety: true,
+          restoreBudgetMs: 30,
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    } finally {
+      slowStageSpy.mockRestore();
+    }
+    const regAfterBudget = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfterBudget.kind === 'registry' && regAfterBudget.record?.lifecycleState).toBe(
+      'archived'
+    );
+    expect(regAfterBudget.kind === 'registry' && regAfterBudget.record?.activeDbGeneration).toBe(1);
+    expect(readFileSync(join(wsRoot, 'files', 'note.txt'), 'utf8')).toBe('predecessor-v2');
+  });
+
+  it('review2-n1-b3b95754f A3 + B1: refuses incomplete placed inventory before W1 and reserves full DB bytes across staging', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminId = allocateEntityId('usr');
+    seedUser(adminId, 'rev-b3b9-a3b1@example.com');
+    const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      requestId: randomUUID(),
+      name: 'Placed Inventory And Capacity',
+    });
+    const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+    mkdirSync(join(wsRoot, 'files'), { recursive: true });
+    writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'critical-user-bytes');
+    const bakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'newer-predecessor-bytes');
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      requestId: randomUUID(),
+    });
+
+    // A3 probe 1: remove files/shared.txt right after swap (caught by file-worker final inventory check).
+    const origSwap = fileWorkerClient.fileWorkerSwapWorkspaceRestoreRoots;
+    const swapProbe = vi
+      .spyOn(fileWorkerClient, 'fileWorkerSwapWorkspaceRestoreRoots')
+      .mockImplementationOnce(async (req, signal) => {
+        const res = await origSwap(req, signal);
+        unlinkSync(join(wsRoot, 'files', 'shared.txt'));
+        return res;
+      });
+    try {
+      await expect(
+        restoreWorkspaceBackupOffMain(dataRoot, {
+          caller: admin,
+          workspaceId: ws.id,
+          backupId: bakId,
+          requestId: randomUUID(),
+          acknowledgeLostSafety: true,
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    } finally {
+      swapProbe.mockRestore();
+    }
+    expect(readFileSync(join(wsRoot, 'files', 'shared.txt'), 'utf8')).toBe(
+      'newer-predecessor-bytes'
+    );
+    const regAfterProbe1 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfterProbe1.kind === 'registry' && regAfterProbe1.record?.lifecycleState).toBe(
+      'archived'
+    );
+
+    // A3 probe 2: remove files/shared.txt right before restoreActivateCommit (caught inside W1 too!).
+    const client = getCoreStorageClient(dataRoot);
+    const origWrite = client.write.bind(client);
+    let unlinkedAtW1 = false;
+    const w1Probe = vi
+      .spyOn(client, 'write')
+      .mockImplementation(async (target, op, payload, opts) => {
+        if (op.op === workspaceStorageOperations.ops.restoreActivateCommit.op && !unlinkedAtW1) {
+          unlinkedAtW1 = true;
+          unlinkSync(join(wsRoot, 'files', 'shared.txt'));
+        }
+        return origWrite(target, op, payload, opts);
+      });
+    try {
+      await expect(
+        restoreWorkspaceBackupOffMain(dataRoot, {
+          caller: admin,
+          workspaceId: ws.id,
+          backupId: bakId,
+          requestId: randomUUID(),
+          acknowledgeLostSafety: true,
+        })
+      ).rejects.toMatchObject({ code: 'recovery_required' });
+      expect(unlinkedAtW1).toBe(true);
+    } finally {
+      w1Probe.mockRestore();
+    }
+    expect(readFileSync(join(wsRoot, 'files', 'shared.txt'), 'utf8')).toBe(
+      'newer-predecessor-bytes'
+    );
+    const regAfterProbe2 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfterProbe2.kind === 'registry' && regAfterProbe2.record?.lifecycleState).toBe(
+      'archived'
+    );
+
+    // B1: fileAdmission refuses staging when destination space cannot hold backup + DB copy.
+    const tinyAdmission = new FileStorageAdmission(
+      dataRoot,
+      () => 100n * 1024n * 1024n * 1024n * 1024n
+    );
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bakId,
+        requestId: randomUUID(),
+        acknowledgeLostSafety: true,
+        fileAdmission: tinyAdmission,
+      })
+    ).rejects.toMatchObject({ status: 507, code: 'storage_capacity_unavailable' });
+    expect(readFileSync(join(wsRoot, 'files', 'shared.txt'), 'utf8')).toBe(
+      'newer-predecessor-bytes'
+    );
+  });
+
+  it('review2-n1-b3b95754f B2: scopes restore originals, prior-effect checks, and day-8 replay to actor + Workspace', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const adminAId = allocateEntityId('usr');
+    const adminBId = allocateEntityId('usr');
+    seedUser(adminAId, 'rev-b3b9-b2a@example.com');
+    seedUser(adminBId, 'rev-b3b9-b2b@example.com');
+    const adminA = makeUserCaller(adminAId, { isDeploymentAdministrator: true });
+    const adminB = makeUserCaller(adminBId, { isDeploymentAdministrator: true });
+
+    const ws = await createWorkspaceOffMain(dataRoot, {
+      caller: adminA,
+      requestId: randomUUID(),
+      name: 'Two-Admin Restore Scope',
+    });
+    const bak1 = allocateEntityId('wsbak');
+    const bak2 = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: adminA,
+      workspaceId: ws.id,
+      backupId: bak1,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: adminA,
+      workspaceId: ws.id,
+      backupId: bak2,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+
+    const sharedReqId = randomUUID();
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: adminA,
+      workspaceId: ws.id,
+      requestId: randomUUID(),
+    });
+    const resA = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: adminA,
+      workspaceId: ws.id,
+      backupId: bak1,
+      requestId: sharedReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(resA.disposition).toBe('restored');
+
+    // Re-archive, then Admin B restores with the EXACT SAME caller-local requestId -> no collision!
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller: adminB,
+      workspaceId: ws.id,
+      requestId: randomUUID(),
+    });
+    const resB = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: adminB,
+      workspaceId: ws.id,
+      backupId: bak2,
+      requestId: sharedReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(resB.disposition).toBe('restored');
+    const regAfterB = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfterB.kind === 'registry' && regAfterB.record?.activeDbGeneration).toBe(3);
+
+    // Changed input for Admin A conflicts; exact replay for Admin B succeeds.
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: adminA,
+        workspaceId: ws.id,
+        backupId: bak2,
+        requestId: sharedReqId,
+        acknowledgeLostSafety: true,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    const replayB = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: adminB,
+      workspaceId: ws.id,
+      backupId: bak2,
+      requestId: sharedReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(replayB.disposition).toBe('restored');
+
+    // Day-8 expiry on ONLY Admin A's receipt refuses recovery_required for Admin A without affecting Admin B.
+    await shutdownAllCoreStorageClients();
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+      const adminARequestKey = storageIdempotencyKey('workspace.restore', sharedReqId, {
+        workspaceId: ws.id,
+        actorId: adminAId,
+      });
+      coreDb.sqlite
+        .prepare(
+          `UPDATE idempotency_requests
+           SET expires_at = ?
+           WHERE request_key = ?`
+        )
+        .run(eightDaysAgo, adminARequestKey);
+    } finally {
+      coreDb.sqlite.close();
+    }
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: adminA,
+        workspaceId: ws.id,
+        backupId: bak1,
+        requestId: sharedReqId,
+        acknowledgeLostSafety: true,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    const replayBStillValid = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: adminB,
+      workspaceId: ws.id,
+      backupId: bak2,
+      requestId: sharedReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(replayBStillValid.disposition).toBe('restored');
   });
 });

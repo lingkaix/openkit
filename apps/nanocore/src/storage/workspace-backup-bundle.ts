@@ -1072,6 +1072,104 @@ export function isLiveLightAppBackupDbPath(relPath: string): boolean {
 }
 
 /**
+ * Fast metadata-only seal and identity check for server-owned Workspace backups.
+ *
+ * Validates canonical root/metadata paths, schema, canonical manifest digest against `seal.json`,
+ * deployment/Workspace/backup identity, purpose, source generation, request binding, and optional
+ * pinned manifest digest without walking or hashing member files or opening SQLite databases.
+ * Used on the shared storage writer after the file worker has already run the full bundle verifier.
+ */
+export function verifyServerWorkspaceBackupSealSync(input: {
+  readonly bundleDir: string;
+  readonly expectedWorkspaceId: string;
+  readonly expectedBackupId: string;
+  readonly expectedDeploymentId: string;
+  readonly expectedPurposes?: readonly ServerWorkspaceBackupPurpose[] | undefined;
+  readonly expectedSourceGeneration?: number | undefined;
+  readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
+  readonly expectedManifestDigest?: string | undefined;
+}): {
+  readonly bundleDir: string;
+  readonly manifest: ServerWorkspaceBackupManifest;
+  readonly seal: ServerWorkspaceBackupSeal;
+  readonly manifestDigest: string;
+} {
+  const { bundleDir } = input;
+  const rootStat = lstatSync(bundleDir, { throwIfNoEntry: false });
+  if (!rootStat) {
+    throw new Error('Workspace backup bundle not found.');
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error('Workspace backup bundle root is not a canonical directory.');
+  }
+  assertCanonicalDirectory(bundleDir);
+
+  const manifestPath = join(bundleDir, WORKSPACE_BACKUP_MANIFEST_FILE);
+  const sealPath = join(bundleDir, WORKSPACE_BACKUP_SEAL_FILE);
+  const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false });
+  const sealStat = lstatSync(sealPath, { throwIfNoEntry: false });
+  if (!manifestStat || !sealStat) {
+    throw new Error('Workspace backup bundle metadata is missing.');
+  }
+  if (
+    !manifestStat.isFile() ||
+    manifestStat.isSymbolicLink() ||
+    !sealStat.isFile() ||
+    sealStat.isSymbolicLink() ||
+    manifestStat.size > MAX_METADATA_BYTES ||
+    sealStat.size > MAX_METADATA_BYTES
+  ) {
+    throw new Error('Workspace backup bundle metadata is invalid.');
+  }
+
+  const rawManifestText = readCanonicalTextFile(manifestPath);
+  const rawSealText = readCanonicalTextFile(sealPath);
+  const rawManifest = JSON.parse(rawManifestText) as unknown;
+  const rawSeal = JSON.parse(rawSealText) as unknown;
+  const manifest = ServerWorkspaceBackupManifestSchema.parse(rawManifest);
+  const seal = ServerWorkspaceBackupSealSchema.parse(rawSeal);
+  validateInventory(manifest.inventory);
+
+  const manifestDigest = `sha256:${sha256CanonicalJson(rawManifest)}`;
+  if (
+    manifest.workspaceId !== input.expectedWorkspaceId ||
+    manifest.backupId !== input.expectedBackupId ||
+    manifest.sourceDeploymentId !== input.expectedDeploymentId ||
+    seal.workspaceId !== input.expectedWorkspaceId ||
+    seal.backupId !== input.expectedBackupId ||
+    seal.manifestDigest !== manifestDigest ||
+    (input.expectedManifestDigest !== undefined && manifestDigest !== input.expectedManifestDigest)
+  ) {
+    throw new Error('Workspace backup seal or identity mismatch.');
+  }
+  if (input.expectedPurposes !== undefined && !input.expectedPurposes.includes(manifest.purpose)) {
+    throw new Error(`Workspace backup purpose "${manifest.purpose}" is not permitted here.`);
+  }
+  if (
+    input.expectedSourceGeneration !== undefined &&
+    manifest.sourceGeneration !== input.expectedSourceGeneration
+  ) {
+    throw new Error('Workspace backup source generation mismatch.');
+  }
+  if (input.expectedRequest !== undefined) {
+    if (input.expectedRequest === null) {
+      if (manifest.request !== null) {
+        throw new Error('Workspace backup request binding mismatch.');
+      }
+    } else if (
+      !manifest.request ||
+      manifest.request.command !== input.expectedRequest.command ||
+      manifest.request.requestId !== input.expectedRequest.requestId ||
+      manifest.request.actorId !== input.expectedRequest.actorId ||
+      manifest.request.inputHash !== input.expectedRequest.inputHash
+    ) {
+      throw new Error('Workspace backup request binding does not match this command.');
+    }
+  }
+  return { bundleDir, manifest, seal, manifestDigest };
+}
+
+/**
  * Single canonical synchronous verifier for server-owned Workspace operational backups.
  *
  * Used by capture, verify, download, restore (W7/W1), and final deletion (W8) so every consumer
