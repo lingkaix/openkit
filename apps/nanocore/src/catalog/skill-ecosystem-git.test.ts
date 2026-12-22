@@ -7,7 +7,11 @@ import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { acquireRemoteEcosystemSkill } from './skill-ecosystem-source.js';
+import { validateCatalogTree } from './catalog-tree.js';
+import {
+  acquireRemoteEcosystemSkill,
+  checkEcosystemSkillUpdate,
+} from './skill-ecosystem-source.js';
 import { SkillSourceInputError } from './skill-source.js';
 
 const roots: string[] = [];
@@ -213,6 +217,61 @@ describe('Git ecosystem Skill acquisition over a loopback remote', () => {
       '#!/bin/sh\nprintf exact\n'
     );
     expect(fs.statSync(join(fixture.root, 'skills', 'release', 'run.sh')).mode & 0o777).toBe(0o755);
+  });
+
+  it('checks Git ecosystem Skill updates from raw entries without encoding base64', async () => {
+    const fixture = repository();
+    fixture.git(['add', '.']);
+    fixture.git(['commit', '-m', 'Initial Skill']);
+    const commit = fixture.git(['rev-parse', 'HEAD']);
+    const served = await serve(fixture, 'main');
+    const acquired = await acquireRemoteEcosystemSkill({
+      source: served.locator,
+      sourceSubpath: 'skills/release',
+    });
+    const currentDigest = validateCatalogTree(acquired.tree).digest;
+    const encodedByteLengths: number[] = [];
+    const prototype: Buffer = Buffer.prototype;
+    const originalToString = prototype.toString;
+    const toStringSpy = vi.spyOn(prototype, 'toString').mockImplementation(function (
+      this: Buffer,
+      encoding?: BufferEncoding,
+      start?: number,
+      end?: number
+    ) {
+      if (encoding === 'base64') {
+        const sliceStart = start ?? 0;
+        const sliceEnd = end ?? this.length;
+        encodedByteLengths.push(Math.max(0, sliceEnd - sliceStart));
+      }
+      return originalToString.call(this, encoding, start, end);
+    });
+    try {
+      const update = await checkEcosystemSkillUpdate({
+        schemaVersion: 1,
+        skillId: 'sk_00000000-0000-7000-8000-000000000002',
+        version: '1.0.0',
+        digest: currentDigest,
+        name: 'Release Example',
+        description: 'Exact committed Skill.',
+        createdAt: '2026-12-21T00:00:00.000Z',
+        provenance: {
+          sourceKind: 'git',
+          sourceLocator: served.locator,
+          sourceCommit: commit,
+          sourceSubpath: 'skills/release',
+          importedAt: '2026-12-21T00:00:00.000Z',
+          importedBy: { kind: 'user', id: 'usr_local' },
+        },
+        tree: [...acquired.tree],
+      } as unknown as Parameters<typeof checkEcosystemSkillUpdate>[0]);
+      expect(update.status).toBe('unchanged');
+      expect(update.observedDigest).toBe(currentDigest);
+      expect(update.observedCommit).toBe(commit);
+      expect(encodedByteLengths).toEqual([]);
+    } finally {
+      toStringSpy.mockRestore();
+    }
   });
 
   it('refuses a committed link in the selected package without reading content outside it', async () => {

@@ -18,12 +18,26 @@ export interface StagedArtifactPayload {
   remove(): Promise<void>;
 }
 
+/** Returns true when an optional cause is already directly present or an already-expanded cleanup wrapper. */
+function optionCauseAlreadyIncluded(causes: readonly unknown[], optionCause: unknown): boolean {
+  if (causes.includes(optionCause)) return true;
+  if (
+    optionCause instanceof ArtifactPayloadCleanupError &&
+    optionCause.cause instanceof AggregateError &&
+    optionCause.cause.errors.length > 0 &&
+    optionCause.cause.errors.every((entry) => causes.includes(entry))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** A failed capture whose occupied staging could not be proved removed. */
 export class ArtifactPayloadCleanupError extends Error {
   /** Retains private diagnostic causes without exposing source bytes in the message. */
   constructor(causes: readonly unknown[], options?: { readonly cause?: unknown }) {
     const allCauses =
-      options?.cause !== undefined && !causes.includes(options.cause)
+      options?.cause !== undefined && !optionCauseAlreadyIncluded(causes, options.cause)
         ? [...causes, options.cause]
         : [...causes];
     super('Artifact payload staging requires cleanup.', { cause: new AggregateError(allCauses) });
