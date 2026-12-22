@@ -1,5 +1,6 @@
 import { artifactReviewStorageOperations } from '../artifact-review-storage-operations.js';
 import { artifactStorageOperations } from '../artifact-storage-operations.js';
+import { presentationWrites } from '../generative-ui/presentations.js';
 import { evidenceBundleReadOperations } from '../runtime/evidence-bundle-reads.js';
 import { gateStorageOperations } from '../runtime/gate.js';
 import { historyReadOperations } from '../runtime/history-operations.js';
@@ -16,6 +17,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   gateStorageOperations,
   historyReadOperations,
   historyWriteOperations,
+  presentationWrites,
   threadCommandOperations,
   threadReceiptOperations,
 ];

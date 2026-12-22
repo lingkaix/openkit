@@ -123,7 +123,7 @@ const definitions = {
     outputSchema: LightAppBatchResponseSchema,
   },
 };
-const sender = z.strictObject({
+export const sender = z.strictObject({
   actor: ActorRefSchema,
   authentication: AuditEventSchema.shape.authentication,
   threadId: AuditEventSchema.shape.threadId,
@@ -135,17 +135,17 @@ export type Sender = z.output<typeof sender>;
 interface WorkspaceInput {
   workspaceId: string;
 }
-interface AppInput extends WorkspaceInput {
+export interface AppInput extends WorkspaceInput {
   appId: string;
 }
 interface CommandInput extends AppInput {
   requestId: string;
 }
-interface Read<I> {
+export interface Read<I> {
   input: I;
   caller: StorageCaller;
 }
-interface Write<I> extends Read<I> {
+export interface Write<I> extends Read<I> {
   sender: Sender;
 }
 
@@ -359,26 +359,38 @@ function appRead<I extends AppInput, O>(
   };
 }
 
-function appWrite<I extends CommandInput, O>(
+export function appWrite<I extends CommandInput, O>(
   commandName: string,
   definition: { inputSchema: z.ZodType<I>; outputSchema: z.ZodType<O> },
   spec: {
     responseKind: string;
     semanticInput?: (input: I) => unknown;
     changesTables?: true;
+    checkBinding?: (ctx: StorageReadContext, input: I, caller: StorageCaller) => void;
     id: (input: I) => string;
     key: (output: O) => string;
-    apply: (ctx: StorageWriteContext, metadata: AppMetadataRow, input: I, sender: Sender) => number;
+    apply: (
+      ctx: StorageWriteContext,
+      metadata: AppMetadataRow,
+      input: I,
+      sender: Sender,
+      caller: StorageCaller
+    ) => number;
     project: (tx: StorageReadTx, metadata: AppMetadataRow, input: I) => O;
   }
 ) {
+  function admitted(ctx: StorageReadContext, request: Write<I>) {
+    const decision = authorizeApp(ctx, request);
+    if (decision.allowed) spec.checkBinding?.(ctx, request.input, request.caller);
+    return decision;
+  }
   return {
     kind: 'write' as const,
     op: commandName,
     ...(spec.changesTables ? { changesTables: true as const } : {}),
     families: ['app'] as const,
     bindSubject: appSubject,
-    authorize: authorizeApp,
+    authorize: admitted,
     validateInput: (payload: unknown) => parseWrite(definition.inputSchema, payload),
     validateOutput: (value: unknown) => definition.outputSchema.parse(value),
     receipt: {
@@ -391,7 +403,7 @@ function appWrite<I extends CommandInput, O>(
         responseKind: spec.responseKind,
         responseId: spec.id(input),
       }),
-      authorizeReplay: authorizeApp,
+      authorizeReplay: admitted,
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) =>
         priorEffect(tx, commandName, input.requestId),
     },
@@ -401,8 +413,12 @@ function appWrite<I extends CommandInput, O>(
       project: (tx: StorageReadTx, { input }: Write<I>) =>
         kernel(() => boundedKernelResponse(spec.project(tx, metadata(tx), input))),
     },
-    handler: (ctx: StorageWriteContext, { input, sender }: Write<I>, app: AppMetadataRow) => {
-      const revision = kernel(() => spec.apply(ctx, app, input, sender));
+    handler: (
+      ctx: StorageWriteContext,
+      { input, sender, caller }: Write<I>,
+      app: AppMetadataRow
+    ) => {
+      const revision = kernel(() => spec.apply(ctx, app, input, sender, caller));
       const id = spec.id(input);
       appendAuditEvent(
         ctx.tx,
