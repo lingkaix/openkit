@@ -3140,7 +3140,6 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
       { owner: 'History', object: 'Goal' },
       { owner: 'History', object: 'Task' },
       { owner: 'History', object: 'Agent' },
-      { owner: 'Workspace', object: 'Workspace' },
     ] as const;
     for (const { owner, object } of unboundByOwner) {
       expect(() =>
@@ -3161,20 +3160,21 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         })
       ).toThrow(/enforceable subject binding/i);
     }
-    // Bound nanohost objects must still refuse registration when effects are omitted.
-    const boundNanoHostByOwner = [
-      { owner: 'Hosts', object: 'Host' },
-      { owner: 'Execution', object: 'Sandbox' },
-      { owner: 'Execution', object: 'SandboxParticipant' },
-      { owner: 'Execution', object: 'Volume' },
+    // Bound nanohost and core objects must still refuse registration when effects are omitted.
+    const boundByOwner = [
+      { owner: 'Hosts', object: 'Host', family: 'nanohost' },
+      { owner: 'Execution', object: 'Sandbox', family: 'nanohost' },
+      { owner: 'Execution', object: 'SandboxParticipant', family: 'nanohost' },
+      { owner: 'Execution', object: 'Volume', family: 'nanohost' },
+      { owner: 'Workspace', object: 'Workspace', family: 'core' },
     ] as const;
-    for (const { owner, object } of boundNanoHostByOwner) {
+    for (const { owner, object, family } of boundByOwner) {
       expect(() =>
         defineOwnerStorageOperations(owner, {
           missingEffects: {
             kind: 'write',
             op: `probe.missing-effects.${object.toLowerCase()}`,
-            families: ['nanohost'],
+            families: [family],
             lifecycleObjects: [object],
             validateInput: (payload) => payload as { readonly key: string },
             bindSubject: (payload) => payload.key,

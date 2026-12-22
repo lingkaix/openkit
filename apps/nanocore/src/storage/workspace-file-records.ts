@@ -1600,49 +1600,6 @@ export function readWorkspaceMoveRecord(sqlite: Database.Database, workspaceId: 
   return { revision: row.revision, movedOut: record.movedOut ?? undefined };
 }
 
-/** Updates only the MOVE marker on the original Workspace revision. */
-export function writeWorkspaceMoveMarkerRevision(
-  sqlite: Database.Database,
-  workspaceId: string,
-  expectedRevision: number,
-  movedOut: WorkspaceMoveMarker | null
-): void {
-  if (!sqlite.inTransaction || sqlite.readonly) throw productPreconditionError();
-  const updated = sqlite
-    .prepare(
-      'UPDATE control_workspaces SET revision=revision+1,record_json=json_patch(record_json,?) WHERE id=? AND revision=?'
-    )
-    .run(JSON.stringify({ movedOut }), workspaceId, expectedRevision);
-  if (updated.changes !== 1) throw productPreconditionError();
-}
-
-/** Installs one Workspace product revision inside its original writer transaction. */
-export function writeWorkspaceProductRevision(
-  sqlite: Database.Database,
-  workspaceId: string,
-  expectedRevision: number,
-  record: Record<string, unknown>
-): void {
-  if (!sqlite.inTransaction || sqlite.readonly || record.id !== workspaceId) {
-    throw productPreconditionError();
-  }
-  const recordJson = JSON.stringify(record);
-  if (expectedRevision === 0) {
-    sqlite
-      .prepare(
-        'INSERT INTO control_workspaces (id,schema_version,revision,record_json) VALUES (?,1,1,?)'
-      )
-      .run(workspaceId, recordJson);
-    return;
-  }
-  const updated = sqlite
-    .prepare(
-      'UPDATE control_workspaces SET revision=revision+1,record_json=? WHERE id=? AND revision=?'
-    )
-    .run(recordJson, workspaceId, expectedRevision);
-  if (updated.changes !== 1) throw productPreconditionError();
-}
-
 /** Resolves the existing native retained-work byte binding; canonical product retention does not depend on capture enablement or Knowledge authority. */
 export function nativeProductScope(
   dataRoot: string,
@@ -4512,6 +4469,13 @@ export interface WorkspaceProjectionArtifactOriginInput {
 export interface WorkspaceProductProjectionInput {
   readonly workspaceId: string;
   readonly mode: 'metadata' | 'list' | 'read' | 'dashboard';
+  readonly lifecycleState?:
+    | 'active'
+    | 'archiving'
+    | 'archived'
+    | 'restoring'
+    | 'deleted'
+    | undefined;
   readonly viewer?: {
     readonly userId: string;
     readonly administratorEligible: boolean;
@@ -4532,6 +4496,7 @@ export type WorkspaceProductProjectionResult =
       readonly kind: 'ready';
       readonly metadata: Omit<z.infer<typeof WorkspaceRecordSchema>, 'counts'>;
       readonly totalThreadCount?: number | undefined;
+      readonly totalArtifactCount?: number | undefined;
       readonly visibleThreadCount?: number | undefined;
       readonly visibleOutputArtifactIds?: readonly string[] | undefined;
       readonly dashboard?:

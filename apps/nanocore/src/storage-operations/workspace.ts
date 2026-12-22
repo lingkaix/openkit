@@ -1,7 +1,3538 @@
-import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
-import { workspaceTargetOperations } from '../storage/workspace-target.js';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { WorkspaceConfigSchema } from '@openkit/config-schema';
+import {
+  type ActorRef,
+  compareCodeUnits,
+  deriveEntityId,
+  type Item,
+  isRecoveryRewritableTurnStatus,
+  isSealedTurnTerminal,
+  type PolicyDocumentV1,
+  RequestIdSchema,
+  readRetainedV1,
+  type Thread,
+  UserIdSchema,
+  WorkspaceIdSchema,
+  WorkspaceKindSchema,
+  workspaceIdForOwner,
+  writeRetainedV1,
+} from '@openkit/protocol';
+import {
+  type WorkspaceInvitation,
+  WorkspaceInvitationSchema,
+  type WorkspaceMember,
+  WorkspaceMemberSchema,
+  type WorkspaceRegistryStatus,
+} from '@openkit/protocol/retained';
+import { readCanonicalTextFile, writeCanonicalFileAtomic } from '@openkit/storage';
+import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
+import { evaluateThreadVisibility } from '../auth/policy-port.js';
+import {
+  projectWorkspaceInvitationRow,
+  projectWorkspaceMemberRow,
+  type WorkspaceInvitationRowData,
+  type WorkspaceMemberRowData,
+} from '../auth/workspace-membership-context.js';
+import { parseJsoncObject } from '../config/jsonc.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  decodeItemBody,
+  listThreadRows,
+  listTurnItems,
+  listTurnRows,
+  readThreadRow,
+} from '../runtime/history-records.js';
+import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  ANSWERS_NO_RECORD,
+  type ApprovedStorageRefusalCode,
+  defineOwnerStorageOperations,
+  type SealedStorageOperationBundle,
+  StorageOperationRefusalError,
+  type StorageReadTx,
+  type StorageWriteTx,
+  type StoredIdempotencyReceipt,
+} from '../storage/core-write-operation-table.js';
+import {
+  ensureWorkspaceLayout,
+  resolveDataRootPath,
+  workspaceGenerationPath,
+  workspaceProductStatus,
+} from '../storage/fs-layout.js';
+import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
+import type { WorkspaceLifecycleState } from '../storage/lifecycle-bindings-workspace.js';
+import {
+  type LifecycleEffect,
+  runLifecycleTransition,
+  runObjectFactWrite,
+} from '../storage/lifecycle-commit-p03.js';
+import {
+  removeUnpublishedWorkspaceGeneration,
+  stageNewWorkspaceGeneration,
+  verifyExistingWorkspaceGeneration,
+} from '../storage/migrate.js';
+import {
+  type ControlPrivateWorkspaceInput,
+  ControlPrivateWorkspaceInputSchema,
+  ControlPrivateWorkspaceResultSchema,
+} from '../storage/private-workspace-codecs.js';
+import {
+  StoredArtifactV1Schema,
+  StoredWorkspaceV1Schema,
+} from '../storage/retained-work-metadata-v1.js';
+import {
+  authorizeWorkspaceCaller,
+  CORE_CALLER,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
+import type {
+  WorkspaceProductProjectionInput,
+  WorkspaceProductProjectionResult,
+  WorkspaceProjectionArtifactOriginInput,
+} from '../storage/workspace-file-records.js';
+import { coreTarget, workspaceTargetOperations } from '../storage/workspace-target.js';
+
+const WORKSPACE_INVITATION_DEFAULT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+const CODE_DIGEST_PATTERN = /^[a-f0-9]{64}$/;
+
+/** Non-content Core registry lifecycle facts returned by `workspace.core.registry-read`. */
+export interface CoreWorkspaceRegistryRecord {
+  readonly workspaceId: string;
+  readonly ownerUserId: string;
+  readonly status: WorkspaceRegistryStatus;
+  readonly lifecycleState: 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
+  readonly activeDbGeneration: number | null;
+  readonly deleteAfter: boolean;
+  readonly registryRevision: number;
+}
+
+/** Closed query union for off-Main Core Workspace registry reads. */
+export type CoreWorkspaceRegistryQuery =
+  | { readonly kind: 'registry'; readonly workspaceId: string }
+  | { readonly kind: 'personal-workspace'; readonly userId: string }
+  | { readonly kind: 'active-list' }
+  | { readonly kind: 'restoring-list' }
+  | { readonly kind: 'email-lookup'; readonly email: string };
+
+/** Result union for `workspace.core.registry-read`. */
+export type CoreWorkspaceRegistryReadResult =
+  | { readonly kind: 'registry'; readonly record: CoreWorkspaceRegistryRecord | null }
+  | { readonly kind: 'personal-workspace'; readonly workspaceId: string; readonly bound: boolean }
+  | { readonly kind: 'active-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
+  | { readonly kind: 'restoring-list'; readonly records: readonly CoreWorkspaceRegistryRecord[] }
+  | { readonly kind: 'email-lookup'; readonly userId: string | null; readonly active: boolean };
+
+const EMPTY_PROJECTION_POLICY_DOCUMENT: PolicyDocumentV1 = {
+  schemaVersion: 1,
+  statements: [],
+};
+
+const LIFECYCLE_STATE_FROM_COLUMN: Readonly<
+  Record<CoreWorkspaceRegistryRecord['lifecycleState'], WorkspaceLifecycleState>
+> = Object.freeze({
+  restoring: 'Restoring',
+  active: 'Active',
+  archiving: 'Archiving',
+  archived: 'Archived',
+  deleted: 'Deleted',
+});
+
+interface RawWorkspaceRegistryRow {
+  readonly workspace_id: string;
+  readonly owner_user_id: string;
+  readonly status: WorkspaceRegistryStatus;
+  readonly lifecycle_state: CoreWorkspaceRegistryRecord['lifecycleState'];
+  readonly active_db_generation: number | null;
+  readonly delete_after: number;
+  readonly revision: number;
+}
+
+function projectRegistryRow(row: RawWorkspaceRegistryRow): CoreWorkspaceRegistryRecord {
+  return {
+    workspaceId: row.workspace_id,
+    ownerUserId: row.owner_user_id,
+    status: row.status,
+    lifecycleState: row.lifecycle_state,
+    activeDbGeneration: row.active_db_generation,
+    deleteAfter: row.delete_after === 1,
+    registryRevision: row.revision,
+  };
+}
+
+function readRegistryRow(
+  tx: StorageReadTx,
+  workspaceId: string
+): RawWorkspaceRegistryRow | undefined {
+  return tx.get<RawWorkspaceRegistryRow>(
+    `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+     FROM workspace_registry WHERE workspace_id = ?`,
+    workspaceId
+  );
+}
+
+function resolvePersonalWorkspaceTargetInTx(
+  tx: StorageReadTx,
+  userId: string
+): { readonly workspaceId: string; readonly bound: boolean } {
+  const row = tx.get<{ readonly personal_workspace_id: string | null }>(
+    'SELECT personal_workspace_id FROM users WHERE id = ?',
+    userId
+  );
+  if (row?.personal_workspace_id) {
+    return { workspaceId: WorkspaceIdSchema.parse(row.personal_workspace_id), bound: true };
+  }
+  const primary = WorkspaceIdSchema.parse(deriveEntityId('ws', ['quick_chat', userId]));
+  const primaryRow = readRegistryRow(tx, primary);
+  if (!primaryRow || primaryRow.lifecycle_state !== 'deleted') {
+    return { workspaceId: primary, bound: false };
+  }
+  for (let attempt = 1; attempt <= 64; attempt += 1) {
+    const candidate = WorkspaceIdSchema.parse(
+      deriveEntityId('ws', ['quick_chat', userId, `attempt:${attempt}`])
+    );
+    const candidateRow = readRegistryRow(tx, candidate);
+    if (!candidateRow || candidateRow.lifecycle_state !== 'deleted') {
+      return { workspaceId: candidate, bound: false };
+    }
+  }
+  return { workspaceId: primary, bound: false };
+}
+
+function isPersonalWorkspaceInTx(
+  tx: StorageReadTx,
+  ownerUserId: string,
+  workspaceId: string
+): boolean {
+  const target = resolvePersonalWorkspaceTargetInTx(tx, ownerUserId);
+  if (target.workspaceId === workspaceId) return true;
+  return deriveEntityId('ws', ['quick_chat', ownerUserId]) === workspaceId;
+}
+
+/** Scans canonical `artifacts/<id>/artifact.json` metadata off-Main when no caller list is passed. */
+function scanWorkspaceArtifactOrigins(
+  workspaceRoot: string
+): WorkspaceProjectionArtifactOriginInput[] {
+  const artifactsRoot = join(workspaceRoot, 'artifacts');
+  if (!existsSync(artifactsRoot)) return [];
+  const entries = readdirSync(artifactsRoot, { withFileTypes: true });
+  const origins: WorkspaceProjectionArtifactOriginInput[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const headPath = join(artifactsRoot, entry.name, 'artifact.json');
+    if (!existsSync(headPath)) continue;
+    try {
+      const parsed = StoredArtifactV1Schema.parse(JSON.parse(readCanonicalTextFile(headPath)));
+      origins.push({
+        id: parsed.id,
+        originKind: parsed.origin.kind,
+        threadId: parsed.threadId,
+        turnId: parsed.turnId,
+        originThreadId: parsed.origin.kind === 'turn-output' ? parsed.origin.threadId : null,
+        originTurnId: parsed.origin.kind === 'turn-output' ? parsed.origin.turnId : null,
+        updatedAt: parsed.updatedAt,
+        summary: parsed.summary,
+      });
+    } catch {
+      // Malformed/uncommitted artifact metadata is excluded from summary counts; direct reads fail closed.
+    }
+  }
+  return origins;
+}
+
+function writeWorkspaceConfigFile(configPath: string, config: unknown): void {
+  const validated = WorkspaceConfigSchema.parse(config);
+  const text = `${JSON.stringify(validated, null, 2)}\n`;
+  writeCanonicalFileAtomic(
+    configPath,
+    text,
+    Buffer.byteLength(text),
+    undefined,
+    undefined,
+    'replace'
+  );
+}
+
+function insertBoundedTop<T>(
+  list: T[],
+  candidate: T,
+  limit: number,
+  compare: (left: T, right: T) => number
+): void {
+  let index = list.length;
+  for (let i = 0; i < list.length; i += 1) {
+    if (compare(candidate, list[i]!) < 0) {
+      index = i;
+      break;
+    }
+  }
+  if (index >= limit) return;
+  list.splice(index, 0, candidate);
+  if (list.length > limit) list.length = limit;
+}
+
+/** Evaluates Workspace metadata, list counts, or viewer-filtered read/dashboard projections strictly inside `ctx.tx`. */
+function projectWorkspaceInTx(
+  tx: StorageReadTx,
+  dataRoot: string,
+  input: WorkspaceProductProjectionInput,
+  reviewArtifactIds: ReadonlySet<string>
+): WorkspaceProductProjectionResult {
+  const { workspaceId, mode } = input;
+  const wsRow = tx.get<{ readonly schemaVersion: unknown; readonly record_json: string }>(
+    'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
+    workspaceId
+  );
+  if (!wsRow) return { kind: 'missing' };
+  const parsedSystem = StoredWorkspaceV1Schema.parse(
+    readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
+  );
+  const { schemaVersion: _schemaVersion, ...system } = parsedSystem;
+  const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
+  const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
+  const config = WorkspaceConfigSchema.parse(
+    parseJsoncObject(readCanonicalTextFile(configPath), configPath)
+  );
+  const metadata = {
+    ...system,
+    status:
+      input.lifecycleState !== undefined
+        ? input.lifecycleState === 'archived'
+          ? ('archived' as const)
+          : ('active' as const)
+        : workspaceProductStatus(workspaceRoot, workspaceId),
+    name: config.workspace.name,
+  };
+  if (mode === 'metadata') {
+    return { kind: 'ready', metadata };
+  }
+  if (mode === 'list') {
+    const countRow = tx.get<{ readonly count: number }>(
+      'SELECT COUNT(*) AS count FROM control_threads WHERE workspace_id = ?',
+      workspaceId
+    );
+    const totalArtifactCount = scanWorkspaceArtifactOrigins(workspaceRoot).filter(
+      (artifact) => !reviewArtifactIds.has(artifact.id)
+    ).length;
+    return {
+      kind: 'ready',
+      metadata,
+      totalThreadCount: countRow?.count ?? 0,
+      totalArtifactCount,
+    };
+  }
+  const viewer = input.viewer;
+  if (!viewer) {
+    throw refusal('invalid_request', 'product-projection-viewer', 'read');
+  }
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const mount = contentMount(dataRoot, owner);
+  const authoredPolicy = config.workspace.policy?.mediation ?? EMPTY_PROJECTION_POLICY_DOCUMENT;
+  const failClosedAllThreads =
+    viewer.policyUnavailable === true ||
+    (viewer.policy === null && viewer.hasPolicyProjection && authoredPolicy.statements.length > 0);
+  const effectivePolicy: PolicyDocumentV1 =
+    viewer.policy !== null ? viewer.policy : EMPTY_PROJECTION_POLICY_DOCUMENT;
+  const personalWorkspaceId = metadata.kind === 'personal' ? viewer.personalWorkspaceId : undefined;
+  const threadCache = new Map<string, Thread>();
+  const getThreadInSnapshot = (targetWorkspaceId: string, threadId: string): Thread => {
+    if (targetWorkspaceId !== workspaceId) {
+      throw refusal('not_found', 'projection-thread-scope', 'read');
+    }
+    const cached = threadCache.get(threadId);
+    if (cached) return cached;
+    const found = readThreadRow(tx, owner, threadId);
+    if (!found) throw refusal('not_found', 'projection-thread-missing', 'read');
+    threadCache.set(threadId, found.thread);
+    return found.thread;
+  };
+
+  const artifactOrigins = viewer.artifactOrigins ?? scanWorkspaceArtifactOrigins(workspaceRoot);
+  const referencedArtifactThreadIds = new Set<string>();
+  for (const artifact of artifactOrigins) {
+    if (
+      artifact.originKind === 'turn-output' &&
+      artifact.originThreadId &&
+      artifact.threadId === artifact.originThreadId &&
+      artifact.turnId === artifact.originTurnId &&
+      !reviewArtifactIds.has(artifact.id)
+    ) {
+      referencedArtifactThreadIds.add(artifact.originThreadId);
+    }
+  }
+  const visibleArtifactThreadIds = new Set<string>();
+
+  type Ranked<T> = {
+    readonly primaryTs: string;
+    readonly threadUpdatedAt: string;
+    readonly threadId: string;
+    readonly tieIndex: number;
+    readonly value: T;
+  };
+  const compareRanked = <T>(left: Ranked<T>, right: Ranked<T>): number =>
+    compareCodeUnits(right.primaryTs, left.primaryTs) ||
+    compareCodeUnits(right.threadUpdatedAt, left.threadUpdatedAt) ||
+    compareCodeUnits(left.threadId, right.threadId) ||
+    left.tieIndex - right.tieIndex;
+
+  const recentThreads: Thread[] = [];
+  const activeWork: Ranked<{
+    readonly threadId: string;
+    readonly title: string;
+    readonly status: ReturnType<typeof listTurnRows>[number]['turn']['status'];
+    readonly agentId: string | null;
+    readonly summary: string | null;
+    readonly updatedAt: string;
+  }>[] = [];
+  const recentCompletions: Ranked<{
+    readonly threadId: string;
+    readonly title: string;
+    readonly turnId: string;
+    readonly completedAt: string;
+    readonly artifactCount: number;
+    readonly summary: string | null;
+  }>[] = [];
+  const attentionNeeded: Ranked<{
+    readonly threadId: string;
+    readonly title: string;
+    readonly turnId: string;
+    readonly kind: 'approval' | 'question' | 'failed' | 'interrupted' | 'cancelled';
+    readonly itemId: string | null;
+    readonly summary: string;
+    readonly updatedAt: string;
+  }>[] = [];
+
+  const artifactsByThreadId = new Map<string, WorkspaceProjectionArtifactOriginInput[]>();
+  if (mode === 'dashboard') {
+    for (const artifact of artifactOrigins) {
+      if (
+        artifact.originKind === 'turn-output' &&
+        artifact.originThreadId &&
+        artifact.threadId === artifact.originThreadId &&
+        artifact.turnId === artifact.originTurnId &&
+        !reviewArtifactIds.has(artifact.id)
+      ) {
+        const list = artifactsByThreadId.get(artifact.originThreadId) ?? [];
+        list.push(artifact);
+        artifactsByThreadId.set(artifact.originThreadId, list);
+      }
+    }
+  }
+
+  const selectNewestOrigin = (
+    list: readonly WorkspaceProjectionArtifactOriginInput[]
+  ): WorkspaceProjectionArtifactOriginInput | null => {
+    let newest: WorkspaceProjectionArtifactOriginInput | null = null;
+    for (const item of list) {
+      if (newest === null || compareCodeUnits(item.updatedAt, newest.updatedAt) > 0) {
+        newest = item;
+      }
+    }
+    return newest;
+  };
+
+  let visibleThreadCount = 0;
+  if (!failClosedAllThreads) {
+    let afterThreadId = '';
+    for (;;) {
+      const threadRows = listThreadRows(tx, owner, afterThreadId, 128);
+      if (threadRows.length === 0) break;
+      afterThreadId = threadRows.at(-1)!.thread.id;
+      for (const { thread } of threadRows) {
+        if (thread.parentThreadId) threadCache.set(thread.id, thread);
+        const visible = evaluateThreadVisibility({
+          thread,
+          workspaceId,
+          userId: viewer.userId,
+          administratorEligible: viewer.administratorEligible,
+          personalWorkspaceId,
+          policy: effectivePolicy,
+          operation: 'thread.read',
+          getThread: getThreadInSnapshot,
+        });
+        if (!visible) continue;
+        visibleThreadCount += 1;
+        if (referencedArtifactThreadIds.has(thread.id)) {
+          visibleArtifactThreadIds.add(thread.id);
+        }
+        if (mode !== 'dashboard') continue;
+
+        insertBoundedTop(
+          recentThreads,
+          thread,
+          10,
+          (left, right) =>
+            compareCodeUnits(right.updatedAt, left.updatedAt) || compareCodeUnits(left.id, right.id)
+        );
+
+        const turnRows = [];
+        let afterOrder = -1;
+        for (;;) {
+          const page = listTurnRows(tx, owner, thread.id, afterOrder, 128);
+          if (page.length === 0) break;
+          afterOrder = page.at(-1)!.admissionOrder;
+          turnRows.push(...page);
+        }
+        const turns = [...turnRows]
+          .map((row) => row.turn)
+          .sort((left, right) => compareCodeUnits(left.startedAt ?? '', right.startedAt ?? ''));
+        const turnIds = new Set(turns.map((turn) => turn.id));
+        const items: Item[] = [];
+        for (const row of turnRows) {
+          let afterSeq = 0;
+          for (;;) {
+            const itemPage = listTurnItems(tx, owner, row.turn.id, afterSeq);
+            for (const entry of itemPage.items) {
+              if ('value' in entry) {
+                items.push(entry.value);
+              } else {
+                const rawBytes = readImmutableContentBytes(
+                  mount,
+                  owner,
+                  entry.file.content,
+                  CONTENT_BODY_LIMITS.fileBytes
+                );
+                items.push(
+                  decodeItemBody(owner, Buffer.from(rawBytes).toString('utf8'), entry.file)
+                );
+              }
+            }
+            if (itemPage.next === null) break;
+            afterSeq = itemPage.next;
+          }
+        }
+        const threadArtifacts = artifactsByThreadId.get(thread.id) ?? [];
+        const newestArtifact = selectNewestOrigin(threadArtifacts);
+        const title = thread.name ?? thread.preview ?? thread.id;
+
+        const activeTurn = [...turns]
+          .reverse()
+          .find((turn) => isRecoveryRewritableTurnStatus(turn.status));
+        if (activeTurn) {
+          const updatedAt = activeTurn.startedAt ?? thread.updatedAt;
+          insertBoundedTop(
+            activeWork,
+            {
+              primaryTs: updatedAt,
+              threadUpdatedAt: thread.updatedAt,
+              threadId: thread.id,
+              tieIndex: 0,
+              value: {
+                threadId: thread.id,
+                title,
+                status: activeTurn.status,
+                agentId: activeTurn.agentId ?? null,
+                summary: thread.preview ?? null,
+                updatedAt,
+              },
+            },
+            5,
+            compareRanked
+          );
+        }
+
+        let completionIndex = 0;
+        for (const turn of turns) {
+          if (turn.status === 'completed' && turn.completedAt) {
+            const turnArtifacts = threadArtifacts.filter((artifact) => artifact.turnId === turn.id);
+            const latestTurnArtifact = selectNewestOrigin(turnArtifacts) ?? newestArtifact;
+            insertBoundedTop(
+              recentCompletions,
+              {
+                primaryTs: turn.completedAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: completionIndex++,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: turn.id,
+                  completedAt: turn.completedAt,
+                  artifactCount: turnArtifacts.length,
+                  summary: latestTurnArtifact?.summary ?? thread.preview ?? null,
+                },
+              },
+              5,
+              compareRanked
+            );
+          }
+        }
+
+        let attentionAdded = false;
+        if (viewer.approvalDecisionAuthorized) {
+          const decidedApprovalIds = new Set(
+            items
+              .filter(
+                (item): item is Extract<Item, { type: 'approval-decision' }> =>
+                  item.type === 'approval-decision'
+              )
+              .map((item) => item.approvalRequestId)
+          );
+          const pendingApproval = items.find(
+            (item): item is Extract<Item, { type: 'approval-request' }> =>
+              item.type === 'approval-request' &&
+              item.status === 'completed' &&
+              !decidedApprovalIds.has(item.approvalRequestId) &&
+              workspaceIdForOwner(item.owner) === workspaceId &&
+              item.threadId === thread.id &&
+              turnIds.has(item.turnId)
+          );
+          if (pendingApproval) {
+            insertBoundedTop(
+              attentionNeeded,
+              {
+                primaryTs: pendingApproval.createdAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: 0,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: pendingApproval.turnId,
+                  kind: 'approval',
+                  itemId: pendingApproval.id,
+                  summary: pendingApproval.title,
+                  updatedAt: pendingApproval.createdAt,
+                },
+              },
+              5,
+              compareRanked
+            );
+            attentionAdded = true;
+          }
+        }
+
+        if (!attentionAdded && viewer.turnDecisionAuthorized) {
+          const respondedQuestionIds = new Set(
+            items
+              .filter(
+                (item): item is Extract<Item, { type: 'user-input-response' }> =>
+                  item.type === 'user-input-response'
+              )
+              .map((item) => item.userInputRequestId)
+          );
+          const pendingQuestion = items.find(
+            (item): item is Extract<Item, { type: 'user-input-request' }> => {
+              if (item.type !== 'user-input-request') return false;
+              const questionIds = item.questions.map((question) => question.id);
+              return (
+                item.status === 'completed' &&
+                item.responsibleUserId === viewer.userId &&
+                !respondedQuestionIds.has(item.userInputRequestId) &&
+                !item.questions.some((question) => question.isSecret) &&
+                new Set(questionIds).size === questionIds.length &&
+                workspaceIdForOwner(item.owner) === workspaceId &&
+                item.threadId === thread.id &&
+                turnIds.has(item.turnId)
+              );
+            }
+          );
+          if (pendingQuestion) {
+            insertBoundedTop(
+              attentionNeeded,
+              {
+                primaryTs: pendingQuestion.createdAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: 0,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: pendingQuestion.turnId,
+                  kind: 'question',
+                  itemId: pendingQuestion.id,
+                  summary: pendingQuestion.prompt,
+                  updatedAt: pendingQuestion.createdAt,
+                },
+              },
+              5,
+              compareRanked
+            );
+            attentionAdded = true;
+          }
+        }
+
+        if (!attentionAdded) {
+          const attentionTurn = [...turns]
+            .reverse()
+            .find((turn) => isSealedTurnTerminal(turn.status) && turn.status !== 'completed');
+          if (
+            attentionTurn &&
+            (attentionTurn.status === 'failed' ||
+              attentionTurn.status === 'interrupted' ||
+              attentionTurn.status === 'cancelled')
+          ) {
+            const updatedAt =
+              attentionTurn.completedAt ?? attentionTurn.startedAt ?? thread.updatedAt;
+            insertBoundedTop(
+              attentionNeeded,
+              {
+                primaryTs: updatedAt,
+                threadUpdatedAt: thread.updatedAt,
+                threadId: thread.id,
+                tieIndex: 0,
+                value: {
+                  threadId: thread.id,
+                  title,
+                  turnId: attentionTurn.id,
+                  kind: attentionTurn.status,
+                  itemId: null,
+                  summary:
+                    attentionTurn.error?.message ?? `${attentionTurn.status} turn needs review.`,
+                  updatedAt,
+                },
+              },
+              5,
+              compareRanked
+            );
+          }
+        }
+      }
+    }
+  }
+
+  const visibleOutputArtifactIds: string[] = [];
+  for (const artifact of artifactOrigins) {
+    if (reviewArtifactIds.has(artifact.id)) continue;
+    if (artifact.originKind === 'imported') {
+      if (artifact.threadId === null && artifact.turnId === null) {
+        visibleOutputArtifactIds.push(artifact.id);
+      }
+      continue;
+    }
+    if (
+      artifact.originThreadId !== null &&
+      artifact.threadId === artifact.originThreadId &&
+      artifact.turnId === artifact.originTurnId &&
+      visibleArtifactThreadIds.has(artifact.originThreadId)
+    ) {
+      visibleOutputArtifactIds.push(artifact.id);
+    }
+  }
+
+  return {
+    kind: 'ready',
+    metadata,
+    visibleThreadCount,
+    visibleOutputArtifactIds,
+    ...(mode === 'dashboard'
+      ? {
+          dashboard: {
+            recentThreads,
+            activeWork: activeWork.map((entry) => entry.value),
+            recentCompletions: recentCompletions.map((entry) => entry.value),
+            attentionNeeded: attentionNeeded.map((entry) => entry.value),
+          },
+        }
+      : {}),
+  };
+}
+
+function refusal(
+  code: ApprovedStorageRefusalCode,
+  check: string,
+  stage: string
+): StorageOperationRefusalError {
+  return new StorageOperationRefusalError(code, { owner: 'Workspace', check, stage });
+}
+
+function requireWorkspaceId(payload: unknown): string {
+  const value = (payload as { workspaceId?: unknown } | null)?.workspaceId;
+  const parsed = WorkspaceIdSchema.safeParse(value);
+  if (!parsed.success) {
+    throw refusal('invalid_request', 'workspaceId', 'validate');
+  }
+  return parsed.data;
+}
+
+function readInvitationRow(
+  tx: StorageReadTx,
+  workspaceId: string,
+  invitationId: string
+): WorkspaceInvitationRowData | undefined {
+  return tx.get<WorkspaceInvitationRowData>(
+    `SELECT invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
+            status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+     FROM workspace_invitations
+     WHERE workspace_id = ? AND invitation_id = ?`,
+    workspaceId,
+    invitationId
+  );
+}
+
+function readMemberRow(
+  tx: StorageReadTx,
+  workspaceId: string,
+  userId: string
+): WorkspaceMemberRowData | undefined {
+  return tx.get<WorkspaceMemberRowData>(
+    `SELECT workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+     FROM workspace_members
+     WHERE workspace_id = ? AND user_id = ?`,
+    workspaceId,
+    userId
+  );
+}
+
+function upsertActiveMember(
+  tx: StorageWriteTx,
+  input: {
+    readonly workspaceId: string;
+    readonly userId: string;
+    readonly invitationId: string | null;
+    readonly nowIso: string;
+    readonly revokePendingInvites?: boolean | undefined;
+  }
+): void {
+  const existing = readMemberRow(tx, input.workspaceId, input.userId);
+  if (!existing) {
+    tx.run(
+      `INSERT INTO workspace_members (
+         workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+       ) VALUES (?, ?, 'active', ?, ?, NULL, 1, ?, ?)`,
+      input.workspaceId,
+      input.userId,
+      input.invitationId,
+      input.nowIso,
+      input.nowIso,
+      input.nowIso
+    );
+  } else if (existing.status !== 'active') {
+    tx.run(
+      `UPDATE workspace_members
+       SET status = 'active', invitation_id = ?, joined_at = ?, removed_at = NULL,
+           revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND user_id = ? AND revision = ?`,
+      input.invitationId,
+      input.nowIso,
+      input.nowIso,
+      input.workspaceId,
+      input.userId,
+      existing.revision
+    );
+  }
+  if (input.revokePendingInvites) {
+    tx.run(
+      `UPDATE workspace_invitations
+       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`,
+      input.nowIso,
+      input.nowIso,
+      input.workspaceId,
+      input.userId
+    );
+  }
+}
+
+const InvitationCreatePayloadSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  invitationId: z.string().min(1),
+  requestId: RequestIdSchema,
+  inviterUserId: UserIdSchema,
+  inviteeUserId: UserIdSchema.nullable(),
+  inviteeActive: z.boolean().default(true),
+  codeDigest: z.string().regex(CODE_DIGEST_PATTERN).nullable(),
+  expiresAt: z.string().datetime().nullable(),
+});
+
+const InvitationRedeemPayloadSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  invitationId: z.string().min(1),
+  requestId: RequestIdSchema,
+  callerUserId: UserIdSchema,
+  codeDigest: z.string().regex(CODE_DIGEST_PATTERN),
+});
+
+const InvitationTransitionPayloadSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  invitationId: z.string().min(1),
+  requestId: RequestIdSchema,
+  actorUserId: UserIdSchema,
+  expectedRevision: z.number().int().positive(),
+});
+
+const MemberRemovePayloadSchema = z.strictObject({
+  mode: z.enum(['remove', 'leave']),
+  workspaceId: WorkspaceIdSchema,
+  ownerUserId: UserIdSchema,
+  actorUserId: UserIdSchema,
+  memberUserId: UserIdSchema,
+  requestId: RequestIdSchema,
+  expectedRevision: z.number().int().positive(),
+});
+
+const MemberAdmitRecoveryPayloadSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  ownerUserId: UserIdSchema,
+  administratorUserId: UserIdSchema,
+  requestId: RequestIdSchema,
+});
+
+const WorkspaceRecordUpdatePayloadSchema = z.strictObject({
+  dataRoot: z.string().min(1).optional(),
+  workspaceId: WorkspaceIdSchema,
+  actorUserId: UserIdSchema,
+  requestId: RequestIdSchema,
+  updatedAt: z.string().datetime(),
+  name: z.string().min(1).optional(),
+  kind: WorkspaceKindSchema.optional(),
+});
+
+const CoreRegistryQuerySchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('registry'), workspaceId: WorkspaceIdSchema }),
+  z.strictObject({ kind: z.literal('personal-workspace'), userId: UserIdSchema }),
+  z.strictObject({ kind: z.literal('active-list') }),
+  z.strictObject({ kind: z.literal('restoring-list') }),
+  z.strictObject({ kind: z.literal('email-lookup'), email: z.string().min(1) }),
+]);
+
+const PersonalWorkspaceReservePayloadSchema = z.strictObject({
+  userId: UserIdSchema,
+});
+
+const WorkspaceCreateReservePayloadSchema = z.strictObject({
+  ownerUserId: UserIdSchema,
+  requestId: RequestIdSchema,
+  name: z.string().min(1),
+});
+
+const WorkspaceGenerationStagePayloadSchema = z.strictObject({
+  dataRoot: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  ownerUserId: UserIdSchema,
+  generation: z.number().int().positive(),
+  name: z.string().min(1),
+  workspaceKind: WorkspaceKindSchema,
+  verifyOnly: z.boolean().optional(),
+});
+
+const WorkspaceLifecycleActivatePayloadSchema = z.strictObject({
+  dataRoot: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  generation: z.number().int().positive(),
+  expectedRegistryRevision: z.number().int().positive(),
+  requestId: RequestIdSchema.optional(),
+  bindPersonalForUserId: UserIdSchema.optional(),
+  auditCreate: z
+    .strictObject({
+      actorUserId: UserIdSchema,
+      requestId: RequestIdSchema,
+    })
+    .optional(),
+});
+
+const WorkspaceLifecycleAbortPayloadSchema = z.strictObject({
+  dataRoot: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  generation: z.number().int().positive(),
+  expectedRegistryRevision: z.number().int().positive(),
+});
+
+const WorkspaceOwnershipTransferPayloadSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  actorUserId: UserIdSchema,
+  targetUserId: UserIdSchema,
+  requestId: RequestIdSchema,
+  expectedRegistryRevision: z.number().int().positive(),
+});
+
+const WorkspaceLifecycleTransitionPayloadSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  edgeId: z.enum(['W4', 'W5', 'W6', 'W7', 'W8', 'W9']),
+  expectedRegistryRevision: z.number().int().positive(),
+  deleteAfter: z.boolean().optional(),
+  requestId: RequestIdSchema.optional(),
+  originalKey: z.string().min(1),
+});
+
+const CoreWorkspaceRegistryRecordSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  ownerUserId: UserIdSchema,
+  status: z.enum(['active', 'deleting', 'deleted', 'retired']),
+  lifecycleState: z.enum(['active', 'archiving', 'archived', 'restoring', 'deleted']),
+  activeDbGeneration: z.number().int().positive().nullable(),
+  deleteAfter: z.boolean(),
+  registryRevision: z.number().int().positive(),
+});
+
+function createOwnershipTransferSpec<TOp extends string>(
+  op: TOp,
+  commandName: 'workspace.ownership.transfer' | 'workspace.access.recover',
+  requireAdmin: boolean
+) {
+  return {
+    kind: 'write' as const,
+    op,
+    families: ['core'] as const,
+    lifecycleObjects: ['Workspace'] as const,
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceOwnershipTransferPayloadSchema.safeParse(
+        (payload as { transfer?: unknown } | null)?.transfer
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', op, 'validate');
+      }
+      return { caller, transfer: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx: { readonly tx: StorageReadTx },
+      input: {
+        readonly caller: StorageCaller;
+        readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema>;
+      }
+    ) => {
+      if (input.caller.kind !== 'user' || input.caller.userId !== input.transfer.actorUserId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (requireAdmin && !input.caller.isDeploymentAdministrator) {
+        return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    effects: (
+      ctx: { readonly tx: StorageReadTx },
+      input: { readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema> }
+    ): readonly LifecycleEffect[] => {
+      const row = readRegistryRow(ctx.tx, input.transfer.workspaceId);
+      if (!row || row.lifecycle_state === 'deleted') return [];
+      const currentState = LIFECYCLE_STATE_FROM_COLUMN[row.lifecycle_state];
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.transfer.workspaceId },
+          endsIn: [currentState],
+          expectedVersion: input.transfer.expectedRegistryRevision,
+          ...(row.owner_user_id === input.transfer.targetUserId ? { optional: true } : {}),
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx: { readonly tx: StorageReadTx },
+        input: { readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema> }
+      ) => input.transfer.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx: StorageReadTx,
+        input: { readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema> },
+        { receipt }: { readonly receipt: StoredIdempotencyReceipt | null }
+      ): CoreWorkspaceRegistryRecord => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readRegistryRow(tx, stored.responseId);
+        if (!row || row.workspace_id !== input.transfer.workspaceId) {
+          throw refusal('recovery_required', `${op}-project`, 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: {
+      mode: 'required' as const,
+      commandName,
+      keyFromInput: (input: {
+        readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema>;
+      }) => ({
+        requestId: input.transfer.requestId,
+        scope: {
+          workspaceId: input.transfer.workspaceId,
+          actorId: input.transfer.actorUserId,
+        },
+        semanticInput: {
+          targetUserId: input.transfer.targetUserId,
+          expectedRegistryRevision: input.transfer.expectedRegistryRevision,
+        },
+        responseKind: 'workspace_registry',
+        responseId: input.transfer.workspaceId,
+      }),
+      authorizeReplay: (
+        ctx: { readonly tx: StorageReadTx },
+        input: {
+          readonly caller: StorageCaller;
+          readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema>;
+        }
+      ) => {
+        if (input.caller.kind !== 'user' || input.caller.userId !== input.transfer.actorUserId) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (requireAdmin && !input.caller.isDeploymentAdministrator) {
+          return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+        }
+        if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return { allowed: true as const, grant: { caller: input.caller } };
+      },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx: { readonly tx: StorageWriteTx; readonly now: string },
+      input: { readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema> }
+    ): void => {
+      const { transfer } = input;
+      const row = readRegistryRow(ctx.tx, transfer.workspaceId);
+      if (!row || row.status !== 'active' || row.lifecycle_state !== 'active') {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, `${op}-missing`, 'execute');
+      }
+      if (isPersonalWorkspaceInTx(ctx.tx, row.owner_user_id, transfer.workspaceId)) {
+        throw refusal('quick_chat_not_shareable', `${op}-personal`, 'execute');
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, transfer.targetUserId)) {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, `${op}-target-inactive`, 'execute');
+      }
+      if (row.revision !== transfer.expectedRegistryRevision) {
+        throw refusal('revision_conflict', `${op}-revision`, 'execute');
+      }
+      if (row.owner_user_id !== transfer.targetUserId) {
+        runObjectFactWrite(ctx.tx, {
+          kind: 'fact',
+          object: 'Workspace',
+          ownerModule: 'Workspace',
+          subjectKey: { workspaceId: transfer.workspaceId },
+          expectedVersion: transfer.expectedRegistryRevision,
+          originalKey: `${commandName}:${transfer.workspaceId}:${transfer.requestId}`,
+          requestId: transfer.requestId,
+          committedAt: ctx.now,
+          decide: () => ({
+            authorized: true,
+            patch: { ownerUserId: transfer.targetUserId, updatedAt: ctx.now },
+          }),
+          audit: (tx) => {
+            appendAuditEvent(
+              tx,
+              prepareAuditEvent({
+                workspaceId: transfer.workspaceId,
+                action:
+                  commandName === 'workspace.access.recover'
+                    ? 'workspace.access.recover.transfer-ownership-to-self'
+                    : commandName,
+                category: 'command',
+                actor: { kind: 'user', id: transfer.actorUserId },
+                ...(commandName === 'workspace.access.recover'
+                  ? row.owner_user_id !== transfer.actorUserId
+                    ? { subject: { kind: 'user', id: row.owner_user_id } as ActorRef }
+                    : {}
+                  : transfer.targetUserId !== transfer.actorUserId
+                    ? { subject: { kind: 'user', id: transfer.targetUserId } as ActorRef }
+                    : {}),
+                requestId: transfer.requestId,
+                outcome: 'succeeded',
+                resource: `workspace:${transfer.workspaceId}`,
+                resourceRevision: row.revision + 1,
+                severity: 'info',
+                summary:
+                  commandName === 'workspace.access.recover'
+                    ? 'Workspace access recovered.'
+                    : 'Workspace ownership transferred.',
+              })
+            );
+          },
+        });
+      }
+    },
+  };
+}
+
+/** Workspace-owned off-Main storage operations registered in the shared storage worker. */
+export const workspaceStorageOperations = defineOwnerStorageOperations('Workspace', {
+  productProjection: {
+    kind: 'read',
+    op: 'workspace.product-projection',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const raw = payload as {
+        readonly dataRoot?: unknown;
+        readonly caller?: unknown;
+        readonly projection?: WorkspaceProductProjectionInput;
+      } | null;
+      if (
+        !raw ||
+        typeof raw.dataRoot !== 'string' ||
+        raw.dataRoot.length === 0 ||
+        !raw.projection ||
+        typeof raw.projection !== 'object'
+      ) {
+        throw refusal('invalid_request', 'product-projection', 'validate');
+      }
+      const workspaceId = WorkspaceIdSchema.safeParse(raw.projection.workspaceId);
+      if (!workspaceId.success) {
+        throw refusal('invalid_request', 'product-projection-workspaceId', 'validate');
+      }
+      const caller = parseStorageCaller(raw.caller);
+      return {
+        dataRoot: raw.dataRoot,
+        caller,
+        projection: { ...raw.projection, workspaceId: workspaceId.data },
+      };
+    },
+    bindSubject: (input: { readonly projection: WorkspaceProductProjectionInput }) =>
+      `workspace:${input.projection.workspaceId}`,
+    authorize: (
+      ctx,
+      input: {
+        readonly projection: WorkspaceProductProjectionInput;
+        readonly caller: StorageCaller;
+      }
+    ) => authorizeWorkspaceCaller(ctx, input.projection.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as WorkspaceProductProjectionResult,
+    handler: (
+      ctx,
+      input: {
+        readonly dataRoot: string;
+        readonly projection: WorkspaceProductProjectionInput;
+      }
+    ): WorkspaceProductProjectionResult => {
+      const reviewRows = ctx.tx.all<{ readonly artifact_id: string }>(
+        'SELECT DISTINCT artifact_id FROM staged_workspace_reviews WHERE workspace_id = ?',
+        input.projection.workspaceId
+      );
+      const reviewArtifactIds = new Set(reviewRows.map((row) => row.artifact_id));
+      return projectWorkspaceInTx(ctx.tx, input.dataRoot, input.projection, reviewArtifactIds);
+    },
+  },
+
+  coreRegistryRead: {
+    kind: 'read',
+    op: 'workspace.core.registry-read',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const query = CoreRegistryQuerySchema.safeParse(
+        (payload as { query?: unknown } | null)?.query
+      );
+      if (!query.success) {
+        throw refusal('invalid_request', 'core-registry-query', 'validate');
+      }
+      return { caller, query: query.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: { readonly caller: StorageCaller; readonly query: CoreWorkspaceRegistryQuery }
+    ) => {
+      if (input.caller.kind === 'core') {
+        return { allowed: true as const, grant: { caller: input.caller } };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (
+        input.query.kind === 'personal-workspace' &&
+        !input.caller.isDeploymentAdministrator &&
+        input.query.userId !== input.caller.userId
+      ) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    validateOutput: (value: unknown) => value as CoreWorkspaceRegistryReadResult,
+    handler: (
+      ctx,
+      input: { readonly query: CoreWorkspaceRegistryQuery }
+    ): CoreWorkspaceRegistryReadResult => {
+      switch (input.query.kind) {
+        case 'registry': {
+          const row = readRegistryRow(ctx.tx, input.query.workspaceId);
+          return {
+            kind: 'registry',
+            record: row ? projectRegistryRow(row) : null,
+          };
+        }
+        case 'personal-workspace': {
+          const resolved = resolvePersonalWorkspaceTargetInTx(ctx.tx, input.query.userId);
+          return {
+            kind: 'personal-workspace',
+            workspaceId: resolved.workspaceId,
+            bound: resolved.bound,
+          };
+        }
+        case 'active-list': {
+          const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
+            `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+             FROM workspace_registry
+             WHERE status = 'active' AND lifecycle_state <> 'deleted'
+             ORDER BY workspace_id`
+          );
+          return {
+            kind: 'active-list',
+            records: rows.map(projectRegistryRow),
+          };
+        }
+        case 'restoring-list': {
+          const rows = ctx.tx.all<RawWorkspaceRegistryRow>(
+            `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, delete_after, revision
+             FROM workspace_registry
+             WHERE lifecycle_state = 'restoring'
+             ORDER BY workspace_id`
+          );
+          return {
+            kind: 'restoring-list',
+            records: rows.map(projectRegistryRow),
+          };
+        }
+        case 'email-lookup': {
+          const normalized = input.query.email.trim().toLowerCase();
+          const rows = ctx.tx.all<{ readonly id: string; readonly status: string }>(
+            'SELECT id, status FROM users WHERE lower(trim(email)) = ?',
+            normalized
+          );
+          if (rows.length === 1) {
+            return {
+              kind: 'email-lookup',
+              userId: rows[0]!.id,
+              active: rows[0]!.status === 'active',
+            };
+          }
+          const activeRows = rows.filter((row) => row.status === 'active');
+          return {
+            kind: 'email-lookup',
+            userId: activeRows.length === 1 ? (activeRows[0]?.id ?? null) : null,
+            active: activeRows.length === 1,
+          };
+        }
+      }
+    },
+  },
+
+  memberStatusRead: {
+    kind: 'read',
+    op: 'workspace.sharing.member-status-read',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const workspaceId = requireWorkspaceId(payload);
+      const targetUserId = UserIdSchema.safeParse(
+        (payload as { targetUserId?: unknown } | null)?.targetUserId
+      );
+      if (!targetUserId.success) {
+        throw refusal('invalid_request', 'member-status-target', 'validate');
+      }
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      return { workspaceId, targetUserId: targetUserId.data, caller };
+    },
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as { readonly member: WorkspaceMemberRowData | null },
+    handler: (
+      ctx,
+      input: { readonly workspaceId: string; readonly targetUserId: string }
+    ): { readonly member: WorkspaceMemberRowData | null } => ({
+      member: readMemberRow(ctx.tx, input.workspaceId, input.targetUserId) ?? null,
+    }),
+  },
+
+  memberList: {
+    kind: 'read',
+    op: 'workspace.sharing.member-list',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const workspaceId = requireWorkspaceId(payload);
+      const ownerUserId = UserIdSchema.safeParse(
+        (payload as { ownerUserId?: unknown } | null)?.ownerUserId
+      );
+      if (!ownerUserId.success) {
+        throw refusal('invalid_request', 'ownerUserId', 'validate');
+      }
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      return { workspaceId, ownerUserId: ownerUserId.data, caller };
+    },
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => z.array(WorkspaceMemberSchema).parse(value),
+    handler: (
+      ctx,
+      input: { readonly workspaceId: string; readonly ownerUserId: string }
+    ): WorkspaceMember[] => {
+      const rows = ctx.tx.all<WorkspaceMemberRowData>(
+        `SELECT workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+         FROM workspace_members
+         WHERE workspace_id = ?
+         ORDER BY user_id ASC`,
+        input.workspaceId
+      );
+      return rows.map((row) => projectWorkspaceMemberRow(row, input.ownerUserId));
+    },
+  },
+
+  invitationList: {
+    kind: 'read',
+    op: 'workspace.sharing.invitation-list',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const workspaceId = requireWorkspaceId(payload);
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      return { workspaceId, caller };
+    },
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => z.array(WorkspaceInvitationSchema).parse(value),
+    handler: (ctx, input: { readonly workspaceId: string }): WorkspaceInvitation[] => {
+      const now = new Date();
+      const rows = ctx.tx.all<WorkspaceInvitationRowData>(
+        `SELECT invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
+                status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+         FROM workspace_invitations
+         WHERE workspace_id = ?
+         ORDER BY created_at DESC, invitation_id DESC`,
+        input.workspaceId
+      );
+      return rows.map((row) => projectWorkspaceInvitationRow(row, now));
+    },
+  },
+
+  invitationCreate: {
+    kind: 'write',
+    op: 'workspace.sharing.invitation-create',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = InvitationCreatePayloadSchema.safeParse(
+        (payload as { create?: unknown } | null)?.create
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'invitation-create', 'validate');
+      }
+      if (parsed.data.inviteeUserId === null && parsed.data.codeDigest === null) {
+        throw refusal('invalid_request', 'invitation-target', 'validate');
+      }
+      return { caller, create: parsed.data };
+    },
+    bindSubject: (input: { readonly create: z.infer<typeof InvitationCreatePayloadSchema> }) =>
+      `workspace:${input.create.workspaceId}`,
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly create: z.infer<typeof InvitationCreatePayloadSchema>;
+      }
+    ) => authorizeWorkspaceCaller(ctx, input.create.workspaceId, input.caller),
+    validateOutput: (value: unknown) => WorkspaceInvitationSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly create: z.infer<typeof InvitationCreatePayloadSchema> }
+      ) => input.create.invitationId,
+      key: (result: WorkspaceInvitation) => result.invitationId,
+      project: (
+        tx,
+        input: { readonly create: z.infer<typeof InvitationCreatePayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readInvitationRow(tx, input.create.workspaceId, stored.responseId);
+        if (!row) {
+          throw refusal('recovery_required', 'invitation-create-project', 'project');
+        }
+        return projectWorkspaceInvitationRow(row, new Date());
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.invitation.create',
+      keyFromInput: (input: {
+        readonly create: z.infer<typeof InvitationCreatePayloadSchema>;
+      }) => ({
+        requestId: input.create.requestId,
+        scope: {
+          workspaceId: input.create.workspaceId,
+          actorId: input.create.inviterUserId,
+        },
+        semanticInput: {
+          inviteeUserId: input.create.inviteeUserId,
+          linkOnly: input.create.inviteeUserId === null,
+          expiresAt: input.create.expiresAt,
+        },
+        responseKind: 'workspace_invitation',
+        responseId: input.create.invitationId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly create: z.infer<typeof InvitationCreatePayloadSchema>;
+        }
+      ) => authorizeWorkspaceCaller(ctx, input.create.workspaceId, input.caller),
+      checkPriorEffectOnMiss: (
+        tx,
+        input: { readonly create: z.infer<typeof InvitationCreatePayloadSchema> }
+      ) => {
+        if (readInvitationRow(tx, input.create.workspaceId, input.create.invitationId)) {
+          throw refusal('recovery_required', 'invitation-create-prior', 'receipt');
+        }
+      },
+    },
+    handler: (
+      ctx,
+      input: { readonly create: z.infer<typeof InvitationCreatePayloadSchema> }
+    ): void => {
+      const { create } = input;
+      const nowMs = Date.parse(ctx.now);
+      const expiresAt =
+        create.expiresAt ??
+        new Date(nowMs + WORKSPACE_INVITATION_DEFAULT_LIFETIME_MS).toISOString();
+      if (create.inviteeUserId !== null) {
+        if (!create.inviteeActive) {
+          throw refusal('workspace_invitee_unavailable', 'invitee-inactive', 'execute');
+        }
+        const member = readMemberRow(ctx.tx, create.workspaceId, create.inviteeUserId);
+        if (member?.status === 'active') {
+          throw refusal('workspace_invitee_unavailable', 'invitee-already-member', 'execute');
+        }
+        const existingPending = ctx.tx.get<WorkspaceInvitationRowData>(
+          `SELECT invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
+                  status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+           FROM workspace_invitations
+           WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`,
+          create.workspaceId,
+          create.inviteeUserId
+        );
+        if (existingPending) {
+          if (Date.parse(existingPending.expires_at) > nowMs) {
+            throw refusal('workspace_invitee_unavailable', 'invitee-pending-exists', 'execute');
+          }
+          ctx.tx.run(
+            `UPDATE workspace_invitations
+             SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+             WHERE invitation_id = ? AND revision = ?`,
+            ctx.now,
+            ctx.now,
+            existingPending.invitation_id,
+            existingPending.revision
+          );
+        }
+      }
+      ctx.tx.run(
+        `INSERT INTO workspace_invitations (
+           invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
+           status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`,
+        create.invitationId,
+        create.workspaceId,
+        create.inviteeUserId,
+        create.inviterUserId,
+        create.codeDigest,
+        expiresAt,
+        ctx.now,
+        ctx.now
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: create.workspaceId,
+          action: 'workspace.invitation.create',
+          category: 'system',
+          actor: { kind: 'user', id: create.inviterUserId },
+          ...(create.inviteeUserId
+            ? { subject: { kind: 'user', id: create.inviteeUserId } as ActorRef }
+            : {}),
+          requestId: create.requestId,
+          outcome: 'succeeded',
+          resource: `workspace_invitation:${create.invitationId}`,
+          severity: 'info',
+          summary: 'Workspace invitation created.',
+        })
+      );
+    },
+  },
+
+  invitationRedeem: {
+    kind: 'write',
+    op: 'workspace.sharing.invitation-redeem',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = InvitationRedeemPayloadSchema.safeParse(
+        (payload as { redeem?: unknown } | null)?.redeem
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'invitation-redeem', 'validate');
+      }
+      return { caller, redeem: parsed.data };
+    },
+    bindSubject: (input: { readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema> }) =>
+      `workspace:${input.redeem.workspaceId}`,
+    authorize: (
+      _ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema>;
+      }
+    ) => {
+      if (input.caller.kind !== 'user' || input.caller.userId !== input.redeem.callerUserId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { userId: input.caller.userId } };
+    },
+    validateOutput: (value: unknown) => WorkspaceInvitationSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema> }
+      ) => input.redeem.invitationId,
+      key: (result: WorkspaceInvitation) => result.invitationId,
+      project: (
+        tx,
+        input: { readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readInvitationRow(tx, input.redeem.workspaceId, stored.responseId);
+        if (!row) {
+          throw refusal('recovery_required', 'invitation-redeem-project', 'project');
+        }
+        return projectWorkspaceInvitationRow(row, new Date());
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.invitation.redeem',
+      keyFromInput: (input: {
+        readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema>;
+      }) => ({
+        requestId: input.redeem.requestId,
+        scope: {
+          workspaceId: input.redeem.workspaceId,
+          actorId: input.redeem.callerUserId,
+          codeDigest: input.redeem.codeDigest,
+        },
+        semanticInput: {
+          workspaceId: input.redeem.workspaceId,
+          codeDigest: input.redeem.codeDigest,
+        },
+        responseKind: 'workspace_invitation',
+        responseId: input.redeem.invitationId,
+      }),
+      authorizeReplay: (
+        _ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema>;
+        }
+      ) =>
+        input.caller.kind === 'user' && input.caller.userId === input.redeem.callerUserId
+          ? { allowed: true as const, grant: { userId: input.caller.userId } }
+          : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema> }
+    ): void => {
+      const { redeem } = input;
+      const row = readInvitationRow(ctx.tx, redeem.workspaceId, redeem.invitationId);
+      if (
+        !row ||
+        row.code_digest !== redeem.codeDigest ||
+        (row.invitee_user_id !== null && row.invitee_user_id !== redeem.callerUserId)
+      ) {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'invitation-redeem-missing', 'execute');
+      }
+      if (row.status !== 'pending' || Date.parse(row.expires_at) <= Date.parse(ctx.now)) {
+        throw refusal('workspace_invitation_not_pending', 'invitation-redeem-state', 'execute');
+      }
+      const updated = ctx.tx.run(
+        `UPDATE workspace_invitations
+         SET status = 'accepted', invitee_user_id = ?, accepted_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND invitation_id = ? AND status = 'pending' AND revision = ?`,
+        redeem.callerUserId,
+        ctx.now,
+        ctx.now,
+        redeem.workspaceId,
+        redeem.invitationId,
+        row.revision
+      );
+      if (updated.changes !== 1) {
+        throw refusal('revision_conflict', 'invitation-redeem-cas', 'execute');
+      }
+      upsertActiveMember(ctx.tx, {
+        workspaceId: redeem.workspaceId,
+        userId: redeem.callerUserId,
+        invitationId: redeem.invitationId,
+        nowIso: ctx.now,
+      });
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: redeem.workspaceId,
+          action: 'workspace.invitation.redeem',
+          category: 'system',
+          actor: { kind: 'user', id: redeem.callerUserId },
+          requestId: redeem.requestId,
+          outcome: 'succeeded',
+          resource: `workspace_invitation:${redeem.invitationId}`,
+          severity: 'info',
+          summary: 'Workspace invitation redeemed.',
+        })
+      );
+    },
+  },
+
+  invitationAccept: {
+    kind: 'write',
+    op: 'workspace.sharing.invitation-accept',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = InvitationTransitionPayloadSchema.safeParse(
+        (payload as { transition?: unknown } | null)?.transition
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'invitation-accept', 'validate');
+      }
+      return { caller, transition: parsed.data };
+    },
+    bindSubject: (input: {
+      readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+    }) => `workspace:${input.transition.workspaceId}`,
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+      }
+    ) => {
+      if (input.caller.kind !== 'user' || input.caller.userId !== input.transition.actorUserId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      const row = readInvitationRow(
+        ctx.tx,
+        input.transition.workspaceId,
+        input.transition.invitationId
+      );
+      if (!row || row.invitee_user_id !== input.caller.userId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { userId: input.caller.userId } };
+    },
+    validateOutput: (value: unknown) => WorkspaceInvitationSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> }
+      ) => input.transition.invitationId,
+      key: (result: WorkspaceInvitation) => result.invitationId,
+      project: (
+        tx,
+        input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readInvitationRow(tx, input.transition.workspaceId, stored.responseId);
+        if (!row) {
+          throw refusal('recovery_required', 'invitation-accept-project', 'project');
+        }
+        return projectWorkspaceInvitationRow(row, new Date());
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.invitation.accept',
+      keyFromInput: (input: {
+        readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+      }) => ({
+        requestId: input.transition.requestId,
+        scope: {
+          workspaceId: input.transition.workspaceId,
+          actorId: input.transition.actorUserId,
+          targetInvitationId: input.transition.invitationId,
+        },
+        semanticInput: { expectedRevision: input.transition.expectedRevision },
+        responseKind: 'workspace_invitation',
+        responseId: input.transition.invitationId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+        }
+      ) => {
+        if (input.caller.kind !== 'user' || input.caller.userId !== input.transition.actorUserId) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        const row = readInvitationRow(
+          ctx.tx,
+          input.transition.workspaceId,
+          input.transition.invitationId
+        );
+        return row && row.invitee_user_id === input.caller.userId
+          ? { allowed: true as const, grant: { userId: input.caller.userId } }
+          : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> }
+    ): void => {
+      const { transition } = input;
+      const row = readInvitationRow(ctx.tx, transition.workspaceId, transition.invitationId);
+      if (!row || row.invitee_user_id !== transition.actorUserId) {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'invitation-accept-missing', 'execute');
+      }
+      if (row.revision !== transition.expectedRevision) {
+        throw refusal('revision_conflict', 'invitation-accept-rev', 'execute');
+      }
+      if (row.status !== 'pending' || Date.parse(row.expires_at) <= Date.parse(ctx.now)) {
+        throw refusal('workspace_invitation_not_pending', 'invitation-accept-state', 'execute');
+      }
+      const updated = ctx.tx.run(
+        `UPDATE workspace_invitations
+         SET status = 'accepted', accepted_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND invitation_id = ? AND status = 'pending' AND revision = ?`,
+        ctx.now,
+        ctx.now,
+        transition.workspaceId,
+        transition.invitationId,
+        transition.expectedRevision
+      );
+      if (updated.changes !== 1) {
+        throw refusal('revision_conflict', 'invitation-accept-cas', 'execute');
+      }
+      upsertActiveMember(ctx.tx, {
+        workspaceId: transition.workspaceId,
+        userId: transition.actorUserId,
+        invitationId: transition.invitationId,
+        nowIso: ctx.now,
+      });
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: transition.workspaceId,
+          action: 'workspace.invitation.accept',
+          category: 'system',
+          actor: { kind: 'user', id: transition.actorUserId },
+          requestId: transition.requestId,
+          outcome: 'succeeded',
+          resource: `workspace_invitation:${transition.invitationId}`,
+          severity: 'info',
+          summary: 'Workspace invitation accepted.',
+        })
+      );
+    },
+  },
+
+  invitationDecline: {
+    kind: 'write',
+    op: 'workspace.sharing.invitation-decline',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = InvitationTransitionPayloadSchema.safeParse(
+        (payload as { transition?: unknown } | null)?.transition
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'invitation-decline', 'validate');
+      }
+      return { caller, transition: parsed.data };
+    },
+    bindSubject: (input: {
+      readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+    }) => `workspace:${input.transition.workspaceId}`,
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+      }
+    ) => {
+      if (input.caller.kind !== 'user' || input.caller.userId !== input.transition.actorUserId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      const row = readInvitationRow(
+        ctx.tx,
+        input.transition.workspaceId,
+        input.transition.invitationId
+      );
+      if (!row || row.invitee_user_id !== input.caller.userId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { userId: input.caller.userId } };
+    },
+    validateOutput: (value: unknown) => WorkspaceInvitationSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> }
+      ) => input.transition.invitationId,
+      key: (result: WorkspaceInvitation) => result.invitationId,
+      project: (
+        tx,
+        input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readInvitationRow(tx, input.transition.workspaceId, stored.responseId);
+        if (!row) {
+          throw refusal('recovery_required', 'invitation-decline-project', 'project');
+        }
+        return projectWorkspaceInvitationRow(row, new Date());
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.invitation.decline',
+      keyFromInput: (input: {
+        readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+      }) => ({
+        requestId: input.transition.requestId,
+        scope: {
+          workspaceId: input.transition.workspaceId,
+          actorId: input.transition.actorUserId,
+          targetInvitationId: input.transition.invitationId,
+        },
+        semanticInput: { expectedRevision: input.transition.expectedRevision },
+        responseKind: 'workspace_invitation',
+        responseId: input.transition.invitationId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+        }
+      ) => {
+        if (input.caller.kind !== 'user' || input.caller.userId !== input.transition.actorUserId) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        const row = readInvitationRow(
+          ctx.tx,
+          input.transition.workspaceId,
+          input.transition.invitationId
+        );
+        return row && row.invitee_user_id === input.caller.userId
+          ? { allowed: true as const, grant: { userId: input.caller.userId } }
+          : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> }
+    ): void => {
+      const { transition } = input;
+      const row = readInvitationRow(ctx.tx, transition.workspaceId, transition.invitationId);
+      if (!row || row.invitee_user_id !== transition.actorUserId) {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'invitation-decline-missing', 'execute');
+      }
+      if (row.revision !== transition.expectedRevision) {
+        throw refusal('revision_conflict', 'invitation-decline-rev', 'execute');
+      }
+      if (row.status !== 'pending' || Date.parse(row.expires_at) <= Date.parse(ctx.now)) {
+        throw refusal('workspace_invitation_not_pending', 'invitation-decline-state', 'execute');
+      }
+      const updated = ctx.tx.run(
+        `UPDATE workspace_invitations
+         SET status = 'declined', declined_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND invitation_id = ? AND status = 'pending' AND revision = ?`,
+        ctx.now,
+        ctx.now,
+        transition.workspaceId,
+        transition.invitationId,
+        transition.expectedRevision
+      );
+      if (updated.changes !== 1) {
+        throw refusal('revision_conflict', 'invitation-decline-cas', 'execute');
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: transition.workspaceId,
+          action: 'workspace.invitation.decline',
+          category: 'system',
+          actor: { kind: 'user', id: transition.actorUserId },
+          requestId: transition.requestId,
+          outcome: 'succeeded',
+          resource: `workspace_invitation:${transition.invitationId}`,
+          severity: 'info',
+          summary: 'Workspace invitation declined.',
+        })
+      );
+    },
+  },
+
+  invitationRevoke: {
+    kind: 'write',
+    op: 'workspace.sharing.invitation-revoke',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = InvitationTransitionPayloadSchema.safeParse(
+        (payload as { transition?: unknown } | null)?.transition
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'invitation-revoke', 'validate');
+      }
+      return { caller, transition: parsed.data };
+    },
+    bindSubject: (input: {
+      readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+    }) => `workspace:${input.transition.workspaceId}`,
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+      }
+    ) => authorizeWorkspaceCaller(ctx, input.transition.workspaceId, input.caller),
+    validateOutput: (value: unknown) => WorkspaceInvitationSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> }
+      ) => input.transition.invitationId,
+      key: (result: WorkspaceInvitation) => result.invitationId,
+      project: (
+        tx,
+        input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readInvitationRow(tx, input.transition.workspaceId, stored.responseId);
+        if (!row) {
+          throw refusal('recovery_required', 'invitation-revoke-project', 'project');
+        }
+        return projectWorkspaceInvitationRow(row, new Date());
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.invitation.revoke',
+      keyFromInput: (input: {
+        readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+      }) => ({
+        requestId: input.transition.requestId,
+        scope: {
+          workspaceId: input.transition.workspaceId,
+          actorId: input.transition.actorUserId,
+          targetInvitationId: input.transition.invitationId,
+        },
+        semanticInput: { expectedRevision: input.transition.expectedRevision },
+        responseKind: 'workspace_invitation',
+        responseId: input.transition.invitationId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+        }
+      ) => authorizeWorkspaceCaller(ctx, input.transition.workspaceId, input.caller),
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly transition: z.infer<typeof InvitationTransitionPayloadSchema> }
+    ): void => {
+      const { transition } = input;
+      const row = readInvitationRow(ctx.tx, transition.workspaceId, transition.invitationId);
+      if (!row) {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'invitation-revoke-missing', 'execute');
+      }
+      if (row.revision !== transition.expectedRevision) {
+        throw refusal('revision_conflict', 'invitation-revoke-rev', 'execute');
+      }
+      if (row.status !== 'pending') {
+        throw refusal('workspace_invitation_not_pending', 'invitation-revoke-state', 'execute');
+      }
+      const updated = ctx.tx.run(
+        `UPDATE workspace_invitations
+         SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND invitation_id = ? AND status = 'pending' AND revision = ?`,
+        ctx.now,
+        ctx.now,
+        transition.workspaceId,
+        transition.invitationId,
+        transition.expectedRevision
+      );
+      if (updated.changes !== 1) {
+        throw refusal('revision_conflict', 'invitation-revoke-cas', 'execute');
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: transition.workspaceId,
+          action: 'workspace.invitation.revoke',
+          category: 'system',
+          actor: { kind: 'user', id: transition.actorUserId },
+          requestId: transition.requestId,
+          outcome: 'succeeded',
+          resource: `workspace_invitation:${transition.invitationId}`,
+          severity: 'info',
+          summary: 'Workspace invitation revoked.',
+        })
+      );
+    },
+  },
+
+  memberRemove: {
+    kind: 'write',
+    op: 'workspace.sharing.member-remove',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = MemberRemovePayloadSchema.safeParse(
+        (payload as { remove?: unknown } | null)?.remove
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'member-remove', 'validate');
+      }
+      return { caller, remove: parsed.data };
+    },
+    bindSubject: (input: { readonly remove: z.infer<typeof MemberRemovePayloadSchema> }) =>
+      `workspace:${input.remove.workspaceId}`,
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly remove: z.infer<typeof MemberRemovePayloadSchema>;
+      }
+    ) => {
+      if (input.remove.mode === 'leave') {
+        if (input.caller.kind !== 'user' || input.caller.userId !== input.remove.memberUserId) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        const selfRow = readMemberRow(ctx.tx, input.remove.workspaceId, input.caller.userId);
+        return selfRow
+          ? { allowed: true as const, grant: { userId: input.caller.userId } }
+          : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return authorizeWorkspaceCaller(ctx, input.remove.workspaceId, input.caller);
+    },
+    validateOutput: (value: unknown) => WorkspaceMemberSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: { readonly remove: z.infer<typeof MemberRemovePayloadSchema> }) =>
+        input.remove.memberUserId,
+      key: (result: WorkspaceMember) => result.userId,
+      project: (
+        tx,
+        input: { readonly remove: z.infer<typeof MemberRemovePayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readMemberRow(tx, input.remove.workspaceId, stored.responseId);
+        if (!row) {
+          throw refusal('recovery_required', 'member-remove-project', 'project');
+        }
+        return projectWorkspaceMemberRow(row, input.remove.ownerUserId);
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.member.remove',
+      keyFromInput: (input: { readonly remove: z.infer<typeof MemberRemovePayloadSchema> }) => ({
+        requestId: `${input.remove.mode}:${input.remove.requestId}`,
+        scope: {
+          workspaceId: input.remove.workspaceId,
+          actorId: input.remove.actorUserId,
+          targetUserId: input.remove.memberUserId,
+        },
+        semanticInput: {
+          mode: input.remove.mode,
+          expectedRevision: input.remove.expectedRevision,
+        },
+        responseKind: 'workspace_member',
+        responseId: input.remove.memberUserId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly remove: z.infer<typeof MemberRemovePayloadSchema>;
+        }
+      ) => {
+        if (input.remove.mode === 'leave') {
+          return input.caller.kind === 'user' && input.caller.userId === input.remove.memberUserId
+            ? { allowed: true as const, grant: { userId: input.caller.userId } }
+            : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return authorizeWorkspaceCaller(ctx, input.remove.workspaceId, input.caller);
+      },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (ctx, input: { readonly remove: z.infer<typeof MemberRemovePayloadSchema> }): void => {
+      const { remove } = input;
+      if (remove.memberUserId === remove.ownerUserId) {
+        throw refusal('workspace_owner_transfer_required', 'owner-cannot-leave', 'execute');
+      }
+      const existing = readMemberRow(ctx.tx, remove.workspaceId, remove.memberUserId);
+      if (!existing) {
+        throw refusal(WORKSPACE_ACCESS_DENIED.code, 'member-missing', 'execute');
+      }
+      if (existing.status === 'removed' || existing.revision !== remove.expectedRevision) {
+        throw refusal('revision_conflict', 'member-remove-rev', 'execute');
+      }
+      const updated = ctx.tx.run(
+        `UPDATE workspace_members
+         SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND user_id = ? AND status = 'active' AND revision = ?`,
+        ctx.now,
+        ctx.now,
+        remove.workspaceId,
+        remove.memberUserId,
+        remove.expectedRevision
+      );
+      if (updated.changes !== 1) {
+        throw refusal('revision_conflict', 'member-remove-cas', 'execute');
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: remove.workspaceId,
+          action: remove.mode === 'leave' ? 'workspace.leave' : 'workspace.member.remove',
+          category: 'system',
+          actor: { kind: 'user', id: remove.actorUserId },
+          subject: { kind: 'user', id: remove.memberUserId },
+          requestId: remove.requestId,
+          outcome: 'succeeded',
+          resource: `workspace_member:${remove.memberUserId}`,
+          severity: 'info',
+          summary: remove.mode === 'leave' ? 'Workspace member left.' : 'Workspace member removed.',
+        })
+      );
+    },
+  },
+
+  memberAdmitRecovery: {
+    kind: 'write',
+    op: 'workspace.sharing.member-admit-recovery',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = MemberAdmitRecoveryPayloadSchema.safeParse(
+        (payload as { admit?: unknown } | null)?.admit
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'member-admit-recovery', 'validate');
+      }
+      return { caller, admit: parsed.data };
+    },
+    bindSubject: (input: { readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema> }) =>
+      `workspace:${input.admit.workspaceId}`,
+    authorize: (
+      _ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema>;
+      }
+    ) => {
+      if (
+        input.caller.kind !== 'user' ||
+        !input.caller.isDeploymentAdministrator ||
+        input.caller.userId !== input.admit.administratorUserId
+      ) {
+        return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+      }
+      return { allowed: true as const, grant: { userId: input.caller.userId } };
+    },
+    validateOutput: (value: unknown) => WorkspaceMemberSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema> }
+      ) => input.admit.administratorUserId,
+      key: (result: WorkspaceMember) => result.userId,
+      project: (
+        tx,
+        input: { readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = readMemberRow(tx, input.admit.workspaceId, stored.responseId);
+        if (!row) {
+          throw refusal('recovery_required', 'member-admit-recovery-project', 'project');
+        }
+        return projectWorkspaceMemberRow(row, input.admit.ownerUserId);
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.access.recover.admit',
+      keyFromInput: (input: {
+        readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema>;
+      }) => ({
+        requestId: input.admit.requestId,
+        scope: {
+          workspaceId: input.admit.workspaceId,
+          actorId: input.admit.administratorUserId,
+        },
+        semanticInput: { administratorUserId: input.admit.administratorUserId },
+        responseKind: 'workspace_member',
+        responseId: input.admit.administratorUserId,
+      }),
+      authorizeReplay: (
+        _ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema>;
+        }
+      ) =>
+        input.caller.kind === 'user' &&
+        input.caller.isDeploymentAdministrator &&
+        input.caller.userId === input.admit.administratorUserId
+          ? { allowed: true as const, grant: { userId: input.caller.userId } }
+          : { allowed: false as const, refusal: 'deployment_admin_required' as const },
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema> }
+    ): void => {
+      upsertActiveMember(ctx.tx, {
+        workspaceId: input.admit.workspaceId,
+        userId: input.admit.administratorUserId,
+        invitationId: null,
+        nowIso: ctx.now,
+        revokePendingInvites: true,
+      });
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: input.admit.workspaceId,
+          action: 'workspace.access.recover',
+          category: 'system',
+          actor: { kind: 'user', id: input.admit.administratorUserId },
+          requestId: input.admit.requestId,
+          outcome: 'succeeded',
+          resource: `workspace_member:${input.admit.administratorUserId}`,
+          severity: 'info',
+          summary: 'Deployment administrator admitted to Workspace.',
+        })
+      );
+    },
+  },
+
+  recordUpdate: {
+    kind: 'write',
+    op: 'workspace.record.update',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceRecordUpdatePayloadSchema.safeParse(
+        (payload as { update?: unknown } | null)?.update
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-record-update', 'validate');
+      }
+      return { caller, update: parsed.data };
+    },
+    bindSubject: (input: { readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema> }) =>
+      `workspace:${input.update.workspaceId}`,
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>;
+      }
+    ) => authorizeWorkspaceCaller(ctx, input.update.workspaceId, input.caller),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly workspaceId: string;
+        readonly revision: number;
+        readonly updatedAt: string;
+      },
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema> }
+      ) => input.update.workspaceId,
+      key: (result: { readonly workspaceId: string }) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const row = tx.get<{
+          readonly id: string;
+          readonly schemaVersion: unknown;
+          readonly revision: number;
+          readonly record_json: string;
+        }>(
+          'SELECT id, schema_version AS schemaVersion, revision, record_json FROM control_workspaces WHERE id = ?',
+          stored.responseId
+        );
+        if (!row || row.id !== input.update.workspaceId) {
+          throw refusal('recovery_required', 'workspace-record-update-project', 'project');
+        }
+        const parsed = readRetainedV1(
+          row,
+          () => JSON.parse(row.record_json) as Record<string, unknown>
+        );
+        return {
+          workspaceId: row.id,
+          revision: row.revision,
+          updatedAt:
+            typeof parsed.updatedAt === 'string' ? parsed.updatedAt : input.update.updatedAt,
+        };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.update',
+      keyFromInput: (input: {
+        readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>;
+      }) => ({
+        requestId: input.update.requestId,
+        scope: { workspaceId: input.update.workspaceId },
+        semanticInput: {
+          ...(input.update.name !== undefined ? { name: input.update.name } : {}),
+          ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
+        },
+        responseKind: 'workspace',
+        responseId: input.update.workspaceId,
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema>;
+        }
+      ) => authorizeWorkspaceCaller(ctx, input.update.workspaceId, input.caller),
+      checkPriorEffectOnMiss: () => undefined,
+    },
+    handler: (
+      ctx,
+      input: { readonly update: z.infer<typeof WorkspaceRecordUpdatePayloadSchema> }
+    ): void => {
+      const row = ctx.tx.get<{
+        readonly schemaVersion: unknown;
+        readonly revision: number;
+        readonly record_json: string;
+      }>(
+        'SELECT schema_version AS schemaVersion, revision, record_json FROM control_workspaces WHERE id = ?',
+        input.update.workspaceId
+      );
+      if (!row) {
+        throw refusal('not_found', 'workspace-record-missing', 'execute');
+      }
+      const retained = readRetainedV1(
+        row,
+        () => JSON.parse(row.record_json) as Record<string, unknown>
+      );
+      if (input.update.kind !== undefined) {
+        const currentKind = retained.kind;
+        if (
+          (currentKind === 'personal' && input.update.kind !== 'personal') ||
+          (currentKind !== 'personal' && input.update.kind === 'personal')
+        ) {
+          throw refusal('invalid_request', 'workspace-kind-immutable', 'execute');
+        }
+      }
+      if (input.update.name !== undefined) {
+        if (!input.update.dataRoot) {
+          throw refusal('invalid_request', 'workspace-update-root', 'execute');
+        }
+        const configPath = resolveDataRootPath(
+          input.update.dataRoot,
+          'workspaces',
+          input.update.workspaceId,
+          'config',
+          'workspace.jsonc'
+        );
+        const currentConfig = WorkspaceConfigSchema.parse(
+          parseJsoncObject(readCanonicalTextFile(configPath), configPath)
+        );
+        writeWorkspaceConfigFile(configPath, {
+          ...currentConfig,
+          workspace: { ...currentConfig.workspace, name: input.update.name },
+        });
+      }
+      const { status: _droppedStatus, ...rest } = retained;
+      const next = writeRetainedV1({
+        ...rest,
+        ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
+        updatedAt: input.update.updatedAt,
+      });
+      ctx.tx.run(
+        `UPDATE control_workspaces
+         SET revision = revision + 1, record_json = ?
+         WHERE id = ? AND revision = ?`,
+        JSON.stringify(next),
+        input.update.workspaceId,
+        row.revision
+      );
+    },
+  },
+
+  personalWorkspaceReserve: {
+    kind: 'write',
+    op: 'workspace.personal.reserve',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = PersonalWorkspaceReservePayloadSchema.safeParse(
+        (payload as { reserve?: unknown } | null)?.reserve
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'personal-workspace-reserve', 'validate');
+      }
+      return { caller, reserve: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly reserve: z.infer<typeof PersonalWorkspaceReservePayloadSchema>;
+      }
+    ) => {
+      if (input.caller.kind !== 'core') {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.reserve.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    effects: (
+      ctx,
+      input: { readonly reserve: z.infer<typeof PersonalWorkspaceReservePayloadSchema> }
+    ): readonly LifecycleEffect[] => {
+      const { workspaceId } = resolvePersonalWorkspaceTargetInTx(ctx.tx, input.reserve.userId);
+      const existing = readRegistryRow(ctx.tx, workspaceId);
+      if (!existing) {
+        return [
+          {
+            object: 'Workspace',
+            subjectKey: { workspaceId },
+            endsIn: ['Restoring'],
+          },
+        ];
+      }
+      if (existing.lifecycle_state === 'active' || existing.lifecycle_state === 'restoring') {
+        return [
+          {
+            object: 'Workspace',
+            subjectKey: { workspaceId },
+            endsIn: [LIFECYCLE_STATE_FROM_COLUMN[existing.lifecycle_state]],
+            optional: true,
+          },
+        ];
+      }
+      return [];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        ctx,
+        input: { readonly reserve: z.infer<typeof PersonalWorkspaceReservePayloadSchema> }
+      ) => resolvePersonalWorkspaceTargetInTx(ctx.tx, input.reserve.userId).workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly reserve: z.infer<typeof PersonalWorkspaceReservePayloadSchema> }
+      ): CoreWorkspaceRegistryRecord => {
+        const { workspaceId } = resolvePersonalWorkspaceTargetInTx(tx, input.reserve.userId);
+        const row = readRegistryRow(tx, workspaceId);
+        if (!row) {
+          throw refusal('recovery_required', 'personal-workspace-reserve-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: { readonly reserve: z.infer<typeof PersonalWorkspaceReservePayloadSchema> }
+    ): void => {
+      const { workspaceId, bound } = resolvePersonalWorkspaceTargetInTx(
+        ctx.tx,
+        input.reserve.userId
+      );
+      const existing = readRegistryRow(ctx.tx, workspaceId);
+      if (existing) {
+        if (existing.owner_user_id !== input.reserve.userId) {
+          throw refusal('conflict', 'personal-workspace-owner', 'execute');
+        }
+        if (existing.lifecycle_state === 'active') {
+          if (!bound) {
+            ctx.tx.run(
+              'UPDATE users SET personal_workspace_id = ? WHERE id = ?',
+              workspaceId,
+              input.reserve.userId
+            );
+          }
+          return;
+        }
+        if (existing.lifecycle_state === 'restoring') {
+          return;
+        }
+        throw refusal('workspace_lifecycle_conflict', 'personal-workspace-state', 'execute');
+      }
+      runObjectFactWrite(ctx.tx, {
+        kind: 'create',
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        subjectKey: { workspaceId },
+        initialState: 'Restoring',
+        originalKey: `workspace-create:personal:${input.reserve.userId}:${workspaceId}`,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          data: { ownerUserId: input.reserve.userId, createdAt: ctx.now },
+        }),
+      });
+    },
+  },
+
+  workspaceCreateReserve: {
+    kind: 'write',
+    op: 'workspace.create.reserve',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceCreateReservePayloadSchema.safeParse(
+        (payload as { create?: unknown } | null)?.create
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-create-reserve', 'validate');
+      }
+      return { caller, create: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      input: {
+        readonly caller: StorageCaller;
+        readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema>;
+      }
+    ) => {
+      if (input.caller.kind !== 'user' || input.caller.userId !== input.create.ownerUserId) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: input.caller } };
+    },
+    effects: (
+      _ctx,
+      input: { readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema> }
+    ): readonly LifecycleEffect[] => [
+      {
+        object: 'Workspace',
+        subjectKey: {
+          workspaceId: WorkspaceIdSchema.parse(
+            deriveEntityId('ws', [
+              'workspace.create',
+              input.create.ownerUserId,
+              input.create.requestId,
+            ])
+          ),
+        },
+        endsIn: ['Restoring'],
+      },
+    ],
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema> }
+      ) =>
+        WorkspaceIdSchema.parse(
+          deriveEntityId('ws', [
+            'workspace.create',
+            input.create.ownerUserId,
+            input.create.requestId,
+          ])
+        ),
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema> },
+        { receipt }
+      ) => {
+        const stored = receipt as StoredIdempotencyReceipt;
+        const expectedId = WorkspaceIdSchema.parse(
+          deriveEntityId('ws', [
+            'workspace.create',
+            input.create.ownerUserId,
+            input.create.requestId,
+          ])
+        );
+        const row = readRegistryRow(tx, stored.responseId);
+        if (!row || row.workspace_id !== expectedId) {
+          throw refusal('recovery_required', 'workspace-create-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.create',
+      keyFromInput: (input: {
+        readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema>;
+      }) => ({
+        requestId: input.create.requestId,
+        scope: { ownerUserId: input.create.ownerUserId },
+        semanticInput: { name: input.create.name },
+        responseKind: 'workspace',
+        responseId: WorkspaceIdSchema.parse(
+          deriveEntityId('ws', [
+            'workspace.create',
+            input.create.ownerUserId,
+            input.create.requestId,
+          ])
+        ),
+      }),
+      authorizeReplay: (
+        ctx,
+        input: {
+          readonly caller: StorageCaller;
+          readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema>;
+        }
+      ) => {
+        if (input.caller.kind !== 'user' || input.caller.userId !== input.create.ownerUserId) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
+          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        return { allowed: true as const, grant: { caller: input.caller } };
+      },
+      checkPriorEffectOnMiss: (
+        tx,
+        input: { readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema> }
+      ) => {
+        const workspaceId = WorkspaceIdSchema.parse(
+          deriveEntityId('ws', [
+            'workspace.create',
+            input.create.ownerUserId,
+            input.create.requestId,
+          ])
+        );
+        if (readRegistryRow(tx, workspaceId)) {
+          throw refusal('recovery_required', 'workspace-create-prior', 'receipt');
+        }
+      },
+    },
+    handler: (
+      ctx,
+      input: {
+        readonly create: z.infer<typeof WorkspaceCreateReservePayloadSchema>;
+      }
+    ): void => {
+      const workspaceId = WorkspaceIdSchema.parse(
+        deriveEntityId('ws', ['workspace.create', input.create.ownerUserId, input.create.requestId])
+      );
+      runObjectFactWrite(ctx.tx, {
+        kind: 'create',
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        subjectKey: { workspaceId },
+        initialState: 'Restoring',
+        originalKey: `workspace-create:${input.create.ownerUserId}:${input.create.requestId}`,
+        requestId: input.create.requestId,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          data: { ownerUserId: input.create.ownerUserId, createdAt: ctx.now },
+        }),
+      });
+    },
+  },
+
+  generationStage: {
+    kind: 'write',
+    op: 'workspace.generation.stage',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceGenerationStagePayloadSchema.safeParse(
+        (payload as { stage?: unknown } | null)?.stage
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-generation-stage', 'validate');
+      }
+      return { caller, stage: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly workspaceId: string;
+        readonly verified: boolean;
+        readonly workspaceKind?: z.infer<typeof WorkspaceKindSchema> | undefined;
+        readonly name?: string | undefined;
+      },
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly stage: z.infer<typeof WorkspaceGenerationStagePayloadSchema> }
+      ) => input.stage.workspaceId,
+      key: (result: { readonly workspaceId: string }) => result.workspaceId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: { readonly stage: z.infer<typeof WorkspaceGenerationStagePayloadSchema> }
+    ) => {
+      const { stage } = input;
+      const row = readRegistryRow(ctx.tx, stage.workspaceId);
+      if (
+        !row ||
+        row.lifecycle_state !== 'restoring' ||
+        row.owner_user_id !== stage.ownerUserId ||
+        (row.active_db_generation !== null && stage.generation <= row.active_db_generation)
+      ) {
+        throw refusal('workspace_lifecycle_conflict', 'generation-stage-state', 'execute');
+      }
+      const workspaceRoot = resolveDataRootPath(stage.dataRoot, 'workspaces', stage.workspaceId);
+      const targetPath = workspaceGenerationPath(
+        workspaceRoot,
+        stage.workspaceId,
+        stage.generation
+      );
+      const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
+
+      const verifySeededRows = (wsReadTx: StorageReadTx): z.infer<typeof WorkspaceKindSchema> => {
+        const wsRow = wsReadTx.get<{
+          readonly schemaVersion: unknown;
+          readonly record_json: string;
+        }>(
+          'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
+          stage.workspaceId
+        );
+        if (!wsRow) {
+          throw new Error('Staged Workspace generation is missing control_workspaces row.');
+        }
+        const parsedWs = StoredWorkspaceV1Schema.parse(
+          readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
+        );
+        const memberRow = wsReadTx.get<{ readonly status: string }>(
+          'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
+          stage.workspaceId,
+          stage.ownerUserId
+        );
+        if (memberRow?.status !== 'active') {
+          throw new Error('Staged Workspace generation is missing active owner membership.');
+        }
+        return parsedWs.kind;
+      };
+
+      if (stage.verifyOnly) {
+        if (!existsSync(configPath)) {
+          return { workspaceId: stage.workspaceId, verified: false };
+        }
+        let existingName: string;
+        try {
+          existingName = WorkspaceConfigSchema.parse(
+            parseJsoncObject(readCanonicalTextFile(configPath), configPath)
+          ).workspace.name;
+        } catch {
+          return { workspaceId: stage.workspaceId, verified: false };
+        }
+        let discoveredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
+        const ok = verifyExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
+          discoveredKind = verifySeededRows(wsReadTx);
+        });
+        return ok
+          ? {
+              workspaceId: stage.workspaceId,
+              verified: true,
+              workspaceKind: discoveredKind,
+              name: existingName,
+            }
+          : { workspaceId: stage.workspaceId, verified: false };
+      }
+
+      ensureWorkspaceLayout(stage.dataRoot, stage.workspaceId);
+      if (!existsSync(configPath)) {
+        writeWorkspaceConfigFile(configPath, {
+          schemaVersion: 1,
+          workspace: { name: stage.name },
+        });
+      } else {
+        WorkspaceConfigSchema.parse(
+          parseJsoncObject(readCanonicalTextFile(configPath), configPath)
+        );
+      }
+      stageNewWorkspaceGeneration(
+        targetPath,
+        (wsTx) => {
+          const retained = writeRetainedV1({
+            id: stage.workspaceId,
+            kind: stage.workspaceKind,
+            createdAt: ctx.now,
+            updatedAt: ctx.now,
+          });
+          wsTx.run(
+            `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+             VALUES (?, 1, 1, ?)`,
+            stage.workspaceId,
+            JSON.stringify(retained)
+          );
+          wsTx.run(
+            `INSERT INTO workspace_members (
+               workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
+             ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`,
+            stage.workspaceId,
+            stage.ownerUserId,
+            ctx.now,
+            ctx.now,
+            ctx.now
+          );
+        },
+        (wsReadTx) => {
+          verifySeededRows(wsReadTx);
+        }
+      );
+      return {
+        workspaceId: stage.workspaceId,
+        verified: true,
+        workspaceKind: stage.workspaceKind,
+        name: stage.name,
+      };
+    },
+  },
+
+  lifecycleActivate: {
+    kind: 'write',
+    op: 'workspace.lifecycle.activate',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceLifecycleActivatePayloadSchema.safeParse(
+        (payload as { activate?: unknown } | null)?.activate
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-lifecycle-activate', 'validate');
+      }
+      return { caller, activate: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    effects: (
+      _ctx,
+      input: { readonly activate: z.infer<typeof WorkspaceLifecycleActivatePayloadSchema> }
+    ): readonly LifecycleEffect[] => [
+      {
+        object: 'Workspace',
+        subjectKey: { workspaceId: input.activate.workspaceId },
+        endsIn: ['Active'],
+        expectedVersion: input.activate.expectedRegistryRevision,
+      },
+    ],
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly activate: z.infer<typeof WorkspaceLifecycleActivatePayloadSchema> }
+      ) => input.activate.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly activate: z.infer<typeof WorkspaceLifecycleActivatePayloadSchema> }
+      ) => {
+        const row = readRegistryRow(tx, input.activate.workspaceId);
+        if (!row) {
+          throw refusal('recovery_required', 'workspace-activate-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: { readonly activate: z.infer<typeof WorkspaceLifecycleActivatePayloadSchema> }
+    ): void => {
+      const { activate } = input;
+      const row = readRegistryRow(ctx.tx, activate.workspaceId);
+      if (!row) {
+        throw refusal('not_found', 'workspace-activate-missing', 'execute');
+      }
+      if (row.lifecycle_state !== 'restoring') {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-activate-state', 'execute');
+      }
+      if (row.revision !== activate.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-activate-rev', 'execute');
+      }
+      const workspaceRoot = resolveDataRootPath(
+        activate.dataRoot,
+        'workspaces',
+        activate.workspaceId
+      );
+      const genPath = workspaceGenerationPath(
+        workspaceRoot,
+        activate.workspaceId,
+        activate.generation
+      );
+      const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
+      if (!existsSync(genPath) || statSync(genPath).size === 0 || !existsSync(configPath)) {
+        throw refusal('recovery_required', 'workspace-activate-staged-missing', 'execute');
+      }
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId: 'W1',
+        subjectKey: { workspaceId: activate.workspaceId },
+        expectedVersion: activate.expectedRegistryRevision,
+        originalKey: `workspace-w1:${activate.workspaceId}:gen${activate.generation}:rev${activate.expectedRegistryRevision}`,
+        requestId: activate.requestId ?? null,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          patch: { activeDbGeneration: activate.generation, updatedAt: ctx.now },
+        }),
+        audit: (tx) => {
+          if (activate.bindPersonalForUserId) {
+            if (row.owner_user_id !== activate.bindPersonalForUserId) {
+              throw refusal('conflict', 'workspace-activate-personal-owner', 'execute');
+            }
+            tx.run(
+              'UPDATE users SET personal_workspace_id = ? WHERE id = ?',
+              activate.workspaceId,
+              activate.bindPersonalForUserId
+            );
+          }
+          if (activate.auditCreate) {
+            appendAuditEvent(
+              tx,
+              prepareAuditEvent({
+                workspaceId: activate.workspaceId,
+                action: 'workspace.create',
+                category: 'system',
+                actor: { kind: 'user', id: activate.auditCreate.actorUserId },
+                requestId: activate.auditCreate.requestId,
+                outcome: 'succeeded',
+                resource: `workspace:${activate.workspaceId}`,
+                severity: 'info',
+                summary: 'Workspace created.',
+              })
+            );
+          }
+        },
+      });
+    },
+  },
+
+  lifecycleAbortCreate: {
+    kind: 'write',
+    op: 'workspace.lifecycle.abort-restoring',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceLifecycleAbortPayloadSchema.safeParse(
+        (payload as { abort?: unknown } | null)?.abort
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-lifecycle-abort', 'validate');
+      }
+      return { caller, abort: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    effects: (
+      ctx,
+      input: { readonly abort: z.infer<typeof WorkspaceLifecycleAbortPayloadSchema> }
+    ): readonly LifecycleEffect[] => {
+      const row = readRegistryRow(ctx.tx, input.abort.workspaceId);
+      if (!row || row.lifecycle_state !== 'restoring') return [];
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.abort.workspaceId },
+          endsIn: [row.active_db_generation === null ? 'Deleted' : 'Archived'],
+          expectedVersion: input.abort.expectedRegistryRevision,
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly abort: z.infer<typeof WorkspaceLifecycleAbortPayloadSchema> }
+      ) => input.abort.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly abort: z.infer<typeof WorkspaceLifecycleAbortPayloadSchema> }
+      ) => {
+        const row = readRegistryRow(tx, input.abort.workspaceId);
+        if (!row) {
+          throw refusal('recovery_required', 'workspace-abort-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: { readonly abort: z.infer<typeof WorkspaceLifecycleAbortPayloadSchema> }
+    ): void => {
+      const { abort } = input;
+      const row = readRegistryRow(ctx.tx, abort.workspaceId);
+      if (!row || row.lifecycle_state !== 'restoring') {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-abort-state', 'execute');
+      }
+      if (row.revision !== abort.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-abort-rev', 'execute');
+      }
+      const edgeId = row.active_db_generation === null ? 'W3' : 'W2';
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId,
+        subjectKey: { workspaceId: abort.workspaceId },
+        expectedVersion: abort.expectedRegistryRevision,
+        originalKey: `workspace-${edgeId.toLowerCase()}:${abort.workspaceId}:gen${abort.generation}:rev${abort.expectedRegistryRevision}`,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          patch: { updatedAt: ctx.now },
+        }),
+      });
+      const workspaceRoot = resolveDataRootPath(abort.dataRoot, 'workspaces', abort.workspaceId);
+      removeUnpublishedWorkspaceGeneration(
+        workspaceGenerationPath(workspaceRoot, abort.workspaceId, abort.generation)
+      );
+    },
+  },
+
+  ownershipTransfer: createOwnershipTransferSpec(
+    'workspace.sharing.ownership-transfer',
+    'workspace.ownership.transfer',
+    false
+  ),
+
+  accessRecoverOwner: createOwnershipTransferSpec(
+    'workspace.sharing.access-recover-owner',
+    'workspace.access.recover',
+    true
+  ),
+
+  lifecycleTransition: {
+    kind: 'write',
+    op: 'workspace.lifecycle.transition',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceLifecycleTransitionPayloadSchema.safeParse(
+        (payload as { transition?: unknown } | null)?.transition
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-lifecycle-transition', 'validate');
+      }
+      return { caller, transition: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    effects: (
+      _ctx,
+      input: { readonly transition: z.infer<typeof WorkspaceLifecycleTransitionPayloadSchema> }
+    ): readonly LifecycleEffect[] => {
+      const targetState: Record<
+        z.infer<typeof WorkspaceLifecycleTransitionPayloadSchema>['edgeId'],
+        WorkspaceLifecycleState
+      > = {
+        W4: 'Archiving',
+        W5: 'Archived',
+        W6: 'Active',
+        W7: 'Restoring',
+        W8: 'Deleted',
+        W9: 'Active',
+      };
+      return [
+        {
+          object: 'Workspace',
+          subjectKey: { workspaceId: input.transition.workspaceId },
+          endsIn: [targetState[input.transition.edgeId]],
+          expectedVersion: input.transition.expectedRegistryRevision,
+        },
+      ];
+    },
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: { readonly transition: z.infer<typeof WorkspaceLifecycleTransitionPayloadSchema> }
+      ) => input.transition.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (
+        tx,
+        input: { readonly transition: z.infer<typeof WorkspaceLifecycleTransitionPayloadSchema> }
+      ) => {
+        const row = readRegistryRow(tx, input.transition.workspaceId);
+        if (!row) {
+          throw refusal('recovery_required', 'workspace-transition-project', 'project');
+        }
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: { readonly transition: z.infer<typeof WorkspaceLifecycleTransitionPayloadSchema> }
+    ): void => {
+      const { transition } = input;
+      const row = readRegistryRow(ctx.tx, transition.workspaceId);
+      if (!row) {
+        throw refusal('not_found', 'workspace-transition-missing', 'execute');
+      }
+      if (row.revision !== transition.expectedRegistryRevision) {
+        throw refusal('revision_conflict', 'workspace-transition-rev', 'execute');
+      }
+      runLifecycleTransition(ctx.tx, {
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        edgeId: transition.edgeId,
+        subjectKey: { workspaceId: transition.workspaceId },
+        expectedVersion: transition.expectedRegistryRevision,
+        originalKey: transition.originalKey,
+        requestId: transition.requestId ?? null,
+        committedAt: ctx.now,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            ...(transition.deleteAfter !== undefined
+              ? { deleteAfter: transition.deleteAfter }
+              : {}),
+            updatedAt: ctx.now,
+          },
+        }),
+      });
+    },
+  },
+
+  privateWorkspace: {
+    kind: 'write',
+    op: 'workspace.private-workspace',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = ControlPrivateWorkspaceInputSchema.safeParse(
+        (payload as { input?: unknown } | null)?.input
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'private-workspace', 'validate');
+      }
+      return { caller, input: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (
+      ctx,
+      payload: { readonly caller: StorageCaller; readonly input: ControlPrivateWorkspaceInput }
+    ) => {
+      if (payload.caller.kind !== 'core') {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      if (!isCanonicalUserActiveInTx(ctx.tx, payload.input.userId)) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: { caller: payload.caller } };
+    },
+    effects: (
+      ctx,
+      payload: { readonly input: ControlPrivateWorkspaceInput }
+    ): readonly LifecycleEffect[] => {
+      const { input } = payload;
+      const workspaceId =
+        input.action === 'reserve'
+          ? resolvePersonalWorkspaceTargetInTx(ctx.tx, input.userId).workspaceId
+          : input.action === 'register-move'
+            ? input.inventory.workspaceId
+            : input.workspaceId;
+      const existing = readRegistryRow(ctx.tx, workspaceId);
+      if (
+        input.action === 'reserve' ||
+        input.action === 'register' ||
+        input.action === 'register-move'
+      ) {
+        if (!existing) {
+          return [{ object: 'Workspace', subjectKey: { workspaceId }, endsIn: ['Restoring'] }];
+        }
+        if (existing.lifecycle_state === 'active' || existing.lifecycle_state === 'restoring') {
+          return [
+            {
+              object: 'Workspace',
+              subjectKey: { workspaceId },
+              endsIn: [LIFECYCLE_STATE_FROM_COLUMN[existing.lifecycle_state]],
+              optional: true,
+            },
+          ];
+        }
+        return [];
+      }
+      if (!existing) return [];
+      if (existing.lifecycle_state === 'active') {
+        return [
+          {
+            object: 'Workspace',
+            subjectKey: { workspaceId },
+            endsIn: ['Active'],
+            optional: true,
+          },
+        ];
+      }
+      if (existing.lifecycle_state === 'restoring') {
+        return [
+          {
+            object: 'Workspace',
+            subjectKey: { workspaceId },
+            endsIn: ['Active'],
+            expectedVersion: existing.revision,
+          },
+        ];
+      }
+      return [];
+    },
+    validateOutput: (value: unknown) => ControlPrivateWorkspaceResultSchema.parse(value),
+    answer: {
+      requested: (ctx, payload: { readonly input: ControlPrivateWorkspaceInput }) => {
+        if (payload.input.action !== 'reserve') return null;
+        return resolvePersonalWorkspaceTargetInTx(ctx.tx, payload.input.userId).workspaceId;
+      },
+      key: (result: string | null) => result,
+      project: (tx, payload: { readonly input: ControlPrivateWorkspaceInput }) => {
+        if (payload.input.action !== 'reserve') return null;
+        return resolvePersonalWorkspaceTargetInTx(tx, payload.input.userId).workspaceId;
+      },
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, payload: { readonly input: ControlPrivateWorkspaceInput }): void => {
+      const { input } = payload;
+      if (input.action === 'reserve') {
+        const { workspaceId } = resolvePersonalWorkspaceTargetInTx(ctx.tx, input.userId);
+        const existing = readRegistryRow(ctx.tx, workspaceId);
+        if (existing) {
+          if (existing.owner_user_id !== input.userId || existing.status !== 'active') {
+            throw refusal('conflict', 'personal-workspace-owner', 'execute');
+          }
+          return;
+        }
+        runObjectFactWrite(ctx.tx, {
+          kind: 'create',
+          object: 'Workspace',
+          ownerModule: 'Workspace',
+          subjectKey: { workspaceId },
+          initialState: 'Restoring',
+          originalKey: `workspace-create:personal:${input.userId}:${workspaceId}`,
+          committedAt: ctx.now,
+          decide: () => ({
+            authorized: true,
+            data: { ownerUserId: input.userId, createdAt: ctx.now },
+          }),
+        });
+        return;
+      }
+      if (input.action === 'register' || input.action === 'register-move') {
+        const workspaceId =
+          input.action === 'register-move' ? input.inventory.workspaceId : input.workspaceId;
+        const createdAt = input.action === 'register' ? input.at : ctx.now;
+        const existing = readRegistryRow(ctx.tx, workspaceId);
+        if (existing) {
+          if (existing.owner_user_id !== input.userId || existing.status !== 'active') {
+            throw refusal('conflict', 'workspace-register-owner', 'execute');
+          }
+          return;
+        }
+        runObjectFactWrite(ctx.tx, {
+          kind: 'create',
+          object: 'Workspace',
+          ownerModule: 'Workspace',
+          subjectKey: { workspaceId },
+          initialState: 'Restoring',
+          originalKey: `workspace-register:${input.action}:${workspaceId}`,
+          committedAt: createdAt,
+          decide: () => ({
+            authorized: true,
+            data: { ownerUserId: input.userId, createdAt },
+          }),
+        });
+        return;
+      }
+      const existing = readRegistryRow(ctx.tx, input.workspaceId);
+      if (!existing || existing.owner_user_id !== input.userId) {
+        throw refusal('conflict', 'private-workspace-activate-owner', 'execute');
+      }
+      if (existing.lifecycle_state === 'restoring') {
+        runLifecycleTransition(ctx.tx, {
+          object: 'Workspace',
+          ownerModule: 'Workspace',
+          edgeId: 'W1',
+          subjectKey: { workspaceId: input.workspaceId },
+          expectedVersion: existing.revision,
+          originalKey: `workspace-w1:${input.workspaceId}:gen1:rev${existing.revision}`,
+          committedAt: input.at,
+          decide: () => ({
+            authorized: true,
+            patch: { activeDbGeneration: 1, updatedAt: input.at },
+          }),
+        });
+      } else if (existing.lifecycle_state !== 'active' || existing.active_db_generation === null) {
+        throw refusal(
+          'workspace_lifecycle_conflict',
+          'private-workspace-activate-state',
+          'execute'
+        );
+      }
+      if (input.action === 'bind') {
+        ctx.tx.run(
+          'UPDATE users SET personal_workspace_id = ? WHERE id = ?',
+          input.workspaceId,
+          input.userId
+        );
+      }
+    },
+  },
+
+  sharingServerAudit: {
+    kind: 'write',
+    op: 'workspace.sharing.server-audit',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = z
+        .strictObject({
+          workspaceId: WorkspaceIdSchema,
+          action: z.enum([
+            'workspace.invitation.create',
+            'workspace.invitation.accept',
+            'workspace.invitation.decline',
+            'workspace.invitation.revoke',
+            'workspace.invitation.redeem',
+            'workspace.member.remove',
+            'workspace.leave',
+            'workspace.access.recover.add-self-as-member',
+          ]),
+          actorUserId: UserIdSchema,
+          subjectUserId: UserIdSchema.optional(),
+          requestId: RequestIdSchema,
+          resource: z.string().min(1),
+          resourceRevision: z.number().int().positive(),
+          summary: z.string().min(1),
+        })
+        .safeParse((payload as { audit?: unknown } | null)?.audit);
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'sharing-server-audit', 'validate');
+      }
+      return { caller, audit: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    validateOutput: (value: unknown) => z.strictObject({ recorded: z.boolean() }).parse(value),
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: {
+        readonly audit: {
+          readonly workspaceId: string;
+          readonly action:
+            | 'workspace.invitation.create'
+            | 'workspace.invitation.accept'
+            | 'workspace.invitation.decline'
+            | 'workspace.invitation.revoke'
+            | 'workspace.invitation.redeem'
+            | 'workspace.member.remove'
+            | 'workspace.leave'
+            | 'workspace.access.recover.add-self-as-member';
+          readonly actorUserId: string;
+          readonly subjectUserId?: string;
+          readonly requestId: string;
+          readonly resource: string;
+          readonly resourceRevision: number;
+          readonly summary: string;
+        };
+      }
+    ): { readonly recorded: boolean } => {
+      const { audit } = input;
+      const existing = ctx.tx.get<{ readonly ok: number }>(
+        `SELECT 1 AS ok
+         FROM audit_events
+         WHERE action = ? AND request_id = ? AND workspace_id = ? AND resource = ? AND outcome = 'succeeded'
+         LIMIT 1`,
+        audit.action,
+        audit.requestId,
+        audit.workspaceId,
+        audit.resource
+      );
+      if (existing) {
+        return { recorded: false };
+      }
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId: audit.workspaceId,
+          action: audit.action,
+          category: 'command',
+          actor: { kind: 'user', id: audit.actorUserId },
+          ...(audit.subjectUserId && audit.subjectUserId !== audit.actorUserId
+            ? { subject: { kind: 'user', id: audit.subjectUserId } as ActorRef }
+            : {}),
+          requestId: audit.requestId,
+          outcome: 'succeeded',
+          resource: audit.resource,
+          resourceRevision: audit.resourceRevision,
+          severity: 'info',
+          summary: audit.summary,
+        })
+      );
+      return { recorded: true };
+    },
+  },
+});
+
+/** Off-Main Workspace-owned personal & initial Workspace provisioning helper (RG-A2). */
+export async function publishPrivateWorkspace(
+  dataRoot: string,
+  input: ControlPrivateWorkspaceInput
+): Promise<string | null> {
+  const outcome = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.privateWorkspace,
+    { caller: CORE_CALLER, input: ControlPrivateWorkspaceInputSchema.parse(input) }
+  );
+  return outcome.value;
+}
+
+/** Off-Main Core Workspace registry read helper. */
+export async function readCoreWorkspaceRegistryOffMain(
+  dataRoot: string,
+  query: CoreWorkspaceRegistryQuery,
+  caller: StorageCaller = CORE_CALLER
+): Promise<CoreWorkspaceRegistryReadResult> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.coreRegistryRead,
+    { caller, query }
+  );
+}
 
 /** Storage operation bundles that Workspace registers in the storage worker. */
 export const workspaceStorageBundles: readonly SealedStorageOperationBundle[] = [
   workspaceTargetOperations,
+  workspaceStorageOperations,
 ];

@@ -40,7 +40,6 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'apps/nanocore/src/runtime/workspace-filesystem-staging.test.ts',
   'apps/nanocore/src/scheduler-admission-contract.test.ts',
   'apps/nanocore/src/workspace-materials.test.ts',
-  'apps/nanocore/src/workspace-membership.test.ts',
   'apps/web/e2e/_lib/servers.spec.ts',
   'apps/web/e2e/generative-native.spec.ts',
   'packages/worker-shim/src/adapters/opencode.test.ts',

@@ -1,0 +1,454 @@
+import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import { type DeclarativeLifecycleBinding, requireNonEmptyId } from './lifecycle-binding.js';
+
+export type WorkspaceLifecycleState = 'Restoring' | 'Active' | 'Archiving' | 'Archived' | 'Deleted';
+export type StoredWorkspaceLifecycleColumn =
+  | 'restoring'
+  | 'active'
+  | 'archiving'
+  | 'archived'
+  | 'deleted';
+export type StoredWorkspaceStatusColumn = 'active' | 'deleting' | 'deleted' | 'retired';
+
+/** Canonical stored `workspace_registry` row loaded privately by the lifecycle runner. */
+export interface StoredWorkspaceRow {
+  readonly workspace_id: string;
+  readonly owner_user_id: string;
+  readonly status: StoredWorkspaceStatusColumn;
+  readonly lifecycle_state: StoredWorkspaceLifecycleColumn;
+  readonly active_db_generation: number | null;
+  readonly delete_after: 0 | 1;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface WorkspaceCreateData {
+  readonly ownerUserId: string;
+  readonly createdAt: string;
+}
+
+export interface WorkspaceTransitionPatch {
+  readonly activeDbGeneration?: number | undefined;
+  readonly deleteAfter?: boolean | undefined;
+  readonly updatedAt: string;
+}
+
+export interface WorkspaceFactPatch {
+  readonly ownerUserId?: string | undefined;
+  readonly updatedAt: string;
+}
+
+const SELECT_STORED_WORKSPACE_COLUMNS = `
+  workspace_id, owner_user_id, status, lifecycle_state,
+  active_db_generation, delete_after, revision, created_at, updated_at
+`;
+
+const STATE_FROM_COLUMN: Readonly<Record<StoredWorkspaceLifecycleColumn, WorkspaceLifecycleState>> =
+  Object.freeze({
+    restoring: 'Restoring',
+    active: 'Active',
+    archiving: 'Archiving',
+    archived: 'Archived',
+    deleted: 'Deleted',
+  });
+
+const COLUMN_FROM_STATE: Readonly<Record<WorkspaceLifecycleState, StoredWorkspaceLifecycleColumn>> =
+  Object.freeze({
+    Restoring: 'restoring',
+    Active: 'active',
+    Archiving: 'archiving',
+    Archived: 'archived',
+    Deleted: 'deleted',
+  });
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function deriveStatusColumn(
+  state: WorkspaceLifecycleState,
+  deleteAfter: 0 | 1
+): StoredWorkspaceStatusColumn {
+  if (state === 'Deleted') return 'deleted';
+  if ((state === 'Archiving' || state === 'Archived') && deleteAfter === 1) return 'deleting';
+  return 'active';
+}
+
+function decodeWorkspaceStateStrict(
+  row: StoredWorkspaceRow,
+  edgeId?: LifecycleEdgeId
+): WorkspaceLifecycleState {
+  const mapped = STATE_FROM_COLUMN[row.lifecycle_state];
+  if (!mapped) {
+    throw new LifecycleGateError(
+      'Workspace',
+      'Workspace',
+      'state_mismatch',
+      `Workspace row has invalid lifecycle_state "${String(row.lifecycle_state)}".`,
+      edgeId
+    );
+  }
+  if (!isPositiveSafeInt(row.revision)) {
+    throw new LifecycleGateError(
+      'Workspace',
+      'Workspace',
+      'state_mismatch',
+      'Workspace row has invalid revision.',
+      edgeId
+    );
+  }
+  if (row.delete_after !== 0 && row.delete_after !== 1) {
+    throw new LifecycleGateError(
+      'Workspace',
+      'Workspace',
+      'state_mismatch',
+      'Workspace row has invalid delete_after flag.',
+      edgeId
+    );
+  }
+  if (mapped === 'Active') {
+    if (!isPositiveSafeInt(row.active_db_generation) || row.delete_after !== 0) {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        'Active Workspace row must hold a positive generation and delete_after=0.',
+        edgeId
+      );
+    }
+    if (row.status !== 'active' && row.status !== 'retired') {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        'Active Workspace row has contradictory status.',
+        edgeId
+      );
+    }
+  } else if (mapped === 'Archiving' || mapped === 'Archived') {
+    if (!isPositiveSafeInt(row.active_db_generation)) {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        `${mapped} Workspace row must hold a positive generation.`,
+        edgeId
+      );
+    }
+  } else if (mapped === 'Deleted' && row.status !== 'deleted') {
+    throw new LifecycleGateError(
+      'Workspace',
+      'Workspace',
+      'state_mismatch',
+      'Deleted Workspace row must hold status=deleted.',
+      edgeId
+    );
+  }
+  return mapped;
+}
+
+export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
+  object: 'Workspace',
+  table: 'workspace_registry',
+  scopes: ['core'],
+  initialStates: ['Restoring'],
+  mode: 'in-place',
+  versionKind: 'revision',
+  subjectIdOf: (key) =>
+    requireNonEmptyId(key?.workspaceId, 'Workspace', 'Workspace', 'workspaceId'),
+  hasPriorRecord: (readTx, key) =>
+    readTx.get(
+      'SELECT 1 FROM workspace_registry WHERE workspace_id = ? LIMIT 1',
+      key.workspaceId
+    ) !== undefined,
+  loadCurrent: (readTx, key, edgeId) => {
+    const row = readTx.get<StoredWorkspaceRow>(
+      `SELECT ${SELECT_STORED_WORKSPACE_COLUMNS} FROM workspace_registry WHERE workspace_id = ?`,
+      key.workspaceId
+    );
+    if (!row) return null;
+    decodeWorkspaceStateStrict(row, edgeId);
+    return row;
+  },
+  decodeState: (row, edgeId) => decodeWorkspaceStateStrict(row, edgeId),
+  decodeVersion: (row) => {
+    decodeWorkspaceStateStrict(row);
+    return row.revision;
+  },
+  buildCreateStatement: (_readTx, key, initialState, data) => {
+    if (initialState !== 'Restoring') {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        `Workspace can only be created in Restoring state, not ${initialState}.`
+      );
+    }
+    const ownerUserId = requireNonEmptyId(
+      data?.ownerUserId,
+      'Workspace',
+      'Workspace',
+      'ownerUserId'
+    );
+    const createdAt = requireNonEmptyId(data?.createdAt, 'Workspace', 'Workspace', 'createdAt');
+    return {
+      permits: [{ table: 'workspace_registry', action: 'INSERT' }],
+      sql: `INSERT OR ABORT INTO workspace_registry (
+              workspace_id, owner_user_id, status, lifecycle_state,
+              active_db_generation, delete_after, revision, created_at, updated_at
+            ) VALUES (?, ?, 'active', 'restoring', NULL, 0, 1, ?, ?)`,
+      params: [key.workspaceId, ownerUserId, createdAt, createdAt],
+    };
+  },
+  verifyCreated: (readTx, key, initialState, data) => {
+    const row = WORKSPACE_BINDING.loadCurrent(readTx, key);
+    if (
+      !row ||
+      decodeWorkspaceStateStrict(row) !== initialState ||
+      row.owner_user_id !== data.ownerUserId ||
+      row.status !== 'active' ||
+      row.lifecycle_state !== 'restoring' ||
+      row.active_db_generation !== null ||
+      row.delete_after !== 0 ||
+      row.revision !== 1
+    ) {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        'Created Workspace row failed post-insert verification.'
+      );
+    }
+    return row;
+  },
+  buildTransitionStatement: (_readTx, key, current, currentState, nextState, patch, edgeId) => {
+    if (currentState === 'Deleted') {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'terminal_state_immutable',
+        'Deleted Workspace is terminal and immutable.',
+        edgeId
+      );
+    }
+    const targetState = nextState as WorkspaceLifecycleState;
+    const nextColumn = COLUMN_FROM_STATE[targetState];
+    if (!nextColumn) {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        `Unknown Workspace target state "${nextState}".`,
+        edgeId
+      );
+    }
+    const updatedAt = requireNonEmptyId(
+      patch?.updatedAt,
+      'Workspace',
+      'Workspace',
+      'updatedAt',
+      edgeId
+    );
+
+    let nextGeneration: number | null = current.active_db_generation;
+    let nextDeleteAfter: 0 | 1 = current.delete_after;
+
+    switch (edgeId) {
+      case 'W1': {
+        if (!isPositiveSafeInt(patch.activeDbGeneration)) {
+          throw new LifecycleGateError(
+            'Workspace',
+            'Workspace',
+            'state_mismatch',
+            'W1 requires a positive activeDbGeneration.',
+            edgeId
+          );
+        }
+        if (
+          current.active_db_generation !== null &&
+          patch.activeDbGeneration <= current.active_db_generation
+        ) {
+          throw new LifecycleGateError(
+            'Workspace',
+            'Workspace',
+            'generation_conflict',
+            'W1 generation must advance strictly beyond the predecessor generation.',
+            edgeId
+          );
+        }
+        nextGeneration = patch.activeDbGeneration;
+        nextDeleteAfter = 0;
+        break;
+      }
+      case 'W2': {
+        if (!isPositiveSafeInt(current.active_db_generation)) {
+          throw new LifecycleGateError(
+            'Workspace',
+            'Workspace',
+            'state_mismatch',
+            'W2 requires an existing Archived predecessor generation.',
+            edgeId
+          );
+        }
+        nextGeneration = current.active_db_generation;
+        nextDeleteAfter = current.delete_after;
+        break;
+      }
+      case 'W3': {
+        if (current.active_db_generation !== null) {
+          throw new LifecycleGateError(
+            'Workspace',
+            'Workspace',
+            'state_mismatch',
+            'W3 applies only when no predecessor generation exists.',
+            edgeId
+          );
+        }
+        nextGeneration = null;
+        nextDeleteAfter = 0;
+        break;
+      }
+      case 'W4': {
+        nextGeneration = current.active_db_generation;
+        nextDeleteAfter = patch.deleteAfter ? 1 : 0;
+        break;
+      }
+      case 'W5': {
+        nextGeneration = current.active_db_generation;
+        nextDeleteAfter = current.delete_after;
+        break;
+      }
+      case 'W6': {
+        if (current.delete_after !== 0) {
+          throw new LifecycleGateError(
+            'Workspace',
+            'Workspace',
+            'state_mismatch',
+            'W6 refuses to unarchive a Workspace marked for deletion.',
+            edgeId
+          );
+        }
+        nextGeneration = current.active_db_generation;
+        nextDeleteAfter = 0;
+        break;
+      }
+      case 'W7': {
+        nextGeneration = current.active_db_generation;
+        nextDeleteAfter = 0;
+        break;
+      }
+      case 'W8': {
+        nextGeneration = null;
+        nextDeleteAfter = 0;
+        break;
+      }
+      case 'W9': {
+        nextGeneration = current.active_db_generation;
+        nextDeleteAfter = 0;
+        break;
+      }
+      default:
+        throw new LifecycleGateError(
+          'Workspace',
+          'Workspace',
+          'state_mismatch',
+          `Unsupported Workspace lifecycle edge ${edgeId}.`,
+          edgeId
+        );
+    }
+
+    const nextStatus = deriveStatusColumn(targetState, nextDeleteAfter);
+    return {
+      permits: [{ table: 'workspace_registry', action: 'UPDATE' }],
+      sql: `UPDATE OR ABORT workspace_registry
+            SET status = ?,
+                lifecycle_state = ?,
+                active_db_generation = ?,
+                delete_after = ?,
+                revision = revision + 1,
+                updated_at = ?
+            WHERE workspace_id = ?
+              AND lifecycle_state = ?
+              AND revision = ?`,
+      params: [
+        nextStatus,
+        nextColumn,
+        nextGeneration,
+        nextDeleteAfter,
+        updatedAt,
+        key.workspaceId,
+        current.lifecycle_state,
+        current.revision,
+      ],
+    };
+  },
+  verifyAfterTransition: (readTx, key, before, nextState, _patch, edgeId) => {
+    const after = WORKSPACE_BINDING.loadCurrent(readTx, key, edgeId);
+    const targetState = nextState as WorkspaceLifecycleState;
+    if (
+      !after ||
+      decodeWorkspaceStateStrict(after, edgeId) !== targetState ||
+      after.revision !== before.revision + 1 ||
+      after.owner_user_id !== before.owner_user_id ||
+      after.status !== deriveStatusColumn(targetState, after.delete_after)
+    ) {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        'Workspace post-transition verification failed.',
+        edgeId
+      );
+    }
+    return after;
+  },
+  buildFactStatement: (_readTx, key, current, currentState, patch) => {
+    if (currentState === 'Deleted') {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'terminal_state_immutable',
+        'Deleted Workspace is terminal and cannot accept fact updates.'
+      );
+    }
+    const nextOwner =
+      patch.ownerUserId !== undefined
+        ? requireNonEmptyId(patch.ownerUserId, 'Workspace', 'Workspace', 'ownerUserId')
+        : current.owner_user_id;
+    const updatedAt = requireNonEmptyId(patch?.updatedAt, 'Workspace', 'Workspace', 'updatedAt');
+    return {
+      permits: [{ table: 'workspace_registry', action: 'UPDATE' }],
+      sql: `UPDATE OR ABORT workspace_registry
+            SET owner_user_id = ?,
+                revision = revision + 1,
+                updated_at = ?
+            WHERE workspace_id = ?
+              AND lifecycle_state = ?
+              AND revision = ?`,
+      params: [nextOwner, updatedAt, key.workspaceId, current.lifecycle_state, current.revision],
+    };
+  },
+  verifyAfterFact: (readTx, key, before, currentState, patch) => {
+    const after = WORKSPACE_BINDING.loadCurrent(readTx, key);
+    const expectedOwner = patch.ownerUserId ?? before.owner_user_id;
+    if (
+      !after ||
+      decodeWorkspaceStateStrict(after) !== currentState ||
+      after.revision !== before.revision + 1 ||
+      after.owner_user_id !== expectedOwner ||
+      after.lifecycle_state !== before.lifecycle_state ||
+      after.status !== before.status ||
+      after.active_db_generation !== before.active_db_generation ||
+      after.delete_after !== before.delete_after
+    ) {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        'Workspace post-fact verification failed.'
+      );
+    }
+    return after;
+  },
+};

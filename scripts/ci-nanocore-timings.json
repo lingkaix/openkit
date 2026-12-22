@@ -204,7 +204,6 @@
     "src/storage/workspace-backup-bundle.test.ts": 519,
     "src/storage/workspace-binary-review.test.ts": 757,
     "src/storage/workspace-capture-protection.test.ts": 381,
-    "src/storage/workspace-membership-owner.test.ts": 17153,
     "src/storage/workspace-sharing-codecs.test.ts": 12,
     "src/telemetry-local-exporter.test.ts": 435,
     "src/telemetry.test.ts": 235,
@@ -221,7 +220,6 @@
     "src/vault/vault-key-file.test.ts": 9,
     "src/vault/vault-store-directory.test.ts": 6,
     "src/vault/vault-unlock-state.test.ts": 26,
-    "src/workspace-materials.test.ts": 101,
-    "src/workspace-membership.test.ts": 8346
+    "src/workspace-materials.test.ts": 101
   }
 }

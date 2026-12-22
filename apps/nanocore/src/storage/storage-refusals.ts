@@ -66,6 +66,18 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'The invited user is unavailable.',
   },
+  revision_conflict: {
+    status: 409,
+    message: 'Workspace revision conflict.',
+  },
+  workspace_deletion_in_progress: {
+    status: 409,
+    message: 'Another deletion request owns this Workspace.',
+  },
+  quick_chat_not_shareable: {
+    status: 409,
+    message: 'Personal Workspaces cannot be shared.',
+  },
 
   // Files
   source_digest_mismatch: {

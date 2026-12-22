@@ -41,6 +41,12 @@ import type {
   HostTransitionPatch,
   StoredHostRow,
 } from './lifecycle-bindings-hosts.js';
+import type {
+  StoredWorkspaceRow,
+  WorkspaceCreateData,
+  WorkspaceFactPatch,
+  WorkspaceTransitionPatch,
+} from './lifecycle-bindings-workspace.js';
 
 /** Stateful lifecycle objects with a storage binding. A new binding adds its object to each map below. */
 export type BoundLifecycleObject = keyof LifecycleStoredRowMap;
@@ -54,6 +60,7 @@ export interface LifecycleStoredRowMap {
   readonly Volume: StoredVolumeRow;
   readonly Sandbox: StoredSandboxRow;
   readonly SandboxParticipant: StoredSandboxParticipantRow;
+  readonly Workspace: StoredWorkspaceRow;
 }
 
 export interface LifecycleSubjectKeyMap {
@@ -64,6 +71,7 @@ export interface LifecycleSubjectKeyMap {
   readonly Volume: { readonly storageRef: string };
   readonly Sandbox: { readonly sandboxRuntimeId: string };
   readonly SandboxParticipant: SandboxParticipantSubjectKey;
+  readonly Workspace: { readonly workspaceId: string };
 }
 
 export interface LifecycleExpectedVersionMap {
@@ -74,6 +82,7 @@ export interface LifecycleExpectedVersionMap {
   readonly Volume: number;
   readonly Sandbox: number;
   readonly SandboxParticipant: number;
+  readonly Workspace: number;
 }
 
 export interface LifecycleCreateDataMap {
@@ -84,6 +93,7 @@ export interface LifecycleCreateDataMap {
   readonly Volume: VolumeCreateData;
   readonly Sandbox: SandboxCreateData;
   readonly SandboxParticipant: SandboxParticipantCreateData;
+  readonly Workspace: WorkspaceCreateData;
 }
 
 export interface LifecycleTransitionPatchMap {
@@ -94,6 +104,7 @@ export interface LifecycleTransitionPatchMap {
   readonly Volume: VolumeTransitionPatch;
   readonly Sandbox: SandboxTransitionPatch;
   readonly SandboxParticipant: SandboxParticipantTransitionPatch;
+  readonly Workspace: WorkspaceTransitionPatch;
 }
 
 export interface LifecycleFactPatchMap {
@@ -104,6 +115,7 @@ export interface LifecycleFactPatchMap {
   readonly Volume: VolumeFactPatch;
   readonly Sandbox: SandboxFactPatch;
   readonly SandboxParticipant: SandboxParticipantFactPatch;
+  readonly Workspace: WorkspaceFactPatch;
 }
 
 export function requireNonEmptyId(

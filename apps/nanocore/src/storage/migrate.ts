@@ -1,12 +1,22 @@
-import { existsSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { BootConfigError } from '../config/mode.js';
+import type { StorageReadTx, StorageWriteTx } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
@@ -662,6 +672,143 @@ function isMissingNativeSqlError(message: string): boolean {
     message.includes("Can't find meta/_journal.json file") ||
     /^No file .+ found in .+ folder$/.test(message)
   );
+}
+
+function syncPathFs(path: string): void {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function createStagingReadTx(sqlite: Database.Database): StorageReadTx {
+  return {
+    get: <TRow = unknown>(sql: string, ...params: unknown[]) =>
+      sqlite.prepare(sql).get(...params) as TRow | undefined,
+    all: <TRow = unknown>(sql: string, ...params: unknown[]) =>
+      sqlite.prepare(sql).all(...params) as TRow[],
+  };
+}
+
+function createStagingWriteTx(sqlite: Database.Database): StorageWriteTx {
+  const read = createStagingReadTx(sqlite);
+  return {
+    ...read,
+    run: (sql: string, ...params: unknown[]) => {
+      const info = sqlite.prepare(sql).run(...params);
+      return { changes: info.changes, lastInsertRowid: info.lastInsertRowid };
+    },
+  };
+}
+
+/**
+ * Atomically creates, migrates, and seeds one unpublished Workspace database generation off-Main.
+ *
+ * The caller resolves and creates the canonical parent directory first (`ensureWorkspaceLayout` +
+ * `workspaceGenerationPath`). The final generation file appears under its canonical name only
+ * after schema migration, owner seeding, `wal_checkpoint(TRUNCATE)`, and fsync complete. If the
+ * file already exists from a prior interrupted attempt before `W1`, it is verified read-only
+ * instead of overwritten.
+ */
+export function stageNewWorkspaceGeneration(
+  targetPath: string,
+  seed: (tx: StorageWriteTx) => void,
+  verifyExisting: (tx: StorageReadTx) => void
+): { readonly dbPath: string; readonly reused: boolean } {
+  if (!targetPath) {
+    throw new Error('Workspace generation target path is required.');
+  }
+
+  if (existsSync(targetPath)) {
+    if (statSync(targetPath).size === 0) {
+      throw new Error('Existing staged Workspace database generation is empty.');
+    }
+    const existing = new Database(targetPath, { fileMustExist: true, readonly: true });
+    try {
+      const check = existing.pragma('quick_check', { simple: true });
+      if (check !== 'ok') {
+        throw new Error('Existing staged Workspace database generation failed integrity check.');
+      }
+      assertSupportedNativeLedger(existing, 'workspace');
+      verifyExisting(createStagingReadTx(existing));
+    } finally {
+      existing.close();
+    }
+    return { dbPath: targetPath, reused: true };
+  }
+
+  const unfinished = `${targetPath}.creating`;
+  for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`]) {
+    rmSync(file, { force: true });
+  }
+  const sqlite = new Database(unfinished);
+  try {
+    configureOwnedSqlite(sqlite);
+    applyNativeScopeMigrations(sqlite, 'workspace');
+    sqlite
+      .transaction(() => {
+        seed(createStagingWriteTx(sqlite));
+      })
+      .immediate();
+    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+  } catch (error) {
+    try {
+      sqlite.close();
+    } catch {
+      // Preserve original creation error.
+    }
+    for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`]) {
+      rmSync(file, { force: true });
+    }
+    throw error;
+  }
+  sqlite.close();
+  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`]) {
+    rmSync(sidecar, { force: true });
+  }
+  syncPathFs(unfinished);
+  renameSync(unfinished, targetPath);
+  syncPathFs(dirname(targetPath));
+  return { dbPath: targetPath, reused: false };
+}
+
+/** Verifies an unpublished staged Workspace generation read-only without creating any file. */
+export function verifyExistingWorkspaceGeneration(
+  targetPath: string,
+  verifyExisting: (tx: StorageReadTx) => void
+): boolean {
+  if (!targetPath || !existsSync(targetPath)) return false;
+  try {
+    if (statSync(targetPath).size === 0) return false;
+    const existing = new Database(targetPath, { fileMustExist: true, readonly: true });
+    try {
+      const check = existing.pragma('quick_check', { simple: true });
+      if (check !== 'ok') return false;
+      assertSupportedNativeLedger(existing, 'workspace');
+      verifyExisting(createStagingReadTx(existing));
+      return true;
+    } finally {
+      existing.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Idempotently unlinks an unpublished staged Workspace generation after W3/W2 abort. */
+export function removeUnpublishedWorkspaceGeneration(targetPath: string): void {
+  for (const file of [
+    targetPath,
+    `${targetPath}-wal`,
+    `${targetPath}-shm`,
+    `${targetPath}.creating`,
+    `${targetPath}.creating-wal`,
+    `${targetPath}.creating-shm`,
+  ]) {
+    rmSync(file, { force: true });
+  }
 }
 
 /** Extracts only a bounded SQLite code, never native SQL, parameters or error text. */

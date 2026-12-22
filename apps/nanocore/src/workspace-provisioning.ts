@@ -1,0 +1,700 @@
+import { resolve } from 'node:path';
+import {
+  InvitationIdSchema,
+  LifecycleGateError,
+  type WorkspaceKindSchema,
+  WorkspaceRecordSchema,
+} from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { WorkspaceAccessRecoveryState, WorkspaceMember } from '@openkit/protocol/retained';
+import { z } from 'zod';
+import {
+  invalidateWorkspaceMembershipSnapshot,
+  type WorkspaceMemberRowData,
+} from './auth/identity-port.js';
+import { StoreRecordNotFoundError } from './lib/store-errors.js';
+import {
+  IdempotencyKeyConflictError,
+  OperationError,
+  WORKSPACE_ACCESS_DENIED,
+} from './operation-error.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
+import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
+import { APPROVED_STORAGE_REFUSALS } from './storage/storage-refusals.js';
+import { WorkspaceOwnerMembershipRemovedError } from './storage/workspace-owner-records.js';
+import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
+import {
+  type CoreWorkspaceRegistryRecord,
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from './storage-operations/workspace.js';
+
+const DEFAULT_PERSONAL_WORKSPACE_NAME = 'Personal';
+
+/**
+ * Derives a deterministic `InvitationIdSchema`-valid `inv_` identifier for one invitation request.
+ *
+ * Ensures exact `workspace.invitation-create` replays bind the identical `responseId` on the
+ * `idempotency_requests` receipt while keeping distinct requests collision-free.
+ */
+export function deriveWorkspaceInvitationId(
+  workspaceId: string,
+  inviterUserId: string,
+  requestId: string
+): string {
+  const digest = sha256CanonicalJson({
+    kind: 'workspace-invitation-id/v1',
+    workspaceId,
+    inviterUserId,
+    requestId,
+  });
+  const bytes = Buffer.from(digest.slice(0, 32), 'hex');
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return InvitationIdSchema.parse(
+    `inv_${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  );
+}
+
+/** Maps worker-side refusal codes to public App API codes where the public schema shortens the prefix. */
+const PUBLIC_WORKSPACE_ERROR_CODE: Readonly<Record<string, string>> = Object.freeze({
+  workspace_owner_transfer_required: 'owner_transfer_required',
+  workspace_invitation_not_pending: 'invitation_not_pending',
+  workspace_invitee_unavailable: 'invitee_unavailable',
+});
+
+/** Translates storage worker refusals and lifecycle conflicts cleanly to typed `OperationError`. */
+export function throwWorkspaceError(error: unknown): never {
+  if (error instanceof OperationError) {
+    const mapped = PUBLIC_WORKSPACE_ERROR_CODE[error.code];
+    if (mapped) {
+      throw new OperationError(mapped, error.message, error.status, { cause: error });
+    }
+    throw error;
+  }
+  if (error instanceof IdempotencyKeyConflictError) {
+    throw new OperationError(error.code, error.message, error.status, { cause: error });
+  }
+  if (error instanceof ControlStoreWorkerError && error.domain) {
+    const domain = error.domain as {
+      readonly code: string;
+      readonly message?: unknown;
+      readonly status?: unknown;
+    };
+    const approved =
+      domain.code in APPROVED_STORAGE_REFUSALS
+        ? APPROVED_STORAGE_REFUSALS[domain.code as keyof typeof APPROVED_STORAGE_REFUSALS]
+        : undefined;
+    const code = PUBLIC_WORKSPACE_ERROR_CODE[domain.code] ?? domain.code;
+    const message =
+      typeof domain.message === 'string' ? domain.message : (approved?.message ?? error.message);
+    const status = typeof domain.status === 'number' ? domain.status : (approved?.status ?? 409);
+    throw new OperationError(code, message, status, { cause: error });
+  }
+  if (error instanceof LifecycleGateError) {
+    const status =
+      error.code === 'authority_denied'
+        ? 403
+        : error.code === 'revision_conflict' ||
+            error.code === 'generation_conflict' ||
+            error.code === 'state_mismatch' ||
+            error.code === 'terminal_state_immutable'
+          ? 409
+          : 500;
+    const code =
+      error.code === 'revision_conflict'
+        ? 'revision_conflict'
+        : error.code === 'authority_denied'
+          ? WORKSPACE_ACCESS_DENIED.code
+          : 'workspace_lifecycle_conflict';
+    throw new OperationError(code, error.message, status, { cause: error });
+  }
+  if (error instanceof z.ZodError) {
+    throw new OperationError('invalid_request', 'The retained record could not be read.', 400, {
+      cause: error,
+    });
+  }
+  if (error instanceof StoreRecordNotFoundError) {
+    throw new OperationError('not_found', error.message, 404, { cause: error });
+  }
+  throw error;
+}
+
+const workspaceMembershipGates = new Map<string, Promise<void>>();
+
+/**
+ * Serializes cross-DB Workspace ownership & membership mutations per `(dataRoot, workspaceId)`.
+ *
+ * Prevents a concurrent `workspace.ownership-transfer` (Core DB) and `workspace.member-remove`
+ * (Workspace DB) from both succeeding and leaving an inactive owner (A-IDN-22, A-FLT-58, A-STO-14).
+ */
+export async function withWorkspaceMembershipGate<T>(
+  dataRoot: string,
+  workspaceId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = `${resolve(dataRoot)}\0${workspaceId}`;
+  const previous = workspaceMembershipGates.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((done) => {
+    release = done;
+  });
+  const chained = previous.then(() => next);
+  workspaceMembershipGates.set(key, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workspaceMembershipGates.get(key) === chained) {
+      workspaceMembershipGates.delete(key);
+    }
+  }
+}
+
+const inflightPersonalWorkspaces = new Map<string, Promise<string>>();
+
+/** Reads one member's durable row off-Main from the currently selected Workspace generation. */
+export async function readWorkspaceMemberStatusOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  targetUserId: string,
+  caller: StorageCaller = CORE_CALLER,
+  signal?: AbortSignal
+): Promise<WorkspaceMemberRowData | null> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
+  const result = await getCoreStorageClient(dataRoot).read(
+    target,
+    workspaceStorageOperations.ops.memberStatusRead,
+    { workspaceId, targetUserId, caller },
+    { signal }
+  );
+  return result.member;
+}
+
+async function abortRestoringBestEffort(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number,
+  expectedRegistryRevision: number
+): Promise<void> {
+  try {
+    await getCoreStorageClient(dataRoot).write(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.lifecycleAbortCreate,
+      {
+        caller: CORE_CALLER,
+        abort: { dataRoot, workspaceId, generation, expectedRegistryRevision },
+      }
+    );
+  } catch {
+    // Preserve the primary failure; startup recovery settles any remaining Restoring row.
+  }
+}
+
+async function finishRestoringProvision(input: {
+  readonly dataRoot: string;
+  readonly record: CoreWorkspaceRegistryRecord;
+  readonly name: string;
+  readonly workspaceKind: z.infer<typeof WorkspaceKindSchema>;
+  readonly bindPersonalForUserId?: string | undefined;
+  readonly auditCreate?: { readonly actorUserId: string; readonly requestId: string } | undefined;
+}): Promise<CoreWorkspaceRegistryRecord> {
+  const generation = (input.record.activeDbGeneration ?? 0) + 1;
+  const client = getCoreStorageClient(input.dataRoot);
+  const core = coreTarget(input.dataRoot);
+  try {
+    await client.write(core, workspaceStorageOperations.ops.generationStage, {
+      caller: CORE_CALLER,
+      stage: {
+        dataRoot: input.dataRoot,
+        workspaceId: input.record.workspaceId,
+        ownerUserId: input.record.ownerUserId,
+        generation,
+        name: input.name,
+        workspaceKind: input.workspaceKind,
+      },
+    });
+    const activated = await client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+      caller: CORE_CALLER,
+      activate: {
+        dataRoot: input.dataRoot,
+        workspaceId: input.record.workspaceId,
+        generation,
+        expectedRegistryRevision: input.record.registryRevision,
+        ...(input.auditCreate ? { requestId: input.auditCreate.requestId } : {}),
+        ...(input.bindPersonalForUserId
+          ? { bindPersonalForUserId: input.bindPersonalForUserId }
+          : {}),
+        ...(input.auditCreate ? { auditCreate: input.auditCreate } : {}),
+      },
+    });
+    invalidateWorkspaceMembershipSnapshot(input.dataRoot, input.record.workspaceId);
+    return activated.value;
+  } catch (error) {
+    const reread = await readCoreWorkspaceRegistryOffMain(input.dataRoot, {
+      kind: 'registry',
+      workspaceId: input.record.workspaceId,
+    }).catch(() => null);
+    if (
+      reread?.kind === 'registry' &&
+      reread.record?.lifecycleState === 'active' &&
+      reread.record.ownerUserId === input.record.ownerUserId
+    ) {
+      return reread.record;
+    }
+    if (reread?.kind === 'registry' && reread.record?.lifecycleState === 'restoring') {
+      await abortRestoringBestEffort(
+        input.dataRoot,
+        input.record.workspaceId,
+        generation,
+        reread.record.registryRevision
+      );
+    }
+    throw error;
+  }
+}
+
+/**
+ * Ensures the active person's single personal Workspace exists, is Active through W1, and has
+ * active owner membership without ever reviving a removed owner (RG-A2, A-IDN-22, A-STO-57).
+ */
+export async function ensurePersonalWorkspace(
+  dataRoot: string,
+  userId: string,
+  options?: {
+    readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
+  }
+): Promise<string> {
+  const key = `${resolve(dataRoot)}\0${userId}`;
+  const existingInflight = inflightPersonalWorkspaces.get(key);
+  if (existingInflight) return existingInflight;
+
+  const task = (async (): Promise<string> => {
+    const client = getCoreStorageClient(dataRoot);
+    const reserved = await client.write(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.personalWorkspaceReserve,
+      { caller: CORE_CALLER, reserve: { userId } }
+    );
+    let record = reserved.value;
+    if (record.lifecycleState === 'restoring') {
+      record = await finishRestoringProvision({
+        dataRoot,
+        record,
+        name: DEFAULT_PERSONAL_WORKSPACE_NAME,
+        workspaceKind: 'personal',
+        bindPersonalForUserId: userId,
+      });
+      await options
+        ?.publishWorkspaceConfiguration?.(record.workspaceId, DEFAULT_PERSONAL_WORKSPACE_NAME)
+        .catch(() => undefined);
+    } else if (record.lifecycleState !== 'active') {
+      throw new OperationError(
+        'workspace_lifecycle_conflict',
+        'Personal Workspace state does not permit admission.',
+        409
+      );
+    }
+    const ownerMember = await readWorkspaceMemberStatusOffMain(
+      dataRoot,
+      record.workspaceId,
+      userId,
+      CORE_CALLER
+    );
+    if (ownerMember?.status === 'removed') {
+      throw new WorkspaceOwnerMembershipRemovedError();
+    }
+    if (ownerMember?.status !== 'active') {
+      throw new Error('Personal Workspace requires active owner membership.');
+    }
+    return record.workspaceId;
+  })();
+
+  inflightPersonalWorkspaces.set(key, task);
+  try {
+    return await task;
+  } finally {
+    if (inflightPersonalWorkspaces.get(key) === task) {
+      inflightPersonalWorkspaces.delete(key);
+    }
+  }
+}
+
+/**
+ * Creates or replays an ordinary actor-owned Workspace through the Restoring -> stage -> W1 flow.
+ */
+export async function createWorkspaceOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly ownerUserId: string;
+    readonly name: string;
+    readonly requestId: string;
+    readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
+  }
+): Promise<z.infer<typeof WorkspaceRecordSchema>> {
+  const client = getCoreStorageClient(dataRoot);
+  const reserved = await client.write(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.workspaceCreateReserve,
+    {
+      caller: input.caller,
+      create: {
+        ownerUserId: input.ownerUserId,
+        requestId: input.requestId,
+        name: input.name,
+      },
+    }
+  );
+  let record = reserved.value;
+  if (record.lifecycleState === 'deleted') {
+    throw new OperationError(
+      'workspace_lifecycle_conflict',
+      'Workspace creation was aborted and cannot be resumed under this requestId.',
+      409
+    );
+  }
+  if (record.lifecycleState === 'restoring') {
+    record = await finishRestoringProvision({
+      dataRoot,
+      record,
+      name: input.name,
+      workspaceKind: 'general',
+      auditCreate: { actorUserId: input.ownerUserId, requestId: input.requestId },
+    });
+    await input
+      .publishWorkspaceConfiguration?.(record.workspaceId, input.name)
+      .catch(() => undefined);
+  } else if (record.lifecycleState !== 'active') {
+    throw new OperationError(
+      'workspace_lifecycle_conflict',
+      'Workspace state does not permit creation replay.',
+      409
+    );
+  }
+  const target = await workspaceTarget(dataRoot, record.workspaceId, { access: 'read' });
+  const projection = await client.read(target, workspaceStorageOperations.ops.productProjection, {
+    dataRoot,
+    caller: input.caller,
+    projection: {
+      workspaceId: record.workspaceId,
+      mode: 'list',
+      lifecycleState: record.lifecycleState,
+    },
+  });
+  if (projection.kind !== 'ready') {
+    throw new StoreRecordNotFoundError(`Workspace not found: ${record.workspaceId}`);
+  }
+  return WorkspaceRecordSchema.parse({
+    ...projection.metadata,
+    counts: {
+      knowledgeEntryCount: 0,
+      threadCount: projection.totalThreadCount ?? 0,
+      artifactCount: projection.totalArtifactCount ?? 0,
+    },
+  });
+}
+
+/**
+ * Boot recovery for `Restoring` Workspaces left unfinished by a prior crash.
+ *
+ * Finishes `W1 -> Active` when a valid staged generation and `config/workspace.jsonc` are already
+ * durable on disk; otherwise transitions `W3 -> Deleted` (new Workspace) or `W2 -> Archived`
+ * (overwrite-restore) and removes unpublished staging files.
+ */
+export async function recoverRestoringWorkspaces(
+  dataRoot: string,
+  options?: {
+    readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
+  }
+): Promise<void> {
+  const listed = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'restoring-list' });
+  if (listed.kind !== 'restoring-list' || listed.records.length === 0) return;
+
+  const client = getCoreStorageClient(dataRoot);
+  const core = coreTarget(dataRoot);
+  for (const row of listed.records) {
+    const nextGeneration = (row.activeDbGeneration ?? 0) + 1;
+    if (row.activeDbGeneration !== null) {
+      await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+        caller: CORE_CALLER,
+        abort: {
+          dataRoot,
+          workspaceId: row.workspaceId,
+          generation: nextGeneration,
+          expectedRegistryRevision: row.registryRevision,
+        },
+      });
+      continue;
+    }
+    const verified = await client.write(core, workspaceStorageOperations.ops.generationStage, {
+      caller: CORE_CALLER,
+      stage: {
+        dataRoot,
+        workspaceId: row.workspaceId,
+        ownerUserId: row.ownerUserId,
+        generation: nextGeneration,
+        name: DEFAULT_PERSONAL_WORKSPACE_NAME,
+        workspaceKind: 'general',
+        verifyOnly: true,
+      },
+    });
+    if (verified.value.verified) {
+      await client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
+        caller: CORE_CALLER,
+        activate: {
+          dataRoot,
+          workspaceId: row.workspaceId,
+          generation: nextGeneration,
+          expectedRegistryRevision: row.registryRevision,
+          ...(verified.value.workspaceKind === 'personal'
+            ? { bindPersonalForUserId: row.ownerUserId }
+            : {}),
+        },
+      });
+      if (verified.value.name) {
+        await options
+          ?.publishWorkspaceConfiguration?.(row.workspaceId, verified.value.name)
+          .catch(() => undefined);
+      }
+      invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
+    } else {
+      await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+        caller: CORE_CALLER,
+        abort: {
+          dataRoot,
+          workspaceId: row.workspaceId,
+          generation: nextGeneration,
+          expectedRegistryRevision: row.registryRevision,
+        },
+      });
+    }
+  }
+}
+
+/** Transfers Workspace ownership off-Main under the per-Workspace membership gate. */
+export async function transferWorkspaceOwnershipOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly workspaceId: string;
+    readonly actorUserId: string;
+    readonly targetUserId: string;
+    readonly requestId: string;
+    readonly expectedRegistryRevision: number;
+  }
+): Promise<CoreWorkspaceRegistryRecord> {
+  return withWorkspaceMembershipGate(dataRoot, input.workspaceId, async () => {
+    const targetMember = await readWorkspaceMemberStatusOffMain(
+      dataRoot,
+      input.workspaceId,
+      input.targetUserId,
+      CORE_CALLER
+    );
+    if (targetMember?.status !== 'active') {
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    }
+    const outcome = await getCoreStorageClient(dataRoot).write(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.ownershipTransfer,
+      {
+        caller: input.caller,
+        transfer: {
+          workspaceId: input.workspaceId,
+          actorUserId: input.actorUserId,
+          targetUserId: input.targetUserId,
+          requestId: input.requestId,
+          expectedRegistryRevision: input.expectedRegistryRevision,
+        },
+      }
+    );
+    invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+    return outcome.value;
+  });
+}
+
+/** Removes or leaves a Workspace membership off-Main under the per-Workspace membership gate. */
+export async function removeWorkspaceMemberOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly mode: 'remove' | 'leave';
+    readonly workspaceId: string;
+    readonly actorUserId: string;
+    readonly memberUserId: string;
+    readonly requestId: string;
+    readonly expectedRevision: number;
+  }
+): Promise<WorkspaceMember> {
+  return withWorkspaceMembershipGate(dataRoot, input.workspaceId, async () => {
+    const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: input.workspaceId,
+    });
+    if (reg.kind !== 'registry' || !reg.record) {
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    }
+    const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+    const outcome = await getCoreStorageClient(dataRoot).write(
+      target,
+      workspaceStorageOperations.ops.memberRemove,
+      {
+        caller: input.caller,
+        remove: {
+          mode: input.mode,
+          workspaceId: input.workspaceId,
+          ownerUserId: reg.record.ownerUserId,
+          actorUserId: input.actorUserId,
+          memberUserId: input.memberUserId,
+          requestId: input.requestId,
+          expectedRevision: input.expectedRevision,
+        },
+      }
+    );
+    invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+    await settleWorkspaceSharingServerAuditOffMain(dataRoot, {
+      workspaceId: input.workspaceId,
+      action: input.mode === 'leave' ? 'workspace.leave' : 'workspace.member.remove',
+      actorUserId: input.actorUserId,
+      subjectUserId: outcome.value.userId,
+      requestId: input.requestId,
+      resource: `workspace-member:${input.workspaceId}:${outcome.value.userId}`,
+      resourceRevision: outcome.value.revision,
+      summary: input.mode === 'leave' ? 'Workspace member left.' : 'Workspace member removed.',
+    });
+    return outcome.value;
+  });
+}
+
+/** Records one idempotent server-audit mirror for a committed Workspace sharing mutation. */
+export async function settleWorkspaceSharingServerAuditOffMain(
+  dataRoot: string,
+  audit: {
+    readonly workspaceId: string;
+    readonly action:
+      | 'workspace.invitation.create'
+      | 'workspace.invitation.accept'
+      | 'workspace.invitation.decline'
+      | 'workspace.invitation.revoke'
+      | 'workspace.invitation.redeem'
+      | 'workspace.member.remove'
+      | 'workspace.leave'
+      | 'workspace.access.recover.add-self-as-member';
+    readonly actorUserId: string;
+    readonly subjectUserId?: string;
+    readonly requestId: string;
+    readonly resource: string;
+    readonly resourceRevision: number;
+    readonly summary: string;
+  }
+): Promise<void> {
+  await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.sharingServerAudit,
+    { caller: CORE_CALLER, audit }
+  );
+}
+
+/** Performs bounded administrator Workspace access recovery off-Main under the membership gate. */
+export async function recoverWorkspaceAccessOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly workspaceId: string;
+    readonly administratorUserId: string;
+    readonly action: 'add-self-as-member' | 'transfer-ownership-to-self';
+    readonly requestId: string;
+    readonly expectedRegistryRevision: number;
+  }
+): Promise<WorkspaceAccessRecoveryState> {
+  return withWorkspaceMembershipGate(dataRoot, input.workspaceId, async () => {
+    const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: input.workspaceId,
+    });
+    if (reg.kind !== 'registry' || !reg.record || reg.record.lifecycleState !== 'active') {
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    }
+    const personal = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'personal-workspace',
+      userId: reg.record.ownerUserId,
+    });
+    if (personal.kind === 'personal-workspace' && personal.workspaceId === input.workspaceId) {
+      throw new OperationError(
+        'quick_chat_not_shareable',
+        'Personal Workspaces cannot be shared.',
+        409
+      );
+    }
+    if (
+      input.action === 'add-self-as-member' &&
+      reg.record.registryRevision !== input.expectedRegistryRevision
+    ) {
+      throw new OperationError('revision_conflict', 'Workspace revision conflict.', 409);
+    }
+    const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+    const admitted = await getCoreStorageClient(dataRoot).write(
+      target,
+      workspaceStorageOperations.ops.memberAdmitRecovery,
+      {
+        caller: input.caller,
+        admit: {
+          workspaceId: input.workspaceId,
+          ownerUserId: reg.record.ownerUserId,
+          administratorUserId: input.administratorUserId,
+          requestId: input.requestId,
+        },
+      }
+    );
+    let currentRegistry = reg.record;
+    if (input.action === 'transfer-ownership-to-self') {
+      const transferred = await getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        workspaceStorageOperations.ops.accessRecoverOwner,
+        {
+          caller: input.caller,
+          transfer: {
+            workspaceId: input.workspaceId,
+            actorUserId: input.administratorUserId,
+            targetUserId: input.administratorUserId,
+            requestId: input.requestId,
+            expectedRegistryRevision: input.expectedRegistryRevision,
+          },
+        }
+      );
+      currentRegistry = transferred.value;
+    } else {
+      await settleWorkspaceSharingServerAuditOffMain(dataRoot, {
+        workspaceId: input.workspaceId,
+        action: 'workspace.access.recover.add-self-as-member',
+        actorUserId: input.administratorUserId,
+        requestId: input.requestId,
+        resource: `workspace:${input.workspaceId}`,
+        resourceRevision: currentRegistry.registryRevision,
+        summary: 'Workspace access recovered.',
+      });
+    }
+    invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+    return {
+      workspaceId: input.workspaceId,
+      ownerUserId: currentRegistry.ownerUserId,
+      administratorMembershipStatus: admitted.value.status,
+      registryRevision: currentRegistry.registryRevision,
+    };
+  });
+}

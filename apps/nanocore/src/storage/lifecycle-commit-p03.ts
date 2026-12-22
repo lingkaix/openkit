@@ -62,6 +62,7 @@ import {
   TURN_BINDING,
 } from './lifecycle-bindings-history.js';
 import { HOST_BINDING } from './lifecycle-bindings-hosts.js';
+import { WORKSPACE_BINDING } from './lifecycle-bindings-workspace.js';
 
 export { ControlStoreWorkerError, serverStoragePath, type WorkspaceDb };
 
@@ -433,6 +434,7 @@ const LIFECYCLE_OBJECT_BINDINGS: Readonly<{
   Volume: VOLUME_BINDING,
   Sandbox: SANDBOX_BINDING,
   SandboxParticipant: SANDBOX_PARTICIPANT_BINDING,
+  Workspace: WORKSPACE_BINDING,
 });
 
 /**

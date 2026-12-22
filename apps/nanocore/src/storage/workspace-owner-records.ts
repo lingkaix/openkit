@@ -1,11 +1,9 @@
 import { resolve } from 'node:path';
 import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
-import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import {
   resolveWorkspaceAuthoritySnapshot,
   type WorkspaceMembershipSnapshot,
 } from '../auth/identity-port.js';
-import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import { type CoreDb, openCoreReadDb, readWorkspaceLifecycle } from './db.js';
 
 /**
@@ -121,46 +119,4 @@ export function resolvePersonalWorkspaceIdInDb(
   return WorkspaceIdSchema.parse(
     row?.personal_workspace_id ?? deriveEntityId('ws', ['quick_chat', userId])
   );
-}
-
-/**
- * Records the initial workspace registry and adds owner membership without reviving removed access.
- * Write intent precedes current-fact reads so concurrent native writes use the bounded Core wait.
- * Membership removal must retain its row with `status = 'removed'`; deleting the row discards the tombstone.
- *
- * @param input Workspace owner membership input.
- * @throws WorkspaceOwnerMembershipRemovedError when the retained owner membership is removed.
- * @throws Error when the owner identity or active membership is contradictory.
- */
-export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMembershipInput): void {
-  const now = (input.now ?? new Date()).toISOString();
-  const apply = () => {
-    if (!isCanonicalUserActive(input.coreDb, input.ownerUserId)) {
-      throw new Error('Workspace owner requires an active canonical user.');
-    }
-
-    const existing = input.coreDb.sqlite
-      .prepare('SELECT owner_user_id, status FROM workspace_registry WHERE workspace_id = ?')
-      .get(input.workspaceId) as { owner_user_id: string; status: string } | undefined;
-
-    if (existing && existing.owner_user_id !== input.ownerUserId) {
-      throw new Error('Workspace is already owned by another user.');
-    }
-    if (existing && existing.status !== 'active')
-      throw new Error('Workspace owner requires an active registry.');
-
-    insertInitialWorkspaceRegistry(
-      input.coreDb,
-      input.workspaceId,
-      input.ownerUserId,
-      now,
-      input.publish ?? true
-    );
-  };
-
-  if (input.coreDb.sqlite.inTransaction) {
-    apply();
-  } else {
-    input.coreDb.sqlite.transaction(apply).immediate();
-  }
 }

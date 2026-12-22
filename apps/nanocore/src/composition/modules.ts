@@ -5,6 +5,7 @@ import { createHostsModule } from './hosts.js';
 import { createIdentityModule } from './identity.js';
 import { createPolicyModule } from './policy.js';
 import { createVaultModule } from './vault.js';
+import { createWorkspaceModule } from './workspace.js';
 
 /**
  * Creates the owner modules in dependency order.
@@ -15,6 +16,7 @@ import { createVaultModule } from './vault.js';
 export function createModules(services: CoreServices): readonly CoreModule[] {
   return [
     createIdentityModule(services),
+    createWorkspaceModule(services),
     createPolicyModule(services),
     createVaultModule(services),
     createHistoryModule(services),
