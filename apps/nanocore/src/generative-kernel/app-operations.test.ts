@@ -304,6 +304,41 @@ it('A-GEN-21: refuses a valid copy of a different app, a modified file and an ov
   expect((await operations['kernel.apps.get'](key, caller)).appRevision).toBe(2);
 }, 15000);
 
+it('A-GEN-21: refuses an oversized current app before publishing an undo copy and leaves it unchanged', async () => {
+  const { key, restore, target } = await twoRevisions();
+  const file = join(lightAppRoot(fixture.dataRoot, key.workspaceId, key.appId), 'data.sqlite');
+  const live = new Database(file, { fileMustExist: true });
+  try {
+    // Retain free pages: the backup must fit even when the live rows alone are small.
+    live.exec(
+      `CREATE TABLE padding(data BLOB); INSERT INTO padding VALUES (zeroblob(${MAX_RESTORE_BYTES})); DROP TABLE padding`
+    );
+    const before = live.prepare('SELECT * FROM app_metadata').get();
+    await expect(operations['kernel.snapshots.rollback'](restore, caller)).rejects.toMatchObject({
+      code: 'limit_exceeded',
+    });
+    expect(live.prepare('SELECT * FROM app_metadata').get()).toEqual(before);
+    expect(
+      live
+        .prepare('SELECT count(*) FROM audit_events WHERE request_id=?')
+        .pluck()
+        .get(restore.requestId)
+    ).toBe(0);
+    expect(
+      live
+        .prepare('SELECT count(*) FROM idempotency_requests WHERE request_id=?')
+        .pluck()
+        .get(restore.requestId)
+    ).toBe(0);
+    expect((await operations['kernel.snapshots.list'](key, caller)).snapshots).toHaveLength(1);
+    expect(
+      await operations['kernel.records.list']({ ...target, schemaRevision: 2 }, caller)
+    ).toMatchObject({ items: [{ data: { note: 'later' } }] });
+  } finally {
+    live.close();
+  }
+}, 15000);
+
 it('A-GEN-19: creation cannot replace an incomplete directory', async () => {
   const { workspaceId, dataRoot } = fixture;
   const root = lightAppRoot(dataRoot, workspaceId, allocateAppId(workspaceId, proposal.requestId));

@@ -71,6 +71,11 @@ async function copy(request: SnapshotRequest) {
   const path = snapshotStage(request);
   const source = openExistingAppDb(dataRoot, workspaceId, appId);
   try {
+    if (restore) {
+      const pages = Number(source.sqlite.pragma('page_count', { simple: true }));
+      const pageSize = Number(source.sqlite.pragma('page_size', { simple: true }));
+      if (pages * pageSize > MAX_RESTORE_BYTES) throw new TooLarge();
+    }
     await source.sqlite.backup(path, {
       progress: () => {
         if (Date.now() > request.deadline) throw new Error('Light App snapshot timed out.');
