@@ -1,4 +1,18 @@
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  fchmodSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -97,4 +111,63 @@ export function readInlineContentBody(
     throw new Error('Inline content body does not match its descriptor.');
   }
   return reference.body;
+}
+
+/** Stores the exact bytes of one body, inline when they fit and otherwise as one immutable file. */
+export function storeContentBody(root: string, owner: ContentOwner, body: string): ContentBody {
+  const bytes = Buffer.from(body, 'utf8');
+  if (bytes.length <= CONTENT_BODY_LIMITS.inlineBytes) return inlineContentBody(owner, body);
+  if (bytes.length > CONTENT_BODY_LIMITS.fileBytes || bytes.toString('utf8') !== body) {
+    throw new Error('Content body cannot be stored.');
+  }
+  const digest = sha256Hex(bytes);
+  publishImmutableFile(join(root, 'sha256'), digest, bytes);
+  return {
+    reference: ContentReferenceSchema.parse({
+      knowledgeBaseId: null,
+      contentDigest: `sha256:${digest}`,
+      locator: { ownerScope: owner, mount: 'backend-evidence', path: `sha256/${digest}` },
+      range: null,
+      availability: 'available',
+    }),
+    byteLength: bytes.length,
+    mediaType: 'application/json',
+  };
+}
+
+/**
+ * Makes one file durable under its digest before the row that names it commits.
+ *
+ * Runs in the storage worker inside the owning transaction. A rolled back transaction may leave an
+ * unreferenced file; it never removes a file that another record can name.
+ */
+function publishImmutableFile(directory: string, digest: string, bytes: Buffer): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (realpathSync(directory) !== resolve(directory)) {
+    throw new Error('Content directory is not canonical.');
+  }
+  const destination = join(directory, digest);
+  const temporary = join(directory, `.${digest}.${randomUUID()}.tmp`);
+  const file = openSync(temporary, 'wx', 0o600);
+  try {
+    writeFileSync(file, bytes);
+    fchmodSync(file, 0o444);
+    fsyncSync(file);
+    // Link never replaces: an existing file under this digest stays and must hold the same bytes.
+    linkSync(temporary, destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    if (!lstatSync(destination).isFile() || !readFileSync(destination).equals(bytes)) {
+      throw new Error('Existing content file does not match its digest.');
+    }
+  } finally {
+    closeSync(file);
+    unlinkSync(temporary);
+  }
+  const parent = openSync(directory, 'r');
+  try {
+    fsyncSync(parent);
+  } finally {
+    closeSync(parent);
+  }
 }

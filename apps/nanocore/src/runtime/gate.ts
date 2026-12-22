@@ -19,12 +19,8 @@ import {
   type StorageWriteTx,
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
-import {
-  runLifecycleTransition,
-  runObjectFactWrite,
-  type StoredGateRow,
-  type StoredTurnRow,
-} from '../storage/lifecycle-commit-p03.js';
+import type { StoredGateRow, StoredTurnRow } from '../storage/lifecycle-bindings-history.js';
+import { runLifecycleTransition, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 
 type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
