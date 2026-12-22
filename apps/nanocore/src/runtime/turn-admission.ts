@@ -88,9 +88,11 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   /**
    * Checks a request against the current authority, Agents, models and setup.
    *
+   * @param command A Task may leave the Agent to Core. A Turn names it or has a configured default.
    * @returns What the command stores with the Turn.
    */
   function checkWorkerTurn(
+    command: StartCommand,
     actor: Actor,
     workspaceId: string,
     request: WorkerTurnRequest
@@ -122,7 +124,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         ...(workspaceConfig ? { workspaceConfig } : {}),
         ...(userConfig ? { userConfig } : {}),
       });
-    /** Without a choice or a default, the first Agent by its id that can take the work now. */
+    /** The choice of the Workflow Coordinator: the first Agent by its id that can do the Task now. */
     const firstReady = () =>
       [...snapshot.agentManifests]
         .sort((left, right) => (left.id < right.id ? -1 : 1))
@@ -135,7 +137,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       {
         defaultAgentId:
           resolveDefaultAgentId(snapshot, workspaceId, actor.userId) ??
-          (request.agentId ? null : (firstReady() ?? null)),
+          (command === 'task.start' && !request.agentId ? (firstReady() ?? null) : null),
       },
       request.agentId ? { agentId: request.agentId } : {},
       snapshot.agentManifests
@@ -229,7 +231,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const earlier = await findTurn(history, startedTurnId(command, identity));
       const facts = earlier?.agentId
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
-        : checkWorkerTurn(actor, workspaceId, request);
+        : checkWorkerTurn(command, actor, workspaceId, request);
       const { turn, replayed } = await admitStartedTurn(history, command, {
         requestId,
         threadId,
