@@ -7,6 +7,7 @@ import {
   defineOwnerStorageOperations,
   type StorageReadContext,
 } from './core-write-operation-table.js';
+import { coreDbPath } from './fs-layout.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -59,6 +60,36 @@ const registry = createStorageOperationRegistry([
       op: 'probe.without',
       handler: ({ coreTx }: StorageReadContext) => (coreTx ? 'Core' : 'nothing'),
     },
+    grant: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.grant',
+      families: ['core'],
+      bindSubject: () => 'core',
+      readsOwnerOf: ({ workspaceId }) => ({ scope: 'workspace', workspaceId }),
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ tx, ownerTx }): unknown => {
+        const stored = ownerTx?.get<{ revision: number }>(
+          'SELECT revision FROM control_workspaces'
+        );
+        if (!stored) return 'no active Workspace';
+        tx.run('UPDATE users SET display_name = ?', String(stored.revision));
+        return stored.revision;
+      },
+    },
+    ownerChange: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.owner-change',
+      families: ['core'],
+      bindSubject: () => 'core',
+      readsOwnerOf: ({ workspaceId }) => ({ scope: 'workspace', workspaceId }),
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ ownerTx }) =>
+        ownerTx!.get('UPDATE control_workspaces SET revision = revision + 1 RETURNING 1'),
+    },
   }),
 ]);
 
@@ -75,9 +106,14 @@ afterEach(async () => {
   await fixture.close();
 });
 
-async function run(op: 'state' | 'change' | 'ignores' | 'without'): Promise<unknown> {
+async function run(
+  op: 'state' | 'change' | 'ignores' | 'without' | 'grant' | 'owner-change'
+): Promise<unknown> {
   const { dataRoot, workspaceId } = fixture;
-  const target = await workspaceTarget(dataRoot, workspaceId);
+  const target =
+    op === 'grant' || op === 'owner-change'
+      ? { dbKey: 'core', dbPath: coreDbPath(dataRoot), scope: 'core' }
+      : await workspaceTarget(dataRoot, workspaceId);
   const reply = await new Promise<StorageWorkerReply>((resolve) => {
     channel.port1.once('message', resolve);
     channel.port1.postMessage({
@@ -103,6 +139,21 @@ it('shows Core as it is now to a Workspace write that declares it, and lets it c
   expect(await run('without')).toBe('nothing');
 });
 
+it('shows a Core write that names a Workspace what this Workspace stores now', async () => {
+  const revision = () =>
+    fixture.workspace.prepare('SELECT revision FROM control_workspaces').pluck().get();
+  const before = revision();
+  expect(await run('grant')).toBe(before);
+  fixture.workspace.prepare('UPDATE control_workspaces SET revision = revision + 1').run();
+  expect(await run('grant')).toBe(Number(before) + 1);
+  expect(await run('owner-change')).toEqual({ refused: true });
+  expect(revision()).toBe(Number(before) + 1);
+
+  // A Workspace without an active database shows nothing, so the operation must refuse or say so.
+  fixture.core.prepare(`UPDATE workspace_registry SET active_db_generation = NULL`).run();
+  expect(await run('grant')).toBe('no active Workspace');
+});
+
 it('commits nothing when the deciding read failed, also when the operation goes on', async () => {
   const revision = () =>
     fixture.workspace.prepare('SELECT revision FROM control_workspaces').pluck().get();
@@ -125,4 +176,15 @@ it('refuses the declaration for any other database', () => {
       },
     })
   ).toThrow('Only a Workspace operation reads Core');
+  expect(() =>
+    defineOwnerStorageOperations('Execution', {
+      workspace: {
+        ...probe,
+        kind: 'read',
+        op: 'probe.workspace',
+        readsOwnerOf: () => null,
+        handler: () => null,
+      },
+    })
+  ).toThrow('Only a Core operation reads a record owner');
 });
