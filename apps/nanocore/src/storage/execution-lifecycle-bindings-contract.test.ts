@@ -48,6 +48,7 @@ import { CORE_CALLER } from './storage-caller.js';
 import {
   getWorkerBackendSessionByPackageOffMain,
   listWorkerBackendSessionsOffMain,
+  listWorkspaceResidentWorkersOffMain,
   listWorkspaceTurnBackendSessionsOffMain,
   mutateWorkerBackendSessionOffMain,
   readHarnessAdapterIdOffMain,
@@ -3638,5 +3639,261 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       samplesMs[Math.min(samplesMs.length - 1, Math.ceil(samplesMs.length * 0.999) - 1)]!;
     expect(p99).toBeLessThanOrEqual(20);
     expect(p999).toBeLessThanOrEqual(50);
+  });
+
+  it('lists active and closing resident Workers for the current Workspace generation off-Main and refuses ambiguous inventory', async () => {
+    const fixture = createStorageFixture([allocateEntityId('usr')]);
+    const { dataRoot, workspaceId } = fixture;
+    try {
+      // Close Main test handles so the storage worker owns Core and NanoHost cleanly.
+      fixture.core.close();
+      fixture.workspace.close();
+
+      // 1. Unconfigured NanoHost (absent DB, not held): returns empty list.
+      expect(await listWorkspaceResidentWorkersOffMain(dataRoot, workspaceId)).toEqual([]);
+
+      // 2. Initialize NanoHost database and insert claimed, closing, disposed, and stale-generation participants.
+      const nhPath = serverStoragePath(dataRoot, 'nanohost');
+      mkdirSync(dirname(nhPath), { recursive: true });
+      const nh = new Database(nhPath);
+      try {
+        applyServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+        const now = '2026-12-22T07:00:00.000Z';
+        const sbxId = allocateEntityId('sbxi');
+        const epoch = allocateEntityId('hepoch');
+        const targetId = 'nh_res_1';
+        nh.prepare(
+          `INSERT INTO nanohost_runtime_targets (
+          target_id, identity_id, deployment_id, connection_generation,
+          predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
+          slot_count, receipt_store_id, lifecycle_state, reattach_pending
+        ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, 2, ?, 'Online', 0)`
+        ).run(targetId, targetId, 'dep_res', epoch, now, 'a'.repeat(64));
+        const sbxLogicalId = allocateEntityId('sbx');
+        nh.prepare(
+          `INSERT INTO sandbox_runtime_records (
+            sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
+            sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
+            image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
+            lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, 'compat_1', ?, 'default', 2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?)`
+        ).run(
+          sbxId,
+          targetId,
+          epoch,
+          `sbx-bind:${sbxId}`,
+          `int-bind:${sbxId}`,
+          `sha256:${'d'.repeat(64)}`,
+          now,
+          now
+        );
+
+        const insertParticipant = (row: {
+          readonly participantId: string;
+          readonly launchId: string;
+          readonly agentId: string;
+          readonly threadId: string;
+          readonly turnId: string;
+          readonly runId: string;
+          readonly dbGeneration: number;
+          readonly state: 'claimed' | 'closing' | 'disposed';
+          readonly occupied: 0 | 1;
+          readonly originalRef: string;
+          readonly committedAt: string;
+          readonly packageSnapshotId?: string;
+        }) => {
+          nh.prepare(
+            `INSERT INTO lifecycle_original_commits (
+              original_key, owner_module, object_name, edge_id, committed_state,
+              intent_json, receipt_digest, committed_at
+            ) VALUES (?, 'Execution', 'SandboxParticipant', 'J0', 'Claimed', ?, ?, ?)`
+          ).run(
+            `participant-join:${row.originalRef}`,
+            JSON.stringify({ launchId: row.launchId }),
+            'c'.repeat(64),
+            row.committedAt
+          );
+          nh.prepare(
+            `INSERT INTO sandbox_participants (
+              workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+              agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+              principal_id, role, sharing_group, exposure_digest, exposure_version,
+              physical_group_id, original_launch_ref, launch_spec_digest,
+              original_placement_ref, attempt_id, harness_handle_id, harness_instance_id,
+              harness_sequence, state, schema_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'usr_1', 'worker', 'grp_1', ?, '1', 'grp_1', ?, ?, ?, ?, ?, 'hinst_1', 1, ?, 1)`
+          ).run(
+            workspaceId,
+            row.dbGeneration,
+            sbxLogicalId,
+            sbxId,
+            row.participantId,
+            row.agentId,
+            row.threadId,
+            row.turnId,
+            row.runId,
+            row.occupied,
+            'f'.repeat(64),
+            row.originalRef,
+            'e'.repeat(64),
+            `worker_backend_sessions:${row.runId}`,
+            row.runId,
+            `hnd_${row.participantId}`,
+            row.state
+          );
+          if (row.packageSnapshotId) {
+            nh.prepare(
+              `INSERT INTO worker_backend_sessions (
+                attempt_id, workspace_id, thread_id, turn_id, launch_id,
+                backend_kind, backend_session_id, deployment_id, package_snapshot_id,
+                runtime_target_id, origin_physical_epoch, staging_directory_ref,
+                workspace_handoff_state, state, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, 'nanohost', ?, 'dep_res', ?, ?, ?, '/tmp/stage', 'none', 'launching', ?, ?)`
+            ).run(
+              row.runId,
+              workspaceId,
+              row.threadId,
+              row.turnId,
+              row.launchId,
+              sbxId,
+              row.packageSnapshotId,
+              targetId,
+              epoch,
+              row.committedAt,
+              '2026-12-22T07:05:00.000Z'
+            );
+          }
+        };
+
+        // Active claimed resident with backend session package snapshot.
+        insertParticipant({
+          participantId: 'part_claimed',
+          launchId: 'lnch_claimed',
+          agentId: 'agent_codex_host',
+          threadId: 'thr_a',
+          turnId: 'trn_a',
+          runId: 'att_a',
+          dbGeneration: 1,
+          state: 'claimed',
+          occupied: 1,
+          originalRef: 'ref_a',
+          committedAt: '2026-12-22T07:01:00.000Z',
+          packageSnapshotId: 'pkg_a',
+        });
+        // Closing resident without backend session (falls back to join commit timestamp).
+        insertParticipant({
+          participantId: 'part_closing',
+          launchId: 'lnch_closing',
+          agentId: 'agent_codex_host',
+          threadId: 'thr_b',
+          turnId: 'trn_b',
+          runId: 'att_b',
+          dbGeneration: 1,
+          state: 'closing',
+          occupied: 0,
+          originalRef: 'ref_b',
+          committedAt: '2026-12-22T07:02:00.000Z',
+        });
+        // Disposed resident: excluded.
+        insertParticipant({
+          participantId: 'part_disposed',
+          launchId: 'lnch_disposed',
+          agentId: 'agent_codex_host',
+          threadId: 'thr_c',
+          turnId: 'trn_c',
+          runId: 'att_c',
+          dbGeneration: 1,
+          state: 'disposed',
+          occupied: 0,
+          originalRef: 'ref_c',
+          committedAt: '2026-12-22T07:03:00.000Z',
+        });
+        // Different Workspace generation: excluded.
+        insertParticipant({
+          participantId: 'part_old_gen',
+          launchId: 'lnch_old_gen',
+          agentId: 'agent_codex_host',
+          threadId: 'thr_d',
+          turnId: 'trn_d',
+          runId: 'att_d',
+          dbGeneration: 2,
+          state: 'claimed',
+          occupied: 1,
+          originalRef: 'ref_d',
+          committedAt: '2026-12-22T07:04:00.000Z',
+        });
+      } finally {
+        nh.close();
+      }
+
+      // Re-open worker so it sees the newly created nanohost.sqlite as present.
+      await shutdownAllCoreStorageClients();
+
+      const residents = await listWorkspaceResidentWorkersOffMain(dataRoot, workspaceId);
+      expect(residents).toEqual([
+        {
+          id: 'lnch_claimed',
+          agentId: 'agent_codex_host',
+          threadId: 'thr_a',
+          turnId: 'trn_a',
+          runId: 'att_a',
+          state: 'claimed',
+          occupied: 1,
+          updatedAt: '2026-12-22T07:05:00.000Z',
+          environmentPackageSnapshotId: 'pkg_a',
+        },
+        {
+          id: 'lnch_closing',
+          agentId: 'agent_codex_host',
+          threadId: 'thr_b',
+          turnId: 'trn_b',
+          runId: 'att_b',
+          state: 'closing',
+          occupied: 0,
+          updatedAt: '2026-12-22T07:02:00.000Z',
+          environmentPackageSnapshotId: null,
+        },
+      ]);
+
+      // 3. Duplicate active resident on the same threadId refuses as recovery_required (409).
+      await shutdownAllCoreStorageClients();
+      const nhDup = new Database(nhPath);
+      try {
+        const sbxRow = nhDup
+          .prepare('SELECT sandbox_runtime_id AS id FROM sandbox_runtime_records LIMIT 1')
+          .get() as { id: string };
+        nhDup
+          .prepare(
+            `INSERT INTO lifecycle_original_commits (
+              original_key, owner_module, object_name, edge_id, committed_state,
+              intent_json, receipt_digest, committed_at
+            ) VALUES ('participant-join:ref_dup', 'Execution', 'SandboxParticipant', 'J0', 'Claimed', ?, ?, '2026-12-22T07:06:00.000Z')`
+          )
+          .run(JSON.stringify({ launchId: 'lnch_dup' }), 'c'.repeat(64));
+        nhDup
+          .prepare(
+            `INSERT INTO sandbox_participants (
+              workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+              agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+              principal_id, role, sharing_group, exposure_digest, exposure_version,
+              physical_group_id, original_launch_ref, launch_spec_digest,
+              original_placement_ref, attempt_id, harness_handle_id, harness_instance_id,
+              harness_sequence, state, schema_version
+            ) VALUES (?, 1, ?, ?, 'part_dup', 'agent_codex_host', 'thr_a', 'trn_a2', 'att_a2', 1, 'usr_1', 'worker', 'grp_1', ?, '1', 'grp_1', 'ref_dup', ?, 'worker_backend_sessions:att_a2', 'att_a2', 'hnd_dup', 'hinst_1', 1, 'claimed', 1)`
+          )
+          .run(workspaceId, allocateEntityId('sbx'), sbxRow.id, 'f'.repeat(64), 'e'.repeat(64));
+      } finally {
+        nhDup.close();
+      }
+
+      await expect(
+        listWorkspaceResidentWorkersOffMain(dataRoot, workspaceId)
+      ).rejects.toMatchObject({
+        code: 'recovery_required',
+        status: 409,
+      });
+    } finally {
+      await fixture.close();
+    }
   });
 });

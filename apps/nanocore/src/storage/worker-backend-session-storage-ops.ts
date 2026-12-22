@@ -8,8 +8,11 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
+import { OperationError } from '../operation-error.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { requireStoredNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -23,7 +26,7 @@ import type {
   WorkerBackendWorkspaceHandoffState,
 } from './schema/index.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
-import { nanohostTarget } from './workspace-target.js';
+import { nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const BackendSessionStateSchema = z.enum([
   'materializing',
@@ -151,6 +154,20 @@ export const ControlBackendSessionResultSchema = z.object({
 
 /** Canonical backend-session projection. */
 export type ControlBackendSessionResult = z.infer<typeof ControlBackendSessionResultSchema>;
+
+/** Active or closing resident Worker joined to its backend session, handle, and original join commit. */
+export const WorkspaceResidentWorkerSchema = z.strictObject({
+  id: z.string().min(1),
+  agentId: z.string().min(1),
+  threadId: z.string().min(1),
+  turnId: z.string().min(1),
+  runId: z.string().min(1),
+  state: z.enum(['claimed', 'closing']),
+  occupied: z.number().int().min(0).max(1),
+  updatedAt: z.string().min(1),
+  environmentPackageSnapshotId: z.string().nullable(),
+});
+export type WorkspaceResidentWorker = z.infer<typeof WorkspaceResidentWorkerSchema>;
 
 /** Known domain refusals stay distinct from private SQL and storage failures. */
 export class BackendSessionRefusal extends Error {
@@ -731,6 +748,97 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
     },
   },
 
+  listWorkspaceResidents: {
+    kind: 'read',
+    op: 'execution.residents.list-for-workspace',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): { readonly workspaceId: string; readonly generation: number } => {
+      const parsed = z
+        .strictObject({
+          workspaceId: z.string().min(1),
+          generation: PositiveGenerationSchema,
+        })
+        .safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'execution.residents.list-for-workspace',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): WorkspaceResidentWorker[] =>
+      z.array(WorkspaceResidentWorkerSchema).parse(value),
+    handler: (
+      ctx,
+      p: { readonly workspaceId: string; readonly generation: number }
+    ): WorkspaceResidentWorker[] => {
+      const rows = ctx.tx.all<{
+        readonly id: string | null;
+        readonly agentId: string | null;
+        readonly threadId: string | null;
+        readonly turnId: string | null;
+        readonly runId: string | null;
+        readonly state: string | null;
+        readonly occupied: number | null;
+        readonly updatedAt: string | null;
+        readonly environmentPackageSnapshotId: string | null;
+      }>(
+        `SELECT
+           p.launch_id AS id,
+           p.agent_id AS agentId,
+           p.thread_id AS threadId,
+           p.turn_id AS turnId,
+           p.run_occurrence_id AS runId,
+           p.state AS state,
+           p.turn_occupied AS occupied,
+           w.package_snapshot_id AS environmentPackageSnapshotId,
+           coalesce(h.updated_at, w.updated_at, c.committed_at) AS updatedAt
+         FROM participant_launches p
+         LEFT JOIN worker_backend_sessions w
+           ON w.attempt_id = p.run_occurrence_id
+          AND w.launch_id = p.launch_id
+          AND w.workspace_id = p.workspace_id
+          AND w.thread_id = p.thread_id
+          AND w.turn_id = p.turn_id
+         LEFT JOIN harness_handles h
+           ON h.harness_handle_id = p.harness_handle_id
+          AND h.launch_id = p.launch_id
+         LEFT JOIN lifecycle_original_commits c
+           ON c.original_key = 'participant-join:' || p.original_launch_ref
+         WHERE p.workspace_id = ?
+           AND p.db_generation = ?
+           AND p.state IN ('claimed', 'closing')
+         ORDER BY p.thread_id ASC, p.launch_id ASC`,
+        p.workspaceId,
+        p.generation
+      );
+      const seenThreads = new Set<string>();
+      const residents: WorkspaceResidentWorker[] = [];
+      for (const row of rows) {
+        const parsed = WorkspaceResidentWorkerSchema.safeParse(row);
+        if (!parsed.success || seenThreads.has(parsed.data.threadId)) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Execution',
+            check: 'execution.residents.list-for-workspace.unambiguous',
+            stage: 'handler',
+          });
+        }
+        seenThreads.add(parsed.data.threadId);
+        residents.push(parsed.data);
+      }
+      return residents;
+    },
+  },
+
   mutate: {
     kind: 'write',
     op: 'execution.backend-session.mutate',
@@ -841,6 +949,47 @@ export async function readHarnessAdapterIdOffMain(
     workerBackendSessionStorageOps.getHarnessAdapterId,
     { harnessInstanceId }
   );
+}
+
+/**
+ * Lists active or closing resident Workers for one Workspace's current database generation off-Main.
+ * Returns an empty list when NanoHost is unconfigured on the deployment, fails closed when NanoHost
+ * storage is held or damaged, and refuses ambiguous or incomplete resident inventory as recovery_required.
+ */
+export async function listWorkspaceResidentWorkersOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  options?: { readonly signal?: AbortSignal | undefined }
+): Promise<readonly WorkspaceResidentWorker[]> {
+  const target = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+  if (target.generation === undefined) {
+    throw new OperationError('recovery_required', 'Worker generation is unavailable.', 409);
+  }
+  try {
+    return await getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      workerBackendSessionStorageOps.listWorkspaceResidents,
+      { workspaceId, generation: target.generation },
+      options
+    );
+  } catch (error) {
+    if (
+      error instanceof ControlStoreWorkerError &&
+      error.code === 'not-open' &&
+      !scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')
+    ) {
+      return [];
+    }
+    if (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') {
+      throw new OperationError('recovery_required', 'Ambiguous Worker inventory.', 409, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
 }
 
 /** Executes one durable backend-session state transition off-Main. */
