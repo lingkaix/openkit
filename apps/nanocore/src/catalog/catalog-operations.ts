@@ -48,7 +48,9 @@ import {
   createMcpOffMain,
   decideSkillCandidateOffMain,
   diffWorkspaceSkillVersionsOffMain,
+  findSkillCandidateDecideReplayOffMain,
   findSkillCandidateSubmitReplayOffMain,
+  findSkillCandidateWithdrawReplayOffMain,
   findSkillImportReplayOffMain,
   importPluginOffMain,
   importSkillOffMain,
@@ -437,7 +439,6 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           | { readonly threadId: string; readonly turnId: string; readonly agentId: string | null }
           | undefined;
         if (input.artifact !== undefined) {
-          await checkArtifactAccess({ workspaceId: input.workspaceId, ...input.artifact }, context);
           const replay = await findSkillCandidateSubmitReplayOffMain(dataRoot, {
             caller: context.caller,
             sender,
@@ -453,6 +454,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
             );
             return replay.value;
           }
+          await checkArtifactAccess({ workspaceId: input.workspaceId, ...input.artifact }, context);
           const admitted = await readSkillCandidateArtifact({
             dataRoot,
             caller: context.caller,
@@ -529,6 +531,19 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.skill-candidate-decide': async (input, context) => {
       try {
         revalidate(input.workspaceId, 'catalog.skill-candidate-decide', context);
+        const sender = commandSender(context);
+        const replay = await findSkillCandidateDecideReplayOffMain(dataRoot, {
+          caller: context.caller,
+          sender,
+          command: input,
+          signal: context.signal,
+        });
+        if (replay !== null) {
+          await context.recheckAdmission?.();
+          revalidate(input.workspaceId, 'catalog.skill-candidate-decide', context);
+          await checkCandidateEvidenceAccess(input.workspaceId, replay.value.evidenceRefs, context);
+          return { revision: replay.value.revision };
+        }
         const beforeCatalog = await readWorkspaceCatalogOffMain(
           dataRoot,
           input.workspaceId,
@@ -547,7 +562,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         await context.recheckAdmission?.();
         const { value, replayed } = await decideSkillCandidateOffMain(dataRoot, {
           caller: context.caller,
-          sender: commandSender(context),
+          sender,
           command: input,
           onAfterAdmit: async () => {
             await context.recheckAdmission?.();
@@ -570,6 +585,27 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.skill-candidate-withdraw': async (input, context) => {
       try {
         revalidate(input.workspaceId, 'catalog.skill-candidate-withdraw', context);
+        const actor = publicOperationActor(context);
+        const sender = commandSender(context);
+        const configurationOwner = isWorkspaceOperationAuthorized(
+          { dataRoot },
+          actor,
+          input.workspaceId,
+          { mutating: true, policyOperation: 'workspace.configure' }
+        );
+        const replay = await findSkillCandidateWithdrawReplayOffMain(dataRoot, {
+          caller: context.caller,
+          sender,
+          command: input,
+          configurationOwner,
+          signal: context.signal,
+        });
+        if (replay !== null) {
+          await context.recheckAdmission?.();
+          revalidate(input.workspaceId, 'catalog.skill-candidate-withdraw', context);
+          await checkCandidateEvidenceAccess(input.workspaceId, replay.value.evidenceRefs, context);
+          return { revision: replay.value.revision };
+        }
         const beforeCatalog = await readWorkspaceCatalogOffMain(
           dataRoot,
           input.workspaceId,
@@ -586,16 +622,9 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           context
         );
         await context.recheckAdmission?.();
-        const actor = publicOperationActor(context);
-        const configurationOwner = isWorkspaceOperationAuthorized(
-          { dataRoot },
-          actor,
-          input.workspaceId,
-          { mutating: true, policyOperation: 'workspace.configure' }
-        );
         const { value, replayed } = await withdrawSkillCandidateOffMain(dataRoot, {
           caller: context.caller,
-          sender: commandSender(context),
+          sender,
           command: input,
           configurationOwner,
           onAfterAdmit: async () => {

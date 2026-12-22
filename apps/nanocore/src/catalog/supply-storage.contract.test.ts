@@ -1400,7 +1400,7 @@ describe('Supply storage and composition contract', () => {
           resourceRevision: 1,
           outcome: 'succeeded',
           summary: `Imported Skill version. [input=${remoteHash}]`,
-          now: new Date(TIME),
+          now: new Date('2020-01-01T00:00:00.000Z'),
         })
       );
     });
@@ -1515,5 +1515,198 @@ describe('Supply storage and composition contract', () => {
     } finally {
       mainLoadSpy.mockRestore();
     }
+  });
+
+  it('classifies used candidate decision and withdrawal keys with changed missing candidateId as idempotency_key_conflict before target lookup (round 3 A1)', async () => {
+    const { fixture, members, ops } = setup(2);
+    const [ownerId, memberId] = members as [string, string];
+
+    const v1 = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          displayName: 'Decision Key Skill',
+          activate: true,
+          tree: skillTree('decision-key-skill', 'base'),
+        },
+        ctx
+      )
+    );
+    const cand1 = await runAs(fixture, memberId, (ctx) =>
+      ops['catalog.skill-candidate-submit'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+          skillId: v1.entry.id,
+          baseDigest: v1.version.digest,
+          summary: 'First candidate',
+          tree: skillTree('decision-key-skill', 'v2'),
+        },
+        ctx
+      )
+    );
+    const decideReqId = randomUUID();
+    const decideInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: decideReqId,
+      expectedRevision: 2,
+      candidateId: cand1.candidate.id,
+      decision: 'promoted' as const,
+      expectedCurrentDigest: v1.version.digest,
+    };
+    const decided = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-candidate-decide'](decideInput, ctx)
+    );
+    expect(decided.revision).toBe(3);
+
+    const missingCandidateId = allocateEntityId('cand');
+    // Live receipt: reusing decideReqId with a different missing candidateId refuses 409 idempotency_key_conflict (never 404).
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-candidate-decide'](
+          { ...decideInput, candidateId: missingCandidateId },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Expired receipt: same changed missing candidateId still refuses 409 idempotency_key_conflict, and exact input replays.
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(decideReqId);
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-candidate-decide'](
+          { ...decideInput, candidateId: missingCandidateId },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+    expect(
+      (
+        await runAs(fixture, ownerId, (ctx) =>
+          ops['catalog.skill-candidate-decide'](decideInput, ctx)
+        )
+      ).revision
+    ).toBe(3);
+
+    // Fresh requestId targeting a missing candidate keeps ordinary 404 skill_candidate_decision_failed.
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-candidate-decide'](
+          { ...decideInput, requestId: randomUUID(), candidateId: missingCandidateId },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'skill_candidate_decision_failed', status: 404 });
+
+    // Same ordering for candidate withdrawal (live conflict, expired conflict, exact replay, and fresh 404).
+    const cand2 = await runAs(fixture, memberId, (ctx) =>
+      ops['catalog.skill-candidate-submit'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 3,
+          skillId: v1.entry.id,
+          baseDigest: cand1.candidate.candidateDigest,
+          summary: 'Second candidate',
+          tree: skillTree('decision-key-skill', 'v3'),
+        },
+        ctx
+      )
+    );
+    const withdrawReqId = randomUUID();
+    const withdrawInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: withdrawReqId,
+      expectedRevision: 4,
+      candidateId: cand2.candidate.id,
+    };
+    const withdrawn = await runAs(fixture, memberId, (ctx) =>
+      ops['catalog.skill-candidate-withdraw'](withdrawInput, ctx)
+    );
+    expect(withdrawn.revision).toBe(5);
+
+    await expect(
+      runAs(fixture, memberId, (ctx) =>
+        ops['catalog.skill-candidate-withdraw'](
+          { ...withdrawInput, candidateId: missingCandidateId },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(withdrawReqId);
+    await expect(
+      runAs(fixture, memberId, (ctx) =>
+        ops['catalog.skill-candidate-withdraw'](
+          { ...withdrawInput, candidateId: missingCandidateId },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+    expect(
+      (
+        await runAs(fixture, memberId, (ctx) =>
+          ops['catalog.skill-candidate-withdraw'](withdrawInput, ctx)
+        )
+      ).revision
+    ).toBe(5);
+
+    await expect(
+      runAs(fixture, memberId, (ctx) =>
+        ops['catalog.skill-candidate-withdraw'](
+          { ...withdrawInput, requestId: randomUUID(), candidateId: missingCandidateId },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ code: 'skill_candidate_withdraw_failed', status: 404 });
+  });
+
+  it('distinguishes explicit receipt loss inside the live 7-day window from ordinary expiry (round 3 B1)', async () => {
+    const { fixture, members, ops } = setup(1);
+    const [ownerId] = members as [string];
+
+    const importReqId = randomUUID();
+    const importInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: importReqId,
+      expectedRevision: 0,
+      displayName: 'Receipt Loss Skill',
+      activate: true,
+      tree: skillTree('receipt-loss-skill', 'v1 body'),
+    };
+    const imported = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.skill-import'](importInput, ctx)
+    );
+    expect(imported.revision).toBe(1);
+
+    // Delete ONLY the freshly recorded receipt inside its live 7-day window (not ordinary expiry).
+    fixture.workspace
+      .prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`)
+      .run(importReqId);
+
+    // Both identical and changed inputs fail closed with recovery_required when the live receipt is missing.
+    await expect(
+      runAs(fixture, ownerId, (ctx) => ops['catalog.skill-import'](importInput, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    await expect(
+      runAs(fixture, ownerId, (ctx) =>
+        ops['catalog.skill-import']({ ...importInput, activate: false }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
   });
 });

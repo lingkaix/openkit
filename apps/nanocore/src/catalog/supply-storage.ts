@@ -42,6 +42,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   compareWithEarlier,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
   type EarlierRequest,
   StorageOperationRefusalError,
@@ -757,6 +758,7 @@ interface SupplyAuditRow {
   readonly resource: string | null;
   readonly revision: number | null;
   readonly summary: string;
+  readonly createdAt: string;
 }
 
 function findSupplyAuditEvent(
@@ -766,7 +768,7 @@ function findSupplyAuditEvent(
   action: string
 ): SupplyAuditRow | undefined {
   return tx.get<SupplyAuditRow>(
-    `SELECT audit_event_id AS auditEventId, resource, resource_revision AS revision, summary
+    `SELECT audit_event_id AS auditEventId, resource, resource_revision AS revision, summary, created_at AS createdAt
      FROM audit_events
      WHERE workspace_id = ? AND request_id = ? AND action = ?
      ORDER BY created_at DESC, audit_event_id DESC
@@ -825,6 +827,20 @@ function checkSupplyPriorEffectOnMiss(
     input.commandName
   );
   if (completion) {
+    // Distinguish explicit receipt loss inside the 7-day live window from ordinary expiry
+    // (A-PRT-106 / A-PRT-109): an absent receipt while the completion Audit is still inside its
+    // live window indicates damaged/lost receipt storage, not ordinary expiry.
+    const completionMs = Date.parse(completion.createdAt);
+    if (
+      input.expiredReceipt === null &&
+      (!Number.isFinite(completionMs) || Date.now() - completionMs < DEFAULT_IDEMPOTENCY_TTL_MS)
+    ) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Supply',
+        check: 'live-receipt-missing',
+        stage: 'load',
+      });
+    }
     const recordedHash = parseSupplyAuditInputHash(completion.summary);
     if (!recordedHash) {
       return 'key-used';
@@ -3606,6 +3622,63 @@ export async function findSkillCandidateSubmitReplayOffMain(
         ...rest,
         ...(inlineTree === undefined ? {} : { inlineTree }),
       },
+    } as never,
+    { signal: input.signal }
+  );
+}
+
+/** Checks for a live or retained-Audit replay of `catalog.skill-candidate-decide` before target lookup. */
+export async function findSkillCandidateDecideReplayOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'catalog.skill-candidate-decide'>;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  const target = await workspaceTarget(dataRoot, input.command.workspaceId, {
+    access: 'write',
+    signal: input.signal,
+  });
+  return getCoreStorageClient(dataRoot).findReplay(
+    target,
+    ops.skillCandidateDecide,
+    {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: input.command,
+    } as never,
+    { signal: input.signal }
+  );
+}
+
+/** Checks for a live or retained-Audit replay of `catalog.skill-candidate-withdraw` before target lookup. */
+export async function findSkillCandidateWithdrawReplayOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: SupplyCommandSender;
+    readonly command: OperationInput<'catalog.skill-candidate-withdraw'>;
+    readonly configurationOwner: boolean;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  const target = await workspaceTarget(dataRoot, input.command.workspaceId, {
+    access: 'write',
+    signal: input.signal,
+  });
+  return getCoreStorageClient(dataRoot).findReplay(
+    target,
+    ops.skillCandidateWithdraw,
+    {
+      caller: input.caller,
+      sender: input.sender,
+      dataRoot,
+      admissionAuditEventId: null,
+      input: { ...input.command, configurationOwner: input.configurationOwner },
     } as never,
     { signal: input.signal }
   );
