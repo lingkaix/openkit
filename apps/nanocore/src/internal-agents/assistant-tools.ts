@@ -3,7 +3,6 @@ import {
   OPERATION_DEFINITIONS,
   operationModelInput,
 } from '@openkit/app-api-schemas';
-import { type AssistantHandoff, AssistantHandoffSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { uuidv5 } from '../generative-kernel/uuid.js';
@@ -12,183 +11,126 @@ import { OperationError } from '../operation-error.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
 
-/** Creates the complete fixed Assistant set; proposed work has no downstream effect before human selection. */
-export function createAssistantTools(input: {
-  readonly actorUserId: string;
-  readonly commandRequestId: string;
+const MAX_RESULT_BYTES = 64 * 1024;
+
+/** Operations that the Assistant may run as the person who asked, in any conversation. */
+const WORKSPACE_OPERATIONS = [
+  'workspace.dashboard',
+  'knowledge.ask',
+  'knowledge.tell',
+  'workspace.create',
+  'goal.intent.revise',
+  'goal.card.create',
+  'goal.card.edit',
+  'goal.card.cancel',
+] as const satisfies readonly JsonOperationId[];
+
+/** Personal Memory belongs to one person, so only the private conversation offers it. */
+const PERSONAL_OPERATIONS = ['memory.ask', 'memory.tell'] as const satisfies JsonOperationId[];
+
+/** What binds each call of a Tool. The model chooses none of it. */
+export interface AssistantToolScope {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
-  readonly privateEntry: boolean;
-  readonly history: AgentTool;
-  readonly skill: AgentTool;
-  readonly assertCurrent: () => void;
+  readonly privateConversation: boolean;
+  /** Runs an operation with the current authority of the person. */
   readonly invoke: (id: JsonOperationId, value: unknown, signal: AbortSignal) => Promise<unknown>;
-}) {
-  let occurrence = 0;
-  let handoff: AssistantHandoff | null = null;
-  const observe = (value: unknown, isError = false): AgentToolResult => {
-    const text = JSON.stringify(value);
-    if (Buffer.byteLength(text) > 65536 || redactInternalAgentText(text) !== text)
-      return {
-        isError: true,
-        content: [{ type: 'text', text: '{"code":"tool_result_unavailable"}' }],
-      };
-    return { isError, content: [{ type: 'text', text }] };
-  };
-  const native = (id: JsonOperationId, propose?: 'task' | 'goal'): AgentTool => {
-    const name = id;
+}
+
+/** The fixed Tools of the Personal Assistant. Each one is a published operation. */
+export function createAssistantTools(scope: AssistantToolScope): readonly AgentTool[] {
+  const { workspaceId, threadId, turnId, invoke } = scope;
+  /** Gives each accepted call its own command identity. */
+  const requestId = (name: string, occurrence: number) =>
+    uuidv5(JSON.stringify(['assistant-tool', turnId, name, occurrence]));
+
+  const operationTool = (id: JsonOperationId): AgentTool => {
     const definition = OPERATION_DEFINITIONS[id];
-    const schema = operationModelInput(definition.inputSchema, [
+    const fields = definition.inputSchema.shape;
+    const base = operationModelInput(definition.inputSchema, [
       'workspaceId',
       'threadId',
       'turnId',
       'requestId',
       'originThreadId',
     ]);
-    const targetsGoal = name.startsWith('goal.') && !propose;
-    const modelSchema = propose
-      ? schema.safeExtend({ targetWorkspaceId: z.string().min(1).optional() }).strict()
-      : targetsGoal
-        ? schema
-            .safeExtend({
-              targetThreadId:
-                'threadId' in definition.inputSchema.shape
-                  ? definition.inputSchema.shape.threadId
-                  : z.never(),
-            })
-            .strict()
-        : schema.strict();
-    const { $schema: _schema, ...inputSchema } = z.toJSONSchema(modelSchema, { io: 'input' });
+    // A Goal lives in its own Thread, which is never the conversation itself.
+    const namesThread = id.startsWith('goal.') && 'threadId' in fields;
+    const schema = (
+      namesThread ? base.safeExtend({ targetThreadId: fields.threadId as z.ZodType }) : base
+    ).strict();
+    const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
     return {
-      name,
-      description: propose
-        ? 'Propose exact shared work for human confirmation. No work starts until the user confirms this payload.'
-        : definition.description,
+      name: id,
+      description: definition.description,
       inputSchema,
-      async execute(value, context) {
-        context.signal.throwIfAborted();
+      async execute(value, { signal, toolOccurrence }) {
+        signal.throwIfAborted();
+        const parsed = schema.safeParse(value);
+        if (!parsed.success) return failed({ code: 'invalid_tool_input' });
+        const { targetThreadId, ...given } = parsed.data as Record<string, unknown>;
+        const bound = {
+          workspaceId,
+          threadId: namesThread ? targetThreadId : threadId,
+          turnId,
+          requestId: requestId(id, toolOccurrence),
+        };
         try {
-          input.assertCurrent();
-          if (name.startsWith('memory.') && !input.privateEntry)
-            return observe({ code: 'private_entry_required' }, true);
-          const parsed = modelSchema.safeParse(value);
-          if (!parsed.success) return observe({ code: 'invalid_tool_input' }, true);
-          const requestId = uuidv5(
-            JSON.stringify({
-              kind: 'assistant-tool-command',
-              turnId: input.turnId,
-              occurrence: ++occurrence,
-              name,
-            })
+          return succeeded(
+            await invoke(
+              id,
+              {
+                ...given,
+                ...Object.fromEntries(Object.entries(bound).filter(([field]) => field in fields)),
+              },
+              signal
+            )
           );
-          if (propose) {
-            if (handoff) return observe({ code: 'handoff_already_proposed' }, true);
-            const { targetWorkspaceId, workerStorageChoice, ...work } = parsed.data;
-            if (workerStorageChoice !== undefined)
-              return observe(
-                {
-                  code: 'storage_selection_unavailable',
-                  message: 'Select retained storage through explicit Worker submission.',
-                },
-                true
-              );
-            handoff = AssistantHandoffSchema.parse({
-              kind: propose,
-              targetWorkspaceId: targetWorkspaceId ?? input.workspaceId,
-              ...work,
-            });
-            return observe({ code: 'handoff_confirmation_required', handoff });
-          }
-          const { targetThreadId, ...nativeInput } = parsed.data;
-          const result = await input.invoke(
-            id,
-            {
-              ...nativeInput,
-              ...('workspaceId' in definition.inputSchema.shape
-                ? { workspaceId: input.workspaceId }
-                : {}),
-              ...('requestId' in definition.inputSchema.shape ? { requestId } : {}),
-              ...('threadId' in definition.inputSchema.shape
-                ? { threadId: targetsGoal ? targetThreadId : input.threadId }
-                : {}),
-              ...('turnId' in definition.inputSchema.shape ? { turnId: input.turnId } : {}),
-            },
-            context.signal
-          );
-          context.signal.throwIfAborted();
-          input.assertCurrent();
-          return observe(result);
         } catch (error) {
-          try {
-            logRedactedErrorCause('replaced_error', error);
-          } catch {
-            // A cause log cannot replace the fixed result.
-          }
-          if (context.signal.aborted) throw context.signal.reason;
-          return observe(
-            {
-              code: error instanceof OperationError ? error.code : 'tool_unavailable',
-              message:
-                definition.mutating && !propose
-                  ? 'Inspect the current owner before retrying. A missing result does not prove that no effect occurred.'
-                  : 'The current owner did not return an admitted Tool result.',
-            },
-            true
-          );
+          signal.throwIfAborted();
+          logRedactedErrorCause('assistant_tool_failed', error);
+          return failed({
+            code: error instanceof OperationError ? error.code : 'tool_unavailable',
+            message: definition.mutating
+              ? 'Inspect the current state before you try again. A missing result does not prove that nothing happened.'
+              : 'The operation gave no result.',
+          });
         }
       },
     };
   };
-  return {
-    tools: [
-      native('workspace.dashboard'),
-      input.history,
-      native('knowledge.ask'),
-      native('knowledge.tell'),
-      native('workspace.create'),
-      native('task.start', 'task'),
-      native('goal.create', 'goal'),
-      native('goal.intent.revise'),
-      native('goal.card.create'),
-      native('goal.card.edit'),
-      native('goal.card.cancel'),
-      native('memory.ask'),
-      native('memory.tell'),
-      input.skill,
-      ...createAssistantGenerativeTools(async (id, value, context) => {
-        input.assertCurrent();
-        const definition = OPERATION_DEFINITIONS[id];
-        const identities = {
-          workspaceId: input.workspaceId,
-          threadId: input.threadId,
-          turnId: input.turnId,
-          requestId: uuidv5(
-            JSON.stringify([
-              'assistant-generative',
-              input.workspaceId,
-              input.threadId,
-              input.actorUserId,
-              input.commandRequestId,
-              context.toolOccurrence,
-            ])
-          ),
-        };
-        const bound = Object.fromEntries(
-          Object.entries(identities).filter(([field]) =>
-            Object.hasOwn(definition.inputSchema.shape, field)
-          )
-        );
-        const result = await input.invoke(
-          id,
-          { ...(value as Record<string, unknown>), ...bound },
-          context.signal
-        );
-        input.assertCurrent();
-        return result;
-      }),
-    ],
-    /** Reads only the transient proposal; its pending owner is published after successful model completion. */
-    proposedHandoff: () => handoff,
-  };
+
+  return [
+    ...WORKSPACE_OPERATIONS.map(operationTool),
+    ...(scope.privateConversation ? PERSONAL_OPERATIONS.map(operationTool) : []),
+    ...createAssistantGenerativeTools((id, value, { signal, toolOccurrence }) => {
+      const fields = OPERATION_DEFINITIONS[id].inputSchema.shape;
+      const bound = { workspaceId, threadId, turnId, requestId: requestId(id, toolOccurrence) };
+      return invoke(
+        id,
+        {
+          ...(value as Record<string, unknown>),
+          ...Object.fromEntries(Object.entries(bound).filter(([field]) => field in fields)),
+        },
+        signal
+      );
+    }),
+  ];
+}
+
+const failed = (value: { code: string; message?: string }): AgentToolResult => ({
+  isError: true,
+  content: [{ type: 'text', text: JSON.stringify(value) }],
+});
+
+/** A result that is too large, or that holds something like a credential, is not shown. */
+function succeeded(value: unknown): AgentToolResult {
+  const text = JSON.stringify(value);
+  return Buffer.byteLength(text) > MAX_RESULT_BYTES || redactInternalAgentText(text) !== text
+    ? failed({
+        code: 'tool_result_unavailable',
+        message: 'The operation ran, but its result cannot be shown here.',
+      })
+    : { isError: false, content: [{ type: 'text', text }] };
 }

@@ -1,0 +1,174 @@
+import type {
+  CONVERSATION_OPERATION_DEFINITIONS,
+  ConversationTargetCatalog,
+  SubmitConversationResponse,
+} from '@openkit/app-api-schemas';
+import type { Turn } from '@openkit/protocol';
+import type { CoreServices } from '../composition/core-module.js';
+import type { GatewayModule } from '../composition/gateway.js';
+import { type AssistantTurns, assistantResultItem } from '../internal-agents/assistant-turn.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import {
+  type AdmittedOperationContext,
+  type FamilyImplementations,
+  publicOperationActor,
+} from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
+import { conversationTurnId } from '../runtime/conversation-turn-operations.js';
+import { readConversationPlace } from '../runtime/conversation-turns.js';
+import type { TurnExecution } from '../runtime/turn-execution.js';
+import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
+import { listConversationTargets } from './targets.js';
+
+type Operations = FamilyImplementations<typeof CONVERSATION_OPERATION_DEFINITIONS>;
+
+const conflict = (code: string, message: string, cause?: unknown) =>
+  new OperationError(code, message, 409, { cause });
+
+/** The conversations of people: whom they can address, and the messages that they send. */
+export function createConversationOperations(
+  services: CoreServices,
+  gateway: GatewayModule,
+  turns: AssistantTurns,
+  execution: TurnExecution | undefined
+): Pick<Operations, 'conversation.targets' | 'conversation.submit'> {
+  const { dataRoot, runtimeConfig } = services;
+  const assistant = createAssistantReplies(services, gateway, turns);
+
+  const historyOf = (workspaceId: string, { caller, signal }: AdmittedOperationContext) => ({
+    ...workspaceHistory(dataRoot, workspaceId, caller),
+    signal,
+  });
+  const targetsOf = (
+    workspaceId: string,
+    context: AdmittedOperationContext,
+    place: Awaited<ReturnType<typeof readConversationPlace>> | null
+  ): ConversationTargetCatalog =>
+    listConversationTargets(services, gateway, execution, {
+      workspaceId,
+      userId: publicOperationActor(context).userId,
+      place,
+    });
+
+  return {
+    'conversation.targets': async ({ workspaceId, threadId }, context) =>
+      targetsOf(
+        workspaceId,
+        context,
+        threadId ? await readConversationPlace(historyOf(workspaceId, context), threadId) : null
+      ),
+
+    'conversation.submit': async ({ workspaceId, ...request }, context) => {
+      assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+      const actor = publicOperationActor(context);
+      const place = await readConversationPlace(
+        historyOf(workspaceId, context),
+        request.threadId
+      ).catch((error: unknown) => {
+        if (error instanceof OperationError && error.code === 'not_found')
+          throw conflict('target_missing', 'Conversation Thread is unavailable.', error);
+        throw error;
+      });
+      if (place.thread.entryPath !== 'conversation')
+        throw conflict(
+          'thread_entry_path_mismatch',
+          'Conversation submission cannot continue this Thread.'
+        );
+
+      // The connection of the caller does not limit the run, so its signal is not passed on.
+      const history = workspaceHistory(dataRoot, workspaceId, context.caller);
+      const turnId = conversationTurnId({
+        entryPath: 'conversation',
+        userId: actor.userId,
+        threadId: place.thread.id,
+        requestId: request.requestId,
+      });
+      // A repeat gets the first result, also when the same message would be refused by now.
+      const repeated = await getTurnMetadata(history, turnId).then(
+        () => true,
+        (error: unknown) => {
+          if (error instanceof StoreRecordNotFoundError) return false;
+          throw error;
+        }
+      );
+      if (!repeated) requireTarget(targetsOf(workspaceId, context, place), request);
+      if (request.targetRef !== ASSISTANT_TARGET_REF)
+        throw conflict('target_unavailable', 'This target takes no message from here now.');
+
+      const turn = await assistant.reply({
+        request,
+        thread: place.thread,
+        history,
+        actor,
+        actorRef: context.actorRef,
+        authentication: context.authentication ?? null,
+      });
+      return answered(turn, workspaceId, request.targetRef);
+    },
+  };
+}
+
+/** Checks the choices of a new message against what its target offers now. */
+function requireTarget(
+  { targets }: ConversationTargetCatalog,
+  request: Parameters<Operations['conversation.submit']>[0] extends infer R
+    ? Omit<R, 'workspaceId'>
+    : never
+): void {
+  const target = targets.find(({ targetRef }) => targetRef === request.targetRef);
+  if (!target) throw conflict('target_missing', 'Conversation target no longer exists.');
+  if (target.availability !== 'available')
+    throw conflict(
+      target.availability === 'busy' ? 'target_busy' : 'target_unavailable',
+      target.unavailableReason ?? 'Conversation target is unavailable.'
+    );
+  const { logicalModelId, workerStorageChoice, fileInputs } = request;
+  if (logicalModelId && !target.logicalModels.some(({ id }) => id === logicalModelId))
+    throw conflict(
+      'model_not_allowed',
+      'The selected logical model is not admitted for this target.'
+    );
+  if (workerStorageChoice && target.kind !== 'new-task-worker')
+    throw conflict(
+      'worker_storage_choice_not_applicable',
+      'Worker environment choice is not accepted for this conversation target.'
+    );
+  if (fileInputs?.length)
+    throw new OperationError(
+      'operation_storage_unavailable',
+      'This server cannot take files with a message now. The message was not sent.',
+      503
+    );
+}
+
+/**
+ * Tells the person what became of the message. Only an answer is a success: a Turn that ended
+ * without one is reported with its stored reason, on each repeat of the request too.
+ */
+function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
+  const item = assistantResultItem(turn);
+  if (turn.status !== 'completed' || !item) {
+    const code = turn.error?.code ?? 'internal_agent_aborted';
+    const message = turn.error?.message ?? 'The request ended without an answer.';
+    throw new OperationError(
+      code,
+      message,
+      code === 'context_permission_denied' ? 403 : turn.status === 'failed' ? 502 : 409
+    );
+  }
+  return {
+    outcome: 'answered',
+    explanation: 'The Assistant answered directly.',
+    turn,
+    item,
+    handoff: null,
+    originatingWorkspaceId: workspaceId,
+    originatingThreadId: turn.threadId,
+    receivingWorkspaceId: workspaceId,
+    receivingThreadId: turn.threadId,
+    targetRef,
+    logicalModelId: turn.internalExecution?.logicalModelId ?? null,
+  };
+}

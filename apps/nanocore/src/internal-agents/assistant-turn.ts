@@ -7,6 +7,7 @@ import {
   listUnfinishedConversationTurns,
   submitConversationTurn,
 } from '../runtime/conversation-turns.js';
+import { conversationAnswerId } from '../runtime/core-run-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
 import {
   getTurn,
@@ -42,12 +43,12 @@ export interface AssistantRole {
 
 /** The Item that ended an Assistant Turn. */
 export function assistantResultItem(turn: Turn): Item | undefined {
-  const ids = [resultItemId('answer', turn.id), resultItemId('refusal', turn.id)];
+  const ids = [conversationAnswerId(turn.id), refusalItemId(turn.id)];
   return turn.items.find((item) => ids.includes(item.id));
 }
 
-function resultItemId(kind: 'answer' | 'refusal', turnId: string): string {
-  return deriveEntityId('it', [`assistant-${kind}`, turnId]);
+function refusalItemId(turnId: string): string {
+  return deriveEntityId('it', ['assistant-refusal', turnId]);
 }
 
 export type AssistantTurns = ReturnType<typeof createAssistantTurns>;
@@ -85,7 +86,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       if (outcome.kind === 'answered') {
         const answer: Item = {
           ...base,
-          id: resultItemId('answer', turn.id),
+          id: conversationAnswerId(turn.id),
           type: 'assistant-message',
           ingress: 'provider',
           text: redactInternalAgentText(outcome.text),
@@ -96,7 +97,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       const { code, explanation } = outcome;
       const refusal: Item = {
         ...base,
-        id: resultItemId('refusal', turn.id),
+        id: refusalItemId(turn.id),
         type: 'status',
         ingress: 'core',
         level: 'warning',

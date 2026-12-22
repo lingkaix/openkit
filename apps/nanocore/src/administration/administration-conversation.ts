@@ -3,7 +3,6 @@ import {
   type SubmitAdministrationConversationResponse,
   SubmitAdministrationConversationResponseSchema,
 } from '@openkit/app-api-schemas';
-import { ASSISTANT_RUN_DEADLINE_MS } from '@openkit/config-schema';
 import { type ActorRef, allocateEntityId, type Turn } from '@openkit/protocol';
 import { outputArtifact } from '../artifacts.js';
 import type { Actor } from '../auth/identity.js';
@@ -16,7 +15,12 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import {
+  answerWithModel,
+  lastAnswerText,
+  refused,
+  selectRoleModel,
+} from '../internal-agents/assistant-answer.js';
 import {
   type AssistantOutcome,
   type AssistantRun,
@@ -24,19 +28,8 @@ import {
   assistantResultItem,
 } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
-import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
-import { type AgentMessage, runInternalAgentLoop } from '../internal-agents/internal-agent-loop.js';
-import {
-  type ResolvedInternalRoleProfile,
-  resolveInternalRoleProfile,
-} from '../internal-agents/profile-resolver.js';
-import {
-  internalContextFailure,
-  prepareInternalAgentContext,
-} from '../internal-agents/rolling-context.js';
+import type { AgentMessage } from '../internal-agents/internal-agent-loop.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { resolveLogicalModelSupply } from '../llm/logical-models.js';
-import { recordTurnEnvironment } from '../llm/model-capture.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { ADMINISTRATION_AGENT_ID } from '../runtime/conversation-identity.js';
@@ -59,11 +52,6 @@ import {
 import { createAdministrationNanoHostRuntimeTargetTool } from './nanohost-runtime-target-tool.js';
 
 const TARGET_REF = 'internal-role:administration';
-const DEFAULT_LIMITS = {
-  maxModelTurns: 16,
-  maxToolCalls: 48,
-  deadlineMs: ASSISTANT_RUN_DEADLINE_MS,
-} as const;
 
 /** One administrator's message, admitted for the person's own Workspace. */
 export interface AdministrationMessage {
@@ -73,14 +61,6 @@ export interface AdministrationMessage {
   readonly actorRef: ActorRef;
   readonly authentication: ConversationMessage['authentication'];
 }
-
-type Refusal = Extract<AssistantOutcome, { kind: 'refused' }>;
-
-const refused = (code: string, explanation: string): Refusal => ({
-  kind: 'refused',
-  code,
-  explanation,
-});
 
 /**
  * The private conversation in which an administrator inspects the server and prepares changes.
@@ -120,26 +100,6 @@ export function createAdministrationConversation(
 
   const assertNotPaused = () =>
     assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
-
-  function selectModel(message: AdministrationMessage) {
-    const { actor, history, request } = message;
-    const snapshot = runtimeConfig.current();
-    const { workspaceId } = history.owner;
-    const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
-    const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
-    return resolveInternalRoleProfile({
-      roleId: ADMINISTRATION_AGENT_ID,
-      workspaceId,
-      gatewayConfig: snapshot.gatewayConfig,
-      profilesConfig: snapshot.internalRoleProfiles,
-      providerRegistry: snapshot.providerRegistry,
-      providerSubscriptionAccountManager: gateway.providerSubscriptionAccountManager,
-      providerCredentialConfigured: gateway.providerCredentialConfigured,
-      ...(request.logicalModelId ? { requestedLogicalModelId: request.logicalModelId } : {}),
-      ...(workspaceConfig ? { workspaceConfig } : {}),
-      ...(userConfig ? { userConfig } : {}),
-    });
-  }
 
   function environmentTools(actor: Actor, run: AssistantRun): AdministrationEnvironmentTools {
     // The operations admit each call again; a model's call never counts as one that a person made.
@@ -208,158 +168,42 @@ export function createAdministrationConversation(
     });
   }
 
-  function createProvider(
-    { history, actorRef }: AdministrationMessage,
-    { turn }: AssistantRun,
-    { logicalModel, profile }: ResolvedInternalRoleProfile
-  ) {
+  function answer(message: AdministrationMessage, run: AssistantRun): Promise<AssistantOutcome> {
+    const { actor, actorRef, authentication, history, request } = message;
     const { workspaceId } = history.owner;
-    const { dispatcher, resolveGatewayProvider } = gateway;
-    const { providerSubscriptionAccountManager, providerCredentialConfigured } = gateway;
-    return createInternalAgentGatewayProvider({
-      assertExecutionAvailable: assertNotPaused,
-      capture: {
-        owner: { scope: 'workspace', dataRoot, workspaceId },
-        threadId: turn.threadId,
-        turnId: turn.id,
-      },
-      logicalModel,
-      ...(profile?.reasoningEffort === undefined
-        ? {}
-        : { reasoningEffort: profile.reasoningEffort }),
-      resolveLogicalModelSupply: (logicalModelId) =>
-        resolveLogicalModelSupply(
-          runtimeConfig.current(),
-          logicalModelId,
-          providerSubscriptionAccountManager,
-          providerCredentialConfigured
-        ),
-      dispatcher,
-      resolveGatewayProvider,
-      providerSubscriptionAccountManager,
-      promptCacheScope: { sessionId: `administration:${turn.threadId}`, workspaceId },
-      usageEndpoint: 'responses',
-      callContext: {
-        authorityActor: actorRef,
-        agentId: ADMINISTRATION_AGENT_ID,
+    return answerWithModel(services, gateway, run, {
+      name: 'Administration',
+      actorRef,
+      authentication,
+      selection: selectRoleModel(services, gateway, {
+        roleId: ADMINISTRATION_AGENT_ID,
+        userId: actor.userId,
         workspaceId,
-        family: 'llm',
+        logicalModelId: request.logicalModelId,
+      }),
+      systemPrompt: assembleBuiltInSystemPrompt('administration', {
+        workspaceId,
+        threadId: run.turn.threadId,
+        workspaceKind: 'personal',
+      }),
+      text: request.input,
+      tools: createTools(message, run),
+      assertCurrent: () => asAdministrator(actor, async () => {}),
+      refusalOf: (error) =>
+        error instanceof DeploymentAdminRequiredError
+          ? refused(
+              'deployment_admin_required',
+              'Current deployment administrator authority was lost before publication.'
+            )
+          : null,
+      readAnswer: answerText,
+      usage: {
+        agentId: ADMINISTRATION_AGENT_ID,
         operation: 'administration',
-        capabilityId: 'inference.local.administration',
-        providerRef: null,
-        requestId: null,
-        serviceRef: 'llm-gateway',
-        redactionClass: 'metadata-only',
         summary: 'Private administration Assistant LLM call.',
+        endpoint: 'responses',
       },
     });
-  }
-
-  async function answer(
-    message: AdministrationMessage,
-    run: AssistantRun
-  ): Promise<AssistantOutcome> {
-    const { actor, history, request } = message;
-    const { turn, signal } = run;
-    let answering = false;
-    try {
-      assertNotPaused();
-      const selection = selectModel(message);
-      if (!selection)
-        return refused(
-          'administration_execution_failed',
-          'Administration has no admitted logical model for this request.'
-        );
-      const { logicalModel, profile } = selection;
-      if (
-        !logicalModel.capabilities.includes('responses') ||
-        !logicalModel.capabilities.includes('tool-calling')
-      )
-        return refused(
-          'administration_execution_failed',
-          'Administration requires an admitted logical model with responses and tool-calling capabilities.'
-        );
-      const tools = createTools(message, run);
-      const systemPrompt = assembleBuiltInSystemPrompt('administration', {
-        workspaceId: history.owner.workspaceId,
-        threadId: turn.threadId,
-        workspaceKind: 'personal',
-      });
-      await recordTurnEnvironment({ ...history, caller: CORE_CALLER }, turn.id, {
-        systemPrompt,
-        tools,
-      });
-      const provider = createProvider(message, run, selection);
-      const model = {
-        logicalModelId: logicalModel.id,
-        capabilities: logicalModel.capabilities,
-        modelFamilyId: logicalModel.modelFamilyId,
-      };
-      const window = await prepareInternalAgentContext({
-        history,
-        turn,
-        systemPrompt,
-        tools,
-        model,
-        bounds: logicalModel.contract ?? { context: undefined, output: undefined },
-        requiredMessages: [{ role: 'user', content: [{ type: 'text', text: request.input }] }],
-        profileId: profile?.id ?? null,
-        limits: profile?.limits ?? DEFAULT_LIMITS,
-        signal,
-        assertCurrent: () => asAdministrator(actor, async () => {}),
-        callProvider: provider,
-      });
-      answering = true;
-      const exit = await runInternalAgentLoop(
-        {
-          systemPrompt,
-          tools,
-          model,
-          messages: window.messages,
-          limits: window.limits,
-          signal: window.signal,
-        },
-        async (call) => {
-          await window.assertCurrent();
-          return provider(call);
-        }
-      );
-      // The answer is shown only to somebody who is still an administrator.
-      await window.assertCurrent();
-      if (exit.kind === 'quiescent') {
-        const text = answerText(exit.messages);
-        return text
-          ? { kind: 'answered', text }
-          : refused(
-              'internal_agent_empty_answer',
-              'Administration returned no publishable answer.'
-            );
-      }
-      return refused(
-        exit.kind === 'failed'
-          ? exit.code
-          : exit.kind === 'limit_reached'
-            ? `internal_agent_${exit.limit}_limit`
-            : 'internal_agent_aborted',
-        'Administration could not complete this bounded run.'
-      );
-    } catch (error) {
-      if (signal.aborted)
-        return refused('internal_agent_aborted', 'Administration was interrupted.');
-      if (error instanceof DeploymentAdminRequiredError)
-        return refused(
-          'deployment_admin_required',
-          'Current deployment administrator authority was lost before publication.'
-        );
-      const failure = internalContextFailure(error);
-      if (!failure) throw error;
-      return answering && failure.code === 'internal_agent_context_deadline'
-        ? refused(
-            'internal_agent_deadline_limit',
-            'The admitted deadline expired during Administration answer production.'
-          )
-        : refused(failure.code, failure.message);
-    }
   }
 
   /** Answers one message. A repeat of the request returns the first answer. */
@@ -435,12 +279,7 @@ function response(turn: Turn, workspaceId: string): SubmitAdministrationConversa
 
 /** The text of the answer. A refusal to widen one's own authority is always part of it. */
 function answerText(messages: readonly AgentMessage[]): string {
-  const last = messages.at(-1);
-  if (last?.role !== 'assistant') return '';
-  const text = last.content
-    .flatMap((part) => (part.type === 'text' ? [part.text] : []))
-    .join('')
-    .trim();
+  const text = lastAnswerText(messages);
   const refusedWidening = messages.some(
     (message) =>
       message.role === 'tool' &&

@@ -263,7 +263,7 @@ function committedMeaning(input: Commit) {
 }
 
 /** The Item that shows one Artifact version in a Turn. */
-function artifactReference(
+export function artifactReference(
   artifact: Artifact,
   place: {
     readonly owner: ReturnType<typeof ownerOf>;

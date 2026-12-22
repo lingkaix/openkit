@@ -1,0 +1,128 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  type ModelProvider,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
+import { importFile } from '../test-support/workspace-content.js';
+
+const targetRef = 'internal-role:assistant';
+
+let core: Core;
+let provider: ModelProvider;
+let team: Awaited<ReturnType<typeof seedTeam>>;
+let own: { readonly workspaceId: string; readonly threadId: string };
+let shared: typeof own;
+
+beforeAll(async () => {
+  team = await seedTeam();
+  provider = await startModelProvider();
+  await useModelProvider(team.dataRoot, provider);
+  await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
+  core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  const { workspaceId, owner } = team;
+  const open = async (input: object) => ({
+    workspaceId,
+    threadId: ok(await core.call('thread.create', { workspaceId, ...input }, owner.session))
+      .id as string,
+  });
+  own = await open({ name: 'Mine' });
+  shared = await open({ name: 'Ours', visibility: 'workspace' });
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const submit = (input: object, requestId: string = randomUUID(), person = team.owner) =>
+  core.call('conversation.submit', { ...own, targetRef, ...input }, person.session, requestId);
+
+it('answers with the conversation so far, once for each request', async () => {
+  provider.answer = () => ({ text: 'Forty-two.' });
+  const requestId = randomUUID();
+  const first = await submit({ input: 'What is the number?' }, requestId);
+  expect(first.status).toBe(200);
+  expect(first.body).toMatchObject({
+    outcome: 'answered',
+    receivingThreadId: own.threadId,
+    turn: { status: 'completed', agentId: 'quick-chat' },
+    item: { type: 'assistant-message', text: 'Forty-two.' },
+  });
+  const asked = provider.requests.length;
+  expect((await submit({ input: 'What is the number?' }, requestId)).body).toEqual(first.body);
+  expect(provider.requests).toHaveLength(asked);
+  expect(await submit({ input: 'Another question' }, requestId)).toMatchObject({
+    status: 409,
+    body: { code: 'idempotency_key_conflict' },
+  });
+
+  ok(await submit({ input: 'And why?' }));
+  expect(provider.requests.at(-1)?.raw).toContain('Forty-two.');
+});
+
+it('shows an Artifact that the person points to, and gives the model its start', async () => {
+  provider.answer = () => ({ text: 'I see it.' });
+  const { workspaceId, owner } = team;
+  const file = { title: 'Notes', bytes: `The launch code is pelican.` };
+  const imported = ok(await importFile(core, workspaceId, file, owner.session));
+  const { artifactId } = imported;
+  const artifactRefs = [{ artifactId, artifactVersion: 1 }];
+  const { turn } = ok(await submit({ input: 'What does it say?', artifactRefs }));
+  expect(turn.items.map(({ type }: { type: string }) => type)).toEqual([
+    'user-message',
+    'artifact-reference',
+    'assistant-message',
+  ]);
+  expect(turn.items[1]).toMatchObject({ artifactId, artifactVersion: 1, title: 'Notes' });
+  expect(provider.requests.at(-1)?.raw).toContain('pelican');
+
+  const asked = provider.requests.length;
+  const missing = [{ artifactId, artifactVersion: 2 }];
+  expect((await submit({ input: 'And this?', artifactRefs: missing })).status).toBe(404);
+  expect(provider.requests).toHaveLength(asked);
+});
+
+it('runs a Tool with what the person may do, and only the offered ones', async () => {
+  const offered: string[] = [];
+  provider.answer = ({ body, raw }) => {
+    if (body.messages.at(-1).role === 'tool') return { text: raw.includes('Shared') ? 'S' : 'N' };
+    offered.push(...body.tools.map((tool: { function: { name: string } }) => tool.function.name));
+    return { toolCalls: [{ name: 'workspace_dashboard', arguments: {} }] };
+  };
+  ok(await submit({ input: 'How is the Workspace?' }));
+  expect(offered).toEqual(expect.arrayContaining(['workspace_dashboard', 'memory_ask']));
+  // Work that a Worker does needs a person who confirms it.
+  expect(offered.filter((name) => /^task|shell/.test(name))).toEqual([]);
+});
+
+it('offers the Assistant in the private conversation, and no new shared one', async () => {
+  const { workspaceId, owner, member } = team;
+  const targets = async (input: object) =>
+    ok(await core.call('conversation.targets', { workspaceId, ...input }, owner.session));
+  const { targets: inPrivate, defaultTargetRef } = await targets({ threadId: own.threadId });
+  expect(defaultTargetRef).toBe(targetRef);
+  expect(inPrivate[0]).toMatchObject({ targetRef, availability: 'available' });
+  // Nothing on this server can run a Worker.
+  expect(inPrivate.at(-1)).toMatchObject({
+    targetRef: 'new-task-worker',
+    availability: 'unavailable',
+  });
+  const inShared = await targets({ threadId: shared.threadId });
+  expect(inShared.targets[0]).toMatchObject({ targetRef, availability: 'unavailable' });
+
+  for (const [input, code] of [
+    [{ ...shared, input: 'Hello' }, 'target_unavailable'],
+    [{ input: 'Hello', targetRef: 'warm-worker:unknown:' }, 'target_missing'],
+    [{ input: 'Hello', targetRef: 'new-task-worker' }, 'target_unavailable'],
+    [{ input: 'Hello', logicalModelId: 'unknown' }, 'model_not_allowed'],
+  ] as const)
+    expect(await submit(input)).toMatchObject({ status: 409, body: { code } });
+  expect(await submit({ input: 'Hello' }, randomUUID(), member)).toMatchObject({
+    status: expect.toSatisfy((status: number) => status === 403 || status === 404),
+  });
+});

@@ -1,6 +1,7 @@
 import { createAgentsModule } from './agents.js';
 import { createAssistantModule } from './assistant.js';
 import { createChannelsModule } from './channels.js';
+import { createConversationsModule } from './conversations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import { createEntryModule } from './entry.js';
 import { createExecutionModule } from './execution.js';
@@ -44,6 +45,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createChannelsModule(services),
     assistant,
     createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
+    createConversationsModule(services, gateway, assistant.turns, execution.turnExecution),
   ];
   // Entry joins what the other owners offer, so it is the last one.
   return [
