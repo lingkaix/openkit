@@ -5,6 +5,7 @@ import {
   type McpToolDefinitionAdmission,
   readMcpToolSchemaSnapshotOffMain,
 } from './capability/gateway-storage.js';
+import { OperationError } from './operation-error.js';
 import type { GateRecord } from './runtime/gate.js';
 import { readToolDefinitions } from './runtime/team-tools.js';
 import { type DefinitionReview, readDefinitionReview } from './runtime/tool-definition-review.js';
@@ -20,6 +21,19 @@ const SHOWN_BY_OWNER: Readonly<Record<string, string>> = {
   'channel.publish': 'The exact publication body is not available here.',
   'memory.forget': 'The Memory that would be forgotten is not available here.',
 };
+
+/**
+ * Refuses a grant whose exact effect nobody can see. A denial needs no effect, and a request that
+ * holds neither a call nor a command has none beyond its own text.
+ */
+export async function requireExactEffect(dataRoot: string, gate: GateRecord): Promise<void> {
+  if (!gate.serverId && !gate.governedIntent) return;
+  const operation = gate.serverId ? undefined : gate.governedIntent?.operation;
+  if (typeof operation === 'string' && Object.hasOwn(SHOWN_BY_OWNER, operation)) return;
+  const effect = await approvalEffect(dataRoot, gate);
+  if (effect.status === 'unavailable')
+    throw new OperationError('approval_preview_unavailable', effect.reason, 409);
+}
 
 type Tools = McpToolDefinitionAdmission['tools'];
 

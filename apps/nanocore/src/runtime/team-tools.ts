@@ -113,6 +113,13 @@ export async function requireCurrentDefinitionReview(
     );
 }
 
+/**
+ * The Tools that worked when a Turn used a server first, by server. A definition that is accepted
+ * later reaches the next Turn. The package object lives as long as the Tools of its Worker can be
+ * used: after a restart of Core this Worker has none.
+ */
+const firstOffers = new WeakMap<AgentEnvironmentPackage, Map<string, ReadonlySet<string>>>();
+
 /** Opens the tool servers of the team for the package of one Worker. */
 export function createTeamToolServers(
   { dataRoot, runtimeConfig, vault }: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'vault'>,
@@ -216,7 +223,7 @@ export function createTeamToolServers(
     }
 
     /** Reads the definitions of the server and binds this Turn to them. */
-    async function observe(use: ToolUse): Promise<void> {
+    async function observe(use: ToolUse): Promise<string> {
       const { id: callId } = await startCapabilityCallOffMain(owner, {
         callId: allocateEntityId('cap'),
         context: {
@@ -269,7 +276,7 @@ export function createTeamToolServers(
         throw error;
       }
       await finishCapabilityCallOffMain(owner, { callId, status: 'succeeded', errorCode: null });
-      await requestReview(callId, use);
+      return callId;
     }
 
     /** Asks an administrator about changed definitions. Core knows then whether they need it. */
@@ -336,15 +343,29 @@ export function createTeamToolServers(
     async function offered(use: ToolUse): Promise<Snapshot> {
       await requireCurrent(use);
       let bound = await readBound();
+      let observation: string | null = null;
       if (!bound && !use.approvedBy) {
-        await observe(use);
+        observation = await observe(use);
         bound = await readBound();
       }
       const latest = await readToolDefinitions(dataRoot, workspaceId, serverId);
       if (!bound || !latest) return { schemaSnapshotId: '', tools: [] };
+      const works = usable(bound, latest);
+      // The first offer is fixed before anybody is asked to accept what it leaves out.
+      const first = firstOfferOf(works);
+      if (observation) await requestReview(observation, use);
       if (schemaPolicy === 'pinned' && latest.schemaSnapshotId !== bound.schemaSnapshotId)
         throw drifted();
-      return { schemaSnapshotId: bound.schemaSnapshotId, tools: usable(bound, latest) };
+      const tools = use.approvedBy ? works : works.filter(({ name }) => first.has(name));
+      return { schemaSnapshotId: bound.schemaSnapshotId, tools };
+    }
+
+    function firstOfferOf(works: Snapshot['tools']): ReadonlySet<string> {
+      const offers = firstOffers.get(environment) ?? new Map<string, ReadonlySet<string>>();
+      firstOffers.set(environment, offers);
+      const first = offers.get(serverId) ?? new Set(works.map(({ name }) => name));
+      offers.set(serverId, first);
+      return first;
     }
 
     return {
@@ -362,7 +383,9 @@ export function createTeamToolServers(
             health: gateway.getServerHealth({ server, workspaceId }),
             // Before anybody used the server, only what the Agent was given is known.
             toolNames: latest
-              ? usable((await readBound()) ?? latest, latest).map(({ name }) => name)
+              ? usable((await readBound()) ?? latest, latest)
+                  .map(({ name }) => name)
+                  .filter((name) => firstOffers.get(environment)?.get(serverId)?.has(name) ?? true)
               : supplied.allowedTools,
           };
         } catch (error) {

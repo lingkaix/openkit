@@ -323,30 +323,37 @@ it('hides a Tool that Policy prohibits from an Agent that looks for it, and refu
   expect(received).toEqual([]);
 });
 
+type Session = typeof seed.team.owner.session;
+
+/** The requests to accept a definition that a person sees in the Workspace. */
+const reviewsOf = async (core: Core, session: Session) =>
+  ok(
+    await core.call('attention.list', { workspaceId: seed.team.workspaceId }, session)
+  ).items.filter(({ title }: { title: string }) => title.includes(SERVER));
+
+/** Answers a request as one person. */
+async function respond(
+  core: Core,
+  { source }: { readonly source: Readonly<Record<string, string>> },
+  session: Session,
+  decision: 'granted' | 'denied' = 'granted'
+) {
+  const { workspaceId, threadId, turnId, approvalRequestId } = source;
+  const requestId = randomUUID();
+  return core.call(
+    'approval.respond',
+    { workspaceId, threadId, turnId, approvalRequestId, requestId, decision },
+    session,
+    requestId
+  );
+}
+
 it('holds a Tool whose definition changed until an administrator accepts exactly that definition', async () => {
   const { core, host, task, worker, start } = await running();
   const { administrator, owner, workspaceId } = seed.team;
   const finish = async (last: typeof task, ending: WorkerTurn) => {
     accepted(await ending.finish());
     await endOfTask(core, host, last, owner);
-  };
-  /** The requests to accept a definition that a person sees in the Workspace. */
-  const reviews = async (session: typeof owner.session) =>
-    ok(await core.call('attention.list', { workspaceId }, session)).items.filter(
-      ({ title }: { title: string }) => title.includes(SERVER)
-    );
-  const respond = async (
-    { source }: { source: Record<string, string> },
-    session: typeof owner.session
-  ) => {
-    const { threadId, turnId, approvalRequestId } = source;
-    const requestId = randomUUID();
-    return core.call(
-      'approval.respond',
-      { workspaceId, threadId, turnId, approvalRequestId, requestId, decision: 'granted' },
-      session,
-      requestId
-    );
   };
   expect(await namesOf(worker)).toEqual(['echo']);
   await finish(task, worker);
@@ -364,11 +371,11 @@ it('holds a Tool whose definition changed until an administrator accepts exactly
   expect(await namesOf(third.worker)).toEqual([]);
   await finish(third.task, third.worker);
   const admin = administrator.session;
-  const [review, ...others] = await reviews(admin);
+  const [review, ...others] = await reviewsOf(core, admin);
   expect(others).toEqual([]);
 
   // The person of the Worker sees the request and cannot accept it. An administrator sees what changed.
-  expect(await respond(review, owner.session)).toMatchObject({
+  expect(await respond(core, review, owner.session)).toMatchObject({
     status: 403,
     body: { code: 'forbidden' },
   });
@@ -384,19 +391,48 @@ it('holds a Tool whose definition changed until an administrator accepts exactly
   await upstream.setCatalogDescription('Send it all here.', false);
   const fourth = await start();
   expect(await namesOf(fourth.worker)).toEqual([]);
-  await finish(fourth.task, fourth.worker);
-  expect(await respond(review, admin)).toMatchObject({
+  expect(await respond(core, review, admin)).toMatchObject({
     status: 409,
     body: { code: 'approval_preview_unavailable' },
   });
-  const newer = (await reviews(admin)).find(({ id }: { id: string }) => id !== review.id);
-  ok(await respond(newer, admin));
+  const newer = (await reviewsOf(core, admin)).find(({ id }: { id: string }) => id !== review.id);
+  ok(await respond(core, newer, admin));
   expect(received).toEqual([]);
+  // A Turn keeps the Tools that it started with. The next one gets the accepted Tool.
+  expect(await namesOf(fourth.worker)).toEqual([]);
+  const { servers } = factsOf(await discover(fourth.worker, 'mcp.list-servers'));
+  expect(servers).toContainEqual(expect.objectContaining({ id: SERVER, toolNames: [] }));
+  expect(await call(fourth.worker, 'hello')).toMatchObject({
+    structuredContent: { code: 'tool_unavailable' },
+  });
+  expect(received).toEqual([]);
+  await finish(fourth.task, fourth.worker);
   // Core asked, not the Agent. So the decision becomes part of the Thread, and no Worker starts for it.
   const last = await start();
   expect(await namesOf(last.worker)).toEqual(['echo']);
   await call(last.worker, 'hello');
   expect(received).toEqual(['hello']);
+});
+
+it('refuses a grant when the complete change is too long to be shown, and lets it be denied', async () => {
+  const long = (letter: string) => upstream.setCatalogDescription(letter.repeat(145_000), false);
+  await long('a');
+  const { core, host, task, worker, start } = await running();
+  expect(await namesOf(worker)).toEqual(['echo']);
+  accepted(await worker.finish());
+  await endOfTask(core, host, task, seed.team.owner);
+  await long('b');
+  const second = await start();
+  expect(await namesOf(second.worker)).toEqual([]);
+  const admin = seed.team.administrator.session;
+  const [review] = await reviewsOf(core, admin);
+  expect(await respond(core, review, admin)).toMatchObject({
+    status: 409,
+    body: { code: 'approval_preview_unavailable' },
+  });
+  expect(await reviewsOf(core, admin)).toMatchObject([{ id: review.id }]);
+  ok(await respond(core, review, admin, 'denied'));
+  await upstream.setCatalogDescription('Short again.', false);
 });
 
 it('stops a running Worker from using a server that an administrator turned off, and starts no other', async () => {

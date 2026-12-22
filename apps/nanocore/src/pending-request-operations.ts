@@ -1,6 +1,7 @@
 import type { PENDING_REQUEST_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ApprovalRequestSchema, PendingRequestOutcomeSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import { requireExactEffect } from './approval-effect.js';
 import type { Actor } from './auth/identity.js';
 import { KernelCommandError } from './generative-kernel/errors.js';
 import { KnowledgePageValidationError } from './knowledge/okf.js';
@@ -136,6 +137,12 @@ export function createPendingRequestOperationImplementations({
           const current = await getGate(dataRoot, target, input.approvalRequestId, caller);
           if (current) {
             await checkCommandIntent(current, actor);
+            // Only a person who may decide learns why it cannot be granted. The write refuses others.
+            if (
+              current.responsibleUserId === actor.userId ||
+              actorAuthority.isDeploymentAdministrator
+            )
+              await requireExactEffect(dataRoot, current);
           }
         }
         const { record, replayed } = await respondGate(dataRoot, target, {
