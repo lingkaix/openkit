@@ -7,6 +7,10 @@ import type {
   ConfigSaveInput,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type {
+  FileWorkerGatewaySupplyObservation,
+  GatewaySupplySubscriptionPairInput,
+} from '../llm/gateway-supply-worker-ops.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
 import type {
   WorkspaceExportSnapshotOutput,
@@ -385,6 +389,16 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
       readonly name: string;
       readonly expectedBaseDigest: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'observe-gateway-supply';
+      readonly dataRoot: string;
+      readonly vaultStoreDir: string;
+      readonly vaultMasterKey: Uint8Array;
+      readonly vaultReferenceIds: readonly string[];
+      readonly subscriptionPairs: readonly GatewaySupplySubscriptionPairInput[];
+      readonly nowIso?: string | undefined;
     };
 
 /** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
@@ -502,7 +516,12 @@ export type FileWorkerSyncWorkspaceConfigNameResult =
   | { readonly synced: true; readonly changed: boolean }
   | { readonly synced: false; readonly reason: 'base-changed' };
 
-export type { RawWorkspaceConfigFiles, SerializedAepSnapshotRecord };
+export type {
+  FileWorkerGatewaySupplyObservation,
+  GatewaySupplySubscriptionPairInput,
+  RawWorkspaceConfigFiles,
+  SerializedAepSnapshotRecord,
+};
 
 /** Result of off-Main Workspace export verification before archive streaming. */
 export interface FileWorkerWorkspaceExportVerifyResult {

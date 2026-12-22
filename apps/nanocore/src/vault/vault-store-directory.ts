@@ -1,5 +1,4 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
-import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
 import { VaultBackendError } from './vault-backend.js';
@@ -98,40 +97,6 @@ export function assertEncryptedFileVaultDirectory(directoryPath: string): string
     throw invalidStoreDirectoryError('Vault directory could not be validated securely.', {
       cause: error,
     });
-  }
-}
-
-/**
- * Validates one existing owner-only encrypted-file Vault directory asynchronously off Main.
- *
- * @param directoryPath Existing directory path.
- * @returns Canonical directory path.
- * @throws VaultBackendError when the path is a symlink, wrong node type, or not mode 0700.
- */
-export async function assertEncryptedFileVaultDirectoryAsync(
-  directoryPath: string
-): Promise<string> {
-  try {
-    const stats = await lstat(directoryPath);
-
-    if (
-      stats.isSymbolicLink() ||
-      !stats.isDirectory() ||
-      (stats.mode & 0o777) !== REQUIRED_STORE_DIRECTORY_MODE
-    ) {
-      throw invalidStoreDirectoryError('Vault directory is not an owner-only regular directory.');
-    }
-
-    return await realpath(directoryPath);
-  } catch (error) {
-    if (error instanceof VaultBackendError) {
-      throw error;
-    }
-    throw new VaultBackendError(
-      'backend-unavailable',
-      'Vault directory could not be validated securely.',
-      { cause: error }
-    );
   }
 }
 

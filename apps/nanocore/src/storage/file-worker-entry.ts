@@ -98,6 +98,7 @@ import {
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { decodeSourcePointer } from '../knowledge/source-pointers.js';
+import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
   listExportableAgentEnvironmentPackageSnapshotsInWorker,
@@ -4830,6 +4831,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'sync-workspace-config-name': {
       return syncWorkspaceConfigNameSync(request);
+    }
+
+    case 'observe-gateway-supply': {
+      return observeGatewaySupplyInWorker(request);
     }
   }
 }

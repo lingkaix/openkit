@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
+import { type TransferListItem, Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
 import type {
   ConfigDeleteInput,
@@ -27,6 +27,7 @@ import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
   FileWorkerErrorCode,
+  FileWorkerGatewaySupplyObservation,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
@@ -42,6 +43,7 @@ import type {
   FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
   FileWorkerWorkspaceRestoreSlotEntry,
+  GatewaySupplySubscriptionPairInput,
   SerializedAepSnapshotRecord,
   WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
@@ -115,7 +117,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'find-aep-snapshot' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-aep-snapshots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-aep-snapshot-by-id' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'sync-workspace-config-name' }>, 'id'>;
+  | Omit<Extract<FileWorkerRequest, { kind: 'sync-workspace-config-name' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'observe-gateway-supply' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -252,7 +255,11 @@ class SharedFileWorkerClient {
     return slot;
   }
 
-  async call<T>(request: FileWorkerCallRequest, signal?: AbortSignal): Promise<T> {
+  async call<T>(
+    request: FileWorkerCallRequest,
+    signal?: AbortSignal,
+    transferList?: readonly TransferListItem[]
+  ): Promise<T> {
     if (signal?.aborted) {
       throw new FileWorkerError('io_error', 'File operation aborted.');
     }
@@ -270,7 +277,7 @@ class SharedFileWorkerClient {
     slot.worker.ref();
 
     try {
-      slot.worker.postMessage({ ...request, id } as FileWorkerRequest);
+      slot.worker.postMessage({ ...request, id } as FileWorkerRequest, transferList);
     } catch (error) {
       slot.pending.delete(id);
       if (slot.pending.size === 0 && this.slot === slot) {
@@ -1024,4 +1031,48 @@ export function fileWorkerSyncWorkspaceConfigName(
     { kind: 'sync-workspace-config-name', ...input },
     signal
   );
+}
+
+/**
+ * Observes Gateway Vault and subscription supply inside the shared off-Main file worker,
+ * transferring the caller's dedicated key buffer off Main and zeroizing it on any early failure.
+ */
+export async function fileWorkerObserveGatewaySupply(
+  input: {
+    readonly dataRoot: string;
+    readonly vaultStoreDir: string;
+    readonly vaultMasterKey: Uint8Array;
+    readonly vaultReferenceIds: readonly string[];
+    readonly subscriptionPairs: readonly GatewaySupplySubscriptionPairInput[];
+    readonly nowIso?: string | undefined;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerGatewaySupplyObservation> {
+  const dedicatedKey =
+    input.vaultMasterKey.byteOffset === 0 &&
+    input.vaultMasterKey.byteLength === input.vaultMasterKey.buffer.byteLength
+      ? input.vaultMasterKey
+      : new Uint8Array(input.vaultMasterKey);
+  if (dedicatedKey !== input.vaultMasterKey) {
+    input.vaultMasterKey.fill(0);
+  }
+  try {
+    return await sharedFileWorker.call<FileWorkerGatewaySupplyObservation>(
+      {
+        kind: 'observe-gateway-supply',
+        dataRoot: input.dataRoot,
+        vaultStoreDir: input.vaultStoreDir,
+        vaultMasterKey: dedicatedKey,
+        vaultReferenceIds: input.vaultReferenceIds,
+        subscriptionPairs: input.subscriptionPairs,
+        ...(input.nowIso ? { nowIso: input.nowIso } : {}),
+      },
+      signal,
+      [dedicatedKey.buffer]
+    );
+  } finally {
+    if (dedicatedKey.byteLength > 0) {
+      dedicatedKey.fill(0);
+    }
+  }
 }

@@ -27,6 +27,14 @@ export interface VaultUnlockInput {
   readonly masterKey: Uint8Array;
 }
 
+/** Off-Main observation descriptor carrying a dedicated key copy for worker transfer and zeroization. */
+export interface VaultOffMainObserveDescriptor {
+  readonly backendKind: 'encrypted-file';
+  readonly storeDir: string;
+  readonly masterKey: Uint8Array;
+  readonly nowIso?: string | undefined;
+}
+
 /** Process-local vault unlock state. */
 export interface VaultUnlockState {
   /**
@@ -51,6 +59,11 @@ export interface VaultUnlockState {
    * @returns Locked backend projection.
    */
   lock(): VaultBackend;
+  /**
+   * Returns a freshly copied off-Main observation descriptor while unlocked, or null when locked.
+   * Callers must transfer or zeroize `masterKey` immediately after handing it to the file worker.
+   */
+  observeOffMainDescriptor(): VaultOffMainObserveDescriptor | null;
 }
 
 /**
@@ -142,6 +155,16 @@ class ProcessVaultUnlockState implements VaultUnlockState {
     this.masterKey = null;
     this.currentBackend = this.lockedBackend();
     return this.currentBackend;
+  }
+
+  public observeOffMainDescriptor(): VaultOffMainObserveDescriptor | null {
+    if (!this.masterKey) return null;
+    return {
+      backendKind: this.input.backendKind,
+      storeDir: this.input.storeDir,
+      masterKey: new Uint8Array(this.masterKey),
+      ...(this.input.now ? { nowIso: this.input.now() } : {}),
+    };
   }
 
   /**

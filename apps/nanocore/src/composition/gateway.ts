@@ -46,12 +46,13 @@ import {
 import {
   createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
-  observeProviderCredentialConfiguredAsync,
+  readVaultReferenceId,
 } from '../providers/vault-credential-resolver.js';
 import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
 } from '../runtime/worker-mcp-gateway.js';
+import { fileWorkerObserveGatewaySupply } from '../storage/file-worker-client.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -243,12 +244,16 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     snapshot: RuntimeConfigSnapshot = runtimeConfig.current()
   ): Promise<ObservedGatewaySupply> => {
     const profiles = snapshot.providerRegistry.list();
-    const secretRefs = profiles.map((profile) => profile.secretRef);
+    const vaultReferenceIds = new Set<string>();
     const subscriptionPairs: Array<{
       readonly subscriptionProviderId: SubscriptionProviderId;
       readonly accountSlotId: ProviderSubscriptionAccountSlotId;
     }> = [];
     for (const profile of profiles) {
+      if (profile.secretRef && fallbackSecretRef(profile.secretRef) == null) {
+        const referenceId = readVaultReferenceId(profile.secretRef);
+        if (referenceId) vaultReferenceIds.add(referenceId);
+      }
       if (profile.kind !== 'oauth') continue;
       const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
       if (!accountSlotId) continue;
@@ -262,14 +267,71 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
         subscriptionPairs.push({ subscriptionProviderId: family, accountSlotId });
       }
     }
-    const [credentialConfigured, subscriptionAccounts] = await Promise.all([
-      observeProviderCredentialConfiguredAsync({
-        vaultBackend: () => vault.backend(),
-        fallback: fallbackSecretRef,
-        secretRefs,
-      }),
-      providerSubscriptionAccountManager.observeGatewaySupplyAsync(subscriptionPairs),
-    ]);
+
+    let providerCredentials: Readonly<Record<string, { readonly hasCurrentVersion: boolean }>> = {};
+    let subscriptionUnavailableReasons: Readonly<Record<string, string | null>> = {};
+
+    const lockedReasons = () => {
+      const reasons: Record<string, string | null> = {};
+      for (const pair of subscriptionPairs) {
+        reasons[`${pair.subscriptionProviderId}:${pair.accountSlotId}`] =
+          'subscription_vault_unavailable';
+      }
+      return reasons;
+    };
+
+    const descriptor = vault.observeOffMainDescriptor();
+    if (!descriptor) {
+      subscriptionUnavailableReasons = lockedReasons();
+    } else if (vaultReferenceIds.size === 0 && subscriptionPairs.length === 0) {
+      descriptor.masterKey.fill(0);
+    } else {
+      try {
+        const observed = await fileWorkerObserveGatewaySupply({
+          dataRoot,
+          vaultStoreDir: descriptor.storeDir,
+          vaultMasterKey: descriptor.masterKey,
+          vaultReferenceIds: [...vaultReferenceIds],
+          subscriptionPairs,
+          ...(descriptor.nowIso ? { nowIso: descriptor.nowIso } : {}),
+        });
+        if (vault.backend().health().state === 'available') {
+          providerCredentials = observed.providerCredentials;
+          subscriptionUnavailableReasons = observed.subscriptionUnavailableReasons;
+        } else {
+          subscriptionUnavailableReasons = lockedReasons();
+        }
+      } catch {
+        subscriptionUnavailableReasons = lockedReasons();
+      } finally {
+        if (descriptor.masterKey.byteLength > 0) {
+          descriptor.masterKey.fill(0);
+        }
+      }
+    }
+
+    const credentialConfigured: ProviderCredentialConfigured = (secretRef, purpose) => {
+      if (!secretRef) return false;
+      const fallbackValue = fallbackSecretRef(secretRef);
+      if (fallbackValue != null) return Boolean(fallbackValue);
+      const referenceId = readVaultReferenceId(secretRef);
+      if (!referenceId) return false;
+      const observed = providerCredentials[referenceId];
+      if (!observed) return false;
+      return purpose === 'handover' ? observed.hasCurrentVersion : true;
+    };
+    const subscriptionAccounts: Pick<
+      ProviderSubscriptionAccountManager,
+      'gatewayUnavailableReason'
+    > = {
+      gatewayUnavailableReason: (pair) => {
+        const key = `${pair.subscriptionProviderId}:${pair.accountSlotId}`;
+        return key in subscriptionUnavailableReasons
+          ? (subscriptionUnavailableReasons[key] ?? null)
+          : 'subscription_account_integrity_unavailable';
+      },
+    };
+
     const available = computeModelsAvailableFromSupply(
       snapshot,
       subscriptionAccounts,
