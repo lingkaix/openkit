@@ -90,8 +90,8 @@ it('A-STO-15: closes the Workspace and its apps clean, also a cold one, and lets
 it.each([
   ['of a restore, with the earlier generation still selected', "SET lifecycle_state = 'restoring'"],
   [
-    'of a creation, with no generation yet',
-    "SET lifecycle_state = 'creating', active_db_generation = NULL",
+    'of a restore into a new Workspace, with no generation yet',
+    "SET lifecycle_state = 'restoring', active_db_generation = NULL",
   ],
 ])(
   'A-STO-21: closes a cold Workspace and its app clean in the state %s',
@@ -103,7 +103,6 @@ it.each([
     for (const suffix of ['', '-wal']) copyFileSync(`${base}${suffix}`, `${base}.copy${suffix}`);
     live.close();
     for (const suffix of ['', '-wal']) renameSync(`${base}.copy${suffix}`, `${base}${suffix}`);
-    fixture.core.pragma('ignore_check_constraints = ON');
     fixture.core.exec(`UPDATE workspace_registry ${change}`);
     await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
       for (const file of [base, path]) {

@@ -1,10 +1,11 @@
 import { allocateEntityId } from '@openkit/protocol';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   createStorageOperationRegistry,
   defineOwnerStorageOperations,
   executeRegisteredStorageWrite,
+  StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
@@ -94,7 +95,12 @@ it('finds a delivery that is kept forever, however old it is', () => {
 });
 
 /** Records one note under an id that each attempt allocates anew. */
-function note(requestId: string, text: string, auditEventId = allocateEntityId('aud')) {
+function note(
+  requestId: string,
+  text: string,
+  checkPriorEffectOnMiss: () => undefined = () => undefined
+) {
+  const auditEventId = allocateEntityId('aud');
   interface Note {
     readonly requestId: string;
     readonly text: string;
@@ -131,7 +137,7 @@ function note(requestId: string, text: string, auditEventId = allocateEntityId('
           responseId: input.auditEventId,
         }),
         authorizeReplay: allowed,
-        checkPriorEffectOnMiss: () => undefined,
+        checkPriorEffectOnMiss,
       },
       handler: (ctx: StorageWriteContext, input: Note) => {
         ctx.tx.run(
@@ -170,4 +176,34 @@ it('A-PRT-2: answers a repeat with the record of the first attempt, whose id was
   expect((note('request-2', 'words').value as { id: string }).id).not.toBe(
     (first.value as { id: string }).id
   );
+});
+
+describe('an allocated id after its receipt has expired', () => {
+  const idOf = (result: ReturnType<typeof note>) => (result.value as { id: string }).id;
+  const afterExpiry = () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2001-01-01T00:00:00.000Z') });
+    const first = note('request-1', 'words');
+    vi.useRealTimers();
+    return idOf(first);
+  };
+
+  it('A-PRT-109: is a new one when no effect of the first attempt remains', () => {
+    const first = afterExpiry();
+    const second = note('request-1', 'words');
+    expect(second.replayed).toBe(false);
+    expect(idOf(second)).not.toBe(first);
+    // The new receipt names the new record.
+    expect(idOf(note('request-1', 'words'))).toBe(idOf(second));
+  });
+
+  it('writes nothing when the owner still finds the first effect', () => {
+    afterExpiry();
+    const refuse = () => {
+      throw new StorageOperationRefusalError('recovery_required');
+    };
+    expect(() => note('request-1', 'words', refuse)).toThrow(
+      expect.objectContaining({ code: 'recovery_required' })
+    );
+    expect(fixture.core.prepare('SELECT count(*) AS n FROM audit_events').get()).toEqual({ n: 1 });
+  });
 });

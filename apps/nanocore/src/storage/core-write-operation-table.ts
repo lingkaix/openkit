@@ -298,7 +298,10 @@ export interface StorageWriteSpec<
    * was given about that Workspace still hold. The worker checks its own freeze, not the caller.
    */
   readonly whileFrozen?: ((payload: TPayload) => string) | undefined;
-  /** Admits the write while its Workspace is archiving, to end work that is still open there. */
+  /**
+   * Admits the write while its Workspace is archiving, to end work that is still open there. It has
+   * no effect on a target that belongs to no Workspace.
+   */
   readonly whileArchiving?: true | undefined;
   /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
   readonly changesTables?: true | undefined;
@@ -665,8 +668,8 @@ export function defineOwnerStorageOperations<
         throw new Error(
           `Only a Core operation decides about a frozen Workspace, not "${spec.op}".`
         );
-      if (spec.whileArchiving && spec.families.includes('core'))
-        throw new Error(`Only a Workspace has an archiving state, not Core ("${spec.op}").`);
+      if (spec.whileArchiving && !spec.families.some((it) => it === 'workspace' || it === 'app'))
+        throw new Error(`Only a Workspace has an archiving state, so "${spec.op}" needs one.`);
       if (spec.lifecycleObjects) {
         for (const object of spec.lifecycleObjects) {
           const contract = getCoreObjectContract(object);
@@ -1285,21 +1288,24 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       };
 
       if (entry.receipt.mode === 'required') {
-        let derived = ready.receipt!;
+        const derived = ready.receipt!;
         requireIdempotencyRequestsTable(readTx);
 
         const existing = readStoredReceipt(readTx, derived.requestKey);
-        const { allocatedIdField } = entry.receipt;
-        if (existing && allocatedIdField) {
-          const { responseId } = existing;
-          input = { ...(input as object), [allocatedIdField]: responseId };
-          derived = { ...derived, responseId };
-        }
 
         if (existing) {
-          // Verify retained receipt identity, locator, and 7-day expiry BEFORE using it (A6).
-          const receiptState = classifyStoredReceipt(existing, derived, nowMs, entry.owner);
+          // A repeat names the record of the first attempt. Once its receipt has expired, this attempt
+          // is a new one and keeps the id that it allocated itself.
+          const { allocatedIdField } = entry.receipt;
+          const responseId = allocatedIdField ? existing.responseId : derived.responseId;
+          const receiptState = classifyStoredReceipt(
+            existing,
+            { ...derived, responseId },
+            nowMs,
+            entry.owner
+          );
           if (receiptState === 'live') {
+            if (allocatedIdField) input = { ...(input as object), [allocatedIdField]: responseId };
             // Decide current replay read authority BEFORE revealing conflict or projecting data (A2).
             const replayGrant = enforceAuthorityDecision(
               entry.receipt.authorizeReplay(readCtx, input, existing),
@@ -1317,7 +1323,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
               entry,
               readTx,
               input,
-              readRequestedKey(entry, readCtx, input, derived.responseId),
+              readRequestedKey(entry, readCtx, input, responseId),
               { written: undefined, receipt: existing },
               replayGrant
             );
