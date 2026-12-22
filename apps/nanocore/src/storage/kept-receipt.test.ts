@@ -1,5 +1,5 @@
 import { allocateEntityId } from '@openkit/protocol';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   createStorageOperationRegistry,
@@ -21,7 +21,10 @@ beforeEach(() => {
   fixture = createStorageFixture(['usr_00000000-0000-7000-8000-000000000001']);
   handled = 0;
 });
-afterEach(() => fixture.close());
+afterEach(() => {
+  vi.useRealTimers();
+  return fixture.close();
+});
 
 /** Receives one delivery of an outside sender, which may send the same one again at any time. */
 function receive(payload: Delivery) {
@@ -79,10 +82,9 @@ function receive(payload: Delivery) {
 }
 
 it('finds a delivery that is kept forever, however old it is', () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2001-01-01T00:00:00.000Z') });
   expect(receive({ eventId: 'event-1', digest: 'a' })).toMatchObject({ replayed: false });
-  fixture.core
-    .prepare(`UPDATE idempotency_requests SET created_at = '2001-01-01T00:00:00.000Z'`)
-    .run();
+  vi.useRealTimers();
 
   expect(receive({ eventId: 'event-1', digest: 'a' })).toMatchObject({ replayed: true });
   expect(() => receive({ eventId: 'event-1', digest: 'b' })).toThrow(
