@@ -11,12 +11,10 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Knowledge: Workspace Notebook, Sources, Proposals, packages, search, retrieval, review attention, and self User Memory. */
 export function createKnowledgeModule(services: CoreServices): CoreModule {
-  const { deploymentId: serverId } = readDataRootLayoutMarker(services.dataRoot);
   return {
     owner: 'Knowledge',
     operations: {
@@ -25,7 +23,10 @@ export function createKnowledgeModule(services: CoreServices): CoreModule {
         dataRoot: services.dataRoot,
         runtimeConfig: services.runtimeConfig,
       }),
-      ...createKnowledgeRetrievalOperations({ dataRoot: services.dataRoot, serverId }),
+      ...createKnowledgeRetrievalOperations({
+        dataRoot: services.dataRoot,
+        serverId: services.deploymentId,
+      }),
     },
     routes: (app) => registerKnowledgePackageRoutesOffMain(app, services),
     commandIntentChecks: {

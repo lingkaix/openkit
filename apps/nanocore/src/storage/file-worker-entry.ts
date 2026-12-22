@@ -59,6 +59,7 @@ import {
   createPrivateMetadataDirectory,
   ensureCanonicalDirectory,
   measureCanonicalFile,
+  measureDerivedTreeBytes,
   readCanonicalTextFile,
   removeKnowledgePackageFilesSync,
   removePrivateTree,
@@ -4980,6 +4981,23 @@ function atomicWrite(path: string, content: string | Uint8Array): void {
   writeCanonicalFileAtomic(path, content, byteLength, undefined, undefined, 'replace');
 }
 
+/** Stores a file that must not exist yet. */
+function createFile(path: string, content: Uint8Array): void {
+  try {
+    writeCanonicalFileAtomic(path, content, content.byteLength, undefined, undefined, 'create');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    throw new WorkerTaskError('conflict', 'A file with this name is stored already.');
+  }
+}
+
+/** The failure of a derived tree that holds something else than plain files and directories. */
+class DerivedTreeError extends WorkerTaskError {
+  constructor() {
+    super('recovery_required', 'Derived files could not be measured safely.');
+  }
+}
+
 async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Promise<Buffer> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
@@ -5075,7 +5093,8 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       if (request.createDirs !== false) {
         mkdirSync(targetDir, { recursive: true, mode: 0o700 });
       }
-      atomicWrite(request.path, request.bytes);
+      if (request.createOnly) createFile(request.path, request.bytes);
+      else atomicWrite(request.path, request.bytes);
       if (request.dirSync !== false) {
         syncCanonicalDirectory(targetDir);
       }
@@ -5387,6 +5406,15 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       }
       return { ok: true };
     }
+
+    case 'measure-derived-tree':
+      return {
+        byteLength: await measureDerivedTreeBytes(
+          request.root,
+          request.stopAfterBytes,
+          DerivedTreeError
+        ),
+      };
 
     case 'measure-files': {
       const measurements: Array<{ readonly byteLength: number; readonly contentDigest: string }> =

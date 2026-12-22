@@ -494,7 +494,7 @@ function registerRetrievalPreparationTests() {
       // Retrieval Kernel: Searchable Representations bounds derived disk; pin admission before the run.
       const service = new RetrievalService({
         executable: resolve(
-          process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE ?? retrievalExecutable()
+          process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE ?? (await retrievalExecutable())
         ),
         sourcesRoot,
         storeRoot,

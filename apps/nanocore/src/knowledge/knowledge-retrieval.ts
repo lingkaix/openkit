@@ -30,6 +30,7 @@ import {
 import { type WorkspaceHistoryScope, workspaceHistory } from '../runtime/work-history.js';
 import { recordTurn } from '../runtime/work-history-writes.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
@@ -179,19 +180,31 @@ async function rank(
     audience,
   ]);
   const view = { scope: partition, documents };
-  const service = getRetrievalService(dataRoot, notebook.workspaceRoot);
+  const service = await getRetrievalService(dataRoot, notebook.workspaceRoot);
   const key = `${notebook.workspaceRoot}\n${partition}`;
   const search = (searches.get(key) ?? Promise.resolve())
     .catch(() => undefined)
     .then(async () => {
-      await service.publish(view, await service.inspect(partition, signal), signal);
-      return service.search({ mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES }, signal);
+      // The index is stored with the Workspace, so it waits like every other writer of its files.
+      const leave = getCoreStorageClient(dataRoot).enterWorkspace(owner.workspaceId);
+      try {
+        await service.publish(view, await service.inspect(partition, signal), signal);
+        return await service.search(
+          { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
+          signal
+        );
+      } finally {
+        leave();
+      }
     });
   searches.set(key, search);
   try {
     const result = await search;
     const { inventory_complete: inventory, representations_complete: texts } = result.coverage;
     if (!inventory || !texts) throw failed('The search did not reach every page.', 503);
+    // A page that the Kernel leaves out could be the only one that counts.
+    if (!result.coverage.enumeration_complete)
+      throw failed('Too many pages match this question. Ask a narrower one.', 409);
     return result;
   } finally {
     if (searches.get(key) === search) searches.delete(key);
@@ -313,7 +326,11 @@ export async function retrieveKnowledge(
   const scores = new Map(pins.map((id) => [id, 0]));
   for (const { key, digest, score } of hits) {
     if (pinned.pages.get(key.id)?.contentDigest !== `sha256:${digest}`)
-      throw failed('The search answered for another notebook.', 503);
+      throw new OperationError(
+        'recovery_required',
+        'The index of the notebook does not agree with its pages.',
+        409
+      );
     scores.set(key.id, Math.max(scores.get(key.id) ?? 0, score ?? 0));
   }
   const candidates = [...scores]
@@ -378,7 +395,12 @@ export async function retrieveKnowledge(
     ...(request.types ? { types: inOrder(request.types) } : {}),
     ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
   };
-  const asked = { queryContext, sourceScope: pageScopeId, caller, query, retrievalParameters };
+  const asked = {
+    queryContext,
+    sourceScope: pageScopeId,
+    caller,
+    request: { query, ...retrievalParameters },
+  };
   const facts = {
     queryContext,
     sourceScope: pageScopeId,

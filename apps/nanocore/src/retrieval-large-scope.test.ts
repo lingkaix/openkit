@@ -40,7 +40,7 @@ describe.skipIf(process.platform !== 'linux')('retrieval large inline scope', ()
   it(
     'publishes and searches one inline aggregate scope above the frame ceiling with exact coordinates',
     async () => {
-      const service = createService();
+      const service = await createService();
       const sources = ['alpha', 'beta', 'gamma', 'delta'].map((id) => ({
         id,
         body: newlineDelimitedBody(WITHIN_CAP_DOCUMENT_BYTES, LARGE_SCOPE_NEEDLE),
@@ -114,7 +114,7 @@ describe.skipIf(process.platform !== 'linux')('retrieval large inline scope', ()
   it(
     'reports one truthful resource-limited document above the per-document cap and keeps its neighbor searchable',
     async () => {
-      const service = createService();
+      const service = await createService();
       const oversized = newlineDelimitedBody(
         OVER_CAP_DOCUMENT_BYTES,
         BEYOND_CAP_NEEDLE,
@@ -177,7 +177,7 @@ describe.skipIf(process.platform !== 'linux')('retrieval large inline scope', ()
   );
 
   it('keeps multi-byte UTF-8 boundaries and exact byte coordinates across transport buffers', async () => {
-    const service = createService();
+    const service = await createService();
     const head = `ab${'測'.repeat(30_000)}`;
     const marker = '境界標識';
     const body = {
@@ -269,11 +269,13 @@ function reportedReasons(reasons: Record<string, number>): string[] {
  * Binds the real kernel to the product layout: the temporary root is the admitted
  * source boundary and the derived store stays in its private `indexes/retrieval` subtree.
  */
-function createService(): RetrievalService {
+async function createService(): Promise<RetrievalService> {
   const root = mkdtempSync(join(tmpdir(), 'openkit-retrieval-large-scope-'));
   roots.push(root);
   const service = new RetrievalService({
-    executable: resolve(process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE ?? retrievalExecutable()),
+    executable: resolve(
+      process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE ?? (await retrievalExecutable())
+    ),
     sourcesRoot: root,
     storeRoot: join(root, 'indexes', 'retrieval'),
   });

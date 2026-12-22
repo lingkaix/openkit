@@ -39,6 +39,8 @@ export type FileWorkerRequest =
       readonly kind: 'write-atomic';
       readonly path: string;
       readonly bytes: Uint8Array;
+      /** Refuses with `conflict` when the file exists already, and leaves it as it is. */
+      readonly createOnly?: boolean | undefined;
       readonly createDirs?: boolean | undefined;
       readonly dirSync?: boolean | undefined;
     }
@@ -151,6 +153,13 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'assert-canonical-dirs';
       readonly paths: readonly string[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'measure-derived-tree';
+      readonly root: string;
+      /** The count stops as soon as it is above this number. */
+      readonly stopAfterBytes: number;
     }
   | {
       readonly id: number;

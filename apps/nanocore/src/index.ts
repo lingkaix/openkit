@@ -71,6 +71,7 @@ let listeners: CoreListeners | undefined;
 let lock: DataRootLock | undefined;
 /** The storage worker may serve only after every database is checked and migrated. */
 let databasesReady = false;
+let deploymentId: string | undefined;
 let composition: CoreComposition | undefined;
 
 process.once('exit', () => vault.lock());
@@ -150,11 +151,13 @@ const boot = await runBootPhases({
       run: async () => {
         const { migrationIds } = await prepareDatabases(dataRoot, { freshInitialization });
         databasesReady = true;
+        const layout = readDataRootLayoutMarker(dataRoot);
+        deploymentId = layout.deploymentId;
         await recordAudit('boot start', () =>
           recordBootStartAuditEvent({
             dataRoot,
             bootId,
-            layoutVersion: readDataRootLayoutMarker(dataRoot).layoutVersion,
+            layoutVersion: layout.layoutVersion,
             lockAcquisition: required(lock, 'lock').acquisition,
             migrationIds,
           })
@@ -241,6 +244,7 @@ function compose(): CoreComposition {
   const composed = composeCore(
     {
       dataRoot,
+      deploymentId: required(deploymentId, 'deployment identity'),
       mode: required(mode, 'mode'),
       bootId,
       releaseIdentity: required(releaseIdentity, 'release identity'),

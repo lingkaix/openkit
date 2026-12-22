@@ -25,7 +25,7 @@ export function retrievalTraceRelativePath({ scopeId, objectId }: RetrievalTrace
 /**
  * Stores what one retrieval gave to a Thread or a Turn, and what it left out.
  *
- * The trace id is new for each retrieval, so a stored trace is never written again.
+ * A stored trace never changes: a second write under the same trace id is refused.
  *
  * @returns The reference with which the Thread or Turn names this trace.
  */
@@ -49,7 +49,10 @@ export async function writeRetrievalTrace(
   const leave = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
   try {
     await withTrackedFileWork(() =>
-      fileWorkerWriteAtomic(path, JSON.stringify(writeRetainedV1(trace)), { createDirs: true })
+      fileWorkerWriteAtomic(path, JSON.stringify(writeRetainedV1(trace)), {
+        createDirs: true,
+        createOnly: true,
+      })
     );
   } finally {
     leave();

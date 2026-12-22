@@ -1,6 +1,6 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,6 @@ import {
 } from '@openkit/protocol/operator-cause-log';
 import {
   makePrivateTreeDirectory,
-  measureDerivedTreeBytes,
   removePrivateTree,
   writePrivateTreeFile,
 } from '@openkit/storage';
@@ -20,6 +19,7 @@ import type {
   FileDigestWindowScanInput,
   FileDigestWindowScanResult,
 } from './storage/artifacts/worker-credential-scan.js';
+import { fileWorkerMeasureDerivedTree } from './storage/file-worker-client.js';
 
 /** The version-1 local service's admitted source, never a permission record. */
 export interface RetrievalDocument {
@@ -130,9 +130,13 @@ export type RetrievalResult = z.infer<typeof resultSchema>;
 export class RetrievalServiceError extends Error {
   constructor(
     readonly code: 'invalid-request' | 'conflict' | 'unavailable' | 'resource-limited' | 'io',
-    readonly uncertain = false
+    readonly uncertain = false,
+    options?: ErrorOptions
   ) {
-    super(`Retrieval service ${code}${uncertain ? '; inspect publication before retry' : ''}.`);
+    super(
+      `Retrieval service ${code}${uncertain ? '; inspect publication before retry' : ''}.`,
+      options
+    );
     this.name = 'RetrievalServiceError';
   }
 }
@@ -324,11 +328,7 @@ export class RetrievalService {
         if (this.closed) throw new RetrievalServiceError('unavailable');
         if (operation.op === 'publish') {
           await makePrivateTreeDirectory(this.options.storeRoot);
-          const used = await measureDerivedTreeBytes(
-            this.options.storeRoot,
-            DEFAULT_STORE_BYTES,
-            RetrievalServiceError
-          );
+          const used = await this.usedBytes(signal);
           if (used + GENERATION_BYTES > (this.options.storeLimitBytes ?? DEFAULT_STORE_BYTES))
             throw new RetrievalServiceError('resource-limited');
         }
@@ -361,6 +361,16 @@ export class RetrievalService {
       });
     this.tail = run;
     return run;
+  }
+
+  /** Counts the derived files of this store off the main thread. */
+  private usedBytes(signal?: AbortSignal): Promise<number> {
+    return fileWorkerMeasureDerivedTree(this.options.storeRoot, DEFAULT_STORE_BYTES, signal).catch(
+      (error: unknown) => {
+        signal?.throwIfAborted();
+        throw new RetrievalServiceError('unavailable', false, { cause: error });
+      }
+    );
   }
 
   /** Borrows bounded private files for large decoded text; canonical identities and caller views stay unchanged. */
@@ -420,11 +430,7 @@ export class RetrievalService {
             } else {
               if (!capacityChecked) {
                 await makePrivateTreeDirectory(this.options.storeRoot);
-                const used = await measureDerivedTreeBytes(
-                  this.options.storeRoot,
-                  DEFAULT_STORE_BYTES,
-                  RetrievalServiceError
-                );
+                const used = await this.usedBytes(signal);
                 const reserve = operation.op === 'publish' ? GENERATION_BYTES : 0;
                 transportRemaining = Math.min(
                   transportRemaining,
@@ -608,7 +614,11 @@ export class RetrievalService {
       };
       const fail = (error: RetrievalServiceError) => {
         cleanup();
-        reject(new RetrievalServiceError(error.code, sent && operation.op === 'publish'));
+        const end = () =>
+          reject(new RetrievalServiceError(error.code, sent && operation.op === 'publish'));
+        // A child that runs can still write. The request ends after its last write.
+        if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) end();
+        else child.once('exit', end);
       };
       const timer = setTimeout(
         () => this.failChild(child, 'resource-limited'),
@@ -662,15 +672,21 @@ export class RetrievalService {
 }
 
 const services = new Map<string, RetrievalService>();
-/** Resolves target-matched packaged supply or the repository's ordinary Cargo build. */
-export function retrievalExecutable(): string {
-  const packaged = '/usr/local/bin/retrieval-kernel';
-  return existsSync(packaged)
-    ? packaged
-    : fileURLToPath(new URL('../../../target/debug/retrieval-kernel', import.meta.url));
+const PACKAGED_KERNEL = '/usr/local/bin/retrieval-kernel';
+let executable: Promise<string> | undefined;
+/** Finds the program of the Retrieval Kernel: the packaged one, or the build of this repository. */
+export function retrievalExecutable(): Promise<string> {
+  executable ??= access(PACKAGED_KERNEL).then(
+    () => PACKAGED_KERNEL,
+    () => fileURLToPath(new URL('../../../target/debug/retrieval-kernel', import.meta.url))
+  );
+  return executable;
 }
 /** Reuses process supervision inside an already admitted canonical ownership boundary. */
-export function getRetrievalService(dataRoot: string, ownerRoot: string): RetrievalService {
+export async function getRetrievalService(
+  dataRoot: string,
+  ownerRoot: string
+): Promise<RetrievalService> {
   const child = relative(dataRoot, ownerRoot);
   if (
     !isAbsolute(dataRoot) ||
@@ -680,10 +696,11 @@ export function getRetrievalService(dataRoot: string, ownerRoot: string): Retrie
   )
     throw new RetrievalServiceError('invalid-request');
   const storeRoot = join(ownerRoot, 'indexes', 'retrieval');
+  const program = await retrievalExecutable();
   let service = services.get(storeRoot);
   if (!service) {
     service = new RetrievalService({
-      executable: retrievalExecutable(),
+      executable: program,
       sourcesRoot: dataRoot,
       storeRoot,
     });

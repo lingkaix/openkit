@@ -540,7 +540,7 @@
     "goal.completion.accept": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:948a30ebb29161b893ce91cd4c6d5e488c72b6767c228c6c9855cf3f175761bd"
+      "digest": "sha256:59b55ea5074010492a21a2b16cde74f0a6eaf1538f00f3348fd56ac1dcc9c06e"
     },
     "goal.create": {
       "stability": "settled",

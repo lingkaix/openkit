@@ -22,6 +22,8 @@ import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
  */
 export interface CoreServices {
   readonly dataRoot: string;
+  /** The identity of this deployment, which its data keeps. */
+  readonly deploymentId: string;
   readonly mode: CoreMode;
   readonly bootId: string;
   readonly releaseIdentity: ReturnType<typeof readReleaseIdentity>;

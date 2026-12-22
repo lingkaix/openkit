@@ -1,0 +1,172 @@
+// openkit-test-platform: posix
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import { afterAll, beforeEach, expect, it } from 'vitest';
+import { closeRetrievalServices } from '../retrieval-service.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { page } from '../test-support/workspace-content.js';
+import { type KnowledgeAsker, retrieveKnowledge } from './knowledge-retrieval.js';
+import type { NotebookPage, NotebookPages } from './notebook-pages.js';
+import { parseOkfDocument } from './okf.js';
+
+/* What one retrieval promises about its answer and its record, with the real Retrieval Kernel. */
+
+const roots: string[] = [];
+let fixture: StorageFixture;
+let userId: string;
+
+beforeEach(() => {
+  userId = allocateEntityId('usr');
+  fixture = createStorageFixture([userId]);
+  roots.push(fixture.dataRoot);
+  mkdirSync(workspaceRoot(), { recursive: true });
+});
+
+afterAll(async () => {
+  await closeRetrievalServices();
+  await shutdownAllCoreStorageClients();
+  await shutdownFileWorker();
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
+const workspaceRoot = () => join(fixture.dataRoot, 'workspaces', fixture.workspaceId);
+
+/** A notebook of open pages that all say the same. */
+function notebookOf(count: number): NotebookPages {
+  const { workspaceId } = fixture;
+  const knowledgeBaseId = allocateEntityId('kb');
+  const pages = new Map<string, NotebookPage>();
+  for (let index = 0; index < count; index++) {
+    const id = `page-${index}`;
+    const content = page(`Page ${index}`, 'The ferry leaves at nine.', {
+      kind: 'workspace',
+      workspaceId,
+    });
+    pages.set(id, {
+      id,
+      content,
+      contentDigest: `sha256:${sha256Hex(content)}`,
+      document: parseOkfDocument({ path: `knowledge/pages/${id}.md`, content }).document,
+      sensitivity: 'normal',
+      sourceReferences: [],
+      isOpen: true,
+    });
+  }
+  const notebook = {
+    workspaceRoot: workspaceRoot(),
+    revision: 'a'.repeat(40),
+    knowledgeBaseId,
+    pageScopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`,
+    metadata: { externallyInfluenced: false },
+    pages,
+    overview: null,
+    sources: new Map(),
+    exclusionOf: async () => null,
+    refresh: async () => notebook,
+  } as unknown as NotebookPages;
+  return notebook;
+}
+
+/** Someone who asks for the work of one Turn. */
+function asker(): KnowledgeAsker {
+  const { dataRoot, workspaceId } = fixture;
+  return {
+    scope: workspaceHistory(dataRoot, workspaceId, {
+      kind: 'user',
+      userId,
+      isDeploymentAdministrator: false,
+    }),
+    actor: { kind: 'user', id: userId },
+    serverId: 'dep_test',
+    caller: 'assistant',
+    work: { threadId: allocateEntityId('th'), turnId: allocateEntityId('tu') },
+    toModel: true,
+    assertCurrent: async () => undefined,
+  };
+}
+
+const indexes = () => join(workspaceRoot(), 'indexes', 'retrieval');
+
+it('answers only when it saw every page that matches', async () => {
+  const all = await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(1000));
+  expect(all.selected.length + all.excluded.length).toBe(1000);
+  const from = asker();
+  await expect(retrieveKnowledge(from, { query: 'ferry' }, notebookOf(1001))).rejects.toMatchObject(
+    { code: 'knowledge_retrieval_failed', status: 409 }
+  );
+  expect(existsSync(join(workspaceRoot(), 'threads', from.work?.threadId ?? ''))).toBe(false);
+}, 60_000);
+
+/** JSON with the members of every object in order, written here so that it cannot follow the code. */
+const ordered = (value: unknown): string =>
+  Array.isArray(value)
+    ? `[${value.map(ordered).join(',')}]`
+    : value && typeof value === 'object'
+      ? `{${Object.entries(value)
+          .sort(([left], [right]) => (left < right ? -1 : 1))
+          .map(([name, member]) => `${JSON.stringify(name)}:${ordered(member)}`)
+          .join(',')}}`
+      : JSON.stringify(value);
+
+it('keeps the digest of the request as retained records have it, and never changes a record', async () => {
+  const query = 'ferry';
+  const { retrievalTraceRef, ...found } = await retrieveKnowledge(
+    asker(),
+    { query, types: ['KnowledgePage'], limit: 2 },
+    notebookOf(3)
+  );
+  const { queryContext, sourceScope, caller, retrievalParameters } = found;
+  const request = { query, ...retrievalParameters };
+  const digest = createHash('sha256')
+    .update(ordered({ queryContext, sourceScope, caller, request }))
+    .digest('hex');
+  expect(found.requestDigest).toBe(`sha256:${digest}`);
+  if (!retrievalTraceRef) throw new Error('The retrieval of a Turn has a record.');
+  const path = join(workspaceRoot(), retrievalTraceRelativePath(retrievalTraceRef));
+  const stored = readFileSync(path, 'utf8');
+  const { schemaVersion: _version, ...trace } = JSON.parse(stored);
+  expect(trace).toMatchObject({ requestDigest: found.requestDigest, retrievalParameters });
+
+  await expect(
+    writeRetrievalTrace(fixture.dataRoot, { ...trace, createdAt: new Date(0).toISOString() })
+  ).rejects.toMatchObject({ code: 'conflict' });
+  expect(readFileSync(path, 'utf8')).toBe(stored);
+});
+
+it('writes no index while the Workspace is frozen', async () => {
+  const notebook = notebookOf(1);
+  // A freeze closes the database, which another open connection would prevent.
+  fixture.workspace.close();
+  fixture.core.close();
+  await getCoreStorageClient(fixture.dataRoot).withWorkspaceFreeze(
+    fixture.workspaceId,
+    async () => {
+      await expect(retrieveKnowledge(asker(), { query: 'ferry' }, notebook)).rejects.toMatchObject({
+        code: 'workspace_frozen',
+      });
+      expect(existsSync(indexes())).toBe(false);
+    }
+  );
+  expect((await retrieveKnowledge(asker(), { query: 'ferry' }, notebook)).selected).toHaveLength(1);
+});
+
+it('refuses an index that disagrees with the pages', async () => {
+  const notebook = notebookOf(1);
+  const [first] = notebook.pages.values();
+  // The search sees the listed page, and the check of its answer finds other bytes for it.
+  const pages = new Map(notebook.pages);
+  pages.get = () => first && { ...first, contentDigest: `sha256:${'0'.repeat(64)}` };
+  await expect(
+    retrieveKnowledge(asker(), { query: 'ferry' }, { ...notebook, pages })
+  ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+});

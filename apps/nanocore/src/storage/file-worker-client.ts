@@ -94,6 +94,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'dir-is-empty' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'assert-canonical-dirs' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'measure-files' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'measure-derived-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'install-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
@@ -375,6 +376,8 @@ export function fileWorkerWriteAtomic(
   path: string,
   bytes: Uint8Array | string,
   options?: {
+    /** Refuses with `conflict` when the file exists already, and leaves it as it is. */
+    readonly createOnly?: boolean | undefined;
     readonly createDirs?: boolean | undefined;
     readonly dirSync?: boolean | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -385,6 +388,7 @@ export function fileWorkerWriteAtomic(
     {
       kind: 'write-atomic',
       path,
+      createOnly: options?.createOnly,
       bytes: new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength),
       createDirs: options?.createDirs,
       dirSync: options?.dirSync,
@@ -620,6 +624,20 @@ export function fileWorkerAssertCanonicalDirs(
   return sharedFileWorker
     .call<{ readonly ok: true }>({ kind: 'assert-canonical-dirs', paths }, signal)
     .then(() => undefined);
+}
+
+/** Counts the bytes of a derived tree. Anything but plain files and directories makes it fail. */
+export function fileWorkerMeasureDerivedTree(
+  root: string,
+  stopAfterBytes: number,
+  signal?: AbortSignal
+): Promise<number> {
+  return sharedFileWorker
+    .call<{ readonly byteLength: number }>(
+      { kind: 'measure-derived-tree', root, stopAfterBytes },
+      signal
+    )
+    .then(({ byteLength }) => byteLength);
 }
 
 export function fileWorkerMeasureFiles(
