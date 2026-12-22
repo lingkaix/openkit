@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { type TransferListItem, Worker } from 'node:worker_threads';
+import { type Transferable, Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
 import type {
   ConfigDeleteInput,
@@ -258,7 +258,7 @@ class SharedFileWorkerClient {
   async call<T>(
     request: FileWorkerCallRequest,
     signal?: AbortSignal,
-    transferList?: readonly TransferListItem[]
+    transferList?: readonly Transferable[]
   ): Promise<T> {
     if (signal?.aborted) {
       throw new FileWorkerError('io_error', 'File operation aborted.');
@@ -1051,7 +1051,7 @@ export async function fileWorkerObserveGatewaySupply(
   const dedicatedKey =
     input.vaultMasterKey.byteOffset === 0 &&
     input.vaultMasterKey.byteLength === input.vaultMasterKey.buffer.byteLength
-      ? input.vaultMasterKey
+      ? (input.vaultMasterKey as Uint8Array<ArrayBuffer>)
       : new Uint8Array(input.vaultMasterKey);
   if (dedicatedKey !== input.vaultMasterKey) {
     input.vaultMasterKey.fill(0);
