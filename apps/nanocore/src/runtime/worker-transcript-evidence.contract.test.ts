@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
@@ -10,13 +9,13 @@ import {
   accepted,
   completeTurn,
   endOfTask,
+  type OutsideHost,
   openWorkers,
   seedWorkers,
   startTask,
   type WorkerSeed,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
-import { collectTranscript, transcriptGap } from './worker-transcript-collection.js';
 
 const sha256 = (bytes: Buffer | string) =>
   `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -175,18 +174,51 @@ describe('evidence of a Worker transcript', () => {
     await core.stop();
   });
 
-  it('tells a failed transfer of an optional file from a file that does not exist', async () => {
-    const absent = await collectTranscript('items.jsonl', [], async () => ({ state: 'absent' }));
-    expect(transcriptGap([absent])).toBeNull();
-    const failed = await collectTranscript('items.jsonl', [], async () => {
-      throw new Error('The connection of the Host ended.');
-    });
-    expect(failed.file).toMatchObject({ state: 'failed', reason: 'transfer_failed' });
-    expect(transcriptGap([failed])).toMatchObject({ code: 'worker_transcript_transfer_failed' });
+  it('records what an ended Core had kept, and what it no longer knows', async () => {
+    const { workspaceId, owner } = seed.team;
+    /** Kills Core when the case says so, and reads the evidence of the Turn after the next start. */
+    const afterCrash = async (crash: (host: OutsideHost, end: () => void) => void) => {
+      const { core, host } = await openWorkers(seed);
+      const reached = new Promise<void>((resolve) => crash(host, resolve));
+      const task = await startTask(core, workspaceId, owner);
+      await reached;
+      await core.kill();
+      await host.disconnect();
+      const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      const evidence = await evidenceOf(again, task.turnId);
+      await again.stop();
+      return evidence;
+    };
 
-    const stagingPath = join(mkdtempSync(join(tmpdir(), 'openkit-transcript-')), 'file');
-    writeFileSync(stagingPath, '');
-    const empty = await collectTranscript('items.jsonl', [], async () => ({ stagingPath }));
-    expect(empty).toMatchObject({ text: '', file: { state: 'kept', byteLength: 0 } });
+    const early = await afterCrash((host, end) => {
+      host.worker = async (turn) => {
+        await turn.start();
+        end();
+      };
+    });
+    expect(early.bundles).toEqual([]);
+    expect(early.record).toMatchObject({
+      outcome: 'unknown',
+      errorCode: 'worker_outcome_unknown',
+      evidenceBundleIds: [],
+      policyDigest: expect.stringMatching(/^sha256:/),
+      transcriptSummary: expect.stringContaining('events.jsonl: not known (core_restarted).'),
+    });
+
+    // The files are kept before Core asks for the changes of the Workspace.
+    const late = await afterCrash((host, end) => {
+      const report = host.collected;
+      host.collected = (mode) => {
+        if (mode === 'capture') end();
+        return report(mode);
+      };
+    });
+    expect(late.bundles).toHaveLength(1);
+    expect(late.record).toMatchObject({
+      outcome: 'unknown',
+      evidenceBundleIds: [late.bundles[0].id],
+      contentDigests: late.bundles[0].contentDigests,
+      transcriptSummary: expect.stringContaining('events.jsonl: kept.'),
+    });
   });
 });

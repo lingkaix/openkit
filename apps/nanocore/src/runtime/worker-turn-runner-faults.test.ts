@@ -8,7 +8,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { canonicalNativeEnvironment } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -23,7 +23,7 @@ import {
   listOpenExecutionSandboxesOffMain,
   listOpenWorkerAttemptsOffMain,
 } from '../storage/execution-turn-storage-ops.js';
-import { serverStoragePath } from '../storage/fs-layout.js';
+import { serverStoragePath, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
@@ -833,6 +833,44 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // Staged archive and Sandbox stay preserved on disk!
     expect(existsSync(badStagePath)).toBe(true);
     expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
+  });
+
+  it('tells that the files of a Worker are kept when only the answer of that write was lost', async () => {
+    const h = createFaultHarness();
+    harnesses.push(h);
+    const storage = getCoreStorageClient(h.fixture.dataRoot);
+    const write = storage.write.bind(storage);
+    let lost = 0;
+    const spy = vi.spyOn(storage, 'write').mockImplementation(async (...call) => {
+      const written = await write(...(call as Parameters<typeof write>));
+      if (call[1].op !== 'history.worker-transcript.keep') return written as never;
+      lost += 1;
+      throw new OperationError('recovery_required', 'The storage worker ended.', 409);
+    });
+    onTestFinished(() => spy.mockRestore());
+
+    const task = await h.admitTask('Write something.');
+    await h.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    expect(await h.waitForTurnTerminal(task.turnId)).toMatchObject({ status: 'completed' });
+    expect(lost).toBe(1);
+
+    const db = new Database(workspaceDbPath(h.fixture.dataRoot, h.fixture.workspaceId));
+    const bundles = db.prepare('SELECT evidence_bundle_id FROM evidence_bundles').pluck().all();
+    const record = db
+      .prepare(
+        'SELECT evidence_bundle_ids_json AS ids, transcript_summary AS files FROM runtime_evidence'
+      )
+      .get() as { readonly ids: string; readonly files: string };
+    db.close();
+    expect(bundles).toHaveLength(1);
+    expect(JSON.parse(record.ids)).toEqual(bundles);
+    expect(record.files).toContain('events.jsonl: kept. items.jsonl: kept.');
   });
 
   it('throws on failed Core scheduler claim during begin and launches once on exact replay (A4)', async () => {

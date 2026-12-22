@@ -64,6 +64,7 @@ import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import {
   admittedPolicyDigest,
+  findAgentEnvironmentPackageSnapshotOffMain,
   recordAgentEnvironmentPackageSnapshotOffMain,
 } from './aep-snapshot-store.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
@@ -103,6 +104,7 @@ import {
   collectTranscript,
   keepTranscript,
   transcriptGap,
+  uncollectedTranscript,
 } from './worker-transcript-collection.js';
 import type { WorkerTranscriptCheck } from './worker-transcript-evidence.js';
 import { WorkspaceCaptureObservationSchema } from './workspace-snapshot-chain.js';
@@ -749,6 +751,19 @@ export function createWorkerTurnRunner(deps: {
         // Ignore secondary read failure when logging the original error.
       }
       logRedactedErrorCause('worker_turn_end_failed', error, { workspaceId, turnId });
+    }
+  }
+
+  /** The Policy of a package that an earlier Core admitted, or null when the package cannot be read. */
+  async function readAdmittedPolicyDigest(
+    ...place: Parameters<typeof findAgentEnvironmentPackageSnapshotOffMain>
+  ): Promise<string | null> {
+    try {
+      const stored = await findAgentEnvironmentPackageSnapshotOffMain(...place);
+      return stored && admittedPolicyDigest(stored.retainedSnapshot);
+    } catch (error) {
+      logRedactedErrorCause('worker_package_unreadable', error, place[1]);
+      return null;
     }
   }
 
@@ -2298,17 +2313,15 @@ export function createWorkerTurnRunner(deps: {
     if (!shutdown.aborted) {
       const completedAt = new Date().toISOString();
       // The files of a Worker that ran and was stopped are gone. Its evidence says so.
-      if (turnStartedOnWorker && !transcriptCheck) {
-        const gap = { state: 'failed', reason: 'worker_stopped', contentDigest: null } as const;
+      if (turnStartedOnWorker && !transcriptCheck)
         transcriptCheck = {
           ...transcriptIdentity,
-          files: [{ ...gap, name: 'events.jsonl', byteLength: null }],
+          files: uncollectedTranscript('failed', 'worker_stopped'),
           problem: {
             code: 'worker_transcript_missing',
             message: 'The Worker was stopped before its transcript could be collected.',
           },
         };
-      }
       await safeEndTurn(workspaceId, turnId, {
         outcome: finalOutcome,
         completedAt,
@@ -2714,13 +2727,29 @@ export function createWorkerTurnRunner(deps: {
                 shutdown
               ).catch(() => {});
             }
+            const error = {
+              code: 'worker_outcome_unknown',
+              message: 'Core restarted while the Worker was running; its outcome is unknown.',
+            };
+            const { launchId, inputRef: packageSnapshotId } = attempt ?? {};
             await safeEndTurn(row.workspaceId, row.turnId, {
               outcome: 'interrupted',
               completedAt: new Date().toISOString(),
-              error: {
-                code: 'worker_outcome_unknown',
-                message: 'Core restarted while the Worker was running; its outcome is unknown.',
-              },
+              error,
+              ...(launchId && packageSnapshotId
+                ? {
+                    transcript: {
+                      launchId,
+                      packageSnapshotId,
+                      policyDigest: await readAdmittedPolicyDigest(
+                        { workspaceId, databasePath: target.dbPath },
+                        { launchId, snapshotId: packageSnapshotId }
+                      ),
+                      files: uncollectedTranscript('unknown', 'core_restarted'),
+                      problem: error,
+                    },
+                  }
+                : {}),
             });
           } else {
             // Crash fell before any Worker or Sandbox existed: resume ONLY with verified durable scheduler ownership (A4).

@@ -8,19 +8,24 @@ import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
   type StorageReadContext,
+  type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
-import { recordEvidenceBundleInTx } from '../storage/evidence-bundle-records.js';
+import {
+  type EvidenceBundleRow,
+  evidenceBundleFromRow,
+  recordEvidenceBundleInTx,
+} from '../storage/evidence-bundle-records.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import { readTurnRow } from './history-records.js';
 import { recordRuntimeEvidenceInTx } from './runtime-evidence-v1.js';
 
-/** What became of one file that a Worker writes about its Turn. */
+/** What Core knows about one file that a Worker writes about its Turn, before it looks at its records. */
 export const TranscriptFileSchema = z.strictObject({
   name: z.enum(['events.jsonl', 'items.jsonl']),
-  /** `withheld` arrived and was checked, but Core may not keep it or could not. */
-  state: z.enum(['kept', 'withheld', 'absent', 'failed']),
-  /** Why it is not kept. */
+  /** `withheld` arrived, but Core may not keep it. `unknown` belongs to a Core that ended meanwhile. */
+  state: z.enum(['delivered', 'withheld', 'absent', 'failed', 'unknown']),
+  /** Why the file is not kept, unless the records show that it is. */
   reason: z.string().min(1).nullable(),
   /** Identity of the bytes as the Host delivered them. */
   contentDigest: z
@@ -35,8 +40,11 @@ export type TranscriptFile = z.output<typeof TranscriptFileSchema>;
 export const WorkerTranscriptCheckSchema = z.strictObject({
   launchId: LaunchIdSchema,
   packageSnapshotId: z.string().min(1),
-  /** The Policy in the package that this Worker was admitted with. */
-  policyDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  /** The Policy in the package that this Worker was admitted with, when the package can be read. */
+  policyDigest: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}$/)
+    .nullable(),
   files: z.array(TranscriptFileSchema).min(1),
   problem: z.strictObject({ code: z.string().min(1), message: z.string().min(1) }).nullable(),
 });
@@ -137,6 +145,34 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
 });
 
 /**
+ * Tells which files are kept. Only the stored bundle decides that: a write whose answer was lost may
+ * have kept them, and so may a Core that ended before the Turn did.
+ */
+function describeFiles(
+  tx: StorageReadTx,
+  turnId: string,
+  bundleId: string,
+  files: readonly TranscriptFile[]
+): (Omit<TranscriptFile, 'state'> & { readonly state: TranscriptFile['state'] | 'kept' })[] {
+  const row = tx.get<EvidenceBundleRow>(
+    'SELECT * FROM evidence_bundles WHERE evidence_bundle_id = ?',
+    bundleId
+  );
+  const bundle = row ? evidenceBundleFromRow(row) : null;
+  if (bundle && bundle.turnId !== turnId) refuseHistoryConflict('transcript-bundle');
+  const digests = new Map(
+    bundle?.rawEvidenceRefs.map(({ ref }, index) => [ref, bundle.contentDigests[index]])
+  );
+  return files.map((file) => {
+    const contentDigest = digests.get(file.name);
+    if (!contentDigest) return file;
+    if (file.contentDigest && file.contentDigest !== contentDigest)
+      refuseHistoryConflict('transcript-bundle');
+    return { ...file, state: 'kept', reason: null, contentDigest };
+  });
+}
+
+/**
  * Records what Core got of the transcript of an ended Worker Turn and what it found.
  *
  * It is stored in the transaction that ends the Turn, so an ended Turn never waits for its evidence.
@@ -144,20 +180,20 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
 export function recordTranscriptCheck(
   writer: HistoryWriter,
   turnId: string,
-  { launchId, packageSnapshotId, policyDigest, files, problem }: WorkerTranscriptCheck
+  { launchId, packageSnapshotId, policyDigest, files: known, problem }: WorkerTranscriptCheck
 ): void {
   const turn = readTurnRow(writer.tx, writer.owner, turnId)?.turn;
   if (!turn || writer.owner.kind !== 'workspace') refuseHistoryConflict('transcript-owner');
   const bundleId = recordId('evb', packageSnapshotId);
+  const files = describeFiles(writer.tx, turnId, bundleId, known);
   const isKept = files.some(({ state }) => state === 'kept');
-  if (
-    isKept &&
-    !writer.tx.get('SELECT 1 FROM evidence_bundles WHERE evidence_bundle_id = ?', bundleId)
-  )
-    refuseHistoryConflict('transcript-bundle');
-  const summary = problem
-    ? 'The transcript of the Worker is incomplete or does not agree with its live reports.'
-    : 'The transcript of the Worker agrees with what it reported while it ran.';
+  // Core that ended before the Turn did cannot say what it had found.
+  const isUnknown = known.some(({ state }) => state === 'unknown');
+  const summary = isUnknown
+    ? 'Core ended before it could finish the evidence of this Worker.'
+    : problem
+      ? 'The transcript of the Worker is incomplete or does not agree with its live reports.'
+      : 'The transcript of the Worker agrees with what it reported while it ran.';
   recordRuntimeEvidenceInTx(writer.tx, {
     id: recordId('rte', packageSnapshotId),
     workspaceId: writer.owner.workspaceId,
@@ -184,7 +220,7 @@ export function recordTranscriptCheck(
     transcriptSummary: `${files.map(coverageOf).join(' ')} Package ${packageSnapshotId}.`,
     workspaceChangeSummary: null,
     controlSummary: null,
-    outcome: problem ? 'failed' : 'succeeded',
+    outcome: isUnknown ? 'unknown' : problem ? 'failed' : 'succeeded',
     exitCode: null,
     signal: null,
     stopReason: null,
@@ -202,8 +238,14 @@ export function recordTranscriptCheck(
   });
 }
 
-function coverageOf({ name, state, reason }: TranscriptFile): string {
+function coverageOf({ name, state, reason }: ReturnType<typeof describeFiles>[number]): string {
   if (state === 'kept') return `${name}: kept.`;
   if (state === 'absent') return `${name}: the Worker wrote none.`;
-  return `${name}: ${state === 'withheld' ? 'arrived, not kept' : 'did not arrive'} (${reason ?? 'unknown'}).`;
+  const what = {
+    delivered: 'arrived, not kept',
+    withheld: 'arrived, not kept',
+    failed: 'did not arrive',
+    unknown: 'not known',
+  }[state];
+  return `${name}: ${what} (${reason ?? 'not_stored'}).`;
 }

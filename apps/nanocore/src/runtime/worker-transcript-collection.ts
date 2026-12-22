@@ -62,7 +62,7 @@ export async function collectTranscript(
       name,
       file: {
         name,
-        state: reason ? 'withheld' : 'kept',
+        state: reason ? 'withheld' : 'delivered',
         reason,
         contentDigest: `sha256:${hash.digest('hex')}`,
         byteLength: bytes.byteLength,
@@ -109,7 +109,8 @@ export function transcriptGap(
 /**
  * Keeps the files that arrived as restricted evidence and removes their private copies.
  *
- * A file that cannot be kept does not stop the end of its Turn. The evidence says so instead.
+ * A file that cannot be kept does not stop the end of its Turn. The write that ends the Turn looks at
+ * what is stored, because a write whose answer was lost may have kept the files.
  */
 export async function keepTranscript(
   dataRoot: string,
@@ -121,15 +122,16 @@ export async function keepTranscript(
   const { workspaceId } = scope;
   const { launchId, packageSnapshotId, problem } = check;
   const kept = collected.flatMap(({ name, stagingPath, file }) =>
-    file.state === 'kept' && stagingPath && file.contentDigest && file.byteLength !== null
+    file.state === 'delivered' && stagingPath && file.contentDigest && file.byteLength !== null
       ? [{ name, stagingPath, contentDigest: file.contentDigest, byteLength: file.byteLength }]
       : []
   );
-  let files = collected.map(({ file }) => file);
+  let failure: string | null = null;
   try {
     if (kept.length > 0)
       await getCoreStorageClient(dataRoot).write(
-        await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+        // A Workspace that is archiving still lets its running Turns end, and the storage worker decides that.
+        await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
         workerTranscriptOperations.ops.keep,
         {
           caller: { kind: 'core' },
@@ -145,10 +147,7 @@ export async function keepTranscript(
   } catch (error) {
     if (signal.aborted) throw error;
     logRedactedErrorCause('worker_transcript_not_kept', error, scope);
-    const reason = error instanceof OperationError ? error.code : 'storage_failed';
-    files = files.map((file) =>
-      file.state === 'kept' ? { ...file, state: 'withheld', reason } : file
-    );
+    failure = error instanceof OperationError ? error.code : 'storage_failed';
   } finally {
     await Promise.all(
       collected.map(({ stagingPath }) =>
@@ -156,5 +155,21 @@ export async function keepTranscript(
       )
     );
   }
+  const files = collected.map(({ file }) =>
+    file.state === 'delivered' ? { ...file, reason: failure } : file
+  );
   return { ...check, files };
 }
+
+/** What is known about the files of a Worker that no running Core collected to the end. */
+export const uncollectedTranscript = (
+  state: 'failed' | 'unknown',
+  reason: string
+): WorkerTranscriptCheck['files'] =>
+  (['events.jsonl', 'items.jsonl'] as const).map((name) => ({
+    name,
+    state,
+    reason,
+    contentDigest: null,
+    byteLength: null,
+  }));
