@@ -55,7 +55,7 @@ async function recorded(): Promise<{ records: AuditRecord[]; raw: string }> {
   return { records, raw };
 }
 
-/** Performs one act and returns its reply with the records of completed acts that it added. */
+/** Performs one act and returns its reply with the records of completed acts that it added. Core makes the daily backups by itself, so their records can appear at any time. */
 async function act(
   person: Person,
   operation: string,
@@ -65,7 +65,8 @@ async function act(
   const before = new Set((await recorded()).records.map(({ id }) => id));
   const reply = ok(await core.call(operation, input, person.session, requestId));
   const added = (await recorded()).records.filter(
-    ({ id, outcome, actor }) => !before.has(id) && outcome === 'succeeded' && actor?.id
+    ({ id, outcome, actor }) =>
+      !before.has(id) && outcome === 'succeeded' && actor?.id && actor.id !== 'daily-backup'
   );
   return { reply, added, operation, input, requestId, person };
 }

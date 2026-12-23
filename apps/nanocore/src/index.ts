@@ -302,7 +302,15 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
   });
   if (shutdownCompletion) await shutdownCompletion;
   await server.open(app);
-  for (const module of core.modules) await module.start?.();
+  try {
+    for (const module of core.modules) {
+      if (stopping.signal.aborted) return;
+      await module.start?.();
+    }
+  } catch (error) {
+    // A stop can arrive while the modules start. Then the stop ends their work and the process.
+    if (!stopping.signal.aborted) throw error;
+  }
 }
 
 /**
