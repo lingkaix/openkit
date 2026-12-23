@@ -1,3 +1,4 @@
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { accessTokenActor } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
@@ -76,22 +77,34 @@ export function selectorForSchedulerAdmission(
   };
 }
 
-/** Each dispatch or recovery check owns a fresh off-Main Worker snapshot for the original responsible user and credential. */
+/**
+ * Each dispatch or recovery check owns a fresh off-Main Worker snapshot for the original responsible
+ * user and credential. It gives the decision that allows the launch, or null.
+ */
 export function withSchedulerLaunchAuthority<T>(
   owner: AuthorityDataRoot,
   entry: Pick<
     SchedulerAdmissionAuthorityRecord,
     'workspaceId' | 'triggerActor' | 'serverAdminTokenId' | 'credentialRef'
   >,
-  run: (authorized: boolean) => T | Promise<T>
+  run: (allowed: PolicyDecision | null) => T | Promise<T>
 ): Promise<T> {
-  return withWorkerWorkspaceMembership(owner, selectorForSchedulerAdmission(entry), () =>
-    run(
-      currentSchedulerAdmissionWorkspaceAuthority(owner, entry, 'runtime.launch', true, {
+  return withWorkerWorkspaceMembership(owner, selectorForSchedulerAdmission(entry), () => {
+    let decision: PolicyDecision | undefined;
+    const authority = currentSchedulerAdmissionWorkspaceAuthority(
+      owner,
+      entry,
+      'runtime.launch',
+      true,
+      {
         dependencyFailure: 'throw',
-      }) !== null
-    )
-  );
+        onEvaluation: (evaluation) => {
+          decision = evaluation.decision;
+        },
+      }
+    );
+    return run((authority && decision) ?? null);
+  });
 }
 
 /**

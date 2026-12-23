@@ -121,6 +121,8 @@ const taskScope = z.strictObject({
   domain: PolicyDelegationV1Schema.nullable(),
   /** The resources that the newest message of the Coordinator to this Worker names. */
   resources: z.array(PolicyResourceV1Schema),
+  /** Whether the Coordinator started this very Turn, so that the Plan admitted it. */
+  isGiven: z.boolean(),
 });
 /** What limits the Worker of a Task beside its own setup and the rights of the person. */
 export type GoalTaskScope = z.output<typeof taskScope>;
@@ -174,13 +176,14 @@ const startedTask = ({ id, threadId, status, logicalModelId }: TurnMetadata): St
  * Task, and the same words ask for new work.
  */
 function givenBefore(tx: StorageReadTx, input: TaskInput): StartedGoalTask | null {
-  const { goalId, cardId, cardRevision, planVersionId, taskThreadId } = input;
+  const { goalId, cardId, cardRevision, planVersionId, intentRevision, taskThreadId } = input;
   const owner = ownerOf(input);
   for (const link of readTaskLinks(tx, goalId)) {
     if (
       link.cardId !== cardId ||
       link.cardRevision !== cardRevision ||
       link.planVersionId !== planVersionId ||
+      link.intentRevision !== intentRevision ||
       (taskThreadId !== null && link.threadId !== taskThreadId)
     )
       continue;
@@ -346,8 +349,8 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     },
     handler: (ctx: StorageWriteContext, input: DispatchInput): void => {
       const { tx, now, generation } = ctx;
-      const { workspaceId, goalId, cardId, cardRevision, planVersionId, requestId } = input;
-      const { coordinatorTurnId, contentRoot, agentId } = input;
+      const { workspaceId, goalId, cardId, cardRevision, planVersionId, intentRevision } = input;
+      const { coordinatorTurnId, contentRoot, agentId, requestId } = input;
       const row = requireGoal(tx, input);
       const { goal } = row;
       if (!generation) throw new StorageOperationRefusalError('recovery_required');
@@ -356,7 +359,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const owner = ownerOf(input);
       const writer = { tx, now, owner, contentRoot, requestId, generation };
       const { threadId, turnId } = idsOf(input);
-      const link = { goalId, cardId, threadId, planVersionId, cardRevision };
+      const link = { goalId, cardId, threadId, planVersionId, cardRevision, intentRevision };
       if (input.taskThreadId) writeTaskLink(tx, link);
       else {
         createThread(writer, {
@@ -449,6 +452,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         responsibleUserId: row.goal.responsibleUserId,
         domain: approvedDomain(tx, row, Date.now()),
         resources: resources.flatMap((given) => (given.kind === 'policy' ? [given.resource] : [])),
+        isGiven: handoff === turnId,
       };
     },
   },

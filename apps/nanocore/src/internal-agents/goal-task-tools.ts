@@ -9,8 +9,8 @@ import type { CoreServices } from '../composition/core-module.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { goalTaskOperations } from '../runtime/goal-task-operations.js';
+import { whyPlanRefuses } from '../runtime/goal-task-plan.js';
 import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -146,23 +146,13 @@ export function createGoalTaskTools(
       }
     );
     const { kernel: humanKernel, facts } = await checkPerson(agentId, text);
-    const { effect } = evaluatePolicyKernel({
-      operation: 'turn.run',
-      goal: {
-        ...{ domain, workspaceId, planVersionId, agentId, humanKernel },
-        resources: work.resources.flatMap((given) =>
-          given.kind === 'policy' ? [given.resource] : []
-        ),
-      },
+    const refusal = whyPlanRefuses({
+      ...{ domain, workspaceId, agentId, humanKernel },
+      resources: work.resources.flatMap((given) =>
+        given.kind === 'policy' ? [given.resource] : []
+      ),
     });
-    if (effect !== 'allow')
-      throw new OperationError(
-        'goal_task_not_allowed',
-        domain
-          ? 'The approved Plan does not give this Agent, or one of the policy resources that the request names.'
-          : 'The approved Plan gives nothing any more, because its time is over. Propose a new one.',
-        403
-      );
+    if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
     // A call whose answer was lost has given this Task already. It then only gets its Worker.
     const task =
       before ??

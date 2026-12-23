@@ -34,7 +34,10 @@ export function createWorkerOutcomeDelivery(
     const triggerActor = { kind: 'user' as const, id: userId };
     const authority = { workspaceId, triggerActor, credentialRef: null, serverAdminTokenId: null };
     const exists = runtimeConfig.current().agentManifests.some(({ id }) => id === agentId);
-    if (!exists || !(await withSchedulerLaunchAuthority({ dataRoot }, authority, (may) => may))) {
+    if (
+      !exists ||
+      !(await withSchedulerLaunchAuthority({ dataRoot }, authority, (allowed) => allowed))
+    ) {
       await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
       return;
     }

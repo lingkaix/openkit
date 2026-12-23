@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
@@ -30,6 +30,7 @@ import {
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
   archiveWorkspaceOffMain,
+  deleteWorkspaceOffMain,
   recoverWorkspaceLifecyclesOffMain,
   unarchiveWorkspaceOffMain,
 } from '../workspace-lifecycle-service.js';
@@ -52,7 +53,7 @@ import { ensureLayout, workspaceGenerationPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
-import { coreTarget, workspaceTarget } from './workspace-target.js';
+import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 vi.mock('./file-worker-client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./file-worker-client.js')>();
@@ -300,6 +301,43 @@ it.each(['allocating', 'lost'])(
     await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
   }
 );
+
+it('neither archives nor deletes a Workspace while the store of the Hosts is missing', async () => {
+  // Without it nobody can tell whether a Worker still has files of the Workspace.
+  await shutdownAllCoreStorageClients();
+  await prepareDatabases(dataRoot, { freshInitialization: true });
+  const store = nanohostTarget(dataRoot).dbPath;
+  const move = async (from: string, to: string) => {
+    await shutdownAllCoreStorageClients();
+    renameSync(from, to);
+  };
+  const place = join(dataRoot, 'workspaces', workspaceId);
+  await move(store, `${store}-aside`);
+  await expect(archive()).rejects.toMatchObject({ code: 'recovery_required' });
+  await move(`${store}-aside`, store);
+  expect((await archive()).state).toBe('archived');
+
+  const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+    kind: 'registry',
+    workspaceId,
+  });
+  const revision = registry.kind === 'registry' ? registry.record!.registryRevision : 0;
+  const remove = () =>
+    deleteWorkspaceOffMain(dataRoot, {
+      caller,
+      workspaceId,
+      expectedRegistryRevision: revision,
+      confirmation: `permanently-delete-workspace:${workspaceId}:${revision}`,
+      requestId: randomUUID(),
+    });
+  await move(store, `${store}-aside`);
+  await expect(remove()).rejects.toMatchObject({ code: 'recovery_required' });
+  expect(await lifecycleState()).toBe('archived');
+  expect(existsSync(place)).toBe(true);
+  await move(`${store}-aside`, store);
+  expect((await remove()).status).toBe('deleted');
+  expect(existsSync(place)).toBe(false);
+});
 
 it('W8 follows W5 with one archive receipt and no separate delete command', async () => {
   const request = { caller, workspaceId, requestId: randomUUID(), deleteAfter: true };

@@ -757,8 +757,8 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
         threadId: thId,
         planVersionId: 'pv-1',
         cardRevision: 1,
-      }).cardId
-    ).toBe('c-1');
+      })
+    ).not.toHaveProperty('intentRevision');
 
     expect(LIGHT_APP_KERNEL_FORMAT_VERSION).toBe(1);
     expect(LIGHT_APP_CAPABILITIES.maxBatchEntries).toBe(50);

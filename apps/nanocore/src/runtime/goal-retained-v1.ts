@@ -167,5 +167,7 @@ export const StoredGoalCardTaskV1Schema = z
     threadId: ThreadIdSchema,
     planVersionId: id,
     cardRevision: revision,
+    /** The intent can change under one Plan. Records of v0.2.0-rc.4 do not have it. */
+    intentRevision: revision.optional(),
   })
   .strip();

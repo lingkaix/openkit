@@ -177,6 +177,88 @@ describe('the Coordinator of a Goal', () => {
     expect((await goal.read()).tasks).toEqual([]);
   }, 180_000);
 
+  it('says under which intent it gave each Task, also while the Plan stays the same', async () => {
+    let revise = async (): Promise<unknown> => undefined;
+    const goal = await openGoal(seed, provider, async (view) => {
+      const planning = planFirst(view);
+      if (planning) return planning;
+      const { record, results } = view;
+      if (record.tasks.length > 0 || results.length === 2) return { text: 'Given.' };
+      if (results.length === 0) return dispatchFor(record, 'Write the guide.');
+      // The same words ask for new work, because the person wants something else now.
+      await revise();
+      return dispatchFor(record, 'Write the guide.', {
+        intentRevision: record.goal.intentRevision + 1,
+      });
+    });
+    revise = async () =>
+      ok(
+        await goal.call('goal.intent.revise', {
+          ...goal.address,
+          intent: 'Write one file for new members',
+          expectedRevision: 0,
+        })
+      );
+    await goal.decide(PLAN);
+    const { goal: record, tasks } = await goal.shows('both Tasks', (view) =>
+      view.tasks.length === 2 ? view : null
+    );
+    const planVersionId = record.activePlanVersionId;
+    expect(tasks).toMatchObject([
+      { planVersionId, intentRevision: 0 },
+      { planVersionId, intentRevision: 1 },
+    ]);
+  }, 180_000);
+
+  it.each([
+    ['the Task waited for a Host', false],
+    ['the Host prepared the place', true],
+  ])(
+    'starts no Worker when the time of the Plan ended while %s',
+    async (_when, isPlaced) => {
+      let notAfter = '';
+      const untilOver = () => setTimeout(Math.max(0, Date.parse(notAfter) - Date.now()));
+      const goal = await openGoal(seed, provider, (view) => {
+        const { record, results } = view;
+        if (record.goal.activePlanVersionId === null) {
+          if (record.cards.length > 0 || results.length !== 1)
+            return planFirst(view) ?? { text: 'Proposed.' };
+          notAfter = new Date(Date.now() + 30_000).toISOString();
+          const plan = proposal(results[0], { notAfter });
+          return { toolCalls: [{ name: 'goal_plan_propose', arguments: plan }] };
+        }
+        return record.tasks.length === 0 && results.length === 0
+          ? dispatchFor(record, 'Write the guide.')
+          : { text: 'Given.' };
+      });
+      const { host } = goal;
+      host.answer = async ({ operation }) => {
+        if (operation === 'session.open') await untilOver();
+        return undefined;
+      };
+      if (!isPlaced) await host.disconnect();
+      await goal.decide(PLAN);
+      const { threadId, turns } = await goal.shows('the Task', ({ tasks }) => tasks[0]);
+      const { turnId } = turns[0];
+      if (!isPlaced) {
+        await untilOver();
+        await host.connect();
+      }
+      await expect
+        .poll(async () => (await goal.turn(threadId, turnId)).completedAt, patient)
+        .not.toBeNull();
+      expect(await goal.turn(threadId, turnId)).toMatchObject({
+        status: 'failed',
+        error: { code: 'goal_task_not_allowed' },
+      });
+      expect(host.turns).toEqual([]);
+      const opened = host.commands.map(({ operation }) => operation);
+      expect(opened.includes('session.open')).toBe(isPlaced);
+      expect(opened).not.toContain('turn.start');
+    },
+    180_000
+  );
+
   it.each([
     [
       'with an Agent that the Plan does not name',

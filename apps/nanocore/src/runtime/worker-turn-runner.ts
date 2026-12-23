@@ -29,7 +29,6 @@ import {
   verifyAutomationQueueEntryForDispatch,
 } from '../lib/automation-store.js';
 import { OperationError } from '../operation-error.js';
-import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -85,6 +84,7 @@ import {
 } from './aep-snapshot-store.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
 import type { TurnEnding } from './history-turns.js';
+import { whyLaunchIsRefused } from './launch-permission.js';
 import {
   createNanoHostEffectRequest,
   deriveNanoHostSandboxDeleteRequestId,
@@ -1475,39 +1475,19 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    async function verifyLiveLaunchAuthority(): Promise<boolean> {
-      const authorized = await withSchedulerLaunchAuthority(
-        { dataRoot },
+    const whyRefused = () =>
+      whyLaunchIsRefused(
+        { dataRoot, automationStore },
         {
-          workspaceId,
-          triggerActor: storedTurn.triggerActor,
-          serverAdminTokenId: start.serverAdminTokenId,
-          credentialRef: start.credential,
-        },
-        (allowed) => allowed
-      ).catch(() => false);
-      if (!authorized) return false;
-      if (storedTurn.triggerActor.kind === 'automation') {
-        if (!automationStore) return false;
-        const queueId = job.automationQueueEntryId ?? claim.queueEntryId;
-        const lookup = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
-          queueEntryId: queueId,
-          turnId,
-        }).catch(() => ({ kind: 'none' as const }));
-        if (lookup.kind !== 'one') return false;
-        const verified = await verifyAutomationQueueEntryForDispatch(
-          automationStore,
-          lookup.entry
-        ).catch(() => null);
-        return verified !== null;
-      }
-      return true;
-    }
-
-    // 1. Recheck live user & Workspace launch authority (and Automation occurrence proof) before claiming Host resources.
-    const launchAuthorized = await verifyLiveLaunchAuthority();
-    if (shutdown.aborted) return;
-    if (!launchAuthorized) {
+          ...{ turn, storedTurn, start },
+          queueEntryId: job.automationQueueEntryId ?? claim.queueEntryId,
+        }
+      );
+    /** Ends a job that holds nothing yet, when what admitted its Turn does not allow it any more. */
+    async function closeIfRefused(): Promise<boolean> {
+      const refusal = await whyRefused();
+      if (shutdown.aborted) return true;
+      if (!refusal) return false;
       // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
       // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
       await updateWorkerAttemptOffMain(dataRoot, {
@@ -1519,14 +1499,14 @@ export function createWorkerTurnRunner(deps: {
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
-        error: {
-          code: 'workspace_access_denied',
-          message: 'Caller no longer has authority to run this Turn.',
-        },
+        error: refusal,
         requestId: start.requestId,
       });
-      return;
+      return true;
     }
+
+    // 1. Recheck what admitted the Turn before claiming Host resources.
+    if (await closeIfRefused()) return;
 
     // 2. Resolve Agent setup and pinned/admitted Worker image environment.
     const snapshot = runtimeConfig.current();
@@ -1639,29 +1619,8 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    // 3b. Recheck live authority after waiting for the Host slot (member may have lost access while queued).
-    const postSlotAuthorized = await verifyLiveLaunchAuthority();
-    if (shutdown.aborted) return;
-    if (!postSlotAuthorized) {
-      // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
-      // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
-      await updateWorkerAttemptOffMain(dataRoot, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'authority_denied',
-        ...(storedTurn.triggerActor.kind === 'automation' ? {} : { admissionStatus: 'denied' }),
-      }).catch(() => {});
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: {
-          code: 'workspace_access_denied',
-          message: 'Caller no longer has authority to run this Turn.',
-        },
-        requestId: start.requestId,
-      });
-      return;
-    }
+    // 3b. Recheck it after waiting for the Host slot: the access or the Plan can have ended meanwhile.
+    if (await closeIfRefused()) return;
 
     // 4. Inspect image on the live Host to verify digest/defaults and obtain exact storageLayout.
     let inspected: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
@@ -2485,6 +2444,9 @@ export function createWorkerTurnRunner(deps: {
         }
 
         await workerContext.assertReadable();
+        // The place can take minutes. This is the last moment before the Worker gets the message.
+        const refusal = await whyRefused();
+        if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
 
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
         // Bounds turn.start reply wait, final-status wait, transcript export, keepTranscript, workspace.collect, and capturePublish.
