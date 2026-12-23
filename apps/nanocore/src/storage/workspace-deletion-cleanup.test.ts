@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
+import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
 import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
@@ -180,6 +181,26 @@ it.each<readonly [string, () => string]>([
   renameSync(`${dataRoot}/aside`, path);
   expect(await cleanUp()).toEqual({ removed: true });
   expect(existsSync(place)).toBe(false);
+});
+
+it('keeps its last copy from an administrator until nothing of the Workspace is left', async () => {
+  // A-STO-101
+  const { workspaceId, finalBackupId: backupId } = victim;
+  const confirmation = `permanently-remove-workspace-backup:${backupId}`;
+  const removeLastCopy = () =>
+    removeWorkspaceBackup(dataRoot, {
+      ...{ caller, workspaceId, backupId, confirmation },
+      requestId: randomUUID(),
+    });
+  await expect(removeLastCopy()).rejects.toMatchObject({ code: 'recovery_required' });
+
+  // So the clean-up can still compare the files with it.
+  expect(await requestDeletion()).toMatchObject({
+    phase: 'cleaned',
+    remainingBackupIds: [backupId],
+  });
+  expect((await removeLastCopy()).disposition).toBe('removed');
+  expect((await requestDeletion()).remainingBackupIds).toEqual([]);
 });
 
 it('finishes a removal that a crash interrupted', async () => {
