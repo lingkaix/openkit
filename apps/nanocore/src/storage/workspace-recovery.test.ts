@@ -14,7 +14,6 @@ import {
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { coreDbPath } from './storage/fs-layout.js';
 import {
   type Caller,
   type Core,
@@ -24,7 +23,8 @@ import {
   type Reply,
   seedTeam,
   startCore,
-} from './test-support/core-process.js';
+} from '../test-support/core-process.js';
+import { coreDbPath } from './fs-layout.js';
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 const BACKUP = 'wsbak_01a29bf6-0000-7000-8000-000000000001';

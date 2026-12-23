@@ -5,8 +5,8 @@ import { setTimeout } from 'node:timers/promises';
 import { deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
 
