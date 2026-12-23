@@ -53,11 +53,11 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
   type EarlierRequest,
-  onlyReceiptTells,
+  findKeptFacts,
   readKeptFacts,
-  type StorageAnswerSource,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -412,11 +412,11 @@ function readCandidatePairInTx(
 }
 
 interface StoredReceiptRow {
+  readonly requestKey: string;
   readonly inputHash: string;
   readonly responseKind: string;
   readonly responseId: string;
   readonly expiresAt: string | null;
-  readonly keptJson: string | null;
 }
 
 function readIdempotencyReceipt(
@@ -428,9 +428,8 @@ function readIdempotencyReceipt(
   const requestKey = storageIdempotencyKey(commandName, requestId, scope);
   return (
     tx.get<StoredReceiptRow>(
-      `SELECT input_hash AS inputHash, response_kind AS responseKind,
-              response_id AS responseId, expires_at AS expiresAt,
-              response_json AS keptJson
+      `SELECT request_key AS requestKey, input_hash AS inputHash, response_kind AS responseKind,
+              response_id AS responseId, expires_at AS expiresAt
        FROM idempotency_requests
        WHERE request_key = ?`,
       requestKey
@@ -582,8 +581,9 @@ function readDirectPreparationAcceptanceInTx(
   if (receipt.inputHash !== sha256CanonicalJson(canonicalRequest)) {
     return null;
   }
-  const { credentialRef } = readKeptFacts(PreparationReceiptFactsSchema, receipt, 'History');
-  return { originalAuth: credentialRef ?? { kind: 'local' }, receipt };
+  // A receipt without its facts is as good as none. The caller decides what that means for its work.
+  const facts = findKeptFacts(PreparationReceiptFactsSchema, tx, receipt.requestKey);
+  return facts && { originalAuth: facts.credentialRef ?? { kind: 'local' }, receipt };
 }
 
 const StoredPurgeDecisionSchema = z.strictObject({
@@ -600,13 +600,16 @@ function readPriorPurgeDecisionInTx(
     readonly storageRef: string;
     readonly requestId: string;
   }
-): z.infer<typeof StoredPurgeDecisionSchema> | null {
+): (z.infer<typeof StoredPurgeDecisionSchema> & { readonly decidedAt: string }) | null {
   const rows = tx.all<{
+    readonly version: number;
+    readonly decidedAt: string;
     readonly actorJson: string | null;
     readonly resource: string | null;
     readonly summary: string;
   }>(
-    `SELECT actor_json AS actorJson, resource, summary
+    `SELECT schema_version AS version, created_at AS decidedAt, actor_json AS actorJson, resource,
+            summary
      FROM audit_events
      WHERE workspace_id = ?
        AND action = 'worker_environment.purge.recorded'
@@ -618,6 +621,7 @@ function readPriorPurgeDecisionInTx(
     input.storageRef
   );
   for (const row of rows) {
+    if (row.version !== 1) refuseWorkerEnv('recovery_required', 'purge-prior-version', 'load');
     if (!row.actorJson) continue;
     let actor: unknown;
     try {
@@ -643,9 +647,49 @@ function readPriorPurgeDecisionInTx(
     if (!parsed.success || parsed.data.storageRef !== input.storageRef) {
       refuseWorkerEnv('recovery_required', 'purge-prior-summary-shape', 'load');
     }
-    return parsed.data;
+    return { ...parsed.data, decidedAt: row.decidedAt };
   }
   return null;
+}
+
+/**
+ * What an earlier request with this key decided, or null when there was none.
+ *
+ * The receipt and the recorded decision commit together, and only the receipt ends, after its time.
+ * So a decision without a receipt before that time, or a receipt without a decision, is lost
+ * evidence, whatever the caller asks now.
+ */
+function readPurgeDecisionInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly actorId: string;
+    readonly storageRef: string;
+    readonly requestId: string;
+  },
+  now: number
+) {
+  const { actorId, storageRef, workspaceId, requestId } = input;
+  const scope = { actorId, storageRef, workspaceId };
+  const receipt = readIdempotencyReceipt(tx, 'worker_environment.purge', requestId, scope);
+  const decision = readPriorPurgeDecisionInTx(tx, input);
+  if (!receipt && !decision) return null;
+  const hasReceiptEnded =
+    !!decision && Date.parse(decision.decidedAt) + DEFAULT_IDEMPOTENCY_TTL_MS <= now;
+  if (!decision || !(receipt || hasReceiptEnded))
+    return refuseWorkerEnv('recovery_required', 'purge-evidence-missing', 'load');
+  if (
+    receipt &&
+    (receipt.responseKind !== 'worker_environment' ||
+      receipt.responseId !== decision.storageRef ||
+      receipt.inputHash !== decision.inputHash ||
+      !isDeepStrictEqual(
+        readKeptFacts(PurgeReceiptFactsSchema, tx, receipt.requestKey, 'History').purgeResult,
+        decision.purgeResult
+      ))
+  )
+    return refuseWorkerEnv('recovery_required', 'purge-evidence-contradicts', 'load');
+  return decision;
 }
 
 const INTERRUPTED_ACTIVATION_ERROR = {
@@ -2693,51 +2737,15 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       value as { readonly storageRef: string; readonly purgeResult: PurgeResult } | null,
     handler: (ctx, input: z.output<typeof CheckPurgeReceiptInputSchema>) => {
       if (input.caller.kind !== 'user') return null;
-      const incomingHash = sha256CanonicalJson(input.semanticInput);
-      const scope = {
-        actorId: input.caller.userId,
-        storageRef: input.storageRef,
-        workspaceId: input.workspaceId,
-      };
-      const receipt = readIdempotencyReceipt(
+      const decision = readPurgeDecisionInTx(
         ctx.tx,
-        'worker_environment.purge',
-        input.requestId,
-        scope
+        { ...input, actorId: input.caller.userId },
+        Date.now()
       );
-      const prior = readPriorPurgeDecisionInTx(ctx.tx, {
-        workspaceId: input.workspaceId,
-        actorId: input.caller.userId,
-        storageRef: input.storageRef,
-        requestId: input.requestId,
-      });
-      if (receipt && receipt.inputHash !== incomingHash) {
+      if (!decision) return null;
+      if (decision.inputHash !== sha256CanonicalJson(input.semanticInput))
         refuseWorkerEnv('idempotency_key_conflict', 'purge-replay-input', 'load');
-      }
-      if (receipt && isReceiptLive(receipt, Date.now())) {
-        if (receipt.responseKind !== 'worker_environment') {
-          refuseWorkerEnv('recovery_required', 'purge-replay-kind', 'load');
-        }
-        const { purgeResult } = readKeptFacts(PurgeReceiptFactsSchema, receipt, 'History');
-        if (
-          prior &&
-          (prior.inputHash !== incomingHash ||
-            prior.storageRef !== receipt.responseId ||
-            !isDeepStrictEqual(prior.purgeResult, purgeResult))
-        ) {
-          refuseWorkerEnv('recovery_required', 'purge-replay-prior-mismatch', 'load');
-        }
-        return { storageRef: receipt.responseId, purgeResult };
-      }
-      if (prior) {
-        if (prior.inputHash !== incomingHash) {
-          refuseWorkerEnv('idempotency_key_conflict', 'purge-expired-replay-input', 'load');
-        }
-        return { storageRef: prior.storageRef, purgeResult: prior.purgeResult };
-      }
-      // The expired receipt shows that the request was here, and nothing shows what it decided.
-      if (receipt) refuseWorkerEnv('recovery_required', 'purge-decision-missing', 'load');
-      return null;
+      return { storageRef: decision.storageRef, purgeResult: decision.purgeResult };
     },
   },
 
@@ -2755,24 +2763,17 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     answer: {
       requested: (_ctx, input: RecordPurgeReceiptInput) => input.storageRef,
       key: (value: { readonly storageRef: string }) => value.storageRef,
-      project: (
-        tx: StorageReadTx,
-        input: RecordPurgeReceiptInput,
-        { receipt }: StorageAnswerSource
-      ) => {
+      project: (tx: StorageReadTx, input: RecordPurgeReceiptInput) => {
         if (input.caller.kind !== 'user') {
           refuseWorkerEnv('deployment_admin_required', 'record-purge-project', 'authorize');
         }
-        const kept = receipt
-          ? readKeptFacts(PurgeReceiptFactsSchema, receipt, 'History')
-          : readPriorPurgeDecisionInTx(tx, {
-              workspaceId: input.workspaceId,
-              actorId: input.caller.userId,
-              storageRef: input.storageRef,
-              requestId: input.requestId,
-            });
-        if (!kept) refuseWorkerEnv('recovery_required', 'record-purge-decision', 'load');
-        return { storageRef: input.storageRef, purgeResult: kept.purgeResult };
+        const decision = readPurgeDecisionInTx(
+          tx,
+          { ...input, actorId: input.caller.userId },
+          Date.now()
+        );
+        if (!decision) refuseWorkerEnv('recovery_required', 'record-purge-decision', 'load');
+        return { storageRef: input.storageRef, purgeResult: decision.purgeResult };
       },
     },
     receipt: {
@@ -2800,17 +2801,16 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       },
       authorizeReplay: (ctx, input: RecordPurgeReceiptInput) =>
         authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: (tx, input: RecordPurgeReceiptInput, expired) => {
+      checkPriorEffectOnMiss: (tx, input: RecordPurgeReceiptInput) => {
         if (input.caller.kind !== 'user') return 'never-happened';
-        const prior = readPriorPurgeDecisionInTx(tx, {
-          workspaceId: input.workspaceId,
-          actorId: input.caller.userId,
-          storageRef: input.storageRef,
-          requestId: input.requestId,
-        });
-        if (!prior) return onlyReceiptTells(expired);
-        return prior.inputHash === sha256CanonicalJson(input.semanticInput)
-          ? { repeats: prior.storageRef }
+        const decision = readPurgeDecisionInTx(
+          tx,
+          { ...input, actorId: input.caller.userId },
+          Date.now()
+        );
+        if (!decision) return 'never-happened';
+        return decision.inputHash === sha256CanonicalJson(input.semanticInput)
+          ? { repeats: decision.storageRef }
           : 'key-used';
       },
     },

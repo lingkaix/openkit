@@ -56,8 +56,6 @@ export interface StoredIdempotencyReceipt {
   readonly responseId: string;
   readonly createdAt: string;
   readonly expiresAt: string | null;
-  /** What the receipt keeps of its first attempt. Read it with `readKeptFacts`. */
-  readonly keptJson: string | null;
 }
 
 /**
@@ -70,20 +68,34 @@ const RECEIPTS_WITH_FACTS: ReadonlySet<string> = new Set([
   'worker_environment.purge',
 ]);
 
-/** Reads what a receipt keeps. A receipt without it, or with something else, proves nothing. */
+/** Reads what a stored receipt keeps, or null when it proves nothing: absent, other or newer facts. */
+export function findKeptFacts<T>(
+  schema: z.ZodType<T>,
+  tx: StorageReadTx,
+  requestKey: string
+): T | null {
+  const row = tx.get<{ readonly version: number; readonly json: string | null }>(
+    `SELECT schema_version AS version, response_json AS json
+     FROM idempotency_requests WHERE request_key = ?`,
+    requestKey
+  );
+  if (row?.version !== 1 || row.json === null) return null;
+  try {
+    return schema.safeParse(JSON.parse(row.json)).data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads what a stored receipt keeps, and refuses a receipt that proves nothing. */
 export function readKeptFacts<T>(
   schema: z.ZodType<T>,
-  { keptJson }: { readonly keptJson: string | null },
+  tx: StorageReadTx,
+  requestKey: string,
   owner?: CoreOwnerModuleId
 ): T {
-  let kept: unknown;
-  try {
-    kept = JSON.parse(keptJson ?? 'null');
-  } catch {
-    kept = null;
-  }
-  const parsed = schema.safeParse(kept);
-  if (parsed.success) return parsed.data;
+  const kept = findKeptFacts(schema, tx, requestKey);
+  if (kept !== null) return kept;
   throw new StorageOperationRefusalError('recovery_required', {
     owner,
     check: 'receipt-facts',
@@ -1278,8 +1290,7 @@ function readStoredReceipt(
   return tx.get<StoredIdempotencyReceipt>(
     `SELECT request_key AS requestKey, command_name AS commandName, request_id AS requestId,
             scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
-            response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt,
-            response_json AS keptJson
+            response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
      FROM idempotency_requests
      WHERE request_key = ?`,
     requestKey
@@ -1444,7 +1455,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
               });
             }
             const { kept } = entry.receipt;
-            if (kept) readKeptFacts(kept.schema, existing, entry.owner);
+            if (kept) readKeptFacts(kept.schema, readTx, existing.requestKey, entry.owner);
             const value = buildAnswer(
               entry,
               readTx,

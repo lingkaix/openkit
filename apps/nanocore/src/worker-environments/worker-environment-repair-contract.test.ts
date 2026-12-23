@@ -601,61 +601,70 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
     expect(admitCalls).toBe(1);
     expect(inspectImage).toHaveBeenCalledTimes(1);
 
-    // Missing original receipt on a Running Turn fails closed (no admission on boot or observe).
-    const request2Id = randomUUID();
-    const request2: Extract<PrepareWorkerEnvironmentRequest, { mode: 'prepare' }> = {
-      ...request,
-      requestId: request2Id,
-    };
-    const accepted2 = await preparation.accept({ actor, caller }, request2);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(admitCalls).toBe(2);
+    // On a Running Turn, a receipt that is gone, or that lost its facts, fails closed: nothing is admitted
+    // on boot or observe, and the Turn does not stay open.
+    let admitted = 1;
+    for (const damage of [
+      `DELETE FROM idempotency_requests WHERE request_id = ?`,
+      `UPDATE idempotency_requests SET response_json = NULL WHERE request_id = ?`,
+      `UPDATE idempotency_requests SET schema_version = 2 WHERE request_id = ?`,
+    ]) {
+      admitted += 1;
+      const request2Id = randomUUID();
+      const request2: Extract<PrepareWorkerEnvironmentRequest, { mode: 'prepare' }> = {
+        ...request,
+        requestId: request2Id,
+      };
+      const accepted2 = await preparation.accept({ actor, caller }, request2);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(admitCalls).toBe(admitted);
 
-    // Delete the receipt row while Turn 2 is still Running.
-    fixture.workspace
-      .prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`)
-      .run(request2Id);
+      fixture.workspace.prepare(damage).run(request2Id);
 
-    const observedWithoutReceipt = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
-      workspaceId: fixture.workspaceId,
-      caller,
-      threadId: adminThreadId,
-      turnId: accepted2.turnId,
-    });
-    expect(observedWithoutReceipt?.state).toBe('recovery-required');
+      const observedWithoutReceipt = await readWorkerEnvironmentPreparationOffMain(
+        fixture.dataRoot,
+        {
+          workspaceId: fixture.workspaceId,
+          caller,
+          threadId: adminThreadId,
+          turnId: accepted2.turnId,
+        }
+      );
+      expect(observedWithoutReceipt?.state).toBe('recovery-required');
 
-    const pendingWithoutReceipt = await listPendingWorkerEnvironmentPreparationsOffMain(
-      fixture.dataRoot,
-      fixture.workspaceId
-    );
-    expect(pendingWithoutReceipt).toHaveLength(1);
-    expect(pendingWithoutReceipt[0]?.originalAuth).toBeNull();
+      const pendingWithoutReceipt = await listPendingWorkerEnvironmentPreparationsOffMain(
+        fixture.dataRoot,
+        fixture.workspaceId
+      );
+      expect(pendingWithoutReceipt).toHaveLength(1);
+      expect(pendingWithoutReceipt[0]?.originalAuth).toBeNull();
 
-    const verifiedWithoutReceipt = await verifyPendingWorkerEnvironmentPrepareOffMain(
-      fixture.dataRoot,
-      {
+      const verifiedWithoutReceipt = await verifyPendingWorkerEnvironmentPrepareOffMain(
+        fixture.dataRoot,
+        {
+          workspaceId: fixture.workspaceId,
+          userId: env.adminUserId,
+          threadId: adminThreadId,
+          turnId: accepted2.turnId,
+          requestId: request2Id,
+          authoredCandidate: pendingWithoutReceipt[0]!.authoredCandidate,
+          originalAuth: { kind: 'session', id: env.sessionId },
+        }
+      );
+      expect(verifiedWithoutReceipt.valid).toBe(false);
+
+      // Boot recovery closes the receipt-less Turn as recovery_required without calling imageObjects.admit.
+      await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(admitCalls).toBe(admitted);
+      const afterBoot = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
         workspaceId: fixture.workspaceId,
-        userId: env.adminUserId,
+        caller,
         threadId: adminThreadId,
         turnId: accepted2.turnId,
-        requestId: request2Id,
-        authoredCandidate: pendingWithoutReceipt[0]!.authoredCandidate,
-        originalAuth: { kind: 'session', id: env.sessionId },
-      }
-    );
-    expect(verifiedWithoutReceipt.valid).toBe(false);
-
-    // Boot recovery closes the receipt-less Turn as recovery_required without calling imageObjects.admit.
-    await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(admitCalls).toBe(2);
-    const afterBoot = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
-      workspaceId: fixture.workspaceId,
-      caller,
-      threadId: adminThreadId,
-      turnId: accepted2.turnId,
-    });
-    expect(afterBoot?.state).toBe('recovery-required');
+      });
+      expect(afterBoot?.state).toBe('recovery-required');
+    }
   });
 
   it('A2 & A3: completes V6 hostless purge without Host dispatch, requires verified erasure proof for V7 (rejecting bare missing and mismatched proofs), preserves unknown across immediate and expired repeats, and rejects changed key after expiry', async () => {
@@ -993,21 +1002,49 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
     expect(purgeStorage).toHaveBeenCalledTimes(3);
     expect(inspectStorage).toHaveBeenCalledTimes(4);
 
-    // A receipt that contradicts the recorded decision decides nothing.
-    fixture.workspace
-      .prepare(
-        `UPDATE idempotency_requests SET expires_at = '2999-01-01T00:00:00.000Z',
-           response_json = json_set(response_json, '$.purgeResult.outcome', 'purged')
-         WHERE request_id = ?`
-      )
-      .run(retainedReqId);
-    await expect(
+    // The receipt and the recorded decision commit together, and only the receipt ends, after 7 days.
+    // With one of them gone too early, changed, or in a newer format, nothing is decided.
+    const repeatRetained = (expectedRevision = pendingRev) =>
       operations.purge(opCtx, {
         storageRef: mat2.storageRef,
-        expectedRevision: pendingRev,
+        expectedRevision,
         requestId: retainedReqId,
-      })
-    ).rejects.toMatchObject({ code: 'recovery_required' });
+      });
+    const receipt = `UPDATE idempotency_requests SET`;
+    const audit = `UPDATE audit_events SET`;
+    const ofRequest = ` WHERE request_id = ?`;
+    const run = (sql: string) => fixture.workspace.prepare(sql + ofRequest).run(retainedReqId);
+    run(`${receipt} expires_at = '2999-01-01T00:00:00.000Z'`);
+    const outcome = (column: string, value: string) =>
+      `${column} = json_set(${column}, '$.purgeResult.outcome', '${value}')`;
+    for (const [damage, repair] of [
+      [
+        `${receipt} ${outcome('response_json', 'purged')}`,
+        `${receipt} ${outcome('response_json', 'retained')}`,
+      ],
+      [`${receipt} schema_version = 2`, `${receipt} schema_version = 1`],
+      [`${audit} schema_version = 2`, `${audit} schema_version = 1`],
+      [`${audit} action = 'lost'`, `${audit} action = 'worker_environment.purge.recorded'`],
+      [
+        `${receipt} request_key = 'x' || request_key`,
+        `${receipt} request_key = substr(request_key, 2)`,
+      ],
+    ]) {
+      run(damage!);
+      for (const revision of [pendingRev, pendingRev + 1])
+        await expect(repeatRetained(revision)).rejects.toMatchObject({ code: 'recovery_required' });
+      run(repair!);
+      expect(await repeatRetained()).toEqual(retainedResult);
+    }
+    // After 7 days the receipt may be pruned. The recorded decision still answers.
+    run(`DELETE FROM idempotency_requests`);
+    run(`${audit} created_at = '2020-01-01T00:00:00.000Z'`);
+    expect(await repeatRetained()).toEqual(retainedResult);
+    await expect(repeatRetained(pendingRev + 1)).rejects.toMatchObject({
+      code: 'idempotency_key_conflict',
+    });
+    expect(purgeStorage).toHaveBeenCalledTimes(3);
+    expect(inspectStorage).toHaveBeenCalledTimes(4);
   });
 
   it('A-PRT-106 (review2-n2-923cf46ee A3): crash between Volume mutation (V6, V5, or follow-up V7) and Workspace receipt returns recovery_required instead of not_found or replacement receipt', async () => {
