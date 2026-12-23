@@ -187,13 +187,11 @@ export class VaultBackendError extends Error {
 
 /** The answer to a change of a secret was lost, so nobody knows whether it was made. */
 export class VaultChangeUnknownError extends OperationError {
-  constructor(options: ErrorOptions) {
-    super(
-      'recovery_required',
-      'Nobody knows whether this change of the Vault was made. Inspect the inventory before a new request.',
-      409,
-      options
-    );
+  constructor(
+    options: ErrorOptions,
+    message = 'Nobody knows whether this change of the Vault was made. Inspect the inventory before a new request.'
+  ) {
+    super('recovery_required', message, 409, options);
   }
 }
 
@@ -201,10 +199,6 @@ export class VaultChangeUnknownError extends OperationError {
 export const isUnknownVaultEnd = (error: unknown): boolean =>
   error instanceof VaultChangeUnknownError ||
   (error instanceof ControlStoreWorkerError && error.commit === 'unknown');
-
-/** What the Audit says of a change that did not succeed. */
-export const vaultAuditOutcomeOf = (error: unknown): 'failed' | 'unknown' =>
-  isUnknownVaultEnd(error) ? 'unknown' : 'failed';
 
 /**
  * Verifies that non-secret entry metadata matches its declared owner scope.

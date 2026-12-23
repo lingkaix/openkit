@@ -165,22 +165,6 @@ export interface AdvanceActiveVaultReferenceVersionInput {
   readonly now?: () => string;
 }
 
-/** Input used to import one workspace-scoped unbound vault reference. */
-export interface ImportUnboundWorkspaceVaultReferenceInput {
-  /** Stable imported vault reference id. */
-  readonly referenceId: string;
-  /** Target workspace that owns this reference. */
-  readonly workspaceId: string;
-  /** Non-secret display label. */
-  readonly displayName: string;
-  /** Non-secret secret kind. */
-  readonly secretKind: string;
-  /** Source backend kind retained only as non-secret metadata. */
-  readonly backendKind: VaultReferenceBackendKind;
-  /** Optional deterministic timestamp. */
-  readonly now?: () => string;
-}
-
 /** Input used to revoke one vault reference and dependent grant state. */
 export interface RevokeVaultReferenceInput {
   /** Reference to revoke. */
@@ -222,24 +206,6 @@ export function getVaultReference(
     ? vaultRows(coreDb, referenceById, [referenceId], only)[0]
     : vaultRow(coreDb, referenceById, referenceId);
   return row ? mapVaultReferenceRow(row as unknown as VaultReferenceRow) : null;
-}
-
-/**
- * Reads one vault reference or throws a readable error.
- *
- * @param coreDb Open Core database handle.
- * @param referenceId Vault reference id.
- * @returns Vault reference record.
- * @throws Error when the reference does not exist.
- */
-export function requireVaultReference(coreDb: CoreDb, referenceId: string): VaultReferenceRecord {
-  const reference = getVaultReference(coreDb, referenceId);
-
-  if (!reference) {
-    throw new Error(`Vault reference not found: ${referenceId}`);
-  }
-
-  return reference;
 }
 
 /**

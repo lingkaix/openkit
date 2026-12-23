@@ -171,7 +171,7 @@ llm/provider-subscription-accounts.ts a86b354c72c3507c a86b354c72c3507c | The su
 llm/provider-subscription-accounts.ts 4383d301b6ab4198 4ed319f41d4bda7a 53f56af58c0ada8d | The account owner normalizes subscription errors before propagation.
 llm/provider-subscription-accounts.ts 062d6f9caef07780 | The account owner normalizes credential failures before disclosure.
 llm/provider-subscription-accounts.ts 2e48521119223ba5 | The account owner unwraps this wrapper to the exact updater rejection in provider-subscription-accounts.ts at line 3341.
-llm/provider-subscription-accounts.ts cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 d77ff22cbe20ff01 | Account persistence hides private provider state behind a uniform error.
+llm/provider-subscription-accounts.ts cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 | Account persistence hides private provider state behind a uniform error.
 local-ai/operations.ts 2087769cbe433255 2087769cbe433255 | The operation owner classifies the caught error through its failure mapper.
 local-ai/store.ts d2ab5c4a5dad9f4a | The local state reader reports corrupt state without exposing the stored payload.
 local-ai/supervisor.ts 9e0b7ab087997c77 | The supervisor builds the established local service diagnostic from selected failure details.
@@ -197,8 +197,6 @@ vault/vault-encrypted-file-backend.ts 0890d549132cc86b c74dd14e9480a343 0bf27473
 vault/vault-encrypted-file-backend.ts 035e4be7de926e78 | The vault rejects unsupported reference state without disclosing encrypted file details.
 vault/vault-encrypted-file-store.ts 11b2f772ff827145 fdf97473b2dcacf4 3d561fee0ed23a95 8349498972d7892e f915635a53961b8c 3dd5241efacdddb1 3760bc47f0039a4d 1d07fa0fbc5ca900 86392f41e357c4bf f97e59857d2a2582 | Vault format validation delegates cause handling to the encrypted store factory.
 vault/vault-key-file.ts 2bc7e0c024f49dbd | The Vault key file owner handles cause options behind its secure read refusal.
-vault/vault-operation-implementations.ts 532bbec445b28206 87fccf4cb64ee638 713fd6d1db5a7e49 | Credential recovery wraps combined or sanitized evidence. Keep the credential boundary until its owner reviews raw cause retention.
-vault/vault-operation-implementations.ts 68c7a5478a51e8f2 | The end of the change is already unknown and the original cause is carried; the failure of the unknown-outcome audit write cannot change the answer and is recorded in the operator log.
 vault/vault-store-directory.ts c6813efeb50600aa 6c2dede5e9c5d465 4e18cf4b9c3d8b5b | Vault directory validation uses the secure directory error factory.
 worker-environments/worker-environment-operations.ts 19b696ee97d75fcf 19b696ee97d75fcf | Environment purge uses its decision error mapper to preserve refusal semantics.
 workspace/repository-supply.ts 839ecdd1341aa6a7 | Repository acquisition delegates policy classification to the supply owner.

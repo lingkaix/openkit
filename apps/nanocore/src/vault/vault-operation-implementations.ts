@@ -42,7 +42,6 @@ import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
 import type { PolicyProposal } from '../policy/statements.js';
 import { readVaultReferenceId } from '../providers/vault-credential-resolver.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
 import type {
   ControlVaultMainInputMap,
@@ -60,18 +59,20 @@ import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
 import type { GovernedCredentialHelperUse } from './credential-helper-use.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
+import {
+  isVaultRefusal,
+  type RecordVaultChange,
+  recordVaultChange,
+  VaultChangeUnrecordedError,
+  VaultFailureUnrecordedError,
+} from './recorded-vault-change.js';
 import { isServerMcpReference } from './server-mcp-authority.js';
 import {
   prepareVaultAdminAudit,
   recordVaultAdminAuditEvent,
   recordVaultAuditEvent,
 } from './vault-admin-audit-events.js';
-import {
-  isUnknownVaultEnd,
-  VaultBackendError,
-  VaultChangeUnknownError,
-  vaultAuditOutcomeOf,
-} from './vault-backend.js';
+import { isUnknownVaultEnd, VaultBackendError, VaultChangeUnknownError } from './vault-backend.js';
 import {
   createVaultGrantRequestImplementations,
   type GovernReviewedGrantIssue,
@@ -120,6 +121,9 @@ const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
 /** Nobody has proved yet that every Worker that got a withdrawn credential is stopped. */
 const UNPROVED = 'credential_containment_unresolved';
 const SAME_REQUEST = 'Send the same request again';
+/** Another change of this secret came first. */
+const isEarlierChange = (error: unknown) =>
+  error instanceof VaultBackendError && error.code === 'version-expired';
 const isUnproved = (error: unknown): error is OperationError =>
   error instanceof OperationError && error.code === UNPROVED;
 
@@ -353,45 +357,70 @@ export function createVaultOperationImplementations(dependencies: {
 
   /**
    * Stores a withdrawal and does everything that follows from it. No step keeps another one from
-   * running, so a record that cannot be written leaves no Worker with a withdrawn credential.
+   * running, so neither a file nor a record that is late leaves a Worker with a withdrawn credential.
+   *
+   * `record` gets the one outcome of the stored change and of its `files`. Without it the caller, or
+   * the transaction of `store`, records the change.
    */
   async function withdraw<T>(
     credential: WithdrawnCredential,
     store: () => Promise<T>,
-    record: () => Promise<void> = async () => {},
-    askAgain = SAME_REQUEST
+    {
+      record,
+      files,
+      askAgain = SAME_REQUEST,
+    }: {
+      readonly record?: RecordVaultChange;
+      readonly files?: () => Promise<unknown>;
+      readonly askAgain?: string;
+    } = {}
   ): Promise<T> {
-    let stored: { readonly value: T } | null = null;
-    const unfinished: unknown[] = [];
-    try {
-      stored = { value: await store() };
-    } catch (error) {
-      if (error instanceof VaultWithdrawalUnfinishedError) stored = { value: error.stored as T };
-      else if (!(error instanceof ControlStoreWorkerError && error.commit === 'unknown'))
+    const storing = store().then(
+      (value) => ({ value, unfinished: null as unknown }),
+      (error: unknown) => {
+        if (error instanceof VaultWithdrawalUnfinishedError)
+          return { value: error.stored as T, unfinished: error as unknown };
         throw error;
-      unfinished.push(error);
-    }
-    const [containment, recorded] = await Promise.allSettled([
-      closeRevokedCredentialBindings(revocationDeps, credential, askAgain),
-      stored ? record() : undefined,
+      }
+    );
+    const change = async () => {
+      await storing;
+      await files?.();
+    };
+    const [changed, stored, contained] = await Promise.allSettled([
+      record ? recordVaultChange(change, record, { isUnrecorded: isVaultRefusal }) : change(),
+      storing,
+      // Nobody may keep the credential, also when nobody knows whether the withdrawal is stored.
+      storing
+        .then(
+          () => true,
+          (error: unknown) => isUnknownVaultEnd(error)
+        )
+        .then((isNeeded) =>
+          isNeeded ? closeRevokedCredentialBindings(revocationDeps, credential, askAgain) : null
+        ),
     ]);
-    if (recorded.status === 'rejected') unfinished.push(recorded.reason);
-    if (containment.status === 'rejected') unfinished.push(containment.reason);
-    if (stored && unfinished.length === 0) return stored.value;
+    if (stored.status === 'rejected' && !isUnknownVaultEnd(stored.reason))
+      throw changed.status === 'rejected' ? changed.reason : stored.reason;
+    const unfinished = [
+      ...(stored.status === 'fulfilled' && stored.value.unfinished
+        ? [stored.value.unfinished]
+        : []),
+      ...[changed, contained].flatMap((step) => (step.status === 'rejected' ? [step.reason] : [])),
+    ];
+    if (stored.status === 'fulfilled' && unfinished.length === 0) return stored.value.value;
     const cause = new AggregateError(unfinished);
     logRedactedErrorCause('vault.withdrawal_unfinished', cause);
-    if (!stored)
-      throw new OperationError(
-        'recovery_required',
-        `OpenKit does not know whether the withdrawal is stored, so a Worker can still get the credential. ${askAgain} to make sure of it.`,
-        409,
-        { cause }
+    if (stored.status === 'rejected')
+      throw new VaultChangeUnknownError(
+        { cause },
+        `OpenKit does not know whether the withdrawal is stored, so a Worker can still get the credential. ${askAgain} to make sure of it.`
       );
-    if (containment.status === 'rejected' && containment.reason instanceof OperationError)
+    if (contained.status === 'rejected' && contained.reason instanceof OperationError)
       throw new OperationError(
-        containment.reason.code,
-        containment.reason.message,
-        containment.reason.status,
+        contained.reason.code,
+        contained.reason.message,
+        contained.reason.status,
         { cause }
       );
     throw new OperationError(
@@ -755,9 +784,11 @@ export function createVaultOperationImplementations(dependencies: {
             : `user:${userId}:vault-logins`;
     const auditGrant = inputReferences.grantId ? { vaultGrantId: inputReferences.grantId } : {};
     const userDb = { scope: 'user' as const, dataRoot: coreDb.dataRoot, userId };
-    let isDone = false;
-    try {
-      await context.recheckAdmission!();
+    const { policyInterception } = dependencies;
+    const { recheckAdmission } = context;
+    let decisionId: string | undefined;
+    const change = async () => {
+      await recheckAdmission();
       const readPolicy =
         dependencies.readRuntimePolicy ??
         (() => dependencies.runtimeConfigManager!.current().openKitConfig.policy?.mediation);
@@ -805,84 +836,66 @@ export function createVaultOperationImplementations(dependencies: {
           userCurrent(userId),
         finalKernel: () => selected.kernel,
       };
-      const decision = await dependencies.policyInterception.decide(policyInput);
+      const decision = await policyInterception.decide(policyInput);
       if (decision.result !== 'allow') vaultWorkspaceAccessDenied();
-      await context.recheckAdmission();
+      await recheckAdmission();
       const refreshed = await readFacts(actor);
       if (!policyInput.stillCurrent() || policyDigest(refreshed) !== authorityRevision)
         vaultWorkspaceAccessDenied();
       const beforeSubmit = async () => {
-        await context.recheckAdmission!();
+        await recheckAdmission();
         const latest = await readFacts(actor);
         if (!policyInput.stillCurrent() || policyDigest(latest) !== authorityRevision)
           vaultWorkspaceAccessDenied();
       };
-      const result = await effect(selected, actor, beforeSubmit, decision.decisionId);
-      isDone = true;
-      await recordVaultAuditEvent({
-        userDb,
-        actor: context.actorRef,
-        action: operation,
-        outcome: 'succeeded',
-        resource,
-        ...auditGrant,
-        permissionDecisionId: decision.decisionId,
-        summary: withdrawal
-          ? 'Personal credential grant withdrawal completed.'
-          : operation === 'vault.grant-issue'
-            ? 'Personal Login sharing completed.'
-            : 'Personal Login metadata operation completed.',
-      });
-      await dependencies.policyInterception
-        .observe({
+      decisionId = decision.decisionId;
+      const result = await effect(selected, actor, beforeSubmit, decisionId);
+      const observe = () =>
+        policyInterception.observe({
           ...policyInput,
           stillCurrent: () =>
             !context.signal?.aborted &&
             policyDigest(readAdmittedPolicyDocument(coreDb, readPolicy())) === policyRevision &&
             userCurrent(userId),
-        })
-        .catch(() => undefined);
+        });
+      return { result, observe };
+    };
+    const record: RecordVaultChange = (outcome) => {
+      const isDone = outcome === 'succeeded';
+      return recordVaultAuditEvent({
+        userDb,
+        actor: context.actorRef,
+        action: operation,
+        outcome,
+        resource,
+        ...auditGrant,
+        ...(isDone && decisionId ? { permissionDecisionId: decisionId } : {}),
+        summary: withdrawal
+          ? `Personal credential grant withdrawal ${isDone ? 'completed' : 'did not complete'}.`
+          : operation === 'vault.grant-issue' && isDone
+            ? 'Personal Login sharing completed.'
+            : `Personal Login metadata operation ${isDone ? 'completed' : 'did not complete'}.`,
+      });
+    };
+    const code = withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete';
+    try {
+      const { result, observe } = await recordVaultChange(change, record);
+      await observe().catch(() => undefined);
       return result;
     } catch (cause) {
-      if (isDone)
+      if (cause instanceof VaultChangeUnrecordedError)
         throw new OperationError(
-          withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete',
+          code,
           `${withdrawal ? 'The credential withdrawal' : 'The Login operation'} is done, but its Audit event is missing. Inspect its current state before another request.`,
           409,
           { cause }
         );
-      try {
-        await recordVaultAuditEvent({
-          userDb,
-          actor: context.actorRef,
-          action: operation,
-          outcome: vaultAuditOutcomeOf(cause),
-          resource,
-          ...auditGrant,
-          summary: withdrawal
-            ? 'Personal credential grant withdrawal did not complete.'
-            : 'Personal Login metadata operation did not complete.',
-        });
-      } catch (auditFailure) {
-        if (isUnknownVaultEnd(cause))
-          throw new VaultChangeUnknownError({ cause: new AggregateError([cause, auditFailure]) });
-        if (isUnproved(cause))
-          throw new OperationError(cause.code, cause.message, cause.status, {
-            cause: new AggregateError([cause, auditFailure]),
-          });
-        throw new OperationError(
-          withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete',
-          withdrawal
-            ? 'Credential withdrawal did not complete. Inspect its current state before another request.'
-            : 'Login metadata operation did not complete. Inspect its current state before another request.',
-          409,
-          { cause: new AggregateError([cause, auditFailure]) }
-        );
-      }
       if (cause instanceof OperationError) throw cause;
-      if (isUnknownVaultEnd(cause)) throw new VaultChangeUnknownError({ cause });
+      // Without the proof a Worker can still have the credential, so the person has to know it first.
+      if (cause instanceof VaultFailureUnrecordedError && isUnproved(cause.failure))
+        throw new OperationError(UNPROVED, cause.failure.message, cause.failure.status, { cause });
       throw new OperationError(
-        withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete',
+        code,
         withdrawal
           ? 'Credential withdrawal did not complete. Inspect its current state before another request.'
           : 'Login metadata operation did not complete. Inspect its current state before another request.',
@@ -1271,8 +1284,8 @@ export function createVaultOperationImplementations(dependencies: {
 
     const backend = vaultUnlockState.backend();
     /** Record only fixed action and outcome text, never request or exception content. */
-    const audit = async (outcome: 'succeeded' | 'failed' | 'unknown') =>
-      await recordVaultAdminAuditEvent({
+    const record: RecordVaultChange = (outcome) =>
+      recordVaultAdminAuditEvent({
         coreDb,
         actor: publicOperationActor(c),
         action: `vault.workspace_${action}`,
@@ -1285,9 +1298,7 @@ export function createVaultOperationImplementations(dependencies: {
           unknown: 'Nobody knows whether this Workspace Vault mutation was made.',
         }[outcome],
       });
-    // This pre-existing private boundary compensates partial backend effects and publishes fixed text rather than backend material.
-    let storedReferenceId: string | null = null;
-    try {
+    const change = async (): Promise<VaultAdminWorkspaceReference | WorkspaceVaultGrant> => {
       if (action === 'revoke-grant') {
         const grant = await getVaultGrantOffMain(
           coreDb.dataRoot,
@@ -1300,7 +1311,7 @@ export function createVaultOperationImplementations(dependencies: {
         return (await withdraw(
           { grantId, workspaceId },
           () => publicMutation('grant-revoke', { grantId }, c),
-          () => audit('succeeded')
+          { record }
         )) as WorkspaceVaultGrant;
       }
       if (action !== 'revoke' && backend.health().state !== 'available')
@@ -1312,26 +1323,33 @@ export function createVaultOperationImplementations(dependencies: {
           material: input.material!,
           metadata: { ownerScope: 'workspace', workspaceId },
         });
-        storedReferenceId = referenceId;
-        if (inventory.currentVersion !== 1 || inventory.revoked)
-          throw new Error('Invalid initial version.');
-        const created = await publicMutation(
-          'reference-create',
-          {
-            referenceId,
-            ownerScope: 'workspace',
-            workspaceId,
-            secretKind: input.secretKind!,
-            displayName: input.secretKind!,
-            backendKind: backend.kind,
-            backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
-          },
-          c
-        );
-        if (!created.inserted) throw new Error('Reference conflict.');
-        storedReferenceId = null;
-        await audit('succeeded');
-        return projectReference(created.reference);
+        try {
+          if (inventory.currentVersion !== 1 || inventory.revoked)
+            throw new Error('Invalid initial version.');
+          const created = await publicMutation(
+            'reference-create',
+            {
+              referenceId,
+              ownerScope: 'workspace',
+              workspaceId,
+              secretKind: input.secretKind!,
+              displayName: input.secretKind!,
+              backendKind: backend.kind,
+              backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
+            },
+            c
+          );
+          if (!created.inserted) throw new Error('Reference conflict.');
+          return projectReference(created.reference);
+        } catch (error) {
+          // Nothing refers to the stored secret. Without that certainty it stays.
+          if (!isUnknownVaultEnd(error) && !isVaultRefusal(error))
+            await backend.revoke({ referenceId }).catch((revokeError: unknown) =>
+              // A person finds it in the inventory.
+              logRedactedErrorCause('vault.unreferenced_secret_kept', revokeError)
+            );
+          throw error;
+        }
       }
       const referenceId = input.referenceId!;
       const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
@@ -1372,15 +1390,7 @@ export function createVaultOperationImplementations(dependencies: {
         const result = await withdraw(
           { referenceId, owner },
           () => publicMutation('reference-revoke', { referenceId }, c, reference),
-          async () => {
-            try {
-              await backend.revoke({ referenceId, owner });
-            } catch (error) {
-              await audit(vaultAuditOutcomeOf(error));
-              throw error;
-            }
-            await audit('succeeded');
-          }
+          { record, files: () => backend.revoke({ referenceId, owner }) }
         );
         return projectReference(result);
       }
@@ -1425,7 +1435,6 @@ export function createVaultOperationImplementations(dependencies: {
           c,
           reference
         );
-        await audit('succeeded');
         return grant as WorkspaceVaultGrant;
       }
       assertCoreMayRotateCredentialFamily(reference);
@@ -1444,33 +1453,25 @@ export function createVaultOperationImplementations(dependencies: {
         c,
         reference
       );
-      await audit('succeeded');
       return projectReference(result);
+    };
+    const isWithdrawal = action === 'revoke' || action === 'revoke-grant';
+    try {
+      // A withdrawal records its change itself, because it does not wait for its Workers.
+      return isWithdrawal
+        ? await change()
+        : await recordVaultChange(change, record, {
+            isUnrecorded: (error) => isVaultRefusal(error) || isEarlierChange(error),
+          });
     } catch (error) {
-      // Another change of this secret came first.
-      if (error instanceof VaultBackendError && error.code === 'version-expired')
+      if (isEarlierChange(error))
         return vaultFailure(
           'Vault storage requires inspection.',
           'vault_recovery_required',
           409,
           error
         );
-      const unknown = isUnknownVaultEnd(error);
-      if (error instanceof OperationError && !unknown) throw error;
-      if (storedReferenceId && !unknown) {
-        try {
-          await backend.revoke({ referenceId: storedReferenceId });
-        } catch {
-          /* Failed cleanup requires inspection. */
-        }
-      }
-      try {
-        await audit(vaultAuditOutcomeOf(error));
-      } catch (auditError) {
-        if (!unknown) throw auditError;
-        // An unacknowledged original stage stays unknown even if later failure evidence also refuses.
-      }
-      if (unknown) throw new VaultChangeUnknownError({ cause: error });
+      if (error instanceof OperationError) throw error;
       return vaultFailure(
         'Vault mutation failed; inspect inventory before a new request.',
         'vault_mutation_failed',
@@ -1605,9 +1606,10 @@ export function createVaultOperationImplementations(dependencies: {
       }
 
       providerApiKeyWrites.add(referenceId);
-      let storedNewMaterial = false;
+      /** The new key is stored, and its record failed. */
+      let isUnreferenced = false;
 
-      try {
+      const change = async () => {
         const backend = vaultUnlockState.backend();
 
         if (backend.health().state !== 'available') {
@@ -1637,7 +1639,7 @@ export function createVaultOperationImplementations(dependencies: {
             metadata: { ownerScope: 'server' },
             referenceId,
           });
-          storedNewMaterial = true;
+          isUnreferenced = true;
 
           if (stored.currentVersion !== 1 || stored.revoked) {
             throw new Error('Provider API-key Vault store returned an invalid initial version.');
@@ -1660,7 +1662,7 @@ export function createVaultOperationImplementations(dependencies: {
             throw new Error('Provider API-key Vault reference already exists.');
           }
           reference = created.reference;
-          storedNewMaterial = false;
+          isUnreferenced = false;
         } else if (reference && inventory) {
           const exactReference =
             reference.ownerScope === 'server' &&
@@ -1729,46 +1731,45 @@ export function createVaultOperationImplementations(dependencies: {
         if (!reference) {
           throw new Error('Provider API-key Vault reference was not stored.');
         }
-
-        await recordVaultAdminAudit(c, {
+      };
+      const undoing = async () => {
+        try {
+          await change();
+        } catch (error) {
+          // A key whose end is unknown stays. The other one is not used, and needs an inspection.
+          if (isUnreferenced && !isUnknownVaultEnd(error) && !isVaultRefusal(error))
+            await vaultUnlockState
+              .backend()
+              .revoke({ referenceId })
+              .catch((revokeError: unknown) =>
+                logRedactedErrorCause('vault.unreferenced_secret_kept', revokeError)
+              );
+          throw error;
+        }
+      };
+      const failureCode = (isUnknown: boolean) =>
+        isUnknown || isUnreferenced
+          ? 'provider_api_key_recovery_required'
+          : 'provider_api_key_persistence_failed';
+      const record: RecordVaultChange = (outcome) =>
+        recordVaultAdminAudit(c, {
           action: 'vault.set_provider_api_key',
-          outcome: 'succeeded',
-          summary: 'Provider API-key configuration succeeded.',
+          outcome,
+          ...(outcome === 'succeeded' ? {} : { errorCode: failureCode(outcome === 'unknown') }),
+          summary: {
+            succeeded: 'Provider API-key configuration succeeded.',
+            failed: 'Provider API-key configuration failed.',
+            unknown: 'Nobody knows whether this Provider API-key configuration was made.',
+          }[outcome],
         });
 
+      try {
+        await recordVaultChange(undoing, record, { isUnrecorded: isVaultRefusal });
         return response;
       } catch (error) {
-        const unknown = isUnknownVaultEnd(error);
-        if (error instanceof OperationError && !unknown) throw error;
-        let recoveryRequired = unknown;
-
-        if (storedNewMaterial && !unknown) {
-          recoveryRequired = true;
-          try {
-            await vaultUnlockState.backend().revoke({ referenceId });
-          } catch (error) {
-            if (error instanceof OperationError) throw error;
-            // The failed write remains recovery-required whether cleanup settles or not.
-          }
-        }
-
-        try {
-          await recordVaultAdminAudit(c, {
-            action: 'vault.set_provider_api_key',
-            errorCode: recoveryRequired
-              ? 'provider_api_key_recovery_required'
-              : 'provider_api_key_persistence_failed',
-            outcome: vaultAuditOutcomeOf(error),
-            summary: unknown
-              ? 'Nobody knows whether this Provider API-key configuration was made.'
-              : 'Provider API-key configuration failed.',
-          });
-        } catch (auditError) {
-          if (!unknown) throw auditError;
-          // Secondary evidence cannot establish rollback of the unacknowledged original stage.
-        }
-
-        return recoveryRequired
+        const isUnknown = isUnknownVaultEnd(error);
+        if (error instanceof OperationError && !isUnknown) throw error;
+        return failureCode(isUnknown) === 'provider_api_key_recovery_required'
           ? vaultFailure(
               'Provider API-key storage requires recovery.',
               'provider_api_key_recovery_required',
@@ -1975,13 +1976,13 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
       }
 
-      try {
+      const rebind = async () => {
         const inventory = await backend.store({
           material: Buffer.from(input.materialBase64, 'base64'),
           metadata: { ownerScope: 'workspace', workspaceId },
           referenceId,
         });
-        const rebound = await publicMutation(
+        return publicMutation(
           'reference-rebind',
           {
             backendKind: backend.kind,
@@ -1993,13 +1994,26 @@ export function createVaultOperationImplementations(dependencies: {
           c,
           reference
         );
-
-        await recordVaultAdminAudit(c, {
+      };
+      const record: RecordVaultChange = (outcome) =>
+        recordVaultAdminAudit(c, {
           action: 'vault.rebind_workspace_reference',
-          outcome: 'succeeded',
-          summary: 'Workspace vault reference rebind succeeded.',
+          outcome,
+          ...{
+            succeeded: { summary: 'Workspace vault reference rebind succeeded.' },
+            failed: {
+              errorCode: 'vault_reference_rebind_failed',
+              summary: 'Workspace vault reference rebind failed.',
+            },
+            unknown: {
+              errorCode: 'recovery_required',
+              summary: 'Nobody knows whether this Workspace vault reference rebind was made.',
+            },
+          }[outcome],
         });
 
+      try {
+        const rebound = await recordVaultChange(rebind, record, { isUnrecorded: isVaultRefusal });
         return {
           backendKind: rebound.backendKind,
           currentVersion: rebound.currentVersion,
@@ -2010,27 +2024,7 @@ export function createVaultOperationImplementations(dependencies: {
           workspaceId: rebound.workspaceId,
         } as OperationOutput<'vault.reference-rebind'>;
       } catch (error) {
-        if (isUnknownVaultEnd(error)) {
-          const unknown = new VaultChangeUnknownError({ cause: error });
-          await recordVaultAdminAudit(c, {
-            action: 'vault.rebind_workspace_reference',
-            errorCode: unknown.code,
-            outcome: 'unknown',
-            summary: 'Nobody knows whether this Workspace vault reference rebind was made.',
-          }).catch((auditError) => {
-            // The end of the change stays unknown, also when its record cannot be written.
-            logRedactedErrorCause('vault.unknown_change_unrecorded', auditError);
-          });
-          throw unknown;
-        }
         if (error instanceof OperationError) throw error;
-        await recordVaultAdminAudit(c, {
-          action: 'vault.rebind_workspace_reference',
-          errorCode: 'vault_reference_rebind_failed',
-          outcome: 'failed',
-          summary: 'Workspace vault reference rebind failed.',
-        });
-
         return vaultFailure(
           'Workspace vault reference rebind failed.',
           'vault_reference_rebind_failed',
@@ -2200,9 +2194,8 @@ export function createVaultOperationImplementations(dependencies: {
               owner: { ownerScope: 'workspace', workspaceId },
               audit: evidence.audit,
             }),
-          undefined,
           // It is revoked now, so the same request would be refused.
-          `Revoke the earlier grant ${grantId}`
+          { askAgain: `Revoke the earlier grant ${grantId}` }
         );
         return result as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {

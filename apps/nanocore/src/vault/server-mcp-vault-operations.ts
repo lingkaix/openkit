@@ -2,7 +2,7 @@ import type { OperationInput, SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/
 import { allocateEntityId, compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { prepareAuditEvent } from '../audit-events.js';
+import { prepareAuditEvent, recordServerAuditEvent } from '../audit-events.js';
 import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
 import {
   type AdmittedOperationContext,
@@ -17,6 +17,7 @@ import {
   vaultCredentialWriterOf,
 } from '../storage/vault-native-codecs.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
+import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
 import {
   isCurrentServerMcpMaterial,
   isServerMcpGrant,
@@ -265,28 +266,49 @@ export function createServerMcpVaultOperationImplementations(
         const { vault, value: current } = await requireCurrentBackendReference(input.referenceId);
         assertCoreMayRotateCredentialFamily(current);
         await context.recheckAdmission?.();
-        const rotated = await vault.rotate({
-          referenceId: input.referenceId,
-          material: input.material,
-          expectedVersion: current.currentVersion,
-        });
-        const audit = prepareAuditEvent({
+        const event = {
+          auditEventId: allocateEntityId('aud'),
           workspaceId: null,
           actor: context.actorRef,
           ...(context.authentication ? { authentication: context.authentication } : {}),
           requestId: input.requestId,
           action: 'vault.server-mcp-secret-rotate',
-          outcome: 'succeeded',
           resource: `vault-reference:${input.referenceId}`,
-          summary: 'Server MCP credential rotated.',
-        });
-        const updated = await advanceVaultReferenceOffMain(dataRoot, {
-          owner: { ownerScope: 'server' },
-          referenceId: input.referenceId,
-          currentVersion: rotated.currentVersion,
-          expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
-          audit,
-        });
+        };
+        const updated = await recordVaultChange(
+          async () => {
+            const rotated = await vault.rotate({
+              referenceId: input.referenceId,
+              material: input.material,
+              expectedVersion: current.currentVersion,
+            });
+            return advanceVaultReferenceOffMain(dataRoot, {
+              owner: { ownerScope: 'server' },
+              referenceId: input.referenceId,
+              currentVersion: rotated.currentVersion,
+              expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
+              audit: prepareAuditEvent({
+                ...event,
+                outcome: 'succeeded',
+                summary: 'Server MCP credential rotated.',
+              }),
+            });
+          },
+          // The transaction of the new version holds its record. The same id keeps it the only one.
+          async (outcome) => {
+            if (outcome === 'succeeded') return;
+            await recordServerAuditEvent(dataRoot, {
+              ...event,
+              outcome,
+              errorCode: 'recovery_required',
+              summary:
+                outcome === 'unknown'
+                  ? 'Nobody knows whether this Server MCP credential was rotated.'
+                  : 'Server MCP credential rotation failed. Inspect this reference.',
+            });
+          },
+          { isUnrecorded: isVaultRefusal }
+        );
         await dependencies.closeServerMcpSessions?.();
         return projectReference(updated);
       } catch (error) {

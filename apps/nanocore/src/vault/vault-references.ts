@@ -17,7 +17,6 @@ export {
   type CreateVaultReferenceInput,
   type CreateVaultReferenceResult,
   getVaultReference,
-  type ImportUnboundWorkspaceVaultReferenceInput,
   type RebindWorkspaceVaultReferenceInput,
   type RevokeVaultReferenceInput,
   type VaultReferenceRecord,

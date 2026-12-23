@@ -23,6 +23,7 @@ import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { FileWorkerError } from '../storage/file-worker-client.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
+import { recordVaultChange } from '../vault/recorded-vault-change.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import {
   isUnknownVaultEnd,
@@ -2407,35 +2408,23 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<T> {
     // A refresh changes the Vault outside of any command.
     return getCoreStorageClient(this.coreDb.dataRoot).asFileWriter(async () => {
-      let result: T;
       try {
-        result = await this.credentialAudit.run(
-          audit ?? this.credentialAudit.getStore() ?? {},
-          operation
+        return await recordVaultChange(
+          () => this.credentialAudit.run(audit ?? this.credentialAudit.getStore() ?? {}, operation),
+          (outcome, error) =>
+            this.recordLifecycleAudit(
+              action,
+              pair,
+              outcome,
+              outcome === 'succeeded' ? null : normalizeAccountError(error).code,
+              audit
+            ),
+          { isUnknown: (error) => normalizeAccountError(error).code === 'recovery_required' }
         );
       } catch (error) {
         const normalized = normalizeAccountError(error);
-        const isUnknown = normalized.code === 'recovery_required';
-        try {
-          await this.recordLifecycleAudit(
-            action,
-            pair,
-            isUnknown ? 'unknown' : 'failed',
-            normalized.code,
-            audit
-          );
-        } catch {
-          // The end of the change stays unknown, also when its record cannot be written.
-          if (!isUnknown) throw persistenceError();
-        }
         throw normalized;
       }
-      try {
-        await this.recordLifecycleAudit(action, pair, 'succeeded', null, audit);
-      } catch {
-        throw persistenceError();
-      }
-      return result;
     });
   }
 
