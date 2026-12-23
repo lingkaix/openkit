@@ -28,37 +28,64 @@ import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { importArtifact, withUploadedFile } from './artifacts.js';
-import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
-import { isScopeAdmitted } from './bootstrap/readiness.js';
-import { createCatalogOperationImplementations } from './catalog/catalog-operations.js';
+import { importArtifact, withUploadedFile } from '../artifacts.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
 import {
   importWorkspaceSkill,
   readWorkspaceResourceCatalog,
   replaceWorkspaceEffectiveMcpCatalog,
-} from './catalog/resource-catalog.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from './config/runtime-config.js';
-import { createKernelOperations } from './generative-kernel/commands.js';
-import { createKnowledgeOperationImplementations } from './knowledge/workspace-knowledge-service.js';
-import type { AdmittedOperationContext } from './operation-contract.js';
-import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
-import { readTeamToolSupply } from './runtime/team-tools.js';
-import { getTurn, workspaceHistory } from './runtime/work-history.js';
-import { createThread, createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
+} from '../catalog/resource-catalog.js';
+import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
+import { createKernelOperations } from '../generative-kernel/commands.js';
+import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { readTeamToolSupply } from '../runtime/team-tools.js';
+import { getTurn, workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
-} from './runtime/worker-storage-binding-records.js';
-import { beginWorkspaceCaptureWrite } from './runtime/workspace-snapshot-chain.js';
-import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
-import { prepareDatabases } from './storage/boot-preparation.js';
-import { controlStoreFor } from './storage/control-store.js';
-import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
-import { storageIdempotencyKey } from './storage/core-write-operation-table.js';
-import { createDataRootAdminOperationImplementations } from './storage/data-root-admin-operations.js';
-import { openCoreDb } from './storage/db.js';
-import * as fileWorkerClient from './storage/file-worker-client.js';
+} from '../runtime/worker-storage-binding-records.js';
+import { beginWorkspaceCaptureWrite } from '../runtime/workspace-snapshot-chain.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
+import {
+  verifyWorkspaceDeletionClosure,
+  workspaceDeletionClosureRoot,
+} from '../workspace-deletion-evidence.js';
+import {
+  archiveWorkspaceOffMain,
+  deleteWorkspaceOffMain,
+  recoverWorkspaceLifecyclesOffMain,
+  unarchiveWorkspaceOffMain,
+} from '../workspace-lifecycle-service.js';
+import {
+  createWorkspaceOffMain,
+  deriveWorkspaceInvitationId,
+  readWorkspaceMemberStatusOffMain,
+  recoverRestoringWorkspaces,
+} from '../workspace-provisioning.js';
+import {
+  captureWorkspaceBackupOffMain,
+  downloadWorkspaceBackupOffMain,
+  restoreWorkspaceBackupOffMain,
+  verifyWorkspaceBackupOffMain,
+} from '../workspace-snapshot-service.js';
+import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { storageIdempotencyKey } from './core-write-operation-table.js';
+import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
+import { openCoreDb } from './db.js';
+import * as fileWorkerClient from './file-worker-client.js';
 import {
   ensureLayout,
   serverStoragePath,
@@ -67,44 +94,17 @@ import {
   workspaceRestoreCandidateDir,
   workspaceRestorePredecessorDir,
   workspaceRestoreSlotDir,
-} from './storage/fs-layout.js';
-import { runLifecycleTransition } from './storage/lifecycle-commit-p03.js';
-import { applyScopedMigrations } from './storage/migrate.js';
-import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
-import { mutateWorkerStorageBindingOffMain } from './storage/worker-storage-binding-storage-ops.js';
+} from './fs-layout.js';
+import { runLifecycleTransition } from './lifecycle-commit-p03.js';
+import { applyScopedMigrations } from './migrate.js';
+import { CORE_CALLER, type UserStorageCaller } from './storage-caller.js';
+import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 import {
   ServerWorkspaceBackupManifestSchema,
   WORKSPACE_BACKUP_MANIFEST_FILE,
   WORKSPACE_BACKUP_SEAL_FILE,
-} from './storage/workspace-backup-bundle.js';
-import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
-import {
-  readCoreWorkspaceRegistryOffMain,
-  workspaceRestoreW7OriginalKey,
-  workspaceStorageOperations,
-} from './storage-operations/workspace.js';
-import {
-  verifyWorkspaceDeletionClosure,
-  workspaceDeletionClosureRoot,
-} from './workspace-deletion-evidence.js';
-import {
-  archiveWorkspaceOffMain,
-  deleteWorkspaceOffMain,
-  recoverWorkspaceLifecyclesOffMain,
-  unarchiveWorkspaceOffMain,
-} from './workspace-lifecycle-service.js';
-import {
-  createWorkspaceOffMain,
-  deriveWorkspaceInvitationId,
-  readWorkspaceMemberStatusOffMain,
-  recoverRestoringWorkspaces,
-} from './workspace-provisioning.js';
-import {
-  captureWorkspaceBackupOffMain,
-  downloadWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
-  verifyWorkspaceBackupOffMain,
-} from './workspace-snapshot-service.js';
+} from './workspace-backup-bundle.js';
+import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
 
