@@ -215,10 +215,13 @@ const STEER_SETTLE_MS = 10_000;
 const WITHDRAWAL_PROOF_MS = 60_000;
 const WITHDRAWAL_POLL_MS = 250;
 
-/** The end of a Turn whose Worker had a credential that was withdrawn. */
+/**
+ * The end of a Turn whose Worker had a credential that was withdrawn. The Turn can end before its Host
+ * proves the end of the Sandbox, so it says what OpenKit asked for. The withdrawal answers with the proof.
+ */
 const CREDENTIAL_WITHDRAWN = {
   code: 'credential_withdrawn',
-  message: 'A credential of the Worker was withdrawn, so OpenKit stopped the Worker.',
+  message: 'A credential of the Worker was withdrawn, so OpenKit asked the Worker to stop.',
 } as const;
 
 /** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
@@ -1067,6 +1070,7 @@ export function createWorkerTurnRunner(deps: {
    * @returns The record of the last Worker, or null when none of them worked.
    */
   async function releaseSandbox(
+    launchIds: readonly string[],
     workers: readonly WorkerWithFiles[],
     originPhysicalEpoch: string,
     stop: CompleteStop,
@@ -1084,6 +1088,7 @@ export function createWorkerTurnRunner(deps: {
       { kind: 'complete-stop', ...stop },
       signal
     );
+    for (const launchId of launchIds) withdrawnLaunches.delete(launchId);
     return last;
   }
 
@@ -1291,6 +1296,7 @@ export function createWorkerTurnRunner(deps: {
 
     lastCollection =
       (await releaseSandbox(
+        launchesOf(sandbox),
         workers,
         sandbox.originPhysicalEpoch,
         {
@@ -3258,6 +3264,7 @@ export function createWorkerTurnRunner(deps: {
         const stopEpoch = postReadiness?.physicalEpoch ?? slot.physicalEpoch;
         const stopStoreId = postReadiness?.receiptStoreId ?? slot.receiptStoreId;
         await releaseSandbox(
+          [launchId],
           turnStartDispatched ? [{ worker: collectedWorker }] : [],
           slot.physicalEpoch,
           {

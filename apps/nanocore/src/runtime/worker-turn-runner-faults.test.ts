@@ -1231,6 +1231,47 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(storage?.state).toBe('idle');
   });
 
+  it('does not say that a Worker with a withdrawn credential is stopped before its Host proves it', async () => {
+    const h = createFaultHarness({
+      startupMs: 15_000,
+      executionMs: 45_000,
+      interruptGraceMs: 350,
+      stopWaitMs: 400,
+    });
+    harnesses.push(h);
+    h.state.silentAfterStart = true;
+    h.state.stops = false;
+    const task = await h.admitTask('Its credential is withdrawn');
+    await h.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await waitFor(
+      () => h.runner.turnExecution.steerability(task) === 'available',
+      'the start of the Worker'
+    );
+    const open = () => listOpenExecutionSandboxesOffMain(h.fixture.dataRoot);
+    const launchId = (await open())[0]?.launchId;
+    if (!launchId) throw new Error('The Sandbox has no launch.');
+    const proof = h.runner.stopWorkersOf([launchId]);
+
+    const ended = await h.waitForTurnTerminal(task.turnId);
+    expect(await open()).toHaveLength(1);
+    expect(ended).toMatchObject({
+      status: 'interrupted',
+      error: {
+        code: 'worker_deadline_exceeded',
+        message: expect.stringMatching(/was withdrawn.*asked the Worker to stop.*is unknown/),
+      },
+    });
+    h.state.stops = true;
+    await proof;
+    expect(await open()).toEqual([]);
+  });
+
   it('keeps the Sandbox across a recovery after a failed transfer or publication, until its files are stored, while no other Turn waits', async () => {
     // Sub-case 1: failed capture transfer -> held across boot recovery -> recovered bytes verified before release.
     const h = createFaultHarness({

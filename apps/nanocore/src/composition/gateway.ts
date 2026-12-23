@@ -158,7 +158,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     onReferenceRevoked: async (referenceId) => {
       await closeRevokedCredentialBindings(
         { coreDb: { dataRoot }, dataRoot, closeMcpCredentialGrants },
-        { referenceId }
+        { referenceId, owner: { ownerScope: 'server' } }
       );
     },
   });

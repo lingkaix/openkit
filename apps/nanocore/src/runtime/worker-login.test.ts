@@ -23,6 +23,7 @@ import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
+import * as executionStorage from '../storage/execution-turn-storage-ops.js';
 import { createStorageFixture } from '../test-support/storage-fixture.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import * as vaultStorage from '../vault/vault-storage.js';
@@ -40,6 +41,9 @@ const DIGEST = 'd'.repeat(64);
 const cleanups: (() => Promise<void> | void)[] = [];
 vi.mock('../vault/vault-storage.js', async (original) => ({
   ...(await original<typeof vaultStorage>()),
+}));
+vi.mock('../storage/execution-turn-storage-ops.js', async (original) => ({
+  ...(await original<typeof executionStorage>()),
 }));
 
 let log: ReturnType<typeof vi.spyOn>;
@@ -459,18 +463,58 @@ it.each(['its owner withdraws', 'its owner quarantines'])(
   'names the Worker that must stop when it can have a login that %s',
   async (name) => {
     const worker = await runningWorker();
-    const { dataRoot, grantId, referenceId, environment } = worker;
+    const { dataRoot, grantId, referenceId, ownerId, environment } = worker;
+    const { workspaceId, launchId } = environment.scope;
     // The Harness got the answer of Core, and nobody confirmed that the login arrived.
     expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
     expect(await worker.receipts()).toEqual([]);
     const stopWorkersOf = vi.fn(async () => {});
     await closeRevokedCredentialBindings(
       { dataRoot, stopWorkersOf },
-      name === 'its owner withdraws' ? { grantId } : { referenceId, loginQuarantine: true }
+      name === 'its owner withdraws'
+        ? { grantId, workspaceId }
+        : { referenceId, owner: { ownerScope: 'user', userId: ownerId }, loginQuarantine: true }
     );
-    expect(stopWorkersOf.mock.calls).toEqual([[[environment.scope.launchId]]]);
+    expect(stopWorkersOf.mock.calls).toEqual([[[launchId]]]);
   }
 );
+
+// A-VLT-22
+it('stops the Workers that it knows, and gives no proof while another Workspace with a Worker cannot be read', async () => {
+  const worker = await runningWorker();
+  const { dataRoot, referenceId, ownerId, environment } = worker;
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
+  const unreadable = allocateEntityId('ws');
+  const homes = await vaultStorage.listVaultHomesOffMain(dataRoot);
+  vi.spyOn(vaultStorage, 'listVaultHomesOffMain').mockResolvedValue({
+    ...homes,
+    workspaces: [
+      { workspaceId: unreadable, generation: 1, lifecycleState: 'active' },
+      ...homes.workspaces,
+    ],
+  });
+  // The recorded use is enough to know the Worker, also without the list of the grants.
+  const listGrants = vaultStorage.listVaultGrantsOffMain;
+  vi.spyOn(vaultStorage, 'listVaultGrantsOffMain').mockImplementation(
+    async (root, owner, filter) => {
+      if (owner.ownerScope === 'workspace') throw new Error('The grants cannot be read.');
+      return listGrants(root, owner, filter);
+    }
+  );
+  const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
+  open.mockResolvedValue([{ workspaceId: unreadable, members: [] }] as never);
+  const stopWorkersOf = vi.fn(async () => {});
+  const withdrawal = () =>
+    closeRevokedCredentialBindings(
+      { dataRoot, stopWorkersOf },
+      { referenceId, owner: { ownerScope: 'user', userId: ownerId }, loginQuarantine: true }
+    );
+  await expect(withdrawal()).rejects.toMatchObject({ code: 'credential_containment_unresolved' });
+  expect(stopWorkersOf.mock.calls).toEqual([[[environment.scope.launchId]]]);
+  // Its last Sandbox closes, so no Worker there can have the login any more.
+  open.mockResolvedValue([]);
+  await withdrawal();
+});
 
 // A-VLT-19
 it('refuses a login when the time of the Turn ends while Core opens it', async () => {

@@ -324,7 +324,7 @@ export function createServerMcpVaultOperationImplementations(
                 ? { closeMcpCredentialGrants: dependencies.closeMcpCredentialGrants }
                 : {}),
             },
-            { referenceId: input.referenceId }
+            { referenceId: input.referenceId, owner: { ownerScope: 'server' } }
           ),
           dependencies.closeServerMcpSessions?.(),
         ]);

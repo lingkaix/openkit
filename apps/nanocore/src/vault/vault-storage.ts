@@ -3240,6 +3240,57 @@ export async function advanceVaultReferenceOffMain(
   return value;
 }
 
+/** A withdrawal that is stored, although a later step of it failed in another database. */
+export class VaultWithdrawalUnfinishedError extends Error {
+  constructor(
+    /** What the withdrawal answers when every step succeeds. */
+    readonly stored: unknown,
+    options: ErrorOptions
+  ) {
+    super('The withdrawal is stored, and a later step of it failed.', options);
+    this.name = 'VaultWithdrawalUnfinishedError';
+  }
+}
+
+/** Tries every step that follows a stored withdrawal, and says so when one of them failed. */
+async function finishWithdrawal<T>(
+  stored: T,
+  steps: (attempt: (step: () => Promise<unknown>) => Promise<void>) => Promise<void>
+): Promise<T> {
+  const failures: unknown[] = [];
+  const attempt = async (step: () => Promise<unknown>) => {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  };
+  await attempt(() => steps(attempt));
+  if (failures.length > 0)
+    throw new VaultWithdrawalUnfinishedError(stored, { cause: new AggregateError(failures) });
+  return stored;
+}
+
+/**
+ * The grants through which Workspaces use a credential of a person. A Workspace that cannot be read is
+ * left out. Nothing in it can use the credential, because every use checks the credential itself, and
+ * whoever withdraws a credential finds out separately whether a Worker there can still have it.
+ */
+async function workspaceGrantsOf(
+  dataRoot: string,
+  vaultReferenceId: string
+): Promise<{ readonly grant: VaultGrantRecord; readonly origin: VaultSupplyOrigin }[]> {
+  const found: { grant: VaultGrantRecord; origin: VaultSupplyOrigin }[] = [];
+  for (const { workspaceId, generation } of (await listVaultHomesOffMain(dataRoot)).workspaces) {
+    const owner = { ownerScope: 'workspace', workspaceId } as const;
+    const filter = { vaultReferenceId, onlyTarget: true };
+    const grants = await listVaultGrantsOffMain(dataRoot, owner, filter).catch(() => []);
+    const origin = { scope: 'workspace', id: workspaceId, generation } as const;
+    for (const grant of grants) found.push({ grant, origin });
+  }
+  return found;
+}
+
 export async function revokeVaultReferenceOffMain(
   dataRoot: string,
   input: {
@@ -3267,45 +3318,23 @@ export async function revokeVaultReferenceOffMain(
     ...(nowStr !== undefined ? { now: nowStr } : {}),
     ...(input.audit !== undefined ? { audit: input.audit } : {}),
   });
-  // For workspace/user references, cascade Core plans/receipts/tokens for every revoked grant.
-  if (owner.ownerScope !== 'server') {
-    for (const grantId of value.revokedGrantIds) {
-      await cascadeGrantRevocationOffMain(dataRoot, grantId, value.origin, nowStr);
-    }
-    // For User Login references, also revoke any cross-scope Workspace grants pointing to this reference.
-    if (owner.ownerScope === 'user') {
-      const homes = await listVaultHomesOffMain(dataRoot);
-      for (const ws of homes.workspaces) {
-        let grants: VaultGrantRecord[] = [];
-        try {
-          grants = await listVaultGrantsOffMain(
-            dataRoot,
-            { ownerScope: 'workspace', workspaceId: ws.workspaceId },
-            { vaultReferenceId: input.referenceId, onlyTarget: true }
-          );
-        } catch {
-          continue;
-        }
-        for (const grant of grants) {
-          if (grant.status !== 'revoked') {
-            await revokeVaultGrantOffMain(dataRoot, {
+  // The server database holds its grants, plans and receipts together, so that write did everything.
+  if (owner.ownerScope === 'server') return value.reference;
+  return finishWithdrawal(value.reference, async (attempt) => {
+    for (const grantId of value.revokedGrantIds)
+      await attempt(() => cascadeGrantRevocationOffMain(dataRoot, grantId, value.origin, nowStr));
+    if (owner.ownerScope !== 'user') return;
+    for (const { grant, origin } of await workspaceGrantsOf(dataRoot, input.referenceId))
+      await attempt(() =>
+        grant.status === 'revoked'
+          ? cascadeGrantRevocationOffMain(dataRoot, grant.grantId, origin, nowStr)
+          : revokeVaultGrantOffMain(dataRoot, {
               grantId: grant.grantId,
-              owner: { ownerScope: 'workspace', workspaceId: ws.workspaceId },
+              owner: { ownerScope: 'workspace', workspaceId: origin.id },
               now: nowStr,
-            });
-          } else {
-            await cascadeGrantRevocationOffMain(
-              dataRoot,
-              grant.grantId,
-              { scope: 'workspace', id: ws.workspaceId, generation: ws.generation },
-              nowStr
-            );
-          }
-        }
-      }
-    }
-  }
-  return value.reference;
+            })
+      );
+  });
 }
 
 export async function rebindWorkspaceVaultReferenceOffMain(
@@ -3383,30 +3412,13 @@ export async function setVaultLoginStateOffMain(
       ...(input.now !== undefined ? { now: input.now } : {}),
     }
   );
-  if (input.quarantined) {
-    const homes = await listVaultHomesOffMain(dataRoot);
-    for (const ws of homes.workspaces) {
-      let grants: VaultGrantRecord[] = [];
-      try {
-        grants = await listVaultGrantsOffMain(
-          dataRoot,
-          { ownerScope: 'workspace', workspaceId: ws.workspaceId },
-          { vaultReferenceId: input.referenceId, onlyTarget: true }
-        );
-      } catch {
-        continue;
-      }
-      for (const grant of grants) {
-        await cascadeGrantRevocationOffMain(
-          dataRoot,
-          grant.grantId,
-          { scope: 'workspace', id: ws.workspaceId, generation: ws.generation },
-          input.now
-        );
-      }
-    }
-  }
-  return value;
+  if (!input.quarantined) return value;
+  return finishWithdrawal(value, async (attempt) => {
+    for (const { grant, origin } of await workspaceGrantsOf(dataRoot, input.referenceId))
+      await attempt(() =>
+        cascadeGrantRevocationOffMain(dataRoot, grant.grantId, origin, input.now)
+      );
+  });
 }
 
 export async function observeVaultLoginOffMain(
@@ -3489,32 +3501,6 @@ export async function findVaultGrantOffMain(
     }
   }
   return null;
-}
-
-export async function listAllVaultGrantsOffMain(dataRoot: string): Promise<VaultGrantRecord[]> {
-  const results: VaultGrantRecord[] = [];
-  results.push(...(await listVaultGrantsOffMain(dataRoot, { ownerScope: 'server' })));
-  const homes = await listVaultHomesOffMain(dataRoot);
-  for (const ws of homes.workspaces) {
-    try {
-      results.push(
-        ...(await listVaultGrantsOffMain(dataRoot, {
-          ownerScope: 'workspace',
-          workspaceId: ws.workspaceId,
-        }))
-      );
-    } catch {
-      // Skip uninitialized workspace home.
-    }
-  }
-  for (const userId of homes.userIds) {
-    try {
-      results.push(...(await listVaultGrantsOffMain(dataRoot, { ownerScope: 'user', userId })));
-    } catch {
-      // Skip uninitialized user home.
-    }
-  }
-  return results;
 }
 
 export async function createVaultGrantOffMain(
@@ -3605,10 +3591,10 @@ export async function revokeVaultGrantOffMain(
     ...(nowStr !== undefined ? { now: nowStr } : {}),
     ...(input.audit !== undefined ? { audit: input.audit } : {}),
   });
-  if (owner.ownerScope !== 'server') {
-    await cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr);
-  }
-  return value.grant;
+  if (owner.ownerScope === 'server') return value.grant;
+  return finishWithdrawal(value.grant, (attempt) =>
+    attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr))
+  );
 }
 
 export async function narrowVaultGrantOffMain(
@@ -3673,10 +3659,11 @@ export async function narrowVaultGrantOffMain(
       ...(nowStr !== undefined ? { now: nowStr } : {}),
       ...(input.audit !== undefined ? { audit: input.audit } : {}),
     });
-    if (sourceGrant.ownerScope !== 'server') {
-      await cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr);
-    }
-    return { revokedGrant: value.revokedGrant, grant: value.grant };
+    const narrowed = { revokedGrant: value.revokedGrant, grant: value.grant };
+    if (sourceGrant.ownerScope === 'server') return narrowed;
+    return await finishWithdrawal(narrowed, (attempt) =>
+      attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr))
+    );
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) {
       if (error.code === 'vault_grant_narrow_invalid') {

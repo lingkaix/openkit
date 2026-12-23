@@ -1,7 +1,9 @@
 // openkit-test-platform: posix
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { type Core, disposeCores, ok, type Reply } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -54,6 +56,22 @@ afterAll(async () => {
 });
 
 type Withdrawal = 'vault.grant-revoke' | 'vault.secret-revoke';
+
+/** Changes one database of a running Core, for a fault that no public operation can cause. */
+function inDatabase<T>(path: string, use: (db: Database.Database) => T): T {
+  const db = new Database(path);
+  try {
+    db.pragma('busy_timeout = 5000');
+    return use(db);
+  } finally {
+    db.close();
+  }
+}
+function workspaceDatabase({ dataRoot }: Core): string {
+  const { workspaceId } = seed.team;
+  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+}
+
 function withdraw(core: Core, operation: Withdrawal): Promise<Reply> {
   const { workspaceId, administrator } = seed.team;
   const { grantId, referenceId } = secret;
@@ -163,6 +181,72 @@ it.each<Withdrawal>(['vault.grant-revoke', 'vault.secret-revoke'])(
   },
   120_000
 );
+
+const UNWRITABLE = {
+  'its Audit event': "INSERT ON audit_events WHEN NEW.action LIKE 'vault.workspace_%'",
+  'the end of the plans in the server database': 'UPDATE ON vault_injection_plans',
+};
+it.each<[Withdrawal | 'vault.grant-narrow', keyof typeof UNWRITABLE]>([
+  ['vault.grant-revoke', 'its Audit event'],
+  ['vault.secret-revoke', 'its Audit event'],
+  ['vault.grant-revoke', 'the end of the plans in the server database'],
+  ['vault.secret-revoke', 'the end of the plans in the server database'],
+  ['vault.grant-narrow', 'the end of the plans in the server database'],
+])(
+  'stops the Worker when %s is stored and Core cannot write %s, and completes it when asked again',
+  async (operation, missing) => {
+    const { core, host, task } = await workerAtWork();
+    const { workspaceId, administrator, owner } = seed.team;
+    const { grantId } = secret;
+    const inServer = (sql: string) => inDatabase(coreDbPath(core.dataRoot), (db) => db.exec(sql));
+    inServer(
+      `CREATE TRIGGER unwritable BEFORE ${UNWRITABLE[missing]} BEGIN SELECT RAISE(ABORT, 'unwritable'); END`
+    );
+    const isNarrowing = operation === 'vault.grant-narrow';
+    const narrowing = { workspaceId, grantId, constraints: { targetAgentId: WORKER_AGENT } };
+    const answer = isNarrowing
+      ? await core.call(operation, narrowing, administrator.session)
+      : await withdraw(core, operation);
+    expect(answer.status).toBe(409);
+    expect(answer.body).toMatchObject({
+      code: 'recovery_required',
+      message: expect.stringMatching(
+        isNarrowing
+          ? new RegExp(`is withdrawn, and no Worker has it.*Revoke the earlier grant ${grantId}`)
+          : /is withdrawn, and no Worker has it.*Send the same request again/
+      ),
+    });
+    expect(await openSandboxes(core)).toBe(0);
+    const grant = inDatabase(workspaceDatabase(core), (db) =>
+      db.prepare('SELECT status FROM vault_grants WHERE grant_id = ?').get(grantId)
+    );
+    expect(grant).toEqual({ status: 'revoked' });
+    expect(await endOfTask(core, host, task, owner)).toMatchObject(STOPPED);
+
+    inServer('DROP TRIGGER unwritable');
+    ok(await withdraw(core, isNarrowing ? 'vault.grant-revoke' : operation));
+  },
+  120_000
+);
+
+it('gives no proof while a Worker runs in a Workspace whose records of use cannot be read', async () => {
+  const { core, host, task } = await workerAtWork();
+  inDatabase(workspaceDatabase(core), (db) =>
+    db.exec('ALTER TABLE vault_use_records RENAME TO unreadable')
+  );
+  const unproved = await withdraw(core, 'vault.secret-revoke');
+  expect(unproved.status).toBe(409);
+  expect(unproved.body).toMatchObject({
+    code: 'credential_containment_unresolved',
+    message: expect.stringContaining('could not read which Workers already had it'),
+  });
+  // The records are still unreadable, but no Worker is left that they could name.
+  expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('interrupted');
+  await expect
+    .poll(async () => (await withdraw(core, 'vault.secret-revoke')).status, PATIENCE)
+    .toBe(200);
+  expect(await openSandboxes(core)).toBe(0);
+}, 120_000);
 
 it('says after a narrowing without proof which request asks for it', async () => {
   const { core, host, task } = await workerAtWork();

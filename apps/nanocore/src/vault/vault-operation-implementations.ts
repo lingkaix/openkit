@@ -17,6 +17,7 @@ import {
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import {
@@ -42,6 +43,7 @@ import type { InterceptionInput, PolicyInterception } from '../policy/intercepti
 import type { PolicyProposal } from '../policy/statements.js';
 import { readVaultReferenceId } from '../providers/vault-credential-resolver.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
 import type {
   ControlVaultMainInputMap,
   CreateVaultGrantInput,
@@ -49,7 +51,10 @@ import type {
   CreateVaultReferenceResult,
   RebindWorkspaceVaultReferenceInput,
   VaultGrantRecord,
+  VaultInjectionPlanRecord,
+  VaultInjectionReceiptRecord,
   VaultReferenceRecord,
+  VaultUseRecord,
 } from '../storage/vault-native-codecs.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
@@ -75,8 +80,8 @@ import {
   findVaultReferenceOffMain,
   getVaultGrantOffMain,
   getVaultInjectionPlanOffMain,
-  listAllVaultGrantsOffMain,
   listVaultGrantsOffMain,
+  listVaultHomesOffMain,
   listVaultInjectionPlansOffMain,
   listVaultInjectionReceiptsOffMain,
   listVaultReferencesOffMain,
@@ -86,6 +91,8 @@ import {
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
   setVaultLoginStateOffMain,
+  type VaultOwnerScopeTarget,
+  VaultWithdrawalUnfinishedError,
 } from './vault-storage.js';
 import type { VaultUnlockState } from './vault-unlock-state.js';
 
@@ -99,10 +106,99 @@ const administrationStates = new WeakMap<
   { vaultUnlockFailuresByActor: Map<string, number[]>; providerApiKeyWrites: Set<string> }
 >();
 
+/** Nobody has proved yet that every Worker that got a withdrawn credential is stopped. */
+const UNPROVED = 'credential_containment_unresolved';
+const isUnproved = (error: unknown): error is OperationError =>
+  error instanceof OperationError && error.code === UNPROVED;
+
 /**
  * Stops the Workers of these launches, and returns when they are proved to be stopped. Execution owns it.
  */
 export type StopWorkersOf = (launchIds: readonly string[]) => Promise<void>;
+
+/** A credential that was withdrawn, and the owner that knows its grants. */
+export type WithdrawnCredential =
+  | { readonly grantId: string; readonly workspaceId: string }
+  | {
+      readonly referenceId: string;
+      readonly owner: VaultOwnerScopeTarget;
+      readonly loginQuarantine?: true;
+    };
+
+/**
+ * What the Vault recorded about the use of a withdrawn credential. `unread` holds the failures that
+ * can hide a Worker that still has it.
+ */
+async function readUseOf(dataRoot: string, credential: WithdrawnCredential) {
+  const grantIds = new Set<string>();
+  const evidence: (VaultUseRecord | VaultInjectionReceiptRecord)[] = [];
+  const unread: unknown[] = [];
+  const isGrant = 'grantId' in credential;
+  if (isGrant) grantIds.add(credential.grantId);
+  // A use of a Worker is recorded in its Workspace, and a use of Core itself on the server.
+  const readFrom = async (owner: {
+    readonly ownerScope: 'server' | 'workspace';
+    readonly workspaceId?: string;
+  }) => {
+    const reads = await Promise.allSettled([
+      (async () => {
+        const filter = isGrant
+          ? { grantId: credential.grantId }
+          : { vaultReferenceId: credential.referenceId };
+        for (const use of await listVaultUseRecordsOffMain(dataRoot, owner, filter)) {
+          evidence.push(use);
+          // The use names its grant also when the list of the grants cannot be read.
+          if (use.grantId) grantIds.add(use.grantId);
+        }
+      })(),
+      (async () => {
+        if (isGrant) return;
+        const filter = { vaultReferenceId: credential.referenceId };
+        for (const { grantId } of await listVaultGrantsOffMain(dataRoot, owner, filter))
+          grantIds.add(grantId);
+      })(),
+    ]);
+    return reads.flatMap((read) => (read.status === 'rejected' ? [read.reason] : []));
+  };
+  try {
+    unread.push(...(await readFrom({ ownerScope: 'server' })));
+    let workspaceIds: readonly (string | null | undefined)[];
+    if (isGrant) workspaceIds = [credential.workspaceId];
+    else if (credential.owner.ownerScope === 'user')
+      // A person can share a login with every Workspace.
+      workspaceIds = (await listVaultHomesOffMain(dataRoot)).workspaces.map(
+        ({ workspaceId }) => workspaceId
+      );
+    else workspaceIds = [credential.owner.workspaceId];
+    const unreadWorkspaces = new Map<string, readonly unknown[]>();
+    for (const workspaceId of workspaceIds) {
+      if (!workspaceId) continue;
+      const failures = await readFrom({ ownerScope: 'workspace', workspaceId });
+      if (failures.length > 0) unreadWorkspaces.set(workspaceId, failures);
+    }
+    evidence.push(
+      ...(await listVaultInjectionReceiptsOffMain(
+        dataRoot,
+        isGrant ? { grantId: credential.grantId } : {}
+      ))
+    );
+    if (unreadWorkspaces.size > 0) {
+      // No Worker has a credential in a Workspace without an open Sandbox, so nothing is hidden there.
+      const open = await listOpenExecutionSandboxesOffMain(dataRoot);
+      const working = new Set(
+        open.flatMap(({ workspaceId, members }) => [
+          workspaceId,
+          ...members.map((member) => member.workspaceId),
+        ])
+      );
+      for (const [workspaceId, failures] of unreadWorkspaces)
+        if (working.has(workspaceId)) unread.push(...failures);
+    }
+  } catch (error) {
+    unread.push(error);
+  }
+  return { grantIds, evidence, unread };
+}
 
 /**
  * Ends every use of a credential that was withdrawn. The withdrawal is stored before this runs, so no
@@ -117,39 +213,28 @@ export async function closeRevokedCredentialBindings(
       | ((grantIds: readonly string[]) => Promise<void>)
       | undefined;
   },
-  target: { grantId: string } | { referenceId: string; loginQuarantine?: true }
+  credential: WithdrawnCredential
 ): Promise<void> {
+  const failures: unknown[] = [];
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
-  try {
-    if (!dataRoot) throw new Error('Data root is unavailable for revocation inspection.');
-    const grants =
-      'grantId' in target
-        ? [await findVaultGrantOffMain(dataRoot, target.grantId)].filter((grant) => grant !== null)
-        : (await listAllVaultGrantsOffMain(dataRoot)).filter(
-            (grant) => grant.vaultReferenceId === target.referenceId
-          );
-    const grantIds = new Set(grants.map(({ grantId }) => grantId));
-    if ('grantId' in target && grantIds.size === 0) throw new Error('The Vault grant is missing.');
-    const workspaceIds = new Set(grants.flatMap(({ workspaceId }) => workspaceId ?? []));
+  if (!dataRoot) failures.push(new Error('Data root is unavailable for revocation inspection.'));
+  else {
+    const { grantIds, evidence, unread } = await readUseOf(dataRoot, credential);
     const launchIds = new Set<string>();
     let missingSession = false;
     let gatewayExposure = false;
-    // A use of a Worker is recorded in its Workspace, and a use of Core itself on the server.
-    const evidenceLists = await Promise.all([
-      listVaultInjectionReceiptsOffMain(dataRoot),
-      listVaultUseRecordsOffMain(dataRoot, { ownerScope: 'server' }),
-      ...[...workspaceIds].map((workspaceId) =>
-        listVaultUseRecordsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })
-      ),
-    ]);
     // VaultUse precedes private material delivery; a receipt follows acknowledged completion.
     // Either can identify an affected owner, but neither proves physical exposure or removal.
-    for (const evidence of evidenceLists.flat()) {
-      if (evidence.grantId === null || !grantIds.has(evidence.grantId)) continue;
-      const plan = evidence.planId
-        ? await getVaultInjectionPlanOffMain(dataRoot, evidence.planId)
-        : null;
-      if (plan?.grantId === evidence.grantId) {
+    for (const { grantId, planId, launchId } of evidence) {
+      if (grantId === null || !grantIds.has(grantId)) continue;
+      let plan: VaultInjectionPlanRecord | null = null;
+      try {
+        plan = planId ? await getVaultInjectionPlanOffMain(dataRoot, planId) : null;
+      } catch (error) {
+        unread.push(error);
+        continue;
+      }
+      if (plan?.grantId === grantId) {
         if (plan.injectionVisibility === 'gateway-only') {
           gatewayExposure = true;
           continue;
@@ -163,18 +248,15 @@ export async function closeRevokedCredentialBindings(
         )
           continue;
       }
-      if (!evidence.launchId) {
-        missingSession = true;
-        continue;
-      }
-      launchIds.add(evidence.launchId);
+      if (launchId) launchIds.add(launchId);
+      else missingSession = true;
     }
     // Each existing physical owner must settle even if the other cleanup fails.
     const results = await Promise.allSettled([
       (async () => {
         // Personal Login quarantine has no generic MCP grant-revocation effect. Join any
         // actual Gateway exposure, but otherwise only close the affected Login holders.
-        if ('referenceId' in target && target.loginQuarantine && !gatewayExposure) return;
+        if ('referenceId' in credential && credential.loginQuarantine && !gatewayExposure) return;
         if (dependencies.closeMcpCredentialGrants)
           await dependencies.closeMcpCredentialGrants([...grantIds]);
         else if (gatewayExposure) throw new Error('Gateway credential revocation is unavailable.');
@@ -188,18 +270,29 @@ export async function closeRevokedCredentialBindings(
         if (missingSession) throw new Error('Runtime credential lineage requires inspection.');
       })(),
     ]);
-    const failures = results.filter((result) => result.status === 'rejected');
-    if (failures.length === 1) throw failures[0]?.reason;
-    if (failures.length) throw new AggregateError(failures.map((result) => result.reason));
-  } catch (error) {
-    if (error instanceof OperationError) throw error;
-    throw new OperationError(
-      'recovery_required',
-      'Vault revocation requires runtime inspection before a new request.',
-      409,
-      { cause: error }
-    );
+    for (const result of results) if (result.status === 'rejected') failures.push(result.reason);
+    if (unread.length > 0)
+      failures.push(
+        new OperationError(
+          UNPROVED,
+          'The credential is withdrawn, and no Worker gets it any more. OpenKit could not read which Workers already had it, so it has no proof that all of them are stopped. Send the same request again to ask for the proof.',
+          409,
+          { cause: new AggregateError(unread) }
+        )
+      );
   }
+  if (failures.length === 0) return;
+  const cause = failures.length === 1 ? failures[0] : new AggregateError(failures);
+  // A Worker that can still have the credential is what the person has to know first.
+  const refusal = failures.find(isUnproved) ?? cause;
+  if (refusal instanceof OperationError)
+    throw new OperationError(refusal.code, refusal.message, refusal.status, { cause });
+  throw new OperationError(
+    'recovery_required',
+    'Vault revocation requires runtime inspection before a new request.',
+    409,
+    { cause }
+  );
 }
 
 /** Joins Vault administration and redacted governance to their existing off-Main owners. */
@@ -236,6 +329,57 @@ export function createVaultOperationImplementations(dependencies: {
     if (vaultUnlockState) administrationStates.set(vaultUnlockState, administrationState);
   }
   const { vaultUnlockFailuresByActor, providerApiKeyWrites } = administrationState;
+
+  /**
+   * Stores a withdrawal and does everything that follows from it. No step keeps another one from
+   * running, so a record that cannot be written leaves no Worker with a withdrawn credential.
+   */
+  async function withdraw<T>(
+    credential: WithdrawnCredential,
+    store: () => Promise<T>,
+    record: () => Promise<void> = async () => {},
+    askAgain = 'Send the same request again'
+  ): Promise<T> {
+    let stored: { readonly value: T } | null = null;
+    const unfinished: unknown[] = [];
+    try {
+      stored = { value: await store() };
+    } catch (error) {
+      if (error instanceof VaultWithdrawalUnfinishedError) stored = { value: error.stored as T };
+      else if (!(error instanceof ControlStoreWorkerError && error.commit === 'unknown'))
+        throw error;
+      unfinished.push(error);
+    }
+    const [containment, recorded] = await Promise.allSettled([
+      closeRevokedCredentialBindings(revocationDeps, credential),
+      stored ? record() : undefined,
+    ]);
+    if (recorded.status === 'rejected') unfinished.push(recorded.reason);
+    if (containment.status === 'rejected') unfinished.push(containment.reason);
+    if (stored && unfinished.length === 0) return stored.value;
+    const cause = new AggregateError(unfinished);
+    logRedactedErrorCause('vault.withdrawal_unfinished', cause);
+    if (!stored)
+      throw new OperationError(
+        'recovery_required',
+        `OpenKit does not know whether the withdrawal is stored, so a Worker can still get the credential. ${askAgain} to make sure of it.`,
+        409,
+        { cause }
+      );
+    if (containment.status === 'rejected' && containment.reason instanceof OperationError)
+      throw new OperationError(
+        containment.reason.code,
+        containment.reason.message,
+        containment.reason.status,
+        { cause }
+      );
+    throw new OperationError(
+      'recovery_required',
+      `The credential is withdrawn, and no Worker has it any more. A later step or the record of the withdrawal is missing. ${askAgain} to complete it.`,
+      409,
+      { cause }
+    );
+  }
 
   /** Submits public metadata mutations off Main through Vault's registered storage operations. */
   async function publicMutation(
@@ -590,6 +734,7 @@ export function createVaultOperationImplementations(dependencies: {
             : `user:${userId}:vault-logins`;
     const auditGrant = inputReferences.grantId ? { vaultGrantId: inputReferences.grantId } : {};
     const userDb = { scope: 'user' as const, dataRoot: coreDb.dataRoot, userId };
+    let isDone = false;
     try {
       await context.recheckAdmission!();
       const readPolicy =
@@ -652,6 +797,7 @@ export function createVaultOperationImplementations(dependencies: {
           vaultWorkspaceAccessDenied();
       };
       const result = await effect(selected, actor, beforeSubmit, decision.decisionId);
+      isDone = true;
       await recordVaultAuditEvent({
         userDb,
         actor: context.actorRef,
@@ -677,6 +823,13 @@ export function createVaultOperationImplementations(dependencies: {
         .catch(() => undefined);
       return result;
     } catch (cause) {
+      if (isDone)
+        throw new OperationError(
+          withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete',
+          `${withdrawal ? 'The credential withdrawal' : 'The Login operation'} is done, but its Audit event is missing. Inspect its current state before another request.`,
+          409,
+          { cause }
+        );
       try {
         await recordVaultAuditEvent({
           userDb,
@@ -690,6 +843,7 @@ export function createVaultOperationImplementations(dependencies: {
             : 'Personal Login metadata operation did not complete.',
         });
       } catch (auditFailure) {
+        if (isUnproved(cause)) throw cause;
         throw new OperationError(
           withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete',
           withdrawal
@@ -937,12 +1091,11 @@ export function createVaultOperationImplementations(dependencies: {
       }),
       async (_selected, _actor, beforeSubmit) => {
         await beforeSubmit();
-        const result = await revokeVaultGrantOffMain(coreDb!.dataRoot, {
-          grantId: input.grantId,
-          owner: { ownerScope: 'workspace', workspaceId: input.workspaceId },
-        });
-        await closeRevokedCredentialBindings(revocationDeps, { grantId: input.grantId });
-        return result as WorkspaceVaultGrant;
+        const { workspaceId, grantId } = input;
+        const owner = { ownerScope: 'workspace', workspaceId } as const;
+        return (await withdraw({ grantId, workspaceId }, () =>
+          revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner })
+        )) as WorkspaceVaultGrant;
       }
     );
   }
@@ -1017,17 +1170,18 @@ export function createVaultOperationImplementations(dependencies: {
       async (selected, _actor, beforeSubmit) => {
         if (operation === 'vault.login-list') return { items: selected.items!.map(projectLogin) };
         await beforeSubmit();
-        const reference = await setVaultLoginStateOffMain(coreDb!.dataRoot, {
-          userId: selected.reference!.userId!,
-          referenceId: input.referenceId!,
-          quarantined: operation === 'vault.login-quarantine',
-        });
-        // Quarantine fences future material use. Only the original physical owner can prove containment.
-        if (operation === 'vault.login-quarantine')
-          await closeRevokedCredentialBindings(revocationDeps, {
-            referenceId: reference.referenceId,
-            loginQuarantine: true,
+        const { userId, referenceId } = selected.reference!;
+        const quarantined = operation === 'vault.login-quarantine';
+        const store = () =>
+          setVaultLoginStateOffMain(coreDb!.dataRoot, {
+            userId: userId!,
+            referenceId,
+            quarantined,
           });
+        const owner = { ownerScope: 'user', userId: userId! } as const;
+        const reference = quarantined
+          ? await withdraw({ referenceId, owner, loginQuarantine: true }, store)
+          : await store();
         return projectLogin(reference);
       }
     );
@@ -1113,10 +1267,12 @@ export function createVaultOperationImplementations(dependencies: {
         );
         if (!grant || grant.ownerScope !== 'workspace' || grant.workspaceId !== workspaceId)
           return vaultFailure('Vault grant not found.', 'vault_grant_not_found', 404);
-        const result = await publicMutation('grant-revoke', { grantId: grant.grantId }, c);
-        await audit('succeeded');
-        await closeRevokedCredentialBindings(revocationDeps, { grantId: grant.grantId });
-        return result as WorkspaceVaultGrant;
+        const { grantId } = grant;
+        return (await withdraw(
+          { grantId, workspaceId },
+          () => publicMutation('grant-revoke', { grantId }, c),
+          () => audit('succeeded')
+        )) as WorkspaceVaultGrant;
       }
       if (action !== 'revoke' && backend.health().state !== 'available')
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
@@ -1181,27 +1337,20 @@ export function createVaultOperationImplementations(dependencies: {
         }
       };
       if (action === 'revoke') {
-        const result = await publicMutation('reference-revoke', { referenceId }, c, reference);
-        let backendFailure: { error: unknown } | undefined;
-        try {
-          backend.revoke({ referenceId, owner: { ownerScope: 'workspace', workspaceId } });
-        } catch (error) {
-          backendFailure = { error };
-        }
-        if (!backendFailure) await audit('succeeded');
-        try {
-          await closeRevokedCredentialBindings(revocationDeps, { referenceId });
-        } catch (cleanupError) {
-          if (backendFailure)
-            throw new OperationError(
-              'recovery_required',
-              'Vault revocation requires runtime inspection before a new request.',
-              409,
-              { cause: new AggregateError([backendFailure.error, cleanupError]) }
-            );
-          throw cleanupError;
-        }
-        if (backendFailure) throw backendFailure.error;
+        const owner = { ownerScope: 'workspace', workspaceId } as const;
+        const result = await withdraw(
+          { referenceId, owner },
+          () => publicMutation('reference-revoke', { referenceId }, c, reference),
+          async () => {
+            try {
+              backend.revoke({ referenceId, owner });
+            } catch (error) {
+              await audit('failed');
+              throw error;
+            }
+            await audit('succeeded');
+          }
+        );
         return projectReference(result);
       }
       validateInventory();
@@ -1982,18 +2131,25 @@ export function createVaultOperationImplementations(dependencies: {
           vaultGrantId: replacementGrantId,
         });
         await c.recheckAdmission?.();
-        const result = await narrowVaultGrantOffMain(coreDb.dataRoot, {
-          grantId: source.grantId,
-          replacementGrantId,
-          constraints: input.constraints,
-          owner: { ownerScope: 'workspace', workspaceId: input.workspaceId },
-          audit: evidence.audit,
-        });
-        await closeRevokedCredentialBindings(revocationDeps, { grantId: source.grantId });
+        const { grantId } = source;
+        const { workspaceId } = input;
+        const result = await withdraw(
+          { grantId, workspaceId },
+          () =>
+            narrowVaultGrantOffMain(coreDb.dataRoot, {
+              grantId,
+              replacementGrantId,
+              constraints: input.constraints,
+              owner: { ownerScope: 'workspace', workspaceId },
+              audit: evidence.audit,
+            }),
+          undefined,
+          `Revoke the earlier grant ${grantId}`
+        );
         return result as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {
         // The earlier grant is revoked now, so the same request would be refused.
-        if (error instanceof OperationError && error.code === 'credential_containment_unresolved')
+        if (isUnproved(error))
           throw new OperationError(
             error.code,
             `The grant is narrowed, and no Worker gets the credential through the earlier grant any more. OpenKit has no proof yet that every Worker that already had it is stopped. The stop goes on. Revoke the earlier grant ${source.grantId} to ask for the proof.`,
