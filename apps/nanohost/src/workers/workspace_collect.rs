@@ -74,33 +74,33 @@ pub fn execute_collect_direct_with_ctx(
 ) -> WorkspaceCollectDelivery {
     let started = Instant::now();
     if ctx.check().is_err() {
-        return effect_failed(request_id);
+        return effect_failed(request_id, "collection allowance ended");
     }
     let mut command = match CollectCommand::validate_value(input) {
         Ok(command) if command.request_id == request_id => command,
-        _ => return effect_failed(request_id),
+        _ => return effect_failed(request_id, "command invalid"),
     };
     let Ok(name) = crate::contract::Contract::sandbox_name(&command.sandbox_id) else {
-        return effect_failed(request_id);
+        return effect_failed(request_id, "sandbox name invalid");
     };
     command.sandbox_id = name;
     let resolved = match persistent_volumes.resolve_collection(&command) {
         Ok(resolved) => resolved,
-        Err(_) => return effect_failed(request_id),
+        Err(reason) => return effect_failed(request_id, reason),
     };
     if ctx.check().is_err() {
-        return effect_failed(request_id);
+        return effect_failed(request_id, "collection allowance ended");
     }
     for view in native_provider_views {
         if !matches!(view.is_valid_utf8(), Ok(true)) {
-            return effect_failed(request_id);
+            return effect_failed(request_id, "provider secret unreadable");
         }
     }
     command.native_provider_views = native_provider_views.to_vec();
     let delivery = (|| {
         let git_bin = match pinned_git() {
             Ok(path) => path,
-            Err(()) => return effect_failed(request_id),
+            Err(()) => return effect_failed(request_id, "git unavailable"),
         };
         let store = CollectCommand::store_directory(
             collection_scan_root,
@@ -116,7 +116,7 @@ pub fn execute_collect_direct_with_ctx(
             Some(CollectCancelCtx::Exec(ctx.as_deadline().clone())),
         ) {
             Ok(collector) => collector,
-            Err(()) => return effect_failed(request_id),
+            Err(()) => return effect_failed(request_id, "collection store unavailable"),
         };
         collector.started = started;
         collector.collect(&command)
@@ -269,6 +269,23 @@ fn collect_returns(loans: AttemptLoans) -> AttemptReturns {
         bridge: loans.bridge,
         late_native_id: None,
         cleanup_facts: None,
+    }
+}
+
+/// The answer to a collection that this Host refused before it read the directory.
+fn collect_refused(
+    object_id: &str,
+    reason: &'static str,
+    returns: AttemptReturns,
+) -> AttemptWorkResult {
+    eprintln!("nanohost collection refused: {reason}");
+    AttemptWorkResult {
+        outcome: ExecutorOutcome::Succeeded {
+            result: json!({ "requestId": object_id, "outcome": "effect_failed" }),
+        },
+        returns,
+        residue: AttemptResidue::None,
+        proof: None,
     }
 }
 
@@ -452,48 +469,18 @@ pub async fn run_transfer_collect_attempt(
     let native_name = match crate::contract::Contract::sandbox_name(&sandbox_id) {
         Ok(name) => name,
         Err(_) => {
-            return AttemptWorkResult {
-                outcome: ExecutorOutcome::Succeeded {
-                    result: json!({
-                        "requestId": object_id,
-                        "outcome": "effect_failed"
-                    }),
-                },
-                returns,
-                residue: AttemptResidue::None,
-                proof: None,
-            };
+            return collect_refused(&object_id, "sandbox name invalid", returns);
         }
     };
     let Some(facts) = grant.sandbox_facts.clone() else {
-        return AttemptWorkResult {
-            outcome: ExecutorOutcome::Succeeded {
-                result: json!({
-                    "requestId": object_id,
-                    "outcome": "effect_failed"
-                }),
-            },
-            returns,
-            residue: AttemptResidue::None,
-            proof: None,
-        };
+        return collect_refused(&object_id, "sandbox unknown here", returns);
     };
     if facts.incarnation_id != sandbox_id
         || facts.storage.storage_ref != storage_ref
         || facts.storage.scope_digest != scope_digest
         || facts.storage.attachment_generation != attachment_generation
     {
-        return AttemptWorkResult {
-            outcome: ExecutorOutcome::Succeeded {
-                result: json!({
-                    "requestId": object_id,
-                    "outcome": "effect_failed"
-                }),
-            },
-            returns,
-            residue: AttemptResidue::None,
-            proof: None,
-        };
+        return collect_refused(&object_id, "sandbox storage differs", returns);
     }
 
     let proved = deps
@@ -505,17 +492,7 @@ pub async fn run_transfer_collect_attempt(
         return collect_abort_result(abort, returns);
     }
     if !proved {
-        return AttemptWorkResult {
-            outcome: ExecutorOutcome::Succeeded {
-                result: json!({
-                    "requestId": object_id,
-                    "outcome": "effect_failed"
-                }),
-            },
-            returns,
-            residue: AttemptResidue::None,
-            proof: None,
-        };
+        return collect_refused(&object_id, "sandbox not proved", returns);
     }
 
     let volumes = deps.persistent_volumes;
@@ -767,7 +744,10 @@ fn is_regular_nonlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-pub(super) fn effect_failed(request_id: &str) -> WorkspaceCollectDelivery {
+/// Says that nothing was collected. Core tells people only that; the reason stays in the journal of
+/// this Host and never has a value from the directory.
+pub(super) fn effect_failed(request_id: &str, reason: &'static str) -> WorkspaceCollectDelivery {
+    eprintln!("nanohost collection refused: {reason}");
     json_delivery(
         request_id,
         &format!(r#"{{"requestId":"{request_id}","outcome":"effect_failed"}}"#),
@@ -1108,7 +1088,7 @@ impl WorkspaceCollector {
     ) -> WorkspaceCollectDelivery {
         self.cursor_tree.clear();
         if self.state.is_some() {
-            return effect_failed(&command.request_id);
+            return effect_failed(&command.request_id, "baseline exists already");
         }
         if let Err(fault) = self.begin_attempt() {
             return self.fail_delivery(command, fault);
@@ -1140,7 +1120,7 @@ impl WorkspaceCollector {
         }
         if first.pair != second.pair {
             if self.remove_attempt().is_err() {
-                return effect_failed(&command.request_id);
+                return effect_failed(&command.request_id, "cleanup of the attempt failed");
             }
             return recovery_required(&command.request_id, "baseline_unstable");
         }
@@ -1202,10 +1182,10 @@ impl WorkspaceCollector {
         unstable: bool,
     ) -> WorkspaceCollectDelivery {
         if self.remove_attempt().is_err() {
-            return effect_failed(&command.request_id);
+            return effect_failed(&command.request_id, "cleanup of the attempt failed");
         }
         if self.prune().is_err() {
-            return effect_failed(&command.request_id);
+            return effect_failed(&command.request_id, "cleanup of the store failed");
         }
         let _ = self.record_context();
         no_new_head(&command.request_id, unstable)
@@ -1282,7 +1262,7 @@ impl WorkspaceCollector {
         hit: &CredentialHit,
     ) -> WorkspaceCollectDelivery {
         if self.remove_attempt().is_err() {
-            return effect_failed(&command.request_id);
+            return effect_failed(&command.request_id, "cleanup of the attempt failed");
         }
         credential_hit(&command.request_id, hit)
     }
@@ -1294,7 +1274,7 @@ impl WorkspaceCollector {
     ) -> WorkspaceCollectDelivery {
         let cleanup_failed = self.attempt && self.remove_attempt().is_err();
         if cleanup_failed {
-            return effect_failed(&command.request_id);
+            return effect_failed(&command.request_id, "cleanup of the attempt failed");
         }
         map_fault(&command.request_id, fault)
     }
@@ -3776,9 +3756,13 @@ fn map_fault(request_id: &str, fault: ScanFault) -> WorkspaceCollectDelivery {
         ScanFault::MetadataUnavailable => "metadata_unavailable",
         ScanFault::AcceptedBaseUnknown => "accepted_base_unknown",
         ScanFault::SnapshotUnavailable => "snapshot_unavailable",
-        ScanFault::Missing | ScanFault::CleanupFailed | ScanFault::Failed => {
-            return effect_failed(request_id);
+        ScanFault::Missing => {
+            return effect_failed(request_id, "an object of the store is missing");
         }
+        ScanFault::CleanupFailed => {
+            return effect_failed(request_id, "cleanup of the attempt failed");
+        }
+        ScanFault::Failed => return effect_failed(request_id, "the scan failed"),
     };
     recovery_required(request_id, cause)
 }
@@ -5229,7 +5213,7 @@ mod tests {
         let fixture = Fixture::new();
         let request_id = "ab".repeat(32);
         assert!(validate_collect_value(&json!({})).is_err());
-        let delivery = effect_failed(&request_id);
+        let delivery = effect_failed(&request_id, "command invalid");
         assert_outcome(
             &delivery,
             &format!(r#"{{"requestId":"{request_id}","outcome":"effect_failed"}}"#),

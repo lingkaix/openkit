@@ -13,23 +13,23 @@ pub(crate) fn execute_collect(
     let started = Instant::now();
     let mut command = match validate_collect_value(input) {
         Ok(command) if command.request_id == request_id => command,
-        _ => return super::workspace_collect::effect_failed(request_id),
+        _ => return super::workspace_collect::effect_failed(request_id, "fixture refusal"),
     };
     let Ok(name) = crate::contract::sandbox_name(&command.sandbox_id) else {
-        return super::workspace_collect::effect_failed(request_id);
+        return super::workspace_collect::effect_failed(request_id, "fixture refusal");
     };
     command.sandbox_id = name;
     let resolved = match coordinator.resolve_collection(&command) {
         Ok(resolved) => resolved,
-        Err(_) => return super::workspace_collect::effect_failed(request_id),
+        Err(_) => return super::workspace_collect::effect_failed(request_id, "fixture refusal"),
     };
     command.native_provider_values = match coordinator.provider_capture_check_values(&command) {
         Ok(values) => values,
-        Err(_) => return super::workspace_collect::effect_failed(request_id),
+        Err(_) => return super::workspace_collect::effect_failed(request_id, "fixture refusal"),
     };
     let git_bin = match super::workspace_collect::pinned_git() {
         Ok(path) => path,
-        Err(()) => return super::workspace_collect::effect_failed(request_id),
+        Err(()) => return super::workspace_collect::effect_failed(request_id, "fixture refusal"),
     };
     let store = store_directory(
         coordinator.collection_scan_root(),
@@ -45,7 +45,7 @@ pub(crate) fn execute_collect(
         None,
     ) {
         Ok(collector) => collector,
-        Err(()) => return super::workspace_collect::effect_failed(request_id),
+        Err(()) => return super::workspace_collect::effect_failed(request_id, "fixture refusal"),
     };
     collector.started = started;
     collector.collect(&command)

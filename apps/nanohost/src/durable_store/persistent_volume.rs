@@ -344,8 +344,9 @@ impl PersistentVolumeStore {
         {
             return Err(invalid);
         }
-        let worktrees = open(&volume, OsStr::new("worktrees"), true)?;
-        let worktree = open(&worktrees, OsStr::new(&command.work_slot), true)?;
+        let worktree = open(&volume, OsStr::new("worktrees"), true)
+            .and_then(|worktrees| open(&worktrees, OsStr::new(&command.work_slot), true))
+            .map_err(|_| "collection directory unavailable")?;
         Ok(CollectionWorktree {
             worktree,
             volume_ref: target.volume_ref.clone(),
