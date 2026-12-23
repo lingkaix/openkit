@@ -1230,8 +1230,8 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(storage?.state).toBe('idle');
   });
 
-  it('preserves held Sandbox across next Task and boot after failed capture transfer or publication until recovered bytes are committed (review2-n2-8670372b8 A1)', async () => {
-    // Sub-case 1: failed capture transfer -> held across Task 2 AND across boot recovery -> recovered bytes verified before release.
+  it('keeps the Sandbox across a recovery after a failed transfer or publication, until its files are stored, while no other Turn waits', async () => {
+    // Sub-case 1: failed capture transfer -> held across boot recovery -> recovered bytes verified before release.
     const h = createFaultHarness({
       startupMs: 2_000,
       executionMs: 2_000,
@@ -1257,21 +1257,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(heldAfterTransfer).toHaveLength(1);
     const heldId = heldAfterTransfer[0]!.sandboxRuntimeId;
 
-    // Submit a second Task -> must NOT delete or release the held Sandbox.
-    const second = await h.admitTask('Second task waits for held collection');
-    await h.runner.turnExecution.begin(second, {
-      requestId: second.requestId,
-      modelId: 'smart',
-      storageChoice: null,
-      credential: null,
-      serverAdminTokenId: null,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(h.state.deleteCalls).toBe(0);
-    expect(h.state.createCalls).toBe(1);
-    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
-
-    // Boot recovery must ALSO preserve the held Sandbox without deleting or releasing it.
+    // Boot recovery must preserve the held Sandbox without deleting or releasing it.
     await h.runner.recover();
     h.runner.start();
     await new Promise((resolve) => setTimeout(resolve, 250));
@@ -1289,7 +1275,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       })
     ).rejects.toMatchObject({ code: 'recovery_required' });
 
-    // Recover bytes cleanly from held Sandbox -> verify exact recovered bytes committed -> Sandbox released -> Task 2 runs!
+    // Recover bytes cleanly from held Sandbox -> verify exact recovered bytes committed -> Sandbox released -> the next Task runs.
     const recoveredBytes = Buffer.from(
       'OPENKIT_ARCHIVE_V1\nfile:recovered.txt\ncontent:recovered after transfer failure\n',
       'utf8'
@@ -1315,7 +1301,17 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
         stagingPath: recPath,
       };
     };
-    // Task 2 waits for the release, so its end proves that the held Sandbox was collected first.
+    await expect
+      .poll(() => listOpenExecutionSandboxesOffMain(h.fixture.dataRoot), { timeout: 15_000 })
+      .toEqual([]);
+    const second = await h.admitTask('Second task waits for held collection');
+    await h.runner.turnExecution.begin(second, {
+      requestId: second.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
     const secondEnded = await h.waitForTurnTerminal(second.turnId, 15_000);
     expect(secondEnded.status).toBe('completed');
     const recStored = readWorkspaceCollection(
@@ -1344,7 +1340,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     harnesses.pop();
     await h.cleanup();
 
-    // Sub-case 2: failed capture publication (digest mismatch) -> held across Task 2 AND boot -> recovered bytes verified.
+    // Sub-case 2: failed capture publication (digest mismatch) -> held across boot recovery.
     const h2 = createFaultHarness({
       startupMs: 2_000,
       executionMs: 2_000,
@@ -1381,14 +1377,6 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(heldPub).toHaveLength(1);
     expect(h2.state.deleteCalls).toBe(0);
 
-    const waitingAfterPub = await h2.admitTask('Waits behind pub failure');
-    await h2.runner.turnExecution.begin(waitingAfterPub, {
-      requestId: waitingAfterPub.requestId,
-      modelId: 'smart',
-      storageChoice: null,
-      credential: null,
-      serverAdminTokenId: null,
-    });
     await h2.runner.recover();
     h2.runner.start();
     await new Promise((resolve) => setTimeout(resolve, 250));

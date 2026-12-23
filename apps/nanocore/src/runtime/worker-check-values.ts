@@ -142,13 +142,11 @@ export async function readEarlierSecrets(
   );
 }
 
-const vaultClosed = (cause?: unknown) =>
-  new OperationError(
-    'recovery_required',
-    'The Vault is not open, so Core cannot look for the secrets of the Worker in its files yet.',
-    409,
-    { cause }
-  );
+const VAULT_CLOSED = [
+  'recovery_required',
+  'The Vault is not open, so Core cannot look for the secrets of the Worker in its files yet.',
+  409,
+] as const;
 
 /** A secret that Core cannot read any more. */
 interface GoneSecret {
@@ -168,7 +166,8 @@ async function readSecrets(
   const secrets: string[] = [];
   for (const { launchId, packageSnapshotId } of workers) {
     const plans = await listVaultInjectionPlansOffMain(dataRoot, { packageSnapshotId });
-    if (plans.length > 0 && vault.backend().health().state !== 'available') throw vaultClosed();
+    if (plans.length > 0 && vault.backend().health().state !== 'available')
+      throw new OperationError(...VAULT_CLOSED);
     for (const { planId, grantId, injectionVisibility } of plans) {
       if (injectionVisibility !== 'runtime-env') continue;
       const [original, supply] = await Promise.all([
@@ -198,7 +197,7 @@ async function readSecrets(
         if (!(cause instanceof VaultBackendError)) throw cause;
         if (['reference-not-found', 'reference-revoked', 'version-expired'].includes(cause.code))
           return { gone: { grantId, referenceId, canReturn: false } };
-        throw vaultClosed(cause);
+        throw new OperationError(...VAULT_CLOSED, { cause });
       }
     }
   }

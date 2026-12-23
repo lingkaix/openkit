@@ -202,7 +202,7 @@ export interface WorkerTurnBudgets {
 
 /** Whether the Worker of a Sandbox is done while its files are still mounted, so Core can ask for them. */
 function isHeldForItsFiles(sandbox: OpenExecutionSandboxSummary): boolean {
-  return sandbox.lifecycleState === 'open' && sandbox.isWorkerDone;
+  return sandbox.lifecycleState === 'open' && sandbox.workerDoneAt !== null;
 }
 
 /** The facts under which the files of one member are collected, or null when one of them is missing. */
@@ -588,6 +588,9 @@ export function createWorkerTurnRunner(deps: {
   const workerFiles = createWorkerFiles(dataRoot, budgets?.collectMs ?? DEFAULT_COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
+  /** Whether the job that left the queue last still waits for capacity on the Host. */
+  let waitsForCapacity = false;
+  const isCapacityNeeded = () => waitsForCapacity || queue.length > 0;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
   const reconcilingSandboxes = new Map<string, Promise<void>>();
@@ -1015,6 +1018,8 @@ export function createWorkerTurnRunner(deps: {
                 checkValues: (earlier) => readCheckValues(worker, earlier, signal),
               }
             : null,
+          workerDoneAt: sandbox.workerDoneAt,
+          isCapacityNeeded,
           expectedDbGeneration,
           signal,
         });
@@ -1297,6 +1302,7 @@ export function createWorkerTurnRunner(deps: {
     readonly receiptStoreId: string;
     readonly slotCount: number;
   }> {
+    waitsForCapacity = true;
     for (;;) {
       if (shutdown.aborted) throw new Error('Core is shutting down.');
       await hosts.objectExchange.waitForSessionReady(shutdown);
@@ -1313,6 +1319,7 @@ export function createWorkerTurnRunner(deps: {
       const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
       const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
       if (onTarget.length < slotCount) {
+        waitsForCapacity = false;
         return {
           targetId: readiness.targetId,
           deploymentId: readiness.deploymentId,
@@ -2014,6 +2021,7 @@ export function createWorkerTurnRunner(deps: {
         settledFiles = await workerFiles.settle(collectedWorker, {
           // The secrets of earlier Workers are in these values already.
           askHost: { exchange: hosts.objectExchange, checkValues: async () => checkValues },
+          isCapacityNeeded,
           signal,
         });
       } catch (error) {
@@ -2022,7 +2030,7 @@ export function createWorkerTurnRunner(deps: {
               code: 'workspace_collection_failed',
               message: isHostReplaced
                 ? 'The Host restarted before it sent the files of the Worker. They stay in the directory of the Thread.'
-                : 'Workspace collection exceeded the Turn budget. Core tries it again.',
+                : 'Workspace collection exceeded the Turn budget. The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.',
             }
           : {
               code: 'workspace_publication_failed',
@@ -2767,15 +2775,14 @@ export function createWorkerTurnRunner(deps: {
         finalStatus.status === 'cancelled' ||
         finalStatus.status === 'interrupted';
 
+      // What Core could not keep fails only a Turn that would have completed. Any other Turn keeps its own
+      // end, and its reason also names the problem.
+      const notKept = [collectionFailure, conversationProblem].filter(
+        (problem) => problem !== null
+      );
       if (transcriptProblem) {
         finalOutcome = 'failed';
         finalError = transcriptProblem;
-      } else if (collectionFailure) {
-        finalOutcome = 'failed';
-        finalError = collectionFailure;
-      } else if (conversationProblem) {
-        finalOutcome = 'failed';
-        finalError = conversationProblem;
       } else if (wasInterrupted) {
         finalOutcome = 'interrupted';
         finalError = {
@@ -2783,8 +2790,8 @@ export function createWorkerTurnRunner(deps: {
           message: 'Turn was interrupted by request.',
         };
       } else if (finalStatus.status === 'completed') {
-        finalOutcome = 'completed';
-        finalError = null;
+        finalError = notKept.shift() ?? null;
+        finalOutcome = finalError ? 'failed' : 'completed';
       } else {
         finalOutcome = 'failed';
         finalError = {
@@ -2792,6 +2799,11 @@ export function createWorkerTurnRunner(deps: {
           message: `Worker ended with status ${finalStatus.status} (${finalStatus.stopReason}).`,
         };
       }
+      if (finalError)
+        finalError = {
+          ...finalError,
+          message: [finalError, ...notKept].map(({ message }) => message).join(' '),
+        };
     } catch (error) {
       if (shutdown.aborted) {
         // Core is shutting down; leave durable state for boot recovery.

@@ -7,6 +7,7 @@ import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  CANCELLED,
   completeTurn,
   endOfTask,
   eventually,
@@ -386,4 +387,112 @@ it('ends the Turn of a Worker whose Host started again, and brings its files wit
   const next = await startTask(core, workspaceId, owner, task.threadId);
   expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
   expect(storedFiles(core)).toEqual([{ candidate: ARCHIVE }]);
+}, 120_000);
+
+/** The Host reads the files and can never send what it found. */
+const failsToSend = (host: OutsideHost) => {
+  host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
+};
+
+it.each([
+  [
+    'an interrupted Turn',
+    CANCELLED,
+    { status: 'interrupted', code: 'turn_interrupted', reason: 'interrupted by request' },
+  ],
+  [
+    'a Turn whose Worker failed',
+    { status: 'failed', stopReason: 'model_error' },
+    { status: 'failed', code: 'worker_turn_failed', reason: 'ended with status failed' },
+  ],
+])(
+  'keeps the end of %s when the Host refuses its files, and names both reasons',
+  async (_which, end, expected) => {
+    const { core, host, task, begin } = await taskWithFiles(async (turn) => {
+      await turn.start();
+      expect((await turn.finish(end)).status).toBe(200);
+    });
+    host.collected = (mode) =>
+      mode === 'capture'
+        ? { outcome: 'recovery_required', cause: 'snapshot_unavailable' }
+        : undefined;
+    begin();
+    expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
+      status: expected.status,
+      error: {
+        code: expected.code,
+        message: expect.stringMatching(new RegExp(`${expected.reason}.*snapshot_unavailable`)),
+      },
+    });
+    await released(core);
+    expect(fileRecords(core)).toEqual([
+      { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
+    ]);
+  }
+);
+
+it('gives the capacity of a Sandbox to a waiting Turn of another Thread when its files cannot be collected, and brings them with the next Worker of the first Thread', async () => {
+  const { core, host, task, begin } = await taskWithFiles();
+  const { workspaceId, owner } = seed.team;
+  failsToSend(host);
+  begin();
+  // The person reads that the changes are not there yet, and what brings them.
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({
+    status: 'failed',
+    error: {
+      code: 'workspace_collection_failed',
+      message: expect.stringMatching(/not in the Workspace yet.*next Task of the Thread/),
+    },
+  });
+  expect(await heldSandboxes(core)).toHaveLength(1);
+
+  // The Host still fails, so only the waiting Turn can end the repeats this early.
+  let sandboxesAtWork = 0;
+  host.worker = async (turn) => {
+    sandboxesAtWork = (await heldSandboxes(core)).length;
+    await completeTurn(turn);
+  };
+  const other = await startTask(core, workspaceId, owner);
+  await workerTurn(host, other);
+  await expect.poll(() => sandboxesAtWork, PATIENCE).toBe(1);
+  expect(fileRecords(core)).toEqual([
+    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
+  ]);
+  host.collected = () => undefined;
+  await endOfTask(core, host, other, owner);
+  await released(core);
+  expect(storedFiles(core)).toEqual([]);
+
+  await core.kill();
+  await host.disconnect();
+  const again = await restart(core);
+  await host.connect();
+  host.worker = completeTurn;
+  const next = await startTask(again, workspaceId, owner, task.threadId);
+  expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
+  expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
+}, 120_000);
+
+it('counts the time for a collection from the end of the Worker, also after Core started again', async () => {
+  const { core, host, task, begin } = await taskWithFiles();
+  failsToSend(host);
+  begin();
+  await endOfTask(core, host, task, seed.team.owner);
+  await core.kill();
+  await host.disconnect();
+  // The Worker ended four minutes and fifty seconds earlier than it did.
+  const places = new Database(nanohostTarget(core.dataRoot).dbPath);
+  const { changes } = places
+    .prepare(`UPDATE worker_control_records SET accepted_at = ? WHERE operation = 'final_status'`)
+    .run(new Date(Date.now() - 290_000).toISOString());
+  places.close();
+  expect(changes).toBe(1);
+  const again = await restart(core);
+  expect(fileRecords(again)).toEqual([]);
+  // Without the time of the end, Core would repeat for five more minutes.
+  await host.connect();
+  await released(again);
+  expect(fileRecords(again)).toEqual([
+    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
+  ]);
 }, 120_000);

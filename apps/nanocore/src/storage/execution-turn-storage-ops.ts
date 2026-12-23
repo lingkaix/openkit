@@ -548,10 +548,10 @@ export interface OpenExecutionSandboxSummary {
   readonly desiredExactStopProved: boolean;
   readonly desiredNeverContacted: boolean;
   /**
-   * Whether it is proved that the last Worker changes its files no more: Core accepted its final
-   * status, or it asked the Host for the files, which it does only with such a proof.
+   * Since when it is proved that the last Worker changes its files no more: Core accepted its final
+   * status, or it asked the Host for the files, which it does only with such a proof. Null without one.
    */
-  readonly isWorkerDone: boolean;
+  readonly workerDoneAt: string | null;
   readonly members: readonly OpenExecutionSandboxMember[];
 }
 
@@ -861,20 +861,19 @@ function readBackendSessionsForSandbox(
   );
 }
 
-/** Whether Core accepted that the Worker of this launch ended its Turn. */
-function hasFinalStatus(
+/** When Core accepted that the Worker of this launch ended its Turn, or null while it did not. */
+function readFinalStatusTime(
   nanohostTx: StorageReadTx,
   member: { readonly launchId: string; readonly packageSnapshotId: string }
-): boolean {
-  return (
-    nanohostTx.get(
-      `SELECT 1 FROM worker_control_records
-       WHERE launch_id = ? AND package_snapshot_id = ? AND operation = 'final_status'
-       LIMIT 1`,
-      member.launchId,
-      member.packageSnapshotId
-    ) !== undefined
+): string | null {
+  const row = nanohostTx.get<{ readonly acceptedAt: string }>(
+    `SELECT accepted_at AS acceptedAt FROM worker_control_records
+     WHERE launch_id = ? AND package_snapshot_id = ? AND operation = 'final_status'
+     ORDER BY accepted_at LIMIT 1`,
+    member.launchId,
+    member.packageSnapshotId
   );
+  return row?.acceptedAt ?? null;
 }
 
 /** The longest exponent of the time between two requests, which is a little more than a minute. */
@@ -953,8 +952,8 @@ function isSandboxEndProved(
   return successor !== origin && readNanoHostLastSync(coreTx, runtimeTargetId)?.epoch === successor;
 }
 
-/** Whether Core ever asked the Host for the files that this Worker left. */
-function hasCaptureTransfer(
+/** When Core first asked the Host for the files that this Worker left, or null when it never did. */
+function readFirstCaptureTime(
   coreTx: StorageReadTx,
   { runtimeTargetId }: { readonly runtimeTargetId: string },
   member: Omit<
@@ -962,14 +961,14 @@ function hasCaptureTransfer(
     'storageRef' | 'attachmentGeneration' | 'workSlot'
   > &
     Pick<OpenExecutionSandboxMember, 'storageRef' | 'attachmentGeneration' | 'workSlotRef'>
-): boolean {
+): string | null {
   const { storageRef, attachmentGeneration, workSlotRef: workSlot } = member;
-  if (!storageRef || !attachmentGeneration || !workSlot) return false;
+  if (!storageRef || !attachmentGeneration || !workSlot) return null;
   const { transferId } = executionCaptureKey({
     ...member,
     ...{ storageRef, attachmentGeneration, workSlot },
   });
-  return readNanoHostDesiredObject(coreTx, runtimeTargetId, transferId) !== null;
+  return readNanoHostDesiredObject(coreTx, runtimeTargetId, transferId)?.createdAt ?? null;
 }
 
 function collectionOf(
@@ -3204,13 +3203,13 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         const lastMember = latestBackend
           ? memberMap.get(`${latestBackend.attemptId}:${latestBackend.packageSnapshotId}`)
           : undefined;
-        const isWorkerDone =
-          lastMember !== undefined &&
-          (hasFinalStatus(ownerTx, lastMember) ||
-            hasCaptureTransfer(ctx.tx, row, {
+        const workerDoneAt = lastMember
+          ? (readFinalStatusTime(ownerTx, lastMember) ??
+            readFirstCaptureTime(ctx.tx, row, {
               ...lastMember,
               sandboxRuntimeId: row.sandboxRuntimeId,
-            }));
+            }))
+          : null;
         return {
           ...row,
           attemptId: latestBackend?.attemptId ?? null,
@@ -3227,7 +3226,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           desiredWant: desired.want,
           desiredExactStopProved: desired.exactStopProved,
           desiredNeverContacted: desired.neverContacted,
-          isWorkerDone,
+          workerDoneAt,
           members: [...memberMap.values()],
         };
       });
