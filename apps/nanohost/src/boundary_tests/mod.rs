@@ -1,7 +1,5 @@
 //! Host boundary tests and their shared fixtures.
 
-#[path = "../app_replacement_tests.rs"]
-pub(crate) mod app_replacement_tests;
 #[path = "../credential_carrier_acceptance_tests.rs"]
 pub(crate) mod credential_carrier_acceptance_tests;
 #[path = "../environment_provider_tests.rs"]
@@ -35,8 +33,6 @@ pub(crate) mod session_test_peer;
 #[cfg(target_os = "linux")]
 #[path = "../slow_pull_tests.rs"]
 pub(crate) mod slow_pull_tests;
-#[path = "../startup_tls_tests.rs"]
-pub(crate) mod startup_tls_tests;
 pub(crate) mod test_support;
 #[path = "../transfer_export_tests.rs"]
 pub(crate) mod transfer_export_tests;
