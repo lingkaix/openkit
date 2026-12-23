@@ -4,11 +4,11 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
+import { UPLOAD_PREFIX } from '../storage/artifacts/file-payload.js';
 import {
   type MediaByteSource,
   MediaProcessFailure,
   type MediaStageReservation,
-  sourceStagingPrefix,
   validMediaSource,
 } from './media-process.js';
 import { VISION_PDF_OPTIONS } from './vision-view-child.js';
@@ -169,7 +169,7 @@ export async function processVisionView(input: ProcessVisionViewInput): Promise<
       input.temporaryRoot,
       input.reserveTemporaryBytes,
       signal,
-      sourceStagingPrefix('vision-view'),
+      UPLOAD_PREFIX,
       async (sourcePath): Promise<Extract<VisionViewResult, { status: 'available' }>> => {
         const configuration = {
           ...limits,

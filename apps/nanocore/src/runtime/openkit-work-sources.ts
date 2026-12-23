@@ -1,8 +1,8 @@
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { ensureTreeDirectory } from '@openkit/storage';
 import { openArtifactContent, readArtifact } from '../artifacts.js';
 import type { CoreServices } from '../composition/core-module.js';
 import {
@@ -335,15 +335,14 @@ export function createWorkSourceTools(services: CoreServices) {
   }
 
   /**
-   * One reservation for this call, in the shared admission owner. It equals the bytes that can still
-   * be on disk because of the call: what is live, plus the page being made. This function only
-   * counts. The processor removes a page file, then `release` gives those written bytes back for
-   * the next page. The search text file is written and removed by the file worker. Cleanup that is
-   * not certain keeps its bytes, and the call stops. The next start of Core runs
-   * `clearUnownedSourceStaging` (boot phase `source-staging`) and removes directories in this
-   * temporary place whose process is gone. That is what gives a held reservation back: the
-   * reservation ends with this process, and the files do not. A removal that fails at the end of
-   * the call is not certain either.
+   * One reservation for this call, in FileStorageAdmission. It equals the bytes that can still be
+   * on disk because of the call: what is live, plus the page being made. This function only counts.
+   * The processor removes a page file, then `release` gives those written bytes back for the next
+   * page. The search text file is written and removed by the file worker. Cleanup that is not
+   * certain keeps its bytes, and the call stops. The private copy lies under `workspaces/.staging`,
+   * which belongs to Core. The reservation asks the disk there, so a file a crash left still counts.
+   * The next start, after Core owns the Data Root, runs `removeInterruptedUploads` and removes those
+   * leftovers by their name. A removal that fails at the end of the call is not certain either.
    */
   async function withStaging<T>(
     forecast: number,
@@ -353,7 +352,7 @@ export function createWorkSourceTools(services: CoreServices) {
       reserveTemporaryBytes: (bytes: number) => MediaStageReservation;
     }) => Promise<T>
   ): Promise<T> {
-    const temporaryRoot = tmpdir();
+    const temporaryRoot = resolveDataRootPath(dataRoot, 'workspaces', '.staging');
     const reservation = await fileAdmission
       .reserveTargetsAsync(
         [
@@ -379,6 +378,16 @@ export function createWorkSourceTools(services: CoreServices) {
     }
     let held = 0;
     try {
+      try {
+        await ensureTreeDirectory(temporaryRoot);
+      } catch (cause) {
+        throw new OperationError(
+          'source_unavailable',
+          'This source cannot be given now (not enough space). Nothing of it was shown.',
+          409,
+          { cause }
+        );
+      }
       return await run({
         temporaryRoot,
         reserveTemporaryBytes: (bytes) => {

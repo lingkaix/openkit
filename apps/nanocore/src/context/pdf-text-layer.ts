@@ -5,12 +5,12 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { removePrivateTree, withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
+import { UPLOAD_PREFIX } from '../storage/artifacts/file-payload.js';
 import {
   type MediaByteSource,
   MediaProcessFailure,
   type MediaResourceProfile,
   type MediaStageReservation,
-  sourceStagingPrefix,
   validMediaSource as validSource,
 } from './media-process.js';
 import {
@@ -218,7 +218,7 @@ export async function processPdfTextLayer(
       input.temporaryRoot,
       reserveEnclosingStaging,
       signal,
-      sourceStagingPrefix('pdf-text-layer'),
+      UPLOAD_PREFIX,
       async (sourcePath) => {
         const configuration: PdfTextLayerProcessor['configuration'] = {
           ...limits,
