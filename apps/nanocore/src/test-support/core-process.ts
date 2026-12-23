@@ -275,13 +275,19 @@ export async function startCore(options: {
   running.add(core);
   const deadline = Date.now() + 60_000;
   for (;;) {
+    // Another case can have taken the port meanwhile. Its Core answers too, and knows nobody of this one.
     const healthy =
       !ended &&
+      output.includes(`://127.0.0.1:${port}`) &&
       (await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) }).then(
         (response) => response.ok,
         () => false
       ));
     if (healthy) return core;
+    if (ended && output.includes(`EADDRINUSE: address already in use 127.0.0.1:${port}`)) {
+      running.delete(core);
+      return startCore(options);
+    }
     if (ended || Date.now() > deadline) {
       await core.kill();
       throw new Error(`Core did not become healthy. ${output.slice(-4000)}`);
