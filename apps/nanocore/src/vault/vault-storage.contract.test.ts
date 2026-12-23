@@ -1,9 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
@@ -13,16 +9,12 @@ import { PolicyInterception } from '../policy/interception.js';
 import { getGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
-import { configureOwnedSqlite } from '../storage/control-store-config.js';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
-import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from '../storage/db.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
-import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import type { CoreDb } from '../storage/db.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
@@ -46,28 +38,17 @@ import {
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
 
-const openDbs: Array<{ close(): void }> = [];
-const tempRoots: string[] = [];
+const fixtures: StorageFixture[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  for (const db of openDbs.splice(0)) {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
-  }
-  await shutdownAllCoreStorageClients();
-  for (const root of tempRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true });
+  for (const fixture of fixtures.splice(0)) {
+    await fixture.close();
   }
 });
 
 async function setupVaultFixture(): Promise<{
   dataRoot: string;
-  coreDb: CoreDb;
-  workspaceDb: WorkspaceDb;
   workspaceId: string;
   ownerUserId: string;
   localActor: Actor;
@@ -75,65 +56,11 @@ async function setupVaultFixture(): Promise<{
   unlockState: ReturnType<typeof createVaultUnlockState>;
   masterKey: Uint8Array;
 }> {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-contract-'));
-  tempRoots.push(dataRoot);
-
-  const coreDb = openCoreDb(dataRoot);
-  openDbs.push(coreDb.sqlite);
-  applyMigrations(coreDb);
-
-  const ownerUserId = allocateEntityId('usr');
-  const workspaceId = allocateEntityId('ws');
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO users (
-         id, display_name, email, email_verified, image, created_at, updated_at, kind, status
-       ) VALUES (?, 'Vault Owner', ?, 1, NULL, ?, ?, 'local', 'active')`
-    )
-    .run(ownerUserId, `${ownerUserId}@local.openkit.invalid`, nowMs, nowMs);
-
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_registry (
-         workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
-         delete_after, revision, created_at, updated_at
-       ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
-    )
-    .run(workspaceId, ownerUserId, nowIso, nowIso);
-
-  const wsPath = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-  mkdirSync(dirname(wsPath), { recursive: true });
-  const wsSqlite = new Database(wsPath);
-  openDbs.push(wsSqlite);
-  configureOwnedSqlite(wsSqlite);
-  applyNativeScopeMigrations(wsSqlite, 'workspace');
-  wsSqlite
-    .prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
-       VALUES (?, 1, 1, ?)`
-    )
-    .run(
-      workspaceId,
-      JSON.stringify({
-        id: workspaceId,
-        kind: 'workspace',
-        name: 'Vault Test Workspace',
-        ownerUserId,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      })
-    );
-  wsSqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-         workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
-       ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(workspaceId, ownerUserId, nowIso, nowIso, nowIso);
-  const workspaceDb = bindWorkspaceSqlite(wsSqlite, dataRoot, workspaceId);
+  const ownerUserId = FIXTURE_LOCAL_USER_ID;
+  const fixture = createStorageFixture([ownerUserId]);
+  fixtures.push(fixture);
+  const { dataRoot, workspaceId } = fixture;
+  ensureLocalUser({ dataRoot, sqlite: fixture.core } as CoreDb);
 
   const localActor: Actor = { kind: 'local', userId: ownerUserId };
   const context: AdmittedOperationContext = {
@@ -152,8 +79,6 @@ async function setupVaultFixture(): Promise<{
 
   return {
     dataRoot,
-    coreDb,
-    workspaceDb,
     workspaceId,
     ownerUserId,
     localActor,
