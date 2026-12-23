@@ -21,11 +21,12 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
+  type Answer,
+  askAround,
   closeAgents,
   connectAgent,
   type Issue,
   issueToken,
-  toldAfter,
 } from '../test-support/outside-agent.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -378,7 +379,7 @@ describe('an Action that a person has to approve', () => {
     expect(await birds.records()).toEqual([]);
   });
 
-  it('is found no more once the rules prohibit it, also in an answer that was on its way', async () => {
+  it('is found no more once the rules prohibit it, also by an agent that keeps asking', async () => {
     const { core, birds, agent, call } = await arrange(approval(team.member));
     const { workspaceId } = team;
     const { key, version, bindingRevision } = call({});
@@ -390,16 +391,17 @@ describe('an Action that a person has to approve', () => {
     const prohibit = await prepare(core, (rules) =>
       rules.map((rule) => ({ ...rule, effect: 'prohibit' }))
     );
-    const late = await toldAfter(
-      core,
-      agent,
-      [
-        ['openkit_read', search, birds.appId],
-        ['openkit_read', describe, birds.appId],
-      ],
+    const { before, after } = await askAround(
+      {
+        search: async () => (await agent.use('openkit_read', search)).texts.join(),
+        describe: async () => (await agent.use('openkit_read', describe)).texts.join(),
+      },
       prohibit
     );
-    expect(late).toEqual([]);
+    const told = (answers: Answer[]) =>
+      new Set(answers.flatMap(({ name, text }) => (text.includes(birds.appId) ? name : [])));
+    expect(told(before)).toEqual(new Set(['search', 'describe']));
+    expect(told(after)).toEqual(new Set());
   });
 
   it('belongs to one of two people who use the same request id at the same moment', async () => {

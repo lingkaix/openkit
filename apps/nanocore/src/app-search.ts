@@ -1,6 +1,10 @@
 import type { APP_SEARCH_OPERATION_DEFINITIONS, AppSearchResult } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
+import {
+  type AdmittedOperationContext,
+  type FamilyImplementations,
+  stillReadableWorkspaces,
+} from './operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 
 /** What a person looks for in one Workspace. */
@@ -26,21 +30,23 @@ export function createAppSearchOperation(
         const { code, message, status } = WORKSPACE_ACCESS_DENIED;
         throw new OperationError(code, message, status);
       }
-      const items: AppSearchResult[] = [];
+      const found: { workspaceId: string; items: AppSearchResult[] }[] = [];
       for (const workspaceId of context.scope.workspaceIds) {
         try {
-          const found = await Promise.all(
+          const results = await Promise.all(
             sources.map((search) => search({ workspaceId, query, context }))
           );
-          items.push(...found.flat());
+          found.push({ workspaceId, items: results.flat() });
         } catch (error) {
           context.signal?.throwIfAborted();
           // A damaged Workspace does not hide what the healthy ones hold (A-FLT-62).
           logRedactedErrorCause('workspace_search_failed', error);
         }
       }
-      await context.recheckAdmission?.();
-      return { items };
+      const readable = await stillReadableWorkspaces(context);
+      return {
+        items: found.flatMap(({ workspaceId, items }) => (readable.has(workspaceId) ? items : [])),
+      };
     },
   };
 }

@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
@@ -34,7 +33,6 @@ import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type {
   AdmittedOperationContext,
   AdmittedOperationScope,
-  AnswerDecision,
   ApprovalRequirement,
   OperationInvocationContext,
 } from './operation-contract.js';
@@ -56,7 +54,7 @@ import {
 } from './runtime/thread-access.js';
 import { getTurnMetadata, workspaceHistory } from './runtime/work-history.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
-import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
+import { CORE_CALLER, mayReadLess, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
 export type PublicEntry = Extract<OperationInvocationContext, { kind: 'public' }>;
@@ -119,13 +117,18 @@ export interface AdmittedOperation {
   readonly context:
     | AdmittedOperationContext
     | Extract<OperationInvocationContext, { kind: 'bootstrap' }>;
-  /** What admission decided about whose data this call reads. A bootstrap call reads none. */
-  readonly decision?: AnswerDecision;
 }
 
 /** One call whose authority facts can be loaded and checked, now and again later. */
 export interface OperationAdmission {
-  /** Loads the current authority facts, checks the call, and runs `use` with those facts in place. */
+  /**
+   * Loads the current authority facts, checks the call, and runs `use` with those facts in place.
+   *
+   * A read of one Workspace is checked once more after `use` collected its data, so nothing is told
+   * that was read after the access ended. An answer that was complete before that stays correct: its
+   * request and the change overlapped. A read of several Workspaces asks for the same check with
+   * `stillReadableWorkspaces`, and a long command with `recheckAdmission`.
+   */
   readonly run: <T>(use: (admitted: AdmittedOperation) => Promise<T> | T) => Promise<T>;
 }
 
@@ -341,12 +344,6 @@ export function workspaceAuthority(
     : { mode: 'none', ...selection };
 }
 
-/** Selects the facts that decide what one person may do in all of their Workspaces. */
-const authorityEverywhere = (
-  owner: OperationAdmissionOwner,
-  actor: Actor
-): WorkspaceMembershipQuerySelector => ({ ...workspaceAuthority(owner, actor), mode: 'all' });
-
 interface AdmissionTarget {
   readonly workspaceId?: string;
   readonly lineage?: OperationLineage;
@@ -470,27 +467,48 @@ export async function prepareOperation(
   const id = operationIdOf(definition);
   requireCredential(id, definition, entry);
   const target = await resolveWorkspace(owner, definition, input, entry);
-  const facts = () => selectAuthority(owner, id, definition, input, entry, target.workspaceId);
-  const decide = () => admit(owner, { id, definition, input, entry, target });
-  const selector = facts();
+  const selector = selectAuthority(owner, id, definition, input, entry, target.workspaceId);
+  const check = <T>(
+    use: (admitted: {
+      input: Record<string, unknown>;
+      context: AdmittedOperationContext;
+    }) => T | Promise<T>
+  ): Promise<T> =>
+    withWorkerWorkspaceMembership(owner, selector, async () => {
+      try {
+        await entry.recheckEntry?.();
+        const context = await admit(owner, { id, definition, input, entry, target });
+        await entry.recheckEntry?.();
+        return await use({ input, context });
+      } catch (error) {
+        // A person whose session ended meanwhile learns that, not that the access is missing.
+        if (entry.kind !== 'public') throw error;
+        throw classifyUnusableCredentialDenial(owner, entry.actor, error);
+      }
+    });
   return {
     run: (use) =>
-      withWorkerWorkspaceMembership(owner, selector, async () => {
-        try {
-          await entry.recheckEntry?.();
-          const context = await decide();
-          await entry.recheckEntry?.();
-          const { scope, caller } = context;
-          const isUnchanged = async () => {
-            const now = await decide();
-            return isDeepStrictEqual([now.scope, now.caller], [scope, caller]);
-          };
-          return await use({ input, context, decision: { facts, isUnchanged } });
-        } catch (error) {
-          // A person whose session ended meanwhile learns that, not that the access is missing.
-          if (entry.kind !== 'public') throw error;
-          throw classifyUnusableCredentialDenial(owner, entry.actor, error);
-        }
+      check(async ({ context: admitted }) => {
+        const recheckAdmission = () =>
+          check(({ context: { scope, caller, approvalRequirement } }) => {
+            // Storage read with the rights of then, so an answer can hold more than is open now.
+            if (!definition.mutating && mayReadLess(caller, admitted.caller))
+              throw new OperationError(
+                'access_changed',
+                'Your access changed while Core answered. Send the request again.',
+                409
+              );
+            Object.assign(context, { scope, approvalRequirement });
+          });
+        const context: AdmittedOperationContext = { ...admitted, recheckAdmission };
+        const answer = await use({ input, context });
+        if (!definition.mutating && context.scope.kind === 'workspace')
+          await recheckAdmission().catch(async (error: unknown) => {
+            // An answer that is a stream holds an open source.
+            if (answer instanceof Response) await answer.body?.cancel();
+            throw error;
+          });
+        return answer;
       }),
   };
 }
@@ -971,28 +989,19 @@ export async function mayAlsoCall(
   id: OperationId
 ): Promise<boolean> {
   const definition: OperationDefinition = OPERATION_DEFINITIONS[id];
-  const decide = async () => {
-    const caller = identify(owner, id, context);
-    const { lifecycleState } =
-      resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId] ?? {};
-    if (
-      !takesCredential(definition, caller.entry) ||
-      !isExposed(owner, definition) ||
-      !(await permitsCaller(owner, id, definition, {}, caller)) ||
-      (needsActiveWorkspace(id, definition) && lifecycleState !== 'active')
-    )
-      return false;
-    const permission = await permitWorkspace(owner, definition, caller.entry, workspaceId);
-    // Only a call of the person can ask the person for an approval.
-    return permission !== null && (context.kind === 'public' || !permission.approvalRequirement);
-  };
-  const answer = await decide();
-  if (context.kind === 'public')
-    context.observeDecision?.({
-      facts: () => workspaceAuthority(owner, context.actor, workspaceId),
-      isUnchanged: async () => (await decide()) === answer,
-    });
-  return answer;
+  const caller = identify(owner, id, context);
+  const { lifecycleState } =
+    resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId] ?? {};
+  if (
+    !takesCredential(definition, caller.entry) ||
+    !isExposed(owner, definition) ||
+    !(await permitsCaller(owner, id, definition, {}, caller)) ||
+    (needsActiveWorkspace(id, definition) && lifecycleState !== 'active')
+  )
+    return false;
+  const permission = await permitWorkspace(owner, definition, caller.entry, workspaceId);
+  // Only a call of the person can ask the person for an approval.
+  return permission !== null && (context.kind === 'public' || !permission.approvalRequirement);
 }
 
 /** Finds a Turn among the Workspaces that the caller may use for this operation. */
@@ -1165,8 +1174,9 @@ export async function callableOperations(
   candidates: readonly OperationId[]
 ): Promise<ReadonlySet<OperationId>> {
   const { actor } = entry;
-  const facts = () => authorityEverywhere(owner, actor);
-  const decide = async () => {
+  const everywhere = { ...workspaceAuthority(owner, actor), mode: 'all' as const };
+  return await withWorkerWorkspaceMembership(owner, everywhere, async () => {
+    await entry.recheckEntry?.();
     const workspaces = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces ?? {};
     const visible = authorizedWorkspaceSet(owner, actor, WORKSPACE_READ);
     const active = visible.filter((id) => workspaces[id]?.lifecycleState === 'active');
@@ -1232,37 +1242,5 @@ export async function callableOperations(
         callable.add(id);
     }
     return callable;
-  };
-  return await withWorkerWorkspaceMembership(owner, facts(), async () => {
-    await entry.recheckEntry?.();
-    const callable = await decide();
-    entry.observeDecision?.({
-      facts,
-      isUnchanged: async () => isDeepStrictEqual(await decide(), callable),
-    });
-    return callable;
   });
-}
-
-/**
- * Tells whether every decision that an answer rests on would be the same now.
- *
- * It is the last step of an entry before its reply leaves. All decisions use the same facts, so they
- * are about one moment. What cannot be decided again counts as changed.
- */
-export async function stillDecided(
-  owner: OperationAdmissionOwner,
-  entry: PublicEntry,
-  decisions: readonly AnswerDecision[]
-): Promise<boolean> {
-  const [first, ...others] = decisions.map(({ facts }) => facts());
-  if (!first) return true;
-  const facts = others.every((other) => isDeepStrictEqual(other, first))
-    ? first
-    : authorityEverywhere(owner, entry.actor);
-  return await withWorkerWorkspaceMembership(owner, facts, async () => {
-    await entry.recheckEntry?.();
-    const unchanged = await Promise.all(decisions.map(({ isUnchanged }) => isUnchanged()));
-    return unchanged.every(Boolean);
-  }).catch(() => false);
 }

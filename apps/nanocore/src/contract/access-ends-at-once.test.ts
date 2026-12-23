@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
@@ -12,6 +13,13 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import {
+  type Answer,
+  askAround,
+  closeAgents,
+  connectAgent,
+  issueToken,
+} from '../test-support/outside-agent.js';
 import {
   type ContentRead,
   importFile,
@@ -29,7 +37,10 @@ beforeAll(async () => {
   await core.stop();
 });
 
-afterAll(disposeCores);
+afterAll(async () => {
+  await closeAgents();
+  await disposeCores();
+});
 
 /** Starts one case on its own copy of the same deployment. */
 async function openDeployment(): Promise<Core> {
@@ -274,5 +285,164 @@ describe('access ends with the fact that granted it', () => {
       for (const caller of callers) await expectNoAccess(core, caller, [401, 403], knowledge);
       await expectAccess(core, owner.session, knowledge);
     }
+  });
+});
+
+describe('access that ends while requests are on their way', () => {
+  const NEW_NAME = 'Renamed afterwards';
+  /** What a person asks who may read the Workspace, and what an answer then holds. */
+  const DATA = ['workspace.read', 'workspace.list', 'app.search', 'guide'];
+  const DISCOVERY = ['search', 'describe'];
+
+  type Ending = (core: Core, tokenId: string) => Promise<unknown>;
+  const leaves: Ending = (core) => removeMember(core, team.workspaceId, team.owner, team.member);
+  const isDisabled: Ending = async (core) =>
+    ok(
+      await core.call(
+        'user.disable',
+        { targetUserId: team.member.userId },
+        team.administrator.session
+      )
+    );
+  const losesTheToken: Ending = async (core, id) =>
+    ok(await core.call('credential.revoke', { kind: 'access-token', id }, team.member.session));
+  const losesAdministration: Ending = async (core) =>
+    ok(
+      await core.call(
+        'credential.revoke',
+        { kind: 'access-token', id: team.setup.record.tokenId },
+        team.administrator.session
+      )
+    );
+  const archives: Ending = async (core) =>
+    ok(await core.call('workspace.archive', { workspaceId: team.workspaceId }, team.owner.session));
+
+  it.each([
+    { event: 'a member is removed', end: leaves, ended: [...DATA, ...DISCOVERY] },
+    { event: 'a User is disabled', end: isDisabled, ended: [...DATA, ...DISCOVERY] },
+    { event: 'a Token is revoked', end: losesTheToken, ended: [...DATA, ...DISCOVERY] },
+    { event: 'a Workspace is archived', end: archives, ended: DISCOVERY },
+    {
+      event: 'an administrator is none any more',
+      end: losesAdministration,
+      ended: DATA.slice(0, 3),
+    },
+  ])('counts for every request that is sent after it: $event', async ({ end, ended }) => {
+    // A-POL-23, A-IDN-24, A-IDN-28, A-STO-14
+    const core = await openDeployment();
+    const { administrator, member, owner, workspaceId } = team;
+    const { id: threadId } = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Log', visibility: 'workspace' },
+        owner.session
+      )
+    );
+    const isAdministrator = end === losesAdministration;
+    const { token, tokenId } = await issueToken(core, administrator, member, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const caller = isAdministrator ? administrator.session : { authorization: `Bearer ${token}` };
+    const over = async (operation: string, input: object) =>
+      (await core.call(operation, { ...input }, caller)).raw;
+    const agent = await connectAgent(core, token);
+    const tell = (tool: string, input: Record<string, unknown> = {}) =>
+      agent.use(tool, input).then(({ texts }) => texts.join(), String);
+
+    let messages = 0;
+    const questions: Record<string, () => Promise<string>> = {
+      'workspace.read': () => over('workspace.read', { workspaceId }),
+      'workspace.list': () => over('workspace.list', {}),
+      'app.search': () => over('app.search', { query: 'shared' }),
+      append: async () => {
+        const text = `Message ${++messages}.`;
+        const input = { workspaceId, threadId, text };
+        const { status } = await core.call('thread.message-append', input, caller, randomUUID());
+        return status < 300 ? `accepted ${text}` : `refused ${text}`;
+      },
+      ...(isAdministrator
+        ? {}
+        : {
+            guide: () => tell('openkit_guide'),
+            search: () => tell('openkit_search', { query: 'goal.create' }),
+            describe: () => tell('openkit_describe', { operation: 'goal.create' }),
+          }),
+    };
+    const { before, overlapping, after } = await askAround(
+      questions,
+      () => end(core, tokenId),
+      async () => {
+        if (end !== archives)
+          ok(await core.call('workspace.update', { workspaceId, name: NEW_NAME }, owner.session));
+      }
+    );
+
+    const words = (name: string) => (DISCOVERY.includes(name) ? '"id":"goal.create"' : '"Shared"');
+    const told = (answers: Answer[]) =>
+      new Set(answers.flatMap(({ name, text }) => (text.includes(words(name)) ? name : [])));
+    expect([...told(before)]).toEqual(expect.arrayContaining(ended));
+    expect([...told(after)].filter((name) => ended.includes(name))).toEqual([]);
+    // Nothing that was written after the end is told, also not by an answer that was on its way.
+    expect([...overlapping, ...after].filter(({ text }) => text.includes(NEW_NAME))).toEqual([]);
+
+    const written = (answers: Answer[], outcome: string) =>
+      answers.flatMap(({ name, text }) =>
+        name === 'append' && text.startsWith(outcome) ? text.slice(outcome.length + 1) : []
+      );
+    expect(written(before, 'accepted').length).toBeGreaterThan(0);
+    expect(written(after, 'refused').length).toBeGreaterThan(0);
+    expect(written(after, 'accepted')).toEqual([]);
+    const { items } = ok(
+      await core.call('thread.items', { workspaceId, threadId, limit: 100_000 }, owner.session)
+    );
+    expect(items.map(({ text }: { text: string }) => text).sort()).toEqual(
+      [...before, ...overlapping].flatMap((answer) => written([answer], 'accepted')).sort()
+    );
+  });
+
+  it('cuts a Knowledge export that is still being sent', async () => {
+    // A-IDN-28
+    const core = await openDeployment();
+    const { administrator, member, owner, workspaceId } = team;
+    // Far more than what the connection keeps on its way by itself.
+    for (let index = 0; index < 16; index += 1)
+      ok(
+        await core.call(
+          'knowledge.source.register',
+          {
+            workspaceId,
+            kind: 'document',
+            title: `Interview ${index}`,
+            content: `${index} `.repeat(500_000),
+          },
+          owner.session
+        )
+      );
+    const { token, tokenId } = await issueToken(core, administrator, member, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const open = async () => {
+      const path = `/api/app/operations/knowledge.package.export?workspaceId=${workspaceId}`;
+      const response = await fetch(`${core.baseUrl}${path}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(response.status).toBe(200);
+      return response.body!.getReader();
+    };
+    const rest = async (reader: Awaited<ReturnType<typeof open>>) => {
+      for (;;) {
+        const { done } = await reader.read();
+        if (done) return 'whole';
+      }
+    };
+    expect(await rest(await open())).toBe('whole');
+
+    const reader = await open();
+    await reader.read();
+    await losesTheToken(core, tokenId);
+    await expect(rest(reader)).rejects.toThrow();
   });
 });

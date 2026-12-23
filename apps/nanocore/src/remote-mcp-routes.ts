@@ -11,8 +11,7 @@ import { asOperationError } from './api-errors.js';
 import type { Actor } from './auth/identity.js';
 import type { CoreApp, CoreServices } from './composition/core-module.js';
 import { serveStatelessMcp } from './mcp-stateless-http.js';
-import { stillDecided } from './operation-admission.js';
-import type { AnswerDecision, OperationInvocationContext } from './operation-contract.js';
+import type { OperationInvocationContext } from './operation-contract.js';
 import {
   OperationError,
   projectOperationError,
@@ -45,9 +44,6 @@ import { createWorkContext, usableSkill } from './remote-mcp-work-context.js';
 
 /** How many Workspaces one search for Skills reads at the same time. */
 const CATALOGS_AT_ONCE = 4;
-
-/** How often Core answers one call when the access of its person changes again and again meanwhile. */
-const ANSWERS = 3;
 
 const asText = (value: unknown) => ({ type: 'text' as const, text: JSON.stringify(value) });
 
@@ -102,9 +98,12 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
     const entry = entryOf(actor, c.req.raw.signal);
     server.setRequestHandler('tools/list', async () => {
       calls += 1;
-      // Written first, so that nothing waits between what the person may call and the reply.
+      const isCallable = await callableNow(entry).catch(async (error: unknown) => {
+        await record({ outcome: 'failed', errorCode: refusalOf(error).code });
+        throw error;
+      });
       await record({ outcome: 'succeeded' });
-      return { tools: toolsFor(await callableNow(entry)) };
+      return { tools: toolsFor(isCallable) };
     });
     server.setRequestHandler('tools/call', async ({ params }) => {
       calls += 1;
@@ -131,8 +130,7 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       // It runs with the authority facts of the call, so a switch that turns off counts at once.
       recheckEntry: () => requireExposure(PolicyInterception.isExposureAvailable(exposure())),
     }) as const satisfies OperationInvocationContext;
-  type ModelEntry = ReturnType<typeof entryOf> &
-    Pick<OperationInvocationContext, 'observeDecision'>;
+  type ModelEntry = ReturnType<typeof entryOf>;
   type ToolCall = { name: string; arguments?: Record<string, unknown> | undefined };
 
   const acceptsChange = ({ definition }: OfferedOperation) =>
@@ -144,58 +142,31 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
     return (operation) => ids.has(operation.id) && acceptsChange(operation);
   };
 
-  /**
-   * Runs one Tool call and records it. A refusal is a Tool result, so that the agent can read it.
-   *
-   * The record makes the reply wait. The last step therefore asks admission once about everything that
-   * the answer rests on, and an answer that would be another one now is not given: Core answers again.
-   * A change observes no decision, so it runs once and its outcome is told as it is.
-   */
+  /** Runs one Tool call and records it. A refusal is a Tool result, so that the agent can read it. */
   async function answerCall(
     call: ToolCall,
-    caller: ModelEntry,
+    entry: ModelEntry,
     record: (facts: RemoteMcpRequestRecord) => Promise<void>
   ): Promise<CallToolResult> {
-    /** Records how the call ended. A lost record goes to the operator and never changes that end. */
-    const isRecorded = (facts: RemoteMcpRequestRecord) =>
-      record(facts).then(
-        () => true,
-        (lost: unknown) => {
-          logRedactedErrorCause('remote_mcp_audit_lost', lost);
-          return false;
-        }
-      );
-    for (let turn = 0; turn < ANSWERS; turn += 1) {
-      const decisions: AnswerDecision[] = [];
-      const entry = {
-        ...caller,
-        observeDecision: (decision: AnswerDecision) => void decisions.push(decision),
-      };
-      const { target, content, refusal } = await answer(call, entry, caller);
-      const hasRecord = await isRecorded(
-        refusal
-          ? { ...target, outcome: outcomeOf(refusal), errorCode: refusal.code }
-          : { ...target, outcome: 'succeeded' }
-      );
-      if (!(await stillDecided(admission, caller, decisions))) continue;
-      if (refusal) return { isError: true, content: [asText(refusal)] };
-      return { content: hasRecord ? content : [...content, asText(RECORD_UNKNOWN)] };
-    }
-    const errorCode = 'access_changing';
-    await isRecorded({ outcome: 'failed', errorCode });
-    const message = 'Your access changed while Core answered. Send the call again.';
-    return {
-      isError: true,
-      content: [asText(refusalOf(new OperationError(errorCode, message, 503)))],
-    };
+    const { target, content, refusal } = await answer(call, entry);
+    // A lost record goes to the operator. It never changes how the call ended.
+    const hasRecord = await record(
+      refusal
+        ? { ...target, outcome: outcomeOf(refusal), errorCode: refusal.code }
+        : { ...target, outcome: 'succeeded' }
+    ).then(
+      () => true,
+      (lost: unknown) => {
+        logRedactedErrorCause('remote_mcp_audit_lost', lost);
+        return false;
+      }
+    );
+    if (refusal) return { isError: true, content: [asText(refusal)] };
+    return { content: hasRecord ? content : [...content, asText(RECORD_UNKNOWN)] };
   }
 
-  /** Runs one Tool call. A read reports to `entry` what it rests on, and a change does not. */
-  async function answer(
-    { name, arguments: args = {} }: ToolCall,
-    entry: ModelEntry,
-    changing: ModelEntry
-  ) {
+  /** Runs one Tool call. */
+  async function answer({ name, arguments: args = {} }: ToolCall, entry: ModelEntry) {
     /** Only an id of the catalog and a UUID go to the Audit, never what the agent wrote. */
     const target: { operationId?: string; requestId?: string } = {};
 
@@ -216,7 +187,7 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
         );
       const bound = requestId ? bindRequestId(id, definition, input, requestId) : input;
       return await invoke(id, bound as OperationInput<typeof id>, {
-        ...(definition.mutating ? changing : entry),
+        ...entry,
         ...(requestId ? { publicRequestId: requestId } : {}),
       });
     };

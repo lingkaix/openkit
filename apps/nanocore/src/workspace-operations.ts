@@ -56,7 +56,11 @@ import { loadNotebookForHead, readHeadOffMain } from './knowledge/workspace-know
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import { registerAppApiRoute } from './openapi.js';
 import { prepareOperation } from './operation-admission.js';
-import { type AdmittedOperationContext, publicOperationActor } from './operation-contract.js';
+import {
+  type AdmittedOperationContext,
+  publicOperationActor,
+  stillReadableWorkspaces,
+} from './operation-contract.js';
 import {
   OperationError,
   projectOperationError,
@@ -577,13 +581,10 @@ export function createWorkspaceOperations(
           }
         }
         // Recheck current membership after the final await so a removed Workspace is never disclosed (A-IDN-24, A-IDN-28).
-        await context.recheckAdmission?.();
-        const finalAuthorized = new Set(
-          context.scope.kind === 'authorized-workspace-set' ? context.scope.workspaceIds : []
-        );
+        const readable = await stillReadableWorkspaces(context);
         return ListAuthorizedWorkspacesResponseSchema.parse({
           items: loaded
-            .filter((entry) => finalAuthorized.has(entry.workspaceId))
+            .filter((entry) => readable.has(entry.workspaceId))
             .map((entry) => {
               const { lifecycleState: _ls, ...relation } = readWorkspaceRelationFromSnapshot(
                 actor,

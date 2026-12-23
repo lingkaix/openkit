@@ -3,7 +3,7 @@ import {
   type RECOVERY_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import { RetryInterruptedWorkerCheckpointResponseSchema } from '@openkit/protocol/retained';
-import type { FamilyImplementations } from '../operation-contract.js';
+import { type FamilyImplementations, stillReadableWorkspaces } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
   listWorkspaceWorkerRecoveryOffMain,
@@ -78,7 +78,10 @@ export function createRecoveryOperationImplementations(deps: { readonly dataRoot
           });
         }
       }
-      return ListInterruptedWorkerStatesResponseSchema.parse({ items });
+      const readable = await stillReadableWorkspaces(context);
+      return ListInterruptedWorkerStatesResponseSchema.parse({
+        items: items.filter(({ workspaceId }) => readable.has(workspaceId)),
+      });
     },
 
     'recovery.checkpoint-retry': async (input, context) => {

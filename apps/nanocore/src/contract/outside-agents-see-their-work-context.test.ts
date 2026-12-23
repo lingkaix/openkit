@@ -24,7 +24,6 @@ import {
   connectAgent,
   issueToken,
   type OutsideAgent,
-  toldAfter,
 } from '../test-support/outside-agent.js';
 import { page } from '../test-support/workspace-content.js';
 import { importSkill, skillOperator } from '../test-support/workspace-skills.js';
@@ -285,28 +284,6 @@ describe('the guide of an outside agent', () => {
     expect(damaged!.workspace.name).toBe('Pier');
     expect(damaged).not.toHaveProperty('knowledge');
     await own.stop();
-  });
-
-  it('tells nothing after its person left, also in an answer that was on its way', async () => {
-    const { administrator, member } = team;
-    const operation = '"id":"goal.create"';
-    for (const secret of ['Secret Dock', 'Secret Quay']) {
-      const workspaceId = await openWorkspace(core, secret);
-      const read = { operation: 'workspace.read', input: { workspaceId } };
-      const late = await toldAfter(
-        core,
-        await agentOf(core, member, [workspaceId]),
-        [
-          ['openkit_guide', {}, secret],
-          ['openkit_read', read, secret],
-          ['workspace_list', {}, secret],
-          ['openkit_search', { query: 'goal.create' }, operation],
-          ['openkit_describe', { operation: 'goal.create' }, operation],
-        ],
-        () => removeMember(core, workspaceId, administrator, member)
-      );
-      expect(late).toEqual([]);
-    }
   });
 
   it('stays short, whatever people wrote, and tells what it cut', async () => {

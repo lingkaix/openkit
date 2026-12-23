@@ -6,14 +6,8 @@ import {
   type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { withMainLoopOperation } from './main-loop-observer.js';
-import {
-  type AdmittedOperation,
-  type OperationAdmissionOwner,
-  prepareOperation,
-} from './operation-admission.js';
+import { type OperationAdmissionOwner, prepareOperation } from './operation-admission.js';
 import type {
-  AdmittedOperationContext,
-  AdmittedOperationScope,
   InternalOperationDefinition,
   OperationImplementations,
   OperationInvocationContext,
@@ -42,9 +36,7 @@ export function unavailableOperations(
 /**
  * Builds the invoker over the composed operations.
  *
- * A call is admitted against current authority facts and runs with those facts in place. A read of
- * one Workspace is admitted again after its data is collected, so access that ended meanwhile
- * discloses nothing. An entry that observes decisions does that itself, as its last step.
+ * Each call is admitted against current authority facts and runs with those facts in place.
  */
 export function createOperationEngine<const T extends Partial<OperationImplementations>>(
   implementations: T,
@@ -66,7 +58,7 @@ export function createOperationEngine<const T extends Partial<OperationImplement
       throw new OperationError('unsupported_operation', 'Unknown operation.', 400);
     return await withMainLoopOperation(id, async () => {
       const admission = await prepareOperation(owner, definition, value, entry);
-      return await admission.run(async ({ input, context: admitted, decision }) => {
+      return await admission.run(async ({ input, context }) => {
         // Only a caller who may use the operation learns that this server does not run it.
         if (!Object.hasOwn(implementations, id))
           throw new OperationError(
@@ -75,29 +67,13 @@ export function createOperationEngine<const T extends Partial<OperationImplement
             503
           );
         const implementation = implementations[id] as OperationImplementations[K];
-        const context: { scope?: AdmittedOperationScope } & AdmittedOperation['context'] = {
-          ...admitted,
-        };
-        const recheckAdmission = (): Promise<void> =>
-          admission.run((current) => {
-            if ('scope' in current.context) {
-              const { scope, approvalRequirement } = current.context as AdmittedOperationContext;
-              Object.assign(context, { scope, approvalRequirement });
-            }
-          });
-        if (admitted.kind !== 'bootstrap') Object.assign(context, { recheckAdmission });
-        const observe = definition.mutating ? undefined : entry.observeDecision;
-        if (decision) observe?.(decision);
-        const readsWorkspace = !definition.mutating && context.scope?.kind === 'workspace';
         const execute = async () =>
-          (await runDefined(definition, async () => {
-            const output = await implementation(
+          (await runDefined(definition, () =>
+            implementation(
               input as OperationInput<K>,
               context as Parameters<OperationImplementations[K]>[1]
-            );
-            if (readsWorkspace && !observe) await recheckAdmission();
-            return output;
-          })) as OperationOutput<K>;
+            )
+          )) as OperationOutput<K>;
         return definition.mutating && options?.trackMutating
           ? await options.trackMutating(id, execute)
           : await execute();

@@ -61,6 +61,18 @@ export function parseStorageCaller(value: unknown): StorageCaller {
   throw new StorageOperationRefusalError('invalid_request', { check: 'caller', stage: 'validate' });
 }
 
+/** Whether a caller may read less now than what an earlier read on the same authority could reach. */
+export function mayReadLess(now: StorageCaller, before: StorageCaller): boolean {
+  if (now.kind === 'core' || before.kind === 'core') return now.kind !== before.kind;
+  const isNew = (closed: 'threadIds' | 'workspaceIds') =>
+    now.closed?.[closed].some((id) => !before.closed?.[closed].includes(id)) ?? false;
+  return (
+    (before.isDeploymentAdministrator && !now.isDeploymentAdministrator) ||
+    isNew('threadIds') ||
+    isNew('workspaceIds')
+  );
+}
+
 function parseClosedThreads(value: ClosedThreads): ClosedThreads {
   const { threadIds, restrictedThreadIds, workspaceIds } = value;
   const ids = (list: unknown) =>

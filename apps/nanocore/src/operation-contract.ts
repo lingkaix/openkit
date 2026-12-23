@@ -7,18 +7,9 @@ import type {
 import type { ActorRef, AuditEvent } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
-import type { WorkspaceMembershipQuerySelector } from './auth/workspace-membership-worker-read.js';
 import { OperationError } from './operation-error.js';
 import type { SchedulerExecutionLineage } from './scheduler-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
-
-/** Something that admission decided and that an answer rests on. */
-export interface AnswerDecision {
-  /** Selects the authority facts of now that decide it. */
-  readonly facts: () => WorkspaceMembershipQuerySelector;
-  /** Decides it again with the facts that are loaded around it, and tells whether nothing changed. */
-  readonly isUnchanged: () => Promise<boolean>;
-}
 
 /** Request-local facts supplied only by trusted entry assembly. */
 export interface OperationRequestFacts {
@@ -39,11 +30,6 @@ export interface OperationRequestFacts {
    */
   readonly ingress?: 'remote-mcp';
   readonly observeSuccessStatus?: (status: 200 | 201 | 202 | 204) => void;
-  /**
-   * Gets each decision that a read rests on. An entry that waits before its reply leaves sets it, and
-   * then asks `stillDecided` as its last step. No other check decides what the reply may tell.
-   */
-  readonly observeDecision?: (decision: AnswerDecision) => void;
 }
 /** Trusted entry context, constructed by authentication or Worker supply assembly. */
 export type OperationInvocationContext = OperationRequestFacts &
@@ -122,6 +108,17 @@ export type FamilyImplementations<T> = Pick<
   OperationImplementations,
   Extract<keyof T, JsonOperationId>
 >;
+/**
+ * Ends a read of several Workspaces. It asks admission once more and tells which of them the caller
+ * may still read. What was found in another one is not told.
+ */
+export async function stillReadableWorkspaces(
+  context: AdmittedOperationContext
+): Promise<ReadonlySet<string>> {
+  await context.recheckAdmission?.();
+  const { scope } = context;
+  return new Set(scope.kind === 'authorized-workspace-set' ? scope.workspaceIds : []);
+}
 /** The running work that makes this call, or null when a person or an integration makes it. */
 export function callingWork(
   context: AdmittedOperationContext

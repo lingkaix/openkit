@@ -63,47 +63,59 @@ export async function connectAgent(core: Core, token: string, mode: 'auto' | 'le
   };
 }
 
-/** A read of an agent, and the words by which its answer tells what a change takes away. */
-export type Telling = readonly [tool: string, input: Issue, words: string];
+/** What Core answered to the question of this name. */
+export interface Answer {
+  readonly name: string;
+  readonly text: string;
+}
 
 /**
- * Asks without a pause while `change` takes something away, so that many answers are on their way
- * then, and returns the reads that Core still answered with it afterwards.
+ * Asks all questions again and again without a pause while `change` ends a right and `then` goes on
+ * with the work, so that many requests overlap both. It sorts the answers by the change: Core had
+ * answered before it began, the request was sent after Core answered the change, or neither.
  */
-export async function toldAfter(
-  core: Core,
-  agent: OutsideAgent,
-  reads: readonly Telling[],
-  change: () => Promise<unknown>
-): Promise<string[]> {
-  const silent = new Map<string, string>();
-  const told = new Set<string>();
-  const late: string[] = [];
-  let isChanged = false;
-  const askOn = async ([tool, input, words]: Telling) => {
+export async function askAround(
+  questions: Readonly<Record<string, () => Promise<string>>>,
+  change: () => Promise<unknown>,
+  then?: () => Promise<unknown>
+): Promise<{ before: Answer[]; overlapping: Answer[]; after: Answer[] }> {
+  const answers = { before: [] as Answer[], overlapping: [] as Answer[], after: [] as Answer[] };
+  let moment: keyof typeof answers = 'before';
+  let isOver = false;
+  const askOn = async (name: string, ask: () => Promise<string>) => {
     for (;;) {
-      const { texts } = await agent.use(tool, input);
-      const read = `${tool} ${JSON.stringify(input)}`;
-      if (!texts.join().includes(words)) return void silent.set(read, texts.join());
-      told.add(read);
-      if (isChanged) return void late.push(read);
+      const sent = moment;
+      const isLast = isOver;
+      const text = await ask();
+      const isBefore = sent === 'before' && moment === 'before';
+      answers[sent === 'after' ? 'after' : isBefore ? 'before' : 'overlapping'].push({
+        name,
+        text,
+      });
+      if (isLast) return;
     }
   };
   const asking = Promise.all(
-    reads.flatMap((read) => Array.from({ length: 12 }, () => askOn(read)))
+    Object.entries(questions).flatMap(([name, ask]) =>
+      Array.from({ length: 6 }, () => askOn(name, ask))
+    )
   );
+  const missing = () =>
+    Object.keys(questions).filter((name) => !answers.before.some((given) => given.name === name));
   const deadline = performance.now() + 30_000;
-  while (told.size < reads.length && performance.now() < deadline)
+  while (missing().length > 0 && performance.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 5));
-  const before = told.size;
-  await change();
-  // What Core sent before the change ended is here once Core answered another request.
-  await core.send('/api/health', { method: 'GET' });
-  isChanged = true;
-  await asking;
-  if (before < reads.length)
-    throw new Error(`Not every read told its words before the change: ${[...silent].join('\n')}`);
-  return late;
+  try {
+    if (missing().length > 0) throw new Error(`No answer to ${missing().join(', ')}`);
+    moment = 'overlapping';
+    await change();
+    moment = 'after';
+    await then?.();
+  } finally {
+    isOver = true;
+    await asking;
+  }
+  return answers;
 }
 
 /** The value of one text of an answer, or the text itself. */

@@ -11,7 +11,7 @@ import {
   type UserStorageCaller,
 } from './lib/automation-store.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
-import type { OperationImplementations } from './operation-contract.js';
+import { type OperationImplementations, stillReadableWorkspaces } from './operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { getThread, workspaceHistory } from './runtime/work-history.js';
 import type { CoreDb } from './storage/db.js';
@@ -55,9 +55,9 @@ export function createAutomationOperationImplementations(
       try {
         await requireWorkspaceRecords(workspaceIds);
         const caller = resolveCaller(context);
-        return {
-          items: await store.listAuthorizedAutomations(workspaceIds, caller),
-        };
+        const found = await store.listAuthorizedAutomations(workspaceIds, caller);
+        const readable = await stillReadableWorkspaces(context);
+        return { items: found.filter(({ workspaceId }) => readable.has(workspaceId)) };
       } catch (error) {
         if (error instanceof AutomationScheduleUnavailableError)
           throw new OperationError('unavailable', error.message, 503, { cause: error });
