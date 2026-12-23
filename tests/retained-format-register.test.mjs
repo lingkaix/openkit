@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 const root = new URL('..', import.meta.url);
@@ -13,23 +12,127 @@ const families = Object.values(register)
   .filter((value) => Array.isArray(value) && typeof value[0] === 'object')
   .flat();
 
-/** Applies every migration of one database and lists the tables and `table.column` names that it then has. */
+/** The first identifier of `text`, and what follows it. */
+function identifier(text) {
+  const source = text.trimStart();
+  const match = source.match(/^(?:`([^`]+)`|"([^"]+)"|\[([^\]]+)\]|([A-Za-z_]\w*))/u);
+  if (!match) return null;
+  return {
+    name: match[1] ?? match[2] ?? match[3] ?? match[4],
+    rest: source.slice(match[0].length),
+  };
+}
+
+/** SQL statements, with comments removed and each statement ended by `;` outside quotes and parentheses. */
+function statementsOf(sql) {
+  const stripped = sql.replace(/\/\*[\s\S]*?\*\//gu, ' ').replace(/--[^\n]*/gu, ' ');
+  const parts = [];
+  let current = '';
+  let depth = 0;
+  let quote = null;
+  for (const char of stripped) {
+    if (quote) {
+      if (char === quote) quote = null;
+      current += char;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    if (char === ';' && depth === 0) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (current.trim()) parts.push(current);
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+/** Ordinary column names in a CREATE TABLE body. A generated column is not one of them. */
+function columnsOf(body) {
+  const columns = [];
+  let depth = 0;
+  let quote = null;
+  let part = '';
+  const push = (text) => {
+    const id = identifier(text);
+    if (!id) return;
+    const kind = id.name.toUpperCase();
+    if (['CONSTRAINT', 'PRIMARY', 'UNIQUE', 'CHECK', 'FOREIGN'].includes(kind)) return;
+    if (/\bGENERATED\b/iu.test(text)) return;
+    columns.push(id.name);
+  };
+  for (const char of body) {
+    if (quote) {
+      if (char === quote) quote = null;
+      part += char;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      part += char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    if (char === ',' && depth === 0) {
+      push(part);
+      part = '';
+      continue;
+    }
+    part += char;
+  }
+  push(part);
+  return columns;
+}
+
+/**
+ * Lists the tables and `table.column` names that the migrations of one database leave behind.
+ * Reads CREATE TABLE, ALTER TABLE ADD COLUMN, RENAME TO and DROP TABLE from the migration text.
+ */
 function tablesOf(directory) {
   const folder = new URL(`${directory}/`, migrations);
-  const database = new DatabaseSync(':memory:');
+  const tables = new Map();
   for (const name of readdirSync(folder)
     .filter((entry) => entry.endsWith('.sql'))
-    .sort())
-    database.exec(readFileSync(new URL(name, folder), 'utf8'));
-  const rows = database
-    .prepare(
-      `SELECT t.name AS name, c.name AS "column" FROM sqlite_master AS t, pragma_table_info(t.name) AS c
-       WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%'`
-    )
-    .all();
-  database.close();
-  assert.ok(rows.length > 0, `${directory} has no tables`);
-  return new Set(rows.flatMap(({ name, column }) => [name, `${name}.${column}`]));
+    .sort()) {
+    for (const statement of statementsOf(readFileSync(new URL(name, folder), 'utf8'))) {
+      const create = statement.match(
+        /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\S+)\s*\(([\s\S]*)\)\s*$/iu
+      );
+      if (create) {
+        tables.set(identifier(create[1]).name, columnsOf(create[2]));
+        continue;
+      }
+      const added = statement.match(/^ALTER\s+TABLE\s+(\S+)\s+ADD\s+(?:COLUMN\s+)?(\S+)/iu);
+      if (added) {
+        tables.get(identifier(added[1]).name).push(identifier(added[2]).name);
+        continue;
+      }
+      const renamed = statement.match(/^ALTER\s+TABLE\s+(\S+)\s+RENAME\s+TO\s+(\S+)/iu);
+      if (renamed) {
+        const from = identifier(renamed[1]).name;
+        tables.set(identifier(renamed[2]).name, tables.get(from));
+        tables.delete(from);
+        continue;
+      }
+      const dropped = statement.match(/^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\S+)/iu);
+      if (dropped) tables.delete(identifier(dropped[1]).name);
+    }
+  }
+  const names = new Set();
+  for (const [table, columns] of tables) {
+    names.add(table);
+    for (const column of columns) names.add(`${table}.${column}`);
+  }
+  assert.ok(names.size > 0, `${directory} has no tables`);
+  return names;
 }
 
 const databases = {

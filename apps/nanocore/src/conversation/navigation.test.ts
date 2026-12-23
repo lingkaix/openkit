@@ -217,9 +217,7 @@ it('shows a Thread as needing the person who can decide, and only that person', 
     const { dataRoot, workspaceId } = fixture;
     const threadId = await openThread();
     const turnId = await addTurn(threadId, 'builder');
-    const { revision } = fixture.workspace
-      .prepare('SELECT revision FROM control_turns WHERE id = ?')
-      .get(turnId) as { revision: number };
+    // Birth writes revision 1 and the start writes the next one. Nothing writes the Turn again before the ask.
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
     await createGate(dataRoot, target, {
       requestId: allocateEntityId('ar'),
@@ -231,7 +229,7 @@ it('shows a Thread as needing the person who can decide, and only that person', 
       requesterKind: 'worker',
       responsibleUserId: OWNER,
       expectedGeneration: 1,
-      expectedTurnRevision: revision,
+      expectedTurnRevision: 2,
       policyVersionId: 'pol_v1',
       approval: { kind: 'permission', title: 'Publish?', description: 'Publish the page.' },
       blocking: true,

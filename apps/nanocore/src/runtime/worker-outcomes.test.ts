@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { recordedTurnRevision } from '../storage/recorded-turn-revision.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
@@ -114,12 +115,7 @@ async function decidedRequest(title: string): Promise<GateRecord> {
   return deny(await ask(title));
 }
 
-const revisionOf = (turnId: string) =>
-  (
-    fixture.workspace.prepare('SELECT revision FROM control_turns WHERE id = ?').get(turnId) as {
-      revision: number;
-    }
-  ).revision;
+const revisionOf = (turnId: string) => recordedTurnRevision(fixture.workspace, turnId);
 
 /** A Worker asks on behalf of a person, and its Turn ends. */
 async function ask(
