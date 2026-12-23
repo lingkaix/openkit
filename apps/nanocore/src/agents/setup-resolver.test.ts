@@ -8,9 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ProviderRegistry } from '../providers/registry.js';
 import type { AuthoredAgentConfig } from './manifest.js';
-import { supplyPort } from './setup-resolver.js';
-
-const { resolveAgentSetup } = supplyPort;
+import { resolveAgentSetup } from './setup-resolver.js';
 
 function agentConfig(overrides: Partial<AuthoredAgentConfig> = {}): AuthoredAgentConfig {
   return {

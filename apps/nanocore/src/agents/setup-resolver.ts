@@ -466,6 +466,3 @@ function rejectUnsupportedRequiredFeatures(
     }
   }
 }
-
-/** P13: the existing resolver pins and validates the declared setup. */
-export const supplyPort = Object.freeze({ resolveAgentSetup });
