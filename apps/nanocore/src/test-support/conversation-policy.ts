@@ -90,6 +90,45 @@ export function arrangeToolRestriction(
   ]);
 }
 
+/** A rule about the Actions of one Workspace for the calls of one person. */
+export interface ActionRule {
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly right: 'action.discover' | 'action.execute';
+  readonly effect: 'prohibit' | 'require_approval';
+}
+
+/** Sets the rules about Actions. The administrator writes each of them at `authoredAt`. */
+export function arrangeActionRules(
+  dataRoot: string,
+  administratorId: string,
+  rules: readonly ActionRule[],
+  authoredAt?: string
+): Promise<void> {
+  return arrangePolicy(
+    dataRoot,
+    administratorId,
+    rules.map(({ workspaceId, userId, right, effect }, index) => {
+      const place = {
+        owner: { kind: 'workspace' as const, workspaceId },
+        kind: 'workspace' as const,
+        id: workspaceId,
+      };
+      return {
+        id: `action-rule-${index}`,
+        effect,
+        scope: {
+          subjects: [personOf(userId)],
+          actions: [right],
+          resources: [{ kind: 'container' as const, container: place }],
+        },
+        lifetime: { anchor: place },
+      };
+    }),
+    authoredAt
+  );
+}
+
 type Permission = z.infer<typeof PolicyPermissionV1Schema>;
 
 /**
@@ -100,7 +139,8 @@ type Permission = z.infer<typeof PolicyPermissionV1Schema>;
 async function arrangePolicy(
   dataRoot: string,
   administratorId: string,
-  permissions: readonly Pick<Permission, 'id' | 'effect' | 'scope' | 'lifetime'>[]
+  permissions: readonly Pick<Permission, 'id' | 'effect' | 'scope' | 'lifetime'>[],
+  authoredAt = '2026-12-22T00:00:00.000Z'
 ): Promise<void> {
   const person = personOf(administratorId);
   const document = {
@@ -112,7 +152,7 @@ async function arrangePolicy(
       grant: { kind: 'ordinary' as const },
       author: person,
       authority: { kind: 'human' as const, userId: administratorId },
-      authoredAt: '2026-12-22T00:00:00.000Z',
+      authoredAt,
     })),
   };
   const path = join(dataRoot, 'config', 'server.jsonc');

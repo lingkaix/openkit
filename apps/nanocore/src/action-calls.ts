@@ -1,0 +1,298 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import { ActorRefSchema, canonicalJsonText } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { z } from 'zod';
+import { describeAction } from './action-descriptions.js';
+import type { Actor } from './auth/identity.js';
+import type { ActionCall } from './generative-kernel/app-operations.js';
+import {
+  callLightAppAction,
+  checkLightAppAction,
+  currentLightAppActions,
+  findActionResult,
+  lightAppAccess,
+} from './generative-kernel/commands.js';
+import type { OperationAdmissionOwner } from './operation-admission.js';
+import type { AdmittedOperationContext, ApprovalRequirement } from './operation-contract.js';
+import { OperationError } from './operation-error.js';
+import { createOperationEngine } from './operation-invocation.js';
+import {
+  actionApprovalIds,
+  actionApprovalOperations,
+} from './runtime/action-approval-operations.js';
+import { type CapturedCall, changedNothing } from './runtime/approved-commands.js';
+import type { GateRecord } from './runtime/gate.js';
+import { contentMount } from './storage/content-body.js';
+import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { CORE_CALLER } from './storage/storage-caller.js';
+import { workspaceTarget } from './storage/workspace-target.js';
+
+type CallInput = OperationInput<'action.call'>;
+type CallOutput = OperationOutput<'action.call'>;
+
+/** The server that an approval names for an Action. The Actions of Core are no outside server. */
+const ACTION_SERVER = 'openkit-actions';
+
+/** Who asked, and under which conditions. The approved call runs only while both still hold. */
+const IntentSchema = z.strictObject({
+  operation: z.literal('action.call'),
+  requester: z.strictObject({
+    actorRef: ActorRefSchema,
+    credential: z.custom<Actor>((value) => typeof value === 'object' && value !== null),
+  }),
+  requirement: z.array(z.strictObject({ id: z.string(), digest: z.string() })).min(1),
+});
+
+/** Tells whether an approval is about an Action that this owner runs. */
+export const isActionApproval = ({ serverId }: Pick<GateRecord, 'serverId'>): boolean =>
+  serverId === ACTION_SERVER;
+
+export const actionNotFound = () =>
+  new OperationError(
+    'not_found',
+    'Action not found. Search again for the Actions that you may call now.',
+    404
+  );
+
+/** The same call for the storage of its App. Only Apps have Actions. */
+function appCall(input: CallInput): ActionCall {
+  const { key, workspaceId, requestId, version, bindingRevision } = input;
+  if (key.origin !== 'app') throw actionNotFound();
+  return {
+    workspaceId,
+    appId: key.appId,
+    requestId,
+    actionId: key.actionId,
+    version,
+    schemaRevision: bindingRevision,
+    data: input.arguments,
+  };
+}
+
+/** Repeats each later check of a call with the conditions that it started or was approved with. */
+function underRequirement(
+  context: AdmittedOperationContext,
+  expected: ApprovalRequirement | undefined
+): AdmittedOperationContext {
+  return {
+    ...context,
+    recheckAdmission: async () => {
+      await context.recheckAdmission?.();
+      if (!isDeepStrictEqual(context.approvalRequirement, expected))
+        throw new OperationError(
+          'policy_changed',
+          'The rules of this Workspace for Actions changed. Send the call again with a new requestId.',
+          409
+        );
+    },
+  };
+}
+
+/** Tells why an approval gives no result. */
+function withoutResult(approval: GateRecord): OperationError {
+  const { requestId: approvalRequestId, workspaceId, threadId, raisingTurnId: turnId } = approval;
+  const details = { approvalRequestId, workspaceId, threadId, turnId };
+  const because = (code: string, message: string, reason?: string | null) =>
+    new OperationError(code, message, 409, {
+      details: reason ? { ...details, reason } : details,
+    });
+  if (approval.state === 'pending')
+    return because(
+      'approval_required',
+      'A person has to approve this call in OpenKit, which then runs it once. Tell the person. Send the same call again to read what became of it.'
+    );
+  if (approval.resolution === 'granted' && approval.disposition === null)
+    return because(
+      'approval_running',
+      'OpenKit runs the approved call now. Send the same call again to read what became of it.'
+    );
+  const reason = approval.dispositionReason ?? approval.invalidatingEvent;
+  return approval.disposition === 'outcome-unknown'
+    ? because(
+        'outcome_unknown',
+        'It is not known how the approved call ended. The App shows no record of it now. Look at the App before you send a new call.',
+        reason
+      )
+    : because(
+        'action_not_run',
+        'The call did not run and never will. A new call needs a new requestId.',
+        reason
+      );
+}
+
+export type ActionCalls = ReturnType<typeof createActionCalls>;
+
+/**
+ * Runs one exact Action once for each request id of its App.
+ *
+ * Where Policy asks for an approval, the call waits as an approval that holds it whole. The answer of
+ * the person in OpenKit runs it, and only that: a repeat of the call reads what became of it.
+ */
+export function createActionCalls(owner: OperationAdmissionOwner) {
+  const { dataRoot } = owner;
+
+  const accessOf = ({ workspaceId }: ActionCall, context: AdmittedOperationContext) =>
+    lightAppAccess(dataRoot, workspaceId, context);
+
+  async function findApproval(key: ActionCall): Promise<GateRecord | null> {
+    const { workspaceId } = key;
+    return await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      actionApprovalOperations.ops.find,
+      {
+        owner: { kind: 'workspace', workspaceId },
+        caller: CORE_CALLER,
+        approvalId: actionApprovalIds(key).approvalId,
+      }
+    );
+  }
+
+  /** The Action that a call names, when its App describes it in full. */
+  async function describe(call: ActionCall, context: AdmittedOperationContext) {
+    for await (const actions of currentLightAppActions(accessOf(call, context), call.appId))
+      for (const action of actions)
+        if (
+          action.id === call.actionId &&
+          action.definitionVersion === call.version &&
+          action.schemaRevision === call.schemaRevision
+        ) {
+          const description = describeAction(action);
+          if (description) return description;
+        }
+    throw actionNotFound();
+  }
+
+  /** Reads what became of an approval, for the one who asked with exactly this call. */
+  async function resultOf(
+    approval: GateRecord,
+    input: CallInput,
+    context: AdmittedOperationContext
+  ): Promise<CallOutput> {
+    const { requester } = IntentSchema.parse(approval.governedIntent);
+    if (
+      approval.canonicalArgumentsJson !== canonicalJsonText(input) ||
+      !isDeepStrictEqual(requester.actorRef, context.actorRef)
+    )
+      throw new OperationError(
+        'idempotency_key_conflict',
+        'This requestId was already used for another call.',
+        409
+      );
+    // After an unknown end, the App still tells whether the record exists.
+    if (
+      approval.disposition === 'approved-executed' ||
+      approval.disposition === 'outcome-unknown'
+    ) {
+      const call = appCall(input);
+      const result = await findActionResult(accessOf(call, context), context, call);
+      if (result) return { result };
+    }
+    throw withoutResult(approval);
+  }
+
+  /** Asks the person of the caller to approve this call. Equal calls share one approval. */
+  async function ask(
+    input: CallInput,
+    purpose: string,
+    context: AdmittedOperationContext,
+    requirement: ApprovalRequirement
+  ): Promise<GateRecord> {
+    if (context.kind !== 'public')
+      throw new OperationError(
+        'approval_unavailable',
+        'A person has to approve this Action, and only a call of that person can ask for it.',
+        403
+      );
+    // The approval can outlive a browser session. The membership of the person decides then.
+    const { sessionId: _session, selfMemoryAccess: _memory, ...credential } = context.actor;
+    const call = appCall(input);
+    const { workspaceId, appId, requestId, actionId } = call;
+    const target = await workspaceTarget(dataRoot, workspaceId, {
+      access: 'write',
+      signal: context.signal,
+    });
+    await context.recheckAdmission?.();
+    const mount = contentMount(dataRoot, { kind: 'workspace', workspaceId });
+    const { value } = await getCoreStorageClient(dataRoot).write(
+      target,
+      actionApprovalOperations.ops.ask,
+      {
+        owner: { kind: 'workspace', workspaceId },
+        caller: context.caller,
+        contentRoot: mount.root,
+        requestId,
+        actor: context.actorRef,
+        authentication: context.authentication ?? null,
+        ingress: context.ingress,
+        userId: credential.userId,
+        appId,
+        title: `Run the Action ${actionId}`,
+        description: `An agent asks to run this Action of an App once, with exactly the values of this request. The App describes it so: ${purpose}`,
+        serverId: ACTION_SERVER,
+        canonicalArgumentsJson: canonicalJsonText(input),
+        argumentsDigest: sha256CanonicalJson(input),
+        intent: IntentSchema.parse({
+          operation: 'action.call',
+          requester: { actorRef: context.actorRef, credential },
+          requirement,
+        }),
+      },
+      { signal: context.signal }
+    );
+    return value;
+  }
+
+  async function call(input: CallInput, context: AdmittedOperationContext): Promise<CallOutput> {
+    const named = appCall(input);
+    const asked = await findApproval(named);
+    if (asked) return await resultOf(asked, input, context);
+    const earlier = await findActionResult(accessOf(named, context), context, named);
+    if (earlier) return { result: earlier };
+    const requirement = context.approvalRequirement;
+    const current = underRequirement(context, requirement);
+    const { purpose } = await describe(named, current);
+    if (!requirement)
+      return { result: await callLightAppAction(accessOf(named, current), current, named) };
+    await checkLightAppAction(accessOf(named, current), named);
+    return await resultOf(await ask(input, purpose, current, requirement), input, context);
+  }
+
+  /**
+   * Runs the call that a person just approved. The one who asked is admitted again as now, and the
+   * conditions must be the ones that the person approved under.
+   */
+  const runApproved: CapturedCall = async (approval) => {
+    try {
+      const { requester, requirement } = IntentSchema.parse(approval.governedIntent);
+      const run = createOperationEngine(
+        {
+          'action.call': async (input: CallInput, context: AdmittedOperationContext) => {
+            const named = appCall(input);
+            const current = underRequirement(context, requirement);
+            return { result: await callLightAppAction(accessOf(named, current), current, named) };
+          },
+        },
+        owner
+      );
+      const { result } = await run(
+        'action.call',
+        JSON.parse(approval.canonicalArgumentsJson ?? 'null'),
+        { kind: 'public', actor: requester.credential, delivery: 'model' }
+      );
+      return {
+        disposition: 'approved-executed',
+        reason: null,
+        result: result as Readonly<Record<string, unknown>>,
+      };
+    } catch (error) {
+      return {
+        disposition: changedNothing(error) ? 'execution-error' : 'outcome-unknown',
+        reason: error instanceof OperationError ? error.code : 'effect-unproven',
+        result: null,
+      };
+    }
+  };
+
+  return { call, runApproved };
+}

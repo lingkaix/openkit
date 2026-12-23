@@ -318,7 +318,7 @@ async function finishCommand(
   });
 }
 
-/** Runs the exact call that an Agent asked for. It answers what became of it, and never throws. */
+/** Runs the exact call that an agent asked for. It answers what became of it, and never throws. */
 export type CapturedCall = (request: GateRecord) => Promise<CommandOutcome>;
 
 /**
@@ -343,7 +343,7 @@ export async function runCapturedCall(
 }
 
 /** Whether the storage worker proved that a failed write left no change. */
-function changedNothing(error: unknown): boolean {
+export function changedNothing(error: unknown): boolean {
   return (
     error instanceof OperationError ||
     error instanceof PendingRequestCommandError ||

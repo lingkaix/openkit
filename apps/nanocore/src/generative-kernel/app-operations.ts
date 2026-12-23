@@ -53,7 +53,14 @@ import {
 import { selectedSchema, selection } from './definition.js';
 import { KernelCommandError } from './errors.js';
 import { updateSchema } from './migration.js';
-import { changesFor, getRecord, listRecords, writeRecords } from './records.js';
+import {
+  admitChanges,
+  changesFor,
+  getRecord,
+  listRecords,
+  storeChanges,
+  writeRecords,
+} from './records.js';
 import { admitLightAppSchema } from './schema.js';
 import {
   readLightAppSnapshots,
@@ -127,6 +134,20 @@ const definitions = {
     outputSchema: LightAppBatchResponseSchema,
   },
 };
+/** One exact App Action: which export of which version, and the values of its fields. */
+const actionCall = {
+  inputSchema: z.strictObject({
+    ...appKey,
+    ...request,
+    actionId: z.string().min(1),
+    version: z.string().min(1),
+    schemaRevision: revision,
+    data: z.record(z.string(), z.json()),
+  }),
+  outputSchema: z.strictObject({ id: z.uuid() }),
+};
+export type ActionCall = z.output<typeof actionCall.inputSchema>;
+
 export const sender = z.strictObject({
   actor: ActorRefSchema,
   authentication: AuditEventSchema.shape.authentication,
@@ -508,6 +529,34 @@ function projectRecords(
   );
 }
 
+const actionRecordId = ({ appId, requestId }: ActionCall) =>
+  allocateRecordId(appId, requestId, 0, 'action');
+
+/** The record that an Action creates. The caller may set only the fields that the App exports. */
+function actionChange(app: AppMetadataRow, input: ActionCall) {
+  const absent = () => new KernelCommandError('not_found', 'Action not found.');
+  if (app.schemaRevision !== input.schemaRevision || app.schemaDigest !== input.version)
+    throw absent();
+  const schema = parseSchema(app);
+  const exported = schema.exports?.find(({ id }) => id === input.actionId);
+  const collection = schema.collections.find(({ id }) => id === exported?.collection);
+  if (!exported || !collection) throw absent();
+  const settable = new Set(
+    collection.fields
+      .filter(({ id }) => exported.fields.some(({ field }) => field === id))
+      .map(({ name }) => name)
+  );
+  if (Object.keys(input.data).some((name) => !settable.has(name)))
+    throw new KernelCommandError('validation_failed', 'Unknown field.');
+  const change = {
+    collection,
+    id: actionRecordId(input),
+    expectedRevision: null,
+    data: input.data,
+  };
+  return { schema, change };
+}
+
 export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
   get: appRead('kernel.apps.get', definitions['kernel.apps.get'], (_tx, app) => {
     const result = projectApp(app);
@@ -550,6 +599,27 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
       app: catalogItemFromMetadata(app),
       items: projectRecords(tx, app, input),
     }),
+  }),
+  /** Checks what an Action needs before a person is asked to approve it. */
+  checkAction: appRead(
+    'action.check',
+    { inputSchema: actionCall.inputSchema, outputSchema: z.literal(true) },
+    (tx, app, input) => {
+      const { schema, change } = actionChange(app, input);
+      admitChanges(tx, app, schema, [change]);
+      return true as const;
+    }
+  ),
+  callAction: appWrite('action.call', actionCall, {
+    responseKind: 'light_app_record',
+    id: actionRecordId,
+    key: ({ id }) => id,
+    apply: (ctx, app, input, { actor }) => {
+      const { schema, change } = actionChange(app, input);
+      storeChanges(ctx, app, schema, [change], { ...input, actor });
+      return 1;
+    },
+    project: (_tx, _app, input) => ({ id: actionRecordId(input) }),
   }),
   snapshots: {
     kind: 'read',

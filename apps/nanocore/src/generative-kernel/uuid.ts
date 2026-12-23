@@ -49,18 +49,15 @@ export function allocateAppId(
  * @param appId Owning app UUID.
  * @param requestId Caller request id.
  * @param entryIndex Standalone creates use 0; batch entries use their index.
- * @param kind Create versus batch allocation name.
+ * @param kind The command that creates the record. Each command has request ids of its own.
  * @returns Deterministic record UUID.
  */
 export function allocateRecordId(
   appId: string,
   requestId: string,
   entryIndex: number,
-  kind: 'create' | 'batch'
+  kind: 'create' | 'batch' | 'action'
 ): string {
-  const name =
-    kind === 'batch'
-      ? `kernel.records.batch:${requestId}:${entryIndex}`
-      : `kernel.records.create:${requestId}:${entryIndex}`;
-  return uuidv5(name, uuidBytes(appId));
+  const command = kind === 'action' ? 'action.call' : `kernel.records.${kind}`;
+  return uuidv5(`${command}:${requestId}:${entryIndex}`, uuidBytes(appId));
 }

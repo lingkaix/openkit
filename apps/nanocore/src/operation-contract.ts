@@ -4,7 +4,6 @@ import type {
   OperationInput,
   OperationOutput,
 } from '@openkit/app-api-schemas';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type { ActorRef, AuditEvent } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
@@ -50,8 +49,6 @@ export type OperationInvocationContext = OperationRequestFacts &
         readonly kind: 'worker';
         readonly actor: ActorRef;
         readonly lineage: SchedulerExecutionLineage;
-        /** The verified Turn can narrow live connector discovery, never authorize it. */
-        readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
         readonly requestId: string;
         readonly bindings: Readonly<
           Partial<Record<'workspaceId' | 'threadId' | 'turnId' | 'requestId', string>>
@@ -64,6 +61,8 @@ export type AdmittedOperationScope =
   | { readonly kind: 'server' | 'user' }
   | { readonly kind: 'workspace'; readonly workspaceId: string }
   | { readonly kind: 'authorized-workspace-set'; readonly workspaceIds: readonly string[] };
+/** The exact conditions that ask for an approval. A condition that changed has another digest. */
+export type ApprovalRequirement = readonly { readonly id: string; readonly digest: string }[];
 /** Internal admission result, never a caller-supplied authorization token. */
 export type AdmittedOperationContext = Exclude<
   OperationInvocationContext,
@@ -74,6 +73,11 @@ export type AdmittedOperationContext = Exclude<
   readonly caller: StorageCaller;
   /** Verified request authentication for owner Audit, without credential material. */
   readonly authentication?: AuditEvent['authentication'];
+  /**
+   * What people decided must be approved before this Action runs, as Policy says at the last check.
+   * It is absent when nothing asks for an approval.
+   */
+  readonly approvalRequirement?: ApprovalRequirement | undefined;
   /** Trusted invocation rechecks the same bound entry after awaited Policy work, never model input. */
   readonly recheckAdmission?: () => Promise<void>;
   /** Re-evaluates the bound User policy synchronously against the current authority snapshot. */

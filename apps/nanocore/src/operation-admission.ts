@@ -5,7 +5,8 @@ import {
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
 import { responsibleUserIdForActor, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
-import { accessTokenActor } from './auth/access-token-store.js';
+import { policyDigest } from '@openkit/protocol/digest';
+import { accessTokenActor, type OpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import type { Actor } from './auth/identity.js';
 import { resolveWorkspaceAuthoritySnapshot } from './auth/identity-port.js';
@@ -32,6 +33,7 @@ import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type {
   AdmittedOperationContext,
   AdmittedOperationScope,
+  ApprovalRequirement,
   OperationInvocationContext,
 } from './operation-contract.js';
 import {
@@ -39,7 +41,9 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
+import { actionConditions } from './policy/action-conditions.js';
 import { PolicyInterception } from './policy/interception.js';
+import { isActionConditionRight } from './policy/statements.js';
 import { readGateLineage } from './runtime/gate.js';
 import {
   closedThreadsOf,
@@ -52,7 +56,7 @@ import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
-type PublicEntry = Extract<OperationInvocationContext, { kind: 'public' }>;
+export type PublicEntry = Extract<OperationInvocationContext, { kind: 'public' }>;
 type WorkerEntry = Extract<OperationInvocationContext, { kind: 'worker' }>;
 type CoordinatorEntry = Extract<OperationInvocationContext, { kind: 'coordinator' }>;
 type OwnedEntry = PublicEntry | WorkerEntry | CoordinatorEntry;
@@ -130,6 +134,9 @@ const operationIds = new WeakMap<OperationDefinition, OperationId>(
 export function operationIdOf(definition: OperationDefinition): OperationId | null {
   return operationIds.get(definition) ?? null;
 }
+
+/** What everybody who sees a Workspace may do in it. */
+const WORKSPACE_READ = { policyOperation: 'workspace.read', mutating: false } as const;
 
 /** Operations that start new Agent work. The agent-work pause stops only these. */
 const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
@@ -295,12 +302,15 @@ function credentialOf(entry: OwnedEntry): string {
   return entry.actor.tokenScope === 'server-admin' ? 'deployment-administrator' : 'user-bearer';
 }
 
+const takesCredential = (definition: OperationDefinition, entry: OwnedEntry): boolean =>
+  (definition.credentials as readonly string[]).includes(credentialOf(entry));
+
 function requireCredential(
   id: OperationId | null,
   definition: OperationDefinition,
   entry: OwnedEntry
 ): void {
-  if ((definition.credentials as readonly string[]).includes(credentialOf(entry))) return;
+  if (takesCredential(definition, entry)) return;
   if (entry.kind === 'coordinator' && id === 'goal.intent.revise')
     throw new OperationError(
       'coordinator_authority_denied',
@@ -475,70 +485,90 @@ interface AdmissionCall {
   readonly target: AdmissionTarget;
 }
 
+/** Who acts in one call, by the authority facts that are loaded now. */
+interface Caller<Entry extends OwnedEntry = OwnedEntry> {
+  readonly entry: Entry;
+  readonly actorRef: AdmittedOperationContext['actorRef'];
+  readonly token: OpenKitAccessTokenRecord | null;
+  readonly memory: 'read' | 'create' | undefined;
+}
+
+function identify<Entry extends OwnedEntry>(
+  owner: OperationAdmissionOwner,
+  id: OperationId | null,
+  entry: Entry
+): Caller<Entry> {
+  if (entry.kind === 'worker')
+    return { entry, actorRef: entry.actor, token: null, memory: undefined };
+  const { actor } = entry;
+  const token =
+    actor.kind === 'token' && actor.tokenId
+      ? (resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.tokensById[actor.tokenId] ?? null)
+      : null;
+  if (actor.kind === 'token' && token?.ownerUserId !== actor.userId) throw denied();
+  // A memory client acts for its person's own memory only. Each call gets its own actor for that.
+  const memory = id ? MEMORY_CLIENT[id] : undefined;
+  const isMemoryClient =
+    memory && entry.kind === 'public' && token?.scope === 'user' && token.principalRef;
+  return {
+    entry: isMemoryClient
+      ? { ...entry, delivery: 'model', actor: { ...actor, selfMemoryAccess: memory } }
+      : entry,
+    actorRef: token ? accessTokenActor(token) : { kind: 'user', id: actor.userId },
+    token,
+    memory,
+  };
+}
+
+/** Whether this way into Core may carry the operation at all, whatever the person may do. */
+async function permitsCaller(
+  owner: OperationAdmissionOwner,
+  id: OperationId | null,
+  definition: OperationDefinition,
+  input: Record<string, unknown>,
+  { entry, actorRef, token }: Caller
+): Promise<boolean> {
+  return permitsEntry({
+    operationId: id,
+    policyOperation: definition.policyOperation,
+    input: {
+      scope: input.scope,
+      forMcpClient: input.forMcpClient,
+      injectionPath: input.injectionPath,
+      kind: input.kind,
+    },
+    actor: entry.kind === 'public' ? entry.actor : null,
+    modelRole: modelRoleOf(entry),
+    principal: `${actorRef.kind}:${actorRef.id}`,
+    delegated: token?.principalRef?.delegation === 'operations',
+    ...(id === 'nanohost.enroll' && entry.kind === 'public' && entry.actor.kind === 'token'
+      ? { ceremony: await requireReader(owner, 'bootstrapAuthority')(entry.actor) }
+      : {}),
+  });
+}
+
 /** Decides one call against the authority facts that are loaded now. */
 async function admit(
   owner: OperationAdmissionOwner,
   call: AdmissionCall
 ): Promise<AdmittedOperationContext> {
   const { id, definition, input } = call;
-  let { entry } = call;
-  const snapshot = resolveWorkspaceAuthoritySnapshot(owner.dataRoot);
-  const token =
-    entry.kind !== 'worker' && entry.actor.kind === 'token' && entry.actor.tokenId
-      ? (snapshot?.tokensById[entry.actor.tokenId] ?? null)
-      : null;
-  if (
-    entry.kind !== 'worker' &&
-    entry.actor.kind === 'token' &&
-    token?.ownerUserId !== entry.actor.userId
-  )
-    throw denied();
-  // A memory client acts for its person's own memory only. Each call gets its own actor for that.
-  const memory = id ? MEMORY_CLIENT[id] : undefined;
-  if (memory && entry.kind === 'public' && token?.scope === 'user' && token.principalRef)
-    entry = {
-      ...entry,
-      delivery: 'model',
-      actor: { ...entry.actor, selfMemoryAccess: memory },
-    };
-  const actorRef =
-    entry.kind === 'worker'
-      ? entry.actor
-      : token
-        ? accessTokenActor(token)
-        : { kind: 'user' as const, id: entry.actor.userId };
+  const caller = identify(owner, id, call.entry);
+  const { entry, actorRef, memory } = caller;
 
   // A refused conversation is recorded for its Workspace, so that operation is checked after its scope.
   const conversation = id === 'conversation.submit';
   if (!conversation) await requireExposure(owner, { ...call, entry });
   const admission = await admitScope(owner, { ...call, entry }, memory);
-  if (
-    !permitsEntry({
-      operationId: id,
-      policyOperation: definition.policyOperation,
-      input: {
-        scope: input.scope,
-        forMcpClient: input.forMcpClient,
-        injectionPath: input.injectionPath,
-        kind: input.kind,
-      },
-      actor: entry.kind === 'public' ? entry.actor : null,
-      modelRole: modelRoleOf(entry),
-      principal: `${actorRef.kind}:${actorRef.id}`,
-      delegated: token?.principalRef?.delegation === 'operations',
-      ...(id === 'nanohost.enroll' && entry.kind === 'public' && entry.actor.kind === 'token'
-        ? { ceremony: await requireReader(owner, 'bootstrapAuthority')(entry.actor) }
-        : {}),
-    })
-  )
-    throw denied();
+  if (!(await permitsCaller(owner, id, definition, input, caller))) throw denied();
   if (conversation) await requireExposure(owner, { ...call, entry }, admission.scope);
 
   const changed = definition.mutationTarget
     ? mutationWorkspace(owner, { ...call, entry })
     : admission.changesWorkspaceId;
   if (changed) {
-    const lifecycle = snapshot?.workspaces[changed]?.lifecycleState;
+    const lifecycle = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[changed]
+      ?.lifecycleState;
     if (lifecycle && lifecycle !== 'active') throw frozenWorkspace(changed);
   }
   if (AGENT_WORK.has(id)) requireAgentWork(owner);
@@ -557,6 +587,9 @@ async function admit(
     }),
     delivery: entry.kind === 'public' ? (entry.delivery ?? 'human') : 'model',
     ...(admission.lineage ? { resolvedLineage: admission.lineage } : {}),
+    ...(admission.approvalRequirement
+      ? { approvalRequirement: admission.approvalRequirement }
+      : {}),
     observeSuccessStatus: (status) => {
       if (!(definition.successStatuses ?? [definition.successStatus]).includes(status))
         throw new OperationError(
@@ -584,20 +617,20 @@ function requireAgentWork(owner: OperationAdmissionOwner): void {
   }
 }
 
+const isExposed = (owner: OperationAdmissionOwner, { exposure }: OperationDefinition): boolean =>
+  PolicyInterception.isExposureAvailable({
+    coreDb: owner,
+    policy: owner.runtimeConfig.current().openKitConfig.policy?.mediation,
+    exposure,
+  });
+
 /** Refuses an operation whose group an administrator turned off. */
 async function requireExposure(
   owner: OperationAdmissionOwner,
   { definition, input, entry }: AdmissionCall,
   scope?: AdmittedOperationScope
 ): Promise<void> {
-  if (
-    PolicyInterception.isExposureAvailable({
-      coreDb: owner,
-      policy: owner.runtimeConfig.current().openKitConfig.policy?.mediation,
-      exposure: definition.exposure,
-    })
-  )
-    return;
+  if (isExposed(owner, definition)) return;
   if (scope?.kind === 'workspace' && entry.kind === 'public')
     await owner.readers.refusedConversation?.({
       actor: entry.actor,
@@ -612,9 +645,28 @@ interface ScopeAdmission {
   readonly scope: AdmittedOperationScope;
   readonly caller: StorageCaller;
   readonly lineage?: OperationLineage | undefined;
+  readonly approvalRequirement?: ApprovalRequirement | undefined;
   /** Workspace that the operation changes. It must be active. */
   readonly changesWorkspaceId?: string;
   readonly isCurrentUserAuthorized?: () => boolean;
+}
+
+/** @throws DeploymentAdminRequiredError when the caller is not an administrator now. */
+function permitsServer(
+  owner: OperationAdmissionOwner,
+  actor: Actor,
+  { target, policyOperation, mutating }: OperationDefinition
+): boolean {
+  const family = target.kind === 'server' ? target.family : undefined;
+  return (
+    evaluateProductAuthorization(
+      owner,
+      actor,
+      { kind: 'server', family },
+      policyOperation,
+      mutating
+    ).effect === 'allow'
+  );
 }
 
 function personCaller(owner: OperationAdmissionOwner, actor: Actor) {
@@ -671,17 +723,7 @@ async function admitScope(
     case 'server': {
       if (entry.kind !== 'public') throw denied();
       try {
-        const family = definition.target.kind === 'server' ? definition.target.family : undefined;
-        if (
-          evaluateProductAuthorization(
-            owner,
-            entry.actor,
-            { kind: 'server', family },
-            definition.policyOperation,
-            definition.mutating
-          ).effect !== 'allow'
-        )
-          throw denied();
+        if (!permitsServer(owner, entry.actor, definition)) throw denied();
       } catch (error) {
         if (!(error instanceof DeploymentAdminRequiredError)) throw error;
         const { code, message, status } = administratorRequired();
@@ -767,7 +809,7 @@ async function admitWorkspace(
       ).effect !== 'allow')
   )
     throw denied();
-  const permission = deletionAccess
+  const permission: WorkspacePermission | null = deletionAccess
     ? { worker: null }
     : await permitWorkspace(owner, definition, entry, workspaceId);
   if (
@@ -823,16 +865,27 @@ async function admitWorkspace(
     scope: { kind: 'workspace', workspaceId },
     caller: await threadReader(owner, entry, [workspaceId], worker),
     lineage,
-    ...(definition.mutating &&
-    definition.target.kind !== 'workspace-deletion' &&
-    definition.target.kind !== 'workspace-schema' &&
-    !LIFECYCLE_MUTATIONS.has(id)
-      ? { changesWorkspaceId: workspaceId }
-      : {}),
+    approvalRequirement: permission.approvalRequirement,
+    ...(needsActiveWorkspace(id, definition) ? { changesWorkspaceId: workspaceId } : {}),
   };
 }
 
+/** Whether the operation changes what a Workspace holds, which only an active Workspace allows. */
+const needsActiveWorkspace = (
+  id: OperationId | null,
+  { mutating, target }: OperationDefinition
+): boolean =>
+  mutating &&
+  target.kind !== 'workspace-deletion' &&
+  target.kind !== 'workspace-schema' &&
+  !LIFECYCLE_MUTATIONS.has(id);
+
 type WorkerPermission = Awaited<ReturnType<NonNullable<AdmissionReaders['worker']>>>;
+
+interface WorkspacePermission {
+  readonly worker: WorkerPermission;
+  readonly approvalRequirement?: ApprovalRequirement;
+}
 
 /** Checks the operation in its Workspace. An action also needs the matching Workspace permission. */
 async function permitWorkspace(
@@ -840,7 +893,7 @@ async function permitWorkspace(
   definition: OperationDefinition,
   entry: OwnedEntry,
   workspaceId: string
-): Promise<{ readonly worker: WorkerPermission } | null> {
+): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
   const permits = async (
     policyOperation: OperationDefinition['policyOperation']
@@ -864,17 +917,49 @@ async function permitWorkspace(
       ? { worker: null }
       : null;
   };
-  const permission = await permits(definition.policyOperation);
-  if (!permission) return null;
-  switch (definition.policyOperation) {
-    case 'action.discover':
-    case 'action.read':
-      return (await permits('workspace.read')) && permission;
-    case 'action.execute':
-      return (await permits('workspace.write')) && permission;
-    default:
-      return permission;
-  }
+  const { policyOperation } = definition;
+  const permission = await permits(policyOperation);
+  if (!permission || !isActionConditionRight(policyOperation)) return permission;
+  const conditions = actionConditions(owner, entry, workspaceId, policyOperation);
+  if (
+    conditions.some(({ effect }) => effect === 'prohibit') ||
+    !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))
+  )
+    return null;
+  // What is left asks for an approval.
+  return conditions.length === 0
+    ? permission
+    : {
+        ...permission,
+        approvalRequirement: conditions.map((condition) => ({
+          id: condition.id,
+          digest: policyDigest(condition),
+        })),
+      };
+}
+
+/**
+ * Tells whether the caller of an admitted call may also run another operation in its Workspace.
+ *
+ * Call it inside that admission, where the authority facts are loaded.
+ */
+export async function mayAlsoCall(
+  owner: OperationAdmissionOwner,
+  context: AdmittedOperationContext,
+  workspaceId: string,
+  id: OperationId
+): Promise<boolean> {
+  const definition: OperationDefinition = OPERATION_DEFINITIONS[id];
+  const caller = identify(owner, id, context);
+  const { lifecycleState } =
+    resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId] ?? {};
+  return (
+    takesCredential(definition, caller.entry) &&
+    isExposed(owner, definition) &&
+    (await permitsCaller(owner, id, definition, {}, caller)) &&
+    (!needsActiveWorkspace(id, definition) || lifecycleState === 'active') &&
+    (await permitWorkspace(owner, definition, caller.entry, workspaceId)) !== null
+  );
 }
 
 /** Finds a Turn among the Workspaces that the caller may use for this operation. */
@@ -1032,4 +1117,88 @@ function mutationWorkspace(
   )
     throw denied();
   return home.workspaceId;
+}
+
+/**
+ * Finds which operations a person may call now, so that nobody is offered what Core would refuse.
+ *
+ * It asks the questions of `admit` that need no input. An operation of a Workspace counts when one
+ * Workspace permits it. The answer discloses only what can be tried and grants nothing: each call is
+ * admitted again.
+ */
+export async function callableOperations(
+  owner: OperationAdmissionOwner,
+  entry: PublicEntry,
+  candidates: readonly OperationId[]
+): Promise<ReadonlySet<OperationId>> {
+  const { actor } = entry;
+  const selector = { ...workspaceAuthority(owner, actor), mode: 'all' as const };
+  return await withWorkerWorkspaceMembership(owner, selector, async () => {
+    await entry.recheckEntry?.();
+    const workspaces = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces ?? {};
+    const visible = authorizedWorkspaceSet(owner, actor, WORKSPACE_READ);
+    const active = visible.filter((id) => workspaces[id]?.lifecycleState === 'active');
+    const isPaused = owner.runtimeConfig.current().openKitConfig.security?.pauseAgentWork === true;
+
+    // Many operations share one right, and a right needs one evaluation for each Workspace.
+    const answers = new Map<string, Promise<boolean>>();
+    const once = (question: string, ask: () => Promise<boolean>): Promise<boolean> => {
+      const answer = answers.get(question) ?? ask();
+      answers.set(question, answer);
+      return answer;
+    };
+    const permits = async (
+      id: OperationId,
+      definition: OperationDefinition,
+      caller: Caller<PublicEntry>
+    ) => {
+      const { policyOperation, mutating, scope, target } = definition;
+      switch (scope.kind) {
+        case 'user':
+          return isCanonicalUserOperationAuthorized(
+            owner,
+            caller.entry.actor,
+            policyOperation,
+            caller.memory === 'create'
+          );
+        case 'server':
+          return await once(JSON.stringify([policyOperation, mutating, target]), async () => {
+            try {
+              return permitsServer(owner, actor, definition);
+            } catch (error) {
+              if (error instanceof DeploymentAdminRequiredError) return false;
+              throw error;
+            }
+          });
+        default: {
+          const within = needsActiveWorkspace(id, definition) ? active : visible;
+          return await once(
+            JSON.stringify([policyOperation, mutating, within === active]),
+            async () => {
+              for (const workspaceId of within)
+                if (await permitWorkspace(owner, definition, entry, workspaceId)) return true;
+              return false;
+            }
+          );
+        }
+      }
+    };
+
+    const callable = new Set<OperationId>();
+    for (const id of candidates) {
+      const definition: OperationDefinition = OPERATION_DEFINITIONS[id];
+      const caller = identify(owner, id, entry);
+      if (
+        takesCredential(definition, caller.entry) &&
+        !(isPaused && AGENT_WORK.has(id)) &&
+        (await permitsCaller(owner, id, definition, {}, caller)) &&
+        (await once(JSON.stringify(definition.exposure), async () =>
+          isExposed(owner, definition)
+        )) &&
+        (await permits(id, definition, caller))
+      )
+        callable.add(id);
+    }
+    return callable;
+  });
 }

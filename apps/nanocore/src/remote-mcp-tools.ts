@@ -99,14 +99,30 @@ const nativeTools = nativeOperations.map(([id, definition]) => {
   if (!operationMcpEligible(definition))
     throw new Error(`Remote MCP cannot offer the operation ${id}.`);
   return {
-    name: operationToolName(id),
-    description: definition.description,
-    inputSchema: toolInput(definition.inputSchema),
-    annotations: effectOf(definition.mutating),
+    operation: { id: id as JsonOperationId, definition },
+    tool: {
+      name: operationToolName(id),
+      description: definition.description,
+      inputSchema: toolInput(definition.inputSchema),
+      annotations: effectOf(definition.mutating),
+    },
   };
 });
 
-export const REMOTE_MCP_TOOLS = [...FIXED_TOOLS, ...nativeTools];
+/** Tells whether this connection may call an operation now. */
+export type IsCallable = (operation: OfferedOperation) => boolean;
+
+/** The Tools of one connection. A Tool that runs others is there while it has something to run. */
+export function toolsFor(isCallable: IsCallable) {
+  const runs = (isChange: boolean) =>
+    searchable.some(({ row }) => row.definition.mutating === isChange && isCallable(row));
+  return [
+    ...FIXED_TOOLS.filter(({ name }) =>
+      name === 'openkit_read' ? runs(false) : name === 'openkit_call' ? runs(true) : true
+    ),
+    ...nativeTools.flatMap(({ operation, tool }) => (isCallable(operation) ? [tool] : [])),
+  ];
+}
 
 const operationByTool = new Map(nativeOperations.map(([id]) => [operationToolName(id), id]));
 
@@ -121,10 +137,14 @@ export interface OfferedOperation {
 
 const unsupported = (message: string) => new OperationError('unsupported_operation', message, 400);
 
+/** The same words for an operation that does not exist and for one that this connection may not call. */
+const notHere = () =>
+  unsupported('There is no such operation, or this connection cannot call it now.');
+
 /** Finds an operation of the catalog, also one that remote MCP does not offer. */
 export function knownOperation(id: string): OfferedOperation {
   const definition = Object.hasOwn(definitions, id) ? definitions[id] : undefined;
-  if (!definition) throw unsupported('Unknown operation.');
+  if (!definition) throw notHere();
   return { id: id as JsonOperationId, definition };
 }
 
@@ -162,6 +182,11 @@ export function requireEffect({ definition }: OfferedOperation, isChange: boolea
     throw unsupported(
       `Use ${definition.mutating ? 'openkit_call' : 'openkit_read'} for this operation.`
     );
+}
+
+/** Keeps an operation that this connection may not call out of its answers. */
+export function requireCallable(operation: OfferedOperation, isCallable: IsCallable): void {
+  if (!isCallable(operation)) throw notHere();
 }
 
 /** The full contract of one operation. */
@@ -216,11 +241,18 @@ export function rank<T>(query: string, candidates: readonly Candidate<T>[]) {
 
 const searchable = Object.entries(definitions)
   .filter(([, definition]) => operationMcpEligible(definition) && definition.remoteMcp !== 'native')
-  .map(([id, definition]) => ({ id, text: definition.description, row: { id, definition } }));
+  .map(([id, definition]) => ({ id: id as JsonOperationId, definition }))
+  .map((row) => ({ id: row.id, text: row.definition.description, row }));
 
-/** Finds operations that have no Tool of their own, each with a short form of its input. */
-export function searchOperations(query: string) {
-  const found = rank(query, searchable);
+/**
+ * Finds operations that have no Tool of their own, each with a short form of its input. What this
+ * connection may not call counts nowhere, also not in the total.
+ */
+export function searchOperations(query: string, isCallable: IsCallable) {
+  const found = rank(
+    query,
+    searchable.filter(({ row }) => isCallable(row))
+  );
   return {
     ...found,
     items: found.items.map(({ id, definition }) => ({

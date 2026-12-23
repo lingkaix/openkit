@@ -1,5 +1,5 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
-import type { AdmissionReaders } from '../operation-admission.js';
+import { type AdmissionReaders, callableOperations } from '../operation-admission.js';
 import type { OperationImplementations } from '../operation-contract.js';
 import {
   createOperationEngine,
@@ -26,7 +26,6 @@ const UPDATE_COORDINATION_OPERATIONS: ReadonlySet<JsonOperationId> = new Set([
 const NOT_ONE_FILE_CHANGE: ReadonlySet<JsonOperationId> = new Set([
   ...UPDATE_COORDINATION_OPERATIONS,
   'backup.create',
-  'action.call',
   'administration.conversation-submit',
   'composer.transcribe',
   'knowledge.context.prepare',
@@ -85,7 +84,7 @@ export interface CoreComposition {
 export function composeCore(
   base: Omit<
     CoreServices,
-    'admission' | 'invoke' | 'commandIntentChecks' | 'readInFlightCommandCount'
+    'admission' | 'invoke' | 'callable' | 'commandIntentChecks' | 'readInFlightCommandCount'
   >,
   facts: LiveFacts
 ): CoreComposition {
@@ -98,6 +97,7 @@ export function composeCore(
     trackMutating(id, () =>
       NOT_ONE_FILE_CHANGE.has(id) ? run() : getCoreStorageClient(base.dataRoot).asFileWriter(run)
     );
+  const operations: Partial<OperationImplementations> = {};
   let engine: EntryPort | undefined;
   const services: CoreServices = {
     ...base,
@@ -108,9 +108,10 @@ export function composeCore(
       if (!engine) throw new Error('An operation was invoked while the modules were created.');
       return engine(id, value, entry);
     },
+    callable: (entry) =>
+      callableOperations(admission, entry, Object.keys(operations) as JsonOperationId[]),
   };
   const modules = createModules(services);
-  const operations: Partial<OperationImplementations> = {};
   const fileBodies: Partial<Record<JsonOperationId, FileBodyHandler>> = {};
   for (const module of modules) {
     join(operations, module.operations, module.owner);

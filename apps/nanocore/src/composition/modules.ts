@@ -1,3 +1,4 @@
+import { createActionCalls, isActionApproval } from '../action-calls.js';
 import { createTurnAdmission } from '../runtime/turn-admission.js';
 import type { SteerDeliveries } from '../runtime/turn-steer.js';
 import { createAgentsModule } from './agents.js';
@@ -38,10 +39,13 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   const execution = createExecutionModule(services, hosts, gateway);
   const assistant = createAssistantModule(services, gateway);
   const steerDeliveries: SteerDeliveries = new Map();
+  const actions = createActionCalls(services.admission);
   const history = createHistoryModule(
     services,
     execution.readTurnFacts,
-    execution.capturedCall,
+    // An Action needs no Worker, so its owner runs it.
+    (approval) =>
+      isActionApproval(approval) ? actions.runApproved(approval) : execution.capturedCall(approval),
     () => [...steerDeliveries.keys()]
   );
   const admission = createTurnAdmission(services, {
@@ -63,7 +67,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createKnowledgeModule(services, gateway, assistant.turns, execution.bindKnowledgeScan),
     hosts,
     execution,
-    createLightAppsModule(services),
+    createLightAppsModule(services, actions),
     createChannelsModule(services),
     createConfigModule(services),
     appUpdate,

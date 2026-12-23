@@ -3,7 +3,6 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
@@ -33,6 +32,7 @@ import {
   startModelProvider,
   useModelProvider,
 } from './test-support/model-provider-stub.js';
+import { closeAgents, connectAgent, type Issue, issueToken } from './test-support/outside-agent.js';
 import { contentDigest, page } from './test-support/workspace-content.js';
 
 /*
@@ -46,7 +46,6 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 let provider: ModelProvider;
 /** The deployment that every case uses which leaves its people and its settings as they are. */
 let shared: Core;
-const clients = new Set<Client>();
 
 beforeAll(async () => {
   team = await seedTeam();
@@ -57,65 +56,14 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await Promise.all([...clients].map((client) => client.close()));
+  await closeAgents();
   await disposeCores();
   await provider?.close();
 });
 
-type Issue = Readonly<Record<string, unknown>>;
-
-/** The administrator issues a Token for the member. */
-async function issue(core: Core, input: Issue): Promise<{ token: string; tokenId: string }> {
-  const { administrator, member } = team;
-  const issued = ok(
-    await core.call(
-      'token.create',
-      {
-        ownerUserId: member.userId,
-        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-        ...input,
-      },
-      administrator.session
-    )
-  );
-  return { token: issued.token, tokenId: issued.record.tokenId };
-}
-
-/** Connects the SDK client. `legacy` is the protocol before the stateless one. */
-async function connect(core: Core, token: string, mode: 'auto' | 'legacy' = 'auto') {
-  const client = new Client(
-    { name: 'outside-agent', version: '1.0.0' },
-    { versionNegotiation: { mode } }
-  );
-  await client.connect(
-    new StreamableHTTPClientTransport(new URL(`${core.baseUrl}/mcp`), {
-      requestInit: { headers: { authorization: `Bearer ${token}` } },
-    })
-  );
-  clients.add(client);
-  /** Calls one Tool and reads its answer. A refusal is the answer of a call that did nothing. */
-  const use = async (name: string, input: Issue = {}) => {
-    const { content, isError } = await client.callTool({ name, arguments: { ...input } });
-    const texts = (content as { text: string }[]).map(({ text }) => text);
-    return { texts, refused: isError === true, answer: parsed(texts[0]!) };
-  };
-  return {
-    client,
-    use,
-    read: (operation: string, input: Issue = {}) => use('openkit_read', { operation, input }),
-    call: (operation: string, input: Issue = {}, requestId?: string) =>
-      use('openkit_call', { operation, input, ...(requestId ? { requestId } : {}) }),
-  };
-}
-
-// biome-ignore lint/suspicious/noExplicitAny: Each case asserts the fields that its promise names.
-function parsed(text: string): any {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
-  }
-}
+const connect = connectAgent;
+const issue = (core: Core, input: Issue) =>
+  issueToken(core, team.administrator, team.member, input);
 
 const post = (core: Core, token: string | null, init: RequestInit = {}) =>
   core.request('/mcp', {

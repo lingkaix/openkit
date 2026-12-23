@@ -26,17 +26,19 @@ import {
   describeInput,
   describeOperation,
   guideInput,
+  type IsCallable,
   knownOperation,
   nativeOperation,
   type OfferedOperation,
-  REMOTE_MCP_TOOLS,
   rank,
   readInput,
+  requireCallable,
   requireEffect,
   requireFallback,
   requireOffered,
   searchInput,
   searchOperations,
+  toolsFor,
 } from './remote-mcp-tools.js';
 
 /** How many Workspaces one search for Skills reads at the same time. */
@@ -59,7 +61,7 @@ const RECORD_UNKNOWN = {
  * admission decides again. The answers go to a model, so Core refuses what only a person may decide.
  */
 export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): void {
-  const { admission, invoke, readiness, releaseIdentity, runtimeConfig } = services;
+  const { admission, callable, invoke, readiness, releaseIdentity, runtimeConfig } = services;
 
   const exposure = () => ({
     coreDb: admission,
@@ -91,10 +93,13 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       { name: 'openkit', version: releaseIdentity.releaseTag ?? 'unreleased' },
       { capabilities: { tools: {} }, instructions: REMOTE_MCP_INSTRUCTIONS }
     );
-    server.setRequestHandler('tools/list', () => ({ tools: REMOTE_MCP_TOOLS }));
+    const entry = entryOf(actor, c.req.raw.signal);
+    server.setRequestHandler('tools/list', async () => ({
+      tools: toolsFor(await callableNow(entry)),
+    }));
     server.setRequestHandler('tools/call', async ({ params }) => {
       calls += 1;
-      return await answerCall(params, actor, c.req.raw.signal, record);
+      return await answerCall(params, entry, record);
     });
     const response = await serveStatelessMcp(c.req.raw, undefined, () => server);
     if (calls === 0) await record({ outcome: response.ok ? 'succeeded' : 'failed' });
@@ -107,19 +112,8 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
     return c.json({ error: { code: 'method_not_allowed', message: 'Send a POST request.' } }, 405);
   });
 
-  /** Runs one Tool call and records it. A refusal is a Tool result, so that the agent can read it. */
-  async function answerCall(
-    {
-      name,
-      arguments: args = {},
-    }: { name: string; arguments?: Record<string, unknown> | undefined },
-    actor: Actor,
-    signal: AbortSignal,
-    record: (facts: RemoteMcpRequestRecord) => Promise<void>
-  ): Promise<CallToolResult> {
-    /** Only an id of the catalog and a UUID go to the Audit, never what the agent wrote. */
-    const target: { operationId?: string; requestId?: string } = {};
-    const entry = {
+  const entryOf = (actor: Actor, signal: AbortSignal) =>
+    ({
       kind: 'public',
       actor,
       delivery: 'model',
@@ -127,17 +121,40 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       signal,
       // It runs with the authority facts of the call, so a switch that turns off counts at once.
       recheckEntry: () => requireExposure(PolicyInterception.isExposureAvailable(exposure())),
-    } as const satisfies OperationInvocationContext;
+    }) as const satisfies OperationInvocationContext;
+  type ModelEntry = ReturnType<typeof entryOf>;
+
+  const acceptsChange = ({ definition }: OfferedOperation) =>
+    !definition.mutating || readiness().acceptingProductWork;
+
+  /** What this person may call now, which is all that the agent is told about. */
+  const callableNow = async (entry: ModelEntry): Promise<IsCallable> => {
+    const ids = await callable(entry);
+    return (operation) => ids.has(operation.id) && acceptsChange(operation);
+  };
+
+  /** Runs one Tool call and records it. A refusal is a Tool result, so that the agent can read it. */
+  async function answerCall(
+    {
+      name,
+      arguments: args = {},
+    }: { name: string; arguments?: Record<string, unknown> | undefined },
+    entry: ModelEntry,
+    record: (facts: RemoteMcpRequestRecord) => Promise<void>
+  ): Promise<CallToolResult> {
+    /** Only an id of the catalog and a UUID go to the Audit, never what the agent wrote. */
+    const target: { operationId?: string; requestId?: string } = {};
 
     const run = async (
-      { id, definition }: OfferedOperation,
+      operation: OfferedOperation,
       input: Record<string, unknown>,
       named?: string
     ) => {
+      const { id, definition } = operation;
       // What identifies the request can stand beside the input or, where the operation has it, in it.
       const requestId = named ?? RequestIdSchema.safeParse(input.requestId).data;
       if (requestId) target.requestId = requestId;
-      if (definition.mutating && !readiness().acceptingProductWork)
+      if (!acceptsChange(operation))
         throw new OperationError(
           'product_work_unavailable',
           'NanoCore is not accepting product work during the current boot readiness state.',
@@ -165,7 +182,7 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
             asText(
               wanted.kind === 'skill'
                 ? await searchSkills(wanted, entry)
-                : searchOperations(wanted.query)
+                : searchOperations(wanted.query, await callableNow(entry))
             ),
           ];
         }
@@ -175,6 +192,7 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
         case 'openkit_describe': {
           const operation = knownOperation(describeInput.parse(args).operation);
           requireOffered(operation);
+          requireCallable(operation, await callableNow(entry));
           requireFallback(operation);
           return [asText(describeOperation(operation))];
         }
@@ -230,7 +248,6 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
   }
 
   type SkillContent = OperationOutput<'catalog.skill-content-read'>;
-  type ModelEntry = Extract<OperationInvocationContext, { kind: 'public' }>;
 
   /** Adds to the exact bytes of a Skill document its text and the names of its other files. */
   async function readableSkill(

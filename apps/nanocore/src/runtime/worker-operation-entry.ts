@@ -11,7 +11,7 @@ import type { ToolUse } from './worker-tool-server.js';
 
 /** The Worker as the caller of one operation. What the model sends never names its place. */
 export function workerEntry(
-  { scope, snapshotId, supply }: AgentEnvironmentPackage,
+  { scope, snapshotId }: AgentEnvironmentPackage,
   definition: OperationDefinition,
   requestId: string,
   { authorize, signal }: ToolUse
@@ -23,7 +23,6 @@ export function workerEntry(
     kind: 'worker',
     actor: triggerActor,
     lineage: { ...place, launchId, packageSnapshotId: snapshotId },
-    connectors: supply.connectors,
     requestId,
     bindings: Object.fromEntries(
       Object.entries(bindings).filter(([field]) =>

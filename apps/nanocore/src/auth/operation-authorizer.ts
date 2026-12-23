@@ -1173,6 +1173,23 @@ export function classifyUnusableCredentialDenial(
   return unusablePresentedCredentialError(owner, actor) ?? error;
 }
 
+/** The person who acts, and everybody who issued the presented credential or one that it came from. */
+export function peopleBehind(owner: AuthorityDataRoot, actor: Actor): string[] {
+  const authority = requireAuthoritySnapshot(owner);
+  const token =
+    actor.kind === 'token' && actor.tokenId
+      ? readTokenFromAuthority(authority, actor.tokenId)
+      : null;
+  const lineage = token && readTokenLineageFromAuthority(authority, token, new Date());
+  return [
+    ...new Set([
+      actor.userId,
+      ...(lineage?.issuers ?? []).map(({ ownerUserId }) => ownerUserId),
+      ...(lineage?.terminalUserId ? [lineage.terminalUserId] : []),
+    ]),
+  ];
+}
+
 /** Candidate-first collection admission shared by catalog guards and native operation invocation. */
 export function authorizedWorkspaceSet(
   owner: AuthorityDataRoot,

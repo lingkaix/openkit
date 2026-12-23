@@ -1,4 +1,4 @@
-import type { BootReadinessSnapshot, JsonOperationId } from '@openkit/app-api-schemas';
+import type { BootReadinessSnapshot, JsonOperationId, OperationId } from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
 import type { SearchSource } from '../app-search.js';
 import type { AttentionSource } from '../attention.js';
@@ -6,7 +6,11 @@ import type { AuthVariables } from '../auth/middleware.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { readReleaseIdentity } from '../diagnostics/release-identity.js';
-import type { AdmissionReaders, OperationAdmissionOwner } from '../operation-admission.js';
+import type {
+  AdmissionReaders,
+  OperationAdmissionOwner,
+  PublicEntry,
+} from '../operation-admission.js';
 import type { OperationImplementations } from '../operation-contract.js';
 import type { EntryPort } from '../operation-invocation.js';
 import type { FileBodyHandler } from '../operation-json-routes.js';
@@ -40,6 +44,11 @@ export interface CoreServices {
    * a handler, a route or a background job, never while a module is created.
    */
   readonly invoke: EntryPort;
+  /**
+   * Finds which composed operations a person may call now. It is available after composition, like
+   * `invoke`, which decides each call again.
+   */
+  readonly callable: (entry: PublicEntry) => Promise<ReadonlySet<OperationId>>;
   /** Instantaneous count of admitted mutating commands currently running in this process. */
   readonly readInFlightCommandCount: () => number;
   /** The checks that the modules supply. It is complete after composition, like `invoke`. */

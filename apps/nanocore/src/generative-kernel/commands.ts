@@ -18,8 +18,18 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { lightAppTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { boundedKernelResponse, unavailableCatalogItem } from './app-model.js';
-import { appInventoryOperations, kernelOperations, type Sender } from './app-operations.js';
+import {
+  boundedKernelResponse,
+  parseBatchEntries,
+  resolveCollection,
+  unavailableCatalogItem,
+} from './app-model.js';
+import {
+  type ActionCall,
+  appInventoryOperations,
+  kernelOperations,
+  type Sender,
+} from './app-operations.js';
 
 import { KernelCommandError } from './errors.js';
 import { withSnapshot } from './schema-update.js';
@@ -60,7 +70,7 @@ export function appSender(context: AdmittedOperationContext): Sender {
   };
 }
 
-interface Access {
+export interface Access {
   dataRoot: string;
   workspaceId: string;
   caller: StorageCaller;
@@ -128,15 +138,45 @@ async function pageOfApps(access: Access, input: OperationInput<'kernel.apps.lis
   );
 }
 
-export function createKernelOperations(dataRoot: string) {
+/** The Apps of one Workspace, for the caller of an admitted call. */
+export const lightAppAccess = (
+  dataRoot: string,
+  workspaceId: string,
+  { caller, signal, recheckAdmission }: AdmittedOperationContext
+): Access => ({ dataRoot, workspaceId, caller, signal, recheckAdmission });
+
+/** Tells whether people prohibited the Actions of a Workspace to a caller, or ask to approve them. */
+export type RestrictsActions = (context: AdmittedOperationContext, workspaceId: string) => boolean;
+
+export function createKernelOperations(dataRoot: string, restrictsActions: RestrictsActions) {
   const client = () => getCoreStorageClient(dataRoot);
-  const scope = (workspaceId: string, context: AdmittedOperationContext): Access => ({
-    dataRoot,
-    workspaceId,
-    caller: context.caller,
-    signal: context.signal,
-    recheckAdmission: context.recheckAdmission,
-  });
+  const scope = (workspaceId: string, context: AdmittedOperationContext) =>
+    lightAppAccess(dataRoot, workspaceId, context);
+  /** A plain create is no way around a condition on the Action that creates the same record. */
+  const requireNoActionRoute = async (
+    input: OperationInput<'kernel.records.create'> | OperationInput<'kernel.records.batch'>,
+    context: AdmittedOperationContext
+  ): Promise<void> => {
+    const { workspaceId, appId, schemaRevision } = input;
+    if (!restrictsActions(context, workspaceId)) return;
+    const { schema } = await inspect(scope(workspaceId, context), appId);
+    // Without the schema of this revision, the write itself refuses.
+    if (schema?.schemaRevision !== schemaRevision) return;
+    const created = validateKernelInput(() =>
+      'requests' in input
+        ? parseBatchEntries(schema, input).flatMap((entry) =>
+            entry.method === 'POST' ? [entry.collection.id] : []
+          )
+        : [resolveCollection(schema, input.collection).id]
+    );
+    const action = schema.exports?.find(({ collection }) => created.includes(collection));
+    if (action)
+      throw new OperationError(
+        'action_required',
+        `The App exports this change as the Action ${action.id}, and a rule of this Workspace restricts Actions for you. Use action.call.`,
+        403
+      );
+  };
   const app = async (
     input: { workspaceId: string; appId: string },
     context: AdmittedOperationContext,
@@ -264,15 +304,16 @@ export function createKernelOperations(dataRoot: string) {
         { caller: context.caller, input },
         { signal: context.signal }
       ),
-    'kernel.records.create': async (input, context) =>
-      (
-        await client().write(
-          await app(input, context, 'write'),
-          operations.createRecord,
-          command(input, context),
-          { signal: context.signal }
-        )
-      ).value,
+    'kernel.records.create': async (input, context) => {
+      await requireNoActionRoute(input, context);
+      const { value } = await client().write(
+        await app(input, context, 'write'),
+        operations.createRecord,
+        command(input, context),
+        { signal: context.signal }
+      );
+      return value;
+    },
     'kernel.records.update': async (input, context) =>
       (
         await client().write(
@@ -282,15 +323,16 @@ export function createKernelOperations(dataRoot: string) {
           { signal: context.signal }
         )
       ).value,
-    'kernel.records.batch': async (input, context) =>
-      (
-        await client().write(
-          await app(input, context, 'write'),
-          operations.batch,
-          command(input, context),
-          { signal: context.signal }
-        )
-      ).value,
+    'kernel.records.batch': async (input, context) => {
+      await requireNoActionRoute(input, context);
+      const { value } = await client().write(
+        await app(input, context, 'write'),
+        operations.batch,
+        command(input, context),
+        { signal: context.signal }
+      );
+      return value;
+    },
     'kernel.format.upgrade': () => {
       throw new OperationError(
         'unsupported_operation',
@@ -361,7 +403,9 @@ async function resolveLightAppActions(context: Access, appId: string) {
   });
 }
 export type LightAppAction = Awaited<ReturnType<typeof resolveLightAppActions>>[number];
-async function* currentLightAppActions(context: Access, requestedAppId?: string) {
+
+/** Lists the Actions of each App of a Workspace, or of one App. */
+export async function* currentLightAppActions(context: Access, requestedAppId?: string) {
   if (requestedAppId) {
     yield await resolveLightAppActions(context, requestedAppId);
     return;
@@ -374,4 +418,55 @@ async function* currentLightAppActions(context: Access, requestedAppId?: string)
     if (page * perPage >= totalItems) return;
   }
 }
-export const lightAppsPort = Object.freeze({ currentLightAppActions });
+
+const actionRequest = (context: AdmittedOperationContext, input: ActionCall) => ({
+  caller: context.caller,
+  sender: appSender(context),
+  input,
+});
+
+/**
+ * Finds what an earlier call with the same request id created, without a new effect. The same id with
+ * other content or from another caller is refused.
+ */
+export async function findActionResult(
+  access: Access,
+  context: AdmittedOperationContext,
+  input: ActionCall
+): Promise<{ readonly id: string } | null> {
+  const found = await getCoreStorageClient(access.dataRoot).findReplay(
+    await existingTarget(access, input.appId, 'write'),
+    operations.callAction,
+    actionRequest(context, input),
+    { signal: access.signal }
+  );
+  return found && (found.value as { readonly id: string });
+}
+
+/** Refuses values that the App would not accept, before a person has to look at them. */
+export async function checkLightAppAction(access: Access, input: ActionCall): Promise<void> {
+  await getCoreStorageClient(access.dataRoot).read(
+    await existingTarget(access, input.appId, 'read'),
+    operations.checkAction,
+    { caller: access.caller, input },
+    { signal: access.signal }
+  );
+}
+
+/** Creates the record of one Action. The App keeps one result for each request id. */
+export async function callLightAppAction(
+  access: Access,
+  context: AdmittedOperationContext,
+  input: ActionCall
+): Promise<{ readonly id: string }> {
+  const target = await existingTarget(access, input.appId, 'write');
+  // Last, so that what Policy says now is what the write goes out with.
+  await access.recheckAdmission?.();
+  const { value } = await getCoreStorageClient(access.dataRoot).write(
+    target,
+    operations.callAction,
+    actionRequest(context, input),
+    { signal: access.signal }
+  );
+  return value;
+}

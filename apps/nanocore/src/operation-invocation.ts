@@ -75,8 +75,10 @@ export function createOperationEngine<const T extends Partial<OperationImplement
         };
         const recheckAdmission = (): Promise<void> =>
           admission.run((current) => {
-            if ('scope' in current.context)
-              context.scope = (current.context as AdmittedOperationContext).scope;
+            if ('scope' in current.context) {
+              const { scope, approvalRequirement } = current.context as AdmittedOperationContext;
+              Object.assign(context, { scope, approvalRequirement });
+            }
           });
         if (admitted.kind !== 'bootstrap') Object.assign(context, { recheckAdmission });
         const readsWorkspace = !definition.mutating && context.scope?.kind === 'workspace';

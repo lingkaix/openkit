@@ -48,6 +48,35 @@ export interface PolicyProposal {
   readonly restrictingPrincipals?: readonly PolicyProposal['subject']['principal'][];
 }
 
+/** One active human restriction, as its author published it. */
+export type HumanCondition = z.infer<typeof PolicyPermissionV1Schema>;
+
+/** The Action rights that a human condition can restrict. Only execution has a way to ask for approval. */
+const ACTION_CONDITION_EFFECTS = {
+  'action.discover': ['prohibit'],
+  'action.read': ['prohibit'],
+  'action.execute': ['prohibit', 'require_approval'],
+} satisfies Partial<Record<OperationPolicy, HumanCondition['effect'][]>>;
+export type ActionConditionRight = keyof typeof ACTION_CONDITION_EFFECTS;
+
+/** True for a right whose decision also reads the human Action conditions. */
+export function isActionConditionRight(operation: string): operation is ActionConditionRight {
+  return Object.hasOwn(ACTION_CONDITION_EFFECTS, operation);
+}
+
+function isWorkspaceContainer(
+  resource: z.infer<typeof PolicyResourceV1Schema>,
+  workspaceId: string
+): boolean {
+  return (
+    resource.kind === 'container' &&
+    resource.container.owner.kind === 'workspace' &&
+    resource.container.owner.workspaceId === workspaceId &&
+    resource.container.kind === 'workspace' &&
+    resource.container.id === workspaceId
+  );
+}
+
 /** Derives supported points from the same operation definition, without another registry. */
 export function policyOperationDefinition(operation: string): {
   readonly policyOperation: OperationPolicy;
@@ -508,6 +537,36 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
     if (
       statement.kind === 'permission' &&
       statement.grant.kind === 'ordinary' &&
+      statement.authority.kind === 'human' &&
+      statement.scope.actions.some((action) => isActionConditionRight(action))
+    ) {
+      const anchor = statement.lifetime.anchor;
+      const workspaceId = anchor.owner.kind === 'workspace' ? anchor.owner.workspaceId : null;
+      if (
+        statement.scope.actions.some(
+          (action) =>
+            !isActionConditionRight(action) ||
+            !ACTION_CONDITION_EFFECTS[action].some((effect) => effect === statement.effect)
+        ) ||
+        statement.author.kind !== 'human' ||
+        statement.author.id !== statement.authority.userId ||
+        anchor.owner.kind !== 'workspace' ||
+        anchor.kind !== 'workspace' ||
+        anchor.id !== anchor.owner.workspaceId ||
+        statement.lifetime.uses !== undefined ||
+        statement.scope.subjects.some((subject) => subject.kind !== 'human') ||
+        statement.scope.resources.some(
+          (resource) => !isWorkspaceContainer(resource, workspaceId ?? '')
+        )
+      )
+        throw new Error(
+          'Human Action conditions require human subjects and the exact Workspace, without finite uses. Only action.execute can require approval.'
+        );
+      continue;
+    }
+    if (
+      statement.kind === 'permission' &&
+      statement.grant.kind === 'ordinary' &&
       statement.authority.kind === 'human'
     ) {
       const anchor = statement.lifetime.anchor;
@@ -950,50 +1009,77 @@ export function selectHumanToolConditions(input: {
   };
   readonly authorCurrent: (userId: string) => boolean;
   readonly now?: number;
-}): z.infer<typeof PolicyPermissionV1Schema>[] {
+}): HumanCondition[] {
+  const { workspaceId, serverId, toolName } = input.proposal;
+  return selectHumanConditions({
+    ...input,
+    workspaceId,
+    principals: [input.proposal.subject.principal, ...(input.proposal.restrictingPrincipals ?? [])],
+    action: 'tool.use',
+    matches: (resource) =>
+      resource.kind === 'mcp-tool' &&
+      resource.workspaceId === workspaceId &&
+      resource.serverId === serverId &&
+      resource.toolName === toolName,
+  });
+}
+
+/** Current Action conditions on one Workspace for the caller and every User that bounds its credential. */
+export function selectHumanActionConditions(input: {
+  readonly document: PolicyDocumentV1;
+  readonly workspaceId: string;
+  readonly userIds: readonly string[];
+  readonly action: ActionConditionRight;
+  readonly authorCurrent: (userId: string) => boolean;
+  readonly now?: number;
+}): HumanCondition[] {
+  return selectHumanConditions({
+    ...input,
+    principals: input.userIds.map((id) => ({ kind: 'human', id })),
+    matches: (resource) => isWorkspaceContainer(resource, input.workspaceId),
+  });
+}
+
+/** One selection for every human condition: the owners differ only in the right and the resource. */
+function selectHumanConditions(input: {
+  readonly document: PolicyDocumentV1;
+  readonly workspaceId: string;
+  readonly principals: readonly PolicyProposal['subject']['principal'][];
+  readonly action: string;
+  readonly matches: (resource: z.infer<typeof PolicyResourceV1Schema>) => boolean;
+  readonly authorCurrent: (userId: string) => boolean;
+  readonly now?: number;
+}): HumanCondition[] {
   const now = input.now ?? Date.now();
-  return input.document.statements.filter(
-    (statement): statement is z.infer<typeof PolicyPermissionV1Schema> => {
-      if (
-        statement.kind !== 'permission' ||
-        statement.state !== 'active' ||
-        statement.grant.kind !== 'ordinary' ||
-        statement.authority.kind !== 'human' ||
-        statement.author.kind !== 'human' ||
-        !['prohibit', 'require_approval'].includes(statement.effect)
-      )
-        return false;
-      const anchor = statement.lifetime.anchor;
-      if (
-        anchor.owner.kind !== 'workspace' ||
-        anchor.owner.workspaceId !== input.proposal.workspaceId ||
-        anchor.kind !== 'workspace' ||
-        anchor.id !== input.proposal.workspaceId ||
-        (statement.lifetime.notAfter && Date.parse(statement.lifetime.notAfter) <= now)
-      )
-        return false;
-      if (
-        !statement.scope.subjects.some(
-          (subject) =>
-            policyDigest(subject) === policyDigest(input.proposal.subject.principal) ||
-            (input.proposal.restrictingPrincipals ?? []).some(
-              (issuer) => policyDigest(subject) === policyDigest(issuer)
-            )
-        ) ||
-        !statement.scope.actions.includes('tool.use') ||
-        !statement.scope.resources.some(
-          (resource) =>
-            resource.kind === 'mcp-tool' &&
-            resource.workspaceId === input.proposal.workspaceId &&
-            resource.serverId === input.proposal.serverId &&
-            resource.toolName === input.proposal.toolName
-        )
-      )
-        return false;
-      // Lost author authority cannot silently turn a mandatory restriction into permission.
-      if (!input.authorCurrent(statement.author.id))
-        throw new Error('MCP Policy author no longer has current authority.');
-      return true;
-    }
-  );
+  const principals = new Set(input.principals.map((principal) => policyDigest(principal)));
+  return input.document.statements.filter((statement): statement is HumanCondition => {
+    if (
+      statement.kind !== 'permission' ||
+      statement.state !== 'active' ||
+      statement.grant.kind !== 'ordinary' ||
+      statement.authority.kind !== 'human' ||
+      statement.author.kind !== 'human' ||
+      !['prohibit', 'require_approval'].includes(statement.effect)
+    )
+      return false;
+    const anchor = statement.lifetime.anchor;
+    if (
+      anchor.owner.kind !== 'workspace' ||
+      anchor.owner.workspaceId !== input.workspaceId ||
+      anchor.kind !== 'workspace' ||
+      anchor.id !== input.workspaceId ||
+      (statement.lifetime.notAfter && Date.parse(statement.lifetime.notAfter) <= now)
+    )
+      return false;
+    if (
+      !statement.scope.subjects.some((subject) => principals.has(policyDigest(subject))) ||
+      !statement.scope.actions.includes(input.action) ||
+      !statement.scope.resources.some(input.matches)
+    )
+      return false;
+    // Lost author authority cannot silently turn a mandatory restriction into permission.
+    if (!input.authorCurrent(statement.author.id))
+      throw new Error('Policy condition author no longer has current authority.');
+    return true;
+  });
 }

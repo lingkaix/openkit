@@ -1,22 +1,28 @@
-import { type ConnectorActions, createActionOperations } from '../action-operations.js';
+import type { ActionCalls } from '../action-calls.js';
+import { createActionOperations } from '../action-operations.js';
 import { createDefinitionOperations } from '../catalog/light-app-commands.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createPresentationOperations } from '../generative-ui/commands.js';
+import { actionConditions } from '../policy/action-conditions.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-/** Workspace-owned Light Apps and their discoverable exports. */
+/** Workspace-owned Light Apps and the Actions that they export. */
 export function createLightAppsModule(
-  { dataRoot }: Pick<CoreServices, 'dataRoot'>,
-  connectors?: ConnectorActions
+  { admission, dataRoot }: Pick<CoreServices, 'admission' | 'dataRoot'>,
+  actions: ActionCalls
 ): CoreModule {
-  const kernel = createKernelOperations(dataRoot);
+  const kernel = createKernelOperations(
+    dataRoot,
+    (context, workspaceId) =>
+      actionConditions(admission, context, workspaceId, 'action.execute').length > 0
+  );
   return {
     owner: 'Light Apps',
     operations: {
       ...kernel,
       ...createDefinitionOperations(dataRoot),
       ...createPresentationOperations(dataRoot, kernel),
-      ...createActionOperations(dataRoot, connectors),
+      ...createActionOperations(admission, actions),
     },
   };
 }

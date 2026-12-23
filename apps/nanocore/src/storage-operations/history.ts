@@ -3,6 +3,7 @@ import { artifactReviewStorageOperations } from '../artifact-review-storage-oper
 import { artifactStorageOperations } from '../artifact-storage-operations.js';
 import { evaluationStorageOperations } from '../evaluation/evaluation-storage.js';
 import { presentationWrites } from '../generative-ui/presentations.js';
+import { actionApprovalOperations } from '../runtime/action-approval-operations.js';
 import { approvedCommandOperations } from '../runtime/approved-commands.js';
 import { conversationActivityOperations } from '../runtime/conversation-activity.js';
 import { conversationTurnOperations } from '../runtime/conversation-turn-operations.js';
@@ -32,6 +33,7 @@ import { workerEnvironmentHistoryStorageOperations } from '../worker-environment
 
 /** Storage operation bundles that History registers in the storage worker. */
 export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
+  actionApprovalOperations,
   approvedCommandOperations,
   agentOperations,
   artifactReviewStorageOperations,
