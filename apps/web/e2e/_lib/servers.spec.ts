@@ -30,7 +30,12 @@ import {
   toolResult,
 } from '../../../nanocore/src/test-support/outside-host.js';
 import { postWhenCaptureAllows } from './capture-fence.js';
-import { assertNanoCoreBuilt, assertRetrievalKernel, startIsolatedWebStack } from './servers.js';
+import {
+  assertNanoCoreBuilt,
+  assertRetrievalKernel,
+  ownerCookie,
+  startIsolatedWebStack,
+} from './servers.js';
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.
@@ -502,9 +507,8 @@ test('preserves Material delivery and delivers a durable simulator answer on the
     useSimulator: true,
     withWorkers: true,
   });
-  const owner = stack.owner;
-  if (!owner) throw new Error('The server stack created no owner session.');
-  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: owner.session });
+  if (!stack.owner) throw new Error('The server stack created no owner session.');
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   const workspaceId = stack.demo?.workspaceId;
   if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
   const host = stack.host;
@@ -570,7 +574,7 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       request,
       `${stack.coreUrl}/api/app/operations/task.start`,
       {
-        headers: { 'x-openkit-request-id': requestId, ...owner.session },
+        headers: { 'x-openkit-request-id': requestId, ...ownerCookie(stack) },
         data: {
           workspaceId,
           threadId: thread.id,
@@ -675,11 +679,24 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       requestId: randomUUID(),
       answers: { tone: ['Detailed'] },
     });
-    const afterAnswer = await client.operations['thread.dashboard']({
-      workspaceId,
-      threadId: taskThreadId,
-    });
-    const nextTurn = afterAnswer.turns.at(-1)!;
+    // The answer stays for the next Turn. Current Core does not start that Turn itself.
+    const nextRequestId = randomUUID();
+    const nextStarted = await postWhenCaptureAllows(
+      request,
+      `${stack.coreUrl}/api/app/operations/task.start`,
+      {
+        headers: { 'x-openkit-request-id': nextRequestId, ...ownerCookie(stack) },
+        data: {
+          workspaceId,
+          threadId: taskThreadId,
+          input: 'Use the answer and the saved Material revision.',
+          requestId: nextRequestId,
+        },
+      }
+    );
+    expect(nextStarted.status(), await nextStarted.text()).toBe(202);
+    const nextSubmission = StartTaskModeResponseSchema.parse(await nextStarted.json());
+    const nextTurn = nextSubmission.turn;
     expect(nextTurn.id).not.toBe(turn.id);
     let answerTurnCompleted = false;
     for await (const event of client.core.subscribeTurnEvents({

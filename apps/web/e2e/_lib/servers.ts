@@ -37,6 +37,8 @@ import {
   startStandInWorkers,
 } from './stand-in-workers.js';
 
+export { bindTeamEcho, holdTurn } from './stand-in-workers.js';
+
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const repoRoot = resolve(webRoot, '../..');
 const nanoCoreRoot = join(repoRoot, 'apps', 'nanocore');
@@ -466,6 +468,29 @@ export async function completeServerBootstrap(
   owner: ServerBootstrapOwner
 ): Promise<string> {
   return (await bootstrapOwner(stack, owner)).ownerUserId;
+}
+
+/** Starts a server-mode stack whose stand-in Host can run Worker Turns. */
+export function startWorkerWebStack(): Promise<IsolatedWebStack> {
+  return startIsolatedWebStack({ mode: 'server', useSimulator: true, withWorkers: true });
+}
+
+/** Cookie of the owner that a Worker stack bootstrapped. */
+export function ownerCookie(stack: IsolatedWebStack): { cookie: string } {
+  const cookie = stack.owner?.session.cookie;
+  if (!cookie) throw new Error('The server stack created no owner session.');
+  return { cookie };
+}
+
+/** Signs the bootstrapped owner into the browser of a Worker stack. */
+export async function signInStandInOwner(stack: IsolatedWebStack, page: Page): Promise<void> {
+  const owner = stack.owner;
+  if (!owner) throw new Error('The server stack created no owner session.');
+  await page.goto(stack.webUrl);
+  await page.getByRole('textbox', { name: 'Email' }).fill(owner.email);
+  await page.getByLabel('Password').fill(owner.password);
+  await page.getByRole('button', { name: 'Sign in' }).last().click();
+  await page.getByRole('main', { name: 'Workspace' }).waitFor();
 }
 
 /** Browser actions use an owner session. Only the Node client has the delegated supply credential. */

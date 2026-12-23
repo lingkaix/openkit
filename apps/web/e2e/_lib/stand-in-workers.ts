@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
+import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type {
   Caller,
@@ -10,15 +11,18 @@ import type {
   Reply,
 } from '../../../nanocore/src/test-support/core-process.js';
 import { ok } from '../../../nanocore/src/test-support/core-process.js';
+import { createMcpHttpStub } from '../../../nanocore/src/test-support/mcp-http-stub.js';
 import {
   useModelProvider as applyModelProvider,
   type ModelProvider,
   startModelProvider,
 } from '../../../nanocore/src/test-support/model-provider-stub.js';
 import {
+  accepted,
   activateImage,
   OutsideHost,
   prepareImage,
+  type WorkerScript,
 } from '../../../nanocore/src/test-support/outside-host.js';
 
 /** Owner session that a server-mode browser stack uses for public operations. */
@@ -27,6 +31,7 @@ export interface StandInOwner {
   readonly password: string;
   readonly session: Caller;
   readonly token: string;
+  readonly tokenId: string;
 }
 
 /** Running stand-in Host and the model provider that Worker Turns call. */
@@ -185,6 +190,7 @@ export async function bootstrapStandInOwner(
     password,
     session: { cookie, authorization: `Bearer ${body.token}` },
     token: body.token,
+    tokenId: body.record.tokenId,
   };
 }
 
@@ -207,6 +213,7 @@ export async function startStandInWorkers(
   const owner = await bootstrapStandInOwner(coreUrl, dataRoot, origin);
   const core = publicCore(coreUrl, dataRoot);
   const session = { cookie: owner.session.cookie ?? '' };
+  ok(await core.call('token.set-delegation', { tokenId: owner.tokenId, enabled: true }, session));
   const administrator: Person = {
     userId: 'owner',
     email: owner.email,
@@ -242,4 +249,101 @@ export async function startStandInWorkers(
 /** Reconnects the same Host after Core starts again on the same Data Root. */
 export async function reconnectStandInHost(workers: StandInWorkers): Promise<void> {
   await workers.host.connect();
+}
+
+/** One administrator call. Some runtime schemas refuse a body requestId. */
+async function administratorCall(
+  coreUrl: string,
+  token: string,
+  operation: string,
+  input: Readonly<Record<string, unknown>>
+): Promise<Record<string, unknown>> {
+  const response = await fetch(`${coreUrl}/api/app/operations/${operation}`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-openkit-request-id': randomUUID(),
+    },
+    body: JSON.stringify(input),
+  });
+  const raw = await response.text();
+  if (!response.ok) {
+    throw new Error(`${operation} returned HTTP ${response.status}: ${raw}`);
+  }
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+/**
+ * Starts one team echo server, names it on the Agent, and binds it to the Workspace.
+ * Built-in OpenKit Tools leave no Tool-call Item; a team server does.
+ */
+export async function bindTeamEcho(
+  coreUrl: string,
+  workspaceId: string,
+  token: string
+): Promise<{ close(): Promise<void> }> {
+  const upstream = await createMcpHttpStub({ echoStructured: true });
+  const client = createCoreClient({
+    baseUrl: coreUrl,
+    headers: { authorization: `Bearer ${token}` },
+  });
+  try {
+    const agent = await administratorCall(coreUrl, token, 'runtime.file-read', {
+      id: 'agents/codex.agent.jsonc',
+    });
+    const file = agent.file as { revision?: string | null };
+    const manifest = JSON.parse(String(agent.content)) as { mcp?: Array<{ id: string }> };
+    if (!manifest.mcp?.some((server) => server.id === 'echo')) {
+      await administratorCall(coreUrl, token, 'runtime.file-update', {
+        id: 'agents/codex.agent.jsonc',
+        kind: 'agent',
+        expectedRevision: file.revision,
+        content: JSON.stringify({ ...manifest, mcp: [{ id: 'echo' }] }),
+      });
+    }
+    const catalog = await client.operations['catalog.read']({ workspaceId });
+    const created = await client.operations['catalog.mcp-create']({
+      workspaceId,
+      id: 'echo',
+      displayName: 'Echo fixture',
+      allowedTools: ['echo'],
+      declaration: { kind: 'http', endpoint: upstream.url },
+      expectedRevision: catalog.revision,
+      requestId: randomUUID(),
+    });
+    await client.operations['catalog.mcp-binding']({
+      workspaceId,
+      mcpId: created.entry.id,
+      allowedTools: ['echo'],
+      enabled: true,
+      schemaPolicy: 'tracking',
+      timeoutMs: 10_000,
+      credentialBindings: [],
+      bindingRevision: created.entry.bindingRevision,
+      expectedRevision: created.revision,
+      requestId: randomUUID(),
+    });
+  } catch (error) {
+    await upstream.close();
+    throw error;
+  }
+  return { close: () => upstream.close() };
+}
+
+/** Holds one Worker Turn open until the case releases it. */
+export function holdTurn(): { readonly worker: WorkerScript; release(): void } {
+  let release = (): void => undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    worker: async (turn) => {
+      await turn.start();
+      await held;
+      turn.say('The work is done.');
+      accepted(await turn.finish());
+    },
+    release: () => release(),
+  };
 }

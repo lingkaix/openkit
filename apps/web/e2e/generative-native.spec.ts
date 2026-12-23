@@ -1,11 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
+import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  bindTeamEcho,
+  type IsolatedWebStack,
+  ownerCookie,
+  signInStandInOwner,
+  startIsolatedWebStack,
+} from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
+let echo: { close(): Promise<void> } | null = null;
 
 test.afterEach(async () => {
+  await echo?.close();
+  echo = null;
   await stack?.stop();
   stack = null;
 });
@@ -15,11 +25,24 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   page,
 }) => {
   test.setTimeout(180_000);
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  stack = await startIsolatedWebStack({
+    mode: 'server',
+    useSimulator: true,
+    withWorkers: true,
+  });
   const demo = stack.demo;
-  if (!demo) throw new Error('The local stack created no Demo Workspace.');
+  if (!demo) throw new Error('The server stack created no Demo Workspace.');
+  const host = stack.host;
+  if (!host) throw new Error('The server stack prepared no stand-in Host.');
+  let releaseTurn = (): void => undefined;
+  const turnHeld = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+  const session = ownerCookie(stack);
   const { workspaceId, threadId } = demo;
   const coreUrl = stack.coreUrl;
+  if (!stack.owner) throw new Error('The server stack created no owner session.');
+  echo = await bindTeamEcho(coreUrl, workspaceId, stack.owner.token);
 
   const operation = async (name: string, input: unknown) => {
     const body = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
@@ -29,7 +52,11 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
         : randomUUID();
     const response = await fetch(`${coreUrl}/api/app/operations/${name}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+      headers: {
+        'content-type': 'application/json',
+        'x-openkit-request-id': requestId,
+        ...session,
+      },
       body: JSON.stringify(input),
     });
     const bodyText = await response.text();
@@ -94,12 +121,19 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     app.schema as { collections: Array<{ id: string; fields: Array<{ id: string }> }> }
   ).collections[0]!;
 
+  host.worker = async (turn) => {
+    await turn.start();
+    toolResult(await turn.tool('echo', 'echo', { message: 'independent observation' }));
+    await turnHeld;
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
   const requestId = randomUUID();
   const started = await postWhenCaptureAllows(
     page.request,
     `${coreUrl}/api/app/operations/task.start`,
     {
-      headers: { 'x-openkit-request-id': requestId },
+      headers: { 'x-openkit-request-id': requestId, ...session },
       data: {
         workspaceId,
         threadId,
@@ -196,13 +230,20 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   });
   const notePresentationId = notePresentation.id as string;
 
-  const items = (await operation('thread.items', { workspaceId, threadId, limit: 100 })) as {
-    items?: Array<{ id: string; type?: string; tool?: string; result?: string }>;
-  };
-  const source = items.items?.find(
-    (item) => item.type === 'tool-call' && item.tool === 'selected-source-query'
-  );
-  expect(source, 'The Thread must show the independent Tool source.').toBeTruthy();
+  let source: { id: string; type?: string; tool?: string; result?: string } | undefined;
+  await expect
+    .poll(
+      async () => {
+        if (host.failure) throw host.failure;
+        const items = (await operation('thread.items', { workspaceId, threadId, limit: 100 })) as {
+          items?: Array<{ id: string; type?: string; tool?: string; result?: string }>;
+        };
+        source = items.items?.find((item) => item.type === 'tool-call' && item.tool === 'echo');
+        return source?.id;
+      },
+      { timeout: 20_000, message: 'The Thread must show the independent Tool source.' }
+    )
+    .toBeTruthy();
   const sourceText = source!.result ?? '';
   await operation('generative-ui.publish', {
     workspaceId,
@@ -247,6 +288,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       .toBe(2);
   };
   await waitForBothPresentations();
+  await signInStandInOwner(stack, page);
   await page.goto(`${stack.webUrl}/chat/${workspaceId}/${threadId}`);
   const note = page.getByRole('textbox', { name: 'Local note', exact: true });
   const noteCard = page.locator('.ok-card').filter({ has: note }).last();
@@ -292,7 +334,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     data: { note: 'Concurrent owner note' },
   });
   await page.getByRole('button', { name: 'Save local note', exact: true }).click();
-  await expect(page.getByText('Record revision is stale.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Operation conflict.', { exact: true })).toBeVisible();
   await expect(note).toHaveValue('Keep this unsaved draft');
   expect(
     (
@@ -305,14 +347,10 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       })) as { data: { note: string } }
     ).data.note
   ).toBe('Concurrent owner note');
-  await expect(
-    page.getByText('Source history · selected-source-query', { exact: true })
-  ).toBeVisible();
-  await expect(
-    page
-      .getByText('External source observation: 3 matches.', { exact: true })
-      .filter({ visible: true })
-  ).toHaveCount(1);
+  await expect(page.getByText('Source history · echo', { exact: true })).toBeVisible();
+  await expect(page.getByText(sourceText, { exact: true }).filter({ visible: true })).toHaveCount(
+    1
+  );
 
   await stack.restartCore();
   await waitForBothPresentations();
@@ -353,4 +391,5 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       })) as { revision: number }
     ).revision
   ).toBe(4);
+  releaseTurn();
 });
