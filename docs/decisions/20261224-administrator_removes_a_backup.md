@@ -43,7 +43,7 @@ Engineering Doctrine D-P6, D-P13 and D-P15. Core anchors A-STO-101 and A-FLT-57.
 - `packages/protocol/src/operations.ts` and `packages/app-api-schemas/src/workspace-snapshot-operations.ts`: the added operation `workspace.backup-remove`.
 - `packages/app-api-schemas/src/workspace-sharing.ts` and `workspace-operations.ts`: the added optional member `remainingBackupIds` in the answers of `workspace.delete` and `workspace.archive`. `release-notes/v0.2.0-breaking-list.txt` names the changed digest of `workspace.delete`.
 - No retained format changes. The request receipt and the audit events use the existing tables.
-- `apps/nanocore/src/contract/a-backup-is-removed-for-good.test.ts` owns the behavior.
+- `apps/nanocore/src/storage/a-backup-is-removed-for-good.contract.test.ts` owns the behavior.
 
 ## Reasoning
 

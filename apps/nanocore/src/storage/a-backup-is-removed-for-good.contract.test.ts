@@ -4,7 +4,6 @@ import { chmod, mkdir, readdir, rename, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import {
   type Caller,
   type Core,
@@ -16,6 +15,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 
 /** Codes with which Core says that another storage operation holds the Workspace for a moment. */
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];

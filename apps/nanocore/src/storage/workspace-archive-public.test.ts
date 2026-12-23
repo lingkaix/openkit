@@ -66,8 +66,10 @@ it('Deleted discloses only the initiating person’s archive outcome', async () 
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const requestId = randomUUID();
   const input = { workspaceId, deleteAfter: true };
-  const result = { workspaceId, state: 'deleted' };
-  expect(ok(await core.call('workspace.archive', input, owner.session, requestId))).toEqual(result);
+  const result = ok(await core.call('workspace.archive', input, owner.session, requestId));
+  // The person also learns which backup is left of the Workspace.
+  const remainingBackupIds = [expect.stringMatching(/^wsbak_/)];
+  expect(result).toEqual({ workspaceId, state: 'deleted', remainingBackupIds });
   expect(ok(await core.call('workspace.archive', input, owner.session, requestId))).toEqual(result);
   for (const actor of [administrator, member]) {
     const denied = await core.call('workspace.archive', input, actor.session, requestId);
