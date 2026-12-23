@@ -25,7 +25,10 @@ beforeEach(() => {
     caller: { kind: 'user', userId, isDeploymentAdministrator: true },
     scope: { kind: 'workspace', workspaceId },
   };
-  ops = { ...createDefinitionOperations(dataRoot), ...createKernelOperations(dataRoot) };
+  ops = {
+    ...createDefinitionOperations(dataRoot),
+    ...createKernelOperations(dataRoot, () => false),
+  };
   proposal = {
     workspaceId,
     requestId: randomUUID(),

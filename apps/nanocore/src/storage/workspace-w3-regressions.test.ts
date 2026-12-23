@@ -202,7 +202,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const workspaceId = created.id;
 
     // Create a Light App and write 'before'.
-    const kernel = createKernelOperations(dataRoot);
+    const kernel = createKernelOperations(dataRoot, () => false);
     const app = await kernel['kernel.apps.create'](
       {
         workspaceId,
@@ -891,7 +891,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     writeFileSync(join(wsRoot, 'files', 'notes-wal'), 'user wal notes\n');
     writeFileSync(join(wsRoot, 'files', 'orphan.sqlite-journal'), 'not a real db sidecar\n');
 
-    const kernel = createKernelOperations(dataRoot);
+    const kernel = createKernelOperations(dataRoot, () => false);
     const app = await kernel['kernel.apps.create'](
       {
         workspaceId,
@@ -1993,7 +1993,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     seedUser(adminId, 'rev9306-a1@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
     const ctx = makeAdmittedContext(adminId, true);
-    const kernel = createKernelOperations(dataRoot);
+    const kernel = createKernelOperations(dataRoot, () => false);
 
     // Part 1: Light App missing its data.sqlite refuses capture AND refuses tampered verification.
     const appWs = await createWorkspaceOffMain(dataRoot, {

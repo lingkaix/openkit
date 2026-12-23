@@ -616,6 +616,7 @@ describe('Hosts shared off-Main storage contract', () => {
 
     const services = {
       dataRoot,
+      admission: { dataRoot },
       mode: 'server',
       runtimeConfig: {
         current: () => ({

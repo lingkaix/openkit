@@ -28,7 +28,10 @@ const history = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, ca
 beforeEach(async () => {
   fixture = createStorageFixture([userId, otherMember]);
   const { dataRoot, workspaceId } = fixture;
-  operations = createPresentationOperations(dataRoot, createKernelOperations(dataRoot));
+  operations = createPresentationOperations(
+    dataRoot,
+    createKernelOperations(dataRoot, () => false)
+  );
   const owner = { kind: 'workspace' as const, workspaceId };
   const actor = { kind: 'user' as const, id: userId };
   const { id: threadId } = await openThread(history(), {

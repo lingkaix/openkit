@@ -245,7 +245,7 @@ describe('what an export of a Workspace holds', () => {
     });
     await endTurn(asCore, turnId, { outcome: 'completed', completedAt: NOW });
     // Create a Light App and mutate a record so app-local audit_events carries both events.
-    const kernelOps = createKernelOperations(dataRoot);
+    const kernelOps = createKernelOperations(dataRoot, () => false);
     const kernelCtx = {
       kind: 'public' as const,
       actor: { kind: 'local' as const, userId: owner.userId },

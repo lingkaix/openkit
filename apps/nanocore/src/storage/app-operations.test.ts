@@ -24,7 +24,7 @@ let proposal: OperationInput<'kernel.apps.create'>;
 beforeEach(() => {
   fixture = createStorageFixture([userId]);
   const { workspaceId, dataRoot } = fixture;
-  operations = createKernelOperations(dataRoot);
+  operations = createKernelOperations(dataRoot, () => false);
   caller = {
     kind: 'public',
     actor: { kind: 'session', userId },
