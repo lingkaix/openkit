@@ -10,15 +10,15 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import * as resourceCatalog from '../catalog/resource-catalog.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import { createVaultModule } from '../composition/vault.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { coreDbPath } from '../storage/fs-layout.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
-import * as resourceCatalog from './resource-catalog.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { coreDbPath } from './fs-layout.js';
 
 function connectorDeclaration(summary: string) {
   return {
