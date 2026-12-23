@@ -244,10 +244,10 @@ export async function remainingBackupIds(
     const { backups, unreadable } = await fileWorkerListWorkspaceBackups({ dataRoot, workspaceId });
     // Somebody can put another directory there. It is no backup of Core, and Core does not remove it.
     const isBackup = (name: string) => WorkspaceBackupIdSchema.safeParse(name).success;
-    const strays = unreadable.filter((name) => !isBackup(name));
-    if (strays.length > 0)
+    const strays = unreadable.filter((name) => !isBackup(name)).length;
+    if (strays > 0)
       console.warn(
-        `Workspace ${workspaceId}: Core did not make what stands among its backups: ${JSON.stringify(strays)}.`
+        `Workspace ${workspaceId}: ${strays} files or directories among its backups are none of Core.`
       );
     return {
       remainingBackupIds: [
