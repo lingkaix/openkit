@@ -59,11 +59,9 @@ export { WorkerControlGatewayError } from '../operation-error.js';
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText } from '@openkit/protocol';
 import {
   type WorkerControlHeartbeatStatus as ProtocolWorkerControlHeartbeatStatus,
   type WorkerCanonicalEventRecord,
-  WorkerCanonicalEventRecordReaderSchema,
   type WorkerCapabilityCallSummary,
   type WorkerControlResponseEnvelope,
   WorkerControlResponseEnvelopeSchema,
@@ -86,15 +84,6 @@ export function workerControlEventReceipt(record: WorkerCanonicalEventRecord): u
       },
     },
   };
-}
-
-function observationOmissionFingerprint(record: WorkerCanonicalEventRecord): string {
-  return canonicalJsonText({
-    observationOmitted: true,
-    sha256: createHash('sha256')
-      .update(canonicalJsonText(workerControlEventReceipt(record)))
-      .digest('hex'),
-  });
 }
 
 /** Tells a Worker that this observation was not kept and that it stops sending them. */
@@ -485,24 +474,6 @@ export type WorkerControlFinalStatusAcceptedHook = (
 ) => void;
 
 /**
- * Input shared by authenticated worker control requests.
- */
-interface AuthenticatedWorkerControlInput {
-  /** HTTP Authorization header value. */
-  authorization: string | null;
-  /** Explicit worker-control family selected by the HTTP route. */
-  tokenFamily?: 'worker-control';
-  /** Worker-provided lineage for request binding. */
-  lineage: WorkerControlLineage;
-  /** Reports gateway-owned lineage only after the existing authentication and binding checks. */
-  onAuthenticated?: ((lineage: WorkerControlLineage) => void) | undefined;
-  /** Original request cancellation, carried into the bounded owner wait. */
-  signal?: AbortSignal | undefined;
-  /** Current shared resource restriction, never an authentication verdict. */
-  recheckAdmission?: (() => void) | undefined;
-}
-
-/**
  * Mutable session state retained by the process-local control gateway.
  */
 interface WorkerControlSessionState {
@@ -745,181 +716,6 @@ export class WorkerControlGateway {
     return this.requireEnvironmentPackage(state);
   }
 
-  /**
-   * Appends one canonical live event emitted by the authenticated worker.
-   *
-   * @param input Authenticated canonical event append request.
-   * @returns Worker-control response envelope with the next expected event sequence.
-   */
-  public async appendEvent(
-    input: AuthenticatedWorkerControlInput & {
-      /** Canonical worker event record to validate and append. */
-      record: unknown;
-    }
-  ): Promise<WorkerControlResponseEnvelope> {
-    const read = async () => {
-      try {
-        return await this.requireSession(input);
-      } catch (error) {
-        if (
-          !(error instanceof WorkerControlGatewayError) ||
-          error.code !== 'worker_control_lease_not_live' ||
-          !this.readObservationOmission
-        )
-          throw error;
-        return error;
-      }
-    };
-    const accept = (live: WorkerControlSessionState | WorkerControlGatewayError) =>
-      this.acceptEventAppend(input, live);
-    input.signal?.throwIfAborted();
-    return accept(await read());
-  }
-
-  private async acceptEventAppend(
-    input: Parameters<WorkerControlGateway['appendEvent']>[0],
-    live: WorkerControlSessionState | WorkerControlGatewayError
-  ): Promise<WorkerControlResponseEnvelope> {
-    const parsed = WorkerCanonicalEventRecordReaderSchema.safeParse(input.record);
-
-    if (!parsed.success) {
-      throw new WorkerControlGatewayError(
-        'worker_control_invalid_event_record',
-        'Worker event append record failed canonical schema validation.',
-        400
-      );
-    }
-
-    const record = parsed.data;
-
-    if (!sameLineage(input.lineage, record.lineage)) {
-      throw new WorkerControlGatewayError(
-        'worker_control_lineage_mismatch',
-        'Worker event append record lineage does not match the authenticated request lineage.',
-        403
-      );
-    }
-
-    if (record.event.type === 'turn.completed' || record.event.type === 'turn.failed') {
-      throw new WorkerControlGatewayError(
-        'worker_control_terminal_event_requires_final_status',
-        'Terminal worker events must use the atomic final-status operation.',
-        400
-      );
-    }
-
-    const matchesOmission = async () =>
-      record.event.type === 'observation.recorded' &&
-      (await this.readObservationOmission?.({
-        lineage: record.lineage,
-        operation: 'event_append',
-        sequence: record.sequence,
-        fingerprint: observationOmissionFingerprint(record),
-      })) === true;
-    if (live instanceof WorkerControlGatewayError) {
-      if (record.event.type !== 'observation.recorded') throw live;
-      const { state: replayState, token } = this.requireFinalStatusSession(input);
-      const binding = await this.resolveFinalStatusTokenBinding?.({
-        lineage: input.lineage,
-        token,
-        tokenFamily: 'worker-control',
-        sandboxBindingRef: this.requireSandboxBindingRef(replayState),
-      });
-      if (binding?.status !== 'accepted' || !(await matchesOmission())) throw live;
-      this.assertRegistered(replayState);
-      input.signal?.throwIfAborted();
-      input.recheckAdmission?.();
-      input.onAuthenticated?.({ ...replayState.lineage });
-      return observationOmissionAck(record.sequence);
-    }
-
-    // The retained omission acknowledges the original position even before the stop wakes Core.
-    const omitted = await matchesOmission();
-    this.assertRegistered(live);
-    input.signal?.throwIfAborted();
-    if (omitted) {
-      input.recheckAdmission?.();
-      return observationOmissionAck(record.sequence);
-    }
-    const state = live;
-
-    if (this.publishControlOperation) {
-      const publish = (omitted = false) =>
-        this.publishNonterminal(
-          state,
-          {
-            kind: 'record',
-            operation: 'event_append',
-            record,
-            recordKey: String(record.sequence),
-            sequence: record.sequence,
-            acceptedAt: this.now(),
-          },
-          omitted
-            ? observationOmissionFingerprint(record)
-            : canonicalJsonText(workerControlEventReceipt(record)),
-          input.recheckAdmission,
-          omitted
-        ).then((sequence) => {
-          const fingerprint = omitted
-            ? observationOmissionFingerprint(record)
-            : canonicalJsonText(workerControlEventReceipt(record));
-          const previous = state.eventFingerprintsBySequence.get(record.sequence);
-          state.eventFingerprintsBySequence.set(record.sequence, fingerprint);
-          state.highestEventSequence = Math.max(
-            state.highestEventSequence ?? -1,
-            sequence.nextExpectedSequence - 1
-          );
-          if (
-            previous === undefined &&
-            record.event.type !== 'observation.recorded' &&
-            record.event.type !== 'observation.content.chunk'
-          )
-            state.snapshot.events.push(cloneCanonicalEventRecord(record));
-          if (omitted) return observationOmissionAck(record.sequence);
-          return WorkerControlResponseEnvelopeSchema.parse({
-            accepted: true,
-            diagnostics: [],
-            nextExpectedSequence: sequence.nextExpectedSequence,
-            schemaVersion: 2,
-          });
-        });
-      if (
-        record.event.type !== 'observation.recorded' &&
-        record.event.type !== 'observation.content.chunk'
-      )
-        return publish();
-      this.requireSandboxBindingRef(state);
-      input.recheckAdmission?.();
-      if (!this.prepareObservation)
-        throw new WorkerControlGatewayError(
-          'worker_observation_storage_unavailable',
-          'Observation receipt requires durable storage.',
-          503
-        );
-      return this.prepareObservation(record).then(() => publish());
-    }
-    const accept = (): WorkerControlResponseEnvelope => {
-      input.recheckAdmission?.();
-      this.acceptCanonicalEvent(state, input.lineage, record);
-      return WorkerControlResponseEnvelopeSchema.parse({
-        accepted: true,
-        diagnostics: [],
-        nextExpectedSequence: nextExpectedEventSequence(state),
-        schemaVersion: 2,
-      });
-    };
-    if (
-      (record.event.type === 'observation.recorded' ||
-        record.event.type === 'observation.content.chunk') &&
-      this.acceptedRecordRecorder?.prepareObservation
-    ) {
-      // Native observation ACK precedes the original observation sequence/receipt stage.
-      return this.acceptedRecordRecorder.prepareObservation(record).then(accept);
-    }
-    return accept();
-  }
-
   /** Lists only live credential coordinates; event bodies and hashes remain in this owner. */
   public listCredentialRuns(): Pick<
     WorkerControlSessionSnapshot,
@@ -949,210 +745,6 @@ export class WorkerControlGateway {
     }
 
     return cloneSnapshot(state.snapshot);
-  }
-
-  /**
-   * Accepts one canonical event without applying terminal lifecycle effects.
-   *
-   * @param state Mutable worker-control session state.
-   * @param lineage Authenticated request lineage.
-   * @param record Validated canonical event record.
-   * @returns Whether the exact event was already accepted.
-   */
-  private acceptCanonicalEvent(
-    state: WorkerControlSessionState,
-    lineage: WorkerControlLineage,
-    record: WorkerCanonicalEventRecord
-  ): { readonly duplicate: boolean } {
-    const receipt = workerControlEventReceipt(record);
-    const fingerprint = canonicalJsonText(receipt);
-    const observationEvent =
-      record.event.type === 'observation.recorded' ||
-      record.event.type === 'observation.content.chunk';
-    if (observationEvent && !this.acceptedRecordRecorder)
-      throw new WorkerControlGatewayError(
-        'worker_observation_storage_unavailable',
-        'Observation receipt requires durable storage.',
-        503
-      );
-    const existingFingerprint = state.eventFingerprintsBySequence.get(record.sequence);
-
-    if (existingFingerprint) {
-      if (existingFingerprint !== fingerprint) {
-        throw new WorkerControlGatewayError(
-          'worker_control_sequence_conflict',
-          `Worker event sequence already accepted with different content: ${record.sequence}`,
-          409
-        );
-      }
-
-      if (observationEvent)
-        this.recordAcceptedRecord({
-          acceptedAt: this.now(),
-          lineage,
-          operation: 'event_append',
-          record,
-          recordKey: String(record.sequence),
-          sequence: record.sequence,
-        });
-      return { duplicate: true };
-    }
-
-    if (
-      !this.sequenceRecorder &&
-      state.highestEventSequence !== null &&
-      record.sequence < state.highestEventSequence
-    ) {
-      throw new WorkerControlGatewayError(
-        'worker_control_sequence_stale',
-        `Worker event sequence is older than the latest accepted event: ${record.sequence}`,
-        409
-      );
-    }
-
-    const durableSequence = this.sequenceRecorder?.accept({
-      fingerprint,
-      lineage: record.lineage,
-      operation: 'event_append',
-      sequence: record.sequence,
-    });
-
-    if (durableSequence && durableSequence.status !== 'accepted') {
-      throw new WorkerControlGatewayError(durableSequence.code, durableSequence.message, 409);
-    }
-
-    state.eventFingerprintsBySequence.set(record.sequence, fingerprint);
-    state.highestEventSequence = Math.max(
-      state.highestEventSequence ?? -1,
-      record.sequence,
-      (durableSequence?.nextExpectedSequence ?? 0) - 1
-    );
-    if (!observationEvent) state.snapshot.events.push(cloneCanonicalEventRecord(record));
-    try {
-      this.recordAcceptedRecord({
-        acceptedAt: this.now(),
-        lineage,
-        operation: 'event_append',
-        record,
-        recordKey: String(record.sequence),
-        sequence: record.sequence,
-      });
-    } catch (error) {
-      rollbackCanonicalEvent(state, record.sequence);
-      throw error;
-    }
-
-    return { duplicate: durableSequence?.duplicate ?? false };
-  }
-
-  /** Posts only the exact authenticated operation and installs its sequence projection after both original stages. */
-  private async publishNonterminal(
-    state: WorkerControlSessionState,
-    payload: ControlWorkerOperationCommand['payload'],
-    fingerprint: string,
-    recheckAdmission?: () => void,
-    omitObservation = false
-  ): Promise<ControlWorkerOperationResult> {
-    if (!this.publishControlOperation)
-      throw new Error('Worker control publication is unavailable.');
-    recheckAdmission?.();
-    const result = await this.publishControlOperation({
-      lineage: state.lineage,
-      sandboxBindingRef: this.requireSandboxBindingRef(state),
-      tokenHash: state.workerControlTokenHash,
-      payload,
-      fingerprint,
-      ...(omitObservation ? { omitObservation: true } : {}),
-    });
-    if (payload.operation !== 'event_append') {
-      let fingerprints = state.operationFingerprintsBySequence.get(payload.operation);
-      if (!fingerprints) {
-        fingerprints = new Map();
-        state.operationFingerprintsBySequence.set(payload.operation, fingerprints);
-      }
-      fingerprints.set(payload.sequence, fingerprint);
-      state.highestOperationSequenceByOperation.set(
-        payload.operation,
-        Math.max(
-          state.highestOperationSequenceByOperation.get(payload.operation) ?? -1,
-          result.nextExpectedSequence - 1
-        )
-      );
-    }
-    return result;
-  }
-
-  /**
-   * Resolves one process-local final-status session before durable authorization.
-   *
-   * @param input Authenticated final-status request.
-   * @returns Mutable session state and its non-secret sandbox binding.
-   */
-  private requireFinalStatusSession(input: AuthenticatedWorkerControlInput): {
-    readonly state: WorkerControlSessionState;
-    readonly token: string;
-  } {
-    const { state, token } = this.requireTokenSession(input.authorization, 'worker-control');
-
-    if (!sameSessionLineage(input.lineage, state.lineage)) {
-      throw new WorkerControlGatewayError(
-        'worker_control_lineage_mismatch',
-        'Worker control request lineage does not match the registered package snapshot.',
-        403
-      );
-    }
-
-    return { state, token };
-  }
-
-  /**
-   * Resolves and validates the session for one authenticated request.
-   *
-   * @param input Authenticated worker request.
-   * @returns Mutable session state.
-   */
-  private async requireSession(
-    input: AuthenticatedWorkerControlInput,
-    reconnect?: {
-      readonly acceptedAt: string;
-      readonly reconnectKey: string;
-      readonly workerSequence: number;
-    },
-    onAttempt?: (attemptId: string) => void
-  ): Promise<WorkerControlSessionState> {
-    await this.waitForRestore();
-    const { state, token } = this.requireTokenSession(
-      input.authorization,
-      input.tokenFamily ?? 'worker-control'
-    );
-
-    if (!sameSessionLineage(input.lineage, state.lineage)) {
-      throw new WorkerControlGatewayError(
-        'worker_control_lineage_mismatch',
-        'Worker control request lineage does not match the registered package snapshot.',
-        403
-      );
-    }
-
-    if (reconnect) {
-      this.authorizeReconnectHeartbeat?.({
-        ...reconnect,
-        lineage: input.lineage,
-        sandboxBindingRef: this.requireSandboxBindingRef(state),
-      });
-    }
-
-    const attemptId = await this.assertTokenBinding(
-      state,
-      token,
-      input.tokenFamily ?? 'worker-control',
-      input.lineage
-    );
-    input.signal?.throwIfAborted();
-    if (attemptId) onAttempt?.(attemptId);
-    input.onAuthenticated?.({ ...state.lineage });
-
-    return state;
   }
 
   /**
@@ -1230,15 +822,6 @@ export class WorkerControlGateway {
     }
 
     return state.environmentPackage;
-  }
-
-  /**
-   * Records one accepted worker-control record when durable storage is configured.
-   *
-   * @param input Accepted record input.
-   */
-  private recordAcceptedRecord(input: WorkerControlAcceptedRecordRecorderInput): void {
-    this.acceptedRecordRecorder?.record(input);
   }
 
   /**
@@ -1413,54 +996,6 @@ function lineageFromEnvironmentPackage(
 }
 
 /**
- * Checks whether two lineage values are identical.
- *
- * @param left First lineage value.
- * @param right Second lineage value.
- * @returns True when both values describe the same worker scope.
- */
-function sameLineage(left: WorkerControlLineage, right: WorkerControlLineage): boolean {
-  return (
-    left.workspaceId === right.workspaceId &&
-    left.threadId === right.threadId &&
-    left.turnId === right.turnId &&
-    left.launchId === right.launchId &&
-    left.packageSnapshotId === right.packageSnapshotId &&
-    (left.requestId ?? null) === (right.requestId ?? null)
-  );
-}
-
-/**
- * Computes the next event sequence NanoCore expects for the append channel.
- *
- * @param state Mutable worker-control session state.
- * @returns Next sequence after the highest accepted event, or zero before any event.
- */
-function nextExpectedEventSequence(state: WorkerControlSessionState): number {
-  return state.highestEventSequence === null ? 0 : state.highestEventSequence + 1;
-}
-
-/**
- * Rolls back one process-local canonical event publication after transaction failure.
- *
- * @param state Mutable worker-control session state.
- * @param sequence Canonical event sequence to remove.
- */
-function rollbackCanonicalEvent(state: WorkerControlSessionState, sequence: number): void {
-  state.eventFingerprintsBySequence.delete(sequence);
-  const eventIndex = state.snapshot.events.findIndex((event) => event.sequence === sequence);
-
-  if (eventIndex !== -1) {
-    state.snapshot.events.splice(eventIndex, 1);
-  }
-
-  state.highestEventSequence =
-    state.eventFingerprintsBySequence.size === 0
-      ? null
-      : Math.max(...state.eventFingerprintsBySequence.keys());
-}
-
-/**
  * Clones a canonical event record while preserving schema-validated payload data.
  *
  * @param record Canonical worker event record.
@@ -1468,23 +1003,6 @@ function rollbackCanonicalEvent(state: WorkerControlSessionState, sequence: numb
  */
 function cloneCanonicalEventRecord(record: WorkerCanonicalEventRecord): WorkerCanonicalEventRecord {
   return structuredClone(record);
-}
-
-/**
- * Checks whether a request belongs to a restored worker-control session.
- *
- * @param left First lineage value.
- * @param right Second lineage value.
- * @returns True when both values describe the same durable worker session.
- */
-function sameSessionLineage(left: WorkerControlLineage, right: WorkerControlLineage): boolean {
-  return (
-    left.workspaceId === right.workspaceId &&
-    left.threadId === right.threadId &&
-    left.turnId === right.turnId &&
-    left.launchId === right.launchId &&
-    left.packageSnapshotId === right.packageSnapshotId
-  );
 }
 
 /**

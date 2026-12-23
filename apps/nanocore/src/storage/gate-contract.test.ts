@@ -62,7 +62,6 @@ import {
   respondGate,
   startGateExpirySweep,
   sweepExpiredGates,
-  workspaceStorageTarget,
 } from '../runtime/gate.js';
 import { ControlStoreBusyError, controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
@@ -90,6 +89,7 @@ import {
   runObjectFactWrite,
 } from './lifecycle-commit-p03.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
+import { workspaceGenerationTarget } from './workspace-target.js';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000011';
 const OTHER_WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000099';
@@ -378,7 +378,7 @@ interface PublicGateFixture {
   readonly dbPath: string;
   readonly generation: number;
   readonly turnId: string;
-  readonly target: ReturnType<typeof workspaceStorageTarget>;
+  readonly target: ReturnType<typeof workspaceGenerationTarget>;
   readonly state: {
     policyPermits: boolean;
     policyVersionId: string;
@@ -427,7 +427,7 @@ function createPublicGateFixture(
     if (wsId !== WORKSPACE_ID) {
       throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
     }
-    return workspaceStorageTarget(wsId, state.selectedDbPath, state.selectedGeneration);
+    return workspaceGenerationTarget(dataRoot, wsId, state.selectedGeneration);
   };
 
   const evaluateActorAuthority = ({ actor }: { readonly actor: Actor }): GateActorAuthority => ({
@@ -503,7 +503,7 @@ function createPublicGateFixture(
     });
   }
 
-  const target = workspaceStorageTarget(WORKSPACE_ID, dbPath, generation);
+  const target = workspaceGenerationTarget(dataRoot, WORKSPACE_ID, generation);
 
   return {
     dataRoot,
@@ -957,7 +957,7 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
       WORKSPACE_ID,
       8
     );
-    const targetGen8 = workspaceStorageTarget(WORKSPACE_ID, dbPathGen8, 8);
+    const targetGen8 = workspaceGenerationTarget(fixture.dataRoot, WORKSPACE_ID, 8);
     const client = getCoreStorageClient(fixture.dataRoot);
 
     let heldWrite!: Promise<unknown>;
@@ -1118,7 +1118,7 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
       predDb.close();
     }
     const beforePredStat = statSync(predecessorPath);
-    const predTarget = workspaceStorageTarget(WORKSPACE_ID, predecessorPath, 1);
+    const predTarget = workspaceGenerationTarget(dataRoot, WORKSPACE_ID, 1);
     await expect(getCoreStorageClient(dataRoot).openDb(predTarget)).rejects.toMatchObject({
       name: 'ControlStoreWorkerError',
       code: 'migration_failed',
@@ -1152,7 +1152,7 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
       unsupDb.close();
     }
     const beforeUnsupStat = statSync(unsupportedPath);
-    const unsupTarget = workspaceStorageTarget(WORKSPACE_ID, unsupportedPath, 2);
+    const unsupTarget = workspaceGenerationTarget(dataRoot, WORKSPACE_ID, 2);
     await expect(getCoreStorageClient(dataRoot).openDb(unsupTarget)).rejects.toMatchObject({
       name: 'ControlStoreWorkerError',
       code: 'migration_unsupported_workspace',
@@ -1592,7 +1592,7 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
       );
     });
 
-    const stopTarget = workspaceStorageTarget(WORKSPACE_ID, stopDbPath, 1);
+    const stopTarget = workspaceGenerationTarget(stopRoot, WORKSPACE_ID, 1);
     await expect(
       stopClient.write(stopTarget, probeOp.ops.commitThenDie, {
         workspaceId: WORKSPACE_ID,
@@ -2431,7 +2431,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     const gen7Path = workspaceGenerationPath(wsDir, WORKSPACE_ID, 7);
     const turnId = allocateEntityId('tu');
     initializeWorkspaceSqlite(gen7Path, [turnId]);
-    const gen7Target = workspaceStorageTarget(WORKSPACE_ID, gen7Path, 7);
+    const gen7Target = workspaceGenerationTarget(noCoreRoot, WORKSPACE_ID, 7);
 
     // Cold worker with NO core.sqlite must refuse before mutating gen7.
     await expect(

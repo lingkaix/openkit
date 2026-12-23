@@ -3279,27 +3279,6 @@ export const gateStorageOps = gateStorageOperations.ops;
 // Main-thread async helpers routing 100% off-Main through CoreStorageClient
 // ---------------------------------------------------------------------------
 
-/** Builds the canonical generation-bound `StorageDbTarget` for one Workspace SQLite database file. */
-export function workspaceStorageTarget(
-  workspaceId: string,
-  dbPath: string,
-  generation: number
-): StorageDbTarget<'workspace'> {
-  if (!Number.isSafeInteger(generation) || generation < 1) {
-    throw new PendingRequestCommandError(
-      'invalid_request',
-      'Workspace storage target requires a valid positive generation.',
-      400
-    );
-  }
-  return {
-    dbKey: `workspace:${workspaceId}`,
-    dbPath,
-    scope: 'workspace',
-    generation,
-  };
-}
-
 export function workspaceIdFromTarget(target: StorageDbTarget<'workspace'>): string {
   if (!target.dbKey.startsWith('workspace:')) {
     throw new PendingRequestCommandError('invalid_request', 'Invalid workspace target key.', 400);
