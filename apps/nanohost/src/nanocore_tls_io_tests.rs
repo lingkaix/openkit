@@ -7,11 +7,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
+use rustls::server::Acceptor;
 use rustls::{ClientConnection, Connection, ServerConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::boundary_tests::test_support::certificates::{Certificates, first_plaintext};
-use crate::session::{AsyncRustlsClientStream, build_verified_tls_client_config};
+use crate::session::{AsyncRustlsClientStream, TlsTrustMaterial, build_verified_tls_client_config};
 
 const FOLLOWUP_REQUEST: &[u8] = b"fixture second request\n";
 const FOLLOWUP_RESPONSE: &[u8] = b"fixture second response\n";
@@ -245,4 +246,24 @@ async fn tls_handshake_completes_over_partial_writes() {
     .await
     .expect("a partial write must not stop the handshake");
     assert_eq!(received.unwrap(), FOLLOWUP_REQUEST);
+}
+
+/// The first message of the client carries the list, so the choice of a server cannot hide an entry.
+#[test]
+fn both_trust_sources_offer_only_http2() {
+    let certificates = Certificates::new();
+    for trust in [TlsTrustMaterial::Platform, certificates.trust()] {
+        let config = build_verified_tls_client_config(&trust).unwrap();
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut client = ClientConnection::new(config, name).unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        let mut acceptor = Acceptor::default();
+        acceptor.read_tls(&mut hello.as_slice()).unwrap();
+        let Ok(Some(accepted)) = acceptor.accept() else {
+            panic!("the first message must be a complete client hello");
+        };
+        let offered: Vec<_> = accepted.client_hello().alpn().unwrap().collect();
+        assert_eq!(offered, [b"h2"]);
+    }
 }
