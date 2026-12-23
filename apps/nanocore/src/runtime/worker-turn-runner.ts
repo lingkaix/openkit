@@ -3,8 +3,6 @@ import { dirname } from 'node:path';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   allocateEntityId,
-  canonicalJsonText,
-  deriveEntityId,
   type Item,
   nanoHostIncarnationIdFromBackendSessionId,
   responsibleUserIdForActor,
@@ -15,8 +13,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import {
   HarnessSuccessBodySchemas,
-  WorkerTranscriptEventRecordSchema,
-  WorkerTranscriptItemRecordSchema,
   workerSessionInputPaths,
   workerTurnCapturePaths,
 } from '@openkit/worker-protocol';
@@ -164,9 +160,9 @@ import { inspectWorkerStorageForReuse } from './worker-storage-reuse.js';
 import { readWorkerSupply, type WorkerSupply } from './worker-supply.js';
 import type { WorkerToolPorts } from './worker-tools.js';
 import {
-  collectTranscript,
   keepTranscript,
-  transcriptGap,
+  readTransferredTranscript,
+  transferTranscript,
   uncollectedTranscript,
 } from './worker-transcript-collection.js';
 import type { WorkerTranscriptCheck } from './worker-transcript-evidence.js';
@@ -390,217 +386,6 @@ function isTurnTerminalStatus(status: Turn['status']): boolean {
 
 function errorMessageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
-}
-
-function parseAndVerifyTranscript(input: {
-  readonly eventsText: string | null;
-  readonly itemsText: string | null;
-  readonly turn: Turn;
-  readonly launchId: string;
-  readonly snapshotId: string;
-  readonly requestId: string;
-  readonly finalStatus: BrokerWorkerFinalStatus;
-  readonly liveEventFingerprints: ReadonlyMap<number, string>;
-}): {
-  readonly valid: boolean;
-  readonly error?: { readonly code: string; readonly message: string } | undefined;
-  readonly items: readonly Item[];
-} {
-  const {
-    eventsText,
-    itemsText,
-    turn,
-    launchId,
-    snapshotId,
-    requestId,
-    finalStatus,
-    liveEventFingerprints,
-  } = input;
-  const workspaceId = turn.owner.kind === 'workspace' ? turn.owner.workspaceId : '';
-  const items: Item[] = [];
-  let itemsValid = true;
-  let itemsError: { readonly code: string; readonly message: string } | undefined;
-
-  if (itemsText !== null && itemsText.trim().length > 0) {
-    const lines = itemsText.split('\n').filter((line) => line.trim().length > 0);
-    for (const [index, line] of lines.entries()) {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(line);
-      } catch {
-        itemsValid = false;
-        itemsError = {
-          code: 'worker_transcript_invalid',
-          message: `Worker items transcript line ${index + 1} is not valid JSON.`,
-        };
-        break;
-      }
-      const parsed = WorkerTranscriptItemRecordSchema.safeParse(raw);
-      if (!parsed.success) {
-        itemsValid = false;
-        itemsError = {
-          code: 'worker_transcript_invalid',
-          message: `Worker items transcript line ${index + 1} is invalid.`,
-        };
-        break;
-      }
-      const { lineage, sequence, item } = parsed.data;
-      if (
-        lineage.workspaceId !== workspaceId ||
-        lineage.threadId !== turn.threadId ||
-        lineage.turnId !== turn.id ||
-        lineage.launchId !== launchId ||
-        lineage.packageSnapshotId !== snapshotId ||
-        (lineage.requestId ?? null) !== requestId
-      ) {
-        itemsValid = false;
-        itemsError = {
-          code: 'worker_transcript_lineage_mismatch',
-          message: 'Worker items transcript lineage does not match this Turn.',
-        };
-        break;
-      }
-      if (item.type === 'assistant-message' && typeof item.text === 'string') {
-        const at = finalStatus.acceptedAt;
-        items.push({
-          id: deriveEntityId('it', ['worker-item', turn.id, String(sequence)]),
-          owner: turn.owner,
-          threadId: turn.threadId,
-          turnId: turn.id,
-          type: 'assistant-message',
-          ingress: 'provider',
-          status: 'completed',
-          text: item.text,
-          createdAt: at,
-          completedAt: at,
-        } as Item);
-      }
-    }
-  }
-
-  if (eventsText === null) {
-    return {
-      valid: false,
-      error: {
-        code: 'worker_transcript_missing',
-        message: 'Required Worker events transcript did not arrive.',
-      },
-      items,
-    };
-  }
-  const eventLines = eventsText.split('\n').filter((line) => line.trim().length > 0);
-  if (eventLines.length === 0) {
-    return {
-      valid: false,
-      error: {
-        code: 'worker_transcript_missing',
-        message: 'Worker events transcript is empty.',
-      },
-      items,
-    };
-  }
-
-  // On an interrupted/cancelled Turn, worker-shim explicitly stops queued live /events/append
-  // deliveries and records diagnostics.transcript='incomplete' (packages/worker-shim/src/turn.ts:400,1047).
-  const allowInterruptedIncompleteLive =
-    (finalStatus.status === 'interrupted' || finalStatus.status === 'cancelled') &&
-    finalStatus.diagnostics?.transcript === 'incomplete';
-
-  let matchedFinalTerminal = false;
-  for (const [index, line] of eventLines.entries()) {
-    let raw: unknown;
-    try {
-      raw = JSON.parse(line);
-    } catch {
-      return {
-        valid: false,
-        error: {
-          code: 'worker_transcript_invalid',
-          message: `Worker events transcript line ${index + 1} is not valid JSON.`,
-        },
-        items,
-      };
-    }
-    const parsed = WorkerTranscriptEventRecordSchema.safeParse(raw);
-    if (!parsed.success) {
-      return {
-        valid: false,
-        error: {
-          code: 'worker_transcript_invalid',
-          message: `Worker events transcript line ${index + 1} is invalid.`,
-        },
-        items,
-      };
-    }
-    const { lineage, sequence, event } = parsed.data;
-    if (
-      lineage.workspaceId !== workspaceId ||
-      lineage.threadId !== turn.threadId ||
-      lineage.turnId !== turn.id ||
-      lineage.launchId !== launchId ||
-      lineage.packageSnapshotId !== snapshotId ||
-      (lineage.requestId ?? null) !== requestId
-    ) {
-      return {
-        valid: false,
-        error: {
-          code: 'worker_transcript_lineage_mismatch',
-          message: 'Worker events transcript lineage does not match this Turn.',
-        },
-        items,
-      };
-    }
-    const liveFingerprint = liveEventFingerprints.get(sequence);
-    if (liveFingerprint !== undefined && liveFingerprint === canonicalJsonText(parsed.data)) {
-      if (sequence === finalStatus.sequence) {
-        matchedFinalTerminal = true;
-      }
-    } else if (
-      sequence === finalStatus.sequence &&
-      (event.type === 'turn.completed' || event.type === 'turn.failed')
-    ) {
-      const expectedType = finalStatus.status === 'completed' ? 'turn.completed' : 'turn.failed';
-      if (event.type === expectedType) {
-        matchedFinalTerminal = true;
-      }
-    } else if (liveFingerprint === undefined) {
-      if (allowInterruptedIncompleteLive && sequence !== finalStatus.sequence) {
-        continue;
-      }
-      return {
-        valid: false,
-        error: {
-          code: 'worker_transcript_live_event_missing',
-          message: 'Worker transcript event was not accepted through live worker control.',
-        },
-        items,
-      };
-    } else {
-      return {
-        valid: false,
-        error: {
-          code: 'worker_transcript_conflict',
-          message: 'Worker transcript event conflicts with accepted live worker control.',
-        },
-        items,
-      };
-    }
-  }
-
-  if (!matchedFinalTerminal) {
-    return {
-      valid: false,
-      error: {
-        code: 'worker_transcript_incomplete',
-        message: 'Worker events transcript is missing its accepted terminal event.',
-      },
-      items,
-    };
-  }
-  if (!itemsValid) {
-    return { valid: false, error: itemsError, items };
-  }
-  return { valid: true, items };
 }
 
 /** What the answer of a Harness says about the command, for the timing records only. */
@@ -2840,7 +2625,7 @@ export function createWorkerTurnRunner(deps: {
           cancelMonotonicTimer(interruptTimer);
           interruptTimer = undefined;
         }
-        const liveEvents = broker.readLiveEventFingerprints(packageSnapshotId);
+        const liveEvents = broker.readLiveEventDigests(packageSnapshotId);
 
         // Immediately revoke all 3 live Worker tokens now that final-status was accepted!
         broker.unregisterWorkerSession(packageSnapshotId);
@@ -2858,7 +2643,7 @@ export function createWorkerTurnRunner(deps: {
         const capturePaths = workerTurnCapturePaths(threadId, adapterKind, turnId);
         const captureRelativeDir = capturePaths.root.slice('/openkit/threads/'.length);
         const collect = (name: 'events.jsonl' | 'items.jsonl', presence: 'required' | 'optional') =>
-          collectTranscript(name, runSecrets, () =>
+          transferTranscript(name, () =>
             exportTranscriptFile({
               identity,
               attemptId,
@@ -2872,39 +2657,36 @@ export function createWorkerTurnRunner(deps: {
               signal: runWaitController!.signal,
             })
           );
-        const [events, items] = await timed(
+        const transcript = await timed(
           'collection',
           async () =>
-            [
-              await collect('events.jsonl', 'required'),
-              await collect('items.jsonl', 'optional'),
-            ] as const,
-          (files) => (transcriptGap(files) ? 'degraded' : 'success')
+            readTransferredTranscript(
+              {
+                events: await collect('events.jsonl', 'required'),
+                items: await collect('items.jsonl', 'optional'),
+              },
+              runSecrets,
+              {
+                ...{ turn: storedTurn, launchId, packageSnapshotId, requestId: start.requestId },
+                liveEvents,
+                finalStatus: {
+                  sequence: finalStatus.sequence,
+                  status: finalStatus.status,
+                  acceptedAt: finalStatus.acceptedAt,
+                  isLiveIncomplete: finalStatus.diagnostics?.transcript === 'incomplete',
+                },
+              }
+            ),
+          ({ files }) =>
+            files.some(({ file }) => file.state === 'failed') ? 'degraded' : 'success'
         );
-        const transcript = parseAndVerifyTranscript({
-          eventsText: events.text,
-          itemsText: items.text,
-          turn: storedTurn,
-          launchId,
-          snapshotId: packageSnapshotId,
-          requestId: start.requestId,
-          finalStatus,
-          liveEventFingerprints: liveEvents,
-        });
-        finalItems = transcript.items;
-        transcriptProblem =
-          transcriptGap([events, items]) ??
-          (transcript.valid
-            ? null
-            : (transcript.error ?? {
-                code: 'worker_transcript_invalid',
-                message: 'Worker transcript verification failed.',
-              }));
+        finalItems = transcript.messages;
+        transcriptProblem = transcript.problem;
         transcriptCheck = await keepTranscript(
           dataRoot,
           { workspaceId, threadId, turnId },
           { ...transcriptIdentity, problem: transcriptProblem },
-          [events, items],
+          transcript.files,
           runWaitController.signal
         );
 

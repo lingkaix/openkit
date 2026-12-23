@@ -15,7 +15,7 @@ import type {
   GatewaySupplySubscriptionPairInput,
 } from '../llm/gateway-supply-worker-ops.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
-import type {} from '../storage-operations/workspace.js';
+import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
 import type { SealDataRootBackupInput } from './data-root-backup.js';
 import type { CaptureDataRootInput } from './data-root-capture.js';
@@ -511,6 +511,11 @@ export type FileWorkerRequest =
       readonly kind: 'remove-secrets-of-workspaces';
       readonly dataRoot: string;
       readonly workspaceIds: readonly string[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-worker-transcript';
+      readonly transcript: ReadTranscriptInput;
     }
   | {
       readonly id: number;

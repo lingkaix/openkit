@@ -73,6 +73,7 @@ import {
   recordAgentEnvironmentPackageSnapshotInWorker,
   serializeAepSnapshotRecord,
 } from '../runtime/aep-snapshot-worker-ops.js';
+import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
@@ -1606,6 +1607,9 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         request.workspaceIds
       );
     }
+
+    case 'read-worker-transcript':
+      return readWorkerTranscript(request.transcript);
 
     case 'observe-gateway-supply': {
       return observeGatewaySupplyInWorker(request);

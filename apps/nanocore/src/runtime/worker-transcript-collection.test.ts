@@ -1,22 +1,129 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { canonicalJsonText } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { expect, it, onTestFinished } from 'vitest';
-import { collectTranscript, transcriptGap } from './worker-transcript-collection.js';
+import {
+  readTransferredTranscript,
+  type TransferredTranscript,
+  transferTranscript,
+} from './worker-transcript-collection.js';
 
-it('tells a failed transfer of an optional file from a file that does not exist', async () => {
-  const absent = await collectTranscript('items.jsonl', [], async () => ({ state: 'absent' }));
-  expect(transcriptGap([absent])).toBeNull();
-  const failed = await collectTranscript('items.jsonl', [], async () => {
-    throw new Error('The connection of the Host ended.');
+const LINEAGE = {
+  workspaceId: 'ws_11111111-1111-7111-8111-111111111111',
+  threadId: 'th_11111111-1111-7111-8111-111111111111',
+  turnId: 'tu_11111111-1111-7111-8111-111111111111',
+  launchId: 'launch_11111111-1111-7111-8111-111111111111',
+  packageSnapshotId: 'aep_11111111-1111-7111-8111-111111111111',
+  requestId: 'req_11111111-1111-7111-8111-111111111111',
+};
+const AT = '2026-12-23T12:00:00.000Z';
+
+const record = (sequence: number, content: Record<string, unknown>) =>
+  canonicalJsonText({ schemaVersion: 1, lineage: LINEAGE, sequence, ...content });
+const delta = (sequence: number, text: string) =>
+  record(sequence, { kind: 'event', event: { type: 'item.delta', data: { text } } });
+const completed = (sequence: number) =>
+  record(sequence, {
+    kind: 'event',
+    event: {
+      type: 'turn.completed',
+      data: { evidenceManifestDigests: {}, status: 'completed', stopReason: 'end_turn' },
+    },
   });
-  expect(failed.file).toMatchObject({ state: 'failed', reason: 'transfer_failed' });
-  expect(transcriptGap([failed])).toMatchObject({ code: 'worker_transcript_transfer_failed' });
+const answer = (sequence: number, text: string) =>
+  record(sequence, {
+    kind: 'item',
+    item: { type: 'assistant-message', status: 'completed', text },
+  });
 
+const subject = (live: readonly string[], last: number) => ({
+  turn: {
+    id: LINEAGE.turnId,
+    owner: { kind: 'workspace', workspaceId: LINEAGE.workspaceId } as const,
+    threadId: LINEAGE.threadId,
+  },
+  launchId: LINEAGE.launchId,
+  packageSnapshotId: LINEAGE.packageSnapshotId,
+  requestId: LINEAGE.requestId,
+  liveEvents: live.map((text, index) => `${index + 1} ${sha256Hex(text)}`).join('\n'),
+  finalStatus: { sequence: last, status: 'completed', acceptedAt: AT, isLiveIncomplete: false },
+});
+
+const absent = (name: TransferredTranscript['name']) =>
+  transferTranscript(name, async () => ({ state: 'absent' }));
+
+/** A transcript file that arrived with these bytes. */
+function arrived(name: TransferredTranscript['name'], content: string | Buffer) {
   const directory = mkdtempSync(join(tmpdir(), 'openkit-transcript-'));
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
   const stagingPath = join(directory, 'file');
-  writeFileSync(stagingPath, '');
-  const empty = await collectTranscript('items.jsonl', [], async () => ({ stagingPath }));
-  expect(empty).toMatchObject({ text: '', file: { state: 'delivered', byteLength: 0 } });
+  writeFileSync(stagingPath, content);
+  return transferTranscript(name, async () => ({ stagingPath }));
+}
+
+it('tells a failed transfer of an optional file from a file that does not exist', async () => {
+  const events = await arrived('events.jsonl', completed(1));
+  const read = (items: TransferredTranscript) =>
+    readTransferredTranscript({ events, items }, [], subject([completed(1)], 1));
+  expect(await read(await absent('items.jsonl'))).toMatchObject({ messages: [], problem: null });
+
+  const failed = await transferTranscript('items.jsonl', async () => {
+    throw new Error('The connection of the Host ended.');
+  });
+  expect(await read(failed)).toMatchObject({
+    files: [
+      { file: { state: 'delivered' } },
+      { file: { state: 'failed', reason: 'transfer_failed' } },
+    ],
+    problem: { code: 'worker_transcript_transfer_failed' },
+  });
+  expect(await read(await arrived('items.jsonl', ''))).toMatchObject({
+    files: [{}, { file: { state: 'delivered', byteLength: 0 } }],
+    problem: null,
+  });
 });
+
+it('keeps a credential out of the answer, and does not take bytes that are no text for text', async () => {
+  const events = await arrived('events.jsonl', completed(1));
+  const items = await arrived('items.jsonl', answer(1, 'The key is open-sesame.'));
+  const secrets = ['open-sesame'];
+  const read = await readTransferredTranscript({ events, items }, secrets, subject([], 1));
+  expect(read.messages).toMatchObject([{ text: 'The key is [credential].' }]);
+  expect(read.files[1]!.file).toMatchObject({
+    state: 'withheld',
+    reason: 'contains_credential',
+  });
+
+  const bytes = Buffer.concat([Buffer.from(`${completed(1)}\n`), Buffer.from([0xff, 0xfe])]);
+  const broken = await arrived('events.jsonl', bytes);
+  const found = await readTransferredTranscript({ events: broken, items }, [], subject([], 1));
+  expect(found.problem).toMatchObject({ code: 'worker_transcript_invalid' });
+  expect(found.files[0]!.file).toMatchObject({
+    state: 'delivered',
+    contentDigest: `sha256:${sha256Hex(bytes)}`,
+    byteLength: bytes.byteLength,
+  });
+});
+
+it('reads a transcript of many megabytes without holding up Core', async () => {
+  const live = Array.from({ length: 30_000 }, (_, index) => delta(index + 1, 'x'.repeat(600)));
+  const last = live.length + 1;
+  const events = await arrived('events.jsonl', [...live, completed(last)].join('\n'));
+  const items = await arrived('items.jsonl', answer(1, 'Done.'));
+  const about = subject(live, last);
+  const delays = monitorEventLoopDelay({ resolution: 1 });
+  delays.enable();
+  const read = await readTransferredTranscript({ events, items }, ['open-sesame'], about);
+  delays.disable();
+  expect(read).toMatchObject({ messages: [{ text: 'Done.' }], problem: null });
+  expect(read.files[0]!.file.byteLength).toBeGreaterThan(20 * 1024 * 1024);
+  expect(delays.max / 1e6).toBeLessThan(50);
+
+  // One event that Core did not take while the Worker ran is found among all the others.
+  const other = subject(live.with(20_000, delta(20_001, 'another text')), last);
+  const changed = await readTransferredTranscript({ events, items }, [], other);
+  expect(changed.problem).toMatchObject({ code: 'worker_transcript_conflict' });
+}, 60_000);

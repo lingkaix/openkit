@@ -282,7 +282,8 @@ export interface WorkerHarnessBroker {
   unregisterWorkerSession(snapshotId: string, reason?: Error): void;
   waitForFinalStatus(snapshotId: string, signal?: AbortSignal): Promise<BrokerWorkerFinalStatus>;
   readFinalStatus(snapshotId: string): BrokerWorkerFinalStatus | null;
-  readLiveEventFingerprints(snapshotId: string): ReadonlyMap<number, string>;
+  /** One line for each live event that Core took: its sequence, a space and the digest of its record. */
+  readLiveEventDigests(snapshotId: string): string;
   /** Whether the Host sent a request for the Sandbox in which this package runs now. */
   isFromSandboxOf(snapshotId: string, integrationBinding: string | undefined): boolean;
   mountRoutes(app: CoreApp): void;
@@ -866,8 +867,9 @@ export function createWorkerHarnessBroker(deps: {
       return controlBySnapshotId.get(snapshotId)?.finalStatus ?? null;
     },
 
-    readLiveEventFingerprints(snapshotId) {
-      return new Map(controlBySnapshotId.get(snapshotId)?.liveEventSequences ?? []);
+    readLiveEventDigests(snapshotId) {
+      const taken = controlBySnapshotId.get(snapshotId)?.liveEventSequences ?? new Map();
+      return Array.from(taken, ([sequence, digest]) => `${sequence} ${digest}`).join('\n');
     },
 
     isFromSandboxOf: (snapshotId, integrationBinding) =>
@@ -1206,7 +1208,7 @@ export function createWorkerHarnessBroker(deps: {
         const answerStored = (nextExpectedSequence: number, isOmitted: boolean) => {
           // The Worker's transcript names the observation and never repeats its content.
           if (event.type !== 'observation.content.chunk')
-            auth.session?.liveEventSequences.set(record.sequence, receiptJson);
+            auth.session?.liveEventSequences.set(record.sequence, fingerprint);
           // The Turn keeps no more observations. The Worker stops sending them and goes on.
           return c.json(
             isOmitted
@@ -1418,7 +1420,7 @@ export function createWorkerHarnessBroker(deps: {
             acceptedAt: persisted.acceptedAt ?? acceptedAt,
           };
           auth.session.finalStatus = finalStatus;
-          auth.session.liveEventSequences.set(envelope.sequence, canonicalTerminal);
+          auth.session.liveEventSequences.set(envelope.sequence, eventFingerprint);
           const waiters = auth.session.finalStatusWaiters.splice(0);
           for (const waiter of waiters) waiter.resolve(finalStatus);
         }

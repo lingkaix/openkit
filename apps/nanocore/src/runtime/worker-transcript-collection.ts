@@ -1,107 +1,122 @@
-import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import { dirname } from 'node:path';
+import type { Item } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { fileWorkerReadWorkerTranscript } from '../storage/file-worker-client.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { createSecretCheck } from './worker-file-secrets.js';
 import {
   type TranscriptFile,
   type WorkerTranscriptCheck,
   workerTranscriptOperations,
 } from './worker-transcript-evidence.js';
+import type {
+  ReadTranscriptResult,
+  TranscriptFileFacts,
+  TranscriptSubject,
+} from './worker-transcript-reading.js';
 
-/** One transcript file after its transfer, before Core decided what it says. */
-export interface CollectedTranscript {
+/** One transcript file after its transfer. */
+export interface TransferredTranscript {
   readonly name: TranscriptFile['name'];
-  readonly file: TranscriptFile;
   /** The private copy, when the file arrived. */
   readonly stagingPath: string | null;
-  /** The content without credentials, or null when there is none or it is not text. */
-  readonly text: string | null;
+  /** Why there is none: the file does not exist, or this failed. */
+  readonly failure: string | null;
 }
 
-const CREDENTIAL = 'contains_credential';
+/** One transcript file after Core looked at its content. */
+export interface CollectedTranscript {
+  readonly file: TranscriptFile;
+  readonly stagingPath: string | null;
+}
 
 /** Transfers one transcript file. A failed transfer and a file that does not exist stay different. */
-export async function collectTranscript(
+export async function transferTranscript(
   name: TranscriptFile['name'],
-  secrets: readonly string[],
   transfer: () => Promise<Readonly<Record<string, unknown>>>
-): Promise<CollectedTranscript> {
-  const missing = (state: 'absent' | 'failed', reason: string | null): CollectedTranscript => ({
-    name,
-    file: { name, state, reason, contentDigest: null, byteLength: null },
-    stagingPath: null,
-    text: null,
-  });
-  let stagingPath: string | null = null;
+): Promise<TransferredTranscript> {
   try {
-    const result = await transfer();
-    if (result.state === 'absent') return missing('absent', null);
-    if (typeof result.stagingPath !== 'string') throw new Error('The transfer delivered no copy.');
-    ({ stagingPath } = result as { stagingPath: string });
-    const checkSecrets = createSecretCheck(secrets);
-    const hash = createHash('sha256');
-    const chunks: Buffer[] = [];
-    let reason: string | null = null;
-    for await (const chunk of createReadStream(stagingPath) as AsyncIterable<Buffer>) {
-      hash.update(chunk);
-      chunks.push(chunk);
-      try {
-        if (!reason) checkSecrets(chunk);
-      } catch {
-        reason = CREDENTIAL;
-      }
-    }
-    const bytes = Buffer.concat(chunks);
-    return {
-      name,
-      file: {
-        name,
-        state: reason ? 'withheld' : 'delivered',
-        reason,
-        contentDigest: `sha256:${hash.digest('hex')}`,
-        byteLength: bytes.byteLength,
-      },
-      stagingPath,
-      text: textOf(bytes, reason ? secrets : []),
-    };
+    const { state, stagingPath } = await transfer();
+    if (state === 'absent') return { name, stagingPath: null, failure: null };
+    if (typeof stagingPath !== 'string') throw new Error('The transfer delivered no copy.');
+    return { name, stagingPath, failure: null };
   } catch (error) {
-    if (stagingPath) await removePrivateTree(dirname(stagingPath)).catch(() => {});
     logRedactedErrorCause('worker_transcript_transfer_failed', error, { name });
-    return missing('failed', error instanceof OperationError ? error.code : 'transfer_failed');
+    const failure = error instanceof OperationError ? error.code : 'transfer_failed';
+    return { name, stagingPath: null, failure };
   }
 }
 
-/** Decodes a transcript. Bytes that are no text are never replaced by others. */
-function textOf(bytes: Buffer, secrets: readonly string[]): string | null {
+/** Looks at the files that arrived, without the main thread, and tells what is wrong with them. */
+export async function readTransferredTranscript(
+  { events, items }: Readonly<Record<'events' | 'items', TransferredTranscript>>,
+  secrets: readonly string[],
+  subject: TranscriptSubject
+): Promise<{
+  readonly files: readonly CollectedTranscript[];
+  readonly messages: readonly Item[];
+  readonly problem: WorkerTranscriptCheck['problem'];
+}> {
+  let read: ReadTranscriptResult;
   try {
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    return secrets.reduce((clean, secret) => clean.replaceAll(secret, '[credential]'), text);
-  } catch {
-    return null;
+    read = await fileWorkerReadWorkerTranscript({
+      eventsPath: events.stagingPath,
+      itemsPath: items.stagingPath,
+      secrets,
+      subject,
+    });
+  } catch (error) {
+    logRedactedErrorCause('worker_transcript_not_read', error, { turnId: subject.turn.id });
+    const paths = [events.stagingPath, items.stagingPath];
+    await Promise.all(paths.map((path) => path && removeCopy(path)));
+    const unread = [events, items].map((from) =>
+      collected(from.stagingPath ? { ...from, stagingPath: null, failure: 'not_read' } : from, null)
+    );
+    return { files: unread, messages: [], problem: transcriptGap(unread) ?? NOT_READ };
   }
+  const files = [collected(events, read.events), collected(items, read.items)];
+  return { files, messages: read.messages, problem: transcriptGap(files) ?? read.problem };
 }
 
-/** Tells why a transcript cannot be complete, whatever its content says. */
-export function transcriptGap(
-  files: readonly CollectedTranscript[]
-): NonNullable<WorkerTranscriptCheck['problem']> | null {
-  const failed = files.find(({ file }) => file.state === 'failed');
-  if (failed)
+const NOT_READ = {
+  code: 'worker_transcript_missing',
+  message: 'Required Worker events transcript did not arrive.',
+};
+
+const removeCopy = (path: string) => removePrivateTree(dirname(path)).catch(() => {});
+
+function collected(
+  { name, stagingPath, failure }: TransferredTranscript,
+  facts: TranscriptFileFacts | null
+): CollectedTranscript {
+  if (!facts || !stagingPath)
     return {
-      code: 'worker_transcript_transfer_failed',
-      message: `The Worker transcript ${failed.name} could not be collected (${failed.file.reason}).`,
+      file: {
+        ...{ name, state: failure ? 'failed' : 'absent', reason: failure },
+        ...{ contentDigest: null, byteLength: null },
+      },
+      stagingPath: null,
     };
-  const unreadable = files.find(({ stagingPath, text }) => stagingPath !== null && text === null);
-  return unreadable
+  const { contentDigest, byteLength, hasCredential } = facts;
+  return {
+    file: {
+      ...{ name, state: hasCredential ? 'withheld' : 'delivered' },
+      ...{ reason: hasCredential ? 'contains_credential' : null, contentDigest, byteLength },
+    },
+    stagingPath,
+  };
+}
+
+/** Tells why a transcript cannot be complete because a file did not arrive. */
+function transcriptGap(files: readonly CollectedTranscript[]): WorkerTranscriptCheck['problem'] {
+  const failed = files.find(({ file }) => file.state === 'failed')?.file;
+  return failed
     ? {
-        code: 'worker_transcript_invalid',
-        message: `The Worker transcript ${unreadable.name} is not UTF-8 text.`,
+        code: 'worker_transcript_transfer_failed',
+        message: `The Worker transcript ${failed.name} could not be collected (${failed.reason}).`,
       }
     : null;
 }
@@ -116,14 +131,21 @@ export async function keepTranscript(
   dataRoot: string,
   scope: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
   check: Omit<WorkerTranscriptCheck, 'files'>,
-  collected: readonly CollectedTranscript[],
+  files: readonly CollectedTranscript[],
   signal: AbortSignal
 ): Promise<WorkerTranscriptCheck> {
   const { workspaceId } = scope;
   const { launchId, packageSnapshotId, problem } = check;
-  const kept = collected.flatMap(({ name, stagingPath, file }) =>
+  const kept = files.flatMap(({ stagingPath, file }) =>
     file.state === 'delivered' && stagingPath && file.contentDigest && file.byteLength !== null
-      ? [{ name, stagingPath, contentDigest: file.contentDigest, byteLength: file.byteLength }]
+      ? [
+          {
+            name: file.name,
+            stagingPath,
+            contentDigest: file.contentDigest,
+            byteLength: file.byteLength,
+          },
+        ]
       : []
   );
   let failure: string | null = null;
@@ -149,16 +171,14 @@ export async function keepTranscript(
     logRedactedErrorCause('worker_transcript_not_kept', error, scope);
     failure = error instanceof OperationError ? error.code : 'storage_failed';
   } finally {
-    await Promise.all(
-      collected.map(({ stagingPath }) =>
-        stagingPath ? removePrivateTree(dirname(stagingPath)).catch(() => {}) : undefined
-      )
-    );
+    await Promise.all(files.map(({ stagingPath }) => stagingPath && removeCopy(stagingPath)));
   }
-  const files = collected.map(({ file }) =>
-    file.state === 'delivered' ? { ...file, reason: failure } : file
-  );
-  return { ...check, files };
+  return {
+    ...check,
+    files: files.map(({ file }) =>
+      file.state === 'delivered' ? { ...file, reason: failure } : file
+    ),
+  };
 }
 
 /** What is known about the files of a Worker that no running Core collected to the end. */

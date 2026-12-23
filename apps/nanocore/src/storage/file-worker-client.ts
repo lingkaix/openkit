@@ -20,6 +20,10 @@ import type {
   ConfigSaveResult,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type {
+  ReadTranscriptInput,
+  ReadTranscriptResult,
+} from '../runtime/worker-transcript-reading.js';
 import type {} from '../storage-operations/workspace.js';
 import type { SealDataRootBackupInput, VerifiedDataRootBackup } from './data-root-backup.js';
 import type { CaptureDataRootInput, CapturedDataRoot } from './data-root-capture.js';
@@ -151,6 +155,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-unused-deletion-copies' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'seal-workspace-deletion-closure' }>, 'id'>
   | ({ readonly kind: 'remove-deleted-workspace' } & FileWorkerDeletedWorkspace)
+  | { readonly kind: 'read-worker-transcript'; readonly transcript: ReadTranscriptInput }
   | {
       readonly kind: 'remove-secrets-of-workspaces';
       readonly dataRoot: string;
@@ -1287,6 +1292,13 @@ export function fileWorkerRemoveSecretsOfWorkspaces(
     { kind: 'remove-secrets-of-workspaces', dataRoot, workspaceIds },
     signal
   );
+}
+
+/** Reads the private copies of a Worker's transcript. Their size bounds the time that this takes. */
+export function fileWorkerReadWorkerTranscript(
+  transcript: ReadTranscriptInput
+): Promise<ReadTranscriptResult> {
+  return sharedFileWorker.call({ kind: 'read-worker-transcript', transcript });
 }
 
 /**
