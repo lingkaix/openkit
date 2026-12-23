@@ -4,6 +4,7 @@ import {
   ItemIdSchema,
   ItemSchema,
   ListThreadItemsResponseSchema,
+  RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   UpdateThreadRequestSchema,
@@ -26,6 +27,24 @@ const publicCredentials = [
 const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 
 const threadSelector = { ...workspaceSelector, threadId: ThreadIdSchema };
+
+/** Most UTF-8 bytes of one message that records finished work. */
+export const THREAD_MESSAGE_MAX_BYTES = 65_536;
+
+/** The exact text of one message. Text that UTF-8 cannot hold is refused, so nothing is replaced. */
+const ThreadMessageTextSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (text) => {
+      const bytes = new TextEncoder().encode(text);
+      return (
+        bytes.byteLength <= THREAD_MESSAGE_MAX_BYTES &&
+        new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes) === text
+      );
+    },
+    { message: 'A message must be valid text of at most 65,536 UTF-8 bytes.' }
+  );
 
 /** Public list view excludes retained segmentation reservations from Thread items. */
 export const ProductListThreadsResponseSchema = z.object({
@@ -106,6 +125,29 @@ export const THREAD_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
+    policyOperation: 'workspace.write',
+    mutating: true,
+  },
+  'thread.message-append': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 201,
+    description:
+      'Record one message about finished work in an idle Thread. It starts no Agent and expects no answer.',
+    inputSchema: z.strictObject({
+      ...threadSelector,
+      requestId: RequestIdSchema,
+      text: ThreadMessageTextSchema,
+    }),
+    outputSchema: z.strictObject({
+      threadId: ThreadIdSchema,
+      turnId: TurnIdSchema,
+      itemId: ItemIdSchema,
+    }),
+    credentials: publicCredentials,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },
     policyOperation: 'workspace.write',
     mutating: true,
   },

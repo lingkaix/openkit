@@ -11,9 +11,13 @@ import {
 } from './artifact-storage-operations.js';
 import { OperationError } from './operation-error.js';
 import type { WorkspaceHistoryScope } from './runtime/work-history.js';
-import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
+import {
+  FileAdmissionError,
+  type FileStorageAdmission,
+} from './storage/artifacts/file-admission.js';
 import {
   ArtifactPayloadCleanupError,
+  ArtifactPayloadIntegrityError,
   type StagedArtifactPayload,
   stageArtifactPayload,
 } from './storage/artifacts/file-payload.js';
@@ -195,6 +199,37 @@ export async function withUploadedFile<T>(
   } finally {
     input.source.destroy();
   }
+}
+
+const CAPACITY_STATUS = {
+  file_too_large: 413,
+  invalid_file_size: 400,
+  storage_capacity_unavailable: 507,
+} as const;
+
+/** Tells a caller why a file was not taken, when the error is about the file. */
+export function fileRefusal(error: unknown): OperationError | null {
+  if (error instanceof ArtifactPayloadIntegrityError)
+    return new OperationError(error.code, error.message, 400);
+  if (error instanceof FileAdmissionError)
+    return new OperationError(error.code, error.message, CAPACITY_STATUS[error.code]);
+  return null;
+}
+
+const INLINE_MEDIA_TYPES = {
+  markdown: 'text/markdown',
+  text: 'text/plain',
+  json: 'application/json',
+} as const;
+
+/** The media type and the size of the content of one version. */
+export function contentFacts({ content }: ArtifactVersionRecord['artifact']) {
+  return content.format === 'file'
+    ? { mediaType: content.mediaType, byteLength: content.byteLength }
+    : {
+        mediaType: INLINE_MEDIA_TYPES[content.format],
+        byteLength: Buffer.byteLength(content.body, 'utf8'),
+      };
 }
 
 /**

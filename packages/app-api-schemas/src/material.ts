@@ -186,6 +186,44 @@ export const ImportWorkspaceArtifactRequestSchema = z
   })
   .strict();
 
+/** Most bytes of a file that travels inside one JSON request or answer. */
+export const INLINE_ARTIFACT_MAX_BYTES = 1_048_576;
+
+/** Number of bytes of a canonical base64 text, or null for any other text. */
+function canonicalBase64Length(text: string): number | null {
+  try {
+    const decoded = atob(text);
+    return btoa(decoded) === text ? decoded.length : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Request payload for importing one small file whose bytes travel inside the request. */
+export const ImportInlineArtifactRequestSchema = ImportWorkspaceArtifactRequestSchema.safeExtend({
+  byteLength: z.number().int().min(0).max(INLINE_ARTIFACT_MAX_BYTES),
+  contentBase64: z.string().max(4 * Math.ceil(INLINE_ARTIFACT_MAX_BYTES / 3)),
+}).superRefine(({ byteLength, contentBase64 }, context) => {
+  const length = canonicalBase64Length(contentBase64);
+  if (length === byteLength) return;
+  context.addIssue({
+    code: 'custom',
+    path: ['contentBase64'],
+    message:
+      length === null
+        ? 'The content must be canonical base64.'
+        : 'The content does not have the named byte length.',
+  });
+});
+
+/** Response payload with the exact bytes of one small immutable Artifact version. */
+export const ReadArtifactFileResponseSchema = z.strictObject({
+  version: ArtifactVersionSchema,
+  mediaType: z.string().min(1),
+  byteLength: z.number().int().min(0).max(INLINE_ARTIFACT_MAX_BYTES),
+  contentBase64: z.string(),
+});
+
 /** Response payload after importing one immutable Workspace Artifact version. */
 export const ImportWorkspaceArtifactResponseSchema = z
   .object({

@@ -196,14 +196,24 @@ export function lastToolResult(request: ModelRequest): unknown {
 }
 
 /** Has the model prepare the shipped conversation defaults as a Policy candidate, and changes nothing. */
-export async function proposeConversationDefaults(
+export const proposeConversationDefaults = (
   core: Core,
   provider: ModelProvider,
   administrator: Person
+) => proposePolicy(core, provider, administrator, (document) => document);
+
+/** Has the model prepare a change of the server Policy as a candidate, and changes nothing. */
+export async function proposePolicy(
+  core: Core,
+  provider: ModelProvider,
+  administrator: Person,
+  // biome-ignore lint/suspicious/noExplicitAny: The Policy schema checks the proposed document.
+  revise: (document: any) => object
 ) {
   const before = provider.answer;
   // biome-ignore lint/suspicious/noExplicitAny: The candidate is passed back unread.
   let proposal: any;
+  let refusal: unknown;
   provider.answer = (request) => {
     // biome-ignore lint/suspicious/noExplicitAny: The tool result is read by its documented members.
     const result = lastToolResult(request) as any;
@@ -220,6 +230,10 @@ export async function proposeConversationDefaults(
       proposal = result;
       return { text: 'The candidate is ready for review.' };
     }
+    if (!result.configuration) {
+      refusal = result;
+      return { text: 'There is no candidate.' };
+    }
     return {
       toolCalls: [
         {
@@ -228,7 +242,7 @@ export async function proposeConversationDefaults(
             targetFamily: 'policy',
             targetId: 'server',
             expectedRevision: result.expectedRevision,
-            changes: { proposed: result.configuration, rationale: 'Admit Assistant replies.' },
+            changes: { proposed: revise(result.configuration), rationale: 'A case needs it.' },
           },
         },
       ],
@@ -238,14 +252,17 @@ export async function proposeConversationDefaults(
     ok(
       await core.call(
         'administration.conversation-submit',
-        { input: 'Prepare the conversation defaults.' },
+        { input: 'Prepare the change of the Policy.' },
         administrator.session
       )
     );
   } finally {
     provider.answer = before;
   }
-  if (!proposal) throw new Error('The administration conversation prepared no candidate.');
+  if (!proposal)
+    throw new Error(
+      `The administration conversation prepared no candidate: ${JSON.stringify(refusal)}`
+    );
   return {
     candidate: proposal.candidate,
     confirmation: proposal.confirmation,

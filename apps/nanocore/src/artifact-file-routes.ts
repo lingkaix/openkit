@@ -6,6 +6,8 @@ import { apiErrorPayload } from './api-errors.js';
 import { projectArtifactVersion } from './artifact-authority.js';
 import {
   commitArtifactVersion,
+  contentFacts,
+  fileRefusal,
   importArtifact,
   openArtifactContent,
   readArtifact,
@@ -22,16 +24,9 @@ import {
   FileAdmissionError,
   type FileStorageAdmission,
 } from './storage/artifacts/file-admission.js';
-import { ArtifactPayloadIntegrityError } from './storage/artifacts/file-payload.js';
 
 const MAX_METADATA_BYTES = 8_192;
 const NO_STORE = { 'Cache-Control': 'no-store' };
-const INLINE_MEDIA_TYPES = {
-  markdown: 'text/markdown',
-  text: 'text/plain',
-  json: 'application/json',
-} as const;
-
 type RouteContext = Context<{ Variables: AuthVariables }>;
 
 /** Registers the operations whose request or answer is the exact content of a file. */
@@ -171,9 +166,9 @@ function deliver(
   artifact: Awaited<ReturnType<typeof readArtifact>>['artifact'],
   source: Readable
 ): Response {
-  const { content, contentDigest } = artifact;
-  const file = content.format === 'file';
-  const byteLength = String(file ? content.byteLength : Buffer.byteLength(content.body, 'utf8'));
+  const { contentDigest } = artifact;
+  const { mediaType, byteLength: size } = contentFacts(artifact);
+  const byteLength = String(size);
   // A stored title can hold unpaired UTF-16, which only this short file name hint replaces.
   const fileName = encodeURIComponent(
     Buffer.from(artifact.title.slice(0, 160), 'utf8').toString('utf8')
@@ -181,7 +176,7 @@ function deliver(
   return new Response(Readable.toWeb(source) as unknown as ReadableStream<Uint8Array>, {
     headers: {
       ...NO_STORE,
-      'Content-Type': file ? content.mediaType : INLINE_MEDIA_TYPES[content.format],
+      'Content-Type': mediaType,
       'Content-Length': byteLength,
       'X-OpenKit-Byte-Length': byteLength,
       'Content-Disposition': `attachment; filename="artifact"; filename*=UTF-8''${fileName}`,
@@ -231,24 +226,12 @@ function jsonField(value: string | undefined): unknown {
   }
 }
 
-const CAPACITY_STATUS = {
-  file_too_large: 413,
-  invalid_file_size: 400,
-  storage_capacity_unavailable: 507,
-} as const;
-
-/** Answers a refusal with its code; an unexpected failure says nothing about its cause. */
 function fileRouteError(error: unknown): Response {
-  const refusal =
-    error instanceof ArtifactPayloadIntegrityError
-      ? { code: error.code, message: error.message, status: 400 }
-      : error instanceof FileAdmissionError
-        ? { code: error.code, message: error.message, status: CAPACITY_STATUS[error.code] }
-        : (projectOperationError(error) ?? {
-            code: 'internal_error',
-            message: 'Internal Server Error',
-            status: 500,
-          });
+  const refusal = projectOperationError(fileRefusal(error) ?? error) ?? {
+    code: 'internal_error',
+    message: 'Internal Server Error',
+    status: 500,
+  };
   const { status, ...body } = refusal;
   return Response.json(apiErrorPayload(body), { status, headers: NO_STORE });
 }

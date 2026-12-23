@@ -21,6 +21,7 @@ import { readableCountOperations } from '../runtime/readable-counts.js';
 import { sourceLineageOperations } from '../runtime/source-lineage-read.js';
 import { threadCommandOperations } from '../runtime/thread-command-operations.js';
 import { threadDashboardOperations } from '../runtime/thread-dashboard-read.js';
+import { threadMessageOperations } from '../runtime/thread-message-operations.js';
 import { threadReceiptOperations } from '../runtime/thread-read-receipts.js';
 import { threadTimelineOperations } from '../runtime/thread-timeline-read.js';
 import { turnCommandOperations } from '../runtime/turn-command-operations.js';
@@ -55,6 +56,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   readableCountOperations,
   sourceLineageOperations,
   threadCommandOperations,
+  threadMessageOperations,
   threadDashboardOperations,
   threadReceiptOperations,
   threadTimelineOperations,

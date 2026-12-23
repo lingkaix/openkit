@@ -9,7 +9,7 @@ import type { AttentionSource } from './attention.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
-import { changeThread, openThread } from './runtime/thread-commands.js';
+import { appendThreadMessage, changeThread, openThread } from './runtime/thread-commands.js';
 import {
   isReadableMessage,
   markItemsSeen,
@@ -111,6 +111,14 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
         ...sender(context),
         threadId,
         requestId,
+      }),
+    'thread.message-append': ({ workspaceId, threadId, requestId, text }, context) =>
+      appendThreadMessage(historyOf(workspaceId, context), {
+        ...sender(context),
+        ingress: context.ingress,
+        threadId,
+        requestId,
+        text,
       }),
     'thread.list': async (input, context) => ({
       items: await listThreads(historyOf(input.workspaceId, context)),

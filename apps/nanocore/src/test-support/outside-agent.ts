@@ -63,8 +63,9 @@ export async function connectAgent(core: Core, token: string, mode: 'auto' | 'le
   };
 }
 
+/** The value of one text of an answer, or the text itself. */
 // biome-ignore lint/suspicious/noExplicitAny: Each case asserts the fields that its promise names.
-function parsed(text: string): any {
+export function parsed(text: string): any {
   try {
     return JSON.parse(text);
   } catch {

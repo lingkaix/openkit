@@ -60,6 +60,7 @@ type Command =
   | 'thread.create'
   | 'thread.update'
   | 'thread.archive'
+  | 'thread.message-append'
   | 'conversation.submit'
   | 'turn.start'
   | 'task.start'

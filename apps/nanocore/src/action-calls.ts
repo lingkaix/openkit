@@ -3,7 +3,7 @@ import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { ActorRefSchema, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { describeAction } from './action-descriptions.js';
+import { type ActionDescription, describeAction } from './action-descriptions.js';
 import type { Actor } from './auth/identity.js';
 import type { ActionCall } from './generative-kernel/app-operations.js';
 import {
@@ -55,6 +55,11 @@ export const actionNotFound = () =>
     404
   );
 
+/** An App that is not there looks the same as an App without this Action. */
+export function asUnknownAction(error: unknown): never {
+  throw error instanceof OperationError && error.code === 'not_found' ? actionNotFound() : error;
+}
+
 /** The same call for the storage of its App. Only Apps have Actions. */
 function appCall(input: CallInput): ActionCall {
   const { key, workspaceId, requestId, version, bindingRevision } = input;
@@ -68,6 +73,27 @@ function appCall(input: CallInput): ActionCall {
     schemaRevision: bindingRevision,
     data: input.arguments,
   };
+}
+
+/** Describes the Action that a caller names, exactly as its App exports it now. */
+export async function describeNamedAction(
+  dataRoot: string,
+  { workspaceId, key, version, bindingRevision }: OperationInput<'action.describe'>,
+  context: AdmittedOperationContext
+): Promise<ActionDescription> {
+  if (key.origin !== 'app') throw actionNotFound();
+  const access = lightAppAccess(dataRoot, workspaceId, context);
+  for await (const actions of currentLightAppActions(access, key.appId))
+    for (const action of actions)
+      if (
+        action.id === key.actionId &&
+        action.definitionVersion === version &&
+        action.schemaRevision === bindingRevision
+      ) {
+        const description = describeAction(action);
+        if (description) return description;
+      }
+  throw actionNotFound();
 }
 
 /** Repeats each later check of a call with the conditions that it started or was approved with. */
@@ -146,21 +172,6 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
         approvalId: actionApprovalIds(key).approvalId,
       }
     );
-  }
-
-  /** The Action that a call names, when its App describes it in full. */
-  async function describe(call: ActionCall, context: AdmittedOperationContext) {
-    for await (const actions of currentLightAppActions(accessOf(call, context), call.appId))
-      for (const action of actions)
-        if (
-          action.id === call.actionId &&
-          action.definitionVersion === call.version &&
-          action.schemaRevision === call.schemaRevision
-        ) {
-          const description = describeAction(action);
-          if (description) return description;
-        }
-    throw actionNotFound();
   }
 
   /** Reads what became of an approval, for the one who asked with exactly this call. */
@@ -251,7 +262,7 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     if (earlier) return { result: earlier };
     const requirement = context.approvalRequirement;
     const current = underRequirement(context, requirement);
-    const { purpose } = await describe(named, current);
+    const { purpose } = await describeNamedAction(dataRoot, input, current);
     if (!requirement)
       return { result: await callLightAppAction(accessOf(named, current), current, named) };
     await checkLightAppAction(accessOf(named, current), named);
@@ -294,5 +305,9 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     }
   };
 
-  return { call, runApproved };
+  return {
+    call: (input: CallInput, context: AdmittedOperationContext) =>
+      call(input, context).catch(asUnknownAction),
+    runApproved,
+  };
 }

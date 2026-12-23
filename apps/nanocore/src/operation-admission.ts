@@ -953,13 +953,16 @@ export async function mayAlsoCall(
   const caller = identify(owner, id, context);
   const { lifecycleState } =
     resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId] ?? {};
-  return (
-    takesCredential(definition, caller.entry) &&
-    isExposed(owner, definition) &&
-    (await permitsCaller(owner, id, definition, {}, caller)) &&
-    (!needsActiveWorkspace(id, definition) || lifecycleState === 'active') &&
-    (await permitWorkspace(owner, definition, caller.entry, workspaceId)) !== null
-  );
+  if (
+    !takesCredential(definition, caller.entry) ||
+    !isExposed(owner, definition) ||
+    !(await permitsCaller(owner, id, definition, {}, caller)) ||
+    (needsActiveWorkspace(id, definition) && lifecycleState !== 'active')
+  )
+    return false;
+  const permission = await permitWorkspace(owner, definition, caller.entry, workspaceId);
+  // Only a call of the person can ask the person for an approval.
+  return permission !== null && (context.kind === 'public' || !permission.approvalRequirement);
 }
 
 /** Finds a Turn among the Workspaces that the caller may use for this operation. */

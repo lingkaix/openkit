@@ -40,6 +40,7 @@ import {
   searchOperations,
   toolsFor,
 } from './remote-mcp-tools.js';
+import { createWorkContext, usableSkill } from './remote-mcp-work-context.js';
 
 /** How many Workspaces one search for Skills reads at the same time. */
 const CATALOGS_AT_ONCE = 4;
@@ -62,6 +63,7 @@ const RECORD_UNKNOWN = {
  */
 export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): void {
   const { admission, callable, invoke, readiness, releaseIdentity, runtimeConfig } = services;
+  const workContext = createWorkContext(services);
 
   const exposure = () => ({
     coreDb: admission,
@@ -186,9 +188,14 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
             ),
           ];
         }
-        case 'openkit_guide':
-          guideInput.parse(args);
-          return [{ type: 'text', text: REMOTE_MCP_GUIDE }];
+        case 'openkit_guide': {
+          const { workspaceId } = guideInput.parse(args);
+          const context = await workContext(entry, workspaceId);
+          return [REMOTE_MCP_GUIDE, ...(context ? [context] : [])].map((text) => ({
+            type: 'text' as const,
+            text,
+          }));
+        }
         case 'openkit_describe': {
           const operation = knownOperation(describeInput.parse(args).operation);
           requireOffered(operation);
@@ -295,17 +302,14 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
         }
       );
       return skills.flatMap((skill) => {
-        const digest = skill.pinDigest ?? skill.currentDigest;
-        const isReadable = skill.versions.some(
-          (version) => version.digest === digest && version.contentState === 'retained'
-        );
-        if (skill.availability !== 'available' || !digest || !isReadable) return [];
-        const { id: skillId, displayName: name, description, pinDigest } = skill;
+        const usable = usableSkill(skill);
+        if (!usable) return [];
+        const { skillId, name, description } = usable;
         return [
           {
             id: skillId,
             text: `${name} ${description ?? ''}`,
-            row: { workspaceId: id, skillId, name, description, digest, pinDigest },
+            row: { workspaceId: id, ...usable },
           },
         ];
       });

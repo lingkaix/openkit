@@ -7,10 +7,14 @@ import {
   type OpenThreadInput,
   threadCommandOperations,
 } from './thread-command-operations.js';
+import {
+  type AppendThreadMessageInput,
+  threadMessageOperations,
+} from './thread-message-operations.js';
 import { type HistoryScope, historyTarget, listThreads } from './work-history.js';
 
 /** What every Thread command carries besides its History scope. */
-type Command<T extends OpenThreadInput | ChangeThreadInput> = Omit<
+type Command<T extends OpenThreadInput | ChangeThreadInput | AppendThreadMessageInput> = Omit<
   T,
   'owner' | 'caller' | 'contentRoot' | 'conversationId'
 >;
@@ -66,6 +70,16 @@ export async function changeThread(
   const { target, client, request, options } = await writer(scope);
   const payload = { ...input, ...request };
   return (await client.write(target, operations[command], payload, options)).value;
+}
+
+/** Records what somebody did as a finished message of an idle Thread. Nothing starts to work on it. */
+export async function appendThreadMessage(
+  scope: HistoryScope,
+  input: Command<AppendThreadMessageInput>
+): Promise<{ threadId: string; turnId: string; itemId: string }> {
+  const { target, client, request, options } = await writer(scope);
+  const payload = { ...input, ...request };
+  return (await client.write(target, threadMessageOperations.ops.append, payload, options)).value;
 }
 
 async function writer(scope: HistoryScope) {

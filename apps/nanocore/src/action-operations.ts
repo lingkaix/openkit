@@ -1,5 +1,14 @@
-import type { ACTION_OPERATION_DEFINITIONS, OperationOutput } from '@openkit/app-api-schemas';
-import { type ActionCalls, actionNotFound } from './action-calls.js';
+import type {
+  ACTION_OPERATION_DEFINITIONS,
+  OperationInput,
+  OperationOutput,
+} from '@openkit/app-api-schemas';
+import {
+  type ActionCalls,
+  actionNotFound,
+  asUnknownAction,
+  describeNamedAction,
+} from './action-calls.js';
 import { describeAction } from './action-descriptions.js';
 import { currentLightAppActions, lightAppAccess } from './generative-kernel/commands.js';
 import { mayAlsoCall, type OperationAdmissionOwner } from './operation-admission.js';
@@ -17,14 +26,26 @@ export function createActionOperations(
 ): Omit<FamilyImplementations<typeof ACTION_OPERATION_DEFINITIONS>, 'action.read'> {
   const { dataRoot } = owner;
 
-  async function* callable(workspaceId: string, context: AdmittedOperationContext, appId?: string) {
-    if (!(await mayAlsoCall(owner, context, workspaceId, 'action.call'))) return;
-    const access = lightAppAccess(dataRoot, workspaceId, context);
-    for await (const actions of currentLightAppActions(access, appId))
+  const mayCall = (workspaceId: string, context: AdmittedOperationContext) =>
+    mayAlsoCall(owner, context, workspaceId, 'action.call');
+
+  async function* callable(workspaceId: string, context: AdmittedOperationContext) {
+    if (!(await mayCall(workspaceId, context))) return;
+    for await (const actions of currentLightAppActions(
+      lightAppAccess(dataRoot, workspaceId, context)
+    ))
       for (const action of actions) {
         const description = describeAction(action);
         if (description) yield description;
       }
+  }
+
+  async function describe(
+    input: OperationInput<'action.describe'>,
+    context: AdmittedOperationContext
+  ) {
+    if (!(await mayCall(input.workspaceId, context))) throw actionNotFound();
+    return await describeNamedAction(dataRoot, input, context);
   }
 
   return {
@@ -44,17 +65,7 @@ export function createActionOperations(
       }
       return { items };
     },
-    'action.describe': async ({ workspaceId, key, version, bindingRevision }, context) => {
-      if (key.origin === 'app')
-        for await (const description of callable(workspaceId, context, key.appId))
-          if (
-            description.key.actionId === key.actionId &&
-            description.version === version &&
-            description.bindingRevision === bindingRevision
-          )
-            return description;
-      throw actionNotFound();
-    },
+    'action.describe': (input, context) => describe(input, context).catch(asUnknownAction),
     'action.call': calls.call,
   };
 }

@@ -32,8 +32,15 @@ import {
   startModelProvider,
   useModelProvider,
 } from './test-support/model-provider-stub.js';
-import { closeAgents, connectAgent, type Issue, issueToken } from './test-support/outside-agent.js';
+import {
+  closeAgents,
+  connectAgent,
+  type Issue,
+  issueToken,
+  parsed,
+} from './test-support/outside-agent.js';
 import { contentDigest, page } from './test-support/workspace-content.js';
+import { importSkill, skillOperator } from './test-support/workspace-skills.js';
 
 /*
  * A person connects an agent of their own to `/mcp` with a Token. Every case runs a real Core and the
@@ -62,6 +69,7 @@ afterAll(async () => {
 });
 
 const connect = connectAgent;
+/** The administrator issues a Token for the member. */
 const issue = (core: Core, input: Issue) =>
   issueToken(core, team.administrator, team.member, input);
 
@@ -134,40 +142,18 @@ describe('an outside agent of a person', () => {
   );
 
   it('finds a Skill of its Workspaces and reads it', async () => {
-    const { administrator, member, setup } = team;
-    // Skills come in through the operator of the server, whose Token its owner made ready for that.
-    const operator = { authorization: `Bearer ${setup.token}` };
-    const { items } = ok(await shared.call('credential.list', {}, administrator.session));
-    const { id: tokenId } = items.find(
-      ({ record }: { record?: { scope: string } }) => record?.scope === 'server-admin'
-    );
-    ok(
-      await shared.call('token.set-delegation', { tokenId, enabled: true }, administrator.session)
-    );
+    const { administrator, member } = team;
     const { id: workspaceId } = ok(
       await shared.call('workspace.create', { name: 'Harbor' }, administrator.session)
     );
     await joinWorkspace(shared, workspaceId, administrator, member);
-    const file = (path: string, text: string) => ({
-      kind: 'file',
-      path,
-      contentBase64: Buffer.from(text).toString('base64'),
+    const document = await importSkill(shared, await skillOperator(shared, team), workspaceId, {
+      id: 'harbor-log',
+      name: 'Harbor log',
+      description: 'Write the harbor log.',
+      body: 'Use knots.',
+      files: { 'knots.md': 'Bowline.' },
     });
-    const document =
-      '---\nname: harbor-log\ndescription: Write the harbor log.\n---\n\nUse knots.\n';
-    ok(
-      await shared.call(
-        'catalog.skill-import',
-        {
-          workspaceId,
-          id: 'harbor-log',
-          displayName: 'Harbor log',
-          expectedRevision: 0,
-          tree: [file('SKILL.md', document), file('knots.md', 'Bowline.')],
-        },
-        operator
-      )
-    );
     const agent = await connect(shared, (await issue(shared, { scope: 'user' })).token);
     for (const scope of [{}, { workspaceId }]) {
       const { answer } = await agent.use('openkit_search', {

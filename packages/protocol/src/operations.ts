@@ -2080,6 +2080,21 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'thread',
     },
   },
+  'thread.message-append': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'workspace.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'thread',
+      group: 'thread',
+    },
+  },
   'thread.read': {
     binding: 'json',
     scope: {
@@ -3000,6 +3015,36 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'artifact',
+      group: 'artifact',
+    },
+  },
+  'artifact.import-inline': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'artifact.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'artifact',
+      group: 'artifact',
+    },
+  },
+  'artifact.file-read': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'artifact.read',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',

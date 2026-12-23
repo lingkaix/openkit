@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { arrangeActionRules } from '../test-support/conversation-policy.js';
+import { copyRoot, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -80,10 +81,10 @@ it('Kernel Tools, UI Tools: offers the Tools that work, without the fields that 
   const { tools } = JSON.parse(reply.text).result;
   const names = tools.map(({ name }: { name: string }) => name);
   expect(names).toEqual(
-    expect.arrayContaining(['kernel_apps_create', 'generative-ui_publish', 'vault_grant-request'])
+    expect.arrayContaining(['kernel_apps_create', 'generative-ui_publish', 'action_call'])
   );
-  // Core cannot run an Action yet, so an agent must not plan with one.
-  expect(names).not.toContain('action_call');
+  // An App exports changes only. No Action reads, so an agent must not plan with one.
+  expect(names).not.toContain('action_read');
   for (const { inputSchema } of tools)
     for (const field of ['workspaceId', 'threadId', 'turnId', 'requestId'])
       expect(Object.keys(inputSchema.properties)).not.toContain(field);
@@ -115,6 +116,61 @@ it('A-PRT-104: builds a Light App in the Workspace of the Worker, once for each 
   expect(
     await call(worker, 'kernel_records_create', { ...record, schemaRevision: 9 })
   ).toMatchObject({ isError: true });
+});
+
+/** Creates an App that exports its entries as one Action, and what a call of the Action names. */
+async function exportedNotes(worker: WorkerTurn) {
+  const action = {
+    id: 'add_note',
+    purpose: 'Keep one note.',
+    objectType: 'note',
+    command: 'kernel.records.create',
+    collection: 'entries',
+    fields: [{ field: 'note', dataClass: 'workspace' }],
+  };
+  const app = await call(worker, 'kernel_apps_create', { ...NOTES, exports: [action] });
+  const { appId, schemaRevision, schemaDigest } = app.structuredContent;
+  return {
+    where: { appId, collection: 'entries', schemaRevision },
+    named: {
+      key: { origin: 'app', appId, actionId: action.id },
+      version: schemaDigest,
+      bindingRevision: schemaRevision,
+    },
+  };
+}
+
+it('runs an Action of an App once for each call of the Worker', async () => {
+  const { worker, read } = await runWorker(seed);
+  const { named, where } = await exportedNotes(worker);
+  const found = await call(worker, 'action_search', { query: 'note', limit: 5 });
+  expect(found.structuredContent.items).toEqual([expect.objectContaining(named)]);
+  const teal = { ...named, arguments: { note: 'teal' } };
+  const { structuredContent, isError } = await call(worker, 'action_call', teal, 'teal');
+  expect(isError, JSON.stringify(structuredContent)).toBeUndefined();
+  expect(await call(worker, 'action_call', teal, 'teal')).toMatchObject({
+    structuredContent: { code: 'already_ran' },
+  });
+  const { items } = await read('kernel.records.list', where);
+  expect(items).toEqual([
+    expect.objectContaining({ id: structuredContent.result.id, data: { note: 'teal' } }),
+  ]);
+});
+
+it('hides an Action that only the person can ask for from the Worker, and does not run it', async () => {
+  const { administrator, owner, workspaceId } = seed.team;
+  const dataRoot = await copyRoot(seed.team.dataRoot);
+  await arrangeActionRules(dataRoot, administrator.userId, [
+    { workspaceId, userId: owner.userId, right: 'action.execute', effect: 'require_approval' },
+  ]);
+  const { worker, read } = await runWorker({ ...seed, team: { ...seed.team, dataRoot } });
+  const { named, where } = await exportedNotes(worker);
+  const found = await call(worker, 'action_search', { query: 'note', limit: 5 });
+  expect(found.structuredContent.items).toEqual([]);
+  expect(
+    await call(worker, 'action_call', { ...named, arguments: { note: 'teal' } })
+  ).toMatchObject({ isError: true, structuredContent: { code: 'approval_unavailable' } });
+  expect((await read('kernel.records.list', where)).items).toEqual([]);
 });
 
 it('UI Tools: publishes a page in the Thread of the Worker, and gives a client its content', async () => {

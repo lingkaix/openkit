@@ -17,8 +17,8 @@ import { compactInputContract } from './remote-mcp-input-contract.js';
  * What an outside agent sees of the operation catalog.
  *
  * A few operations are Tools of their own. The agent finds each other one by search and calls it
- * through one read Tool or one change Tool. Everything here comes from the operation definitions and
- * tells what exists, never what this caller may do.
+ * through one read Tool or one change Tool. Everything here comes from the operation definitions. Its
+ * caller tells which of them a connection may call now, and the rest stays out of every answer.
  */
 
 const RESULTS_SHOWN = 20;
@@ -37,7 +37,7 @@ export const searchInput = z
     message: 'workspaceId applies to kind "skill" only.',
   });
 export const describeInput = z.strictObject({ operation: z.string() });
-export const guideInput = z.strictObject({});
+export const guideInput = z.strictObject({ workspaceId: WorkspaceIdSchema.optional() });
 const operationInput = z.record(z.string(), z.unknown());
 export const readInput = z.strictObject({ operation: z.string(), input: operationInput });
 export const callInput = readInput.extend({ requestId: RequestIdSchema.optional() });
@@ -66,7 +66,8 @@ const FIXED_TOOLS = [
   },
   {
     name: 'openkit_guide',
-    description: 'Read how to work with OpenKit, and which decisions belong to a person.',
+    description:
+      'Read how to work with OpenKit, which decisions belong to a person, and what the Workspace of your work holds now. Give its workspaceId when you know it.',
     inputSchema: toolInput(guideInput),
     annotations: effectOf(false),
   },

@@ -153,6 +153,10 @@
       "state": "active",
       "digest": "sha256:c45c5f0228ae663e73e2be79e4c84a28cf7cf71cc4a957ce19e8a9490241b701"
     },
+    "artifact.file-read": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "artifact.folder-extract": {
       "stability": "release-coupled",
       "state": "active"
@@ -165,6 +169,10 @@
       "stability": "settled",
       "state": "active",
       "digest": "sha256:9889d4110a22698430f535209759dd80c7174a94b4a7387460827669f2e54eb2"
+    },
+    "artifact.import-inline": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "artifact.introduce": {
       "stability": "settled",
@@ -1203,6 +1211,10 @@
       "state": "active"
     },
     "thread.mark-read": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "thread.message-append": {
       "stability": "release-coupled",
       "state": "active"
     },
