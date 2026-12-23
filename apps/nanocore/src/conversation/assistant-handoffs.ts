@@ -6,6 +6,7 @@ import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createHandoffTools } from '../internal-agents/handoff-tools.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import type { NameNewThread } from '../llm/title-generation.js';
 import { admitRequest } from '../operation-admission.js';
 import {
   OperationError,
@@ -41,7 +42,11 @@ const NOT_NOW = ['scheduler_unavailable', 'agent_work_paused'];
  * The Assistant proposes, a person confirms, and then the work starts here. The confirmation chooses
  * the work and gives no permission: everything is checked again when it starts.
  */
-export function createAssistantHandoffs(services: CoreServices, turnAdmission: TurnAdmission) {
+export function createAssistantHandoffs(
+  services: CoreServices,
+  turnAdmission: TurnAdmission,
+  nameNewThread: NameNewThread
+) {
   const { admission, dataRoot, invoke, shutdown } = services;
 
   /** Runs `use` when the person may start this work now, with what the admission decided for a Task. */
@@ -89,13 +94,24 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
     }
     await whenAdmitted(actor, handoff, async (caller, facts) => {
       if (!facts) throw new Error('A Task has the facts of its Worker Turn.');
-      await startHandoffTask(workspaceHistory(dataRoot, targetWorkspaceId, caller), {
-        requestId,
-        actor: { kind: 'user', id: actor.userId },
-        authentication: auditAuthenticationFromActor(actor),
-        parentThreadId: targetWorkspaceId === workspaceId ? threadId : null,
-        facts: { ...facts, text: handoff.input },
-      });
+      const written = await startHandoffTask(
+        workspaceHistory(dataRoot, targetWorkspaceId, caller),
+        {
+          requestId,
+          actor: { kind: 'user', id: actor.userId },
+          authentication: auditAuthenticationFromActor(actor),
+          parentThreadId: targetWorkspaceId === workspaceId ? threadId : null,
+          facts: { ...facts, text: handoff.input },
+        }
+      );
+      // The create that won names the Thread once. A replayed write opened nothing.
+      if (!written.replayed)
+        nameNewThread({
+          workspaceId: targetWorkspaceId,
+          threadId: handoffIds(requestId).taskThreadId,
+          words: handoff.input,
+          actor: { kind: 'user', id: actor.userId },
+        });
     });
   }
 
