@@ -10,7 +10,9 @@ import {
   operationMcpEligible,
   operationToolName,
 } from '@openkit/app-api-schemas';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { coreDbPath } from './storage/fs-layout.js';
 import {
   arrangeConversationPolicy,
   arrangeSwitchedOff,
@@ -240,6 +242,63 @@ describe('an outside agent of a person', () => {
           .sort()
       ).toEqual(['SKILL.md', 'knots.md']);
     }
+  });
+
+  it('reads in the guide only operations that it can use, by the Tool that the guide names', async () => {
+    const agent = await connect(shared, (await issue(shared, own())).token);
+    const guide = (await agent.use('openkit_guide')).texts[0]!;
+    const { tools } = await agent.client.listTools();
+    const native = new Set(tools.map(({ name }) => name));
+    const families = new Set(Object.keys(definitions).map((id) => id.split('.')[0]));
+    const named = [...guide.matchAll(/\b([a-z]+)\.[a-z]+(?:[.-][a-z]+)*/g)]
+      .filter(([, family]) => families.has(family!))
+      .map(([id]) => id);
+    expect(named).toEqual(
+      expect.arrayContaining(['conversation.submit', 'goal.create', 'goal.read', 'goal.cancel'])
+    );
+    for (const id of named) {
+      expect(definitions[id], id).toBeDefined();
+      expect(operationMcpEligible(definitions[id]!), id).toBe(true);
+      expect(native.has(operationToolName(id)), id).toBe(false);
+    }
+    for (const [name] of guide.matchAll(/\b[a-z]+_[a-z-]+\b/g))
+      if (name !== 'recovery_required') expect([...native]).toContain(name);
+  });
+
+  it('works on a Goal as the guide says, and leaves its decisions to the person', async () => {
+    const { workspaceId } = team;
+    const agent = await connect(shared, (await issue(shared, own())).token);
+    const intent = 'Compare the two harbor plans.';
+    const created = await agent.call('goal.create', { workspaceId, intent }, randomUUID());
+    expect(created.refused, created.texts[0]).toBe(false);
+    const { goalId, threadId } = created.answer.goal;
+    const address = { workspaceId, threadId, goalId };
+    const { answer: view } = await agent.read('goal.read', { workspaceId, threadId });
+    expect(view).toMatchObject({ goal: { goalId, intent }, tasks: [] });
+
+    const decide = { ...address, pendingRequestId: 'pr_1', decision: 'granted' };
+    const { intentRevision: expectedRevision } = view.goal;
+    for (const [operation, input] of [
+      ['goal.intent.revise', { ...address, expectedRevision, intent: 'Compare three plans.' }],
+      ['goal.plan.approve', decide],
+      ['goal.completion.accept', decide],
+    ] as const) {
+      const refused = await agent.call(operation, input, randomUUID());
+      expect([refused.refused, refused.answer.status], operation).toEqual([true, 403]);
+    }
+
+    // The Coordinator can change the Goal between the read and the end of it. Then read it again.
+    await expect
+      .poll(async () => {
+        const { answer: now } = await agent.read('goal.read', { workspaceId, threadId });
+        const ended = await agent.call(
+          'goal.cancel',
+          { ...address, expectedRevision: now.goal.changeRevision, reason: 'No longer needed.' },
+          randomUUID()
+        );
+        return ended.refused ? ended.texts[0] : 'cancelled';
+      })
+      .toBe('cancelled');
   });
 
   it('gives a change without a requestId of its own its identity beside the input', async () => {
@@ -473,6 +532,44 @@ describe('what is recorded', () => {
     expect(tokens.find(({ id }: { id: string }) => id === tokenId)).toMatchObject({
       record: { lastUsedChannel: 'remote-mcp' },
     });
+  });
+
+  it('is never a failure of a call that was done, when the record cannot be written', async () => {
+    const { workspaceId, administrator, owner } = team;
+    const dataRoot = await copyRoot(team.dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server' });
+    const agent = await connect(core, (await issue(core, own())).token);
+    const db = new Database(coreDbPath(dataRoot));
+    db.exec(`CREATE TRIGGER lose_record BEFORE INSERT ON audit_events
+      WHEN NEW.action = 'remote-mcp.request' AND NEW.outcome = 'succeeded'
+      BEGIN SELECT RAISE(ABORT, 'injected-cause'); END`);
+    const input = { workspaceId, name: 'Opened once', visibility: 'workspace' };
+    const requestId = randomUUID();
+    const done = await agent.call('thread.create', input, requestId);
+    expect(done.refused, done.texts[0]).toBe(false);
+    expect(done.answer).toMatchObject({ name: 'Opened once' });
+    expect(parsed(done.texts[1]!)).toMatchObject({ auditRecord: 'unknown' });
+    expect(done.texts.join()).not.toContain('injected-cause');
+    expect((await threadNames(core, owner)).filter((name) => name === 'Opened once')).toHaveLength(
+      1
+    );
+    const records = async () =>
+      ok(
+        await core.call('audit.server-list', { limit: 100 }, administrator.session)
+      ).auditEvents.filter((event: { requestId: string }) => event.requestId === requestId);
+    // The Audit does not say that the call failed.
+    expect(
+      (await records()).filter(({ action }: { action: string }) => action === 'remote-mcp.request')
+    ).toEqual([]);
+
+    db.exec('DROP TRIGGER lose_record');
+    db.close();
+    const again = await agent.call('thread.create', input, requestId);
+    expect([again.answer.id, again.texts.length]).toEqual([done.answer.id, 1]);
+    expect(await records()).toEqual([
+      expect.objectContaining({ action: 'remote-mcp.request', outcome: 'succeeded' }),
+    ]);
+    await core.stop();
   });
 
   it('marks a conversation that an outside agent writes in as influenced from outside', async () => {

@@ -16,6 +16,8 @@ export interface RemoteMcpRequestRecord {
 /**
  * Records one request to `/mcp` in the server Audit, before the client gets its answer.
  *
+ * A refusal is a lost record. It says nothing about the request itself.
+ *
  * The owner of an operation keeps its own Audit record too. This one tells which Token was used, and
  * for a Token of an integration both that integration and the responsible person.
  */

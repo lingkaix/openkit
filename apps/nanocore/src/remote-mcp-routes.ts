@@ -44,6 +44,13 @@ const CATALOGS_AT_ONCE = 4;
 
 const asText = (value: unknown) => ({ type: 'text' as const, text: JSON.stringify(value) });
 
+/** Follows the result of a call that was done, when it is not known whether the Audit has it. */
+const RECORD_UNKNOWN = {
+  auditRecord: 'unknown',
+  message:
+    'The call was done, and its result is above. Its Audit record is not confirmed. Do not repeat the call.',
+};
+
 /**
  * Registers `/mcp`, where a person connects an agent of their own with a Token.
  *
@@ -196,19 +203,30 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       }
     };
 
+    /** Records how the call ended. A lost record goes to the operator and never changes that end. */
+    const isRecorded = (facts: Pick<RemoteMcpRequestRecord, 'outcome' | 'errorCode'>) =>
+      record({ ...target, ...facts }).then(
+        () => true,
+        (lost: unknown) => {
+          logRedactedErrorCause('remote_mcp_audit_lost', lost);
+          return false;
+        }
+      );
+
+    let content: CallToolResult['content'];
     try {
-      const content = await answer();
-      await record({ ...target, outcome: 'succeeded' });
-      return { content };
+      content = await answer();
     } catch (error) {
       const refusal = refusalOf(error);
       const outcome = refusal.status === 401 || refusal.status === 403 ? 'denied' : 'failed';
-      // The call has ended already. A lost record is an operator's concern, and is logged as one.
-      await record({ ...target, outcome, errorCode: refusal.code }).catch((lost: unknown) =>
-        logRedactedErrorCause('remote_mcp_audit_lost', lost)
-      );
+      await isRecorded({ outcome, errorCode: refusal.code });
       return { isError: true, content: [asText(refusal)] };
     }
+    return {
+      content: (await isRecorded({ outcome: 'succeeded' }))
+        ? content
+        : [...content, asText(RECORD_UNKNOWN)],
+    };
   }
 
   type SkillContent = OperationOutput<'catalog.skill-content-read'>;
