@@ -10,10 +10,11 @@ import {
 } from './artifact-review-storage-operations.js';
 import { connectArtifacts } from './artifacts.js';
 import type { WorkspaceHistoryScope } from './runtime/work-history.js';
+import { contentMount } from './storage/content-body.js';
 
 const { ops } = artifactReviewStorageOperations;
 
-type Scoped = 'workspaceId' | 'caller' | 'workspaceRoot';
+type Scoped = 'workspaceId' | 'caller' | 'workspaceRoot' | 'contentRoot';
 
 /** Lists the Reviews of one Artifact in the order of its versions. */
 export async function listArtifactReviews(
@@ -41,11 +42,42 @@ export async function selectReviewCandidate(
   return (await client.write(target, ops.select, { ...request, ...input }, options)).value;
 }
 
-/** Decides one Review once. Accepting a Material proposal also saves the next Material revision. */
+/** What a person decided. A repeat of the request brings the same answer. */
+export interface DecidedReview {
+  readonly response: SubmitArtifactReviewDecisionResponse;
+  readonly replayed: boolean;
+}
+
+/**
+ * Decides one Review once. Accepting a Material proposal also saves the next Material revision, and
+ * a request for more work also admits the Turn of the Worker that does it.
+ */
 export async function decideArtifactReview(
   scope: WorkspaceHistoryScope,
   input: Omit<DecideArtifactReviewInput, Scoped>
-): Promise<SubmitArtifactReviewDecisionResponse> {
-  const { client, target, request, options } = await connectArtifacts(scope, 'write');
-  return (await client.write(target, ops.decide, { ...request, ...input }, options)).value;
+): Promise<DecidedReview> {
+  const { client, target, request, options } = await connectDecision(scope);
+  const { value, replayed } = await client.write(
+    target,
+    ops.decide,
+    { ...request, ...input },
+    options
+  );
+  return { response: value, replayed };
+}
+
+/** The answer that this request got before, or null when it is a new one. */
+export async function findDecidedReview(
+  scope: WorkspaceHistoryScope,
+  input: Omit<DecideArtifactReviewInput, Scoped>
+): Promise<DecidedReview | null> {
+  const { client, target, request, options } = await connectDecision(scope);
+  const found = await client.findReplay(target, ops.decide, { ...request, ...input }, options);
+  return found && { response: found.value, replayed: true };
+}
+
+async function connectDecision(scope: WorkspaceHistoryScope) {
+  const connected = await connectArtifacts(scope, 'write');
+  const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
+  return { ...connected, request: { ...connected.request, contentRoot } };
 }

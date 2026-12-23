@@ -147,12 +147,12 @@ function save(materialId: string, expectedRevisionId: string | null, content: st
   ).revisionId;
 }
 
-function decide(
+async function decide(
   decision: 'accepted' | 'rejected' | 'deferred',
   input: Partial<Parameters<typeof decideArtifactReview>[1]> = {},
   user = OWNER
 ) {
-  return decideArtifactReview(as(user), {
+  const { response } = await decideArtifactReview(as(user), {
     actor: actor(user),
     requestId: 'decision-1',
     artifactId,
@@ -160,8 +160,10 @@ function decide(
     decision,
     feedback: null,
     rangeFeedback: null,
+    followUp: null,
     ...input,
   });
+  return response;
 }
 
 const stored = async () => (await listArtifactReviews(as(MEMBER), artifactId))[0]!;

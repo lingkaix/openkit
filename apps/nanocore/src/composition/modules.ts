@@ -40,20 +40,21 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   const assistant = createAssistantModule(services, gateway);
   const steerDeliveries: SteerDeliveries = new Map();
   const actions = createActionCalls(services.admission);
-  const history = createHistoryModule(
-    services,
-    execution.readTurnFacts,
-    // An Action needs no Worker, so its owner runs it.
-    (approval) =>
-      isActionApproval(approval) ? actions.runApproved(approval) : execution.capturedCall(approval),
-    () => [...steerDeliveries.keys()]
-  );
   const admission = createTurnAdmission(services, {
     providerCredentialConfigured: gateway.providerCredentialConfigured,
     subscriptionAccounts: gateway.providerSubscriptionAccountManager,
     assistantTurns: assistant.turns,
     execution: execution.turnExecution,
   });
+  const history = createHistoryModule(
+    services,
+    execution.readTurnFacts,
+    // An Action needs no Worker, so its owner runs it.
+    (approval) =>
+      isActionApproval(approval) ? actions.runApproved(approval) : execution.capturedCall(approval),
+    admission,
+    () => [...steerDeliveries.keys()]
+  );
   const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),

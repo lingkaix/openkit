@@ -1648,6 +1648,39 @@ export function saveWorkspaceMaterialRevision(
   return { materialId: input.materialId, revisionId };
 }
 
+/**
+ * Gives the base of a proposal to the next Worker of the Thread, for a person who asked for more work
+ * on it. That Worker can then propose again. A base that is not current any more is a conflict.
+ */
+export function queueProposalBase(
+  workspaceDb: MaterialWriteDb,
+  input: {
+    readonly threadId: string;
+    readonly materialId: string;
+    readonly baseRevisionId: string;
+    readonly requestId: string;
+    readonly acceptedAt: string;
+  }
+): void {
+  assertMaterialWriteDb(workspaceDb);
+  const material = requireMaterial(workspaceDb, input.materialId);
+  assertMaterialPointer(workspaceDb, material);
+  if (material.currentRevisionId !== input.baseRevisionId)
+    throw materialError('conflict', 'The Material changed after this proposal was made.');
+  materialTxRun(
+    workspaceDb,
+    `UPDATE thread_material_bindings
+      SET latest_queued_revision_id = ?, last_mutation_request_id = ?, updated_at = ?
+      WHERE workspace_id = ? AND thread_id = ? AND material_id = ? AND binding_state = 'bound'`,
+    input.baseRevisionId,
+    input.requestId,
+    input.acceptedAt,
+    workspaceDb.workspaceId,
+    input.threadId,
+    input.materialId
+  );
+}
+
 /** Binds a Material under an exact precondition inside the registered storage worker transaction. */
 function bindThreadMaterial(
   workspaceDb: MaterialWriteDb,
