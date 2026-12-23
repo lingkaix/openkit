@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import {
   ActorRefSchema,
@@ -34,7 +34,8 @@ import { artifactFilePayloadPath } from './file-records.js';
  * A row in `artifact_version_heads` accepts one version. The directory of that version holds its
  * content and its complete record. The directory is durable before the row commits, so a version
  * that a reader can name can always be read. A directory without a row belongs to a write that did
- * not commit; no reader looks at it, and the next write of that version replaces it.
+ * not commit; no reader looks at it, the next write of that version replaces it, and
+ * `removeUnacceptedVersions` removes it.
  */
 export interface ArtifactStore<T extends StorageReadTx = StorageReadTx> {
   readonly tx: T;
@@ -288,6 +289,52 @@ function publishVersionDirectory(
     publishCanonicalPath(stage, destination);
   } finally {
     removePrivateTreeSync(stage);
+  }
+}
+
+/**
+ * Removes the versions whose write did not commit. Nobody writes to the Workspace meanwhile.
+ *
+ * Such a version is complete and comes after every accepted one of its Artifact. When a row has lost
+ * its directory, or the version cannot be read, a record is damaged. Then the version stays, because
+ * it can be the only original.
+ */
+export function removeUnacceptedVersions(tx: StorageReadTx, workspaceRoot: string): void {
+  // It follows no link.
+  const directoriesIn = (path: string) =>
+    existsSync(path)
+      ? readdirSync(path, { withFileTypes: true }).flatMap((entry) =>
+          entry.isDirectory() ? [entry.name] : []
+        )
+      : [];
+  const artifacts = join(workspaceRoot, 'artifacts');
+  for (const artifactId of directoriesIn(artifacts)) {
+    const versions = join(artifacts, artifactId, 'versions');
+    const accepted = currentArtifactVersion(tx, artifactId) ?? 0;
+    for (const version of directoriesIn(versions))
+      if (Number(version) > accepted && !canBeAccepted(tx, workspaceRoot, join(versions, version)))
+        removePrivateTreeSync(join(versions, version));
+  }
+}
+
+/** Whether a version without a row can be an accepted one. */
+function canBeAccepted(tx: StorageReadTx, workspaceRoot: string, directory: string): boolean {
+  try {
+    const { artifact } = z
+      .object({ artifact: z.object({ contentDigest: z.string() }) })
+      .parse(JSON.parse(readCanonicalTextFile(join(directory, 'version-record.json'))));
+    // A row that names no directory can be the row of this one.
+    return tx
+      .all<VersionRow>(
+        `SELECT ${VERSION_COLUMNS} FROM artifact_version_heads WHERE content_digest = ?`,
+        artifact.contentDigest
+      )
+      .some(
+        (row) =>
+          !existsSync(dirname(artifactFilePayloadPath(workspaceRoot, row.artifactId, row.version)))
+      );
+  } catch {
+    return true;
   }
 }
 

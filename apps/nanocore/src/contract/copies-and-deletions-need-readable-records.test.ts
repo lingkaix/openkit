@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -23,6 +23,7 @@ import {
 } from '../test-support/outside-host.js';
 import {
   type ContentRead,
+  contentDigest,
   page,
   writeKnowledge,
   writeWorkspaceContent,
@@ -310,6 +311,76 @@ describe('a backup of a Workspace that Core calls good', () => {
     },
     300_000
   );
+
+  it('holds nothing of an Artifact whose write did not commit', async () => {
+    const { workspaceId, owner } = team;
+    const asOwner = (core: Core, operation: string, input: object) =>
+      call(core, operation, { workspaceId, ...input }, owner.session);
+    const importText = async (core: Core, text: string): Promise<string> =>
+      ok(
+        await asOwner(core, 'artifact.import-inline', {
+          title: text,
+          mediaType: 'text/plain',
+          byteLength: Buffer.byteLength(text),
+          contentDigest: contentDigest(text),
+          contentBase64: Buffer.from(text).toString('base64'),
+        })
+      ).artifactId;
+    const before = await start(await copyRoot(written));
+    const accepted = await importText(before, 'Accepted merlin');
+    const thread = ok(await asOwner(before, 'thread.create', { name: 'Edits' }));
+    await before.stop();
+
+    // The writes commit in one copy of the deployment. The other one has only what Core moves to its
+    // place before that: the next version of an Artifact, and a new one.
+    const other = await start(await copyRoot(before.dataRoot));
+    ok(
+      await asOwner(other, 'artifact.version-commit', {
+        threadId: thread.id,
+        artifactId: accepted,
+        expectedArtifactVersion: 1,
+        title: 'Lost osprey',
+        summary: null,
+        content: { format: 'text', body: 'Lost osprey, second version' },
+      })
+    );
+    const fresh = await importText(other, 'Lost osprey, new');
+    const moved = await placeOf(other);
+    await other.stop();
+
+    const core = await start(before.dataRoot);
+    const place = await placeOf(core);
+    const leave = async () => {
+      for (const path of [join(accepted, 'versions', '2'), join(fresh, 'versions', '1')])
+        await cp(join(moved, 'artifacts', path), join(place, 'artifacts', path), {
+          recursive: true,
+        });
+    };
+    const holds = async (text: string) => {
+      const found: string[] = [];
+      for (const path of await filesIn(core.dataRoot))
+        if ((await readFile(path)).includes(text)) found.push(relative(core.dataRoot, path));
+      return found;
+    };
+    await leave();
+    expect(await holds('Lost osprey')).not.toEqual([]);
+    const backupId = newBackupId();
+    expect(ok(await capture(core, backupId)).disposition).toBe('sealed');
+    expect(await holds('Lost osprey')).toEqual([]);
+    await archive(core);
+    const restore = { workspaceId, backupId, acknowledgeLostSafety: true };
+    expect(ok(await call(core, 'workspace.backup-restore', restore)).disposition).toBe('restored');
+    expect(await holds('Lost osprey')).toEqual([]);
+    const listed = JSON.stringify(ok(await asOwner(core, 'artifact.list', {})));
+    expect(listed).toContain(accepted);
+    expect(listed).not.toContain(fresh);
+
+    await leave();
+    await core.kill();
+    await start(core.dataRoot);
+    expect(await holds('Lost osprey')).toEqual([]);
+    expect(await holds('Accepted merlin')).not.toEqual([]);
+  }, 120_000);
 });
 
 /** Every line of every file that one export wrote, except its own description. */
