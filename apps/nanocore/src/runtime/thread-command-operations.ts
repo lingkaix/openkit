@@ -89,6 +89,10 @@ export function text(payload: unknown, field: string): string {
   return typeof value === 'string' && value.length > 0 ? value : refuse('invalid_request', field);
 }
 
+/** A person starts and steers work, also through a program that uses a Token of that person. */
+export const startsWork = ({ kind }: ActorRef): boolean =>
+  kind === 'user' || kind === 'integration';
+
 /** Reads who sends a command, and refuses an actor other than the caller. */
 export function parseCommand(payload: unknown): ThreadCommandRequest {
   const { owner, caller } = parseHistoryRequest(payload);

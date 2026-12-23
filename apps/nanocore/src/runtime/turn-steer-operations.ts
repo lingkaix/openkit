@@ -36,6 +36,7 @@ import { withSubmissionMark } from './submission-mark.js';
 import {
   parseCommand,
   refuse,
+  startsWork,
   type ThreadCommandRequest,
   text,
   writerOf,
@@ -165,7 +166,7 @@ const requireSteer = (tx: StorageReadTx, input: SteerInput) =>
 
 function parseSteer(payload: unknown): SteerInput {
   const request = parseCommand(payload);
-  if (request.actor.kind !== 'user') refuse('invalid_request', 'actor');
+  if (!startsWork(request.actor)) refuse('invalid_request', 'actor');
   return {
     ...request,
     threadId: text(payload, 'threadId'),

@@ -23,11 +23,13 @@ import {
   readTask,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   type WorkerTask,
   wordsOf,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { openOperator } from '../test-support/stored-credentials.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -139,6 +141,35 @@ function databaseOf({ dataRoot }: Core, workspaceId: string): string {
  * The anchors are in docs/core/fault-tolerance.md. "Live steer" is the section of that name in
  * legacy:docs/specs/20260704-task_mode_worker_delegation.md, which still binds this operation.
  */
+
+it('takes work and an instruction also from a program with a Token of the person', async () => {
+  const { workspaceId, administrator } = seed.team;
+  const program = await openOperator(core, administrator);
+  const { id: threadId } = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: 'Work', visibility: 'workspace' },
+      program
+    )
+  );
+  const work = { workspaceId, threadId, input: 'Do the work.', agentId: WORKER_AGENT };
+  const { id: turnId } = ok(await core.call('turn.start', work, program));
+  const task = { workspaceId, threadId, turnId };
+  await workerTurn(host, task);
+  const read = () => readTask(core, task, administrator);
+  await expect.poll(async () => (await read()).status, { timeout: 20_000 }).toBe('running');
+  expect((await read()).triggerActor).toMatchObject({
+    kind: 'integration',
+    responsibleUserId: administrator.userId,
+  });
+  const words = 'Use the walnut oil.';
+  expect(
+    await steer(task, words, randomUUID(), { ...administrator, session: program })
+  ).toMatchObject(TAKEN);
+  expect(delivered()).toContain(words);
+  await core.call('turn.interrupt', task, administrator.session);
+  await endOfTask(core, host, task, administrator);
+});
 
 it('takes an instruction only from a person who sees the Task and may run work in it', async () => {
   // Live steer: public operation and actors.

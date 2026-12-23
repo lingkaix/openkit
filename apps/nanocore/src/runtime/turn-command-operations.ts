@@ -37,6 +37,7 @@ import {
   isCommandRecorded,
   parseCommand,
   refuse,
+  startsWork,
   type ThreadCommandRequest,
   text,
   visibleThread,
@@ -292,7 +293,7 @@ function startCommand(command: StartCommand) {
     validateInput: (payload: unknown): StartTurnInput => {
       const { facts, choices } = payload as Partial<StartTurnInput>;
       const request = parseCommand(payload);
-      if (request.actor.kind !== 'user') refuse('invalid_request', 'actor');
+      if (!startsWork(request.actor)) refuse('invalid_request', 'actor');
       return {
         ...request,
         threadId: text(payload, 'threadId'),
