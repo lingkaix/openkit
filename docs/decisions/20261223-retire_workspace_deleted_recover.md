@@ -6,7 +6,7 @@ level: L1
 decider: CLEAN-BASE-1222 primary
 ruling: "ENG-DELETED-FINAL-1223 (engineer, option A)"
 discussion: "CLEAN-BASE-1222, unit T1-RECOVERY-1222"
-supersedes: none
+supersedes: stopped_workspace_restore (only its disposition of `workspace.deleted-recover`; every other decision of it stays in force)
 ---
 
 # Retire `workspace.deleted-recover`
@@ -28,6 +28,8 @@ Engineering Doctrine D-P5, D-P6 and Non-goals; A-EVO-42 and A-EVO-44.
 ## Choice
 
 A deleted Workspace stays deleted. Archive is the step that a person can take back. `workspace.deleted-recover` leaves the operation catalog, and a call fails with `unsupported_operation`. Its identity stays `retired` in `scripts/operation-stability.json` and is not used again. A person gets data back only by restoring a backup into a new Workspace.
+
+This record replaces the named refusal of `workspace.deleted-recover` in `20261223-stopped_workspace_restore.md`, with its refusal code `deleted_workspace_final`, and answers the question that it left open. Every other decision of that record stays.
 
 ## Premises
 

@@ -1391,7 +1391,10 @@ const WorkspaceRestoreOriginalLookupSchema = z.strictObject({
   w7Revision: z.number().int().positive().optional(),
   restoreOriginalKey: z.string().min(1).optional(),
   actorUserId: UserIdSchema.optional(),
-  /** Finds the last restore that a person asked for with this request, or from this backup. */
+  /**
+   * Finds the last restore that a person asked for with this request, or from this backup, unless
+   * `restoreOriginalKey` names one. The answer then tells what that restore needs to go on.
+   */
   selection: WorkspaceSnapshotSelectionSchema.optional(),
 });
 
@@ -1444,9 +1447,17 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   generation: z.number().int().positive(),
   expectedRegistryRevision: z.number().int().positive(),
   requestId: RequestIdSchema,
-  /** Who asked for the restore, when another person finishes it. */
-  requestedBy: UserIdSchema.optional(),
+  /** The request that finishes a stopped restore, and who had asked for that restore. */
+  finish: z.strictObject({ requestId: RequestIdSchema, requestedBy: UserIdSchema }).optional(),
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
+});
+
+const WorkspaceRecoveryRequestSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  selection: WorkspaceSnapshotSelectionSchema,
+  requestId: RequestIdSchema,
+  /** The restore that the selection means now. A repeat gets the one of the first attempt. */
+  restoreOriginalKey: z.string().min(1),
 });
 
 const WorkspaceRetirePayloadSchema = z.strictObject({
@@ -1606,6 +1617,71 @@ function authorizeAdministrator(ctx: StorageReadContext, caller: UserStorageCall
   return isCanonicalUserActiveInTx(ctx.tx, caller.userId)
     ? { allowed: true as const, grant: { caller } }
     : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+}
+
+/**
+ * Binds the request that finishes or abandons a restore to that one restore, before a file moves. A
+ * selection can mean a later restore of the same backup when the request is sent again.
+ */
+function createRecoveryRequestSpec<TOp extends string>(
+  op: TOp,
+  commandName: 'workspace.recovery-finish' | 'workspace.recovery-abandon'
+) {
+  type Input = z.infer<typeof WorkspaceRecoveryRequestSchema> & {
+    readonly caller: UserStorageCaller;
+  };
+  return {
+    kind: 'write' as const,
+    op,
+    families: ['core'] as const,
+    validateInput: (payload: unknown): Input => {
+      const { caller: raw, ...request } = (payload ?? {}) as { caller?: unknown };
+      const caller = requireUserCaller(parseStorageCaller(raw), 'workspace-recovery-caller');
+      const parsed = WorkspaceRecoveryRequestSchema.safeParse(request);
+      if (!parsed.success) throw refusal('invalid_request', 'workspace-recovery', 'validate');
+      return { caller, ...parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, { caller }: Input) => authorizeAdministrator(ctx, caller),
+    validateOutput: (value: unknown) =>
+      z.strictObject({ restoreOriginalKey: z.string().min(1) }).parse(value),
+    answer: {
+      requested: (_ctx: StorageReadContext, input: Input) => input.restoreOriginalKey,
+      key: (result: { readonly restoreOriginalKey: string }) => result.restoreOriginalKey,
+      project: (tx: StorageReadTx, { workspaceId, restoreOriginalKey }: Input) => {
+        const restore = tx.get(
+          `SELECT 1 FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key = ?
+             AND json_extract(intent_json, '$.subjectId') = ?`,
+          restoreOriginalKey,
+          workspaceId
+        );
+        if (!restore) throw refusal('recovery_required', 'workspace-recovery-restore', 'project');
+        return { restoreOriginalKey };
+      },
+    },
+    receipt: {
+      mode: 'required' as const,
+      commandName,
+      keyFromInput: ({ caller, workspaceId, selection, requestId, restoreOriginalKey }: Input) => ({
+        requestId,
+        scope: { workspaceId, actorId: caller.userId },
+        semanticInput: { selection },
+        responseKind: 'workspace_restore',
+        responseId: restoreOriginalKey,
+      }),
+      allocatedIdField: 'restoreOriginalKey' as const,
+      authorizeReplay: (ctx: StorageReadContext, { caller }: Input) =>
+        authorizeAdministrator(ctx, caller),
+      checkPriorEffectOnMiss: (
+        _tx: StorageReadTx,
+        _input: Input,
+        expired: StoredIdempotencyReceipt | null
+      ) => onlyReceiptTells(expired),
+    },
+    /** The receipt is the whole write. The restore itself changes through its lifecycle steps. */
+    handler: (): void => undefined,
+  };
 }
 
 function createOwnershipTransferSpec<TOp extends string>(
@@ -5417,6 +5493,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
+  recoveryFinishRequest: createRecoveryRequestSpec(
+    'workspace.recovery.finish-request',
+    'workspace.recovery-finish'
+  ),
+
+  recoveryAbandonRequest: createRecoveryRequestSpec(
+    'workspace.recovery.abandon-request',
+    'workspace.recovery-abandon'
+  ),
+
   /** Sets a Workspace aside for good that Core cannot trust. Every file and hold stays. (A-STO-100) */
   retireQuarantined: {
     kind: 'write',
@@ -6098,6 +6184,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               fromGeneration: z.number().int().positive(),
               toGeneration: z.number().int().positive(),
               toRevision: z.number().int().positive(),
+              preservationManifestDigest: SealedBackupDigestSchema.nullable(),
               interruptedTurnIds: z.array(z.string().min(1)),
             })
             .nullable(),
@@ -6125,25 +6212,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           return {};
         }
       };
-      const w7Row = selection
+      const w7Row = restoreOriginalKey
         ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
             `SELECT original_key, intent_json
              FROM lifecycle_original_commits
-             WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key LIKE ?
-               AND json_extract(intent_json, ?) = ?
-             ORDER BY json_extract(intent_json, '$.toRevision') DESC
-             LIMIT 1`,
-            `workspace-w7:${workspaceId}:%`,
-            selection.kind === 'admission' ? '$.requestId' : '$.sourceBackupId',
-            selection.kind === 'admission' ? selection.requestId : selection.backupId
-          )
-        : restoreOriginalKey
-          ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
-              `SELECT original_key, intent_json
-             FROM lifecycle_original_commits
              WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key = ?
              LIMIT 1`,
-              restoreOriginalKey
+            restoreOriginalKey
+          )
+        : selection
+          ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+              `SELECT original_key, intent_json
+               FROM lifecycle_original_commits
+               WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key LIKE ?
+                 AND json_extract(intent_json, ?) = ?
+               ORDER BY json_extract(intent_json, '$.toRevision') DESC
+               LIMIT 1`,
+              `workspace-w7:${workspaceId}:%`,
+              selection.kind === 'admission' ? '$.requestId' : '$.sourceBackupId',
+              selection.kind === 'admission' ? selection.requestId : selection.backupId
             )
           : w7Revision !== undefined
             ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
@@ -6290,6 +6377,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                 fromGeneration: w1Intent.fromGeneration,
                 toGeneration: w1Intent.toGeneration,
                 toRevision: w1Intent.toRevision,
+                preservationManifestDigest:
+                  typeof w1Intent.preservationManifestDigest === 'string'
+                    ? w1Intent.preservationManifestDigest
+                    : null,
                 interruptedTurnIds:
                   Array.isArray(w1Intent.interruptedTurnIds) &&
                   w1Intent.interruptedTurnIds.every(
@@ -6865,7 +6956,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         requestId: input.activate.requestId,
         scope: {
           workspaceId: input.activate.workspaceId,
-          actorId: input.activate.requestedBy ?? input.caller.userId,
+          actorId: input.activate.finish?.requestedBy ?? input.caller.userId,
         },
         semanticInput: workspaceRestoreCommand(input.activate),
         responseKind: 'workspace_registry',
@@ -6904,7 +6995,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
            LIMIT 1`,
           input.activate.requestId,
           `workspace-w1-restore:${input.activate.workspaceId}:%`,
-          input.activate.requestedBy ?? input.caller.userId
+          input.activate.finish?.requestedBy ?? input.caller.userId
         );
         if (prior) {
           throw refusal('recovery_required', 'workspace-restore-prior', 'receipt');
@@ -6922,8 +7013,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     ): void => {
       const { activate, caller } = input;
       // The restore stays the one that its requester asked for, also when another person finishes it.
-      const actorUserId = activate.requestedBy ?? caller.userId;
-      const isFinish = activate.requestedBy !== undefined;
+      const { finish } = activate;
+      const actorUserId = finish?.requestedBy ?? caller.userId;
       const dataRoot = requireWorkerDataRoot(
         ctx.dataRoot ?? activate.dataRoot,
         'workspace-restore-activate-root'
@@ -7154,7 +7245,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           command: 'workspace.backup-restore',
           requestId: activate.requestId,
           actor: { kind: 'user', id: actorUserId },
-          ...(isFinish ? { finishedBy: { kind: 'user', id: caller.userId } } : {}),
+          ...(finish
+            ? { finishedBy: { kind: 'user', id: caller.userId, requestId: finish.requestId } }
+            : {}),
           inputHash: restoreInputHash,
           fromGeneration: before.active_db_generation,
           toGeneration: after.active_db_generation,
@@ -7176,13 +7269,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             tx,
             prepareAuditEvent({
               workspaceId: activate.workspaceId,
-              action: isFinish ? 'workspace.recovery-finish' : 'workspace.backup-restore',
+              action: finish ? 'workspace.recovery-finish' : 'workspace.backup-restore',
               category: 'command',
               actor: { kind: 'user', id: caller.userId },
               ...(actorUserId === caller.userId
                 ? {}
                 : { subject: { kind: 'user', id: actorUserId } as ActorRef }),
-              requestId: activate.requestId,
+              requestId: finish?.requestId ?? activate.requestId,
               outcome: 'succeeded',
               resource: `workspace:${activate.workspaceId}`,
               resourceRevision: row.revision + 1,

@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, open, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -64,6 +64,17 @@ function recover(
   );
 }
 
+/** Asks for the last restore of the backup, under a request that the case can send again. */
+function recoverByBackup(
+  core: Core,
+  step: 'finish' | 'abandon',
+  requestId: string,
+  selection: object = { kind: 'capture', backupId: BACKUP }
+): Promise<Reply> {
+  const input = { workspaceId: team.workspaceId, selection };
+  return call(core, `workspace.recovery-${step}`, input, undefined, requestId);
+}
+
 async function threadNames(core: Core): Promise<string[]> {
   const { workspaceId, owner } = team;
   const { items } = ok(await call(core, 'thread.list', { workspaceId }, owner.session));
@@ -79,9 +90,9 @@ async function auditOf(core: Core, action: string) {
 type Moment = 'candidate' | 'predecessor';
 
 /** Ends Core at one moment of a restore, so that the Workspace stays in the restore. */
-async function interruptRestore(moment: Moment) {
+async function interruptRestore(moment: Moment, source = archived) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
-    const core = await start(await copyRoot(archived));
+    const core = await start(await copyRoot(source));
     const requestId = randomUUID();
     let answered = false;
     const reply = core
@@ -110,12 +121,12 @@ async function interruptRestore(moment: Moment) {
 }
 
 /** The start of Core cannot read what the interrupted restore left, so it cannot undo it. */
-async function stopRestore(moment: Moment = 'candidate') {
-  const { dataRoot, requestId, slot } = await interruptRestore(moment);
+async function stopRestore(moment: Moment = 'candidate', source?: string) {
+  const { dataRoot, requestId, slot } = await interruptRestore(moment, source);
   closedPaths.push(slot);
   await chmod(slot, 0o000);
   const core = await start(dataRoot);
-  return { core, requestId, repair: () => chmod(slot, 0o700) };
+  return { core, requestId, slot, repair: () => chmod(slot, 0o700) };
 }
 
 beforeAll(async () => {
@@ -284,6 +295,95 @@ describe('a restore that stopped', () => {
     await rm(slots(core.dataRoot), { recursive: true });
     expect(ok(await recover(core, 'finish', requestId)).disposition).toBe('restored');
     expect((await read()).status).toBe(200);
+  });
+
+  it.each([
+    ['finish', 'restored'],
+    ['abandon', 'abandoned'],
+  ] as const)(
+    '%s acts once, and a repeat never reaches a later restore',
+    async (step, disposition) => {
+      // A-PRT-103, A-PRT-104, A-PRT-105
+      const { workspaceId, owner } = team;
+      const first = await stopRestore();
+      await first.repair();
+      const request = randomUUID();
+      expect(ok(await recoverByBackup(first.core, step, request)).disposition).toBe(disposition);
+      const [audited] = await auditOf(first.core, `workspace.recovery-${step}`);
+      expect(audited.requestId).toBe(request);
+      // This one finds the restore already done, so it changes nothing. It still means that restore.
+      const noChange = randomUUID();
+      expect(ok(await recoverByBackup(first.core, step, noChange)).disposition).toBe(disposition);
+      if (step === 'finish')
+        ok(await call(first.core, 'workspace.archive', { workspaceId }, owner.session));
+      await first.core.stop();
+
+      const { core, requestId, repair } = await stopRestore('candidate', first.core.dataRoot);
+      await repair();
+      for (const repeated of [request, noChange]) {
+        expect(ok(await recoverByBackup(core, step, repeated)).disposition).toBe(disposition);
+        const changed = await recoverByBackup(core, step, repeated, {
+          kind: 'admission',
+          requestId,
+        });
+        expect([changed.status, changed.body.code]).toEqual([409, 'idempotency_key_conflict']);
+        const missing = { kind: 'admission', requestId: randomUUID() };
+        expect((await recoverByBackup(core, step, repeated, missing)).status).toBe(409);
+      }
+      expect(ok(await recover(core, 'inspect', requestId)).disposition).toBe('pending');
+      expect(await auditOf(core, `workspace.recovery-${step}`)).toHaveLength(1);
+      expect(ok(await recoverByBackup(core, step, randomUUID())).disposition).toBe(disposition);
+      expect(ok(await recover(core, 'inspect', requestId)).disposition).toBe(disposition);
+    }
+  );
+
+  it('keeps the replaced Workspace while its kept copy is not complete', async () => {
+    // A-FLT-64, A-STO-37
+    const { core, requestId, slot, repair } = await stopRestore('predecessor');
+    await repair();
+    const backups = join(core.dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
+    const [kept] = (await readdir(backups)).filter((name) => name !== BACKUP);
+    const database = join(backups, kept!, 'db', 'workspace.sqlite');
+    const aside = join(core.dataRoot, 'aside.sqlite');
+    await rename(database, aside);
+    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
+      disposition: 'pending',
+      nextAction: 'abandon',
+    });
+    expect((await recover(core, 'finish', requestId)).status).toBe(409);
+    expect((await stat(join(slot, 'predecessor'))).isDirectory()).toBe(true);
+    await rename(aside, database);
+    expect(ok(await recover(core, 'finish', requestId)).disposition).toBe('restored');
+    expect(await readdir(slots(core.dataRoot)).catch(() => [])).toEqual([]);
+  });
+
+  it('keeps the replaced Workspace also after the restore, until its kept copy is complete', async () => {
+    // A-FLT-64, A-STO-37
+    let core = await start(await copyRoot(archived));
+    const requestId = randomUUID();
+    const { currentRevision } = ok(
+      await call(core, 'workspace.backup-restore', { ...restoreInput(), requestId })
+    );
+    await core.stop();
+    const left = join(slots(core.dataRoot), String(currentRevision - 1), 'predecessor');
+    await mkdir(left, { recursive: true, mode: 0o700 });
+    const backups = join(core.dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
+    const [kept] = (await readdir(backups)).filter((name) => name !== BACKUP);
+    const database = join(backups, kept!, 'db', 'workspace.sqlite');
+    const aside = join(core.dataRoot, 'aside.sqlite');
+    await rename(database, aside);
+    core = await start(core.dataRoot);
+    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
+      disposition: 'quarantined',
+      nextAction: 'inspect',
+    });
+    expect((await recover(core, 'finish', requestId)).status).toBe(409);
+    expect((await stat(left)).isDirectory()).toBe(true);
+    await rename(aside, database);
+    expect(ok(await recover(core, 'inspect', requestId)).nextAction).toBe('finish');
+    expect(ok(await recover(core, 'finish', requestId)).disposition).toBe('restored');
+    expect(await readdir(slots(core.dataRoot)).catch(() => [])).toEqual([]);
+    expect(await threadNames(core)).toContain('First');
   });
 
   it('names the request of the stopped restore, and answers only an administrator', async () => {

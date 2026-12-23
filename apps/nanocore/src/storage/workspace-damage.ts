@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream, lstatSync, readlinkSync } from 'node:fs';
+import { createReadStream, createWriteStream, lstatSync, readdirSync, readlinkSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -9,6 +9,7 @@ import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
   FileWorkerKeepAsFoundInput,
+  FileWorkerKeptWorkspace,
   FileWorkerWorkspaceDamage,
 } from './file-worker-protocol.js';
 import {
@@ -27,11 +28,15 @@ import {
   isLiveLightAppBackupDbPath,
   KEPT_AS_FOUND_FILE,
   verifyServerWorkspaceBackupSealSync,
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  WORKSPACE_BACKUP_SEAL_FILE,
+  workspaceBackupDir,
 } from './workspace-backup-bundle.js';
 import {
   type BackupIdentity,
   LEFT_OUT_OF_COPIES,
   publishWorkspaceBackup,
+  verifyReadableBackup,
 } from './workspace-backup-files.js';
 import { findUnreadableRecords, WorkspaceCopy } from './workspace-copy.js';
 
@@ -232,4 +237,48 @@ export async function keepWorkspaceAsFound(
       return { manifestDigest, bytes: manifest.asFound!.archive.bytes };
     }
   );
+}
+
+/** Reads again every byte of the copy that a restore kept, whether it is a backup or as found. */
+export async function verifyKeptWorkspace(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly kept: FileWorkerKeptWorkspace;
+}): Promise<void> {
+  const { dataRoot, workspaceId, kept } = input;
+  try {
+    const expected = {
+      bundleDir: workspaceBackupDir(dataRoot, workspaceId, kept.backupId),
+      expectedWorkspaceId: workspaceId,
+      expectedBackupId: kept.backupId,
+      expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      expectedPurposes: ['preservation'],
+      expectedSourceGeneration: kept.sourceGeneration,
+      expectedManifestDigest: kept.manifestDigest,
+    } as const;
+    const { asFound } = verifyServerWorkspaceBackupSealSync({
+      ...expected,
+      mayBeAsFound: true,
+    }).manifest;
+    if (!asFound) {
+      await verifyReadableBackup(expected);
+      return;
+    }
+    const files = [KEPT_AS_FOUND_FILE, WORKSPACE_BACKUP_MANIFEST_FILE, WORKSPACE_BACKUP_SEAL_FILE];
+    const { byteLength, contentDigest } = measureCanonicalFile(
+      join(expected.bundleDir, KEPT_AS_FOUND_FILE)
+    );
+    if (
+      readdirSync(expected.bundleDir).sort().join('/') !== files.sort().join('/') ||
+      byteLength !== asFound.archive.bytes ||
+      contentDigest !== asFound.archive.sha256
+    )
+      throw new Error('The archive of the damaged state is not the one that Core kept.');
+  } catch (cause) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'The copy that Core kept of the replaced Workspace cannot be verified, so the replaced Workspace stays.',
+      { cause }
+    );
+  }
 }

@@ -25,6 +25,23 @@ import type {
   ServerWorkspaceBackupRequestBinding,
 } from './workspace-backup-bundle.js';
 
+/** The copy that a restore kept of the Workspace that it replaced, as the restore recorded it. */
+export interface FileWorkerKeptWorkspace {
+  readonly backupId: string;
+  readonly sourceGeneration: number;
+  readonly manifestDigest?: string | undefined;
+}
+
+/** The replaced Workspace is removed only after its kept copy is proved to be complete. */
+export type FileWorkerRetireRestoreSlotInput = {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly w7Revision: number;
+} & (
+  | { readonly victim: 'candidate' }
+  | { readonly victim: 'predecessor'; readonly kept: FileWorkerKeptWorkspace }
+);
+
 /**
  * Closed typed request/reply envelope for the shared off-Main file worker thread.
  *
@@ -332,12 +349,15 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly kind: 'retire-workspace-restore-slot';
+      readonly kind: 'verify-kept-workspace';
       readonly dataRoot: string;
       readonly workspaceId: string;
-      readonly w7Revision: number;
-      readonly victim: 'predecessor' | 'candidate';
+      readonly kept: FileWorkerKeptWorkspace;
     }
+  | ({
+      readonly id: number;
+      readonly kind: 'retire-workspace-restore-slot';
+    } & FileWorkerRetireRestoreSlotInput)
   | {
       readonly id: number;
       readonly kind: 'list-workspace-restore-slots';

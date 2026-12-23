@@ -11,9 +11,16 @@ import {
   fileWorkerSwapWorkspaceRestoreRoots,
   fileWorkerVerifyPlacedWorkspaceRestore,
 } from './storage/file-worker-client.js';
-import type { RawWorkspaceConfigFiles } from './storage/file-worker-protocol.js';
+import type {
+  FileWorkerKeptWorkspace,
+  RawWorkspaceConfigFiles,
+} from './storage/file-worker-protocol.js';
 import { workspaceRestoreSlotDir } from './storage/fs-layout.js';
-import type { StorageCaller, UserStorageCaller } from './storage/storage-caller.js';
+import {
+  CORE_CALLER,
+  type StorageCaller,
+  type UserStorageCaller,
+} from './storage/storage-caller.js';
 import { coreTarget } from './storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
@@ -82,8 +89,8 @@ export async function placeRestore(
       readonly acceptDamagedState?: string | undefined;
     };
     readonly requestId: string;
-    /** Who asked for the restore, when another path than the restore itself takes this step. */
-    readonly requestedBy?: string | undefined;
+    /** The request that finishes a stopped restore, and who had asked for that restore. */
+    readonly finish?: { readonly requestId: string; readonly requestedBy: string } | undefined;
     /** The registry row after the restore started (W7). */
     readonly replaced: CoreWorkspaceRegistryRecord;
     readonly verified: { readonly manifestDigest: string; readonly totalBytes: number };
@@ -109,7 +116,7 @@ export async function placeRestore(
   const w7Revision = replaced.registryRevision;
   const nextGeneration = previousGeneration + 1;
   const place = { dataRoot, workspaceId, w7Revision };
-  const restoredFor = input.requestedBy ?? input.caller.userId;
+  const restoredFor = input.finish?.requestedBy ?? input.caller.userId;
 
   // The restore needs room for the backup and for the changes that its owners make.
   budget.check();
@@ -182,7 +189,7 @@ export async function placeRestore(
         generation: nextGeneration,
         expectedRegistryRevision: w7Revision,
         requestId,
-        ...(input.requestedBy ? { requestedBy: input.requestedBy } : {}),
+        ...(input.finish ? { finish: input.finish } : {}),
         interruptedTurnIds: [...staged.interruptedTurnIds],
       },
     }
@@ -191,6 +198,53 @@ export async function placeRestore(
     currentRevision: activated.value.registryRevision,
     interruptedTurnIds: staged.interruptedTurnIds,
   };
+}
+
+/** The copy that a restore kept of the Workspace that it replaced, as its records name it. */
+export function keptWorkspaceOf({
+  w7,
+  w1,
+}: {
+  readonly w7: {
+    readonly preservationBackupId: string | null;
+    readonly fromGeneration: number;
+  } | null;
+  readonly w1?: { readonly preservationManifestDigest: string | null } | null | undefined;
+}): FileWorkerKeptWorkspace {
+  if (!w7?.preservationBackupId)
+    throw new OperationError(
+      'recovery_required',
+      'The record of this restore names no kept copy of the replaced Workspace.',
+      409
+    );
+  return {
+    backupId: w7.preservationBackupId,
+    sourceGeneration: w7.fromGeneration,
+    ...(w1?.preservationManifestDigest ? { manifestDigest: w1.preservationManifestDigest } : {}),
+  };
+}
+
+/**
+ * Removes the Workspace that a committed restore replaced, once its kept copy is proved to be
+ * complete. When the proof fails, the replaced Workspace stays.
+ */
+export async function removeReplacedWorkspace(
+  dataRoot: string,
+  place: { readonly workspaceId: string; readonly w7Revision: number }
+): Promise<void> {
+  const restore = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreOriginalLookup,
+    { caller: CORE_CALLER, query: place }
+  );
+  if (!restore.w1)
+    throw new OperationError('recovery_required', 'Core recorded no result of this restore.', 409);
+  await fileWorkerRetireWorkspaceRestoreSlot({
+    dataRoot,
+    ...place,
+    victim: 'predecessor',
+    kept: keptWorkspaceOf(restore),
+  });
 }
 
 /**
@@ -208,12 +262,7 @@ export async function openRestored(
   }
 ): Promise<void> {
   const { workspaceId, w7Revision } = input;
-  await fileWorkerRetireWorkspaceRestoreSlot({
-    dataRoot,
-    workspaceId,
-    w7Revision,
-    victim: 'predecessor',
-  }).catch((error: unknown) => {
+  await removeReplacedWorkspace(dataRoot, { workspaceId, w7Revision }).catch((error: unknown) => {
     console.warn('The state that a restore replaced could not be removed yet.', error);
   });
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);

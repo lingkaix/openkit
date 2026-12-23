@@ -1747,6 +1747,7 @@ export function createWorkspaceOperations(
           caller: userCaller(actor, context),
           workspaceId: value.workspaceId,
           selection: value.selection,
+          requestId: lifecycleRequestId(context),
           fileAdmission,
           reloadRecoveredWorkspace,
           signal: context.signal,

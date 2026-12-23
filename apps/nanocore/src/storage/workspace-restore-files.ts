@@ -11,6 +11,7 @@ import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
+  FileWorkerRetireRestoreSlotInput,
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerSwapWorkspaceRestoreResult,
@@ -48,6 +49,7 @@ import {
 } from './workspace-backup-bundle.js';
 import { requireReadableCopy, verifyReadableBackup } from './workspace-backup-files.js';
 import { restoreWorkspaceRecords } from './workspace-copy.js';
+import { verifyKeptWorkspace } from './workspace-damage.js';
 
 /**
  * Builds the restore as a private tree beside the live Workspaces. It copies the backup, and then
@@ -393,12 +395,13 @@ export function inspectAndReverseWorkspaceRestoreSync(input: {
   return { outcome: 'predecessor-at-live', hasCandidateStage: true };
 }
 
-export function retireWorkspaceRestoreSlotSync(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly w7Revision: number;
-  readonly victim: 'predecessor' | 'candidate';
-}): void {
+/**
+ * Removes what a restore no longer needs. The replaced Workspace can hold work that no backup has, so
+ * its kept copy is read again in full first, and the replaced Workspace stays when that fails.
+ */
+export async function retireWorkspaceRestoreSlot(
+  input: FileWorkerRetireRestoreSlotInput
+): Promise<void> {
   const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
   const wsDev = lstatSync(workspacesDir).dev;
   const restoreRoot = join(workspacesDir, WORKSPACE_RESTORE_NAMESPACE_DIR);
@@ -411,6 +414,7 @@ export function retireWorkspaceRestoreSlotSync(input: {
 
   if (!hasTree(slotDir, wsDev)) return;
   if (hasTree(victimDir, wsDev)) {
+    if (input.victim === 'predecessor') await verifyKeptWorkspace(input);
     removeTree(victimDir);
     syncCanonicalDirectory(slotDir);
   }

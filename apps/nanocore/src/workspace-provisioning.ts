@@ -37,7 +37,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
-import { reverseRestore } from './workspace-restore-steps.js';
+import { removeReplacedWorkspace, reverseRestore } from './workspace-restore-steps.js';
 
 const DEFAULT_PERSONAL_WORKSPACE_NAME = 'Personal';
 
@@ -549,11 +549,9 @@ export async function recoverRestoringWorkspaces(
           throw new Error('Unexpected candidate directory left after committed W1.');
         }
         if (slot.hasPredecessor) {
-          await fileWorkerRetireWorkspaceRestoreSlot({
-            dataRoot,
+          await removeReplacedWorkspace(dataRoot, {
             workspaceId: slot.workspaceId,
             w7Revision: slot.w7Revision,
-            victim: 'predecessor',
           });
         }
       } else if (lookup.w2) {

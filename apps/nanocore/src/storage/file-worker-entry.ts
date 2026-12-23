@@ -103,7 +103,11 @@ import {
   estimateWorkspaceBackupSync,
   verifyWorkspaceBackup,
 } from './workspace-backup-files.js';
-import { findWorkspaceDamage, keepWorkspaceAsFound } from './workspace-damage.js';
+import {
+  findWorkspaceDamage,
+  keepWorkspaceAsFound,
+  verifyKeptWorkspace,
+} from './workspace-damage.js';
 import {
   removeDeletedWorkspace,
   removeUnusedDeletionCopies,
@@ -120,7 +124,7 @@ import {
 import {
   inspectAndReverseWorkspaceRestoreSync,
   listWorkspaceRestoreSlotsSync,
-  retireWorkspaceRestoreSlotSync,
+  retireWorkspaceRestoreSlot,
   stageWorkspaceRestoreTreeAsync,
   swapWorkspaceRestoreRootsSync,
   verifyPlacedWorkspaceRestore,
@@ -1310,8 +1314,13 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       return inspectAndReverseWorkspaceRestoreSync(request);
     }
 
+    case 'verify-kept-workspace': {
+      await verifyKeptWorkspace(request);
+      return { ok: true };
+    }
+
     case 'retire-workspace-restore-slot': {
-      retireWorkspaceRestoreSlotSync(request);
+      await retireWorkspaceRestoreSlot(request);
       return { ok: true };
     }
 

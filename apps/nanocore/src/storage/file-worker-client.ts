@@ -30,9 +30,11 @@ import type {
   FileWorkerGatewaySupplyObservation,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKeepAsFoundInput,
+  FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerRetireRestoreSlotInput,
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerSealClosureInput,
   FileWorkerStageWorkspaceRestoreResult,
@@ -119,7 +121,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'stage-workspace-restore-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'swap-workspace-restore-roots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'inspect-and-reverse-workspace-restore' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'retire-workspace-restore-slot' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'verify-kept-workspace' }>, 'id'>
+  | ({ readonly kind: 'retire-workspace-restore-slot' } & FileWorkerRetireRestoreSlotInput)
   | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-restore-slots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-placed-workspace-restore' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>
@@ -167,6 +170,7 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'stage-workspace-restore-tree' ||
     request.kind === 'swap-workspace-restore-roots' ||
     request.kind === 'inspect-and-reverse-workspace-restore' ||
+    request.kind === 'verify-kept-workspace' ||
     request.kind === 'retire-workspace-restore-slot' ||
     request.kind === 'record-aep-snapshot' ||
     request.kind === 'sync-workspace-config-name' ||
@@ -956,13 +960,22 @@ export function fileWorkerInspectAndReverseWorkspaceRestore(
   );
 }
 
-export function fileWorkerRetireWorkspaceRestoreSlot(
+/** Proves that the copy which a restore kept of the replaced Workspace is still complete. */
+export function fileWorkerVerifyKeptWorkspace(
   input: {
     readonly dataRoot: string;
     readonly workspaceId: string;
-    readonly w7Revision: number;
-    readonly victim: 'predecessor' | 'candidate';
+    readonly kept: FileWorkerKeptWorkspace;
   },
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker
+    .call<{ readonly ok: true }>({ kind: 'verify-kept-workspace', ...input }, signal)
+    .then(() => undefined);
+}
+
+export function fileWorkerRetireWorkspaceRestoreSlot(
+  input: FileWorkerRetireRestoreSlotInput,
   signal?: AbortSignal
 ): Promise<void> {
   return sharedFileWorker
