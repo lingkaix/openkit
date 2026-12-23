@@ -59,9 +59,14 @@ export async function fixtureRoot(): Promise<string> {
   return root;
 }
 
+/** Ends every process that this file started, and keeps the directories. A case calls it so that no Core of an earlier case takes memory. */
+export async function stopCores(): Promise<void> {
+  await Promise.all([...running].map((core) => core.kill()));
+}
+
 /** Ends every process and removes every directory that this file started or created. */
 export async function disposeCores(): Promise<void> {
-  await Promise.all([...running].map((core) => core.kill()));
+  await stopCores();
   await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
   roots.clear();
 }
