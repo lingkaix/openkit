@@ -18,6 +18,7 @@ import {
   UserInputQuestionSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { OperationError } from '../operation-error-core.js';
 import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 
 /** Reserved built-in Worker MCP server supplied to every worker AgentSession. */
@@ -117,6 +118,14 @@ export const WorkReadPeerArgsSchema = z
     limit: z.number().int().min(1).max(50).default(20),
   })
   .strip();
+
+/** Reads the arguments of a call, and names the fields that do not fit. */
+export function parseToolArguments<T>(schema: z.ZodType<T>, value: unknown): T {
+  const { success, data, error } = schema.safeParse(value);
+  if (success) return data;
+  const fields = [...new Set(error.issues.map(({ path }) => path.join('.')))].join(', ');
+  throw new OperationError('invalid_request', `These arguments are not valid: ${fields}.`, 400);
+}
 
 function mcpInputSchema(schema: z.ZodType): Record<string, unknown> {
   const projection = z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' }) as Record<

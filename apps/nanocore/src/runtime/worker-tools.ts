@@ -138,6 +138,8 @@ interface CallEnd {
   readonly result: ToolResult;
   /** Whether the call has a result that nobody gets. */
   readonly isWithheld?: boolean;
+  /** Whether `result` is already a complete result of MCP. */
+  readonly isMcpResult?: boolean;
 }
 
 /** One call as the Worker sent it. */
@@ -602,7 +604,12 @@ export function createWorkerTools(
           const result = await call.run(id);
           used = true;
           if (call.answersFromKnowledge) deliveredKnowledgeAnswer = resultText(result);
-          return { status: 'succeeded', code: null, result };
+          return {
+            status: 'succeeded',
+            code: null,
+            result,
+            ...(call.givesMcpResult ? { isMcpResult: true } : {}),
+          };
         } catch (error) {
           used = !isWithoutContact(error, server);
           throw error;
@@ -715,7 +722,9 @@ export function createWorkerTools(
     const end = await endOf(() =>
       callTool(environment, server, { id, ...call }, authorize, null, signal)
     );
-    return server.givesMcpResults && end.status === 'succeeded' && end.code === null
+    return (server.givesMcpResults || end.isMcpResult) &&
+      end.status === 'succeeded' &&
+      end.code === null
       ? (end.result as CallToolResult)
       : asResult(end);
   }

@@ -35,7 +35,7 @@ export interface VisionViewLimits {
 }
 
 /** Release defaults, independent of upload acceptance and model media-token admission. */
-export const VISION_VIEW_LIMITS: Readonly<VisionViewLimits> = Object.freeze({
+const VISION_VIEW_LIMITS: Readonly<VisionViewLimits> = Object.freeze({
   maxInputBytes: 67_108_864,
   maxDimension: 16_384,
   maxPixels: 16_777_216,

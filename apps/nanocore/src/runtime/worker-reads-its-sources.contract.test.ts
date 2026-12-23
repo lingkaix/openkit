@@ -1,0 +1,410 @@
+// openkit-test-platform: posix
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createCanvas } from '@napi-rs/canvas';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  removeMember,
+} from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  accepted,
+  openWorkers,
+  seedWorkers,
+  WORKER_AGENT,
+  type WorkerSeed,
+  type WorkerTurn,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+/*
+ * A Worker reads, searches and sees the sources that its work brought, through the published Tools
+ * `work_source_read`, `work_source_search` and `work_source_view`, and nothing else.
+ */
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  const { dataRoot, administrator, workspaceId } = seed.team;
+  await arrangeConversationPolicy(dataRoot, administrator.userId);
+  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  config.workspace.defaultAgentId = WORKER_AGENT;
+  await writeFile(path, JSON.stringify(config));
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const sha = (bytes: Uint8Array | string) =>
+  `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+
+/** A valid PDF with exact cross references. A page `@scanned` holds only a picture, and no text. */
+function pdf(pages: readonly string[]): Buffer {
+  const objects: Buffer[] = [
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from(
+      `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}] >>`
+    ),
+    Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'),
+  ];
+  for (const page of pages) {
+    const stream =
+      page === '@scanned'
+        ? Buffer.concat([
+            Buffer.from('q 100 0 0 100 72 600 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID '),
+            Buffer.from([255, 255, 255]),
+            Buffer.from(' EI Q\n'),
+          ])
+        : Buffer.from(`BT /F1 12 Tf 72 720 Td (${page}) Tj ET\n`);
+    objects.push(
+      Buffer.from(
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objects.length + 2} 0 R >>`
+      ),
+      Buffer.concat([
+        Buffer.from(`<< /Length ${stream.length} >>\nstream\n`),
+        stream,
+        Buffer.from('\nendstream'),
+      ])
+    );
+  }
+  const parts = [Buffer.from('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
+  const offsets: number[] = [];
+  let length = parts[0]!.length;
+  for (const [i, object] of objects.entries()) {
+    offsets.push(length);
+    const body = Buffer.concat([
+      Buffer.from(`${i + 1} 0 obj\n`),
+      object,
+      Buffer.from('\nendobj\n'),
+    ]);
+    parts.push(body);
+    length += body.length;
+  }
+  const xref = offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('');
+  parts.push(
+    Buffer.from(
+      `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${xref}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${length}\n%%EOF\n`
+    )
+  );
+  return Buffer.concat(parts);
+}
+
+/** A picture of one colour. */
+function picture(width: number, height: number, colour: string): Buffer {
+  const canvas = createCanvas(width, height);
+  const context = canvas.getContext('2d');
+  context.fillStyle = colour;
+  context.fillRect(0, 0, width, height);
+  return canvas.toBuffer('image/png');
+}
+
+/** Imports one file as an Artifact of the Workspace. */
+async function importArtifact(
+  core: Core,
+  person: Person,
+  title: string,
+  mediaType: string,
+  bytes: Buffer
+): Promise<{ artifactId: string; artifactVersion: number }> {
+  const { workspaceId } = seed.team;
+  const query = new URLSearchParams({
+    workspaceId,
+    title,
+    mediaType,
+    contentDigest: sha(bytes),
+    byteLength: String(bytes.byteLength),
+  });
+  const reply = await core.request(
+    `/api/app/operations/artifact.import?${query}`,
+    {
+      headers: { 'content-type': 'application/octet-stream', 'x-openkit-request-id': randomUUID() },
+      body: bytes,
+    },
+    person.session
+  );
+  return { artifactId: ok(reply).artifactId, artifactVersion: 1 };
+}
+
+const FILES = {
+  report: {
+    title: 'Report',
+    mediaType: 'application/pdf',
+    bytes: pdf(['Alpha walnut', 'Beta oak']),
+  },
+  scan: { title: 'Scan', mediaType: 'application/pdf', bytes: pdf(['Front page', '@scanned']) },
+  broken: {
+    title: 'Broken',
+    mediaType: 'application/pdf',
+    bytes: Buffer.from('%PDF-1.4\ngarbage'),
+  },
+  photo: { title: 'Photo', mediaType: 'image/png', bytes: picture(40, 30, '#ff0000') },
+  notes: {
+    title: 'Notes',
+    mediaType: 'text/plain',
+    bytes: Buffer.from(Array.from({ length: 3000 }, (_, i) => `Line ${i + 1}`).join('\n')),
+  },
+} as const;
+type Name = keyof typeof FILES;
+
+/** A Worker that runs a new Task about these files, until the case ends, and the paths it got. */
+async function workerWith(
+  names: readonly Name[],
+  person: Person = seed.team.owner,
+  prepare?: (thread: { call: Call; threadId: string }) => Promise<void>
+) {
+  const { workspaceId } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  host.worker = (turn) => turn.start();
+  const call: Call = async (operation, input, by = person) =>
+    ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
+  const { id: threadId } = await call('thread.create', { name: 'Work', visibility: 'workspace' });
+  await prepare?.({ call, threadId });
+  const artifactRefs = [];
+  for (const name of names) {
+    const { title, mediaType, bytes } = FILES[name];
+    artifactRefs.push(await importArtifact(core, person, title, mediaType, bytes));
+  }
+  const { turn } =
+    artifactRefs.length > 0
+      ? await call('conversation.submit', {
+          threadId,
+          targetRef: 'new-task-worker',
+          input: 'Look at these.',
+          artifactRefs,
+        })
+      : await call('task.start', { threadId, input: 'Do the plan.' });
+  const worker = await workerTurn(host, { workspaceId, threadId: turn.threadId, turnId: turn.id });
+  const paths = Object.fromEntries(
+    names.map((name, index) => {
+      const { artifactId, artifactVersion } = artifactRefs[index]!;
+      return [name, `sources/artifacts/${artifactId}/${artifactVersion}.txt`];
+    })
+  ) as Record<Name, string>;
+  return { core, host, worker, paths, call, threadId };
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: each case reads the fields of its own reply.
+type Call = (operation: string, input: object, by?: Person) => Promise<any>;
+
+/** A person attaches a Material with one text to the Thread, for the next Worker. */
+async function attach({ call, threadId }: { call: Call; threadId: string }, content: string) {
+  const { materialId } = await call('material.create', {
+    title: 'Plan',
+    kind: 'markdown',
+    sensitivity: 'internal',
+  });
+  await call('material.revision-save', {
+    materialId,
+    expectedRevisionId: null,
+    content,
+    contentDigest: sha(content),
+  });
+  await call('material.bind', { threadId, materialId, expectedBindingState: 'not_bound' });
+}
+
+/** The index of the package that one Worker got. */
+async function packageIndex(core: Core, worker: WorkerTurn) {
+  const { workspaceId } = seed.team;
+  const { threadId, turnId } = worker.lineage;
+  const path = join(
+    core.dataRoot,
+    'workspaces',
+    workspaceId,
+    'threads',
+    threadId,
+    'turns',
+    turnId,
+    'context-package',
+    'package.json'
+  );
+  return JSON.parse(await readFile(path, 'utf8'));
+}
+
+/** What one call of a Tool gives the agent: its MCP result. */
+async function use(worker: WorkerTurn, name: string, input: Record<string, unknown>) {
+  const reply = await worker.tool('openkit-work', name, input);
+  accepted(reply);
+  const line = reply.text.split('\n').find((one) => one.startsWith('data:'));
+  return JSON.parse(line?.slice('data:'.length) ?? reply.text).result as {
+    isError?: boolean;
+    content: { type: string; text?: string; data?: string; mimeType?: string }[];
+    structuredContent: Record<string, unknown> & { code?: string };
+  };
+}
+const facts = async (worker: WorkerTurn, name: string, input: Record<string, unknown>) =>
+  (await use(worker, name, input)).structuredContent;
+
+describe('the Tools for sources', () => {
+  it('are offered to a Worker whose package has a source', async () => {
+    const { worker } = await workerWith(['report']);
+    const reply = await worker.tools('openkit-work');
+    const { tools } = JSON.parse(reply.text).result;
+    expect(tools.map(({ name }: { name: string }) => name)).toEqual(
+      expect.arrayContaining(['work_source_read', 'work_source_search', 'work_source_view'])
+    );
+  });
+
+  it('reach only a source in the index of the package of the Worker', async () => {
+    const { worker } = await workerWith(['report']);
+    for (const path of ['instructions.md', 'originals/0', '/etc/passwd', 'package.json'])
+      expect(await facts(worker, 'work_source_read', { path })).toMatchObject({
+        code: 'source_not_selected',
+      });
+  });
+});
+
+describe('work_source_read', () => {
+  it('reads the text of a PDF, and says that it read all of it', async () => {
+    const { worker, paths } = await workerWith(['report']);
+    const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+    expect(read).toMatchObject({
+      status: 'ready',
+      eof: true,
+      coverage: { kind: 'pdf-text-layer', complete: true, totalPages: 2 },
+      sourceByteLength: FILES.report.bytes.byteLength,
+    });
+    expect(read.text).toContain('Alpha walnut');
+    expect(read.text).toContain('Beta oak');
+  });
+
+  it('says so when it could read only part of a PDF', async () => {
+    const { worker, paths } = await workerWith(['scan']);
+    const read = await facts(worker, 'work_source_read', { path: paths.scan, mode: 'read' });
+    expect(read).toMatchObject({
+      coverage: { complete: false, pagesWithoutText: [2], provesCompleteBodyAbsence: false },
+      note: expect.stringContaining('could not read'),
+    });
+    expect(read.text).toContain('Front page');
+  });
+
+  it('reads a long text in bounded pages that go on where the last one ended', async () => {
+    const { worker, paths } = await workerWith(['notes']);
+    const first = await facts(worker, 'work_source_read', { path: paths.notes });
+    expect(first).toMatchObject({ mode: 'preview', eof: false, lineCount: 50 });
+    let text = '';
+    let cursor = (first as { cursor: unknown }).cursor;
+    for (let page = 0; cursor && page < 10; page++) {
+      const next = await facts(worker, 'work_source_read', {
+        path: paths.notes,
+        mode: 'read',
+        cursor,
+      });
+      text += next.text;
+      cursor = next.cursor;
+    }
+    expect(first.text + text).toBe(FILES.notes.bytes.toString('utf8'));
+  });
+
+  it('ends one call with a reason for a file that breaks the parser, and the next call works', async () => {
+    const { worker, paths } = await workerWith(['broken', 'report']);
+    const result = await use(worker, 'work_source_read', { path: paths.broken, mode: 'read' });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({ code: 'source_unavailable' });
+    expect(result.structuredContent.message).toMatch(/invalid-pdf|resource-limited/);
+    const next = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+    expect(next.text).toContain('Alpha walnut');
+  });
+
+  it('gives nothing of a source that the person of the work cannot read any more', async () => {
+    const { owner, member, workspaceId } = seed.team;
+    const { core, worker, paths } = await workerWith(['report'], member);
+    expect((await facts(worker, 'work_source_read', { path: paths.report })).text).toContain(
+      'Alpha'
+    );
+    await removeMember(core, workspaceId, owner, member);
+    const reply = await worker.tool('openkit-work', 'work_source_read', { path: paths.report });
+    const refused = reply.status !== 200 || reply.text.includes('"isError":true');
+    expect(refused).toBe(true);
+    expect(reply.text).not.toContain('Alpha');
+  });
+
+  it('gives nothing of the Material of a Thread that its rules closed to the Agent meanwhile', async () => {
+    const { owner, workspaceId } = seed.team;
+    const { core, worker, threadId } = await workerWith([], owner, async (thread) => {
+      await attach(thread, 'The combination is 4711.');
+    });
+    const { materialSelections } = await packageIndex(core, worker);
+    const path = materialSelections[0]?.packagePath as string;
+    expect((await facts(worker, 'work_source_read', { path })).text).toContain('4711');
+    await restrictThread(core, workspaceId, owner, {
+      ...{ target: threadId, readers: [owner] },
+      actions: [
+        ...['thread.read', 'turn.run', 'runtime.launch', 'workspace.read'],
+        ...['workspace.write', 'llm.gateway.use'],
+      ],
+      agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
+    });
+    const reply = await worker.tool('openkit-work', 'work_source_read', { path });
+    expect(reply.status !== 200 || reply.text.includes('"isError":true')).toBe(true);
+    expect(reply.text).not.toContain('4711');
+  });
+});
+
+describe('work_source_search', () => {
+  it('finds words in the text of a PDF with the page that they are on', async () => {
+    const { worker, paths } = await workerWith(['report']);
+    const found = await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' });
+    expect(found).toMatchObject({
+      coverage: { complete: true },
+      hits: [{ page: 2, text: expect.stringContaining('Beta oak') }],
+      more: false,
+      original: { digest: sha(FILES.report.bytes) },
+    });
+    const pattern = { path: paths.report, mode: 'regex', query: '^Al.+nut$' };
+    expect(await facts(worker, 'work_source_search', pattern)).toMatchObject({
+      hits: [{ page: 1 }],
+    });
+  });
+
+  it('does not answer "not found" for pages that it could not read', async () => {
+    const { worker, paths } = await workerWith(['scan']);
+    const found = await facts(worker, 'work_source_search', { path: paths.scan, query: 'invoice' });
+    expect(found).toMatchObject({
+      hits: [],
+      coverage: { complete: false, pagesWithoutText: [2] },
+      note: expect.stringContaining('No hit there proves nothing'),
+    });
+  });
+});
+
+describe('work_source_view', () => {
+  it('shows a picture as a bounded JPEG, with what it shows', async () => {
+    const { worker, paths } = await workerWith(['photo']);
+    const result = await use(worker, 'work_source_view', { path: paths.photo });
+    expect(result.isError).toBeFalsy();
+    const image = result.content.find(({ type }) => type === 'image');
+    expect(image?.mimeType).toBe('image/jpeg');
+    const bytes = Buffer.from(image?.data ?? '', 'base64');
+    expect(bytes.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+    expect(result.structuredContent).toMatchObject({
+      original: { digest: sha(FILES.photo.bytes), width: 40, height: 30 },
+      page: null,
+      delivered: { digest: sha(bytes), byteLength: bytes.byteLength, mediaType: 'image/jpeg' },
+    });
+  });
+
+  it('shows one page of a PDF, and only a page that is named', async () => {
+    const { worker, paths } = await workerWith(['report']);
+    const result = await use(worker, 'work_source_view', { path: paths.report, page: 2 });
+    expect(result.content.map(({ type }) => type)).toEqual(['text', 'image']);
+    expect(result.structuredContent).toMatchObject({
+      page: 2,
+      coordinateSpace: 'pdf-page-raster-72dpi',
+    });
+    expect(await facts(worker, 'work_source_view', { path: paths.report })).toMatchObject({
+      code: 'invalid_request',
+    });
+  });
+});
