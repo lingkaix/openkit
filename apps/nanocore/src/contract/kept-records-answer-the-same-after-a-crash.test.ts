@@ -4,6 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
 import {
   type Caller,
   type Core,
@@ -39,6 +40,7 @@ import {
   presentCredential,
   registerTool,
 } from '../test-support/stored-credentials.js';
+import { reportOf, SUBMIT } from '../test-support/worker-tools.js';
 import {
   contentDigest,
   page,
@@ -92,6 +94,41 @@ const keeper =
       marker,
       may,
     });
+
+/**
+ * Checks that Core lists each input that the Worker of a Turn was given, and no other: what it was,
+ * where the Worker had it, and what Core has to clean up. Answers how each list shows it.
+ */
+async function inputsOfTheWorker(turnId: string): Promise<readonly (readonly [string, string])[]> {
+  const list = async (operation: string) =>
+    (await call(operation, { workspaceId }, owner.session)).items as Record<string, unknown>[];
+  const launches = (await list('environment.snapshot-list')) as unknown as {
+    readonly turnId: string;
+    readonly snapshotId: string;
+    readonly snapshot: { readonly workspace: { readonly inputs: readonly unknown[] } };
+  }[];
+  const [launch] = launches.filter((item) => item.turnId === turnId);
+  if (!launch) throw new Error('Core lists no environment for the Worker.');
+  const { inputs } = launch.snapshot.workspace;
+  const placed = (await list('sync.materialization-list')).filter(
+    ({ packageSnapshotId }) => packageSnapshotId === launch.snapshotId
+  );
+  expect(placed).toHaveLength(inputs.length);
+  const given = (await list('sync.input-snapshot-list')).map(({ id }) => id);
+  expect(given).toEqual(
+    expect.arrayContaining(placed.map(({ inputSnapshotId }) => inputSnapshotId))
+  );
+  const handles = (await list('sync.backend-handle-list')).map(
+    ({ materializationRecordId }) => materializationRecordId
+  );
+  expect(handles).toEqual(expect.arrayContaining(placed.map(({ id }) => id)));
+  // A Worker without inputs leaves the lists empty, and they stay so.
+  return [
+    ['sync.materialization-list', String(placed[0]?.id ?? '"items":[]')],
+    ['sync.input-snapshot-list', String(placed[0]?.inputSnapshotId ?? '"items":[]')],
+    ['sync.backend-handle-list', String(placed[0]?.id ?? '"items":[]')],
+  ];
+}
 
 const GROUPS: Readonly<Record<string, Write>> = {
   'the content of a Workspace': async () => {
@@ -236,15 +273,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
     host.worker = async (turn) => {
       await turn.start();
       accepted(await turn.infer('Which bird?'));
-      accepted(
-        await turn.tool('openkit-work', 'work_artifact_submit', {
-          requestId: 'report',
-          path: `/openkit/sessions/${turn.lineage.launchId}/outputs/report.md`,
-          kind: 'report',
-          title: 'Report wigeon',
-          mediaType: 'text/markdown',
-        })
-      );
+      accepted(await turn.tool('openkit-work', SUBMIT, reportOf(turn, { title: 'Report wigeon' })));
       const surfaceId = 'view';
       const { threadId, turnId } = turn.lineage;
       const components = [{ id: 'root', component: 'Text', text: { path: '/text' } }];
@@ -297,12 +326,43 @@ const GROUPS: Readonly<Record<string, Write>> = {
       'environment.snapshot-list',
       'evidence.bundle-list',
       'evidence.runtime-list',
-      'sync.input-snapshot-list',
-      'sync.backend-handle-list',
-      'sync.materialization-list',
-      'permission.workspace-list',
     ])
       keep(operation, turnId);
+    for (const [operation, marker] of await inputsOfTheWorker(turnId)) keep(operation, marker);
+    return kept;
+  },
+
+  'the decision about a call that a person allowed': async () => {
+    needHost();
+    let approvalRequestId = '';
+    host.worker = async (turn) => {
+      await turn.start();
+      const { text } = await turn.tool('openkit-work', SUBMIT, reportOf(turn));
+      approvalRequestId = JSON.parse(text).result.structuredContent.requestId;
+      const { threadId, turnId } = turn.lineage;
+      const requestId = randomUUID();
+      const request = { workspaceId, threadId, turnId, approvalRequestId, requestId };
+      const answer = { ...request, decision: 'granted' };
+      ok(await core.call('approval.respond', answer, member.session, requestId));
+      accepted(await turn.finish());
+      // Core tells the Worker the outcome in a Turn of its own.
+      host.worker = completeTurn;
+    };
+    const task = await startTask(core, workspaceId, member);
+    await endOfTask(core, host, task, member);
+    const later = await eventually(
+      'the Turn that takes the outcome',
+      async () =>
+        host.turns.find(
+          ({ lineage }) => lineage.threadId === task.threadId && lineage.turnId !== task.turnId
+        ),
+      host
+    );
+    await endOfTask(core, host, { ...task, turnId: later.lineage.turnId }, member);
+    const kept: Kept[] = [];
+    const keep = keeper(kept, member);
+    keep('permission.workspace-list', approvalRequestId);
+    keep('thread.items', approvalRequestId, { threadId: task.threadId, limit: 100 });
     return kept;
   },
 
@@ -423,6 +483,13 @@ beforeAll(async () => {
   const { dataRoot } = seed.team;
   workspaceId = seed.team.workspaceId;
   await discord.configure(dataRoot);
+  await arrangeToolRestriction(dataRoot, seed.team.administrator.userId, {
+    workspaceId,
+    userId: seed.team.member.userId,
+    serverId: 'openkit-work',
+    toolName: SUBMIT,
+    effect: 'require_approval',
+  });
 
   ({ core, host } = await openBeforeTheHost(seed));
   needHost = await partOfSetup(async () => {
