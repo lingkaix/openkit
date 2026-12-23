@@ -29,10 +29,16 @@ describe('nanocore e2e agent readiness', () => {
     let diagnostics = await readDiagnostics(harness.baseUrl);
 
     expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({ id: 'agent_codex_host', readiness: 'blocked' })
+      expect.objectContaining({
+        id: 'agent_codex_host',
+        readiness: expect.objectContaining({ status: 'blocked' }),
+      })
     );
     expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({ id: 'agent_opencode_server', readiness: 'blocked' })
+      expect.objectContaining({
+        id: 'agent_opencode_server',
+        readiness: expect.objectContaining({ status: 'blocked' }),
+      })
     );
 
     await seedLocalSmartSupply(dataRoot);
@@ -41,13 +47,22 @@ describe('nanocore e2e agent readiness', () => {
     diagnostics = await readDiagnostics(harness.baseUrl);
 
     expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({ id: 'agent_codex_host', readiness: 'ready' })
+      expect.objectContaining({
+        id: 'agent_codex_host',
+        readiness: expect.objectContaining({ status: 'ready' }),
+      })
     );
     expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({ id: 'agent_opencode_server', readiness: 'ready' })
+      expect.objectContaining({
+        id: 'agent_opencode_server',
+        readiness: expect.objectContaining({ status: 'ready' }),
+      })
     );
     expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({ id: 'agent_deepseek', readiness: 'disabled' })
+      expect.objectContaining({
+        id: 'agent_deepseek',
+        readiness: expect.objectContaining({ status: 'disabled' }),
+      })
     );
 
     const manifestPath = join(dataRoot, 'config', 'agents', 'opencode-server.agent.jsonc');
@@ -65,7 +80,10 @@ describe('nanocore e2e agent readiness', () => {
     diagnostics = await readDiagnostics(harness.baseUrl);
 
     expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({ id: 'agent_opencode_server', readiness: 'ready' })
+      expect.objectContaining({
+        id: 'agent_opencode_server',
+        readiness: expect.objectContaining({ status: 'ready' }),
+      })
     );
   });
 });
@@ -75,8 +93,16 @@ describe('nanocore e2e agent readiness', () => {
  */
 async function readDiagnostics(
   baseUrl: string
-): Promise<{ agents: Array<{ id: string; readiness: string }> }> {
-  return (await (await fetch(`${baseUrl}/api/diagnostics`)).json()) as {
-    agents: Array<{ id: string; readiness: string }>;
+): Promise<{ agents: Array<{ id: string; readiness: { status: string } }> }> {
+  const response = await fetch(`${baseUrl}/api/app/operations/diagnostics.setup`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  if (!response.ok) {
+    throw new Error(`diagnostics.setup failed with ${response.status}: ${await response.text()}`);
+  }
+  return (await response.json()) as {
+    agents: Array<{ id: string; readiness: { status: string } }>;
   };
 }

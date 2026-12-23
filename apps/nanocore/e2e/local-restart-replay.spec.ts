@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
-import { type NanoCoreHarness, removeDataRoot, startNanoCoreHarness } from './_lib/harness.js';
+import {
+  listedLocalWorkspaceId,
+  type NanoCoreHarness,
+  removeDataRoot,
+  startNanoCoreHarness,
+} from './_lib/harness.js';
 
 let harness: NanoCoreHarness | null = null;
 let dataRootToRemove: string | null = null;
@@ -25,7 +30,7 @@ describe('nanocore e2e local restart replay', () => {
     harness = await startNanoCoreHarness();
     dataRootToRemove = harness.dataRoot;
 
-    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const workspaceId = await listedLocalWorkspaceId(harness.baseUrl);
     const requestId = randomUUID();
     const threadResponse = await fetchWhenCaptureAllows(
       `${harness.baseUrl}/api/app/operations/thread.create`,

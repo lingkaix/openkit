@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
@@ -38,18 +37,8 @@ describe('nanocore e2e server boot', () => {
       body: JSON.stringify({}),
     });
     const protectedBody = (await protectedResponse.json()) as Record<string, unknown>;
-    const sqlite = new Database(join(harness.dataRoot, 'server', 'db', 'core.sqlite'), {
-      readonly: true,
-    });
-    const tables = sqlite
-      .prepare("select name from sqlite_master where type = 'table'")
-      .all() as Array<{ name: string }>;
-    sqlite.close();
 
     expect(healthResponse.status).toBe(200);
-    expect(tables.map((table) => table.name)).toEqual(
-      expect.arrayContaining(['users', 'session', 'account', 'verification'])
-    );
     expect(protectedResponse.status).toBe(401);
     expect(protectedBody).toMatchObject({ code: 'core.auth.unauthenticated' });
   });

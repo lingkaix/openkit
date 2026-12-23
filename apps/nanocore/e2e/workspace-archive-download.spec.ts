@@ -4,16 +4,16 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allocateEntityId } from '@openkit/protocol';
+import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  seedDemoWorkspaceAuthority,
-  seedDemoWorkspaceDataRoot,
-} from '../../../tests/support/demo-data.mjs';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
-import { type NanoCoreHarness, removeDataRoot, startNanoCoreHarness } from './_lib/harness.js';
+import {
+  completeServerBootstrap,
+  type NanoCoreHarness,
+  removeDataRoot,
+  startNanoCoreHarness,
+} from './_lib/harness.js';
 
-const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const cliEntry = resolve(
   dirname(fileURLToPath(import.meta.url)),
   '../../../skills/openkit-ops/scripts/openkit'
@@ -32,17 +32,34 @@ afterEach(async () => {
 });
 
 describe('nanocore e2e workspace archive download', () => {
-  it('downloads identical archive bytes through authenticated HTTP and the administrator CLI sink', async () => {
+  it('downloads the same unpacked archive through authenticated HTTP and the administrator CLI sink', async () => {
     const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-admin-source-'));
-    const token = await seedArchiveAdministrator(dataRoot);
     const source = await startNanoCoreHarness({ coreMode: 'server', dataRoot });
     harnesses.push(source);
+    const token = await completeServerBootstrap(source);
+    const created = (await expectJson(
+      await fetchWhenCaptureAllows(`${source.baseUrl}/api/app/operations/workspace.create`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          'x-openkit-request-id': randomUUID(),
+        },
+        body: JSON.stringify({ name: 'Archive source Workspace' }),
+      }),
+      { name: 'Archive source Workspace' }
+    )) as { id: string };
+    const workspaceId = created.id;
     const localRoot = await mkdtemp(join(tmpdir(), 'openkit-admin-archive-'));
     try {
       const exported = (await expectJson(
         await fetchWhenCaptureAllows(`${source.baseUrl}/api/app/operations/workspace.export`, {
           method: 'POST',
-          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            'x-openkit-request-id': randomUUID(),
+          },
           body: JSON.stringify({ workspaceId }),
         }),
         {}
@@ -60,13 +77,45 @@ describe('nanocore e2e workspace archive download', () => {
           destinationPath,
         })
       ).toEqual({ downloaded: true });
-      expect(await readFile(destinationPath)).toEqual(bytes);
+      const cliBytes = await readFile(destinationPath);
+      const httpTar = zstdDecompressSync(bytes);
+      const cliTar = zstdDecompressSync(cliBytes);
+      expect(cliTar).toEqual(httpTar);
+      expect(tarEntryNames(cliTar)).toEqual(tarEntryNames(httpTar));
+      expect(tarEntryNames(httpTar).length).toBeGreaterThan(0);
       expect((await stat(destinationPath)).mode & 0o777).toBe(0o600);
     } finally {
       await rm(localRoot, { recursive: true, force: true });
     }
   });
 });
+
+/** Names every tar member so a person can see that both downloads unpacked to the same archive. */
+function tarEntryNames(tar: Buffer): string[] {
+  const names: string[] = [];
+  let offset = 0;
+  let paxPath: string | undefined;
+  while (offset + 512 <= tar.byteLength) {
+    const header = tar.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every((byte) => byte === 0)) break;
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const sizeOctal = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+    const size = Number.parseInt(sizeOctal || '0', 8);
+    const typeFlag = header[156];
+    const body = tar.subarray(offset, offset + size);
+    offset += Math.ceil(size / 512) * 512;
+    if (typeFlag === 120) {
+      const match = / path=([^\n]+)\n/.exec(body.toString('utf8'));
+      if (match) paxPath = match[1];
+      continue;
+    }
+    names.push(paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName));
+    paxPath = undefined;
+  }
+  return names;
+}
 
 /**
  * Parses one JSON response and asserts a partial object match.
@@ -116,29 +165,4 @@ function administratorArchiveCall(
     });
     child.stdin.end(JSON.stringify(input));
   });
-}
-
-/** Seeds explicit administrator authority before the process starts. */
-async function seedArchiveAdministrator(dataRoot: string): Promise<string> {
-  await seedDemoWorkspaceDataRoot(dataRoot);
-  await seedDemoWorkspaceAuthority(dataRoot);
-  const { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } = await import(
-    '../dist/auth/access-token.js'
-  );
-  const { applyAdminRecoveryOffMain } = await import('../dist/auth/identity-storage.js');
-  const { shutdownAllCoreStorageClients } = await import('../dist/storage/core-write-entry.js');
-  try {
-    const secret = createOpenKitAccessTokenSecret();
-    await applyAdminRecoveryOffMain(dataRoot, {
-      requestId: randomUUID(),
-      tokenId: allocateEntityId('tok'),
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      tokenHash: hashOpenKitAccessTokenSecret(secret),
-      issuedAt: new Date().toISOString(),
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
-    return secret;
-  } finally {
-    await shutdownAllCoreStorageClients();
-  }
 }

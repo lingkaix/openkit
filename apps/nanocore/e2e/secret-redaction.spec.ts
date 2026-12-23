@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { serializeKnowledgePageFixture } from '../dist/test-support/knowledge-page.js';
-import { type NanoCoreHarness, removeDataRoot, startNanoCoreHarness } from './_lib/harness.js';
+import {
+  listedLocalWorkspaceId,
+  type NanoCoreHarness,
+  removeDataRoot,
+  startNanoCoreHarness,
+} from './_lib/harness.js';
 import { postJson } from './_lib/http.js';
 
 const rawUserInfo = 'user:pass';
@@ -41,10 +45,11 @@ describe('nanocore e2e secret redaction', () => {
 
     await harness.stop();
     harness = await startNanoCoreHarness({ dataRoot: harness.dataRoot });
+    const workspaceId = await listedLocalWorkspaceId(harness.baseUrl);
 
     const notebookResponse = await postJson(
       `${harness.baseUrl}/api/app/operations/knowledge.notebook.list`,
-      { workspaceId: 'ws_00000000-0000-7000-8000-000000000001' }
+      { workspaceId }
     );
     expect(notebookResponse.status).toBe(200);
     const notebook = (await notebookResponse.json()) as { notebookRevision: string };
@@ -52,17 +57,13 @@ describe('nanocore e2e secret redaction', () => {
     const created = await postJson(
       `${harness.baseUrl}/api/app/operations/knowledge.notebook.create`,
       {
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
         baseRevision: notebook.notebookRevision,
         path: 'safe-knowledge.md',
-        content: serializeKnowledgePageFixture(
-          {
-            title: 'Safe knowledge',
-            content: 'No provider secrets should appear here.',
-            createdAt: '2026-10-19T00:00:00.000Z',
-            updatedAt: '2026-10-19T00:00:00.000Z',
-          },
-          { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' }
+        content: knowledgePage(
+          'Safe knowledge',
+          'No provider secrets should appear here.',
+          workspaceId
         ),
         summary: 'Create safe page',
         requestId: randomUUID(),
@@ -70,16 +71,22 @@ describe('nanocore e2e secret redaction', () => {
     );
     expect(created.status).toBe(200);
 
-    const diagnostics = await fetchJson(`${harness.baseUrl}/api/diagnostics`);
+    const diagnostics = await postJson(
+      `${harness.baseUrl}/api/app/operations/diagnostics.setup`,
+      {}
+    ).then(async (response) => {
+      expect(response.status).toBe(200);
+      return await response.json();
+    });
     const workspaceResponse = await postJson(
       `${harness.baseUrl}/api/app/operations/workspace.dashboard`,
-      { workspaceId: 'ws_00000000-0000-7000-8000-000000000001' }
+      { workspaceId }
     );
     expect(workspaceResponse.status).toBe(200);
     const workspace = await workspaceResponse.json();
     const knowledgeResponse = await postJson(
       `${harness.baseUrl}/api/app/operations/knowledge.notebook.list`,
-      { workspaceId: 'ws_00000000-0000-7000-8000-000000000001' }
+      { workspaceId }
     );
     expect(knowledgeResponse.status).toBe(200);
     const knowledge = await knowledgeResponse.json();
@@ -90,15 +97,26 @@ describe('nanocore e2e secret redaction', () => {
   });
 });
 
-/**
- * Fetches a JSON payload from the local e2e server.
- */
-async function fetchJson(url: string): Promise<unknown> {
-  const response = await fetch(url);
-
-  if (!response.ok) {
-    throw new Error(`GET ${url} failed with ${response.status}: ${await response.text()}`);
-  }
-
-  return await response.json();
+/** Writes one Knowledge page the way a person authors it for notebook.create. */
+function knowledgePage(title: string, body: string, workspaceId: string): string {
+  const authored = '2026-12-01T00:00:00.000Z';
+  return [
+    '---',
+    'type: "KnowledgePage"',
+    `title: ${JSON.stringify(title)}`,
+    'schema_version: "openkit-scope-knowledge-schema-v1"',
+    'openkit_status: "active"',
+    'status: "stable"',
+    `scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
+    'required_features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    'source_refs: []',
+    'review_state: "user-authored"',
+    'sensitivity: "normal"',
+    'freshness: "current"',
+    `created_at: "${authored}"`,
+    `updated_at: "${authored}"`,
+    '---',
+    body,
+    '',
+  ].join('\n');
 }

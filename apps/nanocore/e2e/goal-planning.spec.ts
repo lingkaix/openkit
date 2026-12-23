@@ -3,9 +3,9 @@ import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
 import { isSealedTurnTerminal } from '@openkit/protocol';
 import { type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it } from 'vitest';
-import { testGoalDomainProposal } from '../dist/test-support/goal-domain.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
+  listedLocalWorkspaceId,
   type NanoCoreHarness,
   readTurnEventsUntil,
   removeDataRoot,
@@ -51,6 +51,18 @@ afterEach(async () => {
 describe('Goal atomic cutover e2e', () => {
   it('uses derived commands for one continuous intent, exact proposed Plan, human resolution, cards and cancellation', async () => {
     harness = await startNanoCoreHarness({ useSimulator: false });
+    const workspaceId = await listedLocalWorkspaceId(harness.baseUrl);
+    const originRequestId = randomUUID();
+    const origin = await fetchWhenCaptureAllows(
+      `${harness.baseUrl}/api/app/operations/thread.create`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-openkit-request-id': originRequestId },
+        body: JSON.stringify({ workspaceId, name: 'Source conversation' }),
+      }
+    );
+    expect(origin.status).toBe(200);
+    const originThreadId = ((await origin.json()) as { id: string }).id;
     async function operation<T = GoalView>(id: string, input: Record<string, unknown>): Promise<T> {
       const requestId = id === 'goal.read' ? undefined : randomUUID();
       const readApprovalFingerprint =
@@ -75,12 +87,12 @@ describe('Goal atomic cutover e2e', () => {
       return (await response.json()) as T;
     }
     const created = await operation('goal.create', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      originThreadId: 'th_00000000-0000-7000-8000-000000000001',
+      workspaceId,
+      originThreadId,
       intent: 'Review a release design',
     });
     const scope = {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId,
       threadId: created.goal!.threadId,
       goalId: created.goal!.goalId,
     };
@@ -134,7 +146,30 @@ describe('Goal atomic cutover e2e', () => {
     const proposed = await operation('goal.plan.propose', {
       ...scope,
       expectedRevision: read.goal!.changeRevision,
-      goalDomain: testGoalDomainProposal(scope.workspaceId, scope.goalId),
+      goalDomain: {
+        id: 'release-design',
+        scope: {
+          subjects: [{ kind: 'agent', id: 'local-worker' }],
+          actions: ['knowledge.read'],
+          resources: [
+            {
+              kind: 'container',
+              container: {
+                kind: 'goal',
+                id: scope.goalId,
+                owner: { kind: 'workspace', workspaceId: scope.workspaceId },
+              },
+            },
+          ],
+        },
+        lifetime: {
+          anchor: {
+            kind: 'goal',
+            id: scope.goalId,
+            owner: { kind: 'workspace', workspaceId: scope.workspaceId },
+          },
+        },
+      },
       commitment: {
         intentBasis: { revision: 0, intent: created.goal!.intent },
         cards: [
@@ -163,8 +198,8 @@ describe('Goal atomic cutover e2e', () => {
     });
     expect(
       granted.requests.find((request) => request.requestId === version.pendingRequestId)
-    ).toMatchObject({ resolution: 'granted', claim: 'unclaimed' });
-    expect(granted.goal!.activePlanVersionId).toBeNull();
+    ).toMatchObject({ resolution: 'granted', claim: 'finished' });
+    expect(granted.goal!.activePlanVersionId).toBe(version.planVersionId);
     expect(granted.versions[0]!.bytes).toBe(version.bytes);
     expect(granted.tasks).toEqual([]);
     const ended = await operation('goal.cancel', {
@@ -207,7 +242,7 @@ describe('Goal atomic cutover e2e', () => {
     expect(observed.goal!.disposition?.kind).toBe('cancelled');
     expect((await operation('goal.read', scope)).goal!.intentHistory).toHaveLength(2);
     const retired = await fetch(
-      `${harness.baseUrl}/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/${scope.threadId}/goal/step`,
+      `${harness.baseUrl}/api/app/workspaces/${scope.workspaceId}/threads/${scope.threadId}/goal/step`,
       { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }
     );
     expect(retired.status).toBe(404);

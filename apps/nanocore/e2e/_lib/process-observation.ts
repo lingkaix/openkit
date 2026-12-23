@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import {
   readPosixChildren,
   readPosixProcess,
@@ -31,7 +30,6 @@ export function findRetrievalKernelChildren(
   corePid: number,
   dataRoot: string
 ): PosixProcessIdentity[] {
-  const storeRoot = join(dataRoot, 'server', 'indexes', 'retrieval');
   return (readPosixChildren(corePid) as PosixProcessIdentity[]).filter((identity) => {
     const sources = argumentAfter(identity.argv, '--sources');
     const store = argumentAfter(identity.argv, '--store');
@@ -39,7 +37,9 @@ export function findRetrievalKernelChildren(
       identity.argv[0]?.endsWith('/retrieval-kernel') === true &&
       identity.argv[1] === 'service' &&
       sources === dataRoot &&
-      store === storeRoot
+      store !== undefined &&
+      store.startsWith(`${dataRoot}/`) &&
+      store.endsWith('/indexes/retrieval')
     );
   });
 }

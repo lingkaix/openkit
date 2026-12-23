@@ -1,16 +1,16 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allocateEntityId, PROTOCOL_VERSION } from '@openkit/protocol';
+import { PROTOCOL_VERSION } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  seedDemoWorkspaceAuthority,
-  seedDemoWorkspaceDataRoot,
-} from '../../../tests/support/demo-data.mjs';
-import { type NanoCoreHarness, removeDataRoot, startNanoCoreHarness } from './_lib/harness.js';
+  completeServerBootstrap,
+  type NanoCoreHarness,
+  removeDataRoot,
+  startNanoCoreHarness,
+} from './_lib/harness.js';
 
 const cliPath = fileURLToPath(
   new URL('../../../skills/openkit-ops/scripts/openkit', import.meta.url)
@@ -39,32 +39,11 @@ afterEach(async () => {
 describe('OpenKit administrator CLI e2e', () => {
   it('diagnoses NanoCore and persists one public mutation', async () => {
     const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-cli-admin-'));
-    await seedDemoWorkspaceDataRoot(dataRoot);
-    await seedDemoWorkspaceAuthority(dataRoot);
-    const { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } = await import(
-      '../dist/auth/access-token.js'
-    );
-    const { applyAdminRecoveryOffMain } = await import('../dist/auth/identity-storage.js');
-    const { shutdownAllCoreStorageClients } = await import('../dist/storage/core-write-entry.js');
-    try {
-      const secret = createOpenKitAccessTokenSecret();
-      await applyAdminRecoveryOffMain(dataRoot, {
-        requestId: randomUUID(),
-        tokenId: allocateEntityId('tok'),
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        tokenHash: hashOpenKitAccessTokenSecret(secret),
-        issuedAt: new Date().toISOString(),
-        expiresAt: '2099-01-01T00:00:00.000Z',
-      });
-      administratorToken = secret;
-    } finally {
-      await shutdownAllCoreStorageClients();
-    }
     harness = await startNanoCoreHarness({
       coreMode: 'server',
       dataRoot,
-      seedDemoWorkspace: false,
     });
+    administratorToken = await completeServerBootstrap(harness);
 
     const doctor = await runCli(harness.baseUrl, ['doctor']);
     expect(doctor).toMatchObject({
@@ -159,12 +138,15 @@ async function runCliThroughCaptureFence(
 
 function runCli(baseUrl: string, args: string[], input = '{}'): Promise<CliEnvelope> {
   return new Promise((resolve, reject) => {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      NO_COLOR: '1',
+      OPENKIT_NANOCORE_URL: baseUrl,
+      OPENKIT_NANOCORE_TOKEN: administratorToken,
+    };
+    delete env.FORCE_COLOR;
     const child = spawn(process.execPath, [cliPath, ...args], {
-      env: {
-        ...process.env,
-        OPENKIT_NANOCORE_URL: baseUrl,
-        OPENKIT_NANOCORE_TOKEN: administratorToken,
-      },
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';

@@ -57,14 +57,23 @@ describe('nanocore e2e config loading', () => {
     await harness.stop();
     harness = await startNanoCoreHarness({ dataRoot: harness.dataRoot });
 
-    const diagnostics = (await (await fetch(`${harness.baseUrl}/api/diagnostics`)).json()) as {
+    const setupResponse = await fetch(`${harness.baseUrl}/api/app/operations/diagnostics.setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(setupResponse.status).toBe(200);
+    const diagnostics = (await setupResponse.json()) as {
       providers: Array<{ id: string }>;
-      agents: Array<{ id: string; readiness: string }>;
+      agents: Array<{ id: string; readiness: { status: string } }>;
     };
 
     expect(diagnostics.providers).toContainEqual(expect.objectContaining({ id: 'provider_e2e' }));
     expect(diagnostics.agents).toContainEqual(
-      expect.objectContaining({ id: 'agent_e2e', readiness: 'ready' })
+      expect.objectContaining({
+        id: 'agent_e2e',
+        readiness: expect.objectContaining({ status: 'ready' }),
+      })
     );
   });
 

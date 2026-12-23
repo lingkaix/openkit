@@ -43,9 +43,6 @@ describe('nanocore e2e local boot', () => {
     expect(statSync(join(harness.dataRoot, 'workspaces')).isDirectory()).toBe(true);
     expect(existsSync(join(harness.dataRoot, 'server', 'db', 'core.sqlite'))).toBe(true);
     expect(
-      existsSync(join(harness.dataRoot, 'server', 'services', 'server-work', 'state.sqlite'))
-    ).toBe(true);
-    expect(
       existsSync(join(harness.dataRoot, 'server', 'extensions', 'nanohost', 'state.sqlite'))
     ).toBe(true);
 

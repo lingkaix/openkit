@@ -565,7 +565,28 @@ afterEach(async () => {
   if (current) await removeDataRoot(current.dataRoot);
 });
 
+async function startRetrievalKernel(current) {
+  const listed = await fetch(current.baseUrl + '/api/app/operations/workspace.list', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  const workspaceId = (await listed.json()).items[0].workspace.id;
+  await fetch(current.baseUrl + '/api/app/operations/knowledge.retrieval', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      workspaceId,
+      query: 'cleanup',
+      limit: 5,
+      pinnedReferences: [],
+      states: ['active'],
+    }),
+  });
+}
+
 async function observeHarness(current) {
+  await startRetrievalKernel(current);
   const deadline = Date.now() + 5_000;
   let retrievalChildren = [];
   while (Date.now() < deadline) {

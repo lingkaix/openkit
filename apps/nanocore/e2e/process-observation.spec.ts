@@ -53,7 +53,7 @@ test('reads arguments only inside the target process subtree', () => {
         '--sources',
         dataRoot,
         '--store',
-        join(dataRoot, 'server', 'indexes', 'retrieval'),
+        join(dataRoot, 'workspaces', 'ws_fixture', 'indexes', 'retrieval'),
         '',
       ].join('\0');
     }

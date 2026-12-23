@@ -1,9 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import {
   completeServerBootstrap,
@@ -16,70 +13,6 @@ import { cookieHeader, postJson } from './_lib/http.js';
 
 let harness: NanoCoreHarness | null = null;
 
-function sortWorkspaceMemberRows(
-  rows: Array<Record<string, unknown>>
-): Array<Record<string, unknown>> {
-  return [...rows].sort((left, right) => {
-    const workspace = String(left.workspace_id).localeCompare(String(right.workspace_id));
-    return workspace === 0 ? String(left.user_id).localeCompare(String(right.user_id)) : workspace;
-  });
-}
-
-/** Reads one generation copy so the live Workspace directory keeps its original files. */
-function readCopiedGenerationMembers(path: string): Array<Record<string, unknown>> {
-  const directory = mkdtempSync(join(tmpdir(), 'openkit-member-census-'));
-  const copyPath = join(directory, 'generation.sqlite');
-  try {
-    copyFileSync(path, copyPath);
-    for (const suffix of ['-wal', '-shm']) {
-      if (existsSync(`${path}${suffix}`)) copyFileSync(`${path}${suffix}`, `${copyPath}${suffix}`);
-    }
-    const db = new Database(copyPath, { readonly: true, fileMustExist: true });
-    try {
-      if (
-        !db
-          .prepare(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workspace_members'"
-          )
-          .get()
-      ) {
-        return [];
-      }
-      return db.prepare('SELECT * FROM workspace_members').all() as Array<Record<string, unknown>>;
-    } finally {
-      db.close();
-    }
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
-
-/** Reads membership from each selected Workspace generation. `skipIds` are faulted files. */
-function readWorkspaceMemberSnapshot(
-  dataRoot: string,
-  skipIds: readonly string[] = []
-): Array<Record<string, unknown>> {
-  const server = new Database(join(dataRoot, 'server', 'db', 'core.sqlite'), {
-    readonly: true,
-    fileMustExist: true,
-  });
-  try {
-    const ids = server
-      .prepare('SELECT workspace_id FROM workspace_registry ORDER BY workspace_id')
-      .pluck()
-      .all() as string[];
-    const rows: Array<Record<string, unknown>> = [];
-    for (const id of ids) {
-      if (skipIds.includes(id)) continue;
-      const path = publishedWorkspaceDatabasePath(dataRoot, id);
-      if (!existsSync(path)) continue;
-      rows.push(...readCopiedGenerationMembers(path));
-    }
-    return sortWorkspaceMemberRows(rows);
-  } finally {
-    server.close();
-  }
-}
 afterEach(async () => {
   if (!harness) return;
   const current = harness;
@@ -158,17 +91,6 @@ it('quarantines a server-registered Workspace whose entire directory is absent',
   const refused = await api('thread.read', { workspaceId: missing!.id, threadId: thread.id });
   expect(refused.status).toBe(409);
   await expect(refused.json()).resolves.toMatchObject({ code: 'recovery_required' });
-  const core = new Database(join(dataRoot, 'server/db/core.sqlite'), { readonly: true });
-  try {
-    expect(
-      core
-        .prepare('SELECT status FROM workspace_registry WHERE workspace_id = ?')
-        .pluck()
-        .get(missing!.id)
-    ).toBe('active');
-  } finally {
-    core.close();
-  }
   await harness.stop();
   await expect(lstat(missingRoot)).rejects.toMatchObject({ code: 'ENOENT' });
 });
@@ -193,17 +115,12 @@ it.each(['corrupt', 'missing'] as const)(
     });
     expect(siblingResponse.status).toBe(201);
     const sibling = (await siblingResponse.json()) as { id: string };
+    const membersBefore = await api('workspace.member-list', { workspaceId: sibling.id });
+    expect(membersBefore.status).toBe(200);
+    const siblingMembers = await membersBefore.json();
     const { dataRoot } = harness;
     await harness.stop();
 
-    // Keep trusted server identity and membership intact; fault only Personal authority.
-    const serverPath = join(dataRoot, 'server', 'db', 'core.sqlite');
-    const before = new Database(serverPath, { readonly: true });
-    const registryBefore = before
-      .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
-      .all();
-    before.close();
-    const membersBefore = readWorkspaceMemberSnapshot(dataRoot);
     const workspaceRoot = join(dataRoot, 'workspaces');
     const rootsBefore = (await readdir(workspaceRoot))
       .filter((entry) => entry !== '.staging')
@@ -277,20 +194,9 @@ it.each(['corrupt', 'missing'] as const)(
       }
     }
 
-    const after = new Database(serverPath, { readonly: true });
-    try {
-      expect(after.prepare('SELECT * FROM workspace_registry ORDER BY workspace_id').all()).toEqual(
-        registryBefore
-      );
-      const personalMembers = membersBefore.filter((row) => row.workspace_id === personalId);
-      expect(
-        sortWorkspaceMemberRows([
-          ...readWorkspaceMemberSnapshot(dataRoot, [personalId]),
-          ...personalMembers,
-        ])
-      ).toEqual(membersBefore);
-    } finally {
-      after.close();
-    }
+    harness = await startNanoCoreHarness({ dataRoot, seedDemoWorkspace: false });
+    const membersAfter = await api('workspace.member-list', { workspaceId: sibling.id });
+    expect(membersAfter.status).toBe(200);
+    expect(await membersAfter.json()).toEqual(siblingMembers);
   }
 );

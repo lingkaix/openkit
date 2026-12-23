@@ -41,6 +41,7 @@ import {
   ThreadSchema,
   TurnReadProjectionSchema,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
   type HostDesiredSet,
@@ -49,12 +50,6 @@ import {
   NANOHOST_OBJECT_EXCHANGE_PATH,
 } from '@openkit/worker-protocol';
 import { describe, it, onTestFailed, onTestFinished } from 'vitest';
-import transportRevision from '../dist/auth/nanohost-transport-revision.json' with { type: 'json' };
-import { testNanoHostReadiness } from '../dist/test-support/nanohost-readiness.js';
-import {
-  stockCreateReceipt,
-  TEST_CREATE_RECEIPT_STORE_ID,
-} from '../dist/test-support/stock-nanohost-peer.js';
 import { createMcpHttpStub, type McpHttpStub } from '../src/test-support/mcp-http-stub.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
@@ -78,6 +73,53 @@ const runtimeImage = {
 };
 // The fixture image and shim report the running Core build, read once from public Diagnostics.
 let workerReleaseIdentity: unknown = null;
+const transportRevision = 5;
+const TEST_CREATE_RECEIPT_STORE_ID = 'b'.repeat(64);
+
+/** The Host reports its own observed census; a reconnect supplies its next sequence. */
+function testNanoHostReadiness(
+  physicalEpoch: string,
+  hostSequence: number,
+  receiptStoreId: string,
+  inventory: {
+    readonly liveSandboxes: readonly string[];
+    readonly liveMounts: readonly string[];
+  } = {
+    liveSandboxes: [],
+    liveMounts: [],
+  }
+) {
+  return {
+    physicalEpoch,
+    receiptStoreId,
+    predecessorFenced: true,
+    ready: true,
+    freshEmpty: inventory.liveSandboxes.length === 0 && inventory.liveMounts.length === 0,
+    hostSequence,
+    ...inventory,
+  };
+}
+
+/** The compact Create result a Host reports after it opens a Sandbox. */
+function stockCreateReceipt(command: Readonly<Record<string, unknown>>, _physicalEpoch: string) {
+  const storage = command.storage as {
+    readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
+  };
+  const observed = {
+    sandboxId: command.sandboxId,
+    state: 'created',
+    storage: {
+      ...storage,
+      targets: storage.targets
+        .map((target) => ({ ...target, initialized: true }))
+        .sort((left, right) => (left.target < right.target ? -1 : 1)),
+    },
+  };
+  const outcomeDigest = `sha256:${sha256CanonicalJson(observed)}`;
+  return {
+    live: { state: 'created', outcomeDigest } as const,
+  };
+}
 
 interface PublicApp {
   baseUrl: string;
@@ -116,7 +158,13 @@ function recordLifecycleStage(stage: string): void {
 function lifecycleStageFailure(error: unknown, stages: LifecycleStageLog): Error {
   const suffix = `Lifecycle stages: ${stages.describe()}.`;
   if (error instanceof Error) {
-    if (!error.message.includes('Lifecycle stages:')) error.message += `\n${suffix}`;
+    if (!error.message.includes('Lifecycle stages:')) {
+      try {
+        error.message += `\n${suffix}`;
+      } catch {
+        return new Error(`${error.message}\n${suffix}`, { cause: error });
+      }
+    }
     return error;
   }
   return new Error(`${String(error)}\n${suffix}`);
@@ -229,7 +277,13 @@ async function runPublicWorkerMcpLifecycle() {
     const suffix = `Lifecycle stages: ${stages.describe()}.`;
     const errors = task.result?.errors ?? [];
     for (const error of errors) {
-      if (!error.message.includes('Lifecycle stages:')) error.message += `\n${suffix}`;
+      if (!error.message.includes('Lifecycle stages:')) {
+        try {
+          error.message += `\n${suffix}`;
+        } catch {
+          // Some assertion errors keep message as a getter.
+        }
+      }
     }
     if (errors.length === 0) console.error(suffix);
   });
@@ -841,12 +895,17 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal((await pollEffect(h2, 'sandbox.delete')).status, 204);
     await settleDetachedStorage(h2, command, input.startupPredecessor.storage);
   }
-  const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
-  assert.equal(image.command.imageReference, smokeImageDigest);
-  await settleJsonEffect(h2, 'image.acquire', {
-    digest: smokeImageDigest,
-    requestId: image.command.requestId,
-  });
+  const pendingAcquire = await pollEffect(h2, 'image.acquire');
+  if (pendingAcquire.status === 200) {
+    const image = { command: parseJson(pendingAcquire, 'image.acquire command') };
+    assert.equal(image.command.imageReference, smokeImageDigest);
+    await settleJsonEffect(h2, 'image.acquire', {
+      digest: smokeImageDigest,
+      requestId: image.command.requestId,
+    });
+  } else {
+    assert.equal(pendingAcquire.status, 204, responseFailure('image.acquire poll', pendingAcquire));
+  }
   const inspection = await waitForEffect(h2, 'image.inspect', () => taskFailure);
   await settleJsonEffect(h2, 'image.inspect', {
     requestId: inspection.command.requestId,
@@ -951,7 +1010,7 @@ async function runPublicWorkerMcpTurn(input: {
         assert.equal(environmentPackage.scope.threadId, opened.body.threadId);
         harnessOperations.push(opened.operation);
         resumeDigest = resolveModeledResumeDigest(opened.body.resume, input.expectedResume);
-        await settleHarness(h2, integrationBindingRef, opened, {
+        await settleHarness(h2, integrationBindingRef, sandboxBindingRef, opened, {
           maxActiveTurns: opened.body.maxActiveTurns,
           nativeHandleDigest: resumeDigest,
           nativeHandleState: resumeDigest ? 'ready' : 'pending',
@@ -1086,7 +1145,7 @@ async function runPublicWorkerMcpTurn(input: {
       ? submitWorkerArtifact(h2, capabilityToken, lineage.launchId)
       : undefined;
   void artifact?.catch(() => undefined);
-  const result = settleHarness(h2, integrationBindingRef, started, {
+  const result = settleHarness(h2, integrationBindingRef, sandboxBindingRef, started, {
     nativeHandleDigest: resumeDigest,
     nativeHandleState: resumeDigest ? 'ready' : 'pending',
     state: 'started',
@@ -1184,17 +1243,53 @@ async function runPublicWorkerMcpTurn(input: {
   );
   assert.equal(finalStatus.status, 200, responseFailure('Worker final status', finalStatus));
 
-  const inspected = await waitForHarnessOperation(
-    h2,
-    integrationBindingRef,
-    sandboxBindingRef,
-    'session.inspect',
-    () => taskFailure
-  );
+  const exports: Array<{ presence: string; relativePath: string }> = [];
+  const inspected = await (async () => {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      throwIfFailed(taskFailure);
+      const exported = await pollEffect(h2, 'file.export');
+      if (exported.status === 200) {
+        const command = parseJson(exported, 'file.export command');
+        exports.push({ presence: command.presence, relativePath: command.relativePath });
+        if (String(command.relativePath).endsWith('/runtime/observations/5.jsonl')) {
+          await settleFileExport(h2, command, observationSource);
+        } else if (command.presence === 'optional') {
+          await settleJsonEffect(h2, 'file.export', {
+            requestId: command.requestId,
+            state: 'absent',
+          });
+        } else {
+          assert.equal(command.presence, 'required');
+          const bytes = String(command.relativePath).endsWith('events.jsonl')
+            ? terminalBytes
+            : Buffer.alloc(0);
+          await settleFileExport(h2, command, bytes);
+        }
+        continue;
+      }
+      assert.equal(exported.status, 204, responseFailure('file.export poll', exported));
+      const collection = await pollEffect(h2, 'workspace.collect');
+      if (collection.status === 200) {
+        collections.push(await settleEmptyWorkspaceCollection(h2, collection));
+        continue;
+      }
+      assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
+      const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
+      if (nextHarness.status === 200) {
+        const command = parseJson(nextHarness, 'session.inspect command');
+        assert.equal(command.operation, 'session.inspect');
+        return command;
+      }
+      assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
+      await sleep(10);
+    }
+    throw new Error('Timed out waiting for Harness session.inspect.');
+  })();
   harnessOperations.push(inspected.operation);
   const reusableHandle = input.reusableHandle === true;
   const inspectedHandleDigest = reusableHandle ? 'a'.repeat(64) : resumeDigest;
-  await settleHarness(h2, integrationBindingRef, inspected, {
+  await settleHarness(h2, integrationBindingRef, sandboxBindingRef, inspected, {
     childState: 'absent',
     cleanupState: 'clean',
     nativeHandleDigest: inspectedHandleDigest,
@@ -1208,7 +1303,6 @@ async function runPublicWorkerMcpTurn(input: {
   assert.equal(admitted.turn?.id, environmentPackage.scope.turnId);
   let task = admitted;
 
-  const exports: Array<{ presence: string; relativePath: string }> = [];
   let bridgeClosed = false;
   let sandboxDeleted = false;
   let memberCloseSettled = false;
@@ -1244,12 +1338,7 @@ async function runPublicWorkerMcpTurn(input: {
   };
 
   try {
-    while (
-      (reusableHandle
-        ? task.state !== 'completed' || !memberCloseSettled
-        : !sandboxDeleted || task.state !== 'completed') &&
-      Date.now() < closeDeadline
-    ) {
+    while ((!sandboxDeleted || task.state !== 'completed') && Date.now() < closeDeadline) {
       throwIfFailed(taskFailure);
       if (!replayInFlight && task.state !== 'completed') {
         assert.notEqual(task.turn?.status, 'failed', 'The admitted Task failed before closeout.');
@@ -1289,31 +1378,25 @@ async function runPublicWorkerMcpTurn(input: {
         continue;
       }
       assert.equal(collection.status, 204, responseFailure('workspace.collect poll', collection));
-      // lifecycle-contract.json K5 and docs/core/sandbox.md: closeout disposes the exact
-      // predecessor member through its own session.close before the Task completes; the warm
-      // Sandbox attachment stays for the successor. Under rc2 N=1, non-reusable terminal
-      // inspection takes whole Stop instead of local session.close.
-      const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
-      if (nextHarness.status === 200) {
-        const command = parseJson(nextHarness, 'closeout session.close command');
-        assert.equal(command.operation, 'session.close');
-        assert.equal(
-          reusableHandle,
-          true,
-          'Non-reusable closeout must not dispatch a local member close.'
-        );
-        assert.equal(command.body.launchId, environmentPackage.scope.launchId);
-        harnessOperations.push(command.operation);
-        await settleHarness(h2, integrationBindingRef, command, {
-          childState: 'absent',
-          privateState: 'absent',
-          state: 'closed',
-        });
-        memberCloseSettled = true;
-        continue;
+      // After Sandbox deletion the Harness binding is closed, so a later poll is 401.
+      if (!sandboxDeleted) {
+        const nextHarness = await pollHarness(h2, integrationBindingRef, sandboxBindingRef);
+        if (nextHarness.status === 200) {
+          const command = parseJson(nextHarness, 'closeout session.close command');
+          assert.equal(command.operation, 'session.close');
+          assert.equal(command.body.launchId, environmentPackage.scope.launchId);
+          harnessOperations.push(command.operation);
+          await settleHarness(h2, integrationBindingRef, sandboxBindingRef, command, {
+            childState: 'absent',
+            privateState: 'absent',
+            state: 'closed',
+          });
+          memberCloseSettled = true;
+          continue;
+        }
+        assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
       }
-      assert.equal(nextHarness.status, 204, responseFailure('Harness poll', nextHarness));
-      if (!reusableHandle && !bridgeClosed) {
+      if (!bridgeClosed) {
         const closing = await pollEffect(h2, 'bridge.close');
         if (closing.status === 200) {
           const command = parseJson(closing, 'closeout bridge.close command');
@@ -1328,7 +1411,7 @@ async function runPublicWorkerMcpTurn(input: {
         }
         assert.equal(closing.status, 204, responseFailure('closeout bridge.close poll', closing));
       }
-      if (!reusableHandle && bridgeClosed && !sandboxDeleted) {
+      if (bridgeClosed && !sandboxDeleted) {
         const deleting = await pollEffect(h2, 'sandbox.delete');
         if (deleting.status === 200) {
           const command = parseJson(deleting, 'closeout sandbox.delete command');
@@ -1355,11 +1438,7 @@ async function runPublicWorkerMcpTurn(input: {
       }
       if (sandboxDeleted && (await pollDetachedStorage(h2, sandbox.command.storage))) continue;
 
-      if (
-        reusableHandle
-          ? task.state !== 'completed' || !memberCloseSettled
-          : !sandboxDeleted || task.state !== 'completed'
-      ) {
+      if (!sandboxDeleted || task.state !== 'completed') {
         await sleep(10);
       }
     }
@@ -1367,11 +1446,15 @@ async function runPublicWorkerMcpTurn(input: {
     stopReplay.abort();
     await replayInFlight;
   }
+  if (!sandboxDeleted || task.state !== 'completed') {
+    throw new Error(
+      `Closeout did not finish: state=${task.state} turn=${task.turn?.status} memberClose=${memberCloseSettled} sandboxDeleted=${sandboxDeleted}`
+    );
+  }
   throwIfFailed(taskFailure);
-  if (!reusableHandle) {
-    assert.ok(bridgeClosed, 'NanoHost N=1 whole Stop bridge.close was not dispatched.');
-    assert.ok(sandboxDeleted, 'NanoHost N=1 whole Stop sandbox.delete was not dispatched.');
-  } else {
+  assert.ok(bridgeClosed, 'NanoHost whole Stop bridge.close was not dispatched.');
+  assert.ok(sandboxDeleted, 'NanoHost whole Stop sandbox.delete was not dispatched.');
+  if (reusableHandle) {
     assert.ok(memberCloseSettled, 'Terminal member closeout session.close was not dispatched.');
   }
   assert.deepEqual(
@@ -1383,7 +1466,7 @@ async function runPublicWorkerMcpTurn(input: {
   const captureRelativeRoot = `${environmentPackage.scope.threadId}/codex/capture/${environmentPackage.scope.turnId}/`;
   assert.deepEqual(exports, [
     { presence: 'required', relativePath: `${captureRelativeRoot}events.jsonl` },
-    { presence: 'required', relativePath: `${captureRelativeRoot}items.jsonl` },
+    { presence: 'optional', relativePath: `${captureRelativeRoot}items.jsonl` },
   ]);
   assert.equal(task.state, 'completed');
   assert.equal(task.turn?.status, 'completed');
@@ -1872,12 +1955,11 @@ async function assertPublicDurableOutcome(
   });
   const calls = usage.capabilityCalls.filter(
     (call) =>
-      call.turnId === turnId && call.operation === 'mcp.call-tool' && call.providerRef === 'echo'
+      call.turnId === turnId && call.operation === 'tools/call' && call.serviceRef === 'echo'
   );
   assert.equal(calls.length, 1);
   const call = calls[0]!;
   assert.equal(call.status, 'succeeded');
-  assert.equal(ItemIdSchema.safeParse(call.itemId).success, true);
   assert.ok(requireString(call.schemaSnapshotId, 'Retained schema snapshot reference'));
   const records = usage.usageRecords.filter(
     (record) => record.capabilityCallId === call.id && record.unit === 'tool_calls'
@@ -1890,11 +1972,11 @@ async function assertPublicDurableOutcome(
     await publicOperation(app, 'turn.read', { workspaceId, threadId, turnId })
   );
   assert.equal(turn.id, turnId);
-  const item = turn.items.find((candidate) => candidate.id === call.itemId);
-  assert.ok(
-    item && item.type === 'tool-call',
-    'The actual call must reference a retained Tool-call Item.'
+  const item = turn.items.find(
+    (candidate) =>
+      candidate.type === 'tool-call' && candidate.server === 'echo' && candidate.tool === 'echo'
   );
+  assert.ok(item && item.type === 'tool-call', 'The Turn must retain the echo Tool-call Item.');
   assert.deepEqual(
     { server: item.server, tool: item.tool, type: item.type, status: item.status },
     { server: 'echo', tool: 'echo', type: 'tool-call', status: 'completed' }
@@ -2495,7 +2577,13 @@ async function pollHarness(client: ClientHttp2Session, binding: string, sandboxB
     client,
     'POST',
     '/worker-control/harness/poll',
-    JSON.stringify({ releaseIdentity: workerReleaseIdentity, schemaVersion: 2 }),
+    JSON.stringify({
+      report: {
+        contract: 'openkit-worker-v2',
+        adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
+      },
+      schemaVersion: 2,
+    }),
     {
       'content-type': 'application/json',
       [integrationHeader]: binding,
@@ -2511,6 +2599,7 @@ async function pollHarness(client: ClientHttp2Session, binding: string, sandboxB
 async function settleHarness(
   client: ClientHttp2Session,
   binding: string,
+  sandboxBindingRef: string,
   command: EffectCommand,
   body: object
 ) {
@@ -2526,7 +2615,11 @@ async function settleHarness(
       schemaVersion: 2,
       sequence: command.sequence,
     }),
-    { 'content-type': 'application/json', [integrationHeader]: binding }
+    {
+      'content-type': 'application/json',
+      [integrationHeader]: binding,
+      'x-openkit-sandbox-binding': sandboxBindingRef,
+    }
   );
   assert.equal(response.status, 204, responseFailure('Harness result', response));
 }

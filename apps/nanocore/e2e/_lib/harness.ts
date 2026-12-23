@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -8,24 +8,16 @@ import type { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { onTestFailed } from 'vitest';
 import { redactDiagnosticOutput } from '../../../../packages/worker-shim/src/turn.js';
-import {
-  seedDemoWorkspaceAuthority,
-  seedDemoWorkspaceDataRoot as seedSharedDemoWorkspaceDataRoot,
-} from '../../../../tests/support/demo-data.mjs';
-import { shutdownControlStoreWorkerClient } from '../../dist/storage/control-store-worker-client.js';
-import { readWorkspaceLifecycleAtRoot } from '../../dist/storage/db.js';
-import { workspaceGenerationPath } from '../../dist/storage/fs-layout.js';
 import { cookieHeader, postJson as postJsonResponse } from './http.js';
 
 /** Identifies the published SQLite file before a stopped-server fixture injects a fault. */
 export function publishedWorkspaceDatabasePath(dataRoot: string, workspaceId: string): string {
-  const selected = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
-  if (selected?.generation == null) throw new Error('Fixture has no published Workspace database.');
-  return workspaceGenerationPath(
-    join(dataRoot, 'workspaces', workspaceId),
-    workspaceId,
-    selected.generation
+  const directory = join(dataRoot, 'workspaces', workspaceId, 'db');
+  const names = readdirSync(directory).filter(
+    (name) => name.endsWith('.sqlite') && !name.endsWith('-wal') && !name.endsWith('-shm')
   );
+  if (names.length !== 1) throw new Error('Fixture has no published Workspace database.');
+  return join(directory, names[0]!);
 }
 
 export interface NanoCoreHarness {
@@ -205,18 +197,12 @@ export async function startNanoCoreHarness(
       { flag: 'wx' }
     );
   }
-  if (options.seedDemoWorkspace ?? coreMode === 'local') {
-    await seedSharedDemoWorkspaceDataRoot(dataRoot);
-    await seedDemoWorkspaceAuthority(dataRoot);
-  }
-
   if (options.useSimulator ?? true) {
     env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR = '1';
   } else {
     delete env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR;
   }
 
-  await shutdownControlStoreWorkerClient();
   const child = spawn(process.execPath, [join(nanoCoreRoot, 'dist', 'index.js')], {
     cwd: nanoCoreRoot,
     env,
@@ -262,6 +248,15 @@ export async function startNanoCoreHarness(
     },
     stop: () => stopTrackedHarnessProcess(active),
   };
+}
+
+/** The Workspace that a running local Core admits for its owner. */
+export async function listedLocalWorkspaceId(baseUrl: string): Promise<string> {
+  const listed = await postJson(`${baseUrl}/api/app/operations/workspace.list`, {});
+  const items = listed.items as Array<{ workspace?: { id?: string } }> | undefined;
+  const workspaceId = items?.[0]?.workspace?.id;
+  if (!workspaceId) throw new Error('The running Core admitted no Workspace.');
+  return workspaceId;
 }
 
 /** Completes first-admin setup through the public API using this disposable root's operator emission. */
