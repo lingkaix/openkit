@@ -2,8 +2,10 @@ import { isEntityId } from '@openkit/protocol';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import type { CoreDb } from '../storage/db.js';
 import {
+  isUnknownVaultEnd,
   type VaultBackend,
   VaultBackendError,
+  VaultChangeUnknownError,
   vaultSecretMaterialToString,
 } from '../vault/vault-backend.js';
 import { revokeVaultReference } from '../vault/vault-references.js';
@@ -190,6 +192,7 @@ export async function revokeVaultProviderCredential(
     await backend.revoke({ referenceId, owner: { ownerScope: 'server' } });
     await revokeVaultReference(input.coreDb, { referenceId });
   } catch (cause) {
+    if (isUnknownVaultEnd(cause)) throw new VaultChangeUnknownError({ cause });
     throw new VaultBackendError(
       'backend-unavailable',
       'Vault mutation failed; inspect inventory before a new request.',

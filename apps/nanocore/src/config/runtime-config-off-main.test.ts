@@ -15,6 +15,7 @@ import { createThread } from '../runtime/work-history-writes.js';
 import * as fileWorkerClient from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import { createRuntimeConfigManager } from './runtime-config.js';
 import { RuntimeConfigFileService, RuntimeConfigFileServiceError } from './runtime-config-files.js';
 
@@ -218,6 +219,25 @@ describe('Serving configuration file operations execute off Main via the shared 
       kind: 'provider',
       content: initialContent,
     });
+
+    // Nobody knows whether its key was revoked, so the file stays and the caller learns it.
+    await expect(
+      new RuntimeConfigFileService({
+        dataRoot,
+        workspaceIds: [workspaceId],
+        userId,
+        runtimeConfigManager: manager,
+        readRuntimeConfigStatus: () => manager.status(),
+        revokeProviderSecret: async () => {
+          throw new VaultChangeUnknownError({});
+        },
+      }).deleteFile({
+        id: providerId,
+        kind: 'provider',
+        expectedRevision: created.file.revision!,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(readFileSync(providerPath, 'utf8')).toBe(initialContent);
 
     const deleter = new RuntimeConfigFileService({
       dataRoot,

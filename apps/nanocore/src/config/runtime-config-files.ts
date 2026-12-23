@@ -65,7 +65,7 @@ import {
   fileWorkerReadConfigTree,
   fileWorkerSaveConfigFile,
 } from '../storage/file-worker-client.js';
-import { VaultBackendError } from '../vault/vault-backend.js';
+import { VaultBackendError, VaultChangeUnknownError } from '../vault/vault-backend.js';
 import { workspaceRepositorySource } from '../workspace/repository-source.js';
 import { parseJsoncObject } from './jsonc.js';
 import {
@@ -556,6 +556,10 @@ export class RuntimeConfigFileService {
       await this.revokeProviderSecret(prepared.secretRef);
     } catch (error) {
       if (error instanceof RuntimeConfigFileServiceError) throw error;
+      if (error instanceof VaultChangeUnknownError)
+        throw new RuntimeConfigFileServiceError(error.code, error.message, error.status, {
+          cause: error,
+        });
       throw new RuntimeConfigFileServiceError(
         error instanceof VaultBackendError && error.code === 'vault-locked'
           ? 'vault_backend_not_available'

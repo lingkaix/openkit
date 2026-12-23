@@ -66,7 +66,12 @@ import {
   recordVaultAdminAuditEvent,
   recordVaultAuditEvent,
 } from './vault-admin-audit-events.js';
-import { VaultBackendError, VaultChangeUnknownError } from './vault-backend.js';
+import {
+  isUnknownVaultEnd,
+  VaultBackendError,
+  VaultChangeUnknownError,
+  vaultAuditOutcomeOf,
+} from './vault-backend.js';
 import {
   createVaultGrantRequestImplementations,
   type GovernReviewedGrantIssue,
@@ -115,10 +120,6 @@ const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
 /** Nobody has proved yet that every Worker that got a withdrawn credential is stopped. */
 const UNPROVED = 'credential_containment_unresolved';
 const SAME_REQUEST = 'Send the same request again';
-/** Nobody knows whether the change of a secret, or of its record, was made. */
-const isUnknownEnd = (error: unknown) =>
-  error instanceof VaultChangeUnknownError ||
-  (error instanceof ControlStoreWorkerError && error.commit === 'unknown');
 const isUnproved = (error: unknown): error is OperationError =>
   error instanceof OperationError && error.code === UNPROVED;
 
@@ -655,7 +656,7 @@ export function createVaultOperationImplementations(dependencies: {
         | 'vault.bootstrap_codex_auth_json'
         | 'vault.set_provider_api_key'
         | 'vault.rebind_workspace_reference';
-      readonly outcome: 'succeeded' | 'failed' | 'denied';
+      readonly outcome: 'succeeded' | 'failed' | 'denied' | 'unknown';
       readonly summary: string;
       readonly errorCode?: string;
     }
@@ -855,7 +856,7 @@ export function createVaultOperationImplementations(dependencies: {
           userDb,
           actor: context.actorRef,
           action: operation,
-          outcome: 'failed',
+          outcome: vaultAuditOutcomeOf(cause),
           resource,
           ...auditGrant,
           summary: withdrawal
@@ -863,6 +864,8 @@ export function createVaultOperationImplementations(dependencies: {
             : 'Personal Login metadata operation did not complete.',
         });
       } catch (auditFailure) {
+        if (isUnknownVaultEnd(cause))
+          throw new VaultChangeUnknownError({ cause: new AggregateError([cause, auditFailure]) });
         if (isUnproved(cause))
           throw new OperationError(cause.code, cause.message, cause.status, {
             cause: new AggregateError([cause, auditFailure]),
@@ -877,6 +880,7 @@ export function createVaultOperationImplementations(dependencies: {
         );
       }
       if (cause instanceof OperationError) throw cause;
+      if (isUnknownVaultEnd(cause)) throw new VaultChangeUnknownError({ cause });
       throw new OperationError(
         withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete',
         withdrawal
@@ -1267,17 +1271,19 @@ export function createVaultOperationImplementations(dependencies: {
 
     const backend = vaultUnlockState.backend();
     /** Record only fixed action and outcome text, never request or exception content. */
-    const audit = async (outcome: 'succeeded' | 'failed') =>
+    const audit = async (outcome: 'succeeded' | 'failed' | 'unknown') =>
       await recordVaultAdminAuditEvent({
         coreDb,
         actor: publicOperationActor(c),
         action: `vault.workspace_${action}`,
         backendKind: backend.kind,
         outcome,
-        summary:
-          outcome === 'succeeded'
-            ? 'Workspace Vault mutation succeeded.'
-            : 'Workspace Vault mutation failed.',
+        errorCode: outcome === 'unknown' ? 'recovery_required' : null,
+        summary: {
+          succeeded: 'Workspace Vault mutation succeeded.',
+          failed: 'Workspace Vault mutation failed.',
+          unknown: 'Nobody knows whether this Workspace Vault mutation was made.',
+        }[outcome],
       });
     // This pre-existing private boundary compensates partial backend effects and publishes fixed text rather than backend material.
     let storedReferenceId: string | null = null;
@@ -1370,7 +1376,7 @@ export function createVaultOperationImplementations(dependencies: {
             try {
               await backend.revoke({ referenceId, owner });
             } catch (error) {
-              await audit('failed');
+              await audit(vaultAuditOutcomeOf(error));
               throw error;
             }
             await audit('succeeded');
@@ -1449,7 +1455,7 @@ export function createVaultOperationImplementations(dependencies: {
           409,
           error
         );
-      const unknown = isUnknownEnd(error);
+      const unknown = isUnknownVaultEnd(error);
       if (error instanceof OperationError && !unknown) throw error;
       if (storedReferenceId && !unknown) {
         try {
@@ -1459,11 +1465,12 @@ export function createVaultOperationImplementations(dependencies: {
         }
       }
       try {
-        await audit('failed');
+        await audit(vaultAuditOutcomeOf(error));
       } catch (auditError) {
         if (!unknown) throw auditError;
         // An unacknowledged original stage stays unknown even if later failure evidence also refuses.
       }
+      if (unknown) throw new VaultChangeUnknownError({ cause: error });
       return vaultFailure(
         'Vault mutation failed; inspect inventory before a new request.',
         'vault_mutation_failed',
@@ -1731,7 +1738,7 @@ export function createVaultOperationImplementations(dependencies: {
 
         return response;
       } catch (error) {
-        const unknown = isUnknownEnd(error);
+        const unknown = isUnknownVaultEnd(error);
         if (error instanceof OperationError && !unknown) throw error;
         let recoveryRequired = unknown;
 
@@ -1751,8 +1758,10 @@ export function createVaultOperationImplementations(dependencies: {
             errorCode: recoveryRequired
               ? 'provider_api_key_recovery_required'
               : 'provider_api_key_persistence_failed',
-            outcome: 'failed',
-            summary: 'Provider API-key configuration failed.',
+            outcome: vaultAuditOutcomeOf(error),
+            summary: unknown
+              ? 'Nobody knows whether this Provider API-key configuration was made.'
+              : 'Provider API-key configuration failed.',
           });
         } catch (auditError) {
           if (!unknown) throw auditError;
@@ -2001,6 +2010,19 @@ export function createVaultOperationImplementations(dependencies: {
           workspaceId: rebound.workspaceId,
         } as OperationOutput<'vault.reference-rebind'>;
       } catch (error) {
+        if (isUnknownVaultEnd(error)) {
+          const unknown = new VaultChangeUnknownError({ cause: error });
+          await recordVaultAdminAudit(c, {
+            action: 'vault.rebind_workspace_reference',
+            errorCode: unknown.code,
+            outcome: 'unknown',
+            summary: 'Nobody knows whether this Workspace vault reference rebind was made.',
+          }).catch((auditError) => {
+            // The end of the change stays unknown, also when its record cannot be written.
+            logRedactedErrorCause('vault.unknown_change_unrecorded', auditError);
+          });
+          throw unknown;
+        }
         if (error instanceof OperationError) throw error;
         await recordVaultAdminAudit(c, {
           action: 'vault.rebind_workspace_reference',

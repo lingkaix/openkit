@@ -14,6 +14,7 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
+import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
 import { createGate, getGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn } from '../runtime/work-history-writes.js';
@@ -24,6 +25,7 @@ import {
   shutdownCoreStorageClient,
 } from '../storage/core-write-entry.js';
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from '../storage/db.js';
+import { FileWorkerError, fileWorkerVault } from '../storage/file-worker-client.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -54,11 +56,28 @@ import {
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
 
+vi.mock('../storage/file-worker-client.js', { spy: true });
+
+/** The file worker makes the next change of this kind, and its answer is lost. */
+async function loseAnswerOf(kind: 'store' | 'rotate' | 'revoke'): Promise<void> {
+  const { fileWorkerVault: ask } = await vi.importActual<
+    typeof import('../storage/file-worker-client.js')
+  >('../storage/file-worker-client.js');
+  let isLost = false;
+  vi.mocked(fileWorkerVault).mockImplementation(async (step, secrets) => {
+    const answer = await ask(step, secrets);
+    if (step.kind !== kind || isLost) return answer;
+    isLost = true;
+    throw new FileWorkerError('recovery_required', 'The answer is lost.');
+  });
+}
+
 const openDbs: Array<{ close(): void }> = [];
 const tempRoots: string[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.mocked(fileWorkerVault).mockReset();
   for (const db of openDbs.splice(0)) {
     try {
       db.close();
@@ -516,6 +535,96 @@ describe('Vault Tier 1 storage contracts', () => {
       .prepare('SELECT revoked_at FROM openkit_access_tokens WHERE token_id = ?')
       .get(tokenId) as { revoked_at: string | null };
     expect(tokenRow.revoked_at).not.toBeNull();
+  });
+
+  // The anchor is the recovery-required error in docs/core/protocol.md: an outcome without proof.
+  it.each([
+    ['secret-create', 'store', 'vault.workspace_create'],
+    ['secret-rotate', 'rotate', 'vault.workspace_rotate'],
+    ['secret-revoke', 'revoke', 'vault.workspace_revoke'],
+    ['provider-key', 'store', 'vault.set_provider_api_key'],
+  ] as const)(
+    'says that nobody knows whether a %s was made when its answer is lost, and undoes nothing',
+    async (operation, step, action) => {
+      const { dataRoot, workspaceId, localActor, context, unlockState } = await setupVaultFixture();
+      const vaultOps = createVaultOperationImplementations({
+        coreDb: { dataRoot },
+        dataRoot,
+        vaultUnlockState: unlockState,
+        stopWorkersOf: async () => {},
+      });
+      await withWorkerWorkspaceMembership(
+        { dataRoot },
+        { mode: 'all', actor: localActor },
+        async () => {
+          const secret = { workspaceId, secretKind: 'api-key', material: 'FAKE-first' } as const;
+          const { referenceId } = await vaultOps['vault.secret-create'](secret, context);
+          const asked = { workspaceId, referenceId };
+          const before = unlockState.backend().knownReferences().length;
+          await loseAnswerOf(step);
+          const change = {
+            'secret-create': () => vaultOps['vault.secret-create'](secret, context),
+            'secret-rotate': () =>
+              vaultOps['vault.secret-rotate']({ ...asked, material: 'FAKE-second' }, context),
+            'secret-revoke': () => vaultOps['vault.secret-revoke'](asked, context),
+            'provider-key': () =>
+              vaultOps['vault.provider-api-key-set'](
+                { providerId: 'openai', apiKey: 'FAKE-key' },
+                context
+              ),
+          }[operation];
+          const failure = await change().catch((error: unknown) => error);
+          expect(failure).toMatchObject({
+            code:
+              operation === 'provider-key'
+                ? 'provider_api_key_recovery_required'
+                : 'recovery_required',
+            status: 409,
+          });
+          expect(String(failure)).not.toContain('FAKE-');
+
+          const audits = (await listServerAuditEvents(dataRoot, CORE_CALLER)).filter(
+            (event) => event.action === action
+          );
+          expect(audits.map(({ outcome }) => outcome).filter((one) => one !== 'succeeded')).toEqual(
+            ['unknown']
+          );
+          const stored = await unlockState.backend().listReferences();
+          expect(stored).toHaveLength(before + (step === 'store' ? 1 : 0));
+          expect(stored.filter(({ revoked }) => revoked)).toHaveLength(step === 'revoke' ? 1 : 0);
+          expect(stored.find((entry) => entry.referenceId === referenceId)?.currentVersion).toBe(
+            step === 'rotate' ? 2 : 1
+          );
+        }
+      );
+    }
+  );
+
+  it('says that nobody knows whether the key of a removed provider was revoked', async () => {
+    const { dataRoot, localActor, context, unlockState } = await setupVaultFixture();
+    const vaultOps = createVaultOperationImplementations({
+      coreDb: { dataRoot },
+      dataRoot,
+      vaultUnlockState: unlockState,
+    });
+    await withWorkerWorkspaceMembership(
+      { dataRoot },
+      { mode: 'all', actor: localActor },
+      async () => {
+        await vaultOps['vault.provider-api-key-set'](
+          { providerId: 'openai', apiKey: 'FAKE-key' },
+          context
+        );
+        const [key] = await unlockState.backend().listReferences();
+        await loseAnswerOf('revoke');
+        await expect(
+          revokeVaultProviderCredential(
+            { coreDb: { dataRoot }, vaultBackend: () => unlockState.backend() },
+            `vault://${key?.referenceId}`
+          )
+        ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      }
+    );
   });
 
   it('serves Vault and Server MCP operations with zero Main SQLite prepares and zero secret leakage', async () => {

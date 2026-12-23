@@ -24,7 +24,7 @@ export interface RecordVaultAdminAuditEventInput {
   /** Stable admin action name. */
   readonly action: (typeof VAULT_ADMIN_ACTIONS)[number];
   /** Event outcome. */
-  readonly outcome: 'succeeded' | 'failed' | 'denied';
+  readonly outcome: 'succeeded' | 'failed' | 'denied' | 'unknown';
   /** Event severity. */
   readonly severity?: 'info' | 'warning' | 'error';
   /** Redacted event summary. */

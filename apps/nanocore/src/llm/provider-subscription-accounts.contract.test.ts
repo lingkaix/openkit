@@ -4,13 +4,21 @@ import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listServerAuditEvents } from '../audit-events.js';
 import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import {
+  FileWorkerError,
+  fileWorkerVault,
+  shutdownFileWorker,
+} from '../storage/file-worker-client.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+
+vi.mock('../storage/file-worker-client.js', { spy: true });
 
 const CHECK_MS = 5 * 60_000;
 const PROVIDER = 'openai-codex';
@@ -131,6 +139,7 @@ describe('the use of limit resets that expire soon', () => {
   afterEach(async () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.mocked(fileWorkerVault).mockReset();
     await shutdownFileWorker();
     await fixture.close();
   });
@@ -192,6 +201,33 @@ describe('the use of limit resets that expire soon', () => {
     } finally {
       restore();
     }
+  });
+
+  // The recovery-required error of docs/core/protocol.md: an outcome without proof.
+  it('says that nobody knows whether a refreshed credential is stored when the answer is lost', async () => {
+    const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
+    const { credentials } = await gateway.providerSubscriptionAccountManager.getPairHandle(pair);
+    const { fileWorkerVault: ask } = await vi.importActual<
+      typeof import('../storage/file-worker-client.js')
+    >('../storage/file-worker-client.js');
+    vi.mocked(fileWorkerVault).mockImplementation(async (step, secrets) => {
+      const answer = await ask(step, secrets);
+      if (step.kind !== 'rotate') return answer;
+      throw new FileWorkerError('recovery_required', 'The answer is lost.');
+    });
+    await expect(
+      credentials.modify(PROVIDER, async () => ({
+        type: 'oauth',
+        access: 'FAKE-refreshed',
+        refresh: 'FAKE-refresh',
+        expires: Date.now() + 60 * 60_000,
+        accountId: 'b-first',
+      }))
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    const rotations = (await listServerAuditEvents(fixture.dataRoot, CORE_CALLER)).filter(
+      ({ action }) => action === 'provider_subscription.credential.rotate'
+    );
+    expect(rotations).toMatchObject([{ outcome: 'unknown', errorCode: 'recovery_required' }]);
   });
 });
 

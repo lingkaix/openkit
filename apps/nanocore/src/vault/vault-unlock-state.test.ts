@@ -7,10 +7,16 @@ import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import {
+  FileWorkerError,
+  fileWorkerVault,
+  shutdownFileWorker,
+} from '../storage/file-worker-client.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { type VaultBackend, vaultSecretMaterialToString } from './vault-backend.js';
 import { createVaultUnlockState, vaultStoreDir } from './vault-unlock-state.js';
+
+vi.mock('../storage/file-worker-client.js', { spy: true });
 
 const KEY = Buffer.alloc(32, 9);
 const SECRET = 'ghp_FAKE_a572';
@@ -34,7 +40,16 @@ describe('an unlocked Vault', () => {
     vaultSecretMaterialToString(
       await vault.resolve({ referenceId, ...(version === undefined ? {} : { version }) })
     );
-  const filesOfSecret = () => readdirSync(join(vaultStoreDir(dataRoot), 'entries', referenceId));
+  const secretDir = () => join(vaultStoreDir(dataRoot), 'entries', referenceId);
+  const filesOfSecret = () => readdirSync(secretDir());
+  /** What a cut store left: all of the secret, nothing, or a secret that stays closed. */
+  const expectWholeOrClosed = async (vault: VaultBackend) => {
+    if ((await vault.listReferences()).length > 0) expect(await read(vault)).toBe(SECRET);
+    else
+      await expect(read(vault)).rejects.toMatchObject({
+        code: existsSync(secretDir()) ? 'backend-unavailable' : 'reference-not-found',
+      });
+  };
 
   beforeEach(() => {
     dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-unlock-'));
@@ -45,6 +60,7 @@ describe('an unlocked Vault', () => {
     state.lock();
     await shutdownAllCoreStorageClients();
     rmSync(dataRoot, { recursive: true, force: true });
+    vi.mocked(fileWorkerVault).mockReset();
   });
 
   it('gives and takes secrets until it is locked, also to a caller that kept it', async () => {
@@ -53,6 +69,7 @@ describe('an unlocked Vault', () => {
     expect(vault.health()).toMatchObject({ state: 'available' });
     await vault.store({ referenceId, material: SECRET, metadata });
     expect(await read(state.backend())).toBe(SECRET);
+    await vault.assertResolutionCurrent({ referenceId, version: 1 });
 
     // An answer that arrives after the lock is not given.
     const late = vault.resolve({ referenceId });
@@ -63,6 +80,8 @@ describe('an unlocked Vault', () => {
       const refusals = [
         locked.resolve({ referenceId }),
         locked.store({ referenceId: testEntityId('vault', 'late'), material: SECRET, metadata }),
+        locked.assertResolutionCurrent({ referenceId }),
+        locked.assertResolutionCurrent({ referenceId, version: 1 }),
       ];
       for (const refusal of refusals)
         await expect(refusal).rejects.toMatchObject({ code: 'vault-locked' });
@@ -84,6 +103,14 @@ describe('an unlocked Vault', () => {
     );
     expect(state.backend()).toBe(vault);
     expect(await read(vault)).toBe(SECRET);
+  });
+
+  it('stays locked when its first key has a wrong length', async () => {
+    await expect(state.unlock({ masterKey: KEY.subarray(16) })).rejects.toThrow(
+      'Vault unlock key must contain exactly 32 bytes.'
+    );
+    expect(state.backend().health()).toMatchObject({ state: 'locked' });
+    await expect(read(state.backend())).rejects.toMatchObject({ code: 'vault-locked' });
   });
 
   it('stays locked when a lock arrives while it is unlocked', async () => {
@@ -138,13 +165,49 @@ describe('an unlocked Vault', () => {
     ]);
     const stored = await vault.listReferences();
     expect(vault.knownReferences()).toEqual(stored);
-    // The secret is there as a whole or not at all, also for the next start.
-    const [entry] = stored;
-    if (entry) expect(await read(vault)).toBe(SECRET);
-    else await expect(read(vault)).rejects.toMatchObject({ code: 'reference-not-found' });
+    await expectWholeOrClosed(vault);
     state.lock();
-    expect(await (await newState().unlock({ masterKey: KEY })).listReferences()).toEqual(stored);
+    const next = await newState().unlock({ masterKey: KEY });
+    expect(await next.listReferences()).toEqual(stored);
+    await expectWholeOrClosed(next);
   });
+
+  it.each([
+    ['absent', [], 'reference-not-found'],
+    // Its state can be what was lost, so nobody uses it and nobody writes over it.
+    ['unfinished', ['1.enc'], 'backend-unavailable'],
+    ['stored', ['1.enc', 'state.json'], null],
+  ] as const)(
+    'shows a secret whose store was cut and that is %s as what it is, also after a start',
+    async (_name, left, refusal) => {
+      const vault = await state.unlock({ masterKey: KEY });
+      const { fileWorkerVault: ask } = await vi.importActual<
+        typeof import('../storage/file-worker-client.js')
+      >('../storage/file-worker-client.js');
+      vi.mocked(fileWorkerVault).mockImplementationOnce(async (step, secrets) => {
+        await ask(step, secrets);
+        if (left.length === 0) rmSync(secretDir(), { recursive: true });
+        else
+          for (const file of filesOfSecret())
+            if (!(left as readonly string[]).includes(file)) rmSync(join(secretDir(), file));
+        throw new FileWorkerError('recovery_required', 'The answer is lost.');
+      });
+      await expect(vault.store({ referenceId, material: SECRET, metadata })).rejects.toMatchObject({
+        code: 'recovery_required',
+      });
+
+      state.lock();
+      for (const running of [
+        await state.unlock({ masterKey: KEY }),
+        await newState().unlock({ masterKey: KEY }),
+      ]) {
+        expect(await running.listReferences()).toHaveLength(refusal ? 0 : 1);
+        if (refusal) await expect(read(running)).rejects.toMatchObject({ code: refusal });
+        else expect(await read(running)).toBe(SECRET);
+        expect(existsSync(secretDir()) ? filesOfSecret().sort() : []).toEqual(left);
+      }
+    }
+  );
 
   it('finishes a change that runs when Core stops', async () => {
     const vault = await state.unlock({ masterKey: KEY });

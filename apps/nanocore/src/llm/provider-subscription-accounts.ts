@@ -25,9 +25,9 @@ import { FileWorkerError } from '../storage/file-worker-client.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import {
+  isUnknownVaultEnd,
   type VaultBackend,
   VaultBackendError,
-  VaultChangeUnknownError,
   type VaultReferenceInventoryEntry,
 } from '../vault/vault-backend.js';
 import {
@@ -2415,10 +2415,18 @@ export class ProviderSubscriptionAccountManager {
         );
       } catch (error) {
         const normalized = normalizeAccountError(error);
+        const isUnknown = normalized.code === 'recovery_required';
         try {
-          await this.recordLifecycleAudit(action, pair, 'failed', normalized.code, audit);
+          await this.recordLifecycleAudit(
+            action,
+            pair,
+            isUnknown ? 'unknown' : 'failed',
+            normalized.code,
+            audit
+          );
         } catch {
-          throw persistenceError();
+          // The end of the change stays unknown, also when its record cannot be written.
+          if (!isUnknown) throw persistenceError();
         }
         throw normalized;
       }
@@ -2444,7 +2452,7 @@ export class ProviderSubscriptionAccountManager {
   private async recordLifecycleAudit(
     action: LifecycleAuditAction,
     pair: ProviderSubscriptionAccountPair,
-    outcome: 'succeeded' | 'failed',
+    outcome: 'succeeded' | 'failed' | 'unknown',
     errorCode: ProviderSubscriptionAccountErrorCode | ProviderSubscriptionRefreshErrorClass | null,
     audit?: ProviderSubscriptionAuditContext
   ): Promise<void> {
@@ -2465,7 +2473,10 @@ export class ProviderSubscriptionAccountManager {
       outcome,
       resource: `provider-subscription:${pair.subscriptionProviderId}:${pair.accountSlotId}`,
       severity: outcome === 'succeeded' ? 'info' : 'error',
-      summary: LIFECYCLE_SUMMARIES[action][outcome],
+      summary:
+        outcome === 'unknown'
+          ? 'Nobody knows whether this change of the Provider subscription was made.'
+          : LIFECYCLE_SUMMARIES[action][outcome],
     });
   }
 
@@ -3041,7 +3052,7 @@ function normalizeAccountError(error: unknown): ProviderSubscriptionAccountError
   }
   // The answer to a change of a secret or a record was lost.
   if (
-    error instanceof VaultChangeUnknownError ||
+    isUnknownVaultEnd(error) ||
     (error instanceof FileWorkerError && error.code === 'recovery_required')
   ) {
     return new ProviderSubscriptionAccountError(
