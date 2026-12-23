@@ -33,6 +33,7 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   assertCanonicalDirectory,
   createPrivateMetadataDirectory,
@@ -469,9 +470,11 @@ function readBackupDownloadChunkSync(input: {
   } catch (error) {
     closeBackupDownloadStreamSync(input.streamId);
     if (error instanceof WorkerTaskError) throw error;
+    logRedactedErrorCause('workspace_backup_stream_failed', error);
     throw new WorkerTaskError(
       'recovery_required',
-      error instanceof Error ? error.message : `Workspace backup stream failed: ${member.path}`
+      error instanceof Error ? error.message : `Workspace backup stream failed: ${member.path}`,
+      { cause: error }
     );
   }
 }
@@ -628,7 +631,9 @@ function createFile(path: string, content: Uint8Array): void {
     writeCanonicalFileAtomic(path, content, content.byteLength, undefined, undefined, 'create');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    throw new WorkerTaskError('conflict', 'A file with this name is stored already.');
+    throw new WorkerTaskError('conflict', 'A file with this name is stored already.', {
+      cause: error,
+    });
   }
 }
 
@@ -686,8 +691,11 @@ async function writeDerivedText(
       },
     });
   } catch (error) {
-    if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? ''))
-      throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.');
+    if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
+      throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.', {
+        cause: error,
+      });
+    }
     throw error;
   }
 }
@@ -699,9 +707,12 @@ async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Pro
   } catch (error) {
     const err = error as NodeJS.ErrnoException;
     if (err.code === 'ENOENT') {
-      throw new WorkerTaskError('not_found', 'File not found.');
+      throw new WorkerTaskError('not_found', 'File not found.', { cause: error });
     }
-    throw new WorkerTaskError('recovery_required', 'File could not be opened safely.');
+    logRedactedErrorCause('file_open_failed', error);
+    throw new WorkerTaskError('recovery_required', 'File could not be opened safely.', {
+      cause: error,
+    });
   }
   try {
     const stats = await handle.stat();
@@ -734,8 +745,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       try {
         const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
         return { exists: true, text };
-      } catch {
-        throw new WorkerTaskError('recovery_required', 'File is not valid UTF-8.');
+      } catch (error) {
+        throw new WorkerTaskError('recovery_required', 'File is not valid UTF-8.', {
+          cause: error,
+        });
       }
     }
 
@@ -760,8 +773,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           realpath(contentRoot),
           realpath(parentDir),
         ]);
-      } catch {
-        throw new WorkerTaskError('recovery_required', 'Content directory cannot be verified.');
+      } catch (error) {
+        logRedactedErrorCause('content_directory_unverified', error);
+        throw new WorkerTaskError('recovery_required', 'Content directory cannot be verified.', {
+          cause: error,
+        });
       }
       if (resolvedRoot !== contentRoot || resolvedParent !== parentDir) {
         throw new WorkerTaskError('recovery_required', 'Content directory symlink mismatch.');
@@ -1118,8 +1134,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
             (val) => UserConfigSchema.parse(val)
           );
           return parsed.defaultKnowledgeBaseId ?? null;
-        } catch {
-          throw new WorkerTaskError('recovery_required', 'User config is unreadable.');
+        } catch (error) {
+          logRedactedErrorCause('user_config_unreadable', error);
+          throw new WorkerTaskError('recovery_required', 'User config is unreadable.', {
+            cause: error,
+          });
         }
       };
       const existing = readExisting();
@@ -1158,10 +1177,12 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           scope: { kind: 'workspace', workspaceId: request.workspaceId },
         });
         return { mounts };
-      } catch {
+      } catch (error) {
+        logRedactedErrorCause('workspace_knowledge_mounts_unreadable', error);
         throw new WorkerTaskError(
           'recovery_required',
-          'Workspace Knowledge mounts are unreadable.'
+          'Workspace Knowledge mounts are unreadable.',
+          { cause: error }
         );
       }
     }
@@ -1179,8 +1200,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       for (const dirPath of request.paths) {
         try {
           assertCanonicalDirectory(dirPath);
-        } catch {
-          throw new WorkerTaskError('recovery_required', 'Directory failed canonical check.');
+        } catch (error) {
+          logRedactedErrorCause('directory_canonical_check_failed', error);
+          throw new WorkerTaskError('recovery_required', 'Directory failed canonical check.', {
+            cause: error,
+          });
         }
       }
       return { ok: true };
@@ -1214,8 +1238,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
             byteLength: measured.byteLength,
             contentDigest: measured.contentDigest,
           });
-        } catch {
-          throw new WorkerTaskError('recovery_required', 'File could not be measured safely.');
+        } catch (error) {
+          logRedactedErrorCause('file_measurement_failed', error);
+          throw new WorkerTaskError('recovery_required', 'File could not be measured safely.', {
+            cause: error,
+          });
         }
       }
       return { measurements };
@@ -1293,8 +1320,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           child.stdin?.end(request.input === undefined ? undefined : Buffer.from(request.input));
         });
         return { bytes: new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength) };
-      } catch {
-        throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.');
+      } catch (error) {
+        logRedactedErrorCause('notebook_git_plumbing_failed', error);
+        throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.', {
+          cause: error,
+        });
       }
     }
 
@@ -1302,8 +1332,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       for (const dirPath of request.canonicalDirs) {
         try {
           assertCanonicalDirectory(dirPath);
-        } catch {
-          throw new WorkerTaskError('recovery_required', 'Directory failed canonical check.');
+        } catch (error) {
+          logRedactedErrorCause('directory_canonical_check_failed', error);
+          throw new WorkerTaskError('recovery_required', 'Directory failed canonical check.', {
+            cause: error,
+          });
         }
       }
       const metadataDirectory = `${request.directory}-metadata`;
@@ -1335,9 +1368,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         return { manifest };
       } catch (error) {
         if (error instanceof WorkerTaskError) throw error;
+        logRedactedErrorCause('knowledge_package_capture_failed', error);
         throw new WorkerTaskError(
           'recovery_required',
-          error instanceof Error ? error.message : 'Knowledge package capture failed.'
+          error instanceof Error ? error.message : 'Knowledge package capture failed.',
+          { cause: error }
         );
       } finally {
         await removePrivateTree(metadataDirectory).catch(() => undefined);
@@ -1358,14 +1393,17 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           typeof err.path === 'string' &&
           resolve(err.path) === resolve(join(request.directory, 'manifest.json'));
         if (!missingManifest && isWorkerLocalStorageFailure(error)) {
+          logRedactedErrorCause('knowledge_package_verification_io_failed', error);
           throw new WorkerTaskError(
             'io_error',
-            error instanceof Error ? error.message : 'Knowledge package verification I/O failed.'
+            error instanceof Error ? error.message : 'Knowledge package verification I/O failed.',
+            { cause: error }
           );
         }
         throw new WorkerTaskError(
           'invalid_request',
-          error instanceof Error ? error.message : 'Invalid Knowledge package format.'
+          error instanceof Error ? error.message : 'Invalid Knowledge package format.',
+          { cause: error }
         );
       }
     }

@@ -327,7 +327,12 @@ export function createTeamToolServers(
         })) as Snapshot | null;
       } catch (error) {
         if (error instanceof OperationError && error.code === 'mcp_schema_snapshot_conflict')
-          throw drifted(error);
+          throw new OperationError(
+            'mcp-schema-drift',
+            'The Tools of this server are not the ones that its administrator fixed.',
+            409,
+            { cause: error }
+          );
         throw error;
       }
     }

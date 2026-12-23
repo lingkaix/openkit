@@ -169,7 +169,7 @@ async function readSnapshotFile(
     record = readRetainedV1(JSON.parse(raw), (value) => validateSnapshotRecord(workspaceId, value));
   } catch (cause) {
     if (cause instanceof SyntaxError || cause instanceof z.ZodError || cause instanceof TypeError) {
-      throw new AgentEnvironmentSnapshotReadError(cause);
+      throw new AgentEnvironmentSnapshotReadError({ cause });
     }
     throw cause;
   }
@@ -252,7 +252,7 @@ export async function recordAgentEnvironmentPackageSnapshotInWorker(
       createdAt: input.createdAt,
     });
   } catch (cause) {
-    throw new AgentEnvironmentSnapshotPreparationError(cause);
+    throw new AgentEnvironmentSnapshotPreparationError({ cause });
   }
   const root = launchesRootAtDatabasePath(scope.databasePath);
   const path = join(root, record.launchId, 'aep-snapshots', `${record.snapshotId}.json`);

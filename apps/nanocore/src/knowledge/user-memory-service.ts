@@ -195,8 +195,8 @@ const MemoryForgetIntentSchema = z.object({
 type MemoryForgetIntent = z.infer<typeof MemoryForgetIntentSchema>;
 
 class MemoryPageUnavailableError extends Error {
-  constructor() {
-    super('Memory page unavailable.');
+  constructor(options?: ErrorOptions) {
+    super('Memory page unavailable.', options);
     this.name = 'MemoryPageUnavailableError';
   }
 }
@@ -2117,7 +2117,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
       admitUserPageSources(selected.files, pointers);
     } catch (error) {
       if (error instanceof NotebookError && error.code === 'invalid_request') {
-        throw new MemoryPageUnavailableError();
+        throw new MemoryPageUnavailableError({ cause: error });
       }
       throw error;
     }

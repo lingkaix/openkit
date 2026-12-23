@@ -43,8 +43,8 @@ export interface CheckedCall {
 
 /** A call failed after its effect can have happened. */
 export class UnknownToolOutcomeError extends Error {
-  constructor(cause: unknown) {
-    super('It is not known whether this call took effect.', { cause });
+  constructor(options?: ErrorOptions) {
+    super('It is not known whether this call took effect.', options);
   }
 }
 

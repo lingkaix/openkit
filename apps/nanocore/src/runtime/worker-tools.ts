@@ -747,6 +747,17 @@ export function createWorkerTools(
   };
 }
 
+/**
+ * A wire error whose data crosses to the caller unchanged while the failure that
+ * caused it stays on this side of the MCP boundary in the usual cause chain.
+ */
+class WorkerToolProtocolError extends ProtocolError {
+  constructor(code: number, message: string, data?: unknown, options?: ErrorOptions) {
+    super(code, message, data);
+    if (options?.cause !== undefined) this.cause = options.cause;
+  }
+}
+
 /** Speaks MCP for one set of Tools. */
 function mcpServer(
   name: string,
@@ -762,7 +773,14 @@ function mcpServer(
       return { tools: await list() };
     } catch (error) {
       const { code, result } = endFor(error);
-      throw new ProtocolError(ProtocolErrorCode.InternalError, String(result.message), { code });
+      throw new WorkerToolProtocolError(
+        ProtocolErrorCode.InternalError,
+        String(result.message),
+        {
+          code,
+        },
+        { cause: error }
+      );
     }
   });
   server.setRequestHandler('tools/call', ({ params }, { mcpReq }) =>

@@ -1,15 +1,15 @@
 /** Local write-intent failure whose decoder cause stays private at publication. */
 export class AgentEnvironmentSnapshotPreparationError extends Error {
-  /** @param cause Private construction or validation failure. */
-  constructor(cause: unknown) {
-    super('The agent environment snapshot could not be prepared.', { cause });
+  /** @param options Private construction or validation failure as the cause. */
+  constructor(options?: ErrorOptions) {
+    super('The agent environment snapshot could not be prepared.', options);
   }
 }
 
 /** Established retained-file decoding failure, separate from snapshot preparation. */
 export class AgentEnvironmentSnapshotReadError extends Error {
-  /** @param cause Private retained-file decoder failure. */
-  constructor(cause: unknown) {
-    super('The retained record could not be read.', { cause });
+  /** @param options Private retained-file decoder failure as the cause. */
+  constructor(options?: ErrorOptions) {
+    super('The retained record could not be read.', options);
   }
 }

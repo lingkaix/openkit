@@ -859,7 +859,10 @@ export function createVaultOperationImplementations(dependencies: {
             : 'Personal Login metadata operation did not complete.',
         });
       } catch (auditFailure) {
-        if (isUnproved(cause)) throw cause;
+        if (isUnproved(cause))
+          throw new OperationError(cause.code, cause.message, cause.status, {
+            cause: new AggregateError([cause, auditFailure]),
+          });
         throw new OperationError(
           withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete',
           withdrawal

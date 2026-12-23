@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+
+import { createAppOpenApiDocument } from '../openapi.js';
 
 /** One operation of the published App API document. */
 export interface PublishedOperation {
@@ -13,9 +14,9 @@ export interface PublishedOperation {
 
 type Schema = Readonly<Record<string, unknown>>;
 
-const document = JSON.parse(
-  readFileSync(new URL('../../openapi/app-api.openapi.json', import.meta.url), 'utf8')
-) as {
+// The in-source projection derives from the shared operation definitions at load time; the
+// generated artifact it writes is a snapshot and is never a test input.
+const document = createAppOpenApiDocument() as unknown as {
   readonly paths: Readonly<
     Record<
       string,

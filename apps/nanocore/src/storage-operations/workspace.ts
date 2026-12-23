@@ -26,6 +26,7 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   RetireQuarantinedWorkspaceRequestSchema,
   WorkspaceBackupIdSchema,
@@ -491,8 +492,13 @@ function liveHostingCount(
     return withReadOnlyTxInWorker(nanohostTarget(dataRoot).dbPath, (host) =>
       countUnfinishedHostingInTx(host, workspaceId, generation)
     );
-  } catch {
-    throw refusal('recovery_required', 'workspace-archive-host-read', 'execute');
+  } catch (error) {
+    logRedactedErrorCause('workspace-archive-host-read', error);
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner: 'Workspace', check: 'workspace-archive-host-read', stage: 'execute' },
+      { cause: error }
+    );
   }
 }
 
@@ -2360,8 +2366,13 @@ function archiveStep<const Op extends string>(
           liveWork = withReadOnlyTxInWorker(genPath, (tx) =>
             countUnfinishedWorkInTx(tx, commit.workspaceId)
           );
-        } catch {
-          throw refusal('recovery_required', 'workspace-archive-w5-work-read', 'execute');
+        } catch (error) {
+          logRedactedErrorCause('workspace-archive-w5-work-read', error);
+          throw new StorageOperationRefusalError(
+            'recovery_required',
+            { owner: 'Workspace', check: 'workspace-archive-w5-work-read', stage: 'execute' },
+            { cause: error }
+          );
         }
         const liveHosting = liveHostingCount(
           ctx.tx,
@@ -2842,8 +2853,13 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       let holdIds: readonly string[];
       try {
         holdIds = readWorkspaceLegalHoldIdsInGenerationReadOnly(genPath, del.workspaceId);
-      } catch {
-        throw refusal('recovery_required', 'workspace-delete-hold-read', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-delete-hold-read', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          { owner: 'Workspace', check: 'workspace-delete-hold-read', stage: 'execute' },
+          { cause: error }
+        );
       }
       if (holdIds.length > 0) {
         throw refusal('workspace_deletion_blocked', 'workspace-delete-legal-hold', 'execute');
@@ -2876,8 +2892,13 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
           },
           expectedManifestDigest: del.recoveryBackupManifestDigest,
         });
-      } catch {
-        throw refusal('recovery_required', 'workspace-delete-backup-unverified', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-delete-backup-unverified', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          { owner: 'Workspace', check: 'workspace-delete-backup-unverified', stage: 'execute' },
+          { cause: error }
+        );
       }
       if (verifiedBackup.manifest.capturedRevision !== row.revision) {
         throw refusal('recovery_required', 'workspace-delete-backup-revision', 'execute');
@@ -2899,8 +2920,13 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
             manifestDigest: del.closureDigest,
           }
         );
-      } catch {
-        throw refusal('recovery_required', 'workspace-delete-closure-unverified', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-delete-closure-unverified', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          { owner: 'Workspace', check: 'workspace-delete-closure-unverified', stage: 'execute' },
+          { cause: error }
+        );
       }
       // RG-B5: seal origin-scoped Vault tokens, plans, and active receipts in this SAME transaction
       // BEFORE W8 so the mandatory W8 binding guard verifies the live Vault seal rows in Core DB.
@@ -5526,8 +5552,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             backupId: w7Original?.preservationBackupId ?? '',
           });
           evidence = { kind, ...examinedDatabaseOf(row, predecessorGeneration) };
-        } catch {
-          throw refusal('recovery_required', 'workspace-abort-predecessor-unreadable', 'execute');
+        } catch (error) {
+          logRedactedErrorCause('workspace-abort-predecessor-unreadable', error);
+          throw new StorageOperationRefusalError(
+            'recovery_required',
+            {
+              owner: 'Workspace',
+              check: 'workspace-abort-predecessor-unreadable',
+              stage: 'execute',
+            },
+            { cause: error }
+          );
         }
       }
       runLifecycleTransition(ctx.tx, {
@@ -6892,8 +6927,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           backupId: start.preservationBackupId,
           manifestDigest: start.preservationManifestDigest,
         });
-      } catch {
-        throw refusal('recovery_required', 'workspace-restore-start-unreadable', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-restore-start-unreadable', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          { owner: 'Workspace', check: 'workspace-restore-start-unreadable', stage: 'execute' },
+          { cause: error }
+        );
       }
       if (replaced.holdRecordIds.length > 0) {
         throw refusal(
@@ -6921,8 +6961,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedPurposes: ['backup', 'preservation'],
           expectedManifestDigest: start.sourceManifestDigest,
         });
-      } catch {
-        throw refusal('invalid_request', 'workspace-restore-start-source-unverified', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-restore-start-source-unverified', error);
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          {
+            owner: 'Workspace',
+            check: 'workspace-restore-start-source-unverified',
+            stage: 'execute',
+          },
+          { cause: error }
+        );
       }
       if (verifiedSource.manifestDigest !== start.sourceManifestDigest) {
         throw refusal('conflict', 'workspace-restore-start-source-digest', 'execute');
@@ -7182,8 +7231,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           backupId: activate.preservationBackupId,
           manifestDigest: activate.preservationManifestDigest,
         });
-      } catch {
-        throw refusal('recovery_required', 'workspace-restore-predecessor-p-unreadable', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-restore-predecessor-p-unreadable', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          {
+            owner: 'Workspace',
+            check: 'workspace-restore-predecessor-p-unreadable',
+            stage: 'execute',
+          },
+          { cause: error }
+        );
       }
       if (replaced.holdRecordIds.length > 0) {
         throw refusal(
@@ -7212,8 +7270,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           mayBeAsFound: true,
         });
         keptAsFound = manifest.asFound !== undefined;
-      } catch {
-        throw refusal('recovery_required', 'workspace-restore-preservation-unverified', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-restore-preservation-unverified', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          {
+            owner: 'Workspace',
+            check: 'workspace-restore-preservation-unverified',
+            stage: 'execute',
+          },
+          { cause: error }
+        );
       }
 
       // Bind the file worker's uninterrupted placed-inventory proof to O(1) live identity and
@@ -7265,8 +7332,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         ) {
           throw new Error('Placed Workspace restore identity disagrees with file-worker proof.');
         }
-      } catch {
-        throw refusal('recovery_required', 'workspace-restore-placed-inventory', 'execute');
+      } catch (error) {
+        logRedactedErrorCause('workspace-restore-placed-inventory', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          { owner: 'Workspace', check: 'workspace-restore-placed-inventory', stage: 'execute' },
+          { cause: error }
+        );
       }
 
       // Verify placed candidate n+1 at L: clean sidecars, matching kind, and zero unfinished work.
@@ -7771,7 +7843,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         });
       } catch (error) {
         if (error instanceof StorageOperationRefusalError) throw error;
-        throw refusal('recovery_required', 'workspace-backup-preflight-db-read', 'read');
+        logRedactedErrorCause('workspace-backup-preflight-db-read', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          { owner: 'Workspace', check: 'workspace-backup-preflight-db-read', stage: 'read' },
+          { cause: error }
+        );
       }
       if (requireIdleCut && unfinishedWork > 0) {
         throw refusal('workspace_lifecycle_conflict', 'workspace-backup-not-idle', 'read');
@@ -7805,7 +7882,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           });
         } catch (error) {
           if (error instanceof StorageOperationRefusalError) throw error;
-          throw refusal('recovery_required', 'workspace-backup-host-read', 'read');
+          logRedactedErrorCause('workspace-backup-host-read', error);
+          throw new StorageOperationRefusalError(
+            'recovery_required',
+            { owner: 'Workspace', check: 'workspace-backup-host-read', stage: 'read' },
+            { cause: error }
+          );
         }
       }
       if (requireIdleCut && unfinishedHosting > 0) {

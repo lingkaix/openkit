@@ -36,10 +36,10 @@ function attachRetainedSnapshot(
 function mapAepWorkerError(error: unknown): never {
   if (error instanceof FileWorkerError) {
     if (error.code === 'invalid_request' && error.message === 'aep_snapshot_preparation_error') {
-      throw new AgentEnvironmentSnapshotPreparationError(error);
+      throw new AgentEnvironmentSnapshotPreparationError({ cause: error });
     }
     if (error.code === 'not_found' && error.message === 'aep_snapshot_read_error') {
-      throw new AgentEnvironmentSnapshotReadError(error);
+      throw new AgentEnvironmentSnapshotReadError({ cause: error });
     }
   }
   throw error;

@@ -220,11 +220,9 @@ async function rank(
               inspectError.code !== 'unavailable'
             )
               throw inspectError;
-            try {
-              await service.health();
-            } catch {
-              throw inspectError;
-            }
+            // A lost Kernel is the truthful cause: its own error goes up, and the caller
+            // maps every RetrievalServiceError to the same refusal (mapRetrievalError).
+            await service.health();
           }
           await fileWorkerRemoveDerivedTree(
             join(ownerRoot, 'indexes', 'retrieval', sha256Hex(partition))

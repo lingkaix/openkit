@@ -136,7 +136,13 @@ export async function openToolCredentials(
       });
     }
   } catch (error) {
-    throw refused(error);
+    logRedactedErrorCause('worker.mcp.credential-failure', error, {});
+    throw new OperationError(
+      'mcp-denied',
+      'This tool server cannot be used with its credentials now.',
+      403,
+      { cause: error }
+    );
   }
 
   return {
@@ -154,7 +160,13 @@ export async function openToolCredentials(
             throw new Error('A credential of a tool server changed while it was used.');
         }
       } catch (error) {
-        throw refused(error);
+        logRedactedErrorCause('worker.mcp.credential-failure', error, {});
+        throw new OperationError(
+          'mcp-denied',
+          'This tool server cannot be used with its credentials now.',
+          403,
+          { cause: error }
+        );
       }
     },
     delivered: async () => {
@@ -173,16 +185,6 @@ export async function openToolCredentials(
         });
     },
   };
-}
-
-function refused(cause: unknown): OperationError {
-  logRedactedErrorCause('worker.mcp.credential-failure', cause, {});
-  return new OperationError(
-    'mcp-denied',
-    'This tool server cannot be used with its credentials now.',
-    403,
-    { cause }
-  );
 }
 
 /** Whether one grant gives this Worker the credential behind it, for this operation and at this time. */

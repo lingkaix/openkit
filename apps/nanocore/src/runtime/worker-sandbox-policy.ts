@@ -59,7 +59,12 @@ export function workerSandboxPolicy(
       });
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'The grants cannot be read.';
-    throw unsupported(`The network grants of this Agent are refused. ${reason}`, error);
+    throw new OperationError(
+      'worker-policy-unsupported',
+      `The network grants of this Agent are refused. ${reason}`,
+      409,
+      { cause: error }
+    );
   }
   const endpoints: z.input<typeof WorkerNetworkEndpointSchema>[] = [];
   const network = destinations.map((grant, index) => {
