@@ -84,4 +84,4 @@ Command receipts are owned solely by the registered Workspace storage operations
 
 `action-registry.ts` compiles bounded read mappings, checks exact version and binding pins and joins eligible static operations with scoped descriptors. The descriptor stays immutable across an ordinary version switch. `connectorStillBound` checks catalog withdrawal and changed bindings. Current Policy, Vault and Turn eligibility belong to their respective owners.
 
-The compiler shares the Gateway's closed HTTP endpoint table for the required target and business response. A report identifies its group in the request header, even though its declaration still binds the trusted corporation field. See [Signed connector reads](../runtime/README.md#signed-connector-reads).
+The compiler shares the Gateway's closed HTTP endpoint table for the required target and business response. A report identifies its group in the request header, even though its declaration still binds the trusted corporation field.

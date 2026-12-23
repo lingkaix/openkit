@@ -8,7 +8,6 @@ import { openCredentialAgent } from './credential-helper-agent.js';
 const tools = new Map([
   ['list', 'action_search'],
   ['describe', 'action_describe'],
-  ['read', 'action_read'],
   ['call', 'action_call'],
 ]);
 
@@ -41,7 +40,7 @@ function parseRequest(bytes: Buffer) {
   if (!name) return;
   const fields =
     name === 'action_search' ? ['query', 'limit'] : ['key', 'version', 'bindingRevision'];
-  if (name === 'action_read' || name === 'action_call') fields.push('arguments');
+  if (name === 'action_call') fields.push('arguments');
   if (Object.keys(request.input).some((field) => !fields.includes(field))) return;
   return { name, arguments: request.input };
 }

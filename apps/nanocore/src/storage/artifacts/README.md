@@ -8,7 +8,6 @@ This directory owns admission and exact-byte payload operations for arbitrary-fi
 
 `file-records.ts` resolves the path of one version, and never substitutes another version.
 
-`worker-file-transfer.ts` defines the private stream boundary to the existing Worker file-effect owner. The adapter retains attempt, session, no-follow, replay and live-Turn checks. Credential scanning and product publication stay with Core.
 
 Run `pnpm --filter @openkit/nanocore exec vitest run src/storage/artifacts --maxWorkers=1` through the backlog CPU slot helper. `file-contract.test.ts` verifies the integrated shared Artifact schema. `src/artifacts.test.ts` covers acceptance, replay, audience and delivery of versions.
 

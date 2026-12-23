@@ -20,6 +20,15 @@ let socket;
 try {
   const [command, ...extra] = process.argv.slice(2);
   if (extra.length || !['list', 'describe', 'read', 'call'].includes(command)) throw new Error();
+  if (command === 'read') {
+    console.log(
+      JSON.stringify({
+        outcome: 'unavailable',
+        message: 'No Action reads today. An App exports changes only, so no Action reads.',
+      })
+    );
+    process.exit(1);
+  }
   const input = await readJson(process.stdin);
   const root = await realpath(fileURLToPath(new URL('../', import.meta.url)));
   const key = createHash('sha256').update(root).digest('hex').slice(0, 32);
