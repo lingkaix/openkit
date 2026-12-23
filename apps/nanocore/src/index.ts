@@ -34,6 +34,7 @@ import {
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
+import { loadRequestServingApis } from './llm/load-request-apis.js';
 import { OperationError } from './operation-error.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
@@ -302,6 +303,7 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
         }
       )
     : undefined;
+  await loadRequestServingApis();
   const app = createApp({ composition: core, localUserId, betterAuth });
   startTelemetry({
     bootId,
