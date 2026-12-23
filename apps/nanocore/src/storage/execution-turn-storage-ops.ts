@@ -17,6 +17,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
+import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { carriesOutcomes } from '../runtime/worker-outcomes.js';
 import {
@@ -49,6 +50,8 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from './lifecycle-commit-p03.js';
+import type { StoredNanoHostDesiredObject } from './nanohost-desired-objects-codecs.js';
+import { readNanoHostDesiredObject } from './nanohost-desired-objects-native.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
 import {
@@ -103,6 +106,24 @@ export function deriveExecutionCaptureCollectionId(input: {
   return `col_${hex.slice(0, 8)}-${hex.slice(8, 12)}-7${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
+/**
+ * The key of the one collection of the files of a Worker, and the ID of the Host transfer that carries
+ * it. Both follow from the original occupation, so a restart finds the same ones.
+ */
+export function executionCaptureKey(
+  input: Parameters<typeof deriveExecutionCaptureCollectionId>[0]
+): { readonly collectionId: string; readonly transferId: string } {
+  const collectionId = deriveExecutionCaptureCollectionId(input);
+  const { sandboxRuntimeId: backendSessionId, packageSnapshotId, attemptId } = input;
+  const { requestId: transferId } = createNanoHostEffectRequest(
+    { backendSessionId, packageSnapshotId },
+    attemptId,
+    'workspace.collect',
+    { mode: 'capture', collectionId }
+  );
+  return { collectionId, transferId };
+}
+
 const SandboxReleaseHandoffRecordSchema = z.strictObject({
   schemaVersion: z.literal(1),
   sandboxRuntimeId: z.string().min(1),
@@ -148,36 +169,33 @@ const RecordSandboxReleaseHandoffInputSchema = z.strictObject({
 });
 type RecordSandboxReleaseHandoffInput = z.output<typeof RecordSandboxReleaseHandoffInputSchema>;
 
+const CollectedWorkerSchema = RecordSandboxReleaseHandoffInputSchema.omit({
+  caller: true,
+  collectionId: true,
+  expectedDbGeneration: true,
+}).extend({ runtimeTargetId: z.string().min(1) });
+/** One Worker whose files Core collects, by the facts of its original occupation. */
+export type CollectedWorker = z.output<typeof CollectedWorkerSchema>;
+
 const ReadSandboxCaptureStateInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
   workspaceId: WorkspaceIdSchema,
   storageRef: z.string().min(1),
   workSlot: z.string().min(1),
-  collectionIdentity: z
-    .strictObject({
-      workspaceId: WorkspaceIdSchema,
-      storageRef: z.string().min(1),
-      scopeDigest: sha256Schema,
-      workSlot: z.string().min(1),
-      attachmentGeneration: z.number().int().positive(),
-      sandboxId: z.string().min(1),
-      collectionId: z.string().min(1),
-      launchId: z.string().min(1),
-      threadId: ThreadIdSchema,
-      turnId: TurnIdSchema,
-      packageSnapshotId: z.string().min(1),
-    })
-    .optional(),
+  worker: CollectedWorkerSchema.optional(),
 });
 type ReadSandboxCaptureStateInput = z.output<typeof ReadSandboxCaptureStateInputSchema>;
 
-/** Workspace snapshot cursor and optional exact original collection receipt readback. */
+/** The last known files of a work slot and, for one Worker, what Core already has of its files. */
 export interface SandboxCaptureStateResult {
   readonly cursor: WorkspaceSnapshotCursor | null;
-  readonly collection: {
-    readonly identity: WorkspaceCollectionIdentity;
-    readonly result: WorkspaceCollectionOutcome['result'];
-    readonly hasCandidate: boolean;
+  readonly capture: {
+    readonly collectionId: string;
+    readonly transferId: string;
+    /** Whether Files committed the receipt. */
+    readonly isCommitted: boolean;
+    /** The original transfer. Core asks the Host for it only after it proved that the Worker is done. */
+    readonly transfer: StoredNanoHostDesiredObject | null;
   } | null;
 }
 
@@ -472,7 +490,11 @@ export interface OpenExecutionSandboxSummary {
   readonly desiredWant: 'run' | 'absent' | 'forget' | null;
   readonly desiredExactStopProved: boolean;
   readonly desiredNeverContacted: boolean;
-  readonly acceptedFinalStatusPresent: boolean;
+  /**
+   * Whether it is proved that the last Worker changes its files no more: Core accepted its final
+   * status, or it asked the Host for the files, which it does only with such a proof.
+   */
+  readonly isWorkerDone: boolean;
   readonly members: readonly OpenExecutionSandboxMember[];
   readonly handoffCoveredKeys: readonly string[];
 }
@@ -781,6 +803,53 @@ function readBackendSessionsForSandbox(
      ORDER BY created_at ASC, attempt_id ASC`,
     sandboxBindingRef
   );
+}
+
+/** Whether Core accepted that the Worker of this launch ended its Turn. */
+function hasFinalStatus(
+  nanohostTx: StorageReadTx,
+  member: { readonly launchId: string; readonly packageSnapshotId: string }
+): boolean {
+  return (
+    nanohostTx.get(
+      `SELECT 1 FROM worker_control_records
+       WHERE launch_id = ? AND package_snapshot_id = ? AND operation = 'final_status'
+       LIMIT 1`,
+      member.launchId,
+      member.packageSnapshotId
+    ) !== undefined
+  );
+}
+
+/** Whether Core ever asked the Host for the files that this Worker left. */
+function hasCaptureTransfer(
+  coreTx: StorageReadTx,
+  { runtimeTargetId }: { readonly runtimeTargetId: string },
+  member: Omit<
+    Parameters<typeof executionCaptureKey>[0],
+    'storageRef' | 'attachmentGeneration' | 'workSlot'
+  > &
+    Pick<OpenExecutionSandboxMember, 'storageRef' | 'attachmentGeneration' | 'workSlotRef'>
+): boolean {
+  const { storageRef, attachmentGeneration, workSlotRef: workSlot } = member;
+  if (!storageRef || !attachmentGeneration || !workSlot) return false;
+  const { transferId } = executionCaptureKey({
+    ...member,
+    ...{ storageRef, attachmentGeneration, workSlot },
+  });
+  return readNanoHostDesiredObject(coreTx, runtimeTargetId, transferId) !== null;
+}
+
+function collectionOf(
+  input: Omit<CollectedWorker, 'runtimeTargetId'>,
+  collectionId: string
+): WorkspaceCollectionIdentity {
+  const { workspaceId, storageRef, scopeDigest, workSlot, attachmentGeneration } = input;
+  const { launchId, threadId, turnId, packageSnapshotId, sandboxRuntimeId: sandboxId } = input;
+  return {
+    ...{ workspaceId, storageRef, scopeDigest, workSlot, attachmentGeneration, sandboxId },
+    ...{ collectionId, launchId, threadId, turnId, packageSnapshotId },
+  };
 }
 
 function readCoreReleaseHandoffsForSandbox(
@@ -1497,35 +1566,21 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (!ctx.ownerTx) {
         refuseExecution('recovery_required', 'sandbox-capture-state-workspace-unreadable', 'load');
       }
-      let cursor: WorkspaceSnapshotCursor | null;
       try {
-        cursor = readWorkspaceSnapshotCursor(ctx.ownerTx, {
-          workspaceId: input.workspaceId,
-          storageRef: input.storageRef,
-          workSlot: input.workSlot,
-        });
-      } catch {
-        refuseExecution('recovery_required', 'sandbox-capture-state-cursor-invalid', 'load');
+        const cursor = readWorkspaceSnapshotCursor(ctx.ownerTx, input);
+        const { worker } = input;
+        if (!worker) return { cursor, capture: null };
+        if (worker.workspaceId !== input.workspaceId)
+          refuseExecution('invalid_request', 'sandbox-capture-state-worker', 'load');
+        const { collectionId, transferId } = executionCaptureKey(worker);
+        const collection = collectionOf(worker, collectionId);
+        const isCommitted = readWorkspaceCollection(ctx.ownerTx, collection) !== null;
+        const transfer = readNanoHostDesiredObject(ctx.tx, worker.runtimeTargetId, transferId);
+        return { cursor, capture: { collectionId, transferId, isCommitted, transfer } };
+      } catch (error) {
+        if (error instanceof StorageOperationRefusalError) throw error;
+        refuseExecution('recovery_required', 'sandbox-capture-state-invalid', 'load');
       }
-      if (!input.collectionIdentity) {
-        return { cursor, collection: null };
-      }
-      let receipt: WorkspaceCollectionOutcome | null;
-      try {
-        receipt = readWorkspaceCollection(ctx.ownerTx, input.collectionIdentity);
-      } catch {
-        refuseExecution('recovery_required', 'sandbox-capture-state-collection-invalid', 'load');
-      }
-      return {
-        cursor,
-        collection: receipt
-          ? {
-              identity: receipt.identity,
-              result: receipt.result,
-              hasCandidate: receipt.candidate !== null,
-            }
-          : null,
-      };
     },
   },
 
@@ -1600,19 +1655,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (turnExists === undefined) {
         refuseExecution('recovery_required', 'sandbox-release-turn-missing', 'execute');
       }
-      const collectionIdentity: WorkspaceCollectionIdentity = {
-        workspaceId: input.workspaceId,
-        storageRef: input.storageRef,
-        scopeDigest: input.scopeDigest,
-        workSlot: input.workSlot,
-        attachmentGeneration: input.attachmentGeneration,
-        sandboxId: input.sandboxRuntimeId,
-        collectionId: input.collectionId,
-        launchId: input.launchId,
-        threadId: input.threadId,
-        turnId: input.turnId,
-        packageSnapshotId: input.packageSnapshotId,
-      };
+      const collectionIdentity = collectionOf(input, input.collectionId);
       let receipt: WorkspaceCollectionOutcome | null;
       try {
         receipt = readWorkspaceCollection(ctx.ownerTx, collectionIdentity);
@@ -2895,15 +2938,16 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           row.originPhysicalEpoch,
           row.originPhysicalEpoch
         );
-        const acceptedFinalStatusPresent =
-          latestBackend !== null &&
-          ownerTx.get(
-            `SELECT 1 FROM worker_control_records
-             WHERE launch_id = ? AND package_snapshot_id = ? AND operation = 'final_status'
-             LIMIT 1`,
-            latestBackend.launchId,
-            latestBackend.packageSnapshotId
-          ) !== undefined;
+        const lastMember = latestBackend
+          ? memberMap.get(`${latestBackend.attemptId}:${latestBackend.packageSnapshotId}`)
+          : undefined;
+        const isWorkerDone =
+          lastMember !== undefined &&
+          (hasFinalStatus(ownerTx, lastMember) ||
+            hasCaptureTransfer(ctx.tx, row, {
+              ...lastMember,
+              sandboxRuntimeId: row.sandboxRuntimeId,
+            }));
         let handoffCoveredKeys: string[] = [];
         try {
           handoffCoveredKeys = [
@@ -2928,7 +2972,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           desiredWant: desired.want,
           desiredExactStopProved: desired.exactStopProved,
           desiredNeverContacted: desired.neverContacted,
-          acceptedFinalStatusPresent,
+          isWorkerDone,
           members: [...memberMap.values()],
           handoffCoveredKeys,
         };

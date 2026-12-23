@@ -353,8 +353,8 @@ export class OutsideHost {
     path,
     turn
   ) => turn.transcript(path);
-  /** What the Host reports about the files of the Worker; `undefined` keeps the ordinary report, an unchanged empty directory. */
-  collected: (mode: 'baseline' | 'capture') => Json | undefined = () => undefined;
+  /** What the Host reports about the files of the Worker, or the archive of changed files that it sends; `undefined` keeps the ordinary report, an unchanged empty directory. */
+  collected: (mode: 'baseline' | 'capture') => Json | Buffer | undefined = () => undefined;
   /** The commands that Core gave to the Harness, in their order. */
   readonly commands: HarnessCommand[] = [];
   /** The commands whose result Core took, by their operation. */
@@ -643,7 +643,7 @@ export class OutsideHost {
         reference: `sandbox://${spec.sandboxId}/${spec.slot}/${spec.relativePath}`,
       };
     }
-    if (spec.operation === 'collect') return this.#collect(sandbox, spec);
+    if (spec.operation === 'collect') return this.#collect(id, sandbox, spec);
     const bytes = sandbox?.turn ? await this.exported(spec.relativePath, sandbox.turn) : null;
     if (!bytes) return { state: 'absent' };
     const digest = sha256(bytes);
@@ -663,18 +663,42 @@ export class OutsideHost {
 
   /** The Host reads only the directory that the session of the Worker made in this volume. */
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
-  #collect(sandbox: Sandbox | undefined, spec: any): Json {
+  async #collect(id: string, sandbox: Sandbox | undefined, spec: any): Promise<Json> {
     const worktree =
       sandbox?.spec.storage.storageRef === spec.storageRef
         ? this.#volumes.get(spec.storageRef)?.worktrees.get(`/workspace/worktrees/${spec.workSlot}`)
         : undefined;
     if (!worktree) return { outcome: 'effect_failed' };
+    const report = this.collected(spec.mode);
+    if (Buffer.isBuffer(report)) return this.#sendChanges(id, spec, report);
     return (
-      this.collected(spec.mode) ??
+      report ??
       (spec.mode === 'baseline'
         ? { outcome: 'baseline', head: worktree.checkout ? REPOSITORY_HEAD : EMPTY_HEAD }
         : { outcome: 'no_new_head', unstable: false })
     );
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  async #sendChanges(id: string, spec: any, archive: Buffer): Promise<Json> {
+    const facts = { byteLength: archive.byteLength, sha256: sha256(archive), unstable: false };
+    const pair = ({ tree, manifest }: Json) => `${tree} ${manifest}`;
+    const head = { tree: hex(archive).slice(0, 40), manifest: hex(archive).slice(24) };
+    const { status } = await this.#request(NANOHOST_OBJECT_BYTE_PATHS.collectUpload, archive, {
+      'content-length': String(facts.byteLength),
+      'content-type': 'application/octet-stream',
+      'x-openkit-accepted-base': pair(spec.acceptedBase),
+      'x-openkit-byte-length': String(facts.byteLength),
+      'x-openkit-head': pair(head),
+      'x-openkit-object-id': id,
+      'x-openkit-previous-head': pair(spec.lastCaptured),
+      'x-openkit-request-id': id,
+      'x-openkit-sha256': facts.sha256,
+      'x-openkit-unstable': 'false',
+    });
+    if (status !== 204) throw new Error(`Core refused the changed files: ${status}`);
+    const { acceptedBase, lastCaptured: previousHead } = spec;
+    return { ...facts, outcome: 'candidate', head, previousHead, acceptedBase };
   }
 
   /** Opens a session as the Worker software does: first its directories, then its conversation. */

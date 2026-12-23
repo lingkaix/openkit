@@ -3942,69 +3942,6 @@ export function createNanoHostObjectExchange(
     });
   }
 
-  function projectTransferSucceededResult(
-    record: StoredNanoHostDesiredObject | null,
-    spec: HostTransferObjectSpec,
-    rawResult: Record<string, unknown>
-  ): Record<string, unknown> {
-    if (spec.operation === 'export' && rawResult.state === 'exported') {
-      const staged = record?.settlementMeta?.stagedExport as
-        | {
-            readonly stagingPath?: string;
-            readonly byteLength?: number;
-            readonly sha256?: string;
-            readonly relativePath?: string;
-            readonly slot?: string;
-          }
-        | undefined;
-      if (!staged?.stagingPath) {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'nanohost_object_protocol_fault',
-          'Transfer export completed without staged file metadata.'
-        );
-      }
-      return {
-        stagingPath: staged.stagingPath,
-        byteLength: staged.byteLength,
-        sha256: staged.sha256,
-        relativePath: staged.relativePath,
-        slot: staged.slot,
-      };
-    }
-    if (spec.operation === 'collect' && rawResult.outcome === 'candidate') {
-      const staged = record?.settlementMeta?.stagedCollect as
-        | {
-            readonly stagingPath?: string;
-            readonly byteLength?: number;
-            readonly sha256?: string;
-            readonly head?: unknown;
-            readonly previousHead?: unknown;
-            readonly acceptedBase?: unknown;
-            readonly unstable?: boolean;
-          }
-        | undefined;
-      if (!staged?.stagingPath) {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'nanohost_object_protocol_fault',
-          'Transfer collect candidate completed without staged archive metadata.'
-        );
-      }
-      return {
-        outcome: 'candidate',
-        head: staged.head,
-        previousHead: staged.previousHead,
-        acceptedBase: staged.acceptedBase,
-        unstable: staged.unstable,
-        byteLength: staged.byteLength,
-        sha256: staged.sha256,
-        stagingPath: staged.stagingPath,
-      };
-    }
-    return rawResult;
-  }
-
   async function runTransferObject(
     rawRequest: HostTransferRunRequest
   ): Promise<Record<string, unknown>> {
@@ -4177,6 +4114,70 @@ export function createNanoHostObjectExchange(
     runTransferObject,
     createNodeDriver,
   };
+}
+
+/** What a finished transfer gave to Core, with the place of the bytes that Core staged for it. */
+export function projectTransferSucceededResult(
+  record: StoredNanoHostDesiredObject | null,
+  spec: HostTransferObjectSpec,
+  rawResult: Record<string, unknown>
+): Record<string, unknown> {
+  if (spec.operation === 'export' && rawResult.state === 'exported') {
+    const staged = record?.settlementMeta?.stagedExport as
+      | {
+          readonly stagingPath?: string;
+          readonly byteLength?: number;
+          readonly sha256?: string;
+          readonly relativePath?: string;
+          readonly slot?: string;
+        }
+      | undefined;
+    if (!staged?.stagingPath) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_protocol_fault',
+        'Transfer export completed without staged file metadata.'
+      );
+    }
+    return {
+      stagingPath: staged.stagingPath,
+      byteLength: staged.byteLength,
+      sha256: staged.sha256,
+      relativePath: staged.relativePath,
+      slot: staged.slot,
+    };
+  }
+  if (spec.operation === 'collect' && rawResult.outcome === 'candidate') {
+    const staged = record?.settlementMeta?.stagedCollect as
+      | {
+          readonly stagingPath?: string;
+          readonly byteLength?: number;
+          readonly sha256?: string;
+          readonly head?: unknown;
+          readonly previousHead?: unknown;
+          readonly acceptedBase?: unknown;
+          readonly unstable?: boolean;
+        }
+      | undefined;
+    if (!staged?.stagingPath) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_protocol_fault',
+        'Transfer collect candidate completed without staged archive metadata.'
+      );
+    }
+    return {
+      outcome: 'candidate',
+      head: staged.head,
+      previousHead: staged.previousHead,
+      acceptedBase: staged.acceptedBase,
+      unstable: staged.unstable,
+      byteLength: staged.byteLength,
+      sha256: staged.sha256,
+      stagingPath: staged.stagingPath,
+    };
+  }
+  return rawResult;
 }
 
 function parseDurableWriterHold(value: unknown): DurableStorageWriterHoldSnapshot | null {

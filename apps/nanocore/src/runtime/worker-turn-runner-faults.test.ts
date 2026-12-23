@@ -462,6 +462,86 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
     pollHandles.push(interval);
   };
 
+  type Stop = Readonly<Record<'incarnationId' | 'sandboxId' | 'originPhysicalEpoch', string>>;
+  const lateStops = new Map<string, Stop>();
+  pollHandles.push(
+    setInterval(() => {
+      if (!state.stops) return;
+      for (const stop of lateStops.values()) recordStop(stop);
+      lateStops.clear();
+    }, 20)
+  );
+  const recordStop = (req: Stop) => {
+    for (const b of [...activeBindings]) {
+      if (b.sandboxId === req.sandboxId) activeBindings.delete(b);
+    }
+    const proof = {
+      kind: 'exact_stop',
+      incarnationId: req.incarnationId,
+      sandboxId: req.sandboxId,
+      originPhysicalEpoch: req.originPhysicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      writerObservation: {},
+    };
+    const currentRow = fixture.core
+      .prepare(
+        `SELECT desired_revision AS desiredRevision, settlement_meta_json AS settlementMetaJson
+           FROM host_desired_objects
+           WHERE target_id = ? AND object_id = ?`
+      )
+      .get(targetId, req.incarnationId) as
+      | { readonly desiredRevision: number; readonly settlementMetaJson: string | null }
+      | undefined;
+    const rev = Math.max(2, currentRow?.desiredRevision ?? 2);
+    const parsedMeta = currentRow?.settlementMetaJson
+      ? (JSON.parse(currentRow.settlementMetaJson) as Record<string, unknown>)
+      : {};
+    const nextMeta = {
+      ...parsedMeta,
+      absentSentRevision: rev,
+      retainedExactStopProof: proof,
+    };
+    const stopNow = new Date().toISOString();
+    fixture.core
+      .prepare(
+        `UPDATE host_desired_revisions
+           SET revision = MAX(revision, ?),
+               last_sent_revision = MAX(COALESCE(last_sent_revision, 0), ?),
+               last_sync_seq = COALESCE(last_sync_seq, 1) + 1,
+               updated_at = ?
+           WHERE target_id = ?`
+      )
+      .run(rev, rev, stopNow, targetId);
+    fixture.core
+      .prepare(
+        `UPDATE host_desired_objects
+           SET want = 'absent',
+               desired_revision = ?,
+               settlement_meta_json = ?,
+               last_observed_seq = COALESCE(last_observed_seq, 1) + 1,
+               last_status_json = ?,
+               updated_at = ?
+           WHERE target_id = ? AND object_id = ?`
+      )
+      .run(
+        rev,
+        JSON.stringify(nextMeta),
+        JSON.stringify({ id: req.incarnationId, kind: 'sandbox', phase: 'absent', proof }),
+        stopNow,
+        targetId,
+        req.incarnationId
+      );
+    return {
+      sandboxId: req.sandboxId,
+      incarnationId: req.incarnationId,
+      state: 'deleted',
+      proofKind: 'exact',
+      originPhysicalEpoch: req.originPhysicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+      proof,
+    };
+  };
+
   const objectExchange = {
     waitForSessionReady: async () => {},
     startSandboxObject: async (req: {
@@ -584,78 +664,13 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
       state.deleteCalls += 1;
       while (!state.stops) {
         if (req.signal?.aborted) {
+          // The Host proves the end when it is able to, whether or not Core still waits for it.
+          lateStops.set(req.incarnationId, req);
           throw new OperationError('recovery_required', 'Deletion proof withheld.', 409);
         }
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      for (const b of [...activeBindings]) {
-        if (b.sandboxId === req.sandboxId) activeBindings.delete(b);
-      }
-      const proof = {
-        kind: 'exact_stop',
-        incarnationId: req.incarnationId,
-        sandboxId: req.sandboxId,
-        originPhysicalEpoch: req.originPhysicalEpoch,
-        observingPhysicalEpoch: physicalEpoch,
-        writerObservation: {},
-      };
-      const currentRow = fixture.core
-        .prepare(
-          `SELECT desired_revision AS desiredRevision, settlement_meta_json AS settlementMetaJson
-           FROM host_desired_objects
-           WHERE target_id = ? AND object_id = ?`
-        )
-        .get(targetId, req.incarnationId) as
-        | { readonly desiredRevision: number; readonly settlementMetaJson: string | null }
-        | undefined;
-      const rev = Math.max(2, currentRow?.desiredRevision ?? 2);
-      const parsedMeta = currentRow?.settlementMetaJson
-        ? (JSON.parse(currentRow.settlementMetaJson) as Record<string, unknown>)
-        : {};
-      const nextMeta = {
-        ...parsedMeta,
-        absentSentRevision: rev,
-        retainedExactStopProof: proof,
-      };
-      const stopNow = new Date().toISOString();
-      fixture.core
-        .prepare(
-          `UPDATE host_desired_revisions
-           SET revision = MAX(revision, ?),
-               last_sent_revision = MAX(COALESCE(last_sent_revision, 0), ?),
-               last_sync_seq = COALESCE(last_sync_seq, 1) + 1,
-               updated_at = ?
-           WHERE target_id = ?`
-        )
-        .run(rev, rev, stopNow, targetId);
-      fixture.core
-        .prepare(
-          `UPDATE host_desired_objects
-           SET want = 'absent',
-               desired_revision = ?,
-               settlement_meta_json = ?,
-               last_observed_seq = COALESCE(last_observed_seq, 1) + 1,
-               last_status_json = ?,
-               updated_at = ?
-           WHERE target_id = ? AND object_id = ?`
-        )
-        .run(
-          rev,
-          JSON.stringify(nextMeta),
-          JSON.stringify({ id: req.incarnationId, kind: 'sandbox', phase: 'absent', proof }),
-          stopNow,
-          targetId,
-          req.incarnationId
-        );
-      return {
-        sandboxId: req.sandboxId,
-        incarnationId: req.incarnationId,
-        state: 'deleted',
-        proofKind: 'exact',
-        originPhysicalEpoch: req.originPhysicalEpoch,
-        observingPhysicalEpoch: physicalEpoch,
-        proof,
-      };
+      return recordStop(req);
     },
     runTransferObject: async (req: {
       readonly spec: {
@@ -895,10 +910,10 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(firstEnded.status).toBe('failed');
     expect(firstEnded.error).toMatchObject({ code: 'recovery_required' });
 
-    // Hold MUST remain intact: Sandbox closing, Volume attached, Attempt closing/unknown.
+    // Hold MUST remain intact: Sandbox claimed, Volume attached, Attempt closing/unknown.
     const openSandboxes = await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot);
     expect(openSandboxes).toHaveLength(1);
-    expect(openSandboxes[0]?.lifecycleState).toBe('closing');
+    expect(['closing', 'lost']).toContain(openSandboxes[0]?.lifecycleState);
     const bindings = await listWorkerStorageBindingsOffMain(
       h.fixture.dataRoot,
       h.fixture.workspaceId
