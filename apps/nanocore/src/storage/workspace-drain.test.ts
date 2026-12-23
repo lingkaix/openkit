@@ -6,56 +6,56 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createRuntimeConfigManager } from './config/runtime-config.js';
-import type { AdmittedOperationContext } from './operation-contract.js';
-import { createGate, getGate } from './runtime/gate.js';
-import { goalOperations } from './runtime/goal-commands.js';
-import { mutateNanoHostRuntimeTargetOffMain } from './runtime/nanohost-runtime-target-records.js';
-import { getTurn, listTurnItems, workspaceHistory } from './runtime/work-history.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { createGate, getGate } from '../runtime/gate.js';
+import { goalOperations } from '../runtime/goal-commands.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
 import {
   cancelTurn,
   createThread,
   createTurn,
   endTurn,
   recordTurn,
-} from './runtime/work-history-writes.js';
+} from '../runtime/work-history-writes.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
-} from './runtime/worker-storage-binding-records.js';
-import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
-import { prepareDatabases } from './storage/boot-preparation.js';
-import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
-import { openCoreDb } from './storage/db.js';
-import {
-  fileWorkerCaptureWorkspaceBackup,
-  fileWorkerRemoveDeletedWorkspace,
-} from './storage/file-worker-client.js';
-import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
-import { applyScopedMigrations } from './storage/migrate.js';
-import { CORE_CALLER } from './storage/storage-caller.js';
-import { mutateWorkerStorageBindingOffMain } from './storage/worker-storage-binding-storage-ops.js';
-import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
+} from '../runtime/worker-storage-binding-records.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
-} from './storage-operations/workspace.js';
-import { disposeCores, ok, seedTeam, startCore } from './test-support/core-process.js';
+} from '../storage-operations/workspace.js';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
   archiveWorkspaceOffMain,
   recoverWorkspaceLifecyclesOffMain,
   unarchiveWorkspaceOffMain,
-} from './workspace-lifecycle-service.js';
-import { createWorkspaceOperations } from './workspace-operations.js';
-import { createWorkspaceOffMain } from './workspace-provisioning.js';
+} from '../workspace-lifecycle-service.js';
+import { createWorkspaceOperations } from '../workspace-operations.js';
+import { createWorkspaceOffMain } from '../workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
-} from './workspace-snapshot-service.js';
+} from '../workspace-snapshot-service.js';
+import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import {
+  fileWorkerCaptureWorkspaceBackup,
+  fileWorkerRemoveDeletedWorkspace,
+} from './file-worker-client.js';
+import { ensureLayout, workspaceGenerationPath } from './fs-layout.js';
+import { applyScopedMigrations } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
-vi.mock('./storage/file-worker-client.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./storage/file-worker-client.js')>();
+vi.mock('./file-worker-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./file-worker-client.js')>();
   return {
     ...actual,
     fileWorkerRemoveDeletedWorkspace: vi.fn(actual.fileWorkerRemoveDeletedWorkspace),
@@ -468,9 +468,8 @@ it('a busy retired tree cannot break boot for healthy Workspaces', async () => {
     name: 'Other',
   });
   const root = join(dataRoot, 'workspaces', workspaceId);
-  const actual = await vi.importActual<typeof import('./storage/file-worker-client.js')>(
-    './storage/file-worker-client.js'
-  );
+  const actual =
+    await vi.importActual<typeof import('./file-worker-client.js')>('./file-worker-client.js');
   let busy = 0;
   const remove = vi
     .mocked(fileWorkerRemoveDeletedWorkspace)
