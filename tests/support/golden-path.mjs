@@ -1290,7 +1290,7 @@ if (mode === 'self-check') {
   await checkPreparationObservation();
   await checkTurnCaptureRetry();
   await checkDownloadRetry();
-  checkWorkerProof();
+  await checkWorkerProof();
   await selfCheck();
 } else {
   validate();
