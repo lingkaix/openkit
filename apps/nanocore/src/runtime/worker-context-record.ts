@@ -5,7 +5,7 @@ import type { WorkspaceMaterializationRecord } from '@openkit/protocol/retained'
 import { workspaceFilesRoot } from '../artifacts.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerReadText } from '../storage/file-worker-client.js';
+import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   findTakenContextOffMain,
@@ -155,18 +155,41 @@ export async function readGivenMaterial(
   const { workspaceId } = scope.owner;
   for (const taken of await listTakenContextsOffMain(dataRoot, { workspaceId, threadId }, signal)) {
     const context = await readPlaced(scope, taken);
-    // Another revision, or none, would be a guess when the package that the Worker took is lost.
-    if (taken.digest && context?.digest !== taken.digest)
-      throw new OperationError(
-        'recovery_required',
-        'What a Worker of this Thread got to read cannot be read any more.',
-        409
-      );
-    const given = context?.materials.find((one) => one.materialId === materialId)?.revisionId;
-    if (given)
-      return { last: given, current: taken.isUnfinished && !isImported(context!) ? given : null };
+    // Another revision, or none, would be a guess when what the Worker took is lost.
+    if (!context && !taken.wasPlaced) continue;
+    if (!context || (taken.digest && context.digest !== taken.digest)) throw unreadable();
+    const given = context.materials.find((one) => one.materialId === materialId)?.revisionId;
+    if (!given) continue;
+    await requireFiles(scope, taken, context);
+    return { last: given, current: taken.isUnfinished && !isImported(context) ? given : null };
   }
   return { last: null, current: null };
+}
+
+const unreadable = (cause?: unknown) =>
+  new OperationError(
+    'recovery_required',
+    'What a Worker of this Thread got to read cannot be read any more.',
+    409,
+    { cause }
+  );
+
+/** Proves that Core still has each file of a package with the bytes that the Worker got. */
+async function requireFiles(
+  scope: WorkspaceHistoryScope,
+  { threadId, turnId }: { readonly threadId: string; readonly turnId: string },
+  { files }: KeptContext
+): Promise<void> {
+  const directory = join(workspaceFilesRoot(scope), contextPathRef(threadId, turnId));
+  const measured = await fileWorkerMeasureFiles(
+    files.map(({ path }) => join(directory, path)),
+    scope.signal
+  ).catch((error: unknown) => {
+    if ((error as { code?: unknown } | null)?.code === 'recovery_required') throw unreadable(error);
+    throw error;
+  });
+  if (files.some((file, index) => file.contentDigest !== measured[index]?.contentDigest))
+    throw unreadable();
 }
 
 const isImported = ({ record }: KeptContext) =>

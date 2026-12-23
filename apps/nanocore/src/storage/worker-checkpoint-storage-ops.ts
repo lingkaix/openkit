@@ -163,6 +163,8 @@ export interface TakenContext {
   readonly turnId: string;
   /** The Context Package that this Worker started with. Null when the start itself is not on record. */
   readonly digest: string | null;
+  /** Whether Core has it on record that it placed a package for this Worker. */
+  readonly wasPlaced: boolean;
   /** Whether the Turn still goes on. */
   readonly isUnfinished: boolean;
 }
@@ -996,7 +998,9 @@ export function listTakenContextsInTx(
   of: { readonly turnId?: string; readonly threadId?: string } = {}
 ): TakenContext[] {
   const { turnId, threadId } = of;
-  const rows = tx.all<Omit<TakenContext, 'isUnfinished'> & { readonly isUnfinished: number }>(
+  const rows = tx.all<
+    Pick<TakenContext, 'threadId' | 'turnId' | 'digest'> & { readonly isUnfinished: number }
+  >(
     `SELECT t.thread_id AS threadId, t.id AS turnId, c.context_digest AS digest,
        t.status NOT IN ('Completed', 'Failed', 'Cancelled') AS isUnfinished
      FROM control_turns t LEFT JOIN worker_turn_checkpoints c
@@ -1012,7 +1016,22 @@ export function listTakenContextsInTx(
      ORDER BY coalesce(json_extract(t.record_json, '$.startedAt'), '') DESC, t.id DESC`,
     ...[turnId, threadId].filter((value) => value !== undefined)
   );
-  return rows.map((row) => ({ ...row, isUnfinished: row.isUnfinished === 1 }));
+  // Only the identity of the record names the Turn, so all of them are read once, and only when a start is not on record.
+  const placed = new Set(
+    rows.some(({ digest }) => !digest)
+      ? tx
+          .all<{ readonly id: string }>(
+            `SELECT materialization_record_id AS id FROM workspace_materialization_records
+             WHERE materialization_record_id GLOB 'wmr_*_context_*'`
+          )
+          .map(({ id }) => id.slice(id.lastIndexOf('_context_') + '_context_'.length))
+      : []
+  );
+  return rows.map((row) => ({
+    ...row,
+    wasPlaced: row.digest !== null || placed.has(row.turnId),
+    isUnfinished: row.isUnfinished === 1,
+  }));
 }
 
 /** Registered Execution storage operations for `worker_turn_checkpoints`. */

@@ -3,9 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -25,6 +27,8 @@ import { contentDigest, importFile, page } from '../test-support/workspace-conte
  * What a Worker can read before it works: the message, the notebook of its Workspace, the Material of
  * its Thread and the Artifacts that the person pointed to.
  */
+
+const LOST = { status: 409, body: { code: 'recovery_required' } };
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -270,15 +274,60 @@ describe('the Material of a Thread', () => {
     // Core does not fall back to an earlier Worker when it lost what the last one got.
     const { turnId } = await conversation.work('And now?');
     expect(turnId).not.toBe(first.turnId);
-    await rm(
-      join(
-        ...[core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, 'turns', turnId],
-        'context-package.json'
-      )
-    );
+    const kept = join(core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, 'turns');
+    await rm(join(kept, turnId, 'context-package.json'));
     expect(
       await core.call('material.thread-read', { workspaceId, threadId }, seed.team.owner.session)
-    ).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
+    ).toMatchObject(LOST);
+  });
+
+  it('is not shown as given when Core lost what the Worker got', async () => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    const { workspaceId, threadId } = conversation;
+    const { save, revisionId } = await attach(conversation, 'Use walnut oil.');
+    await conversation.work('Do the plan.');
+    const next = await save('Use linseed oil.');
+    const second = await conversation.work('Do it again.');
+    const shown = { status: 200, body: { material: { lastWorkerSeenRevisionId: next } } };
+    const read = (from: Core) =>
+      from.call('material.thread-read', { workspaceId, threadId }, seed.team.owner.session);
+    expect(await read(core)).toMatchObject(shown);
+
+    const kept = join(
+      ...[core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, 'turns', second.turnId]
+    );
+    const [selected] = second.given.manifest.materialSelections;
+    const { packagePath } = second.given.manifest.sourceFiles.find(
+      ({ originalDigest }: { originalDigest: string }) =>
+        originalDigest === contentDigest('Use linseed oil.')
+    );
+    expect(selected.revisionId).toBe(next);
+    const file = join(kept, 'context-package', packagePath);
+    const words = await readFile(file);
+    await writeFile(file, Buffer.from(words).fill(0x78, 0, 4));
+    expect(await read(core)).toMatchObject(LOST);
+    await rm(file);
+    expect(await read(core)).toMatchObject(LOST);
+    await writeFile(file, words);
+    expect(await read(core)).toMatchObject(shown);
+
+    // Up to 0.2.0-rc.4 the checkpoint did not name the package. What Core placed still tells of it.
+    await host.disconnect();
+    await core.stop();
+    const database = new Database(
+      workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+    );
+    const { changes } = database
+      .prepare(`UPDATE worker_turn_checkpoints SET context_digest = NULL WHERE thread_id = ?`)
+      .run(threadId);
+    database.close();
+    expect(changes).toBe(2);
+    const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    expect(await read(later)).toMatchObject(shown);
+    await rm(join(kept, 'context-package.json'));
+    expect(await read(later)).toMatchObject(LOST);
+    expect(revisionId).not.toBe(next);
   });
 
   it.each(['restricted', 'excluded'])('stays out and keeps waiting when it is %s', async (why) => {
