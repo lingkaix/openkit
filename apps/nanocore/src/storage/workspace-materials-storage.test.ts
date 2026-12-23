@@ -4,19 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createMaterialOperationImplementations } from './material-operation-implementations.js';
-import { OperationError } from './operation-error.js';
-import { shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
-import { openCoreDb, openWorkspaceDb } from './storage/db.js';
-import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
-import * as workspaceMaterials from './workspace-materials.js';
+import { createMaterialOperationImplementations } from '../material-operation-implementations.js';
+import { OperationError } from '../operation-error.js';
+import * as workspaceMaterials from '../workspace-materials.js';
 import {
   executeControlMaterialCommand,
   getThreadMaterialAsync,
   getWorkspaceMaterialRevisionAsync,
   listWorkspaceMaterialsAsync,
   saveWorkspaceMaterialRevision,
-} from './workspace-materials.js';
+} from '../workspace-materials.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
+import { applyMigrations, applyScopedMigrations } from './migrate.js';
 
 const tempRoots: string[] = [];
 

@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import { recordWorkspaceApplyPlan } from './runtime/workspace-apply-plans.js';
-import { decideWorkspaceSyncReview } from './runtime/workspace-review-application.js';
-import { createWorkspaceSyncOperationImplementations } from './runtime/workspace-sync-operations.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
-import { openCoreDb, openWorkspaceDb } from './storage/db.js';
-import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
-import { workspaceTarget } from './storage/workspace-target.js';
-import { filesSyncStorageOperations } from './storage-operations/files.js';
+import { recordWorkspaceApplyPlan } from '../runtime/workspace-apply-plans.js';
+import { decideWorkspaceSyncReview } from '../runtime/workspace-review-application.js';
+import { createWorkspaceSyncOperationImplementations } from '../runtime/workspace-sync-operations.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
+import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
 
