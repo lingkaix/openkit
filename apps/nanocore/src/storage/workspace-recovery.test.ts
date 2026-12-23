@@ -323,15 +323,21 @@ describe('a restore that stopped', () => {
     }
   );
 
-  it.each([
-    ['its settings cannot be read', ['config', 'workspace.jsonc']],
-    [
-      'one of its records is half written',
-      ['threads', 'thread_half', 'turns', 'turn_half', 'turn.json'],
-    ],
-  ])(
-    'keeps the Workspace closed after the restore is undone when %s, now and after the next start',
-    async (_what, path) => {
+  it.each(
+    (
+      [
+        ['its settings cannot be read', ['config', 'workspace.jsonc']],
+        [
+          'one of its records is half written',
+          ['threads', 'thread_half', 'turns', 'turn_half', 'turn.json'],
+        ],
+      ] as const
+    ).flatMap(([what, path]) =>
+      (['the start of Core', 'a person'] as const).map((by) => [by, what, path] as const)
+    )
+  )(
+    'keeps the Workspace closed after %s undid the restore when %s, now and after the next start',
+    async (by, _what, path) => {
       // A-FLT-64, A-FLT-65
       const { workspaceId, owner } = team;
       const expectClosed = async (core: Core) => {
@@ -341,27 +347,25 @@ describe('a restore that stopped', () => {
             body: { code: 'recovery_required' },
           });
       };
-      for (const by of ['the start of Core', 'a person']) {
-        const { dataRoot, requestId, slot } = await interruptRestore('predecessor');
-        await placeCopy(dataRoot, slot, COPY_PLACES[1]);
-        const damaged = join(slot, 'predecessor', ...path);
-        await mkdir(dirname(damaged), { recursive: true });
-        await writeFile(damaged, '{"id":');
-        if (by === 'a person') {
-          closedPaths.push(slot);
-          await chmod(slot, 0o000);
-        }
-        let core = await start(dataRoot);
-        if (by === 'a person') {
-          await chmod(slot, 0o700);
-          for (let round = 0; round < 2; round += 1)
-            expect(ok(await recover(core, 'abandon', requestId)).disposition).toBe('abandoned');
-        }
-        await expectClosed(core);
-        await core.kill();
-        core = await start(dataRoot);
-        await expectClosed(core);
+      const { dataRoot, requestId, slot } = await interruptRestore('predecessor');
+      await placeCopy(dataRoot, slot, COPY_PLACES[1]);
+      const damaged = join(slot, 'predecessor', ...path);
+      await mkdir(dirname(damaged), { recursive: true });
+      await writeFile(damaged, '{"id":');
+      if (by === 'a person') {
+        closedPaths.push(slot);
+        await chmod(slot, 0o000);
       }
+      let core = await start(dataRoot);
+      if (by === 'a person') {
+        await chmod(slot, 0o700);
+        for (let round = 0; round < 2; round += 1)
+          expect(ok(await recover(core, 'abandon', requestId)).disposition).toBe('abandoned');
+      }
+      await expectClosed(core);
+      await core.kill();
+      core = await start(dataRoot);
+      await expectClosed(core);
     }
   );
 
