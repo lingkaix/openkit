@@ -138,8 +138,8 @@ it('runs a Tool with what the person may do, and only the offered ones', async (
   };
   ok(await submit({ input: 'How is the Workspace?' }));
   expect(offered).toEqual(expect.arrayContaining(['workspace_dashboard', 'memory_ask']));
-  // Work that a Worker does needs a person who confirms it.
-  expect(offered.filter((name) => /^task|shell/.test(name))).toEqual([]);
+  // The Assistant itself runs nothing on a machine.
+  expect(offered.filter((name) => /shell/.test(name))).toEqual([]);
 });
 
 it('offers the Assistant in the private conversation, and no new shared one', async () => {

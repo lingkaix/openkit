@@ -76,13 +76,13 @@ function addTurn(threadId: string, status: string): string {
 }
 
 let sequence = 0;
-/** One completed Turn with one message of the person in this Thread. */
+/** One completed Turn with one answer in this Thread. */
 function say(threadId: string, text: string): string {
   const turnId = addTurn(threadId, 'Completed');
   const owner = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
   const id = allocateEntityId('it');
   const value = {
-    type: 'user-message',
+    type: 'assistant-message',
     id,
     owner,
     threadId,
@@ -104,7 +104,7 @@ function say(threadId: string, text: string): string {
       ++sequence,
       id,
       JSON.stringify({ status: 'completed', ...inlineContentBody(owner, JSON.stringify(value)) }),
-      JSON.stringify({ id, threadId, turnId, type: 'user-message' })
+      JSON.stringify({ id, threadId, turnId, type: 'assistant-message' })
     );
   return id;
 }

@@ -324,11 +324,9 @@ describe('a confirmed proposal', () => {
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
+    const requestId = item.userInputRequestId;
     const other = ok(
-      await talking.call('goal.create', {
-        intent: 'Other work',
-        requestId: item.userInputRequestId,
-      })
+      await talking.call('goal.create', { intent: 'Other work', requestId }, requestId)
     );
     ok(await talking.answer(item, CONFIRM));
     await expect
