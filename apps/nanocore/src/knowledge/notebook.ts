@@ -153,6 +153,11 @@ export class KnowledgeNotebook {
     this.selectedRevision = input.selectedRevision;
   }
 
+  /** The bare repository that this notebook reads. */
+  get path(): string {
+    return this.repositoryPath;
+  }
+
   /** Builds fixed plumbing policy with ambient Git configuration, hooks, network and callbacks disabled. */
   private gitInvocation(args: readonly string[], input?: string, author = 'OpenKit') {
     try {

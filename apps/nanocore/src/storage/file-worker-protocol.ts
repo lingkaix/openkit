@@ -8,6 +8,8 @@ import type {
   ConfigSaveInput,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
+import type { OkfDocument } from '../knowledge/okf.js';
 import type {
   FileWorkerGatewaySupplyObservation,
   GatewaySupplySubscriptionPairInput,
@@ -115,6 +117,13 @@ export type FileWorkerRequest =
       readonly kind: 'list-notebook-pages';
       readonly repoPath: string;
       readonly revision: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-notebook-pages';
+      readonly repoPath: string;
+      readonly revision: string;
+      readonly ownerKind: KnowledgeOwnerScope['kind'];
     }
   | {
       readonly id: number;
@@ -722,6 +731,25 @@ export interface FileWorkerNotebookValidation {
     readonly target?: string;
   }[];
   readonly diagnosticsTruncated: boolean;
+}
+
+/** One stored notebook page, parsed and hashed inside the file worker. */
+export interface FileWorkerStoredNotebookPage {
+  readonly id: string;
+  readonly content: string;
+  readonly contentDigest: string;
+  readonly document: OkfDocument | null;
+  readonly sensitivity: string | null;
+  readonly isSensitive: boolean;
+  readonly sourceReferences: readonly string[];
+}
+
+/** The pages of one notebook revision, read inside the file worker. */
+export interface FileWorkerStoredNotebook {
+  readonly pages: readonly FileWorkerStoredNotebookPage[];
+  readonly pointerTexts: Readonly<Record<string, string>>;
+  readonly metadata: NotebookCommitMetadata;
+  readonly navigationIds: readonly string[];
 }
 
 /** One listed notebook page, parsed and hashed inside the file worker. */

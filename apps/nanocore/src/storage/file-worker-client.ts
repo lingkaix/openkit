@@ -42,6 +42,7 @@ import type {
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerSealClosureInput,
   FileWorkerStageWorkspaceRestoreResult,
+  FileWorkerStoredNotebook,
   FileWorkerSwapWorkspaceRestoreResult,
   FileWorkerSyncWorkspaceConfigNameResult,
   FileWorkerVerifyPlacedRestoreResult,
@@ -88,6 +89,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
@@ -580,6 +582,25 @@ export function fileWorkerListNotebookPages(
       signal
     )
     .then((res) => res.pages);
+}
+
+export function fileWorkerReadNotebookPages(
+  input: {
+    readonly repoPath: string;
+    readonly revision: string;
+    readonly ownerKind: 'workspace' | 'user' | 'server';
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerStoredNotebook> {
+  return sharedFileWorker.call<FileWorkerStoredNotebook>(
+    {
+      kind: 'read-notebook-pages',
+      repoPath: input.repoPath,
+      revision: input.revision,
+      ownerKind: input.ownerKind,
+    },
+    signal
+  );
 }
 
 export function fileWorkerValidateNotebookCandidate(

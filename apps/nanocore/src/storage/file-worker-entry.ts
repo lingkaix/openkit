@@ -61,6 +61,7 @@ import {
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument } from '../knowledge/okf.js';
 import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
@@ -87,6 +88,7 @@ import type {
   FileWorkerNotebookListPage,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerStoredNotebookPage,
   FileWorkerSyncWorkspaceConfigNameResult,
   RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
@@ -988,6 +990,35 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       }
       pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       return { pages };
+    }
+
+    case 'read-notebook-pages': {
+      // knowledge.retrieval used to parse every page on Main; 300 pages still held Main after list moved.
+      const notebook = new KnowledgeNotebook({
+        repositoryPath: request.repoPath,
+        selectedRevision: request.revision,
+      });
+      const { entries } = await notebook.inspectRevisionAsync(request.revision);
+      const allIds = Object.keys(entries).map((path) => path.slice(0, -3));
+      const isNavigation = (id: string) => {
+        const base = id.slice(id.lastIndexOf('/') + 1);
+        return base === 'index' || base === 'log';
+      };
+      const pageIds = allIds.filter((id) => id === 'index' || !isNavigation(id));
+      const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
+        pageIds,
+        sources: true,
+      });
+      const pages: FileWorkerStoredNotebookPage[] = [];
+      for (const id of pageIds)
+        pages.push(readNotebookPage(id, snapshot.files[`${id}.md`] as string, request.ownerKind));
+      const { files: _files, sources, ...metadata } = snapshot;
+      return {
+        pages,
+        pointerTexts: sources ?? {},
+        metadata,
+        navigationIds: allIds.filter(isNavigation),
+      };
     }
 
     case 'validate-notebook-candidate': {

@@ -1,20 +1,18 @@
-import { basename } from 'node:path';
-import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { formatReferenceUri, type KnowledgeOwnerScope } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
 import type { KnowledgeRetrievalExclusion } from '@openkit/protocol/retained';
 import { readOpenSources, type WorkSources } from '../runtime/source-lineage-read.js';
 import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
+import { fileWorkerReadNotebookPages } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
 import type { ControlKnowledgeHead } from './knowledge-records.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
 import { pageScopeOf } from './notebook-edit.js';
+import { readNotebookPage } from './notebook-page-read.js';
 import {
   type OkfDocument,
   parseKnowledgePageSourceReference,
-  parseOkfDocument,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
   stringListFrontmatterField,
@@ -105,31 +103,7 @@ export interface NotebookPages {
   readonly refresh: () => Promise<NotebookPages>;
 }
 
-/** How many pages one step reads before other work gets its turn. */
-const PAGES_PER_STEP = 8;
-
-/** Reads one page. What a person calls confidential in their own Memory is still for their own work. */
-function readPage(
-  id: string,
-  content: string,
-  owner: KnowledgeOwnerScope['kind']
-): Omit<NotebookPage, 'isOpen'> {
-  const { document, ok } = parseOkfDocument({ path: `knowledge/pages/${id}.md`, content });
-  const references = document && stringListFrontmatterField(document, 'source_refs');
-  const sensitivity = document && stringFrontmatterField(document, 'sensitivity');
-  return {
-    id,
-    content,
-    contentDigest: `sha256:${sha256Hex(content)}`,
-    document: ok ? document : null,
-    sensitivity,
-    isSensitive:
-      sensitivity === 'restricted' || (owner !== 'user' && sensitivity === 'confidential'),
-    sourceReferences: [...new Set(references ?? [])].sort((left, right) =>
-      Buffer.compare(Buffer.from(left), Buffer.from(right))
-    ),
-  };
-}
+export { readNotebookPage } from './notebook-page-read.js';
 
 /** A public address names nothing that this server keeps from anybody. */
 const isPublicAddress = (reference: string): boolean => /^https?:\/\//.test(reference);
@@ -140,7 +114,7 @@ export function isOpenByItself(
   content: string,
   owner: KnowledgeOwnerScope['kind']
 ): boolean {
-  const page = readPage(id, content, owner);
+  const page = readNotebookPage(id, content, owner);
   return (
     page.document !== null && !page.isSensitive && page.sourceReferences.every(isPublicAddress)
   );
@@ -215,30 +189,25 @@ export async function readStoredNotebook(
   signal: AbortSignal | undefined
 ): Promise<StoredNotebook> {
   const { knowledgeBaseId, notebook, ownerScope, revision } = given;
-  const { entries } = await notebook.inspectRevisionAsync(revision);
-  const allIds = Object.keys(entries).map((path) => path.slice(0, -'.md'.length));
-  const isNavigation = (id: string) => ['index', 'log'].includes(basename(id));
-  const pageIds = allIds.filter((id) => id === OVERVIEW_PAGE_ID || !isNavigation(id));
-  const {
-    files,
-    metadata,
-    sources: pointerTexts = {},
-  } = await notebook.readRevisionWithSourcesAsync(revision, { pageIds, sources: true });
-  const read: Omit<NotebookPage, 'isOpen'>[] = [];
-  for (const id of pageIds) {
-    read.push(readPage(id, files[`${id}.md`] as string, ownerScope.kind));
-    if (read.length % PAGES_PER_STEP === 0) await yieldToMain();
-  }
-  const pointers = await decode(pointerTexts);
+  // Retrieval used to parse every page on Main; 300 pages still held Main after the second parse stopped.
+  const stored = await fileWorkerReadNotebookPages(
+    {
+      repoPath: notebook.path,
+      revision,
+      ownerKind: ownerScope.kind,
+    },
+    signal
+  );
+  const pointers = await decode(stored.pointerTexts);
   signal?.throwIfAborted();
   return {
     ...given,
     pageScopeId: pageScopeOf(ownerScope, knowledgeBaseId),
-    metadata,
-    read,
-    navigationIds: allIds.filter(isNavigation),
+    metadata: stored.metadata,
+    read: stored.pages,
+    navigationIds: stored.navigationIds,
     pointers,
-    pointerTexts,
+    pointerTexts: stored.pointerTexts,
   };
 }
 
