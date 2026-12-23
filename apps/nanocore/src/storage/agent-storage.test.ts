@@ -1,20 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { agentOperations } from '../agents/agent-storage.js';
 import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
 import { createGate, respondGate } from '../runtime/gate.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
-import { controlStoreFor } from '../storage/control-store.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  assertLifecycleEffects,
-  declareLifecycleEffects,
-} from '../storage/lifecycle-commit-p03.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { agentOperations } from './agent-storage.js';
+import { controlStoreFor } from './control-store.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const caller = {
   kind: 'user' as const,
