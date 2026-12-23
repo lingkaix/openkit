@@ -18,7 +18,8 @@ Login quarantine is visible through the existing redacted Login inventory and Us
 
 - `vault-backend.ts`, `vault-encrypted-file-*`, `vault-key-file.ts`, and `vault-store-directory.ts` own the encrypted-file backend contract and material storage mechanics.
 - `removeSecretsOfWorkspaces` in `vault-encrypted-file-backend.ts` removes the stored secrets of deleted Workspaces, also while the Vault is locked. `../storage/README.md` tells when Core does it.
-- `vault-unlock-state.ts` owns the process-local locked or available backend state.
+- `vault-steps.ts` is what the file worker does for the Vault. Each step opens the store, does one thing and ends without a wait, so no other change of a secret comes between its check and its write.
+- `vault-unlock-state.ts` owns the process-local locked or available backend state. It holds the key and asks the file worker for each step.
 - `vault-references.ts`, `vault-grants.ts`, and `vault-use-records.ts` own non-secret durable Vault records.
 - `vault-references.ts` also owns idempotent insert evidence, active equal-or-next material-version advancement, and atomic dependent-state revocation.
 - `vault-use-audited-backend.ts` owns audited material resolution across server and workspace scopes.
@@ -30,6 +31,10 @@ Credential exposure without a current end remains exposed. The historical receip
 
 - The encrypted-file backend becomes available only after its raw 32-byte master key authenticates `header.json`; an empty store may initialize the header, while a non-empty headerless store fails closed without mutation.
 - `state.json` of a reference decides which material is stored. An interrupted write or revocation can leave other files; they are never listed or resolved, a revocation destroys them, and each unlock removes them. A complete version without any `state.json` stays on disk, because its state can be what was lost, and nothing uses it.
+- No file of the Vault is used on the main thread. A message to the file worker carries a copy of the key and the material of that one step, both move with it, and the side that is done with them wipes them. A reason that names a file stays in the log of the server.
+- A change runs under `asFileWriter`, so it waits while a copy of the whole deployment is made. A read does not wait for that copy. When the end of a change is lost, the caller gets `recovery_required`, and Core reads again which secrets there are.
+- `knownReferences()` answers without a wait from what Core last read. It is a hint for availability and permits nothing: each use of a secret decides on the file worker.
+- An expired version is refused by the time alone. A read leaves its file, and a later change on the file worker destroys it.
 - `vault-key-file.ts` accepts only an absolute regular non-symlink file owned by the process user with exact `0600` mode and exactly 32 raw bytes, using one bounded no-follow descriptor read.
 - `../bootstrap/vault.ts` may unlock the shared process state from the configured key file. Missing, invalid, or wrong keys remain a redacted non-critical degraded condition.
 - The unlock state owns one mutable key buffer. Failed replacement, lock, orderly shutdown, and exit cleanup zero owned material; key-file and operation callers zero their temporary buffers in `finally`.
@@ -92,7 +97,7 @@ The existing injection-plan/receipt list operations and binding deliver/replace/
 
 Runtime-token binding plans enter that same governed lifecycle boundary. Their Policy proposal identifies the host-managed token format and access-only disclosure without claiming a file target. A denial retains the final PermissionDecision and failed operation Audit before the runtime effect or material backend is entered. This admission does not install Login serving support. The executor's optional access-only port supplies the separate Core effect; authenticated private delivery and native completion remain separate requirements. Run the complete `src/vault/vault-use-audited-backend.test.ts` owner for the prepared-plan denial regression and existing material boundaries.
 
-The audited backend retains one actual material resolution over its original native Use and Audit acknowledgements. Before it returns material, it repeats the existing backend's synchronous non-material current-version validation, including exact prior-version grace. This validation shares the material resolver's authenticated key, revocation and expiry predicate and emits no second resolution or Use.
+The audited backend retains one actual material resolution over its original native Use and Audit acknowledgements. Before it returns material, it repeats the existing backend's non-material current-version validation, including exact prior-version grace. This validation shares the material resolver's authenticated key, revocation and expiry predicate and emits no second resolution or Use.
 
 `vault.grant-withdraw` withdraws one Workspace grant on a User-owned reference after the owner leaves the Workspace. Its fixed User primary admission retains the actual caller and User Policy/decision/Audit home, including a currently usable administrator. The body Workspace is an explicit mutation target, never a membership or content grant. The shared native grant-revoke owner repeats current actor, exact ownership and target checks after FIFO admission; its FULL acknowledgement precedes the existing joined runtime closure. User completion Audit uses the same native User capability owner and original Audit insert body. Closure failure retains recovery-required. This operation adds no User Worker admission or Login metadata store.
 

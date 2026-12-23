@@ -16,19 +16,18 @@ export function isServerMcpReference(
 }
 
 /** Requires the same active material identity and owner in Core and the existing backend inventory. */
-export function isCurrentServerMcpMaterial(
+export async function isCurrentServerMcpMaterial(
   backend: VaultBackend,
   reference: VaultReferenceRecord
-): boolean {
+): Promise<boolean> {
   if (
     backend.health().state !== 'available' ||
     !isServerMcpReference(reference) ||
     reference.status !== 'active'
   )
     return false;
-  const inventory = backend
-    .listReferences({ ownerScope: 'server', referenceId: reference.referenceId })
-    .find((item) => item.referenceId === reference.referenceId);
+  const { referenceId } = reference;
+  const [inventory] = await backend.listReferences({ ownerScope: 'server', referenceId });
   return (
     inventory !== undefined &&
     !inventory.revoked &&
@@ -39,7 +38,7 @@ export function isCurrentServerMcpMaterial(
     inventory.currentVersion === reference.currentVersion &&
     inventory.backendKind === reference.backendKind &&
     reference.backendKind === backend.kind &&
-    reference.backendLocator === `${backend.kind}://server/vault/${reference.referenceId}`
+    reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
   );
 }
 

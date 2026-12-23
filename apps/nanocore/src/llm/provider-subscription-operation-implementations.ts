@@ -64,6 +64,10 @@ const ERROR_RESPONSES = {
     409,
     'A Codex reset result is unknown; retry its original request.',
   ],
+  recovery_required: [
+    409,
+    'Nobody knows whether this change of the account was made. Read the account first.',
+  ],
 } as const;
 
 /** Native account and quota dependencies; provider identity remains data in the exact pair. */

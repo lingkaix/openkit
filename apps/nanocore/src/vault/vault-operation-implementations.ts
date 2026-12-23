@@ -66,12 +66,12 @@ import {
   recordVaultAdminAuditEvent,
   recordVaultAuditEvent,
 } from './vault-admin-audit-events.js';
+import { VaultBackendError, VaultChangeUnknownError } from './vault-backend.js';
 import {
   createVaultGrantRequestImplementations,
   type GovernReviewedGrantIssue,
 } from './vault-grant-requests.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
-import { loadEncryptedFileVaultKeyFile } from './vault-key-file.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultGrantOffMain,
@@ -115,6 +115,10 @@ const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
 /** Nobody has proved yet that every Worker that got a withdrawn credential is stopped. */
 const UNPROVED = 'credential_containment_unresolved';
 const SAME_REQUEST = 'Send the same request again';
+/** Nobody knows whether the change of a secret, or of its record, was made. */
+const isUnknownEnd = (error: unknown) =>
+  error instanceof VaultChangeUnknownError ||
+  (error instanceof ControlStoreWorkerError && error.commit === 'unknown');
 const isUnproved = (error: unknown): error is OperationError =>
   error instanceof OperationError && error.code === UNPROVED;
 
@@ -1297,7 +1301,7 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
       if (action === 'create') {
         const referenceId = allocateEntityId('vault');
-        const inventory = backend.store({
+        const inventory = await backend.store({
           referenceId,
           material: input.material!,
           metadata: { ownerScope: 'workspace', workspaceId },
@@ -1335,10 +1339,12 @@ export function createVaultOperationImplementations(dependencies: {
       if (reference.status !== 'active' && !(action === 'revoke' && reference.status === 'revoked'))
         return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
       /** A use needs the exact version that Core knows. A revocation needs only the owner. */
-      const validateInventory = () => {
-        const inventory = backend
-          .listReferences({ ownerScope: 'workspace', workspaceId, referenceId })
-          .find((entry) => entry.referenceId === referenceId);
+      const validateInventory = async () => {
+        const [inventory] = await backend.listReferences({
+          ownerScope: 'workspace',
+          workspaceId,
+          referenceId,
+        });
         if (
           !inventory ||
           inventory.revoked ||
@@ -1362,7 +1368,7 @@ export function createVaultOperationImplementations(dependencies: {
           () => publicMutation('reference-revoke', { referenceId }, c, reference),
           async () => {
             try {
-              backend.revoke({ referenceId, owner });
+              await backend.revoke({ referenceId, owner });
             } catch (error) {
               await audit('failed');
               throw error;
@@ -1372,7 +1378,7 @@ export function createVaultOperationImplementations(dependencies: {
         );
         return projectReference(result);
       }
-      validateInventory();
+      await validateInventory();
       if (action === 'grant') {
         if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
           return vaultFailure('Grant expiry must be in the future.', 'invalid_request', 400);
@@ -1417,7 +1423,11 @@ export function createVaultOperationImplementations(dependencies: {
         return grant as WorkspaceVaultGrant;
       }
       assertCoreMayRotateCredentialFamily(reference);
-      const rotated = backend.rotate({ referenceId, material: input.material! });
+      const rotated = await backend.rotate({
+        referenceId,
+        material: input.material!,
+        expectedVersion: reference.currentVersion,
+      });
       const result = await publicMutation(
         'reference-advance',
         {
@@ -1431,11 +1441,19 @@ export function createVaultOperationImplementations(dependencies: {
       await audit('succeeded');
       return projectReference(result);
     } catch (error) {
-      if (error instanceof OperationError) throw error;
-      const unknown = error instanceof ControlStoreWorkerError && error.commit === 'unknown';
+      // Another change of this secret came first.
+      if (error instanceof VaultBackendError && error.code === 'version-expired')
+        return vaultFailure(
+          'Vault storage requires inspection.',
+          'vault_recovery_required',
+          409,
+          error
+        );
+      const unknown = isUnknownEnd(error);
+      if (error instanceof OperationError && !unknown) throw error;
       if (storedReferenceId && !unknown) {
         try {
-          backend.revoke({ referenceId: storedReferenceId });
+          await backend.revoke({ referenceId: storedReferenceId });
         } catch {
           /* Failed cleanup requires inspection. */
         }
@@ -1595,9 +1613,7 @@ export function createVaultOperationImplementations(dependencies: {
         }
 
         let reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
-        const inventory = backend
-          .listReferences({ ownerScope: 'server', referenceId })
-          .find((candidate) => candidate.referenceId === referenceId);
+        const [inventory] = await backend.listReferences({ ownerScope: 'server', referenceId });
 
         if (Boolean(reference) !== Boolean(inventory)) {
           return providerApiKeyError(
@@ -1609,7 +1625,7 @@ export function createVaultOperationImplementations(dependencies: {
         }
 
         if (!reference && !inventory) {
-          const stored = backend.store({
+          const stored = await backend.store({
             material: input.apiKey,
             metadata: { ownerScope: 'server' },
             referenceId,
@@ -1686,7 +1702,11 @@ export function createVaultOperationImplementations(dependencies: {
 
           await c.recheckAdmission?.();
           assertCoreMayRotateCredentialFamily(reference);
-          const rotated = backend.rotate({ material: input.apiKey, referenceId });
+          const rotated = await backend.rotate({
+            material: input.apiKey,
+            referenceId,
+            expectedVersion: inventory.currentVersion,
+          });
           reference = await publicMutation(
             'reference-advance',
             {
@@ -1711,14 +1731,14 @@ export function createVaultOperationImplementations(dependencies: {
 
         return response;
       } catch (error) {
-        if (error instanceof OperationError) throw error;
-        const unknown = error instanceof ControlStoreWorkerError && error.commit === 'unknown';
+        const unknown = isUnknownEnd(error);
+        if (error instanceof OperationError && !unknown) throw error;
         let recoveryRequired = unknown;
 
         if (storedNewMaterial && !unknown) {
           recoveryRequired = true;
           try {
-            vaultUnlockState.backend().revoke({ referenceId });
+            await vaultUnlockState.backend().revoke({ referenceId });
           } catch (error) {
             if (error instanceof OperationError) throw error;
             // The failed write remains recovery-required whether cleanup settles or not.
@@ -1789,15 +1809,14 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault unlock rate limit exceeded.', 'vault_unlock_rate_limited', 429);
       }
 
-      let masterKey: Buffer | undefined;
-
+      // Attempts that arrive together each count from their start.
+      rememberVaultUnlockFailure(c);
       try {
         const keyFilePath =
           dependencies.runtimeConfigManager?.current().openKitConfig.vault?.encryptedFile
             ?.keyFilePath;
-        if (!dataRoot || !keyFilePath) throw new Error('Vault unlock source is unavailable.');
-        masterKey = loadEncryptedFileVaultKeyFile({ dataRoot, keyFilePath });
-        unlockState.unlock({ masterKey });
+        if (!keyFilePath) throw new Error('Vault unlock source is unavailable.');
+        await unlockState.unlock({ keyFilePath });
         clearVaultUnlockFailures(c);
         await recordVaultAdminAudit(c, {
           action: 'vault.unlock',
@@ -1808,7 +1827,6 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultAdminStatus();
       } catch (error) {
         if (error instanceof OperationError) throw error;
-        rememberVaultUnlockFailure(c);
         await recordVaultAdminAudit(c, {
           action: 'vault.unlock',
           errorCode: 'vault_unlock_failed',
@@ -1817,8 +1835,6 @@ export function createVaultOperationImplementations(dependencies: {
         });
 
         return vaultFailure('Vault unlock failed.', 'vault_unlock_failed', 400, error);
-      } finally {
-        masterKey?.fill(0);
       }
     },
     'vault.bootstrap-codex-auth': async (input, c) => {
@@ -1877,7 +1893,7 @@ export function createVaultOperationImplementations(dependencies: {
               'vault_backend_not_available',
               423
             );
-          backend.store({
+          await backend.store({
             material,
             referenceId,
             metadata: { ownerScope: 'user', userId: actor.userId },
@@ -1951,7 +1967,7 @@ export function createVaultOperationImplementations(dependencies: {
       }
 
       try {
-        const inventory = backend.store({
+        const inventory = await backend.store({
           material: Buffer.from(input.materialBase64, 'base64'),
           metadata: { ownerScope: 'workspace', workspaceId },
           referenceId,

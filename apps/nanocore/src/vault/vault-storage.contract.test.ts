@@ -72,7 +72,7 @@ afterEach(async () => {
   }
 });
 
-function setupVaultFixture(): {
+async function setupVaultFixture(): Promise<{
   dataRoot: string;
   coreDb: CoreDb;
   workspaceDb: WorkspaceDb;
@@ -81,7 +81,8 @@ function setupVaultFixture(): {
   localActor: Actor;
   context: AdmittedOperationContext;
   unlockState: ReturnType<typeof createVaultUnlockState>;
-} {
+  masterKey: Uint8Array;
+}> {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-contract-'));
   tempRoots.push(dataRoot);
 
@@ -152,9 +153,10 @@ function setupVaultFixture(): {
   };
   const unlockState = createVaultUnlockState({
     backendKind: 'encrypted-file',
-    storeDir: join(dataRoot, 'vault-store'),
+    dataRoot,
   });
-  unlockState.unlock({ masterKey: randomBytes(32) });
+  const masterKey = randomBytes(32);
+  await unlockState.unlock({ masterKey });
 
   return {
     dataRoot,
@@ -165,12 +167,13 @@ function setupVaultFixture(): {
     localActor,
     context,
     unlockState,
+    masterKey,
   };
 }
 
 describe('Vault Tier 1 storage contracts', () => {
   it('refuses plans and receipts on revoked or expired grants immediately and cascades revocation', async () => {
-    const { dataRoot, workspaceId, ownerUserId } = setupVaultFixture();
+    const { dataRoot, workspaceId, ownerUserId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const grantId = allocateEntityId('grant');
     const planId = `plan_${randomUUID()}`;
@@ -337,7 +340,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('enforces strictly monotonic grant narrowing with atomic audit and cascades prior plans', async () => {
-    const { dataRoot, workspaceId, ownerUserId } = setupVaultFixture();
+    const { dataRoot, workspaceId, ownerUserId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const wideGrantId = allocateEntityId('grant');
     const narrowGrantId = allocateEntityId('grant');
@@ -423,7 +426,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('seals active Workspace Vault plans, receipts, and run-bound tokens atomically (RG-B5)', async () => {
-    const { dataRoot, coreDb, workspaceId, ownerUserId } = setupVaultFixture();
+    const { dataRoot, coreDb, workspaceId, ownerUserId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const grantId = allocateEntityId('grant');
     const planId = `plan_${randomUUID()}`;
@@ -517,7 +520,7 @@ describe('Vault Tier 1 storage contracts', () => {
 
   it('serves Vault and Server MCP operations with zero Main SQLite prepares and zero secret leakage', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, localActor, context, unlockState } =
-      setupVaultFixture();
+      await setupVaultFixture();
     const secretValue = `vault-tier1-secret-${randomBytes(12).toString('hex')}`;
     const rotatedValue = `vault-tier1-rotated-${randomBytes(12).toString('hex')}`;
 
@@ -611,14 +614,14 @@ describe('Vault Tier 1 storage contracts', () => {
 
   it('verifies checkVaultGrantCommandIntentAsync off Main with zero Main SQLite prepares', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, ownerUserId, localActor, unlockState } =
-      setupVaultFixture();
+      await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const threadId = allocateEntityId('th');
     const turnId = allocateEntityId('tu');
     const requestId = allocateEntityId('ar');
     const now = new Date().toISOString();
 
-    unlockState.backend().store({
+    await unlockState.backend().store({
       referenceId,
       material: `intent-secret-${randomBytes(8).toString('hex')}`,
       metadata: { ownerScope: 'workspace', workspaceId },
@@ -730,7 +733,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('binds Server MCP grant creation to one receipted grant and rejects grant-ID conflicts (A1)', async () => {
-    const { dataRoot, localActor, context, unlockState } = setupVaultFixture();
+    const { dataRoot, localActor, context, unlockState } = await setupVaultFixture();
     const serverMcpOps = createServerMcpVaultOperationImplementations({
       dataRoot,
       vaultUnlockState: unlockState,
@@ -814,7 +817,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('refuses Workspace receipts after grant expiry, delayed revocation races, or version advance (A2)', async () => {
-    const { dataRoot, workspaceId } = setupVaultFixture();
+    const { dataRoot, workspaceId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const now = new Date().toISOString();
 
@@ -955,7 +958,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('refuses a conflicting Vault use under an existing useId without appending its audit (A3)', async () => {
-    const { dataRoot, workspaceId, ownerUserId } = setupVaultFixture();
+    const { dataRoot, workspaceId, ownerUserId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const grantId = allocateEntityId('grant');
     const useId = allocateEntityId('vu');
@@ -1054,17 +1057,12 @@ describe('Vault Tier 1 storage contracts', () => {
       localActor,
       context,
       unlockState,
-    } = setupVaultFixture();
+      masterKey,
+    } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const threadId = allocateEntityId('th');
     const now = new Date().toISOString();
-    const masterKey = randomBytes(32);
-    const localUnlock = createVaultUnlockState({
-      backendKind: 'encrypted-file',
-      storeDir: join(dataRoot, 'vault-store-b1'),
-    });
-    localUnlock.unlock({ masterKey });
-    localUnlock.backend().store({
+    await unlockState.backend().store({
       referenceId,
       material: `b1-secret-${randomBytes(8).toString('hex')}`,
       metadata: { ownerScope: 'workspace', workspaceId },
@@ -1093,7 +1091,7 @@ describe('Vault Tier 1 storage contracts', () => {
     const vaultOps = createVaultOperationImplementations({
       coreDb: { dataRoot },
       dataRoot,
-      vaultUnlockState: localUnlock,
+      vaultUnlockState: unlockState,
       policyInterception: new PolicyInterception(),
       readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     });
@@ -1178,7 +1176,7 @@ describe('Vault Tier 1 storage contracts', () => {
         });
 
         // A locked Vault refuses before claiming the approval so unlocking still succeeds.
-        localUnlock.lock();
+        unlockState.lock();
         await expect(
           vaultOps['vault.grant-issue'](
             { workspaceId, threadId, approvalRequestId: requestId },
@@ -1186,7 +1184,7 @@ describe('Vault Tier 1 storage contracts', () => {
           )
         ).rejects.toMatchObject({ code: 'vault_backend_not_available', status: 423 });
 
-        localUnlock.unlock({ masterKey });
+        await unlockState.unlock({ masterKey });
         const issued = await vaultOps['vault.grant-issue'](
           { workspaceId, threadId, approvalRequestId: requestId },
           context
@@ -1310,7 +1308,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('refuses receipt and plan replays when material version differs while preserving exact-retry status (round 2 A1)', async () => {
-    const { dataRoot, workspaceId } = setupVaultFixture();
+    const { dataRoot, workspaceId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const grantId = allocateEntityId('grant');
     const planId = `plan_${randomUUID()}`;
@@ -1434,7 +1432,7 @@ describe('Vault Tier 1 storage contracts', () => {
 
   it('refuses an expired approved grant request before consuming its Gate claim (round 2 A2)', async () => {
     const { dataRoot, workspaceId, ownerUserId, localActor, context, unlockState } =
-      setupVaultFixture();
+      await setupVaultFixture();
 
     const threadId = allocateEntityId('th');
     const now = new Date().toISOString();
@@ -1544,7 +1542,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('allocates genuine UUIDv7 grant IDs via receipt.allocatedIdField and rejects expired-receipt replays on prior effect (round 2 A3)', async () => {
-    const { dataRoot, coreDb, localActor, context, unlockState } = setupVaultFixture();
+    const { dataRoot, coreDb, localActor, context, unlockState } = await setupVaultFixture();
     const serverMcpOps = createServerMcpVaultOperationImplementations({
       dataRoot,
       vaultUnlockState: unlockState,
@@ -1648,7 +1646,7 @@ describe('Vault Tier 1 storage contracts', () => {
   });
 
   it('enforces delayed revocation, secret rotation, and Workspace seal via readsOwnerOf/ownerTx with zero server_settings fences (round 2 A4)', async () => {
-    const { dataRoot, coreDb, workspaceId } = setupVaultFixture();
+    const { dataRoot, coreDb, workspaceId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const grantRevokeId = allocateEntityId('grant');
     const grantRotateId = allocateEntityId('grant');
@@ -1823,7 +1821,7 @@ describe('Vault Tier 1 storage contracts', () => {
 
   it('retains delegated credential-family writer across storage worker restart and refuses rotation with credential_family_busy (family 16)', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, localActor, context, unlockState } =
-      setupVaultFixture();
+      await setupVaultFixture();
     // Close test-only fixture handles so clean-at-rest restart can checkpoint and close WAL files.
     workspaceDb.sqlite.close();
     coreDb.sqlite.close();

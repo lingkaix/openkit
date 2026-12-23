@@ -10,19 +10,19 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { checkBootVaultBackend } from './vault.js';
 
 describe('boot vault backend check', () => {
-  it('unlocks an encrypted-file backend from a valid owner-only key file', () => {
+  it('unlocks an encrypted-file backend from a valid owner-only key file', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-valid-key-'));
     const keyRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-key-root-'));
     const keyFilePath = join(keyRoot, 'vault.key');
     const masterKey = Buffer.alloc(32, 0x11);
     const vaultUnlockState = createVaultUnlockState({
       backendKind: 'encrypted-file',
-      storeDir: join(dataRoot, 'vault'),
+      dataRoot,
     });
     writeFileSync(keyFilePath, masterKey, { mode: 0o600 });
 
     try {
-      expect(checkBootVaultBackend({ dataRoot, keyFilePath, vaultUnlockState } as never)).toEqual({
+      expect(await checkBootVaultBackend({ keyFilePath, vaultUnlockState })).toEqual({
         status: 'ok',
       });
       expect(vaultUnlockState.backend().health()).toMatchObject({
@@ -37,21 +37,20 @@ describe('boot vault backend check', () => {
     }
   });
 
-  it('keeps an encrypted-file backend locked when the configured key file is missing', () => {
+  it('keeps an encrypted-file backend locked when the configured key file is missing', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-missing-key-'));
     const keyRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-key-root-'));
     const vaultUnlockState = createVaultUnlockState({
       backendKind: 'encrypted-file',
-      storeDir: join(dataRoot, 'vault'),
+      dataRoot,
     });
 
     try {
       expect(
-        checkBootVaultBackend({
-          dataRoot,
+        await checkBootVaultBackend({
           keyFilePath: join(keyRoot, 'missing.key'),
           vaultUnlockState,
-        } as never)
+        })
       ).toMatchObject({
         status: 'degraded',
         reason: {
@@ -69,22 +68,21 @@ describe('boot vault backend check', () => {
     }
   });
 
-  it('keeps an existing encrypted-file store locked when the key is wrong without leaking secrets', () => {
+  it('keeps an existing encrypted-file store locked when the key is wrong without leaking secrets', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-wrong-key-'));
     const keyRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-key-root-'));
     const keyFilePath = join(keyRoot, 'wrong-vault.key');
-    const storeDir = join(dataRoot, 'vault');
     const correctKey = Buffer.alloc(32, 0x22);
     const wrongKey = Buffer.alloc(32, 0x33);
-    const initializingState = createVaultUnlockState({ backendKind: 'encrypted-file', storeDir });
-    const vaultUnlockState = createVaultUnlockState({ backendKind: 'encrypted-file', storeDir });
+    const initializingState = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    const vaultUnlockState = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
 
     try {
-      initializingState.unlock({ masterKey: correctKey });
+      await initializingState.unlock({ masterKey: correctKey });
       initializingState.lock();
       writeFileSync(keyFilePath, wrongKey, { mode: 0o600 });
 
-      const outcome = checkBootVaultBackend({ dataRoot, keyFilePath, vaultUnlockState } as never);
+      const outcome = await checkBootVaultBackend({ keyFilePath, vaultUnlockState });
       const serializedOutcome = JSON.stringify(outcome);
 
       expect(outcome).toMatchObject({
@@ -116,7 +114,7 @@ describe('boot vault backend check', () => {
     ['parent-directory symlink', true],
   ] as const)(
     'keeps the backend locked when a %s resolves beneath the Data Root',
-    (_, useAlias) => {
+    async (_, useAlias) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-internal-key-'));
       const aliasRoot = mkdtempSync(join(tmpdir(), 'openkit-boot-vault-key-alias-'));
       const keyFilePath = join(dataRoot, 'vault.key');
@@ -125,7 +123,7 @@ describe('boot vault backend check', () => {
       const masterKey = Buffer.alloc(32, 0x44);
       const vaultUnlockState = createVaultUnlockState({
         backendKind: 'encrypted-file',
-        storeDir: join(dataRoot, 'vault'),
+        dataRoot,
       });
       writeFileSync(keyFilePath, masterKey, { mode: 0o600 });
       if (useAlias) {
@@ -135,11 +133,10 @@ describe('boot vault backend check', () => {
       try {
         expect
           .soft(
-            checkBootVaultBackend({
-              dataRoot,
+            await checkBootVaultBackend({
               keyFilePath: configuredKeyFilePath,
               vaultUnlockState,
-            } as never)
+            })
           )
           .toMatchObject({
             status: 'degraded',
@@ -152,7 +149,7 @@ describe('boot vault backend check', () => {
           kind: 'encrypted-file',
           state: 'locked',
         });
-        expect(existsSync(join(dataRoot, 'vault', 'header.json'))).toBe(false);
+        expect(existsSync(join(dataRoot, 'server', 'vault', 'header.json'))).toBe(false);
       } finally {
         vaultUnlockState.lock();
         masterKey.fill(0);

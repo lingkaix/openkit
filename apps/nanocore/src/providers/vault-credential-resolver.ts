@@ -83,6 +83,7 @@ export function createVaultProviderCredentialResolver(
 
 /**
  * Creates the live credential-presence predicate without resolving Vault material or recording use.
+ * It answers from what Core last read of the Vault, and permits nothing: a use asks the Vault itself.
  *
  * @param input Dispatch's same non-Vault fallback and optional Core reference authority.
  * @returns Whether an explicit reference has a usable fallback value or active server Vault metadata.
@@ -104,7 +105,7 @@ export function createProviderCredentialConfigured(input: {
     }
     try {
       const entry = backend
-        .listReferences({ ownerScope: 'server', referenceId })
+        .knownReferences()
         .find((candidate) => candidate.referenceId === referenceId);
       if (
         !entry ||
@@ -186,7 +187,7 @@ export async function revokeVaultProviderCredential(
     if (!(await isServerProviderKey(input.coreDb, backend, referenceId))) {
       throw new Error('Vault storage requires inspection.');
     }
-    backend.revoke({ referenceId, owner: { ownerScope: 'server' } });
+    await backend.revoke({ referenceId, owner: { ownerScope: 'server' } });
     await revokeVaultReference(input.coreDb, { referenceId });
   } catch (cause) {
     throw new VaultBackendError(

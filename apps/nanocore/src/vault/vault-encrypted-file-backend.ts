@@ -5,7 +5,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removeTree } from '../storage/stored-trees.js';
 import {
   assertVaultEntryMetadata,
-  type VaultBackend,
   VaultBackendError,
   type VaultEntryMetadata,
   type VaultListReferencesInput,
@@ -13,7 +12,6 @@ import {
   type VaultResolveInput,
   type VaultRevokeInput,
   type VaultRotateInput,
-  type VaultSecretMaterial,
   type VaultStoreInput,
 } from './vault-backend.js';
 import {
@@ -44,16 +42,18 @@ const STATE_TEMP_FILE_PATTERN =
 interface CreateEncryptedFileVaultBackendInput {
   /** Absolute encrypted-file vault store directory. */
   readonly storeDir: string;
-  /** Owned mutable 32-byte master key shared with the caller's unlock state. */
+  /** Owned mutable 32-byte master key. */
   readonly masterKey: Uint8Array;
-  /** Optional lifecycle check used to invalidate retained backend references. */
-  readonly isKeyActive?: () => boolean;
   /** Milliseconds prior versions remain resolvable after rotation. */
   readonly rotationGraceMs?: number;
   /** Optional deterministic clock. */
   readonly now?: () => string;
-  /** Internal read-only mode used for non-mutating off-Main observation. */
-  readonly readOnly?: boolean;
+  /**
+   * What this use of the store does. `open` makes the store when it is not there and removes what
+   * interrupted writes left. `change` uses a store that is open. `read` changes no file: it refuses
+   * expired versions as the others do, and only names them in `expired`.
+   */
+  readonly use?: 'open' | 'change' | 'read';
 }
 
 /** Exact durable encrypted-file reference state. */
@@ -101,15 +101,16 @@ interface RevocationArtifactInventory {
 }
 
 /**
- * Creates an unlocked encrypted-file Vault backend.
+ * Opens the encrypted files of the Vault. All of it reads and writes files at once, so only the file
+ * worker runs it; everybody else uses the `VaultBackend` of `vault-unlock-state.ts`.
  *
  * @param input Store directory, master key, and optional lifecycle settings.
- * @returns Authenticated encrypted-file backend.
+ * @returns The authenticated store.
  * @throws VaultBackendError when the store cannot be initialized or authenticated.
  */
 export function createEncryptedFileVaultBackend(
   input: CreateEncryptedFileVaultBackendInput
-): VaultBackend {
+): EncryptedFileVaultBackend {
   try {
     return new EncryptedFileVaultBackend(input);
   } catch (error) {
@@ -137,9 +138,9 @@ export function observeEncryptedFileVaultReferencesReadOnly(input: {
     storeDir: input.storeDir,
     masterKey: input.masterKey,
     ...(input.now ? { now: input.now } : {}),
-    readOnly: true,
+    use: 'read',
   });
-  return backend.observeReferencesReadOnly(input.filter);
+  return backend.listReferences(input.filter);
 }
 
 /**
@@ -235,12 +236,13 @@ function ownerOfReference(
   return names.length === 0 ? {} : null;
 }
 
-/** Unlocked encrypted-file Vault backend. */
-class EncryptedFileVaultBackend implements VaultBackend {
-  public readonly kind = 'encrypted-file' as const;
+/** The encrypted files of the Vault, opened with their key. */
+class EncryptedFileVaultBackend {
+  /** References with expired versions that a read found and left in place. */
+  public readonly expired = new Set<string>();
   private readonly storeDir: string;
   private readonly masterKey: Uint8Array;
-  private readonly isKeyActive: () => boolean;
+  private readonly isReader: boolean;
   private readonly rotationGraceMs: number;
   private readonly now: () => string;
 
@@ -252,10 +254,10 @@ class EncryptedFileVaultBackend implements VaultBackend {
    */
   public constructor(input: CreateEncryptedFileVaultBackendInput) {
     this.masterKey = input.masterKey;
-    this.isKeyActive = input.isKeyActive ?? (() => true);
+    this.isReader = input.use === 'read';
     this.rotationGraceMs = input.rotationGraceMs ?? 0;
     this.now = input.now ?? (() => new Date().toISOString());
-    if (input.readOnly) {
+    if (input.use === 'read' || input.use === 'change') {
       verifyEncryptedFileVaultKey(input.storeDir, this.masterKey);
       this.storeDir = assertEncryptedFileVaultDirectory(input.storeDir);
     } else {
@@ -268,28 +270,13 @@ class EncryptedFileVaultBackend implements VaultBackend {
   }
 
   /**
-   * Returns redacted backend health.
-   *
-   * @returns Current available or locked health projection.
-   */
-  public health(): ReturnType<VaultBackend['health']> {
-    return this.isKeyActive()
-      ? {
-          diagnostic: 'encrypted-file vault backend is unlocked',
-          kind: this.kind,
-          state: 'available',
-        }
-      : { diagnostic: 'encrypted-file vault backend is locked', kind: this.kind, state: 'locked' };
-  }
-
-  /**
    * Resolves one authenticated material version.
    *
    * @param input Reference id and optional version.
    * @returns Decrypted secret material.
    * @throws VaultBackendError when state, attribution, authentication, or expiry checks fail.
    */
-  public resolve(input: VaultResolveInput): VaultSecretMaterial {
+  public resolve(input: VaultResolveInput): Uint8Array {
     const version = this.requireResolutionVersion(input);
     return openEncryptedFileVaultEntry({
       masterKey: this.masterKey,
@@ -317,7 +304,6 @@ class EncryptedFileVaultBackend implements VaultBackend {
    * @throws VaultBackendError when the addressed generation cannot be used.
    */
   private requireResolutionVersion(input: VaultResolveInput): number {
-    this.assertKeyActive();
     this.assertReferenceId(input.referenceId);
     if (input.version !== undefined) {
       assertSafeMaterialVersion(input.version);
@@ -330,9 +316,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
 
     const version = input.version ?? snapshot.state.currentVersion;
     if (this.isExpired(snapshot.state, version)) {
-      if (snapshot.entries.has(version)) {
-        this.destroyVersion(input.referenceId, version);
-      }
+      if (snapshot.entries.has(version)) this.letGoOfVersion(input.referenceId, version);
       throw new VaultBackendError('version-expired', 'Vault reference material version expired.');
     }
     if (!snapshot.entries.has(version)) {
@@ -350,7 +334,6 @@ class EncryptedFileVaultBackend implements VaultBackend {
    * @throws VaultBackendError when the reference exists or material cannot be stored.
    */
   public store(input: VaultStoreInput): VaultReferenceInventoryEntry {
-    this.assertKeyActive();
     this.assertReferenceId(input.referenceId);
     assertVaultEntryMetadata(input.metadata);
 
@@ -400,15 +383,20 @@ class EncryptedFileVaultBackend implements VaultBackend {
    * @throws VaultBackendError when the current reference is not strictly valid and active.
    */
   public rotate(input: VaultRotateInput): VaultReferenceInventoryEntry {
-    this.assertKeyActive();
     this.assertReferenceId(input.referenceId);
     const snapshot = this.requireSnapshot(input.referenceId);
     if (snapshot.state.revoked) {
       throw new VaultBackendError('reference-revoked', 'Vault reference material is revoked.');
     }
 
+    if (
+      input.expectedVersion !== undefined &&
+      input.expectedVersion !== snapshot.state.currentVersion
+    )
+      throw new VaultBackendError('version-expired', 'Vault material generation changed.');
+
     for (const version of snapshot.entries.keys()) {
-      if (this.isExpired(snapshot.state, version)) this.destroyVersion(input.referenceId, version);
+      if (this.isExpired(snapshot.state, version)) this.letGoOfVersion(input.referenceId, version);
     }
     const updatedAt = this.now();
     if (snapshot.state.currentVersion === Number.MAX_SAFE_INTEGER) {
@@ -456,7 +444,6 @@ class EncryptedFileVaultBackend implements VaultBackend {
    * @throws VaultBackendError when any discovered material cannot be safely attributed.
    */
   public revoke(input: VaultRevokeInput): VaultReferenceInventoryEntry {
-    this.assertKeyActive();
     this.assertReferenceId(input.referenceId);
     const artifacts = this.revocationArtifacts(input.referenceId);
     let state: EncryptedFileReferenceState | undefined;
@@ -540,26 +527,14 @@ class EncryptedFileVaultBackend implements VaultBackend {
    * @throws VaultBackendError when a selected reference is inconsistent.
    */
   public listReferences(input: VaultListReferencesInput = {}): VaultReferenceInventoryEntry[] {
-    this.assertKeyActive();
     if (input.referenceId !== undefined) this.assertReferenceId(input.referenceId);
     return this.inventoryOf(input, (referenceId) => {
       const snapshot = this.requireSnapshot(referenceId);
       for (const version of snapshot.entries.keys()) {
-        if (this.isExpired(snapshot.state, version)) this.destroyVersion(referenceId, version);
+        if (this.isExpired(snapshot.state, version)) this.letGoOfVersion(referenceId, version);
       }
       return this.inventory(referenceId, snapshot);
     });
-  }
-
-  /** Lists authenticated non-secret inventory without modifying or deleting expired versions. */
-  public observeReferencesReadOnly(
-    input: VaultListReferencesInput = {}
-  ): VaultReferenceInventoryEntry[] {
-    this.assertKeyActive();
-    if (input.referenceId !== undefined) this.assertReferenceId(input.referenceId);
-    return this.inventoryOf(input, (referenceId) =>
-      this.inventory(referenceId, this.requireSnapshot(referenceId))
-    );
   }
 
   /**
@@ -595,7 +570,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
   ): VaultReferenceInventoryEntry {
     return {
       ...metadataFields(snapshot.state.metadata),
-      backendKind: this.kind,
+      backendKind: 'encrypted-file',
       currentVersion: snapshot.state.currentVersion,
       referenceId,
       revoked: snapshot.state.revoked,
@@ -821,6 +796,12 @@ class EncryptedFileVaultBackend implements VaultBackend {
     };
   }
 
+  /** Ends an expired version. Time alone already refuses it, so a read may leave its file. */
+  private letGoOfVersion(referenceId: string, version: number): void {
+    if (this.isReader) this.expired.add(referenceId);
+    else this.destroyVersion(referenceId, version);
+  }
+
   /**
    * Removes one already authenticated material version.
    *
@@ -875,17 +856,6 @@ class EncryptedFileVaultBackend implements VaultBackend {
   private assertReferenceId(referenceId: string): void {
     if (!SAFE_REFERENCE_ID_PATTERN.test(referenceId)) {
       throw unavailable('Vault reference id is not safe for encrypted-file backend paths.');
-    }
-  }
-
-  /**
-   * Rejects operations through a retained backend after lock or replacement.
-   *
-   * @throws VaultBackendError when this instance no longer owns the active key.
-   */
-  private assertKeyActive(): void {
-    if (!this.isKeyActive()) {
-      throw new VaultBackendError('vault-locked', 'Vault backend is locked.');
     }
   }
 }

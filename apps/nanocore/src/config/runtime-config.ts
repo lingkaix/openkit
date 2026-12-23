@@ -244,7 +244,7 @@ interface RuntimeConfigManagerOptions {
   /** The listener owner's bounded check for a new valid public certificate generation. */
   checkListenerTlsChange?: NativeTlsReloadCheck | undefined;
   /** Authenticate a replacement unlock source without unlocking or initializing a store. */
-  verifyVaultKeyFile?: (path: string) => void;
+  verifyVaultKeyFile?: (path: string) => Promise<void>;
   /** Optional initial snapshot for tests or already-loaded startup state. */
   initialSnapshot?: RuntimeConfigSnapshot;
   /** Reports the current resident's exact comparable aggregate bound, when available. */
@@ -318,6 +318,8 @@ export interface RuntimeConfigManager {
     tree: ConfigFileTreeSnapshot,
     mode: RuntimeConfigReloadRequest['mode']
   ): { snapshot: RuntimeConfigSnapshot; plan: RuntimeConfigReloadPlan };
+  /** Checks that a new unlock source of a candidate opens the Vault. */
+  checkVaultSource(candidate: RuntimeConfigSnapshot): Promise<void>;
   /** Checks listener material without modifying the running TLS contexts. */
   checkListenerTlsCandidate(): Promise<RuntimeConfigChange | undefined>;
   /** Reloads runtime config from the configured data root. */
@@ -665,12 +667,12 @@ export function createRuntimeConfigManager(
 
   /** Check the actual service inputs, not the temporary tree used for draft validation. */
   function validateServiceChanges(previous: OpenKitConfig, next: OpenKitConfig) {
-    const path = next.vault?.encryptedFile?.keyFilePath;
-    if (options.verifyVaultKeyFile && path !== previous.vault?.encryptedFile?.keyFilePath) {
-      if (!path)
-        throw new Error('vault.encryptedFile.keyFilePath: a replacement source is required.');
-      options.verifyVaultKeyFile(path);
-    }
+    if (
+      options.verifyVaultKeyFile &&
+      previous.vault?.encryptedFile?.keyFilePath &&
+      !next.vault?.encryptedFile?.keyFilePath
+    )
+      throw new Error('vault.encryptedFile.keyFilePath: a replacement source is required.');
     if (next.appUpdate && !equalSemantic(previous.appUpdate, next.appUpdate)) {
       try {
         assertAppUpdateSecretPath(next.appUpdate.identityFile, options.dataRoot);
@@ -681,6 +683,12 @@ export function createRuntimeConfigManager(
     }
     if (next.channels?.discord && !next.server?.publicBaseUrl?.startsWith('https://'))
       throw new Error('channels.discord requires an active HTTPS App origin.');
+  }
+
+  /** The unlock source of a candidate when it is another one than the installed one. */
+  function replacedVaultSource({ openKitConfig }: RuntimeConfigSnapshot): string | undefined {
+    const path = openKitConfig.vault?.encryptedFile?.keyFilePath;
+    return path === current.openKitConfig.vault?.encryptedFile?.keyFilePath ? undefined : path;
   }
 
   /** Plans a reload candidate from a candidate snapshot using the installed restart-held fields. */
@@ -928,6 +936,10 @@ export function createRuntimeConfigManager(
     },
     prepareReloadCandidate,
     prepareReloadCandidateFromTree,
+    checkVaultSource: async (candidate) => {
+      const path = replacedVaultSource(candidate);
+      if (path) await options.verifyVaultKeyFile?.(path);
+    },
     checkListenerTlsCandidate,
     reload: async (input) => {
       const startedAt = new Date().toISOString();
@@ -975,15 +987,23 @@ export function createRuntimeConfigManager(
         return respond('failed', plan);
       };
 
-      const run = (
+      /** Plans and installs in one step. A new unlock source is checked before, and named here. */
+      const run = async (
         tree: ConfigFileTreeSnapshot,
-        tls?: Awaited<ReturnType<typeof stageListenerTls>>
-      ) => {
+        tls?: Awaited<ReturnType<typeof stageListenerTls>>,
+        checkedVaultSource?: string
+      ): Promise<RuntimeConfigReloadResponse> => {
         nextVersion = current.version + 1;
         try {
           const previous = current;
           const { snapshot, plan } = prepareReloadCandidateFromTree(tree, input.mode);
           assertNoBlockingDiagnostics(snapshot);
+          const vaultSource = replacedVaultSource(snapshot);
+          if (vaultSource && vaultSource !== checkedVaultSource && options.verifyVaultKeyFile) {
+            await options.verifyVaultKeyFile(vaultSource);
+            // Another configuration can be installed by now, so the plan is made again.
+            return await run(tree, tls, vaultSource);
+          }
           if (tls) {
             if (tls.install) plan.applied.push(tls.entry);
             else plan.requiresRestart.push(tls.entry);

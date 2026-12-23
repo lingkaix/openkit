@@ -615,6 +615,8 @@ export class RuntimeConfigFileService {
     try {
       const { snapshot, plan: authoredPlan } =
         this.runtimeConfigManager.prepareReloadCandidateFromTree(overlaid, input.mode);
+      if (authoredPlan.rejected.length === 0)
+        await this.runtimeConfigManager.checkVaultSource(snapshot);
       return this.finishValidationResponse(
         singleFileDiagnostics,
         input.mode,

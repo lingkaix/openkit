@@ -105,9 +105,9 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
 
     const unlockState = createVaultUnlockState({
       backendKind: 'encrypted-file',
-      storeDir: join(fixture.dataRoot, 'vault-store'),
+      dataRoot: fixture.dataRoot,
     });
-    unlockState.unlock({ masterKey: randomBytes(32) });
+    await unlockState.unlock({ masterKey: randomBytes(32) });
 
     const services = {
       dataRoot: fixture.dataRoot,

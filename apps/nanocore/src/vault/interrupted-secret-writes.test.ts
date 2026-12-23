@@ -6,11 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
-import {
-  type VaultBackend,
-  type VaultReferenceInventoryEntry,
-  vaultSecretMaterialToString,
-} from './vault-backend.js';
+import { type VaultReferenceInventoryEntry, vaultSecretMaterialToString } from './vault-backend.js';
 import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
 
 /** Core dies in front of this step. A step puts a written file in place or removes one. */
@@ -33,8 +29,8 @@ const OTHER = testEntityId('vault', 'other');
 const metadata = { ownerScope: 'server' } as const;
 
 let storeDir: string;
-let backend: VaultBackend;
 const start = () => createEncryptedFileVaultBackend({ masterKey: Buffer.alloc(32, 5), storeDir });
+let backend: ReturnType<typeof start>;
 const read = (referenceId: string) => vaultSecretMaterialToString(backend.resolve({ referenceId }));
 const files = () => {
   const place = join(storeDir, 'entries', SECRET);

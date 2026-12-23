@@ -19,7 +19,7 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
-import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { createVaultUnlockState, vaultStoreDir } from '../vault/vault-unlock-state.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -198,7 +198,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       allowedLogicalModelIds: ['vault-smart', 'codex-smart'],
     });
 
-    const storeDir = join(fixture.dataRoot, 'server', 'vault', 'encrypted-file');
+    const storeDir = vaultStoreDir(fixture.dataRoot);
     const masterKey = randomBytes(32);
     const subVaultRefId = allocateEntityId('vault');
     const backend = createEncryptedFileVaultBackend({ storeDir, masterKey });
@@ -249,8 +249,11 @@ describe('Diagnostics internal placement and live-count checks', () => {
         2
       )}\n`
     );
-    const vault = createVaultUnlockState({ backendKind: 'encrypted-file', storeDir });
-    vault.unlock({ masterKey });
+    const vault = createVaultUnlockState({
+      backendKind: 'encrypted-file',
+      dataRoot: fixture.dataRoot,
+    });
+    await vault.unlock({ masterKey });
 
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const counter = createInFlightMutatingCommandCounter();
@@ -414,7 +417,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const vault = createVaultUnlockState({
       backendKind: 'encrypted-file',
-      storeDir: join(fixture.dataRoot, 'server', 'vault', 'encrypted-file'),
+      dataRoot: fixture.dataRoot,
     });
     const counter = createInFlightMutatingCommandCounter();
     const baseServices = {

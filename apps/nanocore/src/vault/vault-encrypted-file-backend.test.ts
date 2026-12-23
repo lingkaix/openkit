@@ -20,7 +20,6 @@ import { VaultBackendError } from './vault-backend.js';
 import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
 import * as encryptedFileStore from './vault-encrypted-file-store.js';
 import { sealEncryptedFileVaultEntry } from './vault-encrypted-file-store.js';
-import { createVaultUnlockState } from './vault-unlock-state.js';
 
 const STALE_WRITER_PID = process.pid === 1_234_567 ? 1_234_568 : 1_234_567;
 const WRITER_TEMP_SUFFIXES = [
@@ -313,11 +312,6 @@ describe('encrypted-file vault backend', () => {
     expect(readFileSync(entryPath, 'utf8')).not.toContain('ghp_FAKE_a572');
     expect(backend.listReferences()).toEqual([inventory]);
     expect(backend.listReferences({ ownerScope: 'server' })).toEqual([]);
-    expect(backend.health()).toEqual({
-      diagnostic: 'encrypted-file vault backend is unlocked',
-      kind: 'encrypted-file',
-      state: 'available',
-    });
   });
 
   it('rejects reads and writes through symlinked entries without changing the external target', () => {
@@ -1196,27 +1190,24 @@ describe('encrypted-file vault backend', () => {
     ).toContain('"1": "2026-07-05T01:11:00.000Z"');
   });
 
-  it.each(['lock', 'revoke', 'entry-corruption', 'state-corruption'] as const)(
+  it.each(['revoke', 'entry-corruption', 'state-corruption'] as const)(
     'revalidates a selected version without resolving material after %s',
     (withdrawal) => {
       const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-revalidation-'));
       const referenceId = testEntityId('vault', `revalidation_${withdrawal}`);
       const material = 'synthetic_revalidation_material';
-      const state = createVaultUnlockState({
-        backendKind: 'encrypted-file',
+      const backend = createEncryptedFileVaultBackend({
+        masterKey: Buffer.alloc(32, 9),
         now: () => '2026-07-05T01:00:00.000Z',
         storeDir,
       });
-      state.unlock({ masterKey: Buffer.alloc(32, 9) });
-      const backend = state.backend();
       const resolve = vi.spyOn(backend, 'resolve');
       try {
         backend.store({ referenceId, material, metadata: { ownerScope: 'server' } });
         // Backend Implementation: only material resolution may return material.
         expect(backend.assertResolutionCurrent({ referenceId })).toBeUndefined();
         expect(backend.assertResolutionCurrent({ referenceId, version: 1 })).toBeUndefined();
-        if (withdrawal === 'lock') state.lock();
-        else if (withdrawal === 'revoke') backend.revoke({ referenceId });
+        if (withdrawal === 'revoke') backend.revoke({ referenceId });
         else {
           // Fault injection starts only after the real store owner produced valid state.
           const name = withdrawal === 'entry-corruption' ? '1.enc' : 'state.json';
@@ -1239,12 +1230,7 @@ describe('encrypted-file vault backend', () => {
         }
         expect(failure).toBeInstanceOf(VaultBackendError);
         expect(failure).toMatchObject({
-          code:
-            withdrawal === 'lock'
-              ? 'vault-locked'
-              : withdrawal === 'revoke'
-                ? 'reference-revoked'
-                : 'backend-unavailable',
+          code: withdrawal === 'revoke' ? 'reference-revoked' : 'backend-unavailable',
         });
         expect(String(failure)).not.toContain(material);
         expect(String(failure)).not.toContain(storeDir);
@@ -1252,7 +1238,6 @@ describe('encrypted-file vault backend', () => {
         expect(resolve).not.toHaveBeenCalled();
       } finally {
         resolve.mockRestore();
-        state.lock();
         rmSync(storeDir, { recursive: true, force: true });
       }
     }

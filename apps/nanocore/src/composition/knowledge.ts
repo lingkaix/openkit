@@ -20,7 +20,6 @@ import {
   createKnowledgeReviewAttentionSource,
 } from '../knowledge/workspace-knowledge-service.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 
@@ -77,7 +76,6 @@ export function createKnowledgeModule(
       bindKnowledgeScan(null);
       await daily.stop();
       await closeRetrievalServices();
-      await shutdownFileWorker();
     },
   };
 }

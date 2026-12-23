@@ -21,11 +21,17 @@ import type {
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type { ParseScopeKnowledgeSchemaResult } from '../knowledge/okf.js';
+import {
+  changesSubscriptionAccounts,
+  type SubscriptionAccountAnswer,
+  type SubscriptionAccountStep,
+} from '../llm/provider-subscription-account-steps.js';
 import type {
   ReadTranscriptInput,
   ReadTranscriptResult,
 } from '../runtime/worker-transcript-reading.js';
 import type {} from '../storage-operations/workspace.js';
+import { changesVault, type VaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import type { SealDataRootBackupInput, VerifiedDataRootBackup } from './data-root-backup.js';
 import type { CaptureDataRootInput, CapturedDataRoot } from './data-root-capture.js';
 import type {
@@ -163,12 +169,16 @@ type FileWorkerCallRequest =
       readonly dataRoot: string;
       readonly workspaceIds: readonly string[];
     }
+  | { readonly kind: 'vault'; readonly step: VaultStep }
+  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep }
   | Omit<Extract<FileWorkerRequest, { kind: 'observe-gateway-supply' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
   if (request.kind === 'exec-notebook-git') return request.mutating;
   if (request.kind === 'measure-derived-tree') return request.ensure;
+  if (request.kind === 'vault') return changesVault(request.step);
+  if (request.kind === 'subscription-account') return changesSubscriptionAccounts(request.step);
   return (
     request.kind === 'write-atomic' ||
     request.kind === 'write-content-verified' ||
@@ -211,6 +221,7 @@ type WorkerOutcome =
 
 interface PendingTask {
   readonly settle: (outcome: WorkerOutcome) => void;
+  readonly outcome: Promise<WorkerOutcome>;
   readonly mutating: boolean;
 }
 
@@ -333,7 +344,7 @@ class SharedFileWorkerClient {
       settleWorker = resolve;
     });
 
-    slot.pending.set(id, { settle: settleWorker, mutating });
+    slot.pending.set(id, { settle: settleWorker, outcome: workerOutcome, mutating });
     slot.worker.ref();
 
     try {
@@ -396,7 +407,13 @@ class SharedFileWorkerClient {
     });
   }
 
-  async shutdown(): Promise<void> {
+  async shutdown(drainMs: number): Promise<void> {
+    const end = Date.now() + drainMs;
+    while (this.slot?.pending.size && Date.now() < end)
+      await Promise.race([
+        Promise.all([...this.slot.pending.values()].map(({ outcome }) => outcome)),
+        new Promise((resolve) => setTimeout(resolve, end - Date.now())),
+      ]);
     const slot = this.slot;
     this.slot = null;
     if (!slot) return;
@@ -406,9 +423,14 @@ class SharedFileWorkerClient {
 
 const sharedFileWorker = new SharedFileWorkerClient();
 
-/** Shuts down the shared off-Main file worker cleanly. */
-export async function shutdownFileWorker(): Promise<void> {
-  await sharedFileWorker.shutdown();
+/**
+ * Ends the shared off-Main file worker.
+ *
+ * @param drainMs How long work that runs may still take. A change that is cut then ends like one that
+ * a crash cut: its caller learns that nobody knows whether it was made.
+ */
+export async function shutdownFileWorker(drainMs = 0): Promise<void> {
+  await sharedFileWorker.shutdown(drainMs);
 }
 
 export function fileWorkerExists(path: string, signal?: AbortSignal): Promise<boolean> {
@@ -1314,6 +1336,25 @@ export function fileWorkerReadWorkerTranscript(
   transcript: ReadTranscriptInput
 ): Promise<ReadTranscriptResult> {
   return sharedFileWorker.call({ kind: 'read-worker-transcript', transcript });
+}
+
+/** Runs one step on the files of the Vault. The secrets of the step move to the worker. */
+export function fileWorkerVault(
+  step: VaultStep,
+  secrets: readonly Uint8Array<ArrayBuffer>[] = []
+): Promise<VaultStepAnswer> {
+  return sharedFileWorker.call(
+    { kind: 'vault', step },
+    undefined,
+    secrets.map(({ buffer }) => buffer)
+  );
+}
+
+/** Runs one step on the files of the subscription accounts. */
+export function fileWorkerSubscriptionAccount(
+  step: SubscriptionAccountStep
+): Promise<SubscriptionAccountAnswer> {
+  return sharedFileWorker.call({ kind: 'subscription-account', step });
 }
 
 /**

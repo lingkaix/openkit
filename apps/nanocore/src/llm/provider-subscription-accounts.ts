@@ -1,16 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readdirSync,
-  rmdirSync,
-  unlinkSync,
-} from 'node:fs';
-import { join } from 'node:path';
 import { isDeepStrictEqual, TextDecoder, toUSVString } from 'node:util';
 import {
   type AuthResult,
@@ -29,16 +18,16 @@ import {
 } from '@openkit/config-schema';
 import type { AuditEvent } from '@openkit/protocol';
 import { allocateEntityId, isEntityId, isRecord } from '@openkit/protocol';
-import { createDirectoryExclusive, ensureCanonicalDirectory } from '@openkit/storage';
 import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { FileWorkerError } from '../storage/file-worker-client.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import {
   type VaultBackend,
   VaultBackendError,
+  VaultChangeUnknownError,
   type VaultReferenceInventoryEntry,
 } from '../vault/vault-backend.js';
 import {
@@ -60,9 +49,9 @@ import type { PiAiFailure } from './pi-ai-failure.js';
 import {
   classifyProviderSubscriptionAccountPair,
   parseProviderSubscriptionAccountRecord,
-  readProviderSubscriptionAccountRecordFromDisk,
   sameSubscriptionAccountPair,
 } from './provider-subscription-account-record.js';
+import { SubscriptionAccountStore } from './provider-subscription-account-store.js';
 import { proveXaiBearerCurrent } from './xai-quota.js';
 
 /** Private request-local identity on stock-returned credential objects; never serialized. */
@@ -154,7 +143,8 @@ type ProviderSubscriptionAccountErrorCode =
   | 'provider_subscription_persistence_failed'
   | 'provider_subscription_projection_failed'
   | 'provider_subscription_codex_request_invalid'
-  | 'provider_subscription_reset_conflict';
+  | 'provider_subscription_reset_conflict'
+  | 'recovery_required';
 
 /** Stable provider and account-slot identity. */
 export interface ProviderSubscriptionAccountPair {
@@ -509,6 +499,8 @@ export class ProviderSubscriptionAccountManager {
 
   private readonly onReferenceRevoked: (referenceId: string) => Promise<void>;
 
+  private readonly accounts: SubscriptionAccountStore;
+
   private readonly fences = new Map<string, Promise<void>>();
 
   private readonly handles = new Map<string, PairHandleState>();
@@ -525,10 +517,32 @@ export class ProviderSubscriptionAccountManager {
    */
   public constructor(input: ProviderSubscriptionAccountManagerInput) {
     this.coreDb = input.coreDb;
+    this.accounts = new SubscriptionAccountStore(input.coreDb.dataRoot);
     this.vaultBackend = input.vaultBackend;
     this.onReferenceRevoked = input.onReferenceRevoked;
     this.now = input.now ?? (() => new Date().toISOString());
     this.createReferenceId = input.createReferenceId ?? (() => allocateEntityId('vault'));
+  }
+
+  /** Reads all accounts once, so that Core can say which of them can serve before it uses one. */
+  public load(): Promise<void> {
+    return this.accounts.load();
+  }
+
+  /** Lets work on accounts that already runs come to its end, but not for longer than this. */
+  public async settle(withinMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const limit = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, withinMs);
+    });
+    await Promise.race([
+      limit,
+      (async () => {
+        await this.codexExpiryCheck;
+        while (this.fences.size > 0) await Promise.all(this.fences.values());
+      })(),
+    ]);
+    clearTimeout(timer);
   }
 
   /**
@@ -567,7 +581,7 @@ export class ProviderSubscriptionAccountManager {
             updatedAt: timestamp,
           };
 
-          this.writeAccount(record, true);
+          await this.writeAccount(record, true);
           return snapshot(record, 'logged_out');
         }),
       audit
@@ -605,7 +619,7 @@ export class ProviderSubscriptionAccountManager {
             updatedAt: this.monotonicTimestamp(record.updatedAt),
           };
 
-          this.writeAccount(updated);
+          await this.writeAccount(updated);
           return this.accountSnapshot(inspection, updated);
         }),
       audit
@@ -638,7 +652,7 @@ export class ProviderSubscriptionAccountManager {
             ...settings,
             updatedAt: this.monotonicTimestamp(inspection.record.updatedAt),
           };
-          this.writeAccount(updated);
+          await this.writeAccount(updated);
           return this.accountSnapshot(inspection, updated);
         }),
       audit
@@ -865,7 +879,7 @@ export class ProviderSubscriptionAccountManager {
   public async checkExpiringCodexResets(signal?: AbortSignal): Promise<void> {
     if (this.codexExpiryCheck) return this.codexExpiryCheck;
     const pass = (async () => {
-      for (const accountSlotId of this.listAccountSlots('openai-codex')) {
+      for (const accountSlotId of await this.accounts.slots('openai-codex')) {
         if (signal?.aborted) return;
         try {
           const account = await this.getStatus({
@@ -956,7 +970,7 @@ export class ProviderSubscriptionAccountManager {
               inspection = await this.inspectPair(exactPair);
             }
             if (inspection.kind !== 'unbound') throw persistenceError();
-            this.removeAccount(inspection.record);
+            await this.accounts.remove(exactPair);
             this.invalidateHandle(exactPair);
             return null;
           });
@@ -982,8 +996,9 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<ProviderSubscriptionAccountSnapshot[]> {
     try {
       const providerId = requireProvider(subscriptionProviderId);
-      const inventory = this.listInventory();
-      const records = this.readProviderRecords(providerId);
+      // A new login stores its secret first, so records that are read first name no missing secret.
+      const records = await this.accounts.readAll(providerId);
+      const inventory = await this.listInventory();
       const recordsBySlot = new Map(records.map((record) => [record.accountSlotId, record]));
       const slots = new Set(recordsBySlot.keys());
 
@@ -1001,14 +1016,15 @@ export class ProviderSubscriptionAccountManager {
       const accounts: ProviderSubscriptionAccountSnapshot[] = [];
       for (const accountSlotId of [...slots].sort()) {
         const pair = { accountSlotId, subscriptionProviderId: providerId };
-        const inspection = await this.classifyPair(
+        let inspection = await this.classifyPair(
           pair,
           recordsBySlot.get(accountSlotId) ?? null,
           inventory
-        );
-        if (inspection.kind === 'current-tombstone' || inspection.kind === 'missing-material') {
-          throw persistenceError();
-        }
+        ).catch(() => null);
+        // A change of this account can run beside this list. Behind it, the account must agree.
+        if (!inspection || !isListed(inspection))
+          inspection = await this.withPairFence(pair, () => this.inspectPair(pair, true));
+        if (!isListed(inspection)) throw persistenceError();
         if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
       }
 
@@ -1019,7 +1035,8 @@ export class ProviderSubscriptionAccountManager {
   }
 
   /**
-   * Checks current Gateway supply using only non-secret pair metadata and backend health.
+   * Checks current Gateway supply using only non-secret pair metadata and backend health. It answers
+   * from what Core last read and permits nothing: a use of the account reads it again.
    *
    * @param pair Exact subscription account selected by the Provider profile.
    * @returns Fixed member-local reason, or null for a live pair on an available backend.
@@ -1030,8 +1047,11 @@ export class ProviderSubscriptionAccountManager {
     try {
       if (this.currentBackend().health().state !== 'available')
         return 'subscription_vault_unavailable';
-      const record = this.readAccount(exactPair);
-      return classifyProviderSubscriptionAccountPair(record, this.listInventory(), exactPair);
+      return classifyProviderSubscriptionAccountPair(
+        this.accounts.known(exactPair),
+        this.currentBackend().knownReferences(),
+        exactPair
+      );
     } catch (error) {
       const normalized = normalizeAccountError(error);
       if (
@@ -1056,7 +1076,7 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<ProviderSubscriptionPairHandle> {
     const exactPair = this.requirePair(pair);
 
-    return this.withPairFence(exactPair, async () => this.pairHandleInsideFence(exactPair))
+    return this.withPairFence(exactPair, () => this.pairHandleInsideFence(exactPair))
       .then((state) => state.handle)
       .catch((error) => {
         throw normalizeAccountError(error);
@@ -1066,7 +1086,7 @@ export class ProviderSubscriptionAccountManager {
   /** Check emptiness under the same pair fence that commits the first Vault version. */
   public async importXaiLogin(accountSlotId: string, credential: OAuthCredential): Promise<void> {
     const pair = this.requirePair({ subscriptionProviderId: 'xai', accountSlotId });
-    const state = await this.withPairFence(pair, async () => this.pairHandleInsideFence(pair));
+    const state = await this.withPairFence(pair, () => this.pairHandleInsideFence(pair));
     await state.handle.credentials.modify('xai', async (current) => {
       if (current) throw accountExistsError();
       if (state.login) throw loginActiveError();
@@ -1089,7 +1109,7 @@ export class ProviderSubscriptionAccountManager {
 
     const admitted = await this.withPairFence(exactPair, async () => {
       const account = await this.reconcileAccountInsideFence(exactPair);
-      const state = this.pairHandleInsideFence(exactPair);
+      const state = await this.pairHandleInsideFence(exactPair);
       if (state.login) {
         throw loginActiveError();
       }
@@ -1211,7 +1231,7 @@ export class ProviderSubscriptionAccountManager {
     const exactPair = this.requirePair(pair);
     const admitted = await this.withPairFence(exactPair, async () => {
       this.requireExistingOrdinaryInspection(await this.inspectPair(exactPair));
-      const state = this.pairHandleInsideFence(exactPair);
+      const state = await this.pairHandleInsideFence(exactPair);
       const login = state.login;
       if (!login) {
         throw loginNotActiveError();
@@ -1264,7 +1284,7 @@ export class ProviderSubscriptionAccountManager {
             throw failure;
           }
           // Unavailable dependencies cannot attest a credential or change durable account state.
-          const record = this.readAccount(exactPair);
+          const record = await this.readAccount(exactPair);
           if (!record) throw failure;
           return {
             ...snapshot(record, 'logged_out'),
@@ -1272,7 +1292,7 @@ export class ProviderSubscriptionAccountManager {
             message: failure.message,
           };
         }
-        const state = this.pairHandleInsideFence(exactPair);
+        const state = await this.pairHandleInsideFence(exactPair);
         if (state.login?.interaction) {
           const { message: _message, ...pending } = account;
           return {
@@ -1309,7 +1329,7 @@ export class ProviderSubscriptionAccountManager {
       if (inspection.kind === 'absent') {
         throw accountNotFoundError();
       }
-      const state = this.pairHandleInsideFence(exactPair);
+      const state = await this.pairHandleInsideFence(exactPair);
       if (state.login) {
         state.login.settling = true;
       }
@@ -1373,8 +1393,10 @@ export class ProviderSubscriptionAccountManager {
    * @returns Existing active handle state.
    * @throws ProviderSubscriptionAccountError when the account is absent.
    */
-  private pairHandleInsideFence(pair: ProviderSubscriptionAccountPair): PairHandleState {
-    if (!this.readAccount(pair)) {
+  private async pairHandleInsideFence(
+    pair: ProviderSubscriptionAccountPair
+  ): Promise<PairHandleState> {
+    if (!(await this.readAccount(pair))) {
       throw accountNotFoundError();
     }
     const key = pairKey(pair);
@@ -1458,8 +1480,8 @@ export class ProviderSubscriptionAccountManager {
       list: async () => {
         try {
           this.requireActiveHandle(state);
-          const record = this.readAccount(pair);
-          const inventory = this.listInventory();
+          const record = await this.readAccount(pair);
+          const inventory = await this.listInventory();
           const inspection = await this.classifyPair(pair, record, inventory);
           if (inspection.kind !== 'live' && inspection.kind !== 'unbound') {
             throw persistenceError();
@@ -1471,7 +1493,7 @@ export class ProviderSubscriptionAccountManager {
               inspected.add(pairKey(candidate));
               const candidateInspection = await this.classifyPair(
                 candidate,
-                this.readAccount(candidate),
+                await this.readAccount(candidate),
                 inventory
               );
               if (candidateInspection.kind === 'current-tombstone') {
@@ -1520,9 +1542,10 @@ export class ProviderSubscriptionAccountManager {
               'provider_subscription.credential.rotate',
               pair,
               async () => {
-                const entry = this.currentBackend().rotate({
+                const entry = await this.currentBackend().rotate({
                   material: serializeOAuthCredential(credential),
                   referenceId: inspection.entry.referenceId,
+                  expectedVersion: inspection.entry.currentVersion,
                 });
                 if (
                   entry.referenceId !== inspection.entry.referenceId ||
@@ -1535,7 +1558,7 @@ export class ProviderSubscriptionAccountManager {
                 state.observation = undefined;
                 try {
                   await this.advanceCoreVersion(inspection.coreReference, entry.currentVersion);
-                  this.writeLoggedInProjection(inspection.record);
+                  await this.writeLoggedInProjection(inspection.record);
                 } catch (cause) {
                   throw new ProviderSubscriptionAccountError(
                     'provider_subscription_projection_failed',
@@ -1573,11 +1596,12 @@ export class ProviderSubscriptionAccountManager {
               if (!created.inserted || !isExactCoreReference(created.reference, referenceId)) {
                 throw persistenceError();
               }
-              if (this.listInventory().some((candidate) => candidate.referenceId === referenceId)) {
+              const [taken] = await this.currentBackend().listReferences({ referenceId });
+              if (taken) {
                 throw persistenceError();
               }
 
-              const entry = this.currentBackend().store({
+              const entry = await this.currentBackend().store({
                 material: serializeOAuthCredential(credential),
                 metadata: {
                   ownerScope: 'server',
@@ -1589,7 +1613,7 @@ export class ProviderSubscriptionAccountManager {
                 throw persistenceError();
               }
               try {
-                this.writeLoggedInProjection({
+                await this.writeLoggedInProjection({
                   ...inspection.record,
                   vaultReferenceId: referenceId,
                 });
@@ -1880,14 +1904,14 @@ export class ProviderSubscriptionAccountManager {
       await this.advanceCoreVersion(inspection.coreReference, inspection.entry.currentVersion);
       const record = this.loggedInRecord(inspection.record);
       if (!isDeepStrictEqual(record, inspection.record)) {
-        this.writeAccount(record);
+        await this.writeAccount(record);
       }
       return this.accountSnapshot(inspection, record);
     }
 
     const record = this.loggedOutRecord(inspection.record);
     if (!isDeepStrictEqual(record, inspection.record)) {
-      this.writeAccount(record);
+      await this.writeAccount(record);
     }
     return this.accountSnapshot(inspection, record);
   }
@@ -1927,7 +1951,7 @@ export class ProviderSubscriptionAccountManager {
       }
       const entry = inspection.kind === 'missing-material' ? undefined : inspection.entry;
       if (entry && !entry.revoked) {
-        const tombstone = this.currentBackend().revoke({
+        const tombstone = await this.currentBackend().revoke({
           referenceId: entry.referenceId,
         });
         if (
@@ -1962,7 +1986,7 @@ export class ProviderSubscriptionAccountManager {
 
       const state = this.handles.get(pairKey(pair));
       if (state) state.observation = undefined;
-      this.writeAccount(this.loggedOutRecord(inspection.record));
+      await this.writeAccount(this.loggedOutRecord(inspection.record));
     };
 
     if (audit) {
@@ -1983,7 +2007,8 @@ export class ProviderSubscriptionAccountManager {
     pair: ProviderSubscriptionAccountPair,
     allowRemovalState = false
   ): Promise<PairInspection> {
-    const inspection = await this.classifyPair(pair, this.readAccount(pair), this.listInventory());
+    const record = await this.readAccount(pair);
+    const inspection = await this.classifyPair(pair, record, await this.listInventory());
     if (
       !allowRemovalState &&
       inspection.kind !== 'absent' &&
@@ -2068,7 +2093,7 @@ export class ProviderSubscriptionAccountManager {
     // Whole inventory can omit R only when the backend proves its physical absence.
     const referenceId = record.vaultReferenceId;
     if (live.length === 0 && !inventory.some((entry) => entry.referenceId === referenceId)) {
-      this.assertNoCompetingBinding(pair, referenceId);
+      await this.assertNoCompetingBinding(pair, referenceId);
       const coreReference = await getVaultReferenceOffMain(
         this.coreDb.dataRoot,
         { ownerScope: 'server' },
@@ -2112,20 +2137,20 @@ export class ProviderSubscriptionAccountManager {
       ) {
         throw persistenceError();
       }
-      this.assertNoCompetingBinding(record, referenceId);
+      await this.assertNoCompetingBinding(record, referenceId);
       unpublished = { coreReference, entry, kind: 'unpublished', record };
     }
     return unpublished ?? { kind: 'unbound', record };
   }
 
   /** Refuses recovery when any other account can claim the same reference. */
-  private assertNoCompetingBinding(
+  private async assertNoCompetingBinding(
     pair: ProviderSubscriptionAccountPair,
     referenceId: string
-  ): void {
+  ): Promise<void> {
     for (const providerId of SubscriptionProviderIdSchema.options) {
       if (
-        this.readProviderRecords(providerId).some(
+        (await this.accounts.readAll(providerId)).some(
           (record) => record.vaultReferenceId === referenceId && !samePair(record, pair)
         )
       ) {
@@ -2243,7 +2268,7 @@ export class ProviderSubscriptionAccountManager {
    *
    * @returns Whole non-secret backend inventory.
    */
-  private listInventory(): VaultReferenceInventoryEntry[] {
+  private listInventory(): Promise<VaultReferenceInventoryEntry[]> {
     return this.currentBackend().listReferences();
   }
 
@@ -2260,40 +2285,6 @@ export class ProviderSubscriptionAccountManager {
     return backend;
   }
 
-  /** Lists existing slot names only; each caller must still use the ordinary strict pair reader. */
-  private listAccountSlots(providerId: SubscriptionProviderId): string[] {
-    const accountsDirectory = this.accountsDirectory(providerId);
-    this.assertSafeAncestors(accountsDirectory);
-    const stat = lstatOrNull(accountsDirectory);
-    if (!stat) {
-      return [];
-    }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw persistenceError();
-    }
-
-    return readdirSync(accountsDirectory).sort();
-  }
-
-  /** Reads all strict records; public inventory retains its all-or-nothing validity boundary. */
-  private readProviderRecords(
-    providerId: SubscriptionProviderId
-  ): ProviderSubscriptionAccountRecord[] {
-    return this.listAccountSlots(providerId).map((accountSlotId) => {
-      if (!ProviderSubscriptionAccountSlotIdSchema.safeParse(accountSlotId).success) {
-        throw persistenceError();
-      }
-      const record = this.readAccount({
-        accountSlotId,
-        subscriptionProviderId: providerId,
-      });
-      if (!record) {
-        throw persistenceError();
-      }
-      return record;
-    });
-  }
-
   /**
    * Reads one strict account record or returns null for clean absence.
    *
@@ -2302,147 +2293,21 @@ export class ProviderSubscriptionAccountManager {
    */
   private readAccount(
     pair: ProviderSubscriptionAccountPair
-  ): ProviderSubscriptionAccountRecord | null {
-    try {
-      return readProviderSubscriptionAccountRecordFromDisk(this.coreDb.dataRoot, pair);
-    } catch (cause) {
-      throw new ProviderSubscriptionAccountError(
-        'provider_subscription_persistence_failed',
-        'Provider subscription persistence failed.',
-        { cause }
-      );
-    }
+  ): Promise<ProviderSubscriptionAccountRecord | null> {
+    return this.accounts.read(pair);
   }
 
   /**
-   * Atomically replaces one strict account record through a same-directory temp file.
+   * Replaces one strict account record as a whole.
    *
    * @param record Strict durable account authority.
    * @param create Whether this attempt must exclusively create its account directory.
    */
-  private writeAccount(record: ProviderSubscriptionAccountRecord, create = false): void {
-    const pair = this.requirePair(record);
-    const validated = parseAccountRecord(record, pair);
-    const directory = this.accountDirectory(pair);
-    const path = join(directory, 'account.json');
-    let createdDirectory: number | undefined;
-    try {
-      createdDirectory = this.ensureAccountDirectory(pair, create);
-      writeFileAtomic(path, `${JSON.stringify(validated, null, 2)}\n`);
-    } catch {
-      if (createdDirectory !== undefined) {
-        try {
-          this.removeAccount(validated, createdDirectory);
-        } catch {
-          // Unproved, nonempty or credential-bearing residue keeps the recovery boundary.
-        }
-      }
-      throw persistenceError();
-    } finally {
-      if (createdDirectory !== undefined) closeSync(createdDirectory);
-    }
-  }
-
-  /**
-   * Removes validated account authority or this attempt's proved unpublished empty directory.
-   *
-   * @param record Strict account identity and authority.
-   * @param unpublishedDirectory Held descriptor proving this attempt's directory identity.
-   */
-  private removeAccount(
+  private async writeAccount(
     record: ProviderSubscriptionAccountRecord,
-    unpublishedDirectory?: number
-  ): void {
-    const directory = this.accountDirectory(record);
-    if (unpublishedDirectory === undefined) {
-      const names = readdirSync(directory).sort();
-      if (names.length !== 1 || names[0] !== 'account.json') throw persistenceError();
-    } else {
-      this.assertSafeAncestors(directory);
-      const owned = fstatSync(unpublishedDirectory);
-      const current = lstatOrNull(directory);
-      if (!current?.isDirectory() || current.dev !== owned.dev || current.ino !== owned.ino)
-        throw persistenceError();
-      this.classifyPair(record, null, this.listInventory());
-    }
-    try {
-      if (unpublishedDirectory === undefined) unlinkSync(join(directory, 'account.json'));
-      // The held descriptor prevents inode reuse; rmdir refuses any published or unknown file.
-      rmdirSync(directory);
-    } catch {
-      throw persistenceError();
-    }
-  }
-
-  /**
-   * Ensures one account directory and every managed ancestor are real directories.
-   *
-   * @param pair Provider-slot identity.
-   * @param create Whether to prove exclusive creation of the exact account directory.
-   * @returns Held descriptor only for this attempt's newly created directory.
-   */
-  private ensureAccountDirectory(
-    pair: ProviderSubscriptionAccountPair,
     create = false
-  ): number | undefined {
-    const root = join(this.coreDb.dataRoot, 'server', 'files', 'provider-subscriptions');
-    const providerDirectory = join(root, pair.subscriptionProviderId);
-    const managed = [root, providerDirectory, join(providerDirectory, 'accounts')];
-
-    for (const directory of managed) {
-      ensureCanonicalDirectory(directory, 0o777);
-    }
-    const directory = this.accountDirectory(pair);
-    if (!create) {
-      ensureCanonicalDirectory(directory, 0o777);
-      return;
-    }
-    createDirectoryExclusive(directory, 0o777);
-    return openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  }
-
-  /**
-   * Rejects a symbolic-link or non-directory component in any present managed ancestor.
-   *
-   * @param target Exact managed account or accounts directory.
-   */
-  private assertSafeAncestors(target: string): void {
-    const relative = target.slice(this.coreDb.dataRoot.length + 1).split('/');
-    let current = this.coreDb.dataRoot;
-    for (const component of relative.slice(0, -1)) {
-      current = join(current, component);
-      const stat = lstatOrNull(current);
-      if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
-        throw persistenceError();
-      }
-    }
-  }
-
-  /**
-   * Returns the exact managed accounts directory for one provider.
-   *
-   * @param providerId Supported subscription provider.
-   * @returns Absolute accounts directory.
-   */
-  private accountsDirectory(providerId: SubscriptionProviderId): string {
-    return join(
-      this.coreDb.dataRoot,
-      'server',
-      'files',
-      'provider-subscriptions',
-      providerId,
-      'accounts'
-    );
-  }
-
-  /**
-   * Returns the exact managed account directory for one pair.
-   *
-   * @param pair Provider-slot identity.
-   * @returns Absolute account directory.
-   */
-  private accountDirectory(pair: ProviderSubscriptionAccountPair): string {
-    return join(this.accountsDirectory(pair.subscriptionProviderId), pair.accountSlotId);
+  ): Promise<void> {
+    await this.accounts.write(parseAccountRecord(record, this.requirePair(record)), create);
   }
 
   /**
@@ -2750,8 +2615,8 @@ export class ProviderSubscriptionAccountManager {
    *
    * @param record Bound durable account record.
    */
-  private writeLoggedInProjection(record: ProviderSubscriptionAccountRecord): void {
-    this.writeAccount(this.loggedInRecord(record));
+  private async writeLoggedInProjection(record: ProviderSubscriptionAccountRecord): Promise<void> {
+    await this.writeAccount(this.loggedInRecord(record));
   }
 }
 
@@ -3047,22 +2912,11 @@ function pairKey(pair: ProviderSubscriptionAccountPair): string {
   return `${pair.subscriptionProviderId}\0${pair.accountSlotId}`;
 }
 
-/**
- * Returns a filesystem stat or null for exact absence.
- *
- * @param path Exact path to inspect without following symbolic links.
- * @returns Path stat or null.
- */
-function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
-  try {
-    return lstatSync(path);
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
-      return null;
-    }
-    throw persistenceError();
-  }
-}
+/** Tells whether a list can show an account in this state. An absent one is left out. */
+const isListed = (
+  inspection: PairInspection
+): inspection is Exclude<PairInspection, { kind: 'current-tombstone' | 'missing-material' }> =>
+  inspection.kind !== 'current-tombstone' && inspection.kind !== 'missing-material';
 
 /**
  * Checks exact object keys against one allowlist.
@@ -3185,6 +3039,17 @@ function normalizeAccountError(error: unknown): ProviderSubscriptionAccountError
   if (error instanceof Error && error.cause instanceof ProviderSubscriptionAccountError) {
     return error.cause;
   }
+  // The answer to a change of a secret or a record was lost.
+  if (
+    error instanceof VaultChangeUnknownError ||
+    (error instanceof FileWorkerError && error.code === 'recovery_required')
+  ) {
+    return new ProviderSubscriptionAccountError(
+      'recovery_required',
+      'Nobody knows whether this change of the account was made.',
+      { cause: error }
+    );
+  }
   if (error instanceof VaultBackendError) {
     if (error.code === 'vault-locked') {
       return vaultLockedError();
@@ -3193,7 +3058,11 @@ function normalizeAccountError(error: unknown): ProviderSubscriptionAccountError
       return vaultUnavailableError();
     }
   }
-  return persistenceError();
+  return new ProviderSubscriptionAccountError(
+    'provider_subscription_persistence_failed',
+    'Provider subscription persistence failed.',
+    { cause: error }
+  );
 }
 
 /**

@@ -1,0 +1,219 @@
+import { writeFileSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+
+const CHECK_MS = 5 * 60_000;
+const PROVIDER = 'openai-codex';
+const PROVIDER_URL = 'https://chatgpt.com/backend-api/wham/';
+
+/** One call that the stand-in provider got. The provider answers it when the case says so. */
+interface ProviderCall {
+  readonly path: string;
+  readonly account: string;
+  readonly redeemRequestId?: string;
+  readonly answer: () => void;
+}
+
+/**
+ * Every five minutes Core uses a limit reset of an account that would expire soon. The provider is a
+ * stand-in, and the accounts, their secrets and the Audit are those of a running Core. The anchors are
+ * A-FLT-60 and A-FLT-63 in docs/core/fault-tolerance.md.
+ */
+describe('the use of limit resets that expire soon', () => {
+  let fixture: StorageFixture;
+  let gateway: GatewayModule;
+  let stopping: AbortController;
+  let calls: ProviderCall[];
+
+  /** What the Audit says of one reset request. */
+  const auditOf = async (account: string, redeemRequestId: string) => {
+    const resource = `provider-subscription:${PROVIDER}:${account}`;
+    const { prior } = await checkCodexResetAuditOffMain(fixture.dataRoot, {
+      redeemRequestId,
+      resetResourcePrefix: `${resource}:reset-credit:`,
+      accountResource: resource,
+    });
+    return prior && { action: prior.action, outcome: prior.outcome, errorCode: prior.errorCode };
+  };
+  const nextCall = async (path: string, account: string): Promise<ProviderCall> => {
+    const isNext = (call: ProviderCall) => call.path === path && call.account === account;
+    await vi.waitFor(() => expect(calls.some(isNext)).toBe(true), { timeout: 10_000 });
+    return calls.find(isNext)!;
+  };
+  const passTime = () => vi.advanceTimersByTime(CHECK_MS);
+
+  beforeEach(async () => {
+    fixture = createStorageFixture([allocateEntityId('usr')]);
+    const { dataRoot } = fixture;
+    calls = [];
+    stopping = new AbortController();
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      const path = url.slice(PROVIDER_URL.length);
+      const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+      const answers: Record<string, unknown> = {
+        usage: {
+          plan_type: 'pro',
+          rate_limit: {
+            allowed: true,
+            limit_reached: false,
+            primary_window: {
+              used_percent: 40,
+              limit_window_seconds: 18_000,
+              reset_after_seconds: 60,
+              reset_at: Math.floor(Date.now() / 1_000) + 60,
+            },
+          },
+          rate_limit_reset_credits: { available_count: 1 },
+        },
+        'rate-limit-reset-credits': {
+          available_count: 1,
+          credits: [
+            { id: 'credit', status: 'available', reset_type: 'weekly', expires_at: expiresAt },
+          ],
+        },
+        'rate-limit-reset-credits/consume': { code: 'reset', windows_reset: true },
+      };
+      return new Promise<Response>((resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        calls.push({
+          path,
+          account: new Headers(init.headers).get('ChatGPT-Account-ID') ?? '',
+          ...(init.body
+            ? { redeemRequestId: JSON.parse(String(init.body)).redeem_request_id }
+            : {}),
+          answer: () => resolve(Response.json(answers[path])),
+        });
+      });
+    });
+    // Only the clock of the job stands still. All other waiting is real.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+    gateway = createGatewayModule({
+      dataRoot,
+      vault,
+      shutdown: stopping.signal,
+      runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+    } as unknown as CoreServices);
+    const accounts = gateway.providerSubscriptionAccountManager;
+    for (const accountSlotId of ['a-damaged', 'b-first', 'c-second']) {
+      const pair = { subscriptionProviderId: PROVIDER, accountSlotId } as const;
+      await accounts.createAccount(pair);
+      const { credentials } = await accounts.getPairHandle(pair);
+      await credentials.modify(PROVIDER, async () => ({
+        type: 'oauth',
+        access: `FAKE-access-of-${accountSlotId}`,
+        refresh: 'FAKE-refresh',
+        expires: Date.now() + 60 * 60_000,
+        accountId: accountSlotId,
+      }));
+    }
+    const damaged = join(
+      'server',
+      'files',
+      'provider-subscriptions',
+      PROVIDER,
+      'accounts',
+      'a-damaged'
+    );
+    writeFileSync(join(dataRoot, damaged, 'account.json'), '{"broken":true}\n');
+  });
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    await shutdownFileWorker();
+    await fixture.close();
+  });
+
+  it('gives each account its turn, off the main thread, and ends with Core', async () => {
+    await gateway.recover?.();
+    await gateway.start?.();
+    const { spies, restore } = watchFilesOfThisThread();
+    try {
+      passTime();
+      const usage = await nextCall('usage', 'b-first');
+      // The next checks come while this one still waits for the provider.
+      passTime();
+      passTime();
+      usage.answer();
+      (await nextCall('rate-limit-reset-credits', 'b-first')).answer();
+      const reset = await nextCall('rate-limit-reset-credits/consume', 'b-first');
+      const action = 'provider_subscription.reset.expiring';
+      expect(await auditOf('b-first', reset.redeemRequestId!)).toEqual({
+        action,
+        outcome: 'unknown',
+        errorCode: null,
+      });
+      reset.answer();
+
+      (await nextCall('usage', 'c-second')).answer();
+      expect(await auditOf('b-first', reset.redeemRequestId!)).toEqual({
+        action,
+        outcome: 'succeeded',
+        errorCode: 'codex_reset_reset_windows_reset',
+      });
+      (await nextCall('rate-limit-reset-credits', 'c-second')).answer();
+      const cut = await nextCall('rate-limit-reset-credits/consume', 'c-second');
+
+      // The Gateway ends after the work on its accounts, so their Audit is still written.
+      let hasStopped = false;
+      const stopped = Promise.resolve(gateway.stop?.()).then(() => {
+        hasStopped = true;
+      });
+      await setTimeout(200);
+      expect(hasStopped).toBe(false);
+      // Core does not wait for the provider, so nobody knows whether this reset was used.
+      stopping.abort();
+      await stopped;
+      expect(await auditOf('c-second', cut.redeemRequestId!)).toEqual({
+        action,
+        outcome: 'unknown',
+        errorCode: 'codex_reset_unknown',
+      });
+      passTime();
+      expect(calls.map(({ account, path }) => `${account} ${path}`)).toEqual(
+        ['b-first', 'c-second'].flatMap((account) => [
+          `${account} usage`,
+          `${account} rate-limit-reset-credits`,
+          `${account} rate-limit-reset-credits/consume`,
+        ])
+      );
+      for (const spy of spies) expect(spy.mock.calls, spy.getMockName()).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+});
+
+/** Counts the uses of files by this thread. The workers with the files have their own `fs`. */
+function watchFilesOfThisThread() {
+  const load = createRequire(import.meta.url);
+  const fs = load('node:fs') as typeof import('node:fs');
+  const promises = load('node:fs/promises') as typeof import('node:fs/promises');
+  const spies = [
+    ...(['openSync', 'readFileSync', 'writeFileSync', 'readdirSync', 'lstatSync'] as const).map(
+      (name) => vi.spyOn(fs, name).mockName(name)
+    ),
+    ...(['open', 'readFile', 'writeFile', 'readdir', 'lstat'] as const).map((name) =>
+      vi.spyOn(promises, name).mockName(`promises.${name}`)
+    ),
+  ];
+  syncBuiltinESMExports();
+  return {
+    spies,
+    restore: () => {
+      for (const spy of spies) spy.mockRestore();
+      syncBuiltinESMExports();
+    },
+  };
+}

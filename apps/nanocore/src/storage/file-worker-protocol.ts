@@ -18,8 +18,10 @@ import type {
   FileWorkerGatewaySupplyObservation,
   GatewaySupplySubscriptionPairInput,
 } from '../llm/gateway-supply-worker-ops.js';
+import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
+import type { VaultStep } from '../vault/vault-steps.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
 import type { SealDataRootBackupInput } from './data-root-backup.js';
 import type { CaptureDataRootInput } from './data-root-capture.js';
@@ -526,6 +528,12 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'read-worker-transcript';
       readonly transcript: ReadTranscriptInput;
+    }
+  | { readonly id: number; readonly kind: 'vault'; readonly step: VaultStep }
+  | {
+      readonly id: number;
+      readonly kind: 'subscription-account';
+      readonly step: SubscriptionAccountStep;
     }
   | {
       readonly id: number;

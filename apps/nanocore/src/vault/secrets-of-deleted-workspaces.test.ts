@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
-import type { VaultBackend, VaultEntryMetadata } from './vault-backend.js';
+import type { VaultEntryMetadata } from './vault-backend.js';
 import {
   createEncryptedFileVaultBackend,
   removeSecretsOfWorkspaces,
@@ -15,7 +15,7 @@ const id = (name: string) => testEntityId('vault', name);
 const of = (workspaceId: string): VaultEntryMetadata => ({ ownerScope: 'workspace', workspaceId });
 
 let storeDir: string;
-let backend: VaultBackend;
+let backend: ReturnType<typeof createEncryptedFileVaultBackend>;
 const store = (referenceId: string, metadata: VaultEntryMetadata) =>
   backend.store({ referenceId, material: `secret of ${referenceId}`, metadata });
 const inStore = (...path: string[]) => join(storeDir, 'entries', ...path);

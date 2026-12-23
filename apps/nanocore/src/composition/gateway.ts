@@ -103,6 +103,8 @@ export interface GatewayModule extends CoreModule {
 }
 
 const CODEX_RESET_CHECK_MS = 5 * 60_000;
+/** How long a stop waits for work on accounts. It lies inside the time of the whole stop. */
+const ACCOUNT_WORK_DRAIN_MS = 1_500;
 
 /** Gateway: LLM routing, usage/capability ledger, Server MCP, provider subscriptions, local AI, and transcription. */
 export function createGatewayModule(services: CoreServices): GatewayModule {
@@ -491,6 +493,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       });
     },
     recover: async () => {
+      await providerSubscriptionAccountManager.load();
       await observeSupply().catch(() => {
         lastObservedModelsAvailable = false;
       });
@@ -522,6 +525,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     },
     stop: async () => {
       clearInterval(codexResetTimer);
+      await providerSubscriptionAccountManager.settle(ACCOUNT_WORK_DRAIN_MS);
       await workerMcpGateway.close();
       await localAiSupervisor.close();
     },

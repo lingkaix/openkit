@@ -70,12 +70,12 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
 
   const vault = createVaultUnlockState({
     backendKind: 'encrypted-file',
-    storeDir: join(dataRoot, 'vault-store'),
+    dataRoot,
   });
-  vault.unlock({ masterKey: randomBytes(32) });
+  await vault.unlock({ masterKey: randomBytes(32) });
   const referenceId = allocateEntityId('vault');
   const grantId = allocateEntityId('grant');
-  vault.backend().store({
+  await vault.backend().store({
     referenceId,
     material: JSON.stringify({
       tokens: {

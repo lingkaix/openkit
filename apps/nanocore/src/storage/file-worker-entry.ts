@@ -66,6 +66,7 @@ import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
+import { runSubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
   listExportableAgentEnvironmentPackageSnapshotsInWorker,
@@ -75,6 +76,7 @@ import {
 } from '../runtime/aep-snapshot-worker-ops.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
+import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
@@ -1620,6 +1622,12 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'read-worker-transcript':
       return readWorkerTranscript(request.transcript);
 
+    case 'vault':
+      return runVaultStep(request.step);
+
+    case 'subscription-account':
+      return runSubscriptionAccountStep(request.step);
+
     case 'observe-gateway-supply': {
       return observeGatewaySupplyInWorker(request);
     }
@@ -1632,7 +1640,9 @@ if (parentPort) {
     void handleRequest(message)
       .then((value) => {
         const reply: FileWorkerReply = { id: message.id, ok: true, value };
-        port.postMessage(reply);
+        // A secret moves to the asking thread, and no copy of it stays here.
+        const secret = message.kind === 'vault' ? (value as VaultStepAnswer).secret : undefined;
+        port.postMessage(reply, secret ? [secret.buffer] : []);
       })
       .catch((error: unknown) => {
         const reply: FileWorkerReply =

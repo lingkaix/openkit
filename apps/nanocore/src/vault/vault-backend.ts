@@ -1,11 +1,11 @@
 import { Buffer } from 'node:buffer';
-
 import {
   type ProviderSubscriptionAccountSlotId,
   ProviderSubscriptionAccountSlotIdSchema,
   type SubscriptionProviderId,
   SubscriptionProviderIdSchema,
 } from '@openkit/config-schema';
+import { OperationError } from '../operation-error-core.js';
 
 /** Concrete Vault backend kind supported by NanoCore. */
 export type VaultBackendKind = 'encrypted-file';
@@ -104,6 +104,8 @@ export interface VaultRotateInput {
   readonly referenceId: string;
   /** New secret material version. */
   readonly material: VaultSecretMaterial;
+  /** The version that this one replaces. Another current version refuses the change. */
+  readonly expectedVersion?: number | undefined;
 }
 
 /** Input used to revoke a vault reference. */
@@ -126,65 +128,47 @@ export interface VaultListReferencesInput {
   readonly userId?: string;
 }
 
-/** Concrete vault backend contract used by NanoCore callers. */
+/**
+ * The Vault as the rest of Core uses it.
+ *
+ * Its files are read and written off the main thread. A refusal is a `VaultBackendError`. A change
+ * whose result nobody knows is an `OperationError` with `recovery_required`: it may have happened.
+ */
 export interface VaultBackend {
   /** Concrete backend kind. */
   readonly kind: VaultBackendKind;
   /** Returns redacted backend health. */
   health(): VaultBackendHealth;
+  /** Resolves one secret material version. The caller owns the bytes. */
+  resolve(input: VaultResolveInput): Promise<VaultSecretMaterial>;
   /**
-   * Resolves one secret material version.
-   *
-   * @param input Reference and optional version to resolve.
-   * @returns Secret material for the requested version.
-   * @throws VaultBackendError when the backend cannot resolve the material.
+   * Checks that one selected version can still be used, without returning material or making another
+   * resolution attempt.
    */
-  resolve(input: VaultResolveInput): VaultSecretMaterial;
+  assertResolutionCurrent(input: VaultResolveInput): Promise<void>;
+  /** Stores version 1 of the material of a new reference. */
+  store(input: VaultStoreInput): Promise<VaultReferenceInventoryEntry>;
+  /** Gives a reference a new current version. */
+  rotate(input: VaultRotateInput): Promise<VaultReferenceInventoryEntry>;
+  /** Destroys every version of a reference. */
+  revoke(input: VaultRevokeInput): Promise<VaultReferenceInventoryEntry>;
+  /** Lists non-secret inventory metadata of the asked references, each proven by its files. */
+  listReferences(input?: VaultListReferencesInput): Promise<VaultReferenceInventoryEntry[]>;
   /**
-   * Revalidates one selected version without returning material or making another resolution attempt.
+   * The references as Core last read them, for answers that cannot wait. It says what is configured
+   * and permits nothing: each use of a secret is decided where its files are.
    *
-   * @param input Reference and optional exact version already selected by the caller.
-   * @throws VaultBackendError when current key, integrity, revocation or expiry prevents its use.
+   * @throws VaultBackendError while the Vault is locked, or when its last read failed.
    */
-  assertResolutionCurrent(input: VaultResolveInput): void;
-  /**
-   * Stores version 1 material for a new reference.
-   *
-   * @param input Reference, material, and non-secret metadata.
-   * @returns Non-secret inventory metadata for the stored reference.
-   * @throws VaultBackendError when the backend cannot store the material.
-   */
-  store(input: VaultStoreInput): VaultReferenceInventoryEntry;
-  /**
-   * Rotates one reference to a new current version.
-   *
-   * @param input Reference and replacement material.
-   * @returns Non-secret inventory metadata after rotation.
-   * @throws VaultBackendError when the backend cannot rotate the material.
-   */
-  rotate(input: VaultRotateInput): VaultReferenceInventoryEntry;
-  /**
-   * Revokes every version for one reference.
-   *
-   * @param input Reference to revoke.
-   * @returns Non-secret inventory metadata after revocation.
-   * @throws VaultBackendError when the backend cannot revoke the reference.
-   */
-  revoke(input: VaultRevokeInput): VaultReferenceInventoryEntry;
-  /**
-   * Lists non-secret inventory metadata.
-   *
-   * @param input Optional exact reference and owner-scope filters.
-   * @returns Non-secret reference inventory rows.
-   * @throws VaultBackendError when the backend cannot list references.
-   */
-  listReferences(input?: VaultListReferencesInput): VaultReferenceInventoryEntry[];
+  knownReferences(): readonly VaultReferenceInventoryEntry[];
 }
 
 /** Error raised by vault backends without carrying secret material. */
 export class VaultBackendError extends Error {
   /** Stable typed error code. */
   public readonly code: VaultBackendErrorCode;
+  /** The message without its code. */
+  public readonly reason: string;
 
   /**
    * Creates a typed redacted vault backend error.
@@ -196,6 +180,19 @@ export class VaultBackendError extends Error {
     super(`${code}: ${message}`, options);
     this.name = 'VaultBackendError';
     this.code = code;
+    this.reason = message;
+  }
+}
+
+/** The answer to a change of a secret was lost, so nobody knows whether it was made. */
+export class VaultChangeUnknownError extends OperationError {
+  constructor(options: ErrorOptions) {
+    super(
+      'recovery_required',
+      'Nobody knows whether this change of the Vault was made.',
+      409,
+      options
+    );
   }
 }
 
@@ -305,58 +302,31 @@ class LockedVaultBackend implements VaultBackend {
     };
   }
 
-  /**
-   * Fails secret resolution while the backend is locked.
-   *
-   * @param _input Reference and optional version to resolve.
-   * @throws VaultBackendError because locked backends cannot resolve material.
-   */
-  public resolve(_input: VaultResolveInput): VaultSecretMaterial {
+  public async resolve(): Promise<never> {
     throw this.lockedError();
   }
 
-  /** Refuses non-material validation while the backend is locked. */
-  public assertResolutionCurrent(_input: VaultResolveInput): void {
+  public async assertResolutionCurrent(): Promise<never> {
     throw this.lockedError();
   }
 
-  /**
-   * Fails material storage while the backend is locked.
-   *
-   * @param _input Reference, material, and non-secret metadata.
-   * @throws VaultBackendError because locked backends cannot store material.
-   */
-  public store(_input: VaultStoreInput): VaultReferenceInventoryEntry {
+  public async store(): Promise<never> {
     throw this.lockedError();
   }
 
-  /**
-   * Fails material rotation while the backend is locked.
-   *
-   * @param _input Reference and replacement material.
-   * @throws VaultBackendError because locked backends cannot rotate material.
-   */
-  public rotate(_input: VaultRotateInput): VaultReferenceInventoryEntry {
+  public async rotate(): Promise<never> {
     throw this.lockedError();
   }
 
-  /**
-   * Fails reference revocation while the backend is locked.
-   *
-   * @param _input Reference to revoke.
-   * @throws VaultBackendError because locked backends cannot revoke references.
-   */
-  public revoke(_input: VaultRevokeInput): VaultReferenceInventoryEntry {
+  public async revoke(): Promise<never> {
     throw this.lockedError();
   }
 
-  /**
-   * Fails reference listing while the backend is locked.
-   *
-   * @param _input Optional owner-scope filters.
-   * @throws VaultBackendError because locked backends cannot list references.
-   */
-  public listReferences(_input: VaultListReferencesInput = {}): VaultReferenceInventoryEntry[] {
+  public async listReferences(): Promise<never> {
+    throw this.lockedError();
+  }
+
+  public knownReferences(): never {
     throw this.lockedError();
   }
 

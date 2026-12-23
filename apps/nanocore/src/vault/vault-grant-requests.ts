@@ -225,12 +225,12 @@ function administrator(owner: AuthorityDataRoot, actor: Actor): void {
 }
 
 /** Validates supported terms and exact active material metadata without resolving any secret. */
-function validateCurrentReference(
+async function validateCurrentReference(
   dependencies: Pick<Dependencies, 'vaultUnlockState'>,
   workspaceId: string,
   terms: VaultGrantRequestTerms,
   reference: VaultReferenceRecord | null
-): VaultReferenceRecord {
+): Promise<VaultReferenceRecord> {
   const backend = dependencies.vaultUnlockState?.backend();
   if (!backend)
     throw new PendingRequestCommandError(
@@ -251,7 +251,7 @@ function validateCurrentReference(
       409
     );
   if (terms.ownerScope === 'server') {
-    if (!reference || !isCurrentServerMcpMaterial(backend, reference))
+    if (!reference || !(await isCurrentServerMcpMaterial(backend, reference)))
       throw new PendingRequestCommandError(
         'vault_reference_not_active',
         'Current shared-MCP material authority is unavailable.',
@@ -260,13 +260,11 @@ function validateCurrentReference(
     return reference;
   }
   if (personalLoginReference(reference, terms)) {
-    const material = backend
-      .listReferences({
-        ownerScope: 'user',
-        userId: reference.userId,
-        referenceId: reference.referenceId,
-      })
-      .find((row) => row.referenceId === reference.referenceId);
+    const [material] = await backend.listReferences({
+      ownerScope: 'user',
+      userId: reference.userId,
+      referenceId: reference.referenceId,
+    });
     if (
       reference.status !== 'active' ||
       !material ||
@@ -301,9 +299,11 @@ function validateCurrentReference(
       'Current Workspace material authority is unavailable.',
       409
     );
-  const material = backend
-    .listReferences({ ownerScope: 'workspace', workspaceId, referenceId: reference.referenceId })
-    .find((row) => row.referenceId === reference.referenceId);
+  const [material] = await backend.listReferences({
+    ownerScope: 'workspace',
+    workspaceId,
+    referenceId: reference.referenceId,
+  });
   if (
     !material ||
     material.revoked ||
@@ -646,7 +646,7 @@ export async function checkVaultGrantCommandIntentAsync(
         origin,
         reference
       );
-      validateCurrentReference(dependencies, record.workspaceId, terms, reference);
+      await validateCurrentReference(dependencies, record.workspaceId, terms, reference);
     }
   );
 }

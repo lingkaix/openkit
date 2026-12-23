@@ -72,7 +72,7 @@ export async function openToolCredentials(
       !reference ||
       !mayUse(use, grant, reference) ||
       reference.backendKind !== backend.kind ||
-      (isShared && !isCurrentServerMcpMaterial(backend, reference))
+      (isShared && !(await isCurrentServerMcpMaterial(backend, reference)))
     )
       throw new Error('The grant of a tool server is not current.');
     return { grant, reference, backend };

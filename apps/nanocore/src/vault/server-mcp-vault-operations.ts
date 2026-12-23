@@ -161,7 +161,7 @@ export function createServerMcpVaultOperationImplementations(
         409
       );
     }
-    if (!isCurrentServerMcpMaterial(vault, value)) {
+    if (!(await isCurrentServerMcpMaterial(vault, value))) {
       throw new OperationError(
         'recovery_required',
         'Server MCP credential requires inspection.',
@@ -216,7 +216,7 @@ export function createServerMcpVaultOperationImplementations(
         });
         requireAdministratorOperation(coreOwner, actor, 'api.call', undefined, 'mcp');
         await context.recheckAdmission?.();
-        const inventory = vault.store({
+        const inventory = await vault.store({
           referenceId,
           material: input.material,
           metadata: { ownerScope: 'server' },
@@ -265,7 +265,11 @@ export function createServerMcpVaultOperationImplementations(
         const { vault, value: current } = await requireCurrentBackendReference(input.referenceId);
         assertCoreMayRotateCredentialFamily(current);
         await context.recheckAdmission?.();
-        const rotated = vault.rotate({ referenceId: input.referenceId, material: input.material });
+        const rotated = await vault.rotate({
+          referenceId: input.referenceId,
+          material: input.material,
+          expectedVersion: current.currentVersion,
+        });
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
@@ -312,7 +316,7 @@ export function createServerMcpVaultOperationImplementations(
         });
         const failures: unknown[] = [];
         try {
-          backend().revoke({ referenceId: input.referenceId });
+          await backend().revoke({ referenceId: input.referenceId });
         } catch (error) {
           failures.push(error);
         }

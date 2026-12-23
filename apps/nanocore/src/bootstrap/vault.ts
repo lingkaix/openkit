@@ -1,4 +1,3 @@
-import { loadEncryptedFileVaultKeyFile } from '../vault/vault-key-file.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import type { BootPhaseOutcome } from './phases.js';
 
@@ -8,30 +7,16 @@ import type { BootPhaseOutcome } from './phases.js';
  * @param input Process vault state and optional encrypted-file key source.
  * @returns Ready when the backend is available, otherwise non-critical degraded readiness.
  */
-export function checkBootVaultBackend(input: {
-  readonly dataRoot: string;
+export async function checkBootVaultBackend(input: {
   readonly keyFilePath?: string;
   readonly vaultUnlockState: VaultUnlockState;
-}): BootPhaseOutcome {
-  const initialHealth = input.vaultUnlockState.backend().health();
+}): Promise<BootPhaseOutcome> {
+  const { keyFilePath, vaultUnlockState } = input;
+  if (vaultUnlockState.backend().health().state !== 'available' && keyFilePath)
+    // Vault key failures remain a redacted, non-critical degraded boot condition.
+    await vaultUnlockState.unlock({ keyFilePath }).catch(() => undefined);
 
-  if (initialHealth.state !== 'available' && input.keyFilePath) {
-    let masterKey: Buffer | undefined;
-
-    try {
-      masterKey = loadEncryptedFileVaultKeyFile({
-        dataRoot: input.dataRoot,
-        keyFilePath: input.keyFilePath,
-      });
-      input.vaultUnlockState.unlock({ masterKey });
-    } catch {
-      // Vault key failures remain a redacted, non-critical degraded boot condition.
-    } finally {
-      masterKey?.fill(0);
-    }
-  }
-
-  if (input.vaultUnlockState.backend().health().state === 'available') {
+  if (vaultUnlockState.backend().health().state === 'available') {
     return { status: 'ok' };
   }
 

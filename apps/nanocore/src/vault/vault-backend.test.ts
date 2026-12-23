@@ -4,7 +4,6 @@ import {
   assertVaultEntryMetadata,
   createLockedVaultBackend,
   VaultBackendError,
-  type VaultSecretMaterial,
 } from './vault-backend.js';
 
 describe('vault backend boundary', () => {
@@ -21,44 +20,31 @@ describe('vault backend boundary', () => {
     });
   });
 
-  it('fails locked operations with typed redacted errors', () => {
+  it('fails locked operations with typed redacted errors', async () => {
     const backend = createLockedVaultBackend({
       diagnostic: 'No unlock source is configured.',
       kind: 'encrypted-file',
     });
-    const material: VaultSecretMaterial = 'live_secret_value';
-
-    expect(() =>
-      backend.resolve({ referenceId: 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3' })
-    ).toThrow(VaultBackendError);
-    expect(() =>
-      backend.resolve({ referenceId: 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3' })
-    ).toThrow('vault-locked');
-
-    expect(() =>
-      backend.assertResolutionCurrent({ referenceId: 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3' })
-    ).toThrow(VaultBackendError);
-    expect(() =>
-      backend.assertResolutionCurrent({ referenceId: 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3' })
-    ).toThrow('vault-locked');
-
-    try {
-      backend.store({
-        material,
-        metadata: {
-          ownerScope: 'workspace',
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        },
-        referenceId: 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3',
-      });
-    } catch (error) {
+    const material = 'live_secret_value';
+    const referenceId = 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3';
+    const metadata = { ownerScope: 'server' } as const;
+    for (const use of [
+      () => backend.resolve({ referenceId }),
+      () => backend.assertResolutionCurrent({ referenceId }),
+      () => backend.store({ referenceId, material, metadata }),
+      () => backend.rotate({ referenceId, material }),
+      () => backend.revoke({ referenceId }),
+      () => backend.listReferences(),
+      async () => backend.knownReferences(),
+    ]) {
+      const error = await use().then(
+        () => null,
+        (failure: unknown) => failure
+      );
       expect(error).toBeInstanceOf(VaultBackendError);
       expect(error).toMatchObject({ code: 'vault-locked' });
       expect(String(error)).not.toContain(material);
-      return;
     }
-
-    throw new Error('Expected locked vault store to fail.');
   });
 
   it.each([

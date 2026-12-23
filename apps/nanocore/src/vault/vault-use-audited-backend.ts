@@ -6,17 +6,12 @@ import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { VaultUseOwnerScope, VaultUseResolvingPath } from '../storage/schema/index.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
-import { recordVaultAuditEvent } from './vault-admin-audit-events.js';
 import {
   type VaultBackend,
   VaultBackendError,
-  type VaultListReferencesInput,
   type VaultReferenceInventoryEntry,
   type VaultResolveInput,
-  type VaultRevokeInput,
-  type VaultRotateInput,
   type VaultSecretMaterial,
-  type VaultStoreInput,
 } from './vault-backend.js';
 import {
   createVaultUseRecordOffMain,
@@ -66,47 +61,24 @@ export interface CreateVaultUseAuditedBackendInput {
   readonly createUseId?: () => string;
 }
 
-/** The existing material backend stays synchronous; only the evidence-owning resolution waits for native commits. */
-export interface AuditedVaultBackend extends Omit<VaultBackend, 'resolve'> {
-  /** Resolves private material only after every required Use and Audit acknowledgement. */
-  resolve(input: VaultResolveInput): Promise<VaultSecretMaterial>;
-}
-
 /**
  * Wraps a vault backend so every resolve attempt emits a non-secret VaultUse record.
  *
  * @param input Backend, database, scope, and resolution metadata.
- * @returns Vault backend with audited resolve behavior.
+ * @returns The audited resolution of this use.
  */
 export function createVaultUseAuditedBackend(
   input: CreateVaultUseAuditedBackendInput
-): AuditedVaultBackend {
+): Pick<VaultBackend, 'resolve'> {
   return new VaultUseAuditedBackend(input);
 }
 
 /** Vault backend wrapper that records resolve attempts. */
-class VaultUseAuditedBackend implements AuditedVaultBackend {
-  public readonly kind: VaultBackend['kind'];
-
+class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
   private readonly input: CreateVaultUseAuditedBackendInput;
 
-  /**
-   * Creates one audited backend wrapper.
-   *
-   * @param input Backend, database, scope, and resolution metadata.
-   */
   public constructor(input: CreateVaultUseAuditedBackendInput) {
-    this.kind = input.backend.kind;
     this.input = input;
-  }
-
-  /**
-   * Returns delegated backend health.
-   *
-   * @returns Redacted backend health.
-   */
-  public health(): ReturnType<VaultBackend['health']> {
-    return this.input.backend.health();
   }
 
   /**
@@ -125,7 +97,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
         resolveInput.version
       );
       version = resolveInput.version ?? entry.currentVersion;
-      material = this.input.backend.resolve({ ...resolveInput, version });
+      material = await this.input.backend.resolve({ ...resolveInput, version });
     } catch (error) {
       if (error instanceof VaultBackendError)
         await this.recordUse(resolveInput, 'failed', error.code, resolveInput.version ?? null);
@@ -134,78 +106,15 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     // Evidence failure is a storage failure, never another backend resolution failure or an automatic second Use.
     await this.recordUse(resolveInput, 'succeeded', null, version);
     // Native evidence waits cannot retain authority to a locked, revoked or expired generation.
-    // The synchronous backend owns that validation; do not recurse through audited resolution.
+    // The backend owns that validation; do not recurse through audited resolution.
     const current = await this.assertResolutionScopeAsync(
       resolveInput.referenceId,
       resolveInput.version
     );
     if (resolveInput.version === undefined && current.currentVersion !== version)
       throw new VaultBackendError('version-expired', 'Vault material generation changed.');
-    this.input.backend.assertResolutionCurrent({ ...resolveInput, version });
+    await this.input.backend.assertResolutionCurrent({ ...resolveInput, version });
     return material;
-  }
-
-  /** Revalidates this wrapper's addressed scope and backend version without resolving material. */
-  public assertResolutionCurrent(resolveInput: VaultResolveInput): void {
-    const entry = this.lookupInventoryEntry(resolveInput.referenceId);
-    if (!this.scopeMatches(entry)) {
-      throw new VaultBackendError(
-        'backend-unavailable',
-        'Cross-scope Vault resolution requires asynchronous off-Main validation.'
-      );
-    }
-    this.input.backend.assertResolutionCurrent(resolveInput);
-  }
-
-  /**
-   * Delegates initial material storage to the wrapped backend.
-   *
-   * @param storeInput Reference, material, and non-secret metadata.
-   * @returns Non-secret inventory metadata.
-   */
-  public store(storeInput: VaultStoreInput): VaultReferenceInventoryEntry {
-    return this.input.backend.store(storeInput);
-  }
-
-  /**
-   * Delegates material rotation to the wrapped backend.
-   *
-   * @param rotateInput Reference and replacement material.
-   * @returns Non-secret inventory metadata.
-   */
-  public rotate(rotateInput: VaultRotateInput): VaultReferenceInventoryEntry {
-    return this.input.backend.rotate(rotateInput);
-  }
-
-  /**
-   * Delegates reference revocation to the wrapped backend.
-   *
-   * @param revokeInput Reference to revoke.
-   * @returns Non-secret inventory metadata.
-   */
-  public revoke(revokeInput: VaultRevokeInput): VaultReferenceInventoryEntry {
-    return this.input.backend.revoke(revokeInput);
-  }
-
-  /**
-   * Delegates inventory listing to the wrapped backend.
-   *
-   * @param listInput Optional exact reference and owner-scope filters.
-   * @returns Non-secret inventory metadata rows.
-   */
-  public listReferences(listInput: VaultListReferencesInput = {}): VaultReferenceInventoryEntry[] {
-    return this.input.backend.listReferences(listInput);
-  }
-
-  private lookupInventoryEntry(referenceId: string): VaultReferenceInventoryEntry {
-    const entry = this.input.backend
-      .listReferences({ referenceId })
-      .find((candidate) => candidate.referenceId === referenceId);
-
-    if (!entry) {
-      throw new VaultBackendError('reference-not-found', 'Vault reference material was not found.');
-    }
-    return entry;
   }
 
   private scopeMatches(entry: VaultReferenceInventoryEntry): boolean {
@@ -223,7 +132,9 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     referenceId: string,
     requestedVersion?: number
   ): Promise<VaultReferenceInventoryEntry> {
-    const entry = this.lookupInventoryEntry(referenceId);
+    const [entry] = await this.input.backend.listReferences({ referenceId });
+    if (!entry)
+      throw new VaultBackendError('reference-not-found', 'Vault reference material was not found.');
     if (!this.scopeMatches(entry)) {
       await this.assertUserLoginUseOffMain(entry, requestedVersion);
     }
@@ -363,7 +274,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     await createVaultUseRecordOffMain(this.input.db.dataRoot, {
       launchId: this.input.launchId ?? null,
       auditEventId,
-      backendKind: this.kind,
+      backendKind: this.input.backend.kind,
       capabilityCallId: this.input.capabilityCallId ?? null,
       failureCode,
       grantId: this.input.grantId ?? null,
@@ -379,9 +290,6 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
       workspaceId: this.input.workspaceId ?? null,
       ...(audit ? { audit } : {}),
     });
-
-    // Preserve unused import check if audit was not embedded directly.
-    void recordVaultAuditEvent;
   }
 
   /**

@@ -166,7 +166,7 @@ export function createServerMcpOperationImplementations(
         { ownerScope: 'server' },
         grant.vaultReferenceId
       );
-      if (!reference || !isCurrentServerMcpMaterial(vault, reference)) return false;
+      if (!reference || !(await isCurrentServerMcpMaterial(vault, reference))) return false;
       references.add(reference.referenceId);
     }
     return references.size === 2;
@@ -210,7 +210,7 @@ export function createServerMcpOperationImplementations(
   const currentBackendReference = async (id: string) => {
     const value = await readServerReference(id);
     const vault = backend();
-    if (!isCurrentServerMcpMaterial(vault, value)) {
+    if (!(await isCurrentServerMcpMaterial(vault, value))) {
       throw new OperationError(
         'recovery_required',
         'Server MCP credential requires inspection.',

@@ -216,7 +216,7 @@ export async function previewMcpDiscovery(
           grant.allowedInjectionPaths.length !== 1 ||
           grant.allowedInjectionPaths[0] !== 'gateway-only' ||
           reference.backendKind !== backend.kind ||
-          (scope.kind === 'server' && !isCurrentServerMcpMaterial(backend, reference))
+          (scope.kind === 'server' && !(await isCurrentServerMcpMaterial(backend, reference)))
         ) {
           throw new OperationError(
             'forbidden',
@@ -224,13 +224,11 @@ export async function previewMcpDiscovery(
             403
           );
         }
-        const inventory = backend
-          .listReferences({
-            ownerScope: scope.kind,
-            referenceId: reference.referenceId,
-            ...(workspaceId ? { workspaceId } : {}),
-          })
-          .find((candidate) => candidate.referenceId === reference.referenceId);
+        const [inventory] = await backend.listReferences({
+          ownerScope: scope.kind,
+          referenceId: reference.referenceId,
+          ...(workspaceId ? { workspaceId } : {}),
+        });
         if (
           !inventory ||
           inventory.revoked ||

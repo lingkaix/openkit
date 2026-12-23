@@ -1,4 +1,4 @@
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
 import { createApp } from './app.js';
@@ -41,6 +41,7 @@ import { prepareDatabases } from './storage/boot-preparation.js';
 import { shutdownCoreStorageClient } from './storage/core-write-entry.js';
 import { admitDataRootForBoot } from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
+import { shutdownFileWorker } from './storage/file-worker-client.js';
 import {
   ensureConfigTemplateSurface,
   ensureLayout,
@@ -52,13 +53,15 @@ import { shutdownTelemetry, startTelemetry } from './telemetry.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 
 const SHUTDOWN_DEADLINE_MS = 5_000;
+/** How long a stop lets file work go on that already runs. A longer copy is cut. */
+const FILE_WORK_DRAIN_MS = 1_000;
 
 const dataRoot = resolveDataRoot(process.env);
 const bootId = createBootId();
 const stopping = new AbortController();
 const vault = createVaultUnlockState({
   backendKind: 'encrypted-file',
-  storeDir: join(dataRoot, 'server', 'vault'),
+  dataRoot,
 });
 const facts: LiveFacts = {};
 
@@ -110,7 +113,7 @@ const boot = await runBootPhases({
           dataRoot,
           initialSnapshot,
           checkListenerTlsChange: listeners.checkTlsChange,
-          verifyVaultKeyFile: (path) => vault.verifyKeyFile(dataRoot, path),
+          verifyVaultKeyFile: (path) => vault.verifyKeyFile(path),
           // The modules that hold these facts do not exist yet; each check reads them when it runs.
           get providerCredentialConfigured() {
             return facts.providerCredentialConfigured;
@@ -187,7 +190,6 @@ const boot = await runBootPhases({
       run: () => {
         const { keyFilePath } = config().vault?.encryptedFile ?? {};
         return checkBootVaultBackend({
-          dataRoot,
           ...(keyFilePath ? { keyFilePath } : {}),
           vaultUnlockState: vault,
         });
@@ -355,6 +357,8 @@ function shutdown(signal: NodeJS.Signals): void {
         await step('telemetry.stop', shutdownTelemetry);
         vault.lock();
         completed.push('vault.lock');
+        // Modules of every kind use this worker, so it ends after all of them.
+        await step('files.close', () => shutdownFileWorker(FILE_WORK_DRAIN_MS));
         if (databasesReady)
           await recordAudit('shutdown', () =>
             recordShutdownAuditEvent({
