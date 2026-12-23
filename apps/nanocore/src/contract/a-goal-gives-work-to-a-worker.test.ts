@@ -7,6 +7,7 @@ import {
   dispatchFor,
   ended,
   handIn,
+  type OpenGoal,
   openGoal,
   patient,
   planFirst,
@@ -209,6 +210,51 @@ describe('the Coordinator of a Goal', () => {
       { planVersionId, intentRevision: 1 },
     ]);
   }, 180_000);
+
+  it.each([
+    [
+      'the person changed the intent',
+      async (goal: OpenGoal) => {
+        const intent = 'Write one file for new members';
+        ok(await goal.call('goal.intent.revise', { ...goal.address, intent, expectedRevision: 0 }));
+      },
+    ],
+    [
+      'the person approved another Plan',
+      async (goal: OpenGoal) => {
+        const { commitment, ...plan } = proposal(await goal.read());
+        const other = { ...plan, commitment: { ...commitment, boundaries: 'One short file' } };
+        ok(await goal.call('goal.plan.propose', { ...goal.address, ...other }));
+        await goal.decide(PLAN);
+      },
+    ],
+  ])(
+    'starts no Worker for a waiting Task after %s, and starts one for the work given again',
+    async (_what, change) => {
+      const goal = await openGoal(seed, provider, (view) => {
+        const { record, results } = view;
+        const [first, second] = record.tasks;
+        const isRefused = first?.turns[0]?.completedAt && !second && results.length === 0;
+        return isRefused ? dispatchFor(record, 'Write the guide.') : oneTask(view);
+      });
+      await goal.host.disconnect();
+      await goal.decide(PLAN);
+      const { threadId, turns } = await goal.shows('the Task', ({ tasks }) => tasks[0]);
+      await change(goal);
+      await goal.host.connect();
+      const again = await goal.worker();
+      expect(again.lineage.threadId).not.toBe(threadId);
+      expect(goal.host.turns).toEqual([again]);
+      expect(await goal.turn(threadId, turns[0].turnId)).toMatchObject({
+        status: 'failed',
+        error: {
+          code: 'goal_task_not_allowed',
+          message: expect.stringContaining('give the work again'),
+        },
+      });
+    },
+    180_000
+  );
 
   it.each([
     ['the Task waited for a Host', false],

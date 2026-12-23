@@ -123,6 +123,8 @@ const taskScope = z.strictObject({
   resources: z.array(PolicyResourceV1Schema),
   /** Whether the Coordinator started this very Turn, so that the Plan admitted it. */
   isGiven: z.boolean(),
+  /** What is not any more as it was when the Coordinator sent the newest message to this Worker. */
+  changed: z.enum(['plan', 'intent']).nullable(),
 });
 /** What limits the Worker of a Task beside its own setup and the rights of the person. */
 export type GoalTaskScope = z.output<typeof taskScope>;
@@ -447,12 +449,17 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const { resources } = StructuredWorkerDelegationRequestSchema.parse(
         JSON.parse(requestText(tx, input, handoff))
       );
+      const { activePlanVersionId, intentRevision } = row.goal;
+      // An older release did not record the intent. Such a Task is judged by its Plan alone.
+      const isOldIntent = ![undefined, intentRevision].includes(link.intentRevision);
       return {
         goalId: link.goalId,
         responsibleUserId: row.goal.responsibleUserId,
         domain: approvedDomain(tx, row, Date.now()),
         resources: resources.flatMap((given) => (given.kind === 'policy' ? [given.resource] : [])),
         isGiven: handoff === turnId,
+        changed:
+          link.planVersionId !== activePlanVersionId ? 'plan' : isOldIntent ? 'intent' : null,
       };
     },
   },
