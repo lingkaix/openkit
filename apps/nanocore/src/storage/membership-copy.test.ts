@@ -1,9 +1,9 @@
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
-import { controlStoreFor } from '../storage/control-store.js';
-import { applyNativeScopeMigrations } from '../storage/migrate.js';
-import { restoreWorkspaceRecords } from '../storage/workspace-copy.js';
-import { membershipCopy } from './membership-copy.js';
+import { membershipCopy } from '../auth/membership-copy.js';
+import { controlStoreFor } from './control-store.js';
+import { applyNativeScopeMigrations } from './migrate.js';
+import { restoreWorkspaceRecords } from './workspace-copy.js';
 
 const open: Database.Database[] = [];
 afterEach(() => {
