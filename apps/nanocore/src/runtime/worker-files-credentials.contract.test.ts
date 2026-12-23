@@ -6,6 +6,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  CHANGED_FILE,
   completeTurn,
   endOfTask,
   type OutsideHost,
@@ -172,10 +173,15 @@ it.each([
       status: 'failed',
       error: {
         code: 'workspace_collection_failed',
-        message: expect.stringContaining('contain one of its credentials'),
+        message: expect.stringMatching(
+          new RegExp(`contain one of its credentials.*found it in "${CHANGED_FILE}"`)
+        ),
       },
     });
     await released(core);
+    // The work can be private, so the operator gets the reason without the name of the file.
+    expect(core.output()).toContain('contain one of its credentials');
+    expect(core.output()).not.toContain(CHANGED_FILE);
     // The answer is final, so Core did not ask for the same files again.
     expect(host.checks).toHaveLength(2);
     expect((await storedBytes(core)).includes('export GH_TOKEN')).toBe(false);
@@ -270,12 +276,13 @@ it('gives the reason of the Host when it cannot read the files, and holds nothin
 
 it('does not start a Worker whose repository contains a secret that it would get', async () => {
   const { core, host } = await openWorkersWithSecret();
-  host.collected = (mode) => (mode === 'baseline' ? { outcome: 'credential_hit' } : undefined);
+  const hit = { outcome: 'credential_hit', file: 'config/ci.env' };
+  host.collected = (mode) => (mode === 'baseline' ? hit : undefined);
   const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
   const end = await endOfTask(core, host, task, seed.team.owner);
   expect(end).toMatchObject({
     status: 'failed',
-    error: { message: expect.stringContaining('repository contains a secret') },
+    error: { message: expect.stringMatching(/repository contains a secret.*"config\/ci\.env"/) },
   });
   expect(host.turns).toEqual([]);
 });

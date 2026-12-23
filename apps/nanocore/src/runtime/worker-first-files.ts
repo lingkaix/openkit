@@ -7,6 +7,7 @@ import {
   filesSyncStorageOperations,
 } from '../storage-operations/files.js';
 import {
+  credentialHitFile,
   WorkspaceCollectionRecoveryCauseSchema,
   type WorkspaceSnapshotPair,
   WorkspaceSnapshotPairSchema,
@@ -57,13 +58,16 @@ export async function acceptFirstFiles(
       { signal }
     );
   await publish({ action: 'initialize', identity });
-  const { outcome, head, cause } = await collect();
-  if (outcome === 'credential_hit')
+  const report = await collect();
+  const { outcome, head, cause } = report;
+  if (outcome === 'credential_hit') {
+    const file = credentialHitFile(report);
     throw new OperationError(
       'workspace_collection_failed',
-      'The repository contains a secret that this Agent gets, so the Worker did not start. Remove the secret from the repository, or give the Agent another one.',
+      `The repository contains a secret that this Agent gets, so the Worker did not start.${file ? ` The Host found it in ${JSON.stringify(file)}.` : ''} Remove the secret from the repository, or give the Agent another one.`,
       409
     );
+  }
   const first = WorkspaceSnapshotPairSchema.safeParse(head);
   if (outcome !== 'baseline' || !first.success) {
     const reason = WorkspaceCollectionRecoveryCauseSchema.safeParse(cause);

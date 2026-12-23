@@ -774,10 +774,21 @@ pub(super) fn effect_failed(request_id: &str) -> WorkspaceCollectDelivery {
     )
 }
 
-fn credential_hit(request_id: &str) -> WorkspaceCollectDelivery {
+/// The first credential that a scan found. It never says which credential, or where in the file.
+struct CredentialHit {
+    /// The path in the directory, or None when no present file has it or its name is not safe to tell.
+    file: Option<String>,
+}
+
+fn credential_hit(request_id: &str, hit: &CredentialHit) -> WorkspaceCollectDelivery {
+    let file = hit
+        .file
+        .as_ref()
+        .map(|file| format!(r#","file":{}"#, json!(file)))
+        .unwrap_or_default();
     json_delivery(
         request_id,
-        &format!(r#"{{"requestId":"{request_id}","outcome":"credential_hit"}}"#),
+        &format!(r#"{{"requestId":"{request_id}","outcome":"credential_hit"{file}}}"#),
     )
 }
 
@@ -1076,8 +1087,8 @@ impl WorkspaceCollector {
             Ok(hit) => hit,
             Err(fault) => return self.fail_delivery(command, fault),
         };
-        if hit {
-            return self.cleanup_hit(command);
+        if let Some(hit) = hit {
+            return self.cleanup_hit(command, &hit);
         }
         let unstable = first.pair != second.pair;
         if second.pair == command.previous_head {
@@ -1111,9 +1122,7 @@ impl WorkspaceCollector {
             Ok(scan) => scan,
             Err(fault) => return self.fail_delivery(command, fault),
         };
-        let mut checker = SecretChecker::new(&command.runtime_env, &command.loopback_digests);
-        checker.include_private(&command.native_provider_values);
-        checker.include_private_views(&command.native_provider_views);
+        let mut checker = SecretChecker::for_command(command);
         let mut ids = BTreeSet::new();
         ids.extend(first.blobs.values().cloned());
         ids.extend(second.blobs.values().cloned());
@@ -1121,7 +1130,10 @@ impl WorkspaceCollector {
         ids.insert(second.pair.manifest.clone());
         for oid in ids {
             match self.blob_hits(&oid, &mut checker) {
-                Ok(true) => return self.cleanup_hit(command),
+                Ok(true) => {
+                    let file = named_file(&oid, &first, &second, command);
+                    return self.cleanup_hit(command, &CredentialHit { file });
+                }
                 Ok(false) => {}
                 Err(fault) => return self.fail_delivery(command, fault),
             }
@@ -1264,11 +1276,15 @@ impl WorkspaceCollector {
         ))
     }
 
-    fn cleanup_hit(&mut self, command: &CollectCommand) -> WorkspaceCollectDelivery {
+    fn cleanup_hit(
+        &mut self,
+        command: &CollectCommand,
+        hit: &CredentialHit,
+    ) -> WorkspaceCollectDelivery {
         if self.remove_attempt().is_err() {
             return effect_failed(&command.request_id);
         }
-        credential_hit(&command.request_id)
+        credential_hit(&command.request_id, hit)
     }
 
     fn fail_delivery(
@@ -1627,7 +1643,7 @@ impl WorkspaceCollector {
         first: &Scan,
         second: &Scan,
         command: &CollectCommand,
-    ) -> Result<bool, ScanFault> {
+    ) -> Result<Option<CredentialHit>, ScanFault> {
         let mut ids = BTreeSet::new();
         ids.extend(changed_blob_ids(
             &self.ls_tree(&first.pair.tree)?,
@@ -1640,17 +1656,16 @@ impl WorkspaceCollector {
         ids.extend(manifest_ids(first, second, command));
         ids.extend(self.cumulative_blob_ids(&command.accepted_base.tree, &second.pair.tree)?);
         if ids.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut checker = SecretChecker::new(&command.runtime_env, &command.loopback_digests);
-        checker.include_private(&command.native_provider_values);
-        checker.include_private_views(&command.native_provider_views);
+        let mut checker = SecretChecker::for_command(command);
         for oid in ids {
             if self.blob_hits(&oid, &mut checker)? {
-                return Ok(true);
+                let file = named_file(&oid, first, second, command);
+                return Ok(Some(CredentialHit { file }));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn cumulative_blob_ids(&self, base: &str, head: &str) -> Result<Vec<String>, ScanFault> {
@@ -3373,6 +3388,24 @@ fn append_tree_row(
     Ok(())
 }
 
+/// The longest path that a hit names, so that the answer stays a short message.
+const NAMED_FILE_MAX_BYTES: usize = 512;
+
+/// The file that has this content, from the later scan when both have one. A path that itself has a
+/// credential, or that a message cannot show as it is, stays unnamed.
+fn named_file(oid: &str, first: &Scan, second: &Scan, command: &CollectCommand) -> Option<String> {
+    let path = [second, first]
+        .into_iter()
+        .flat_map(|scan| &scan.blobs)
+        .find_map(|(path, blob)| (blob == oid).then_some(path))?;
+    let name = std::str::from_utf8(path).ok()?;
+    let is_plain = name.len() <= NAMED_FILE_MAX_BYTES && !name.chars().any(char::is_control);
+    let mut checker = SecretChecker::for_command(command);
+    checker.begin_blob();
+    checker.push(path);
+    (is_plain && !checker.finish()).then(|| name.to_owned())
+}
+
 /// Selects blobs whose content can be emitted by Git, including same-oid type replacements.
 fn changed_blob_ids(
     scan: &BTreeMap<Vec<u8>, TreeObject>,
@@ -3436,6 +3469,14 @@ impl SecretChecker {
             run: Vec::new(),
             hit: false,
         }
+    }
+
+    /// Looks for every credential that the command names.
+    fn for_command(command: &CollectCommand) -> Self {
+        let mut checker = Self::new(&command.runtime_env, &command.loopback_digests);
+        checker.include_private(&command.native_provider_values);
+        checker.include_private_views(&command.native_provider_views);
+        checker
     }
 
     /// Extends the same native substring checker without serializing private Provider evidence.
@@ -4868,7 +4909,7 @@ mod tests {
         assert_outcome(
             &delivery,
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 "ab".repeat(32)
             ),
         );
@@ -4892,7 +4933,7 @@ mod tests {
         assert_outcome(
             &delivery,
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 "ab".repeat(32)
             ),
         );
@@ -4914,7 +4955,7 @@ mod tests {
         assert_outcome(
             &delivery,
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 "ab".repeat(32)
             ),
         );
@@ -5724,7 +5765,7 @@ mod tests {
         assert_outcome(
             &delivery,
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 "ab".repeat(32)
             ),
         );
@@ -5744,6 +5785,14 @@ mod tests {
             rendered(&named_delivery)
         );
         assert!(!rendered(&named_delivery).contains("MANIFEST_NAME_SECRET"));
+
+        // Also when the file has the credential both in its name and in its content.
+        let twice = fixture.worktree().join("MANIFEST_NAME_SECRET");
+        write_file(&twice, b"MANIFEST_NAME_SECRET", 0o644);
+        let twice_delivery = collector.collect(&named);
+        assert!(rendered(&twice_delivery).contains("credential_hit"));
+        assert!(!rendered(&twice_delivery).contains("MANIFEST_NAME_SECRET"));
+        write_file(&twice, b"plain", 0o644);
 
         symlink("SYMLINK_TARGET_SECRET", fixture.worktree().join("link")).unwrap();
         let mut linked = command_for(&base, &base);
@@ -5777,7 +5826,7 @@ mod tests {
         assert_outcome(
             &delivery,
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 "ab".repeat(32)
             ),
         );
@@ -6356,7 +6405,7 @@ mod tests {
             assert_outcome(
                 &delivery,
                 &format!(
-                    r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                    r#"{{"requestId":"{}","outcome":"credential_hit","file":"output"}}"#,
                     command.request_id
                 ),
             );
@@ -7193,7 +7242,7 @@ mod tests {
         assert_outcome(
             &delivery,
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 command.request_id
             ),
         );
@@ -7227,7 +7276,7 @@ mod tests {
         assert_outcome(
             &delivery,
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 command.request_id
             ),
         );
@@ -7323,7 +7372,7 @@ mod tests {
             assert_outcome(
                 &delivery,
                 &format!(
-                    r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                    r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                     command.request_id
                 ),
             );
@@ -7349,7 +7398,7 @@ mod tests {
         assert_outcome(
             &collector.collect(&command),
             &format!(
-                r#"{{"requestId":"{}","outcome":"credential_hit"}}"#,
+                r#"{{"requestId":"{}","outcome":"credential_hit","file":"a"}}"#,
                 command.request_id
             ),
         );

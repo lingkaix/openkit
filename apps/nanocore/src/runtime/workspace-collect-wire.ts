@@ -66,6 +66,21 @@ export const WorkspaceCollectCommandSchema = z.discriminatedUnion('mode', [
 /** Already admitted collection command. */
 export type WorkspaceCollectCommand = z.infer<typeof WorkspaceCollectCommandSchema>;
 const ResultSchema = z.object({ requestId: RequestIdSchema });
+/**
+ * The path of a file in the directory of the Worker in which the Host found a credential. The Host leaves
+ * it out when the path itself has the credential, or when no present file has it.
+ */
+const CredentialHitFileSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(/^\P{Cc}+$/u);
+/** The file that a `credential_hit` names, or null when it names none that a person can be shown. */
+export function credentialHitFile(result: Readonly<Record<string, unknown>>): string | null {
+  return CredentialHitFileSchema.nullable()
+    .catch(null)
+    .parse(result.file ?? null);
+}
 /** Collection JSON results have no file-export absence or failureCode aliases. */
 export const WorkspaceCollectJsonResultSchema = z.discriminatedUnion('outcome', [
   ResultSchema.extend({ outcome: z.literal('baseline'), head: WorkspaceSnapshotPairSchema }),
@@ -77,7 +92,10 @@ export const WorkspaceCollectJsonResultSchema = z.discriminatedUnion('outcome', 
     acceptedBase: WorkspaceSnapshotPairSchema,
     unstable: z.boolean(),
   }),
-  ResultSchema.extend({ outcome: z.literal('credential_hit') }),
+  ResultSchema.extend({
+    outcome: z.literal('credential_hit'),
+    file: CredentialHitFileSchema.optional(),
+  }),
   ResultSchema.extend({ outcome: z.literal('effect_failed') }),
   ResultSchema.extend({
     outcome: z.literal('recovery_required'),

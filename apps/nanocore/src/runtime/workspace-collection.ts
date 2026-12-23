@@ -36,7 +36,10 @@ import {
 } from './nanohost-object-exchange.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import type { WorkerCheckValues } from './worker-check-values.js';
-import { WorkspaceCollectionRecoveryCauseSchema } from './workspace-collect-wire.js';
+import {
+  credentialHitFile,
+  WorkspaceCollectionRecoveryCauseSchema,
+} from './workspace-collect-wire.js';
 import {
   type UnavailableFilesCause,
   type UncollectedWorker,
@@ -111,19 +114,34 @@ const REASONS = {
 type Reason = keyof typeof REASONS;
 
 type HostReason = z.output<typeof WorkspaceCollectionRecoveryCauseSchema>;
-const notTaken = (reason: Reason, hostReason?: HostReason) =>
-  hostReason
-    ? `The Host cannot read the files of the Worker. Its reason is ${hostReason}. ${NOT_TAKEN}`
-    : REASONS[reason].text;
+const notTaken = (reason: Reason, hostReason?: HostReason, file?: string | null) => {
+  if (hostReason)
+    return `The Host cannot read the files of the Worker. Its reason is ${hostReason}. ${NOT_TAKEN}`;
+  return `${REASONS[reason].text}${file ? ` The Host found it in ${JSON.stringify(file)}.` : ''}`;
+};
 
-/** Why Core did not take the files of a Worker. The operator reads the same reason in the log. */
+/**
+ * Why Core did not take the files of a Worker. The operator reads the same reason in the log, without the
+ * name of a file, because the work in the Thread can be private.
+ */
 class FilesNotTakenError extends OperationError {
-  /** @param hostReason What the Host gave as its reason, from its closed list. */
+  /**
+   * @param hostReason What the Host gave as its reason, from its closed list.
+   * @param file The file that the reason is about, when the Host named one.
+   */
   constructor(
     readonly reason: Reason,
-    { hostReason, cause }: { readonly hostReason?: HostReason; readonly cause?: unknown } = {}
+    {
+      hostReason,
+      file,
+      cause,
+    }: {
+      readonly hostReason?: HostReason;
+      readonly file?: string | null;
+      readonly cause?: unknown;
+    } = {}
   ) {
-    super('workspace_collection_failed', notTaken(reason, hostReason), 409, { cause });
+    super('workspace_collection_failed', notTaken(reason, hostReason, file), 409, { cause });
     this.hostReason = hostReason;
   }
   readonly hostReason: HostReason | undefined;
@@ -374,7 +392,8 @@ async function collect(
       checkValues: () => askHost.checkValues(uncollected),
     });
   }
-  if (result.outcome === 'credential_hit') throw new FilesNotTakenError('credential_in_files');
+  if (result.outcome === 'credential_hit')
+    throw new FilesNotTakenError('credential_in_files', { file: credentialHitFile(result) });
   if (result.outcome === 'recovery_required') {
     const hostReason = WorkspaceCollectionRecoveryCauseSchema.parse(result.cause);
     throw new FilesNotTakenError('host_refused', { hostReason });

@@ -43,6 +43,9 @@ const LIVE_REPORT = {
   adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
 };
 
+/** The path under which the Host names the changed files of a Worker. */
+export const CHANGED_FILE = 'settings/deploy.env';
+
 const hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const sha256 = (bytes: string | Buffer) => `sha256:${hex(bytes)}`;
 
@@ -756,7 +759,7 @@ export class OutsideHost {
     const report = this.collected(spec.mode) ?? (spec.mode === 'capture' && worktree.changes);
     if (Buffer.isBuffer(report))
       return hasCredential(report, checks)
-        ? { outcome: 'credential_hit' }
+        ? { outcome: 'credential_hit', file: CHANGED_FILE }
         : this.#sendChanges(id, spec, report);
     return (
       report ||
