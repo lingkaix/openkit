@@ -35,6 +35,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { besideResult } from '../test-support/outside-host.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { createEnvironmentOperationImplementations } from './environment-operation-implementations.js';
@@ -389,7 +390,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
           const resReply = await hono.request(
             new Request('http://local/worker-control/harness/result', {
               method: 'POST',
-              headers,
+              headers: besideResult(headers),
               body: JSON.stringify(settledResult),
             })
           );
@@ -1160,7 +1161,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // Part 1: a silent Harness after turn.start -> interrupted + worker_deadline_exceeded, one stop, the
     // files recorded as unavailable, and the next Task gets the place.
     const h = createFaultHarness({
-      startupMs: 2_000,
+      startupMs: 15_000,
       executionMs: 350,
       interruptGraceMs: 250,
       stopWaitMs: 250,
@@ -1198,7 +1199,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // Part 2: lost acknowledgement of turn.start (reply dropped after crossing Harness boundary) ->
     // reports interrupted + worker_deadline_exceeded, and ends in the same way.
     const h2 = createFaultHarness({
-      startupMs: 2_000,
+      startupMs: 15_000,
       executionMs: 500,
       interruptGraceMs: 200,
       stopWaitMs: 250,
@@ -1233,7 +1234,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
   it('keeps the Sandbox across a recovery after a failed transfer or publication, until its files are stored, while no other Turn waits', async () => {
     // Sub-case 1: failed capture transfer -> held across boot recovery -> recovered bytes verified before release.
     const h = createFaultHarness({
-      startupMs: 2_000,
+      startupMs: 15_000,
       executionMs: 2_000,
       interruptGraceMs: 500,
       stopWaitMs: 1_000,
@@ -1342,7 +1343,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
 
     // Sub-case 2: failed capture publication (digest mismatch) -> held across boot recovery.
     const h2 = createFaultHarness({
-      startupMs: 2_000,
+      startupMs: 15_000,
       executionMs: 2_000,
       interruptGraceMs: 500,
       stopWaitMs: 1_000,

@@ -43,13 +43,13 @@ import { sameWorkspaceSnapshot, WorkspaceSnapshotPairSchema } from './workspace-
 
 const FILE_DATA_CONTENT_TYPE = 'application/octet-stream';
 const FILE_DATA_CHUNK_BYTES = 64 * 1024;
-const FILE_DATA_MAX_BYTES = 16 * 1024 * 1024;
 /** What the Host accepts for one imported file, by the place that it goes to. */
 const importMaxBytes = (slot: string): number =>
   ['artifact-input', 'turn-inputs', 'context'].includes(slot)
     ? MAX_ARTIFACT_FILE_BYTES
     : 256 * 1024 * 1024;
-const TERMINAL_FILE_MAX_BYTES = 64 * 1024 * 1024;
+/** What the Host sends at most as the archive of the changed files of one Worker. */
+const COLLECTED_FILES_MAX_BYTES = 256 * 1024 * 1024;
 const CONTROL_BODY_MAX_BYTES = 64 * 1024;
 const MAX_ACTIVE_FILE_DATA_TRANSFERS = 8;
 
@@ -133,7 +133,7 @@ function encodeRelativePath(value: string): string {
   return encoded;
 }
 
-function readCanonicalByteLength(value: unknown, maxBytes = FILE_DATA_MAX_BYTES): number {
+function readCanonicalByteLength(value: unknown, maxBytes: number): number {
   if (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > maxBytes) {
     throw new ObjectRouteTransportError(
       413,
@@ -144,7 +144,7 @@ function readCanonicalByteLength(value: unknown, maxBytes = FILE_DATA_MAX_BYTES)
   return value as number;
 }
 
-function readCanonicalByteLengthText(value: string, maxBytes = FILE_DATA_MAX_BYTES): number {
+function readCanonicalByteLengthText(value: string, maxBytes: number): number {
   if (!/^(0|[1-9][0-9]*)$/.test(value)) {
     throw new ObjectRouteTransportError(
       400,
@@ -658,7 +658,7 @@ export function createNanoHostTransferStagers(input: {
       const relativePath = decodeRelativePath(headers.get(FILE_DATA_HEADERS.relativePath) ?? '');
       const byteLengthText = headers.get(FILE_DATA_HEADERS.byteLength) ?? '';
       const contentLengthText = headers.get('content-length') ?? '';
-      const byteLength = readCanonicalByteLengthText(byteLengthText, FILE_DATA_MAX_BYTES);
+      const byteLength = readCanonicalByteLengthText(byteLengthText, spec.maxByteLength);
       if (contentLengthText !== byteLengthText) {
         throw new ObjectRouteTransportError(
           409,
@@ -682,7 +682,7 @@ export function createNanoHostTransferStagers(input: {
         {
           dataRoot: input.dataRoot,
           admission: input.fileAdmission,
-          maxBytes: FILE_DATA_MAX_BYTES,
+          maxBytes: spec.maxByteLength,
           signal: request.signal,
         }
       );
@@ -726,7 +726,7 @@ export function createNanoHostTransferStagers(input: {
       const unstable = request.headers.get('x-openkit-unstable');
       const byteLength = readCanonicalByteLengthText(
         request.headers.get('x-openkit-byte-length') ?? '',
-        TERMINAL_FILE_MAX_BYTES
+        COLLECTED_FILES_MAX_BYTES
       );
       const sha256 = readSha256(request.headers.get('x-openkit-sha256'));
       const expectedPrevious = spec.lastCaptured
@@ -740,7 +740,7 @@ export function createNanoHostTransferStagers(input: {
         requestId !== objectId ||
         request.headers.get('content-length') !== String(byteLength) ||
         byteLength === 0 ||
-        byteLength > TERMINAL_FILE_MAX_BYTES ||
+        byteLength > COLLECTED_FILES_MAX_BYTES ||
         (unstable !== 'true' && unstable !== 'false') ||
         !expectedPrevious ||
         !expectedBase ||
@@ -762,7 +762,7 @@ export function createNanoHostTransferStagers(input: {
         {
           dataRoot: input.dataRoot,
           admission: input.fileAdmission,
-          maxBytes: TERMINAL_FILE_MAX_BYTES,
+          maxBytes: COLLECTED_FILES_MAX_BYTES,
           signal: request.signal,
         }
       );

@@ -435,6 +435,15 @@ export function createWorkerHarnessBroker(deps: {
     return session;
   }
 
+  /** The Host names only the bridge beside a result. Each Sandbox has its own bridge. */
+  function findHarnessOfBridge(integrationBinding: string | undefined): LiveHarnessSession | null {
+    if (!integrationBinding) return null;
+    for (const session of harnessesByBinding.values())
+      if (constantTimeHexEqual(session.sandboxIntegrationBindingRef, integrationBinding))
+        return session;
+    return null;
+  }
+
   function findControlSessionByToken(token: string): LiveControlSession | null {
     const tokenHash = hashWorkerRouteToken(token);
     for (const session of controlBySnapshotId.values()) {
@@ -994,10 +1003,7 @@ export function createWorkerHarnessBroker(deps: {
       });
 
       app.post('/worker-control/harness/result', async (c) => {
-        const session = findHarnessFromHeaders(
-          c.req.header('x-openkit-integration-binding'),
-          c.req.header('x-openkit-sandbox-binding')
-        );
+        const session = findHarnessOfBridge(c.req.header('x-openkit-integration-binding'));
         if (!session) {
           return c.json(
             { code: 'harness_unauthorized', message: 'Unknown or closed Harness binding.' },

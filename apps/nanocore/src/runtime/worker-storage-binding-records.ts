@@ -599,6 +599,28 @@ export function mergeWorkerStorageTargets(
   return merged.sort((left, right) => compareCodeUnits(left.target, right.target));
 }
 
+/** The storage of one new Sandbox, as Core names it to the Host. */
+export interface WorkerStorageCarriage {
+  readonly attachmentGeneration: number;
+  readonly layoutDigest: string;
+  readonly scopeDigest: string;
+  readonly storageRef: string;
+  readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
+}
+
+/** Names the storage of a reserved binding to the Host, without the targets that its image left. */
+export function workerStorageCarriage(
+  binding: Omit<WorkerStorageCarriage, 'targets'> & Pick<WorkerStorageBinding, 'targets'>
+): WorkerStorageCarriage {
+  const { attachmentGeneration, layoutDigest, scopeDigest, storageRef } = binding;
+  return {
+    ...{ attachmentGeneration, layoutDigest, scopeDigest, storageRef },
+    targets: binding.targets
+      .filter(({ active }) => active)
+      .map(({ target, volumeRef }) => ({ target, volumeRef })),
+  };
+}
+
 /** Checks the complete exact attachment identity and expected CAS revision. */
 export function assertExactWorkerStorageAttachment(
   binding: WorkerStorageBinding,

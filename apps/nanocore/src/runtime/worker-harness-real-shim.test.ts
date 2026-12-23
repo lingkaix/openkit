@@ -37,6 +37,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { readAcceptedWorkerFinalStatusOffMain } from '../storage/worker-control-storage-ops.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { besideResult } from '../test-support/outside-host.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { createGate, respondGate } from './gate.js';
@@ -596,7 +597,7 @@ function setupRealShimEnvironment(options?: {
             const reply = await hono.request(
               new Request('http://local/worker-control/harness/result', {
                 method: 'POST',
-                headers,
+                headers: besideResult(headers),
                 body: JSON.stringify(result),
               })
             );
@@ -1327,7 +1328,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const badResult = await env.hono.request(
       new Request('http://local/worker-control/harness/result', {
         method: 'POST',
-        headers,
+        headers: besideResult(headers),
         body: JSON.stringify({
           schemaVersion: 2,
           harnessInstanceId: cmd.harnessInstanceId,
@@ -1344,7 +1345,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const goodResult = await env.hono.request(
       new Request('http://local/worker-control/harness/result', {
         method: 'POST',
-        headers,
+        headers: besideResult(headers),
         body: JSON.stringify({
           schemaVersion: 2,
           harnessInstanceId: cmd.harnessInstanceId,
@@ -1673,7 +1674,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const res0First = await env.hono.request(
       new Request('http://local/worker-control/harness/result', {
         method: 'POST',
-        headers,
+        headers: besideResult(headers),
         body: result0Payload,
       })
     );
@@ -1684,7 +1685,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const res0Retry = await env.hono.request(
       new Request('http://local/worker-control/harness/result', {
         method: 'POST',
-        headers,
+        headers: besideResult(headers),
         body: result0Payload,
       })
     );
@@ -1744,7 +1745,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const conflictRes = await env.hono.request(
       new Request('http://local/worker-control/harness/result', {
         method: 'POST',
-        headers,
+        headers: besideResult(headers),
         body: JSON.stringify({
           schemaVersion: 2,
           harnessInstanceId: cmd0.harnessInstanceId,

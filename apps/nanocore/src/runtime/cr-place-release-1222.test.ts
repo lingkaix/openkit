@@ -35,6 +35,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { startCore } from '../test-support/core-process.js';
 import {
+  besideResult,
   openWorkers,
   seedWorkers,
   WORKER_AGENT,
@@ -479,7 +480,7 @@ function createCrHarness(budgets?: WorkerTurnBudgets): CrHarness {
             await honoRef.request(
               new Request('http://local/worker-control/harness/result', {
                 method: 'POST',
-                headers,
+                headers: besideResult(headers),
                 body: JSON.stringify({
                   schemaVersion: 2,
                   harnessInstanceId: cmd.harnessInstanceId,
@@ -1326,7 +1327,7 @@ describe('CR-PLACE-RELEASE-1222 contract suite (design-place-release-1222.md §4
     const lateResult = await h.hono.request(
       new Request('http://local/worker-control/harness/result', {
         method: 'POST',
-        headers: env.headers,
+        headers: besideResult(env.headers),
         body: JSON.stringify({
           schemaVersion: 2,
           harnessInstanceId: env.harnessInstanceId,

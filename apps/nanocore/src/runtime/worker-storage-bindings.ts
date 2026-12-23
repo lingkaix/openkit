@@ -10,18 +10,55 @@ import {
 } from '../storage/worker-storage-binding-storage-ops.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import {
+  mergeWorkerStorageTargets,
+  normalizeWorkerStorageLayout,
   prepareWorkerStorageContributor,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
+  type WorkerStorageCarriage,
   type WorkerStorageContributor,
+  type WorkerStorageLayout,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
+  workerStorageCarriage,
+  workerStorageLayoutDigest,
+  workerStorageScopeDigest,
 } from './worker-storage-binding-records.js';
 
 /** The owner evaluates the local guard just before posting the closed Volume command. */
 export type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';
 
-export type SandboxVolumeAllocationInput = VolumeSandboxAllocationInput;
+/** The Sandbox that a reservation allocates together with its storage. */
+export type SandboxVolumeAllocationInput = Omit<VolumeSandboxAllocationInput, 'createRequestId'> & {
+  /**
+   * Names the request that creates this Sandbox. The Host recomputes the name from the whole request,
+   * and the request holds the storage, so only the reservation can ask for it.
+   */
+  readonly requestCreate: (storage: WorkerStorageCarriage) => string;
+};
+
+/** Settles the name of the Create for the exact storage that the reservation is going to write. */
+function allocationFor(
+  { requestCreate, ...allocation }: SandboxVolumeAllocationInput,
+  prior: Pick<
+    WorkerStorageBinding,
+    'attachmentGeneration' | 'storageRef' | 'targets' | 'workspaceId'
+  >,
+  requestedLayout: WorkerStorageLayout
+): VolumeSandboxAllocationInput {
+  const layout = normalizeWorkerStorageLayout(requestedLayout);
+  const { storageRef } = prior;
+  const createRequestId = requestCreate(
+    workerStorageCarriage({
+      storageRef,
+      attachmentGeneration: prior.attachmentGeneration + 1,
+      scopeDigest: workerStorageScopeDigest(prior.workspaceId),
+      layoutDigest: workerStorageLayoutDigest(layout),
+      targets: mergeWorkerStorageTargets(storageRef, prior.targets, layout),
+    })
+  );
+  return { ...allocation, createRequestId };
+}
 
 export interface WorkerStorageAudienceProof {
   readonly authorizedContributorRefs: readonly string[];
@@ -251,24 +288,23 @@ export async function createAndReserveWorkerStorageAttachment(
   > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, ...facts } = input;
+  const { authorizeContributors, sandboxAllocation, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
   const publish = prepareAttachmentPublisher(coreDb, owner);
   const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
   const now = snapshot.now ?? new Date().toISOString();
-  const admitted = await admittedSelection(
-    {
-      storageRef,
-      workspaceId: snapshot.workspaceId,
-      contributors: [],
-      attachmentGeneration: 0,
-    },
-    snapshot,
-    now,
-    1
-  );
+  const { workspaceId, layout } = snapshot;
+  const unborn = { storageRef, workspaceId, contributors: [], attachmentGeneration: 0 };
+  const allocation = allocationFor(sandboxAllocation, { ...unborn, targets: [] }, layout);
+  const admitted = await admittedSelection(unborn, snapshot, now, 1);
   return publish(
-    { ...admitted.input, storageRef, expectedRevision: 1, kind: 'create-and-reserve' },
+    {
+      ...admitted.input,
+      sandboxAllocation: allocation,
+      storageRef,
+      expectedRevision: 1,
+      kind: 'create-and-reserve',
+    },
     null,
     admitted.contributors,
     admitted.proof
@@ -289,7 +325,7 @@ export async function reserveWorkerStorageAttachment(
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, ...facts } = input;
+  const { authorizeContributors, sandboxAllocation, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
   const publish = prepareAttachmentPublisher(coreDb, owner);
   const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
@@ -300,8 +336,9 @@ export async function reserveWorkerStorageAttachment(
     now,
     binding.attachmentGeneration + 1
   );
+  const allocation = allocationFor(sandboxAllocation, binding, snapshot.layout);
   return publish(
-    { ...admitted.input, kind: 'reserve-existing' },
+    { ...admitted.input, sandboxAllocation: allocation, kind: 'reserve-existing' },
     binding,
     admitted.contributors,
     admitted.proof

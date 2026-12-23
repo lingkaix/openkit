@@ -72,6 +72,39 @@ export interface WorkerPlace {
   readonly session: any;
 }
 
+/**
+ * Tells whether a Create names itself as the Host requires (`run_sandbox_create_inner`): the request
+ * holds its own identities, says the same as the object around it, and is named by its whole digest.
+ */
+// biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+function isAgreedCreate(spec: any): boolean {
+  const input = spec.createInput;
+  const { backendSessionId, leaseId, packageSnapshotId } = input;
+  const { incarnationId, sandboxId, imageDigest, policyIntent, storage } = spec;
+  const stated = {
+    ...{ backendSessionId: spec.backendSessionId, leaseId: spec.leaseId },
+    ...{ packageSnapshotId: spec.packageSnapshotId, incarnationId, sandboxId, imageDigest },
+    ...{ policyIntent, storage },
+  };
+  return (
+    sha256CanonicalJson(input) === sha256CanonicalJson(stated) &&
+    spec.createRequestId ===
+      sha256CanonicalJson({
+        ...{ backendSessionId, leaseId, packageSnapshotId },
+        ...{ input, operation: 'sandbox.create' },
+      })
+  );
+}
+
+/** Tells whether the Host and the file helper of the Worker image take this request for a file. */
+// biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+function isAdmittedExport({ purpose, slot, relativePath, maxByteLength }: any): boolean {
+  if (purpose === 'artifact-submission')
+    return slot === 'turn-output' && /^[A-Za-z0-9_-]+\/outputs\/.+$/.test(relativePath);
+  const capture = /^[A-Za-z0-9_:-]+\/(?:codex|pi|opencode|deepseek)\/capture\/[A-Za-z0-9_:-]+\/.+$/;
+  return slot === 'session' && maxByteLength === 256 * 1024 * 1024 && capture.test(relativePath);
+}
+
 /** One Turn inside a Sandbox, as the Worker sees it. */
 export class WorkerTurn {
   /** The package that tells the Worker what it is, what it has and what it may do. */
@@ -409,10 +442,11 @@ export class OutsideHost {
         ...sandbox,
         files: new Map(sandbox.files),
       });
-    for (const [storageRef, { worktrees, conversations }] of like.#volumes)
+    for (const [storageRef, { worktrees, conversations, targets }] of like.#volumes)
       this.#volumes.set(storageRef, {
         worktrees: new Map([...worktrees].map(([path, tree]) => [path, { ...tree }])),
         conversations: new Map(conversations),
+        targets: new Map(targets),
       });
   }
 
@@ -608,10 +642,13 @@ export class OutsideHost {
   }
 
   /** Reports for good that one request brought nothing, now or when the connection is there again. */
-  async #fail({ id, kind }: HostDesiredObject): Promise<void> {
+  async #fail(
+    { id, kind }: Pick<HostDesiredObject, 'id' | 'kind'>,
+    cause = 'transfer.collect checks rejected'
+  ): Promise<void> {
     const status = {
       ...{ id, kind, phase: 'failed', attempt: 1 },
-      ...{ cause: 'transfer.collect checks rejected', residue: 'none' },
+      ...{ cause, residue: 'none' },
     } as HostObjectStatus;
     this.#inventory.set(id, status);
     await this.#exchange(status);
@@ -634,11 +671,17 @@ export class OutsideHost {
       } as HostObjectStatus);
       return;
     }
-    const targets = spec.storage.targets
-      .map((target: Json) => ({ ...target, initialized: true }))
-      .sort((left: { target: string }, right: { target: string }) =>
-        left.target < right.target ? -1 : 1
-      );
+    if (!isAgreedCreate(spec)) return this.#fail({ id, kind: 'sandbox' }, 'effect_failed');
+    const { storageRef } = spec.storage;
+    const volume = this.#volumes.get(storageRef) ?? {
+      ...{ worktrees: new Map(), conversations: new Map(), targets: new Map() },
+    };
+    this.#volumes.set(storageRef, volume);
+    // The storage keeps each directory that a former image used, and the proof names them all.
+    for (const { target, volumeRef } of spec.storage.targets) volume.targets.set(target, volumeRef);
+    const targets = [...volume.targets]
+      .map(([target, volumeRef]) => ({ target, volumeRef, initialized: true }))
+      .sort((left, right) => (left.target < right.target ? -1 : 1));
     const facts = {
       requestId: spec.createRequestId,
       state: 'created',
@@ -648,9 +691,6 @@ export class OutsideHost {
         storage: { ...spec.storage, targets },
       })}`,
     };
-    const { storageRef } = spec.storage;
-    if (!this.#volumes.has(storageRef))
-      this.#volumes.set(storageRef, { worktrees: new Map(), conversations: new Map() });
     this.#sandboxes.set(id, {
       sandboxId: spec.sandboxId,
       spec,
@@ -715,6 +755,7 @@ export class OutsideHost {
       };
     }
     if (spec.operation === 'collect') return this.#collect(id, sandbox, spec);
+    if (!isAdmittedExport(spec)) return undefined;
     const bytes = sandbox?.turn ? await this.exported(spec.relativePath, sandbox.turn) : null;
     if (!bytes) return { state: 'absent' };
     const digest = sha256(bytes);
@@ -926,7 +967,8 @@ export class OutsideHost {
     sandbox: Sandbox,
     { operationId, result, turn }: NonNullable<Sandbox['unsettled']>
   ): Promise<void> {
-    const reply = await this.#post('/worker-control/harness/result', result, sandbox.bindings);
+    const headers = besideResult(sandbox.bindings ?? {});
+    const reply = await this.#post('/worker-control/harness/result', result, headers);
     if (reply.status === 503) return;
     if (reply.status !== 204)
       throw new Error(`Core refused a result of the Harness: ${reply.status} ${reply.text}`);
@@ -986,6 +1028,14 @@ interface Volume {
   readonly worktrees: Map<string, Worktree>;
   /** The digest that proves each native conversation, by the launch that kept it. */
   readonly conversations: Map<string, string>;
+  /** The volume of each directory that a Sandbox ever had here. */
+  readonly targets: Map<string, string>;
+}
+
+/** The headers of a Harness beside a result: the real Host then names only the bridge, not the Sandbox. */
+export function besideResult(headers: Readonly<Record<string, string>>): Record<string, string> {
+  const { 'x-openkit-sandbox-binding': _, ...rest } = headers;
+  return rest;
 }
 
 function conversationOf(volume: Volume | undefined, launchId: string): Json {

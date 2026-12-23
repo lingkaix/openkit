@@ -1,26 +1,17 @@
 import { join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
 import type { WorkspaceMaterializationRecord } from '@openkit/protocol/retained';
 import { workspaceFilesRoot } from '../artifacts.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-worker-client.js';
+import { fileWorkerReadText } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { findTakenContextOffMain } from '../storage/worker-checkpoint-storage-ops.js';
 import type { WorkspaceHandoff } from '../storage/workspace-handoff-read.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
-import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
-import { getTurnMetadata, type WorkspaceHistoryScope } from './work-history.js';
-import {
-  contextPathRef,
-  digestOf,
-  digestOfPlaced,
-  type KeptContext,
-  placedFiles,
-  readKeptContext,
-} from './worker-context-format.js';
+import type { WorkspaceHistoryScope } from './work-history.js';
+import { contextPathRef, digestOf, readKeptContext } from './worker-context-format.js';
 
 /*
  * What one Worker got to read. Before its start, Core keeps the files, two records of Files that name

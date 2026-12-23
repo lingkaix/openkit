@@ -10,9 +10,10 @@ import {
   type NanoHostSandboxObjectOperation,
 } from './nanohost-effect-identity.js';
 import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
+import type { WorkerStorageCarriage } from './worker-storage-binding-records.js';
 
 /** Standing Sandbox lifecycle operations folded into one `sandbox` object (compare.md Correction 1). */
-export type TurnSandboxObjectOperation = NanoHostSandboxObjectOperation;
+export type TurnSandboxObjectOperation = Exclude<NanoHostSandboxObjectOperation, 'sandbox.create'>;
 
 /** Extra binding metadata prepared during Sandbox creation and carried inside `HostSandboxObjectSpec`. */
 export interface TurnSandboxCreateBinding {
@@ -20,86 +21,92 @@ export interface TurnSandboxCreateBinding {
   readonly sandboxIntegrationBindingRef: string;
 }
 
+/** Everything that one new Sandbox of a Turn is made from. No secret is in it. */
+export interface TurnSandboxCreateCarriage {
+  readonly imageDigest: string;
+  readonly policyIntent: object;
+  readonly storage: WorkerStorageCarriage;
+}
+
+/**
+ * Derives the one request that creates the Sandbox of a Turn, with its whole input. The Host computes
+ * the same digest from that input and refuses a request whose name does not agree with it.
+ */
+export function deriveTurnSandboxCreate(
+  identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>,
+  attemptId: string,
+  { imageDigest, policyIntent, storage }: TurnSandboxCreateCarriage
+) {
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
+  return createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', {
+    ...{ incarnationId, sandboxId: incarnationId, imageDigest, policyIntent, storage },
+  });
+}
+
 /** Builds an immutable `HostSandboxObjectSpec` from Turn Create inputs without carrying any secrets (R6). */
 export function buildTurnSandboxObjectSpec(input: {
   readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
   readonly attemptId: string;
   readonly originPhysicalEpoch: string;
-  readonly createRequestId: string;
-  readonly carriage: Readonly<Record<string, unknown>>;
+  readonly create: TurnSandboxCreateCarriage;
   readonly binding: TurnSandboxCreateBinding;
 }): HostSandboxObjectSpec {
-  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(input.identity.backendSessionId);
-  const sandboxId =
-    typeof input.carriage.sandboxId === 'string' && input.carriage.sandboxId.length > 0
-      ? input.carriage.sandboxId
-      : incarnationId;
-  const deleteRequestId = deriveNanoHostSandboxDeleteRequestId(
-    input.identity,
-    input.attemptId,
-    sandboxId
-  );
-  const storage = input.carriage.storage as {
-    readonly attachmentGeneration: number;
-    readonly layoutDigest: string;
-    readonly scopeDigest: string;
-    readonly storageRef: string;
-    readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
-  };
-  const bridgeOpenRequestId = createNanoHostEffectRequest(
-    input.identity,
-    input.attemptId,
-    'bridge.open',
-    {
-      attachmentGeneration: storage.attachmentGeneration,
-      incarnationId,
-      sandboxBindingRef: input.binding.sandboxBindingRef,
-      sandboxIntegrationBindingRef: input.binding.sandboxIntegrationBindingRef,
-    }
-  ).requestId;
-  const bridgeCloseRequestId = createNanoHostEffectRequest(
-    input.identity,
-    input.attemptId,
-    'bridge.close',
-    {
-      attemptId: input.attemptId,
-      sandboxId,
-    }
-  ).requestId;
+  const { identity, attemptId, binding } = input;
+  const { imageDigest, policyIntent, storage } = input.create;
+  const create = deriveTurnSandboxCreate(identity, attemptId, input.create);
+  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
+  const bridgeOpen = createNanoHostEffectRequest(identity, attemptId, 'bridge.open', {
+    attachmentGeneration: storage.attachmentGeneration,
+    incarnationId,
+    sandboxBindingRef: binding.sandboxBindingRef,
+    sandboxIntegrationBindingRef: binding.sandboxIntegrationBindingRef,
+  });
+  const bridgeClose = createNanoHostEffectRequest(identity, attemptId, 'bridge.close', {
+    attemptId,
+    sandboxId: incarnationId,
+  });
   return HostSandboxObjectSpecSchema.parse({
     incarnationId,
-    sandboxId,
-    attemptId: input.attemptId,
-    leaseId: input.attemptId,
-    packageSnapshotId: input.identity.packageSnapshotId,
-    backendSessionId: input.identity.backendSessionId,
+    sandboxId: incarnationId,
+    attemptId,
+    leaseId: attemptId,
+    packageSnapshotId: identity.packageSnapshotId,
+    backendSessionId: identity.backendSessionId,
     originPhysicalEpoch: input.originPhysicalEpoch,
-    createRequestId: input.createRequestId,
-    deleteRequestId,
-    bridgeOpenRequestId,
-    bridgeCloseRequestId,
-    imageDigest: String(input.carriage.imageDigest ?? ''),
-    sandboxBindingRef: input.binding.sandboxBindingRef,
-    sandboxIntegrationBindingRef: input.binding.sandboxIntegrationBindingRef,
-    policyIntent: (input.carriage.policyIntent ?? {}) as Record<string, unknown>,
-    storage: {
-      attachmentGeneration: storage.attachmentGeneration,
-      layoutDigest: storage.layoutDigest,
-      scopeDigest: storage.scopeDigest,
-      storageRef: storage.storageRef,
-      targets: storage.targets.map(({ target, volumeRef }) => ({ target, volumeRef })),
-    },
-    ...(Array.isArray(input.carriage.credentialBindings)
-      ? { credentialBindings: input.carriage.credentialBindings as Record<string, unknown>[] }
-      : {}),
-    ...(input.carriage.environment && typeof input.carriage.environment === 'object'
-      ? { environment: input.carriage.environment as Record<string, string> }
-      : {}),
-    createInput: structuredClone(input.carriage),
+    createRequestId: create.requestId,
+    deleteRequestId: deriveNanoHostSandboxDeleteRequestId(identity, attemptId, incarnationId),
+    bridgeOpenRequestId: bridgeOpen.requestId,
+    bridgeCloseRequestId: bridgeClose.requestId,
+    imageDigest,
+    sandboxBindingRef: binding.sandboxBindingRef,
+    sandboxIntegrationBindingRef: binding.sandboxIntegrationBindingRef,
+    policyIntent,
+    storage,
+    createInput: structuredClone(create.input),
   });
 }
 
-/** Executes one Turn Sandbox lifecycle operation over the standing `sandbox` object (R3, R4, R6, R10). */
+/** Creates the Sandbox of one Turn over the standing `sandbox` object. */
+export function createTurnSandbox(
+  objectExchange: NanoHostObjectExchange | undefined,
+  {
+    targetId,
+    signal,
+    ...input
+  }: Parameters<typeof buildTurnSandboxObjectSpec>[0] & {
+    readonly targetId: string;
+    readonly signal: AbortSignal;
+  }
+): Promise<Record<string, unknown>> {
+  if (!objectExchange)
+    throw new Error('NanoHost object exchange is unavailable for sandbox.create.');
+  return objectExchange.startSandboxObject({
+    spec: buildTurnSandboxObjectSpec(input),
+    ...{ targetId, signal },
+  });
+}
+
+/** Executes one Turn Sandbox lifecycle operation of an existing Sandbox (R3, R4, R6, R10). */
 export async function executeTurnSandboxObject(
   objectExchange: NanoHostObjectExchange | undefined,
   operation: TurnSandboxObjectOperation,
@@ -107,10 +114,7 @@ export async function executeTurnSandboxObject(
     readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
     readonly attemptId: string;
     readonly originPhysicalEpoch: string;
-    readonly targetId?: string;
     readonly requestId: string;
-    readonly carriage: Readonly<Record<string, unknown>>;
-    readonly createBinding?: TurnSandboxCreateBinding | undefined;
     readonly idleDeleteReceiptRequired?: true | undefined;
     readonly alreadyWithdrawn?: true | undefined;
     readonly cleanupCarriage?: Pick<NanoHostCleanupCarriage, 'admit'> | undefined;
@@ -124,25 +128,6 @@ export async function executeTurnSandboxObject(
     throw new Error(`NanoHost object exchange is unavailable for ${operation}.`);
   }
   const incarnationId = nanoHostIncarnationIdFromBackendSessionId(input.identity.backendSessionId);
-  if (operation === 'sandbox.create') {
-    if (!input.createBinding) {
-      throw new Error('NanoHost Sandbox object creation requires binding references.');
-    }
-    const spec = buildTurnSandboxObjectSpec({
-      identity: input.identity,
-      attemptId: input.attemptId,
-      originPhysicalEpoch: input.originPhysicalEpoch,
-      createRequestId: input.requestId,
-      carriage: input.carriage,
-      binding: input.createBinding,
-    });
-    return objectExchange.startSandboxObject({
-      spec,
-      ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
-      ...(input.consumeResult ? { consumeResult: input.consumeResult } : {}),
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
-  }
   if (operation === 'bridge.open') {
     return objectExchange.awaitSandboxBridgeOpen({
       incarnationId,

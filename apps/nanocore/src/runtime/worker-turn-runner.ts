@@ -93,7 +93,11 @@ import {
   NANOHOST_SANDBOX_DELETE_OPERATION,
 } from './nanohost-effect-identity.js';
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
-import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
+import {
+  createTurnSandbox,
+  deriveTurnSandboxCreate,
+  executeTurnSandboxObject,
+} from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import type { ReadToolGrant } from './team-tools.js';
 import type { ToolGrants } from './tool-definition-review.js';
@@ -146,7 +150,9 @@ import {
 import { WorkerStartRefusedError } from './worker-startup-refusal.js';
 import {
   type WorkerStorageBinding,
+  type WorkerStorageCarriage,
   type WorkerStorageLayout,
+  workerStorageCarriage,
   workerStorageLayoutDigest,
 } from './worker-storage-binding-records.js';
 import {
@@ -189,7 +195,10 @@ const SLOT_POLL_INTERVAL_MS = 100;
 const HOST_WATCH_INTERVAL_MS = 1_000;
 const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
-const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+/** A Harness asks for its next command every 250 ms, and then has to end its Worker. */
+const HARNESS_END_MAX_MS = 5_000;
+/** The Host accepts exactly this limit for a file of an ended Turn (`FILE_EFFECT_MAX_BYTES`). */
+const TERMINAL_EXPORT_MAX_BYTES = 256 * 1024 * 1024;
 const ALLOC_DEADLINE_MS = 300_000;
 const STOP_DEADLINE_MS = 120_000;
 const DEFAULT_STARTUP_BUDGET_MS = 1_500_000;
@@ -1148,7 +1157,6 @@ export function createWorkerTurnRunner(deps: {
               attemptId,
               originPhysicalEpoch: sandbox.originPhysicalEpoch,
               requestId: stopRequestId,
-              carriage: { sandboxId: sandbox.sandboxRuntimeId },
               signal: AbortSignal.any([signal, AbortSignal.timeout(waitMs)]),
             }
           );
@@ -1385,7 +1393,7 @@ export function createWorkerTurnRunner(deps: {
     readonly signal?: AbortSignal | undefined;
   }): Promise<Readonly<Record<string, unknown>>> {
     const requestId = createNanoHostEffectRequest(input.identity, input.attemptId, 'file.export', {
-      slot: 'session-runtime',
+      slot: 'session',
       relativePath: input.relativePath,
     }).requestId;
     return executeTurnTransferObject(hosts.objectExchange, 'file.export', {
@@ -1398,7 +1406,7 @@ export function createWorkerTurnRunner(deps: {
         relativePath: input.relativePath,
         presence: input.presence,
         purpose: 'terminal',
-        maxByteLength: TRANSCRIPT_MAX_BYTES,
+        maxByteLength: TERMINAL_EXPORT_MAX_BYTES,
         terminalBarrierProved: true,
         finalStatusAccepted: input.finalStatusAccepted,
         turnId: input.turnId,
@@ -1720,12 +1728,6 @@ export function createWorkerTurnRunner(deps: {
     const harnessInstanceId = `hinst_${randomUUID()}`;
     const harnessHandleId = `hnd_${randomUUID()}`;
     const participantId = allocateEntityId('sp');
-    const createRequestId = createNanoHostEffectRequest(
-      { backendSessionId, packageSnapshotId },
-      attemptId,
-      'sandbox.create',
-      { sandboxId: incarnationId, imageDigest }
-    ).requestId;
     const identity = { backendSessionId, packageSnapshotId };
     const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
     workerKind = adapterKind;
@@ -1945,6 +1947,10 @@ export function createWorkerTurnRunner(deps: {
       timestamp: now,
     }).catch(() => {});
 
+    /** What the Sandbox is made from, next to the storage that its reservation chooses. */
+    const sandboxSetup = { imageDigest, policyIntent: workerSupply.policy.intent };
+    const nameCreate = (storage: WorkerStorageCarriage) =>
+      deriveTurnSandboxCreate(identity, attemptId, { ...sandboxSetup, storage }).requestId;
     const sandboxAllocation = {
       sandboxRuntimeId: incarnationId,
       sandboxBindingRef,
@@ -1955,7 +1961,7 @@ export function createWorkerTurnRunner(deps: {
       }),
       originPhysicalEpoch: slot.physicalEpoch,
       imageDigest,
-      createRequestId,
+      requestCreate: nameCreate,
       allocDeadlineAt: new Date(Date.now() + ALLOC_DEADLINE_MS).toISOString(),
       maxActiveTurns: 1,
     };
@@ -2152,45 +2158,33 @@ export function createWorkerTurnRunner(deps: {
       let executionDeadline: ReturnType<typeof deadlineFromTimeoutMs>;
       try {
         // 6. Open Sandbox on Host and verify initialized storage outcomeDigest.
-        const storageCarriage = {
-          attachmentGeneration: binding.attachmentGeneration,
-          layoutDigest: binding.layoutDigest,
-          scopeDigest: binding.scopeDigest,
-          storageRef: binding.storageRef,
-          targets: binding.targets.map(({ target, volumeRef }) => ({ target, volumeRef })),
-        };
+        const storage = workerStorageCarriage(binding);
         // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
         // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1).
         sandboxCreateAdmitted = true;
         const createResult = await timed('materialization', () =>
-          executeTurnSandboxObject(hosts.objectExchange, 'sandbox.create', {
-            identity,
-            attemptId,
+          createTurnSandbox(hosts.objectExchange, {
+            ...{ identity, attemptId },
             originPhysicalEpoch: slot.physicalEpoch,
             targetId: slot.targetId,
-            requestId: createRequestId,
-            carriage: {
-              sandboxId: incarnationId,
-              imageDigest,
-              policyIntent: workerSupply.policy.intent,
-              storage: storageCarriage,
-            },
-            createBinding: {
-              sandboxBindingRef,
-              sandboxIntegrationBindingRef,
-            },
+            create: { ...sandboxSetup, storage },
+            binding: { sandboxBindingRef, sandboxIntegrationBindingRef },
             signal: placementController.signal,
           })
         );
 
-        const initializedTargets = binding.targets.map((t) => ({ ...t, initialized: true }));
+        // The Host proves the whole storage, also a directory that a former image used.
+        const initializedTargets = binding.targets.map((target) => ({
+          ...target,
+          initialized: target.initialized || target.active,
+        }));
         const expectedDigest = `sha256:${sha256CanonicalJson({
           sandboxId: incarnationId,
           state: 'created',
           storage: {
-            ...storageCarriage,
-            targets: storageCarriage.targets
-              .map((t) => ({ ...t, initialized: true }))
+            ...storage,
+            targets: initializedTargets
+              .map(({ target, volumeRef, initialized }) => ({ target, volumeRef, initialized }))
               .sort((left, right) => (left.target < right.target ? -1 : 1)),
           },
         })}`;
@@ -2213,7 +2207,7 @@ export function createWorkerTurnRunner(deps: {
             expectedRevision: binding.revision,
             attachmentGeneration: binding.attachmentGeneration,
             sandboxBindingRef,
-            targets: initializedTargets,
+            targets: initializedTargets.filter(({ active }) => active),
             createOriginPhysicalEpoch: slot.physicalEpoch,
           }
         );
@@ -2224,7 +2218,7 @@ export function createWorkerTurnRunner(deps: {
             sandboxRuntimeId: incarnationId,
             physicalEpoch: slot.physicalEpoch,
             receiptStoreId: slot.receiptStoreId,
-            createRequestId,
+            createRequestId: nameCreate(storage),
           },
           shutdown
         );
@@ -2244,7 +2238,6 @@ export function createWorkerTurnRunner(deps: {
           requestId: createNanoHostEffectRequest(identity, attemptId, 'bridge.open', {
             incarnationId,
           }).requestId,
-          carriage: { sandboxId: incarnationId },
           signal: placementController.signal,
         });
 
@@ -2995,7 +2988,7 @@ export function createWorkerTurnRunner(deps: {
     // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to whole stop.
     let noFinalQuiescedCleanly = false;
     if (turnStartDispatched && !finalStatusAccepted && !isHostReplaced) {
-      const bestEffortStopMs = Math.min(120, Math.max(30, Math.floor(stopWaitMs / 3)));
+      const bestEffortStopMs = Math.min(HARNESS_END_MAX_MS, Math.floor(stopWaitMs / 3));
       let interruptProvedStopped = Boolean(activeRunRecord?.interruptSent);
       let harnessResponsive = true;
       if (activeRunRecord && !activeRunRecord.interruptSent) {
@@ -3142,7 +3135,6 @@ export function createWorkerTurnRunner(deps: {
                 attemptId,
                 originPhysicalEpoch: slot.physicalEpoch,
                 requestId: stopRequestId,
-                carriage: { sandboxId: incarnationId },
                 signal: stopSignal,
               }),
             (stopped) =>
@@ -3628,7 +3620,7 @@ export function createWorkerTurnRunner(deps: {
       if (!run || broker.readFinalStatus(run.snapshotId) !== null)
         throw new OperationError('turn_not_active', 'The Turn does not run any more.', 409);
       const { identity, attemptId, launchId, sandboxRuntimeId: sandboxId } = run;
-      const place = { slot: 'session-runtime', relativePath };
+      const place = { slot: 'turn-output', relativePath };
       const result = await executeTurnTransferObject(hosts.objectExchange, 'file.export', {
         identity,
         attemptId,
