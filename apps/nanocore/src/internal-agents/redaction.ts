@@ -1,24 +1,94 @@
+import { CREDENTIAL_PATTERN } from '../knowledge/credential-patterns.mjs';
+
 const REDACTED_VALUE = '[redacted]';
-/** Names of members whose value is a secret or can name an account. */
-const SENSITIVE_KEY_PATTERN =
-  /prompt|token|authorization|auth|api[-_]?key|envKey|secret|password|account|codexOAuthAccountSlotId/i;
+/** Names whose value is a secret or names an account, as the words of the name. */
+const SECRET_NAMES =
+  /_(?:authorization|auth|token|tokens|secret|secrets|password|passwords|passwd|pwd|passphrase|credential|credentials|cookie|cookies|apikey|account|account_id|codex_o_auth_account_slot_id|(?:api|access|private|signing|encryption|env)_keys?)_/;
+
+/** Whether a name tells of a secret: `X-Api-Key`, `AWS_SECRET_ACCESS_KEY` and `accessToken`, but not `author` or `max_tokens`. */
+function namesSecret(name: string): boolean {
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .toLowerCase();
+  return (
+    !/(?:^|_)(?:max|min|input|output|prompt|completion|total|cached|reasoning)_tokens$/.test(
+      words
+    ) && SECRET_NAMES.test(`_${words}_`)
+  );
+}
 
 /**
- * Redacts every text in a value, and the complete value of a member whose name tells of a secret.
+ * Redacts a value for every reader of a Thread: each text, and the complete value under a name that
+ * tells of a secret. A text that holds JSON is read as that JSON, because a tool server gives most of
+ * its results in this form.
  *
  * @param value A value of JSON.
- * @returns The same shape, safe to show to every reader of a Thread.
+ * @returns The same shape. No rule can find every secret in free text.
  */
 export function redactInternalAgentValue(value: unknown): unknown {
-  if (typeof value === 'string') return redactInternalAgentText(value);
+  if (typeof value === 'string') return redactShownText(value);
   if (Array.isArray(value)) return value.map(redactInternalAgentValue);
   if (!value || typeof value !== 'object') return value;
+  // A list of settings names each one beside its value.
+  const { name, key } = value as { readonly name?: unknown; readonly key?: unknown };
+  const isSecretSetting = [name, key].some((one) => typeof one === 'string' && namesSecret(one));
   return Object.fromEntries(
-    Object.entries(value).map(([key, member]) => [
-      key,
-      SENSITIVE_KEY_PATTERN.test(key) ? REDACTED_VALUE : redactInternalAgentValue(member),
+    Object.entries(value).map(([member, held]) => [
+      redactInternalAgentText(member),
+      namesSecret(member) || (isSecretSetting && member === 'value')
+        ? REDACTED_VALUE
+        : redactInternalAgentValue(held),
     ])
   );
+}
+
+function redactShownText(text: string): string {
+  const whole = redactJsonText(text);
+  if (whole !== null) return whole;
+  // A log can hold one JSON object in each line.
+  const lines = text.split('\n').map((line) => redactJsonText(line) ?? line);
+  return redactNamedValues(redactInternalAgentText(lines.join('\n'))).replace(
+    new RegExp(CREDENTIAL_PATTERN),
+    REDACTED_VALUE
+  );
+}
+
+/** The redacted text of a JSON object, array or string. Null for every other text. */
+function redactJsonText(text: string): string | null {
+  if (!/^\s*[{["]/.test(text)) return null;
+  let held: unknown;
+  try {
+    held = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const redacted = JSON.stringify(redactInternalAgentValue(held));
+  return redacted === JSON.stringify(held) ? text : redacted;
+}
+
+/** Redacts what follows a secret name in plain text, as in `password: x`, `API_KEY=x` or `"token":"x"`. */
+function redactNamedValues(text: string): string {
+  const names = /(?<![\w.-])([A-Za-z_][\w.-]{0,100})\\*["']?\s{0,8}[:=]\s{0,8}/g;
+  let shown = '';
+  let from = 0;
+  for (let found = names.exec(text); found; found = names.exec(text)) {
+    const name = found[1] as string;
+    if (!namesSecret(name)) continue;
+    // A header has several words. Every other value ends with its quote or with the first word.
+    const value = /authorization|cookie/i.test(name)
+      ? /[^\r\n]*/y
+      : /"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}]*/y;
+    value.lastIndex = names.lastIndex;
+    const held = value.exec(text)?.[0] ?? '';
+    const quote = /^(["']).*\1$/s.exec(held)?.[1] ?? '';
+    const end = names.lastIndex + held.length;
+    shown += `${text.slice(from, names.lastIndex)}${quote}${REDACTED_VALUE}${quote}`;
+    from = end;
+    names.lastIndex = end;
+  }
+  return shown + text.slice(from);
 }
 
 /**

@@ -1,10 +1,61 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type AgentTool,
   type InternalAgentProviderRequest,
   runInternalAgentLoop,
 } from './internal-agent-loop.js';
-import { redactInternalAgentText } from './redaction.js';
+import { redactInternalAgentText, redactInternalAgentValue } from './redaction.js';
+
+describe('a value that every reader of a Thread sees', () => {
+  const secret = 'hunter2-real';
+  const settings = {
+    password: secret,
+    headers: { 'X-Api-Key': secret },
+    AWS_SECRET_ACCESS_KEY: secret,
+    accessToken: secret,
+    env: [{ name: 'DB_PASSWORD', value: secret }],
+  };
+
+  it.each([
+    ['as a value', settings],
+    ['as JSON in a text', { content: [{ type: 'text', text: JSON.stringify(settings, null, 2) }] }],
+    ['as JSON in a text in another', JSON.stringify({ body: JSON.stringify(settings) })],
+    ['as lines of JSON', `${JSON.stringify(settings)}\n${JSON.stringify(settings)}`],
+    [
+      'as the output of a shell',
+      `user=bob password=${secret}\nexport AWS_SECRET_ACCESS_KEY="${secret} x"`,
+    ],
+    ['as headers', `Host: a.b\nAuthorization: Basic ${secret}\nSet-Cookie: id=${secret}; Path=/`],
+    ['as the name of a member', { [`token=${secret}`]: 1 }],
+    ['as the password in an address', `https://bob:${secret}@a.b/c`],
+    ['as escaped JSON inside a log', `sent {\\"password\\":\\"${secret}\\"} to a.b`],
+  ])('shows no secret that its name tells of: %s', (_, value) => {
+    const shown = JSON.stringify(redactInternalAgentValue(value));
+    expect(shown).not.toContain(secret);
+    expect(shown).toContain('[redacted]');
+  });
+
+  it('shows no private key', () => {
+    const { privateKey } = generateKeyPairSync('ed25519');
+    const key = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const shown = redactInternalAgentValue({ file: `Host a.b\n${key}Port 22` });
+    expect(shown).toEqual({ file: 'Host a.b\n[redacted]\nPort 22' });
+  });
+
+  it('shows everything else as it is', () => {
+    const value = {
+      author: 'Ada',
+      prompt: 'Paint the door',
+      max_tokens: 32,
+      usage: { input_tokens: 5 },
+      content: [{ type: 'text', text: '{ "author": "Ada", "count": 1.0 }' }],
+      line: 'user=bob; note: the tokenizer is fast\n12',
+    };
+    expect(redactInternalAgentValue(value)).toEqual(value);
+    expect(redactInternalAgentValue('a'.repeat(200_000))).toBe('a'.repeat(200_000));
+  });
+});
 
 describe('internal Agent text redaction', () => {
   it.each([

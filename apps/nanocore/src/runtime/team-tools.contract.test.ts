@@ -287,6 +287,8 @@ it('shows each call of the server once in the Thread, with how it ended', async 
   const token = `ghp_${'a'.repeat(36)}`;
   await call(worker, token, 5);
   await call(worker, 'a'.repeat(100_000), 6);
+  const settings = JSON.stringify({ user: 'bob', db: JSON.stringify({ password: 'hunter2' }) });
+  await call(worker, settings, 8);
   // Neither the list that Core read nor a name that is no Tool of this Agent is a use of the server.
   await namesOf(worker);
   await call(worker, 'all', 7, 'erase');
@@ -317,8 +319,13 @@ it('shows each call of the server once in the Thread, with how it ended', async 
       arguments: null,
       result: expect.stringContaining('The rest of this result is not kept.'),
     }),
+    of(settings.replace('hunter2', '[redacted]'), {
+      status: 'completed',
+      result: text(settings.replace('hunter2', '[redacted]')),
+    }),
   ]);
-  expect(shown).toHaveLength(6);
+  expect(shown).toHaveLength(7);
+  expect(JSON.stringify(shown)).not.toContain('hunter2');
   expect(JSON.stringify(shown)).not.toContain(token);
   expect(Buffer.byteLength(shown[5].result)).toBeLessThan(20_000);
 
