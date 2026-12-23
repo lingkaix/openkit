@@ -38,17 +38,19 @@ export const VAULT_KEY_PATH = '/run/openkit-golden/vault.key';
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 /**
- * Whether one public repository answers from where this runs. `refused` needs the words of the rules of
+ * Whether one public repository answers from where this runs. A refusal needs the words of the rules of
  * the Sandbox. A host with a rule answers a request that the rule does not allow with the header of the
- * policy. A host without a rule never gets a connection: the Sandbox ends `connect` with EACCES, and a
- * network that is down has other codes. Every other end is `failed`, because it says nothing about the
- * rules. `says` keeps the reason of the connection, because the last line of git does not have it.
+ * policy (`refused-request`). A host without a rule never gets a connection: the Sandbox ends `connect`
+ * with EACCES (`refused-connection`), and a network that is down has other codes. Every other end is
+ * `failed`, because it says nothing about the rules, and so is each call that ran out of time. `says` keeps the reason of the connection, because the last line of git does not have it.
  */
 const REACH = `reach() {
   said=$(GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 timeout 60 git ls-remote "$2" HEAD 2>&1)
   code=$?
   if [ $code = 0 ]; then end=answers
-  elif printf '%s' "$said" | grep -qiE 'recv header: x-openshell-policy:|info: (immediate )?connect .*: permission denied'; then end=refused
+  elif [ $code = 124 ]; then end=failed
+  elif printf '%s' "$said" | grep -qi 'recv header: x-openshell-policy:'; then end=refused-request
+  elif printf '%s' "$said" | grep -qiE 'info: (immediate )?connect .*: permission denied'; then end=refused-connection
   else end=failed; fi
   printf '%s=%s\\n%s-says=%s %s\\n' "$1" $end "$1" $code "$(printf '%s' "$said" | grep -E '^fatal:|Info: connect to ' | sed 's/^.*Info: //' | tail -n 2 | tr '\\n' ' ')"
 }`;
@@ -134,10 +136,13 @@ export function createWorkerProof() {
     assert.equal(facts.get('file'), REPOSITORY_TEXT);
     assert.equal(facts.get('secret'), sha256(secret), 'The Worker must have the granted secret');
     assert.equal(facts.get('granted'), 'answers', `Must answer: ${facts.get('granted-says')}`);
-    for (const name of ['other-path', 'other-host'])
+    for (const [name, end] of [
+      ['other-path', 'refused-request'],
+      ['other-host', 'refused-connection'],
+    ])
       assert.equal(
         facts.get(name),
-        'refused',
+        end,
         `The rules must refuse ${name}: ${facts.get(`${name}-says`)}`
       );
     return { text: ANSWERS[phase], toolResult: result };
@@ -343,8 +348,8 @@ export async function checkWorkerProof() {
     file: REPOSITORY_TEXT,
     secret: sha256(proof.secret),
     granted: 'answers',
-    'other-path': 'refused',
-    'other-host': 'refused',
+    'other-path': 'refused-request',
+    'other-host': 'refused-connection',
   };
   const lines = (facts) =>
     Object.entries(facts)
@@ -362,7 +367,7 @@ export async function checkWorkerProof() {
     { repository: '' },
     { file: '' },
     { secret: sha256('') },
-    { granted: 'refused' },
+    { granted: 'refused-connection' },
     { 'other-path': 'answers' },
     { 'other-host': 'answers' },
   ])
@@ -387,6 +392,12 @@ export async function checkWorkerProof() {
     [{ 'other-path': 'exit 124' }, /must refuse other-path: 124/],
     [{ 'other-host': 'exit 124' }, /must refuse other-host: 124/],
     [{ 'other-host': 'exit 0' }, /must refuse other-host: 0/],
+    [
+      { 'other-host': ends['other-host'].replace('exit 128', 'exit 124') },
+      /must refuse other-host: 124/,
+    ],
+    [{ 'other-path': ends['other-host'] }, /must refuse other-path: 128/],
+    [{ 'other-host': ends['other-path'] }, /must refuse other-host: 128/],
     [
       { 'other-host': noConnection('Connection refused') },
       /must refuse other-host: 128 .*Connection refused/,
