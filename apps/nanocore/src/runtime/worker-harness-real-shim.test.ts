@@ -1980,6 +1980,41 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     }
   });
 
+  it('takes the start back when the stop arrives before the Harness got it', async () => {
+    const received: string[] = [];
+    const env = setupRealShimEnvironment({
+      onBeforeHarnessHandle: (operation) => {
+        received.push(operation);
+      },
+    });
+    const task = await env.admitTask('Stop while the start is queued.');
+    const send = env.broker.sendHarnessCommand.bind(env.broker);
+    let stopped: Promise<void> | null = null;
+    vi.spyOn(env.broker, 'sendHarnessCommand').mockImplementation((binding, operation, ...rest) => {
+      const sent = send(binding, operation, ...rest);
+      if (operation === 'turn.start') stopped = env.runner.turnExecution.stop(task);
+      return sent;
+    });
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const finished = await env.waitForTerminal(task.turnId);
+    expect(stopped).not.toBeNull();
+    await stopped;
+    expect(received).toContain('session.open');
+    expect(received).not.toContain('turn.start');
+    expect(received).not.toContain('turn.interrupt');
+    expect(finished.status).toBe('interrupted');
+    expect(finished.error).toMatchObject({ code: 'turn_interrupted' });
+    expect(env.pollErrors).toEqual([]);
+    expect(await listOpenExecutionSandboxesOffMain(env.fixture.dataRoot)).toHaveLength(0);
+    await env.stopEnv();
+  });
+
   it('rechecks stop right at native turn.start submission after checkpoint bind and bounds held turn.start replies from the stop request (review2-n2-a98d26c4b B1)', async () => {
     // Part 1: Stop arrives RIGHT AFTER bindWorkerCheckpointOffMain (after participant join & History start,
     // immediately before turn.start submission) -> Harness NEVER receives turn.start, Turn ends interrupted

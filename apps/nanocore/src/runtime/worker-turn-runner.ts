@@ -286,6 +286,10 @@ interface ActiveWorkerRun {
   /** What the Turn may use of its tool servers, from the write that started it. */
   toolGrants?: ToolGrants | undefined;
   turnStartSubmitted: boolean;
+  /** Takes the start of the Turn back while it waits for the Harness. */
+  readonly withdrawStart: AbortController;
+  /** The Harness confirmed the start. An interrupt means something only after that. */
+  isStarted: boolean;
   interruptSent: boolean;
   interruptedByStop: boolean;
   /** Whether the Worker can take instructions: not yet, now, or no more. */
@@ -2914,6 +2918,8 @@ export function createWorkerTurnRunner(deps: {
           identity,
           secrets: runSecrets,
           turnStartSubmitted: false,
+          withdrawStart: new AbortController(),
+          isStarted: false,
           interruptSent: false,
           interruptedByStop: interruptRequested.has(turnId),
           instructions: 'starting',
@@ -3094,28 +3100,43 @@ export function createWorkerTurnRunner(deps: {
           placementController.signal,
           runWaitController.signal,
         ]);
-        const turnStartResult = await broker.sendHarnessCommand(
-          sandboxBindingRef,
-          'turn.start',
-          {
-            launchId,
-            harnessHandleId,
-            aepRef: sessionPaths.packagePath,
-            contextPackageId: `ctxpkg_${turnId}`,
-            contextRef: sessionPaths.contextRoot,
-            deadline,
-            leaseId: attemptId,
-            packageSnapshotId,
-            threadId,
-            turnId,
-            turnSequence: activeRunRecord.turnSequence,
-            workspaceId,
-            workerControlToken: registration.token,
-            capabilityToken: registration.workerCapabilityToken,
-            inferenceToken: registration.workerInferenceToken,
-          },
-          startWaitSignal
-        );
+        const turnStartResult = await broker
+          .sendHarnessCommand(
+            sandboxBindingRef,
+            'turn.start',
+            {
+              launchId,
+              harnessHandleId,
+              aepRef: sessionPaths.packagePath,
+              contextPackageId: `ctxpkg_${turnId}`,
+              contextRef: sessionPaths.contextRoot,
+              deadline,
+              leaseId: attemptId,
+              packageSnapshotId,
+              threadId,
+              turnId,
+              turnSequence: activeRunRecord.turnSequence,
+              workspaceId,
+              workerControlToken: registration.token,
+              capabilityToken: registration.workerCapabilityToken,
+              inferenceToken: registration.workerInferenceToken,
+            },
+            startWaitSignal,
+            { whileQueued: activeRunRecord.withdrawStart.signal }
+          )
+          .catch((error: unknown) => {
+            // The Harness never got the start, so nothing ran and the outcome is known.
+            if (error instanceof HarnessCommandUnsentError) {
+              turnStartDispatched = false;
+              if (interruptRequested.has(turnId))
+                throw new OperationError(
+                  'turn_interrupted',
+                  'Turn was interrupted before launch.',
+                  409
+                );
+            }
+            throw error;
+          });
         if (turnStartResult.disposition !== 'succeeded') {
           throw new OperationError(
             'harness_turn_start_failed',
@@ -3125,6 +3146,7 @@ export function createWorkerTurnRunner(deps: {
         }
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
         turnStartAcknowledged = true;
+        activeRunRecord.isStarted = true;
       } finally {
         clearTimeout(placementTimer);
         shutdown.removeEventListener('abort', onShutdownPlacement);
@@ -3883,7 +3905,10 @@ export function createWorkerTurnRunner(deps: {
         // sending an illegal pre-start interrupt or racing a pre-launch grace timer (B1).
         if (active.turnStartSubmitted) {
           active.armInterruptDeadline?.();
-          if (!active.interruptSent) {
+          active.withdrawStart.abort();
+          // The Harness works on one command at a time. The run itself interrupts a start that the
+          // Harness already got, as soon as it is confirmed.
+          if (active.isStarted && !active.interruptSent) {
             active.interruptSent = true;
             // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
             void broker
