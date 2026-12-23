@@ -10,6 +10,12 @@ import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import type { WorkerSource } from './worker-sources.js';
 import type { WorkerSupply } from './worker-supply.js';
 
+/**
+ * Where a Worker keeps the files of its work. The Host collects them from the Volume that it mounts
+ * here, so the directory in which the image starts its software says nothing about it.
+ */
+const WORKER_FILES_ROOT = '/workspace';
+
 /** Builds the package that a Worker reads at the start of a Turn. */
 export function buildWorkerEnvironmentPackage(input: {
   readonly snapshotId: string;
@@ -21,7 +27,6 @@ export function buildWorkerEnvironmentPackage(input: {
   readonly setup: ResolvedAgentSetup;
   readonly supply: WorkerSupply;
   readonly imageDigest: string;
-  readonly workingDirectory: string;
   /** Names the directory of this Worker in its storage. The Host collects exactly this one. */
   readonly workSlotRef: string;
   /** The repository to check out there, or null for an empty directory. */
@@ -39,7 +44,6 @@ export function buildWorkerEnvironmentPackage(input: {
     setup: { manifest: agent, profileId, logicalModels },
     supply,
     imageDigest,
-    workingDirectory,
     workSlotRef,
     source,
     context,
@@ -49,8 +53,7 @@ export function buildWorkerEnvironmentPackage(input: {
   const workspaceId = turn.owner.kind === 'workspace' ? turn.owner.workspaceId : '';
   const sessionPaths = workerSessionInputPaths(launchId);
   const capturePaths = workerTurnCapturePaths(turn.threadId, adapterKind, turn.id);
-  const workspaceRoot = workingDirectory.replace(/\/+$/, '') || '/';
-  const worktreePath = `${workspaceRoot === '/' ? '' : workspaceRoot}/worktrees/${workSlotRef}`;
+  const worktreePath = `${WORKER_FILES_ROOT}/worktrees/${workSlotRef}`;
   return AgentEnvironmentPackageSchema.parse({
     schemaVersion: 1,
     packageId: `aepkg_${snapshotId}`,
@@ -100,7 +103,7 @@ export function buildWorkerEnvironmentPackage(input: {
       },
     },
     workspace: {
-      root: workspaceRoot,
+      root: WORKER_FILES_ROOT,
       inputs: [...(source ? [{ ...source, target: worktreePath }] : []), context],
       generatedFiles: [],
       outputs: [

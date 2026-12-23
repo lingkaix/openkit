@@ -16,6 +16,8 @@ const inspect = {
 it.each([
   ['tests_failed', 'work'],
   ['provider_call_failed', 'system'],
+  ['workspace_collection_failed', 'system'],
+  ['worker_files_contain_secret', 'needs-you'],
   ['workspace_access_denied', 'needs-you'],
   ['delivery_unknown', 'unknown-outcome'],
 ])('classifies %s and preserves only the actions returned by its owner', (code, expected) => {

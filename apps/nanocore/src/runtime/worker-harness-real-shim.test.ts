@@ -256,9 +256,9 @@ function setupRealShimEnvironment(options?: {
     version: '1',
     uid: 1000,
     gid: 1000,
-    workingDirectory: workspaceHostDir,
+    workingDirectory: '/tmp/openkit-bootstrap',
     platform: { os: 'linux', architecture: 'x86_64' },
-    targets: [{ target: workspaceHostDir }],
+    targets: [{ target: '/workspace' }],
   };
 
   const defaultsDigest = `sha256:${createHash('sha256')
@@ -803,7 +803,11 @@ function setupRealShimEnvironment(options?: {
         ) {
           const dest = join(sandboxRoot, 'sessions', req.spec.relativePath);
           mkdirSync(dirname(dest), { recursive: true });
-          writeFileSync(dest, req.importPayload.body);
+          // This shim runs without a container, so nothing mounts its Volume at /workspace.
+          const mounted = req.importPayload.body
+            .toString('utf8')
+            .replaceAll('"/workspace', `"${workspaceHostDir}`);
+          writeFileSync(dest, mounted);
         }
         return { byteLength: req.importPayload?.body?.byteLength ?? 0, reference: 'sandbox://ok' };
       }

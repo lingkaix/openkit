@@ -125,7 +125,7 @@ it.each([
     expect(end).toMatchObject({
       status: 'failed',
       error: {
-        code: 'workspace_collection_failed',
+        code: 'worker_files_contain_secret',
         message: expect.stringMatching(
           new RegExp(`contain one of its credentials.*found it in "${CHANGED_FILE}"`)
         ),

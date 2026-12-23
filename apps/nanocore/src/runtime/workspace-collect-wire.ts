@@ -1,6 +1,12 @@
 import { SandboxIncarnationIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
+/**
+ * The code of a Turn whose files have a secret in them. The person has to remove it. Every other failed
+ * collection is a fault of the system.
+ */
+export const WORKER_FILES_CONTAIN_SECRET = 'worker_files_contain_secret';
+
 /** Private-store references always use SHA-1, independently of the transport digest. */
 export const WorkspaceSnapshotPairSchema = z.object({
   tree: z.string().regex(/^[0-9a-f]{40}$/),

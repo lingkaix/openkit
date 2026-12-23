@@ -1099,7 +1099,8 @@ const INSPECTED = {
     uid: 1000,
     gid: 1000,
     version: '1',
-    workingDirectory: '/workspace',
+    // The image starts its software here. The files of the work are in the Volume at /workspace.
+    workingDirectory: '/tmp/openkit-bootstrap',
     targets: [{ target: '/openkit/threads' }, { target: '/sandbox' }, { target: '/workspace' }],
   },
 };

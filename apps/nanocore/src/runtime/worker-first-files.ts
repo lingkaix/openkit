@@ -8,6 +8,7 @@ import {
 } from '../storage-operations/files.js';
 import {
   credentialHitFile,
+  WORKER_FILES_CONTAIN_SECRET,
   WorkspaceCollectionRecoveryCauseSchema,
   type WorkspaceSnapshotPair,
   WorkspaceSnapshotPairSchema,
@@ -63,7 +64,7 @@ export async function acceptFirstFiles(
   if (outcome === 'credential_hit') {
     const file = credentialHitFile(report);
     throw new OperationError(
-      'workspace_collection_failed',
+      WORKER_FILES_CONTAIN_SECRET,
       `The repository contains a secret that this Agent gets, so the Worker did not start.${file ? ` The Host found it in ${JSON.stringify(file)}.` : ''} Remove the secret from the repository, or give the Agent another one.`,
       409
     );

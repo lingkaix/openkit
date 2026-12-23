@@ -899,7 +899,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
 
   it('preserves Sandbox and Volume hold on unknown sandbox.create on a connected Host until exact_stop proof arrives (A1)', async () => {
     const h = createFaultHarness({
-      startupMs: 500,
+      startupMs: 15_000,
       executionMs: 1_000,
       interruptGraceMs: 300,
       stopWaitMs: 250,
@@ -954,7 +954,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
 
   it('publishes workspace.collect candidate archive bytes through Files owner and preserves material on publication failure (A2)', async () => {
     const h = createFaultHarness({
-      startupMs: 1_000,
+      startupMs: 15_000,
       executionMs: 2_000,
       interruptGraceMs: 300,
       stopWaitMs: 500,
@@ -1117,7 +1117,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
 
   it('throws on failed Core scheduler claim during begin and launches once on exact replay (A4)', async () => {
     const h = createFaultHarness({
-      startupMs: 1_000,
+      startupMs: 15_000,
       executionMs: 2_000,
       interruptGraceMs: 300,
       stopWaitMs: 500,

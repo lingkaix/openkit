@@ -1831,7 +1831,6 @@ export function createWorkerTurnRunner(deps: {
     const identity = { backendSessionId, packageSnapshotId };
     const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
     workerKind = adapterKind;
-    const workingDirectory = storageLayout.workingDirectory;
     const contributorUserId = responsibleUserId ?? 'usr_system';
 
     // 4a. Decide what the Worker works on: its storage and directory, the conversation that it opens
@@ -1932,7 +1931,6 @@ export function createWorkerTurnRunner(deps: {
           setup,
           supply: workerSupply,
           imageDigest,
-          workingDirectory,
           workSlotRef: place.workSlotRef,
           source,
           context: context.workspaceInput,

@@ -38,6 +38,7 @@ import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import type { WorkerCheckValues } from './worker-check-values.js';
 import {
   credentialHitFile,
+  WORKER_FILES_CONTAIN_SECRET,
   WorkspaceCollectionRecoveryCauseSchema,
 } from './workspace-collect-wire.js';
 import {
@@ -115,6 +116,9 @@ const REASONS = {
 >;
 type Reason = keyof typeof REASONS;
 
+const codeOf = (reason: Reason) =>
+  reason === 'credential_in_files' ? WORKER_FILES_CONTAIN_SECRET : 'workspace_collection_failed';
+
 type HostReason = z.output<typeof WorkspaceCollectionRecoveryCauseSchema>;
 const notTaken = (reason: Reason, hostReason?: HostReason, file?: string | null) => {
   if (hostReason)
@@ -143,7 +147,7 @@ class FilesNotTakenError extends OperationError {
       readonly cause?: unknown;
     } = {}
   ) {
-    super('workspace_collection_failed', notTaken(reason, hostReason, file), 409, { cause });
+    super(codeOf(reason), notTaken(reason, hostReason, file), 409, { cause });
     this.hostReason = hostReason;
   }
   readonly hostReason: HostReason | undefined;
@@ -351,7 +355,10 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
         cause = reason?.cause ?? 'files_not_stored';
         isFinal = reason?.isFinal ?? false;
         problem = {
-          code: reason ? 'workspace_collection_failed' : 'workspace_publication_failed',
+          code:
+            error instanceof FilesNotTakenError
+              ? codeOf(error.reason)
+              : 'workspace_publication_failed',
           message:
             error instanceof OperationError
               ? error.message
