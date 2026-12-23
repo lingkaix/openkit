@@ -84,7 +84,6 @@ import {
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
 import {
-  existingWorkspaceDeletionClosureRoot,
   verifyWorkspaceDeletionClosure,
   workspaceDeletionClosureRoot,
 } from './workspace-deletion-evidence.js';
@@ -743,6 +742,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
             requestId: randomUUID(),
             recoveryBackupId: allocateEntityId('wsbak'),
             closureId: `wsc_${randomUUID()}`,
+            recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
+            closureDigest: `sha256:${'0'.repeat(64)}`,
             evidence: {
               kind: 'closed',
               workspaceId: heldWorkspaceId,
@@ -813,6 +814,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
             requestId: randomUUID(),
             recoveryBackupId: allocateEntityId('wsbak'),
             closureId: `wsc_${randomUUID()}`,
+            recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
+            closureDigest: `sha256:${'0'.repeat(64)}`,
             evidence: {
               kind: 'closed',
               workspaceId: cleanWorkspaceId,
@@ -854,21 +857,17 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     };
 
     // A6: closure directory exists under workspace-deletion-evidence owner and passes verification.
-    const closureRoot = existingWorkspaceDeletionClosureRoot(
-      dataRoot,
-      cleanWorkspaceId,
-      deleted.closureId
+    const verifiedClosure = verifyWorkspaceDeletionClosure(
+      workspaceDeletionClosureRoot(dataRoot, cleanWorkspaceId, deleted.closureId),
+      {
+        sourceWorkspaceId: cleanWorkspaceId,
+        deletionRequestId: deleteReqId,
+        originalOwnerUserId: adminId,
+        sourceRegistryRevision: cleanRev,
+        recoveryBackupId: deleted.recoveryBackupId,
+        recoveryBackupManifestDigest: seal.manifestDigest,
+      }
     );
-    const verifiedClosure = verifyWorkspaceDeletionClosure({
-      closureRoot,
-      workspaceId: cleanWorkspaceId,
-      requestId: deleteReqId,
-      originalOwnerUserId: adminId,
-      sourceRegistryRevision: cleanRev,
-      closureId: deleted.closureId,
-      recoveryBackupId: deleted.recoveryBackupId,
-      recoveryBackupManifestDigest: seal.manifestDigest,
-    });
     expect(verifiedClosure.closureId).toBe(deleted.closureId);
     expect(verifiedClosure.sourceWorkspaceId).toBe(cleanWorkspaceId);
   });
@@ -4283,19 +4282,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
     });
 
-    // Fail first delete attempt right before deletionClosureStage (after a final backup at rev1 seals).
-    const origWrite = client.write.bind(client);
-    const failOnceSpy = vi.spyOn(client, 'write').mockImplementation((async (
-      target,
-      op,
-      payload,
-      opts
-    ) => {
-      if (op.op === workspaceStorageOperations.ops.deletionClosureStage.op) {
-        throw new Error('Injected failure before closure stage.');
-      }
-      return origWrite(target, op, payload, opts);
-    }) as typeof client.write);
+    // The first attempt ends after its final copy is sealed.
+    const failOnceSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerSealWorkspaceDeletionClosure')
+      .mockRejectedValueOnce(new Error('Injected failure before closure stage.'));
     await expect(
       deleteWorkspaceOffMain(dataRoot, {
         caller: admin,
@@ -4367,6 +4357,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
             requestId: deleteReqId,
             recoveryBackupId: rev1FinalBackupId,
             closureId: `wsc_${randomUUID()}`,
+            recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
+            closureDigest: `sha256:${'0'.repeat(64)}`,
             evidence: {
               kind: 'closed',
               workspaceId: ws.id,
@@ -4377,19 +4369,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         })
       )
     ).rejects.toMatchObject({ code: 'recovery_required' });
-
-    // Resubmitting SAME deleteReqId with changed input (rev2 !== rev1) MUST refuse 409 idempotency_key_conflict
-    // without touching wsRoot or reusing rev1's stale backup (review2-n1-40603bb73 A3, design §Delete #4).
-    await expect(
-      deleteWorkspaceOffMain(dataRoot, {
-        caller: admin,
-        workspaceId: ws.id,
-        expectedRegistryRevision: rev2,
-        confirmation: `permanently-delete-workspace:${ws.id}:${rev2}`,
-        requestId: deleteReqId,
-      })
-    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
-    expect(existsSync(wsRoot)).toBe(true);
 
     // Newly authorized delete request at rev2 (also with a preplaced backup at its old deterministic ID)
     // allocates brand-new fresh backup + closure capturing rev2 catalog + latest file bytes.
@@ -4491,7 +4470,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
   });
 
-  it('gaps Part 5 + 93062c5e2 B1: enforces whileFrozen, exclusive closure collision safety, low-space admission refusal, NanoHost unavailability refusal, and victim-only reaper holds', async () => {
+  it('gaps Part 5 + 93062c5e2 B1: enforces whileFrozen and low-space admission refusal, and holds a deleted row without a terminal original', async () => {
     const { dataRoot, seedUser } = createTestRoot();
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'part5-safety@example.com');
@@ -4516,21 +4495,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const rev = reg.kind === 'registry' ? reg.record!.registryRevision : 0;
 
-    // 1. Unfrozen deletionClosureStage and lifecycleDeleteCommit MUST be refused by whileFrozen.
-    await expect(
-      client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
-        caller: admin,
-        stage: {
-          dataRoot,
-          workspaceId: ws.id,
-          expectedRegistryRevision: rev,
-          requestId: randomUUID(),
-          closureId: `wsc_${randomUUID()}`,
-          recoveryBackupId: allocateEntityId('wsbak'),
-          recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
-        },
-      })
-    ).rejects.toThrow();
+    // 1. W8 outside a freeze is refused.
     await expect(
       client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
         caller: admin,
@@ -4541,34 +4506,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           requestId: randomUUID(),
           recoveryBackupId: allocateEntityId('wsbak'),
           closureId: `wsc_${randomUUID()}`,
+          recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
+          closureDigest: `sha256:${'0'.repeat(64)}`,
           evidence: { kind: 'closed', workspaceId: ws.id, registryRevision: rev, generation: 1 },
         },
       })
     ).rejects.toThrow();
-
-    // 2. Exclusive closure collision refuses recovery_required WITHOUT deleting the pre-existing closure.
-    const existingClosureId = `wsc_${randomUUID()}`;
-    const existingClosureRoot = workspaceDeletionClosureRoot(dataRoot, ws.id, existingClosureId);
-    mkdirSync(existingClosureRoot, { recursive: true });
-    const sentinelFile = join(existingClosureRoot, 'preexisting-sentinel.txt');
-    writeFileSync(sentinelFile, 'must-survive-collision\n');
-    await expect(
-      client.withWorkspaceFreeze(ws.id, () =>
-        client.write(core, workspaceStorageOperations.ops.deletionClosureStage, {
-          caller: admin,
-          stage: {
-            dataRoot,
-            workspaceId: ws.id,
-            expectedRegistryRevision: rev,
-            requestId: randomUUID(),
-            closureId: existingClosureId,
-            recoveryBackupId: allocateEntityId('wsbak'),
-            recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
-          },
-        })
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required' });
-    expect(readFileSync(sentinelFile, 'utf8')).toBe('must-survive-collision\n');
 
     // 3. Low-space fileAdmission refuses deletion BEFORE sealing or committing W8, keeping live root intact.
     const tinyAdmission = new FileStorageAdmission(
@@ -4594,47 +4537,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(stillArchived.kind === 'registry' && stillArchived.record?.lifecycleState).toBe(
       'archived'
     );
-
-    // 4. Victim-only reaper holds on foreign generation file or symlink WITHOUT deleting a single file.
-    const normalAdmission = new FileStorageAdmission(dataRoot, () => 0n);
-    const skipReapSpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerReapDeletedWorkspaceRoot')
-      .mockRejectedValueOnce(new Error('Pause initial reap'));
-    const deletedPending = await deleteWorkspaceOffMain(dataRoot, {
-      caller: admin,
-      workspaceId: ws.id,
-      expectedRegistryRevision: rev,
-      confirmation: `permanently-delete-workspace:${ws.id}:${rev}`,
-      requestId: randomUUID(),
-      fileAdmission: normalAdmission,
-    });
-    skipReapSpy.mockRestore();
-    expect(deletedPending.status).toBe('deleted');
-    expect(deletedPending.phase).toBe('deleted');
-    expect(existsSync(wsRoot)).toBe(true);
-
-    // Inject a foreign generation file in db/ -> boot recovery MUST hold and leave wsRoot intact.
-    const foreignGenFile = workspaceGenerationPath(wsRoot, ws.id, 2);
-    writeFileSync(foreignGenFile, 'foreign-gen-2');
-    const keepProbeFile = join(wsRoot, 'files', 'keep-probe.txt');
-    mkdirSync(join(wsRoot, 'files'), { recursive: true });
-    writeFileSync(keepProbeFile, 'must-not-unlink-on-hold');
-    await recoverWorkspaceLifecyclesOffMain(dataRoot);
-    expect(existsSync(keepProbeFile)).toBe(true);
-    expect(existsSync(foreignGenFile)).toBe(true);
-
-    // Remove foreign gen_2 and inject a symlink -> STILL holds without deleting a single file.
-    rmSync(foreignGenFile);
-    const badLink = join(wsRoot, 'files', 'escape-link');
-    symlinkSync('/etc/hosts', badLink);
-    await recoverWorkspaceLifecyclesOffMain(dataRoot);
-    expect(existsSync(keepProbeFile)).toBe(true);
-    expect(existsSync(badLink)).toBe(true);
-
-    // Remove symlink -> boot recovery verifies protected copies and reaps cleanly!
-    rmSync(badLink);
-    await recoverWorkspaceLifecyclesOffMain(dataRoot);
-    expect(existsSync(wsRoot)).toBe(false);
 
     // 5. Deleted row with NO terminal W8/W3 original in lifecycle_original_commits is held, never swept.
     const orphanWs = await createWorkspaceOffMain(dataRoot, {

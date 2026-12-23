@@ -153,8 +153,9 @@ import {
 } from './workspace-backup-files.js';
 import { findWorkspaceDamage, keepWorkspaceAsFound } from './workspace-damage.js';
 import {
-  inspectWorkspaceDeletionPreparationsSync,
-  reapDeletedWorkspaceRootSync,
+  removeDeletedWorkspace,
+  removeUnusedDeletionCopies,
+  sealWorkspaceDeletionClosure,
 } from './workspace-deletion-files.js';
 import {
   inspectAndReverseWorkspaceRestoreSync,
@@ -2580,12 +2581,16 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       return syncWorkspaceConfigNameSync(request);
     }
 
-    case 'inspect-workspace-deletion-preparations': {
-      return inspectWorkspaceDeletionPreparationsSync(request);
+    case 'remove-unused-deletion-copies': {
+      return removeUnusedDeletionCopies(request);
     }
 
-    case 'reap-deleted-workspace-root': {
-      return reapDeletedWorkspaceRootSync(request);
+    case 'seal-workspace-deletion-closure': {
+      return sealWorkspaceDeletionClosure(request);
+    }
+
+    case 'remove-deleted-workspace': {
+      return removeDeletedWorkspace(request);
     }
 
     case 'observe-gateway-supply': {

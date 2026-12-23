@@ -330,6 +330,7 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
   readonly expectedPurposes?: readonly ServerWorkspaceBackupPurpose[] | undefined;
   readonly expectedSourceGeneration?: number | undefined;
   readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
+  readonly expectedManifestDigest?: string | undefined;
   readonly verifySqlite?: ((sqlitePath: string, scope: 'workspace' | 'app') => void) | undefined;
 }): VerifiedServerWorkspaceBackup {
   const { bundleDir, manifest, seal, manifestDigest } = verifyServerWorkspaceBackupSealSync(input);

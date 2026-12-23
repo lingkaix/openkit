@@ -37,7 +37,7 @@ import {
   ensureDirectoriesTrackingCreated,
   fileState,
   measureTree,
-  removeVerifiedVictimTreeSync,
+  removeTree,
   syncInstalledFile,
   syncTreeBottomUpSync,
 } from './stored-trees.js';
@@ -403,7 +403,7 @@ export function retireWorkspaceRestoreSlotSync(input: {
 
   if (!hasTree(slotDir, wsDev)) return;
   if (hasTree(victimDir, wsDev)) {
-    removeVerifiedVictimTreeSync(victimDir, wsDev);
+    removeTree(victimDir);
     syncCanonicalDirectory(slotDir);
   }
 

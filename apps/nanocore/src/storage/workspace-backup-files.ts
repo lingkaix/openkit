@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -32,6 +32,7 @@ import {
   atomicWrite,
   ensureDirectoriesTrackingCreated,
   measureTree,
+  removeTree,
   syncInstalledFile,
   syncTreeBottomUpSync,
 } from './stored-trees.js';
@@ -352,18 +353,6 @@ type BackupContent = Pick<
   'inventory' | 'directories' | 'omissions' | 'asFound'
 > & { readonly knowledgeBaseIds?: readonly string[] | undefined };
 
-/** Removes a private directory whose copy failed. */
-function removeStage(stageDir: string): void {
-  // A person can make a directory read-only, and the copy keeps its mode.
-  const open = (directory: string) => {
-    chmodSync(directory, 0o700);
-    for (const entry of readdirSync(directory, { withFileTypes: true }))
-      if (entry.isDirectory()) open(join(directory, entry.name));
-  };
-  open(stageDir);
-  rmSync(stageDir, { recursive: true, force: true });
-}
-
 /**
  * Publishes a copy as a whole or not at all. `write` fills a private directory, and `verify` reads
  * it with its manifest and seal, before it gets its place.
@@ -441,7 +430,7 @@ export async function publishWorkspaceBackup<T extends { readonly manifestDigest
     return verified;
   } catch (error) {
     try {
-      removeStage(stageDir);
+      removeTree(stageDir);
       syncCanonicalDirectory(stagingParent);
     } catch {
       // The first error says what happened. Core removes the rest when it starts.

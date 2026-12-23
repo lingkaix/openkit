@@ -30,7 +30,7 @@ import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/c
 import { openCoreDb } from './storage/db.js';
 import {
   fileWorkerCaptureWorkspaceBackup,
-  fileWorkerReapDeletedWorkspaceRoot,
+  fileWorkerRemoveDeletedWorkspace,
 } from './storage/file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath } from './storage/fs-layout.js';
 import { applyScopedMigrations } from './storage/migrate.js';
@@ -58,7 +58,7 @@ vi.mock('./storage/file-worker-client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./storage/file-worker-client.js')>();
   return {
     ...actual,
-    fileWorkerReapDeletedWorkspaceRoot: vi.fn(actual.fileWorkerReapDeletedWorkspaceRoot),
+    fileWorkerRemoveDeletedWorkspace: vi.fn(actual.fileWorkerRemoveDeletedWorkspace),
   };
 });
 
@@ -389,7 +389,7 @@ async function stageDeletion() {
   return deletionRequest;
 }
 
-it('boot never adopts a sealed preparation interrupted before W8', async () => {
+it('boot finishes a deletion that was interrupted before W8, with copies of its own', async () => {
   const requestId = await stageDeletion();
   const client = getCoreStorageClient(dataRoot);
   const write = client.write.bind(client);
@@ -415,12 +415,15 @@ it('boot never adopts a sealed preparation interrupted before W8', async () => {
   expect(sealed.map((files) => files.length)).toEqual([1, 1]);
   await shutdownAllCoreStorageClients();
   await recoverWorkspaceLifecyclesOffMain(dataRoot);
-  expect(await lifecycleState()).toBe('archived');
-  expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(true);
-  expect([readdirSync(backups), readdirSync(closures)]).toEqual(sealed);
+  expect(await lifecycleState()).toBe('deleted');
+  expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(false);
+  // The copies of the interrupted attempt are gone, and nobody keeps them for a person to find.
+  const used = [readdirSync(backups), readdirSync(closures)];
+  expect(used.map((files) => files.length)).toEqual([1, 1]);
+  expect(used).not.toEqual(sealed);
   expect(
     await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
-  ).toMatchObject({ state: 'archived', deletionPending: true });
+  ).toEqual({ workspaceId, state: 'deleted' });
 });
 
 it('boot verifies a lost W8 answer and retires without another capture', async () => {
@@ -470,13 +473,13 @@ it('a busy retired tree cannot break boot for healthy Workspaces', async () => {
   );
   let busy = 0;
   const remove = vi
-    .mocked(fileWorkerReapDeletedWorkspaceRoot)
+    .mocked(fileWorkerRemoveDeletedWorkspace)
     .mockImplementation(async (input, signal) => {
       if (input.workspaceId === workspaceId) {
         busy++;
         throw Object.assign(new Error('Busy.'), { code: 'EBUSY' });
       }
-      return actual.fileWorkerReapDeletedWorkspaceRoot(input, signal);
+      return actual.fileWorkerRemoveDeletedWorkspace(input, signal);
     });
   try {
     await recoverWorkspaceLifecyclesOffMain(dataRoot);

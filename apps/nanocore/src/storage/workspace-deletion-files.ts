@@ -1,246 +1,225 @@
-import { lstatSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { compareCodeUnits, WorkspaceIdSchema } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, readdirSync, renameSync } from 'node:fs';
+import { dirname, join, relative, sep } from 'node:path';
+import { syncCanonicalDirectory } from '@openkit/storage';
 import {
-  assertCanonicalDirectory,
-  readCanonicalTextFile,
-  syncCanonicalDirectory,
-} from '@openkit/storage';
-import {
-  existingWorkspaceDeletionClosureRoot,
-  WorkspaceDeletionClosureSchema,
+  createWorkspaceDeletionClosure,
+  readWorkspaceDeletionClosure,
+  verifyWorkspaceDeletionClosure,
+  workspaceDeletionClosureRoot,
 } from '../workspace-deletion-evidence.js';
+import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
-  FileWorkerReapDeletedWorkspaceRootResult,
-  FileWorkerWorkspaceDeletionPreparationsResult,
+  FileWorkerDeletedWorkspace,
+  FileWorkerSealClosureInput,
 } from './file-worker-protocol.js';
-import { readDataRootLayoutMarker, resolveDataRootPath, workspaceLiveDir } from './fs-layout.js';
-import { auditVerifiedVictimTreeSync, removeVerifiedVictimTreeSync } from './stored-trees.js';
-import { verifyServerWorkspaceBackupSealSync } from './workspace-backup-bundle.js';
+import {
+  readDataRootLayoutMarker,
+  workspaceGenerationPath,
+  workspaceLiveDir,
+} from './fs-layout.js';
+import { isProvenSqliteSidecarPath, withReadOnlySqliteInWorker } from './migrate.js';
+import { ensureDirectoriesTrackingCreated, measureTree, removeTree } from './stored-trees.js';
+import {
+  isLiveLightAppBackupDbPath,
+  KEPT_AS_FOUND_FILE,
+  type ServerWorkspaceBackupManifest,
+  verifyServerWorkspaceBackupSealSync,
+  workspaceBackupDir,
+} from './workspace-backup-bundle.js';
+import { LEFT_OUT_OF_COPIES, verifyReadableBackup } from './workspace-backup-files.js';
+import { ownersOf } from './workspace-copy.js';
 
-/**
- * Inspects published `final` backups and retention closures off-Main to detect any sealed
- * deletion preparation left without W8 for a given `(workspaceId, requestId)` (gaps Part 5).
- */
-export function inspectWorkspaceDeletionPreparationsSync(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly requestId: string;
-  readonly command: 'workspace.delete' | 'workspace.archive';
-}): FileWorkerWorkspaceDeletionPreparationsResult {
-  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
-  const matchingBackupIds: string[] = [];
-  const matchingClosureIds: string[] = [];
-
-  const wsBackupsDir = resolveDataRootPath(
-    input.dataRoot,
-    'server',
-    'backups',
-    'workspaces',
-    workspaceId
+/** Seals the records that outlive a Workspace, from its closed database and what Core knows. */
+export function sealWorkspaceDeletionClosure({
+  sourceGeneration,
+  ...input
+}: FileWorkerSealClosureInput): { readonly manifestDigest: string } {
+  const root = workspaceLiveDir(input.dataRoot, input.workspaceId);
+  return withReadOnlySqliteInWorker(
+    workspaceGenerationPath(root, input.workspaceId, sourceGeneration),
+    (workspaceSqlite) => {
+      const { manifestDigest } = createWorkspaceDeletionClosure({ ...input, workspaceSqlite });
+      return { manifestDigest };
+    }
   );
-  const backupsStat = lstatSync(wsBackupsDir, { throwIfNoEntry: false });
-  if (backupsStat) {
-    if (!backupsStat.isDirectory() || backupsStat.isSymbolicLink()) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Workspace backups parent is not a canonical directory.'
-      );
-    }
-    assertCanonicalDirectory(wsBackupsDir);
-    for (const entry of readdirSync(wsBackupsDir, { withFileTypes: true }).sort((a, b) =>
-      compareCodeUnits(a.name, b.name)
-    )) {
-      if (
-        !entry.isDirectory() ||
-        entry.isSymbolicLink() ||
-        entry.name.startsWith('.') ||
-        entry.name.startsWith('workspace-capture-')
-      ) {
-        continue;
-      }
-      const manifestPath = join(wsBackupsDir, entry.name, 'manifest.json');
-      const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false });
-      if (!manifestStat || !manifestStat.isFile() || manifestStat.isSymbolicLink()) continue;
-      try {
-        const parsed = JSON.parse(readCanonicalTextFile(manifestPath)) as {
-          readonly purpose?: unknown;
-          readonly request?: { readonly command?: unknown; readonly requestId?: unknown } | null;
-        };
-        if (
-          parsed.purpose === 'final' &&
-          parsed.request &&
-          parsed.request.command === input.command &&
-          parsed.request.requestId === input.requestId
-        ) {
-          matchingBackupIds.push(entry.name);
-        }
-      } catch {
-        // Unreadable manifest in published backups dir fails closed for deletion preparation inspection.
-        throw new WorkerTaskError(
-          'recovery_required',
-          `Published Workspace backup manifest is unreadable: ${entry.name}`
-        );
-      }
-    }
-  }
+}
 
-  const wsClosuresDir = resolveDataRootPath(
-    input.dataRoot,
-    'server',
-    'exports',
-    'workspace-closures',
-    workspaceId
-  );
-  const closuresStat = lstatSync(wsClosuresDir, { throwIfNoEntry: false });
-  if (closuresStat) {
-    if (!closuresStat.isDirectory() || closuresStat.isSymbolicLink()) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Workspace closures parent is not a canonical directory.'
-      );
-    }
-    assertCanonicalDirectory(wsClosuresDir);
-    for (const entry of readdirSync(wsClosuresDir, { withFileTypes: true }).sort((a, b) =>
-      compareCodeUnits(a.name, b.name)
-    )) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) {
-        continue;
-      }
-      const manifestPath = join(wsClosuresDir, entry.name, 'workspace-closure.json');
-      const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false });
-      if (!manifestStat || !manifestStat.isFile() || manifestStat.isSymbolicLink()) continue;
-      try {
-        const parsed = JSON.parse(readCanonicalTextFile(manifestPath)) as {
-          readonly deletionRequestId?: unknown;
-        };
-        if (parsed.deletionRequestId === input.requestId) {
-          matchingClosureIds.push(entry.name);
-        }
-      } catch {
-        throw new WorkerTaskError(
-          'recovery_required',
-          `Published Workspace deletion closure manifest is unreadable: ${entry.name}`
-        );
-      }
-    }
-  }
+/** Where the bundles of one kind and one Workspace are published. */
+interface BundleShelf {
+  readonly base: string;
+  readonly below: readonly string[];
+}
 
-  return {
-    hasMatchingBackup: matchingBackupIds.length > 0,
-    hasMatchingClosure: matchingClosureIds.length > 0,
-    matchingBackupIds,
-    matchingClosureIds,
-  };
+const backupsOf = (dataRoot: string, workspaceId: string): BundleShelf => ({
+  base: join(dataRoot, 'server', 'backups'),
+  below: ['workspaces', workspaceId],
+});
+
+const closuresOf = (dataRoot: string, workspaceId: string): BundleShelf => ({
+  base: join(dataRoot, 'server', 'exports', 'workspace-closures'),
+  below: [workspaceId],
+});
+
+/** The published bundles of a shelf. Core keeps what it still works on under a dot. */
+function bundlesOn({ base, below }: BundleShelf): string[] {
+  const shelf = join(base, ...below);
+  if (!lstatSync(shelf, { throwIfNoEntry: false })) return [];
+  return readdirSync(shelf).filter((name) => !name.startsWith('.'));
 }
 
 /**
- * Victim-only off-Main reaper for committed W8 and W3 Workspace deletions (gaps Part 5, design §Delete and reap #5).
- * Never sweeps by prefix or infers erasure from a failed existence check: verifies parent, mount,
- * protected W8 backup + closure, and exact retired generation BEFORE unlinking a single byte.
+ * Removes a published bundle. The first step takes it away from everybody who looks for one. After
+ * a crash, only a private directory is left, which Core removes when it starts.
  */
-export function reapDeletedWorkspaceRootSync(
-  input:
-    | {
-        readonly dataRoot: string;
-        readonly workspaceId: string;
-        readonly edge: 'W8';
-        readonly retiredGeneration: number;
-        readonly finalBackupId: string;
-        readonly finalManifestDigest: string;
-        readonly closureId: string;
-        readonly closureDigest: string;
-      }
-    | {
-        readonly dataRoot: string;
-        readonly workspaceId: string;
-        readonly edge: 'W3';
-      }
-): FileWorkerReapDeletedWorkspaceRootResult {
-  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
-  const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
-  assertCanonicalDirectory(workspacesDir);
-  const wsDev = lstatSync(workspacesDir).dev;
+function removeBundle({ base, below }: BundleShelf, name: string): void {
+  ensureDirectoriesTrackingCreated(base, ['.staging', ...below]);
+  const staging = join(base, '.staging', ...below);
+  const removed = join(staging, `removed-${randomUUID()}`);
+  renameSync(join(base, ...below, name), removed);
+  syncCanonicalDirectory(staging);
+  syncCanonicalDirectory(join(base, ...below));
+  removeTree(removed);
+}
 
-  const liveDir = workspaceLiveDir(input.dataRoot, workspaceId);
-  const rootStat = lstatSync(liveDir, { throwIfNoEntry: false });
-  if (!rootStat) {
-    return { outcome: 'cleaned', removed: false };
-  }
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootStat.dev !== wsDev) {
-    throw new WorkerTaskError('recovery_required', `Deleted Workspace root is unsafe: ${liveDir}`);
-  }
-  assertCanonicalDirectory(liveDir);
-
-  if (input.edge === 'W8') {
-    const marker = readDataRootLayoutMarker(input.dataRoot);
+/** Finds the bundles that a check accepts. One that nobody can read is not Core's to remove. */
+function bundlesThat(shelf: BundleShelf, accept: (name: string) => boolean): string[] {
+  return bundlesOn(shelf).filter((name) => {
     try {
+      return accept(name);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Removes the last copies and closures of an earlier attempt to delete a Workspace. The deletion
+ * raises the revision, so a copy of the revision that the Workspace still has was never used.
+ */
+export function removeUnusedDeletionCopies(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly registryRevision: number;
+}): void {
+  const { dataRoot, workspaceId, registryRevision } = input;
+  const { deploymentId } = readDataRootLayoutMarker(dataRoot);
+  const backups = backupsOf(dataRoot, workspaceId);
+  const copies = bundlesThat(
+    backups,
+    (backupId) =>
       verifyServerWorkspaceBackupSealSync({
-        bundleDir: resolveDataRootPath(
-          input.dataRoot,
-          'server',
-          'backups',
-          'workspaces',
-          workspaceId,
-          input.finalBackupId
-        ),
+        bundleDir: workspaceBackupDir(dataRoot, workspaceId, backupId),
         expectedWorkspaceId: workspaceId,
-        expectedBackupId: input.finalBackupId,
-        expectedDeploymentId: marker.deploymentId,
+        expectedBackupId: backupId,
+        expectedDeploymentId: deploymentId,
         expectedPurposes: ['final'],
-        expectedSourceGeneration: input.retiredGeneration,
-        expectedManifestDigest: input.finalManifestDigest,
-      });
-    } catch (error) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        `Protected W8 final backup could not be verified before reaping: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-    let closureRoot: string;
-    try {
-      closureRoot = existingWorkspaceDeletionClosureRoot(
-        input.dataRoot,
-        workspaceId,
-        input.closureId
-      );
-    } catch (error) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        `Protected W8 deletion closure root is unavailable: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-    const closureManifestPath = join(closureRoot, 'workspace-closure.json');
-    const closureStat = lstatSync(closureManifestPath, { throwIfNoEntry: false });
-    if (!closureStat || !closureStat.isFile() || closureStat.isSymbolicLink()) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        `Protected W8 deletion closure manifest is missing: ${input.closureId}`
-      );
-    }
-    const closureManifestText = readCanonicalTextFile(closureManifestPath);
-    const closureManifest = WorkspaceDeletionClosureSchema.parse(JSON.parse(closureManifestText));
-    const actualClosureDigest = `sha256:${sha256Hex(closureManifestText)}`;
-    if (
-      closureManifest.sourceDeploymentId !== marker.deploymentId ||
-      closureManifest.sourceWorkspaceId !== workspaceId ||
-      closureManifest.closureId !== input.closureId ||
-      closureManifest.recoveryBackupId !== input.finalBackupId ||
-      closureManifest.recoveryBackupManifestDigest !== input.finalManifestDigest ||
-      actualClosureDigest !== input.closureDigest
-    ) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        `Protected W8 deletion closure disagrees with committed W8 original: ${input.closureId}`
-      );
-    }
-  }
+      }).manifest.capturedRevision === registryRevision
+  );
+  for (const backupId of copies) removeBundle(backups, backupId);
 
-  const expectedGen = input.edge === 'W8' ? input.retiredGeneration : 1;
-  auditVerifiedVictimTreeSync(liveDir, wsDev, workspaceId, expectedGen);
-  removeVerifiedVictimTreeSync(liveDir, wsDev);
-  syncCanonicalDirectory(workspacesDir);
-  return { outcome: 'cleaned', removed: true };
+  const closures = closuresOf(dataRoot, workspaceId);
+  const unused = bundlesThat(
+    closures,
+    (closureId) =>
+      readWorkspaceDeletionClosure(workspaceDeletionClosureRoot(dataRoot, workspaceId, closureId), {
+        sourceDeploymentId: deploymentId,
+        sourceWorkspaceId: workspaceId,
+        closureId,
+      }).sourceRegistryRevision === registryRevision
+  );
+  for (const closureId of unused) removeBundle(closures, closureId);
+}
+
+/** Proves that the last copy and the closure of a deleted Workspace are whole and can be read. */
+async function verifyWhatRemains(
+  victim: Extract<FileWorkerDeletedWorkspace, { edge: 'W8' }>
+): Promise<ServerWorkspaceBackupManifest> {
+  const { dataRoot, workspaceId, finalBackupId, finalManifestDigest, closureId } = victim;
+  const { deploymentId } = readDataRootLayoutMarker(dataRoot);
+  const { manifest } = await verifyReadableBackup({
+    bundleDir: workspaceBackupDir(dataRoot, workspaceId, finalBackupId),
+    expectedWorkspaceId: workspaceId,
+    expectedBackupId: finalBackupId,
+    expectedDeploymentId: deploymentId,
+    expectedPurposes: ['final'],
+    expectedSourceGeneration: victim.retiredGeneration,
+    expectedManifestDigest: finalManifestDigest,
+  });
+  verifyWorkspaceDeletionClosure(workspaceDeletionClosureRoot(dataRoot, workspaceId, closureId), {
+    sourceDeploymentId: deploymentId,
+    sourceWorkspaceId: workspaceId,
+    closureId,
+    recoveryBackupId: finalBackupId,
+    recoveryBackupManifestDigest: finalManifestDigest,
+    manifestDigest: victim.closureDigest,
+  });
+  return manifest;
+}
+
+/**
+ * Names the files at the place of a deleted Workspace that nothing proves to be a part of it.
+ * Somebody can put other files there after the deletion, and Core must not remove those.
+ */
+function foreignFiles(
+  root: string,
+  database: string,
+  lastCopy: ServerWorkspaceBackupManifest | null
+): string[] {
+  const isLeftOut = (path: string) => LEFT_OUT_OF_COPIES.has(path.split('/')[0]!);
+  const links: string[] = [];
+  const { files } = measureTree(root, {
+    unchanged: (path) => (isLeftOut(path) ? 'left out' : undefined),
+    other: (path) => links.push(path),
+  });
+  const paths = [...links, ...files.map(({ path }) => path)];
+  // The database goes last, so files without it are not the rest of an interrupted removal.
+  if (!files.some(({ path }) => path === database)) return paths;
+
+  const copied = new Map(lastCopy?.inventory.map(({ path, sha256 }) => [path, sha256]));
+  const databases = new Set([database, ...[...copied.keys()].filter(isLiveLightAppBackupDbPath)]);
+  const isOfWorkspace = ({ path, sha256 }: (typeof files)[number]) =>
+    databases.has(path) ||
+    isProvenSqliteSidecarPath(path, databases) ||
+    // A Workspace whose creation failed has no copy. It holds only what Core wrote.
+    (lastCopy ? copied.get(path) === sha256 : ownersOf(WORKSPACE_RECORDS, path).length === 1);
+  const known = new Set(files.filter(isOfWorkspace).map(({ path }) => path));
+  return paths.filter((path) => !isLeftOut(path) && !known.has(path));
+}
+
+/**
+ * Removes what is left of a deleted Workspace: the states that were kept as they were found, and
+ * the files at its place. Core repeats this when it starts, so each step can follow a crash.
+ */
+export async function removeDeletedWorkspace(
+  victim: FileWorkerDeletedWorkspace
+): Promise<{ readonly removed: boolean }> {
+  const { dataRoot, workspaceId } = victim;
+  const root = workspaceLiveDir(dataRoot, workspaceId);
+  const place = lstatSync(root, { throwIfNoEntry: false });
+  const backups = backupsOf(dataRoot, workspaceId);
+  const keptAsFound = bundlesOn(backups).filter((backupId) =>
+    lstatSync(join(workspaceBackupDir(dataRoot, workspaceId, backupId), KEPT_AS_FOUND_FILE), {
+      throwIfNoEntry: false,
+    })
+  );
+  if (!place && keptAsFound.length === 0) return { removed: false };
+
+  const lastCopy = victim.edge === 'W8' ? await verifyWhatRemains(victim) : null;
+  for (const backupId of keptAsFound) removeBundle(backups, backupId);
+  if (!place) return { removed: true };
+
+  const generation = victim.edge === 'W8' ? victim.retiredGeneration : 1;
+  const databasePath = workspaceGenerationPath(root, workspaceId, generation);
+  const database = relative(root, databasePath).replaceAll(sep, '/');
+  const foreign = place.isDirectory() ? foreignFiles(root, database, lastCopy) : ['.'];
+  if (foreign.length > 0)
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Core keeps the place of the deleted Workspace ${workspaceId}, because ${foreign.length} files there are not proved to be a part of it, for example "${foreign[0]}".`
+    );
+  removeTree(root, databasePath);
+  syncCanonicalDirectory(dirname(root));
+  return { removed: true };
 }

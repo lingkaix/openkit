@@ -1,0 +1,192 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
+import { openCoreDb } from './storage/db.js';
+import { fileWorkerRemoveDeletedWorkspace } from './storage/file-worker-client.js';
+import type { FileWorkerDeletedWorkspace } from './storage/file-worker-protocol.js';
+import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './storage/fs-layout.js';
+import { applyScopedMigrations } from './storage/migrate.js';
+import { readCoreWorkspaceRegistryOffMain } from './storage-operations/workspace.js';
+import {
+  archiveWorkspaceOffMain,
+  deleteWorkspaceOffMain,
+  recoverWorkspaceLifecyclesOffMain,
+} from './workspace-lifecycle-service.js';
+import { createWorkspaceOffMain } from './workspace-provisioning.js';
+
+vi.mock('./storage/file-worker-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./storage/file-worker-client.js')>();
+  return {
+    ...actual,
+    fileWorkerRemoveDeletedWorkspace: vi.fn(actual.fileWorkerRemoveDeletedWorkspace),
+  };
+});
+
+const caller = {
+  kind: 'user' as const,
+  userId: 'usr_00000000-0000-7000-8000-000000000001',
+  isDeploymentAdministrator: true,
+};
+let dataRoot: string;
+let place: string;
+let database: string;
+let victim: Extract<FileWorkerDeletedWorkspace, { edge: 'W8' }>;
+
+/** A Workspace that Core deleted, with everything still at its place. */
+beforeEach(async () => {
+  dataRoot = mkdtempSync(join(tmpdir(), 'openkit-deleted-'));
+  ensureLayout(dataRoot);
+  const core = openCoreDb(dataRoot);
+  try {
+    applyScopedMigrations({ scope: 'core', sqlite: core.sqlite, dataRoot });
+    core.sqlite
+      .prepare(
+        `INSERT INTO users (id,display_name,email,email_verified,kind,status,created_at,updated_at) VALUES (?, 'Owner','owner@example.invalid',1,'human','active',1734825600000,1734825600000)`
+      )
+      .run(caller.userId);
+  } finally {
+    core.sqlite.close();
+  }
+  const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
+    name: 'Deleted',
+    requestId: randomUUID(),
+    caller,
+  });
+  place = workspaceLiveDir(dataRoot, workspaceId);
+  database = workspaceGenerationPath(place, workspaceId, 1);
+  mkdirSync(join(place, 'files', 'notes'), { recursive: true });
+  writeFileSync(join(place, 'files', 'plan.txt'), 'Plan');
+  writeFileSync(join(place, 'files', 'notes', 'today.txt'), 'Notes');
+  await archiveWorkspaceOffMain(dataRoot, { requestId: randomUUID(), caller, workspaceId });
+  const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+    kind: 'registry',
+    workspaceId,
+  });
+  const revision = registry.kind === 'registry' ? registry.record!.registryRevision : 0;
+  const cleanup = vi
+    .mocked(fileWorkerRemoveDeletedWorkspace)
+    .mockRejectedValueOnce(new Error('Interrupted.'));
+  const deleted = await deleteWorkspaceOffMain(dataRoot, {
+    caller,
+    workspaceId,
+    expectedRegistryRevision: revision,
+    confirmation: `permanently-delete-workspace:${workspaceId}:${revision}`,
+    requestId: randomUUID(),
+  });
+  expect(deleted.phase).toBe('deleted');
+  victim = cleanup.mock.lastCall![0] as typeof victim;
+  expect(existsSync(database)).toBe(true);
+});
+afterEach(async () => {
+  await shutdownAllCoreStorageClients();
+  rmSync(dataRoot, { recursive: true, force: true });
+});
+
+const cleanUp = () => fileWorkerRemoveDeletedWorkspace(victim);
+
+it.each<readonly [string, () => string]>([
+  [
+    'a file that the last copy does not have',
+    () => {
+      const path = join(place, 'files', 'later.txt');
+      writeFileSync(path, 'Put here later');
+      return path;
+    },
+  ],
+  [
+    'a file that holds other bytes than the last copy',
+    () => {
+      const path = join(place, 'files', 'plan.txt');
+      writeFileSync(path, 'Changed later');
+      return path;
+    },
+  ],
+  [
+    'a link',
+    () => {
+      const path = join(place, 'files', 'link');
+      symlinkSync('/etc/hosts', path);
+      return path;
+    },
+  ],
+  [
+    'another database',
+    () => {
+      const path = workspaceGenerationPath(place, victim.workspaceId, 2);
+      writeFileSync(path, 'Another generation');
+      return path;
+    },
+  ],
+])('removes nothing while the place holds %s', async (_what, put) => {
+  // A-STO-101
+  const path = put();
+  await expect(cleanUp()).rejects.toMatchObject({ code: 'recovery_required' });
+  expect(existsSync(database)).toBe(true);
+  expect(existsSync(join(place, 'files', 'notes', 'today.txt'))).toBe(true);
+
+  rmSync(path);
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  expect(existsSync(place)).toBe(false);
+});
+
+it('removes nothing without the database, which goes last', async () => {
+  // A-STO-101
+  rmSync(database);
+  await expect(cleanUp()).rejects.toMatchObject({ code: 'recovery_required' });
+  expect(readFileSync(join(place, 'files', 'plan.txt'), 'utf8')).toBe('Plan');
+});
+
+it.each<readonly [string, () => string]>([
+  [
+    'last copy',
+    () =>
+      join(
+        ...[dataRoot, 'server', 'backups', 'workspaces', victim.workspaceId],
+        ...[victim.finalBackupId, 'files', 'plan.txt']
+      ),
+  ],
+  [
+    'closure',
+    () =>
+      join(
+        ...[dataRoot, 'server', 'exports', 'workspace-closures', victim.workspaceId],
+        ...[victim.closureId, 'records', 'evidence-manifests.jsonl']
+      ),
+  ],
+])('removes nothing while the %s misses a file', async (_what, locate) => {
+  // A-STO-120
+  const path = locate();
+  renameSync(path, `${dataRoot}/aside`);
+  await expect(cleanUp()).rejects.toThrow();
+  expect(readFileSync(join(place, 'files', 'plan.txt'), 'utf8')).toBe('Plan');
+  expect(existsSync(database)).toBe(true);
+
+  renameSync(`${dataRoot}/aside`, path);
+  expect(await cleanUp()).toEqual({ removed: true });
+  expect(existsSync(place)).toBe(false);
+});
+
+it('finishes a removal that a crash interrupted', async () => {
+  rmSync(join(place, 'files'), { recursive: true });
+  expect(await cleanUp()).toEqual({ removed: true });
+  expect(existsSync(place)).toBe(false);
+
+  // Only the empty directories were left.
+  mkdirSync(join(place, 'db'), { recursive: true });
+  expect(await cleanUp()).toEqual({ removed: true });
+  expect(existsSync(place)).toBe(false);
+  expect(await cleanUp()).toEqual({ removed: false });
+});

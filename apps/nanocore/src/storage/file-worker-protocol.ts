@@ -16,6 +16,7 @@ import type {
   WorkspaceExportSnapshotOutput,
   WorkspaceExportWorkerAdmission,
 } from '../storage-operations/workspace.js';
+import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
 import type {
   KnowledgePackageFile,
   KnowledgePackageLimits,
@@ -435,31 +436,19 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly kind: 'inspect-workspace-deletion-preparations';
+      readonly kind: 'remove-unused-deletion-copies';
       readonly dataRoot: string;
       readonly workspaceId: string;
-      readonly requestId: string;
-      readonly command: 'workspace.delete' | 'workspace.archive';
+      readonly registryRevision: number;
     }
-  | {
+  | ({
       readonly id: number;
-      readonly kind: 'reap-deleted-workspace-root';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly edge: 'W8';
-      readonly retiredGeneration: number;
-      readonly finalBackupId: string;
-      readonly finalManifestDigest: string;
-      readonly closureId: string;
-      readonly closureDigest: string;
-    }
-  | {
+      readonly kind: 'seal-workspace-deletion-closure';
+    } & FileWorkerSealClosureInput)
+  | ({
       readonly id: number;
-      readonly kind: 'reap-deleted-workspace-root';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly edge: 'W3';
-    }
+      readonly kind: 'remove-deleted-workspace';
+    } & FileWorkerDeletedWorkspace)
   | {
       readonly id: number;
       readonly kind: 'observe-gateway-supply';
@@ -612,19 +601,35 @@ export type FileWorkerSyncWorkspaceConfigNameResult =
   | { readonly synced: true; readonly changed: boolean }
   | { readonly synced: false; readonly reason: 'base-changed' };
 
-/** Result of off-Main inspection for prior sealed final deletion preparations left without W8. */
-export interface FileWorkerWorkspaceDeletionPreparationsResult {
-  readonly hasMatchingBackup: boolean;
-  readonly hasMatchingClosure: boolean;
-  readonly matchingBackupIds: readonly string[];
-  readonly matchingClosureIds: readonly string[];
+/** What the closure of a Workspace takes from Core, and what identifies it. */
+export interface FileWorkerSealClosureInput {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly requestId: string;
+  readonly originalOwnerUserId: string;
+  readonly sourceRegistryRevision: number;
+  readonly sourceGeneration: number;
+  readonly closureId: string;
+  readonly cutoffTimestamp: string;
+  readonly recoveryBackupId: string;
+  readonly recoveryBackupManifestDigest: string;
+  readonly core: WorkspaceClosureCoreRecords;
 }
 
-/** Result of off-Main verified victim-only reaping of a committed W8 or W3 Workspace root. */
-export interface FileWorkerReapDeletedWorkspaceRootResult {
-  readonly outcome: 'cleaned';
-  readonly removed: boolean;
-}
+/** A Workspace that Core deleted, and what has to be whole before Core removes the rest of it. */
+export type FileWorkerDeletedWorkspace =
+  | {
+      readonly edge: 'W8';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly retiredGeneration: number;
+      readonly finalBackupId: string;
+      readonly finalManifestDigest: string;
+      readonly closureId: string;
+      readonly closureDigest: string;
+    }
+  /** Its creation failed, so it never had content or a copy. */
+  | { readonly edge: 'W3'; readonly dataRoot: string; readonly workspaceId: string };
 
 export type {
   FileWorkerGatewaySupplyObservation,

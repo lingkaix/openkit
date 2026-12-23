@@ -1,5 +1,6 @@
 import {
   type BigIntStats,
+  chmodSync,
   closeSync,
   constants,
   fstatSync,
@@ -11,7 +12,7 @@ import {
   rmdirSync,
   unlinkSync,
 } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
@@ -21,17 +22,6 @@ import {
   writeCanonicalFileAtomic,
 } from '@openkit/storage';
 import { WorkerTaskError } from './file-worker-error.js';
-import { workspaceGenerationPath } from './fs-layout.js';
-
-export const SQLITE_DIRTY_SIDECAR_SUFFIXES = [
-  '-wal',
-  '-shm',
-  '-journal',
-  '.creating',
-  '.creating-wal',
-  '.creating-shm',
-  '.creating-journal',
-] as const;
 
 export function ensureDirectoriesTrackingCreated(
   baseExisting: string,
@@ -150,140 +140,29 @@ export function measureTree(
   };
 }
 
-/** Read-only safety audit of a victim directory BEFORE any entry is unlinked (no partial damage on hold). */
-export function auditVerifiedVictimTreeSync(
-  victimDir: string,
-  expectedParentDev: number,
-  workspaceId: string,
-  expectedGeneration: number
-): void {
-  const rootStat = lstatSync(victimDir, { throwIfNoEntry: false });
-  if (!rootStat) return;
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootStat.dev !== expectedParentDev) {
-    throw new WorkerTaskError('recovery_required', `Victim directory is unsafe: ${victimDir}`);
-  }
-  assertCanonicalDirectory(victimDir);
-
-  const victimDbDir = join(victimDir, 'db');
-  const victimDbDirStat = lstatSync(victimDbDir, { throwIfNoEntry: false });
-  if (victimDbDirStat) {
-    if (
-      !victimDbDirStat.isDirectory() ||
-      victimDbDirStat.isSymbolicLink() ||
-      victimDbDirStat.dev !== expectedParentDev
-    ) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        `Victim db directory is unsafe: ${victimDbDir}`
-      );
-    }
-    const expectedBase = relative(
-      victimDbDir,
-      workspaceGenerationPath(victimDir, workspaceId, expectedGeneration)
-    );
-    for (const entry of readdirSync(victimDbDir, { withFileTypes: true })) {
-      const child = join(victimDbDir, entry.name);
-      const meta = lstatSync(child);
-      if (meta.dev !== expectedParentDev || meta.isSymbolicLink() || !meta.isFile()) {
-        throw new WorkerTaskError(
-          'recovery_required',
-          `Victim db directory contains unsafe entry: ${entry.name}`
-        );
-      }
-      const matchesExpected =
-        entry.name === expectedBase ||
-        SQLITE_DIRTY_SIDECAR_SUFFIXES.some((suffix) => entry.name === `${expectedBase}${suffix}`);
-      if (!matchesExpected) {
-        throw new WorkerTaskError(
-          'recovery_required',
-          `Victim db directory contains unexpected generation file: ${entry.name}`
-        );
-      }
-    }
-  }
-
-  const auditDir = (dir: string): void => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
-      compareCodeUnits(a.name, b.name)
-    );
-    for (const entry of entries) {
-      const child = join(dir, entry.name);
-      const meta = lstatSync(child);
-      if (meta.dev !== expectedParentDev) {
-        throw new WorkerTaskError('recovery_required', `Victim tree mount crossing at ${child}`);
-      }
-      if (meta.isSymbolicLink()) {
-        throw new WorkerTaskError('recovery_required', `Victim tree symlink at ${child}`);
-      }
-      if (meta.isDirectory()) {
-        auditDir(child);
-      } else if (!meta.isFile()) {
-        throw new WorkerTaskError('recovery_required', `Victim tree special file at ${child}`);
-      }
-    }
+/**
+ * Removes a whole tree and follows no link. A file named as `last` stays until everything else is
+ * gone, so a tree that still has it tells that somebody has to finish the removal.
+ */
+export function removeTree(root: string, last?: string): void {
+  const { dev } = lstatSync(root);
+  const remove = (path: string, except?: string) => {
+    if (path === except) return;
+    const stat = lstatSync(path);
+    if (stat.dev !== dev)
+      throw new WorkerTaskError('recovery_required', `Another filesystem is mounted at ${path}.`);
+    if (!stat.isDirectory()) return unlinkSync(path);
+    // A person can make a directory read-only.
+    if ((stat.mode & 0o700) !== 0o700) chmodSync(path, stat.mode | 0o700);
+    for (const name of readdirSync(path)) remove(join(path, name), except);
+    if (!except?.startsWith(`${path}${sep}`)) rmdirSync(path);
   };
-  auditDir(victimDir);
-}
-
-/** Safe bottom-up victim removal (never follows symlinks, never crosses mounts, removes `db/` sidecars, DB, and root last). */
-export function removeVerifiedVictimTreeSync(victimDir: string, expectedParentDev: number): void {
-  const rootStat = lstatSync(victimDir, { throwIfNoEntry: false });
-  if (!rootStat) return;
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || rootStat.dev !== expectedParentDev) {
-    throw new WorkerTaskError('recovery_required', `Victim directory is unsafe: ${victimDir}`);
+  if (last) {
+    remove(root, last);
+    for (let path = dirname(last); path.startsWith(root); path = dirname(path))
+      syncCanonicalDirectory(path);
   }
-  assertCanonicalDirectory(victimDir);
-
-  const removeDirContents = (dir: string, isRoot: boolean, isDbDir: boolean): void => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
-      compareCodeUnits(a.name, b.name)
-    );
-    const deferred: typeof entries = [];
-    for (const entry of entries) {
-      if (isRoot && entry.name === 'db') {
-        deferred.push(entry);
-        continue;
-      }
-      if (isDbDir && !SQLITE_DIRTY_SIDECAR_SUFFIXES.some((suffix) => entry.name.endsWith(suffix))) {
-        deferred.push(entry);
-        continue;
-      }
-      const child = join(dir, entry.name);
-      const meta = lstatSync(child);
-      if (meta.dev !== expectedParentDev) {
-        throw new WorkerTaskError('recovery_required', `Victim tree mount crossing at ${child}`);
-      }
-      if (meta.isSymbolicLink()) {
-        throw new WorkerTaskError('recovery_required', `Victim tree symlink at ${child}`);
-      }
-      if (meta.isDirectory()) {
-        removeDirContents(child, false, false);
-        rmdirSync(child);
-      } else if (meta.isFile()) {
-        unlinkSync(child);
-      } else {
-        throw new WorkerTaskError('recovery_required', `Victim tree special file at ${child}`);
-      }
-    }
-    for (const entry of deferred) {
-      const child = join(dir, entry.name);
-      const meta = lstatSync(child);
-      if (meta.dev !== expectedParentDev || meta.isSymbolicLink()) {
-        throw new WorkerTaskError('recovery_required', `Victim db entry is unsafe: ${child}`);
-      }
-      if (meta.isDirectory()) {
-        removeDirContents(child, false, true);
-        rmdirSync(child);
-      } else if (meta.isFile()) {
-        unlinkSync(child);
-      } else {
-        throw new WorkerTaskError('recovery_required', `Victim db entry is unsafe: ${child}`);
-      }
-    }
-  };
-
-  removeDirContents(victimDir, true, false);
-  rmdirSync(victimDir);
+  remove(root);
 }
 
 export function syncInstalledFile(filePath: string): void {

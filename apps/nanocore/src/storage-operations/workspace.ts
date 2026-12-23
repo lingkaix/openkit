@@ -35,7 +35,7 @@ import {
 } from '@openkit/protocol/retained';
 import { readCanonicalTextFile, writeCanonicalFileAtomic } from '@openkit/storage';
 import { z } from 'zod';
-import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, auditEventFromRow, prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { resolveSessionDeploymentAdminTokenIdInTx } from '../auth/identity-tx.js';
 import { evaluateThreadVisibility } from '../auth/policy-port.js';
@@ -131,7 +131,6 @@ import {
   readWorkspaceMemberStatusInGenerationReadOnly,
   stageNewWorkspaceGeneration,
   verifyExistingWorkspaceGeneration,
-  withReadOnlySqliteInWorker,
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
 import {
@@ -176,9 +175,7 @@ import {
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
 import {
-  createWorkspaceDeletionClosureOffMain,
-  existingWorkspaceDeletionClosureRoot,
-  verifyWorkspaceDeletionClosure,
+  readWorkspaceDeletionClosure,
   workspaceDeletionClosureRoot,
 } from '../workspace-deletion-evidence.js';
 
@@ -1331,9 +1328,9 @@ const WorkspaceLifecycleDeleteCommitSchema = z.strictObject({
   expectedRegistryRevision: z.number().int().positive(),
   requestId: RequestIdSchema,
   recoveryBackupId: z.string().min(1),
-  recoveryBackupManifestDigest: SealedBackupDigestSchema.optional(),
+  recoveryBackupManifestDigest: SealedBackupDigestSchema,
   closureId: z.string().min(1),
-  closureDigest: SealedBackupDigestSchema.optional(),
+  closureDigest: SealedBackupDigestSchema,
   evidence: z.strictObject({
     kind: z.literal('closed'),
     workspaceId: WorkspaceIdSchema,
@@ -1367,16 +1364,6 @@ function workspaceDeleteW8OriginalKey(
 ): string {
   return `workspace-w8:${workspaceId}:${actorUserId}:${requestId}`;
 }
-
-const WorkspaceDeletionClosureStageSchema = z.strictObject({
-  dataRoot: z.string().min(1).optional(),
-  workspaceId: WorkspaceIdSchema,
-  expectedRegistryRevision: z.number().int().positive(),
-  requestId: RequestIdSchema,
-  closureId: z.string().min(1),
-  recoveryBackupId: z.string().min(1),
-  recoveryBackupManifestDigest: SealedBackupDigestSchema,
-});
 
 /** What a person asked a restore to do. The same request identifier always names the same input. */
 const WORKSPACE_RESTORE_COMMAND = {
@@ -2710,9 +2697,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
             actorId: actorUserId,
             inputHash,
           },
-          ...(del.recoveryBackupManifestDigest
-            ? { expectedManifestDigest: del.recoveryBackupManifestDigest }
-            : {}),
+          expectedManifestDigest: del.recoveryBackupManifestDigest,
         });
       } catch {
         throw refusal('recovery_required', 'workspace-delete-backup-unverified', 'execute');
@@ -2720,29 +2705,25 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       if (verifiedBackup.manifest.capturedRevision !== row.revision) {
         throw refusal('recovery_required', 'workspace-delete-backup-revision', 'execute');
       }
+      // The file worker read both bundles while the Workspace is frozen. Here only their seals count.
       let verifiedClosure: { readonly manifestDigest: string };
       try {
-        const closureRoot = existingWorkspaceDeletionClosureRoot(
-          dataRoot,
-          del.workspaceId,
-          del.closureId
+        verifiedClosure = readWorkspaceDeletionClosure(
+          workspaceDeletionClosureRoot(dataRoot, del.workspaceId, del.closureId),
+          {
+            sourceDeploymentId: expectedDeploymentId,
+            sourceWorkspaceId: del.workspaceId,
+            deletionRequestId: del.requestId,
+            originalOwnerUserId: row.owner_user_id,
+            sourceRegistryRevision: row.revision,
+            closureId: del.closureId,
+            recoveryBackupId: del.recoveryBackupId,
+            recoveryBackupManifestDigest: verifiedBackup.manifestDigest,
+            manifestDigest: del.closureDigest,
+          }
         );
-        verifiedClosure = verifyWorkspaceDeletionClosure({
-          closureRoot,
-          expectedDeploymentId,
-          workspaceId: del.workspaceId,
-          requestId: del.requestId,
-          originalOwnerUserId: row.owner_user_id,
-          sourceRegistryRevision: row.revision,
-          closureId: del.closureId,
-          recoveryBackupId: del.recoveryBackupId,
-          recoveryBackupManifestDigest: verifiedBackup.manifestDigest,
-        });
       } catch {
         throw refusal('recovery_required', 'workspace-delete-closure-unverified', 'execute');
-      }
-      if (del.closureDigest && verifiedClosure.manifestDigest !== del.closureDigest) {
-        throw refusal('recovery_required', 'workspace-delete-closure-digest', 'execute');
       }
       // RG-B5: seal origin-scoped Vault tokens, plans, and active receipts in this SAME transaction
       // BEFORE W8 so the mandatory W8 binding guard verifies the live Vault seal rows in Core DB.
@@ -6132,153 +6113,34 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
-  deletionClosureStage: {
-    kind: 'write',
-    op: 'workspace.deletion.closure-stage',
-    whileFrozen: (input: { readonly stage: z.infer<typeof WorkspaceDeletionClosureStageSchema> }) =>
-      input.stage.workspaceId,
+  /** What the closure of a deleted Workspace keeps from Core. */
+  deletionClosureRecords: {
+    kind: 'read',
+    op: 'workspace.deletion.closure-records',
     families: ['core'],
-    validateInput: (payload: unknown) => {
-      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = WorkspaceDeletionClosureStageSchema.safeParse(
-        (payload as { stage?: unknown } | null)?.stage
-      );
-      if (!parsed.success) {
-        throw refusal('invalid_request', 'workspace-deletion-closure-stage', 'validate');
-      }
-      return { caller, stage: parsed.data };
-    },
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceId(payload),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
     bindSubject: () => 'core',
-    authorize: (
-      ctx,
-      input: {
-        readonly caller: StorageCaller;
-        readonly stage: z.infer<typeof WorkspaceDeletionClosureStageSchema>;
-      }
-    ) => {
-      if (input.caller.kind === 'core') {
-        return { allowed: true as const, grant: { caller: input.caller } };
-      }
-      if (!isCanonicalUserActiveInTx(ctx.tx, input.caller.userId)) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      const row = readRegistryRow(ctx.tx, input.stage.workspaceId);
-      if (!row) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      if (!input.caller.isDeploymentAdministrator && row.owner_user_id !== input.caller.userId) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      return { allowed: true as const, grant: { caller: input.caller } };
-    },
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
     validateOutput: (value: unknown) =>
       z
-        .strictObject({
-          closureId: z.string().min(1),
-          manifestDigest: SealedBackupDigestSchema,
-        })
+        .strictObject({ registry: z.array(z.unknown()), auditEvents: z.array(z.unknown()) })
         .parse(value),
-    answer: {
-      requested: (
-        _ctx,
-        input: { readonly stage: z.infer<typeof WorkspaceDeletionClosureStageSchema> }
-      ) => input.stage.closureId,
-      key: (result: { readonly closureId: string }) => result.closureId,
-    },
-    receipt: { mode: 'none' },
-    handler: (
-      ctx,
-      input: { readonly stage: z.infer<typeof WorkspaceDeletionClosureStageSchema> }
-    ): { readonly closureId: string; readonly manifestDigest: string } => {
-      const { stage } = input;
-      const dataRoot = requireWorkerDataRoot(
-        ctx.dataRoot ?? stage.dataRoot,
-        'workspace-deletion-closure-root'
-      );
-      const row = readRegistryRow(ctx.tx, stage.workspaceId);
-      if (!row || row.lifecycle_state !== 'archived' || row.active_db_generation === null) {
-        throw refusal(
-          'workspace_lifecycle_conflict',
-          'workspace-deletion-closure-state',
-          'execute'
-        );
-      }
-      if (!isCanonicalUserActiveInTx(ctx.tx, row.owner_user_id)) {
-        throw refusal(
-          'workspace_deletion_blocked',
-          'workspace-deletion-closure-owner-inactive',
-          'execute'
-        );
-      }
-      if (row.revision !== stage.expectedRegistryRevision) {
-        throw refusal('revision_conflict', 'workspace-deletion-closure-rev', 'execute');
-      }
-      // Refuse ANY collision or unreadable entry at closureRoot; never treat error as absence.
-      const targetClosureRoot = workspaceDeletionClosureRoot(
-        dataRoot,
-        stage.workspaceId,
-        stage.closureId
-      );
-      let existingEntry: ReturnType<typeof lstatSync> | undefined;
-      try {
-        existingEntry = lstatSync(targetClosureRoot, { throwIfNoEntry: false });
-      } catch {
-        throw refusal('recovery_required', 'workspace-deletion-closure-stat', 'execute');
-      }
-      if (existingEntry) {
-        throw refusal('recovery_required', 'workspace-deletion-closure-collision', 'execute');
-      }
-      const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
-      try {
-        const backupCheck = verifyServerWorkspaceBackupSealSync({
-          bundleDir: resolveDataRootPath(
-            dataRoot,
-            'server',
-            'backups',
-            'workspaces',
-            stage.workspaceId,
-            stage.recoveryBackupId
-          ),
-          expectedWorkspaceId: stage.workspaceId,
-          expectedBackupId: stage.recoveryBackupId,
-          expectedDeploymentId,
-          expectedPurposes: ['final'],
-          expectedSourceGeneration: row.active_db_generation,
-          expectedManifestDigest: stage.recoveryBackupManifestDigest,
-        });
-        if (backupCheck.manifest.capturedRevision !== row.revision) {
-          throw new Error('Final backup revision disagrees with deleting Workspace revision.');
-        }
-      } catch {
-        throw refusal('recovery_required', 'workspace-deletion-closure-backup', 'execute');
-      }
-      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', stage.workspaceId);
-      const genPath = workspaceGenerationPath(
-        workspaceRoot,
-        stage.workspaceId,
-        row.active_db_generation
-      );
-      const holdIds = readWorkspaceLegalHoldIdsInGenerationReadOnly(genPath, stage.workspaceId);
-      if (holdIds.length > 0) {
-        throw refusal('workspace_deletion_blocked', 'workspace-deletion-closure-hold', 'execute');
-      }
-      const created = withReadOnlySqliteInWorker(genPath, (workspaceSqlite) =>
-        createWorkspaceDeletionClosureOffMain({
-          coreTx: ctx.readTx,
-          workspaceSqlite,
-          dataRoot,
-          workspaceId: stage.workspaceId,
-          requestId: stage.requestId,
-          originalOwnerUserId: row.owner_user_id,
-          sourceRegistryRevision: row.revision,
-          closureId: stage.closureId,
-          cutoffTimestamp: ctx.now,
-          recoveryBackupId: stage.recoveryBackupId,
-          recoveryBackupManifestDigest: stage.recoveryBackupManifestDigest,
-        })
-      );
-      return { closureId: created.closureId, manifestDigest: created.manifestDigest };
-    },
+    handler: (ctx, { workspaceId }: { readonly workspaceId: string }) => ({
+      registry: ctx.tx.all('SELECT * FROM workspace_registry WHERE workspace_id = ?', workspaceId),
+      auditEvents: ctx.tx
+        .all(
+          `SELECT * FROM audit_events WHERE workspace_id = ?
+           ORDER BY created_at, audit_event_id`,
+          workspaceId
+        )
+        .map(auditEventFromRow),
+    }),
   },
 
   lifecycleArchiveCommit: archiveStep('workspace.lifecycle.archive-commit', 'begin'),

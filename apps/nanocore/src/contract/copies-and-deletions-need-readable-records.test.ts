@@ -56,11 +56,12 @@ async function call(
   core: Core,
   operation: string,
   input: Readonly<Record<string, unknown>>,
-  caller: Caller = team.administrator.session
+  caller: Caller = team.administrator.session,
+  requestId?: string
 ): Promise<Reply> {
   const deadline = Date.now() + 30_000;
   for (;;) {
-    const reply = await core.call(operation, input, caller);
+    const reply = await core.call(operation, input, caller, requestId);
     if (!BUSY.includes(reply.body?.code) || Date.now() > deadline) return reply;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -102,12 +103,18 @@ async function archive(core: Core): Promise<number> {
   return items.find(isIt).registryRevision;
 }
 
-const remove = (core: Core, revision: number) =>
-  call(core, 'workspace.delete', {
-    workspaceId: team.workspaceId,
-    expectedRegistryRevision: revision,
-    confirmation: `permanently-delete-workspace:${team.workspaceId}:${revision}`,
-  });
+const remove = (core: Core, revision: number, requestId?: string) =>
+  call(
+    core,
+    'workspace.delete',
+    {
+      workspaceId: team.workspaceId,
+      expectedRegistryRevision: revision,
+      confirmation: `permanently-delete-workspace:${team.workspaceId}:${revision}`,
+    },
+    undefined,
+    requestId
+  );
 
 /** The directory that holds the files of the Workspace, found by its name. */
 async function placeOf({ dataRoot }: Core): Promise<string> {
@@ -368,6 +375,23 @@ describe('the deletion of a Workspace', () => {
     ok(await remove(core, revision));
     const { items } = ok(await call(core, 'workspace.list', {}, team.owner.session));
     expect(JSON.stringify(items)).not.toContain(team.workspaceId);
+  }, 300_000);
+
+  it('is complete under one request, wherever a crash interrupts it', async () => {
+    // A-FLT-57, A-FLT-58
+    let core = await start(await copyRoot(written));
+    const place = await placeOf(core);
+    const revision = await archive(core);
+    const requestId = randomUUID();
+    for (let delay = 200; delay <= 1400; delay += 400) {
+      const reply = remove(core, revision, requestId).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      await core.kill();
+      await reply;
+      core = await start(core.dataRoot);
+    }
+    expect(ok(await remove(core, revision, requestId)).deletion.status).toBe('deleted');
+    await expect.poll(() => stat(place).catch(() => undefined)).toBeUndefined();
   }, 300_000);
 
   it('removes nothing that somebody puts at its place later', async () => {

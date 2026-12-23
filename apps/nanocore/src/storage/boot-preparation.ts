@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
@@ -21,6 +21,7 @@ import {
   readServerOwnerJournal,
   ServerOwnerAdmissionError,
 } from './migrate.js';
+import { removeTree } from './stored-trees.js';
 import {
   createNanoHostDatabase,
   nanoHostDatabaseState,
@@ -227,7 +228,7 @@ function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
       if (!wsEntry.isDirectory()) continue;
       const wsStageDir = join(privateStagingRoot, wsEntry.name);
       for (const entry of readdirSync(wsStageDir, { withFileTypes: true })) {
-        rmSync(join(wsStageDir, entry.name), { recursive: true, force: true });
+        removeTree(join(wsStageDir, entry.name));
       }
     }
   }
@@ -237,7 +238,7 @@ function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
       if (!wsEntry.isDirectory()) continue;
       const wsStageDir = join(closureStagingRoot, wsEntry.name);
       for (const entry of readdirSync(wsStageDir, { withFileTypes: true })) {
-        rmSync(join(wsStageDir, entry.name), { recursive: true, force: true });
+        removeTree(join(wsStageDir, entry.name));
       }
     }
   }
@@ -248,7 +249,7 @@ function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
     const wsBackupsDir = join(backupsRoot, wsEntry.name);
     for (const entry of readdirSync(wsBackupsDir, { withFileTypes: true })) {
       if (entry.name.startsWith('workspace-capture-')) {
-        rmSync(join(wsBackupsDir, entry.name), { recursive: true, force: true });
+        removeTree(join(wsBackupsDir, entry.name));
       }
     }
   }

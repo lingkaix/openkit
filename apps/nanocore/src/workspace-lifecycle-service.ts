@@ -8,9 +8,11 @@ import type { FileStorageAdmission } from './storage/artifacts/file-admission.js
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { type CoreStorageClient, getCoreStorageClient } from './storage/core-write-entry.js';
 import {
-  fileWorkerInspectWorkspaceDeletionPreparations,
-  fileWorkerReapDeletedWorkspaceRoot,
+  fileWorkerRemoveDeletedWorkspace,
+  fileWorkerRemoveUnusedDeletionCopies,
+  fileWorkerSealWorkspaceDeletionClosure,
 } from './storage/file-worker-client.js';
+import type { FileWorkerDeletedWorkspace } from './storage/file-worker-protocol.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
@@ -492,31 +494,13 @@ export async function deleteWorkspaceOffMain(
   );
 }
 
-async function reapDeletedW8RootOffMain(
-  dataRoot: string,
-  input: {
-    readonly workspaceId: string;
-    readonly retiredGeneration: number;
-    readonly finalBackupId: string;
-    readonly finalManifestDigest: string;
-    readonly closureId: string;
-    readonly closureDigest: string;
-  }
-): Promise<boolean> {
+/** Removes what is left of a deleted Workspace. Core tries again whenever it starts. */
+async function cleanUpDeletedWorkspace(victim: FileWorkerDeletedWorkspace): Promise<boolean> {
   try {
-    const result = await fileWorkerReapDeletedWorkspaceRoot({
-      dataRoot,
-      workspaceId: input.workspaceId,
-      edge: 'W8',
-      retiredGeneration: input.retiredGeneration,
-      finalBackupId: input.finalBackupId,
-      finalManifestDigest: input.finalManifestDigest,
-      closureId: input.closureId,
-      closureDigest: input.closureDigest,
-    });
-    return result.outcome === 'cleaned';
-  } catch {
-    console.warn('Workspace cleanup remains pending.', input.workspaceId);
+    await fileWorkerRemoveDeletedWorkspace(victim);
+    return true;
+  } catch (error) {
+    console.warn('The cleanup of a deleted Workspace is not finished.', victim.workspaceId, error);
     return false;
   }
 }
@@ -580,7 +564,9 @@ async function deleteUnderGate(
           check: 'retired',
         });
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-        const cleaned = await reapDeletedW8RootOffMain(dataRoot, {
+        const cleaned = await cleanUpDeletedWorkspace({
+          edge: 'W8',
+          dataRoot,
           workspaceId: input.workspaceId,
           retiredGeneration: attempt.committed.retiredGeneration,
           finalBackupId: attempt.committed.recoveryBackupId,
@@ -668,9 +654,7 @@ async function deleteUnderGate(
       );
     }
 
-    // 2. Single uninterrupted freeze spanning: preparation check -> fresh ID allocation ->
-    //    fresh final backup (with fileAdmission) -> exclusive closure staging -> W8 + Vault seal ->
-    //    scope refusal -> off-Main victim-only reaping.
+    // 2. One freeze covers the last copy, the closure, W8 and the first removal.
     const deleteInputHash = chain
       ? `sha256:${sha256CanonicalJson({ workspaceId: input.workspaceId, deleteAfter: true })}`
       : sha256CanonicalJson({
@@ -706,26 +690,15 @@ async function deleteUnderGate(
         }
         const closedGeneration = currentReg.record.activeDbGeneration;
 
-        // Automatic archive-delete chain holds when an earlier sealed preparation exists without W8,
-        // preserving it for inspection rather than taking repeated unsupervised copies.
-        if (chain || currentReg.record.deleteAfter) {
-          const priorPrep = await fileWorkerInspectWorkspaceDeletionPreparations(
-            {
-              dataRoot,
-              workspaceId: input.workspaceId,
-              requestId: input.requestId,
-              command: chain ? 'workspace.archive' : 'workspace.delete',
-            },
-            input.signal
-          );
-          if (priorPrep.hasMatchingBackup || priorPrep.hasMatchingClosure) {
-            throw new OperationError(
-              'recovery_required',
-              'Inspect the earlier deletion preparation before authorizing a new request.',
-              409
-            );
-          }
-        }
+        // An earlier attempt can have ended after it sealed its copies. This one takes its own.
+        await fileWorkerRemoveUnusedDeletionCopies(
+          {
+            dataRoot,
+            workspaceId: input.workspaceId,
+            registryRevision: input.expectedRegistryRevision,
+          },
+          input.signal
+        );
 
         // Allocate fresh independent IDs for this exact frozen cut (never reuse deterministic IDs).
         const recoveryBackupId = allocateEntityId('wsbak');
@@ -755,23 +728,27 @@ async function deleteUnderGate(
         }
         const finalManifestDigest = backupReport.capture.manifestDigest;
 
-        const stagedClosure = await client.write(
+        const closureRecords = await client.read(
           core,
-          workspaceStorageOperations.ops.deletionClosureStage,
-          {
-            caller: deleteCaller,
-            stage: {
-              dataRoot,
-              workspaceId: input.workspaceId,
-              expectedRegistryRevision: input.expectedRegistryRevision,
-              requestId: input.requestId,
-              closureId,
-              recoveryBackupId,
-              recoveryBackupManifestDigest: finalManifestDigest,
-            },
-          }
+          workspaceStorageOperations.ops.deletionClosureRecords,
+          { caller: CORE_CALLER, workspaceId: input.workspaceId }
         );
-        const closureDigest = stagedClosure.value.manifestDigest;
+        const { manifestDigest: closureDigest } = await fileWorkerSealWorkspaceDeletionClosure(
+          {
+            dataRoot,
+            workspaceId: input.workspaceId,
+            requestId: input.requestId,
+            originalOwnerUserId: currentReg.record.ownerUserId,
+            sourceRegistryRevision: input.expectedRegistryRevision,
+            sourceGeneration: closedGeneration,
+            closureId,
+            cutoffTimestamp: new Date().toISOString(),
+            recoveryBackupId,
+            recoveryBackupManifestDigest: finalManifestDigest,
+            core: closureRecords,
+          },
+          input.signal
+        );
 
         let committedBackupId: string = recoveryBackupId;
         let committedManifestDigest = finalManifestDigest;
@@ -871,7 +848,9 @@ async function deleteUnderGate(
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
 
         // W8 has committed. Reap only the verified retired root off-Main; a cleanup hold leaves it retired for boot.
-        const cleaned = await reapDeletedW8RootOffMain(dataRoot, {
+        const cleaned = await cleanUpDeletedWorkspace({
+          edge: 'W8',
+          dataRoot,
           workspaceId: input.workspaceId,
           retiredGeneration: committedRetiredGen,
           finalBackupId: committedBackupId,
@@ -955,28 +934,21 @@ export async function recoverWorkspaceLifecyclesOffMain(
         );
         continue;
       }
-      try {
-        if (victim.kind === 'w8') {
-          await fileWorkerReapDeletedWorkspaceRoot({
-            dataRoot,
-            workspaceId: victim.workspaceId,
-            edge: 'W8',
-            retiredGeneration: victim.retiredGeneration,
-            finalBackupId: victim.finalBackupId,
-            finalManifestDigest: victim.finalManifestDigest,
-            closureId: victim.closureId,
-            closureDigest: victim.closureDigest,
-          });
-        } else {
-          await fileWorkerReapDeletedWorkspaceRoot({
-            dataRoot,
-            workspaceId: victim.workspaceId,
-            edge: 'W3',
-          });
-        }
-      } catch {
-        console.warn('Deleted Workspace victim reap remains pending.', victim.workspaceId);
-      }
+      const { workspaceId } = victim;
+      await cleanUpDeletedWorkspace(
+        victim.kind === 'w8'
+          ? {
+              edge: 'W8',
+              dataRoot,
+              workspaceId,
+              retiredGeneration: victim.retiredGeneration,
+              finalBackupId: victim.finalBackupId,
+              finalManifestDigest: victim.finalManifestDigest,
+              closureId: victim.closureId,
+              closureDigest: victim.closureDigest,
+            }
+          : { edge: 'W3', dataRoot, workspaceId }
+      );
     }
   }
 }

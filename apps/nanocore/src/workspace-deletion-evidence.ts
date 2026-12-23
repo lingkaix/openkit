@@ -15,13 +15,13 @@ import {
   copyRetainedEvidenceTree as copyRetainedEvidence,
   syncRetainedDirectory as fsyncDirectory,
   prepareRetainedPrivateDirectory as mkdirPrivate,
+  readCanonicalTextFile,
   writeRetainedPrivateFile as writePrivateText,
 } from '@openkit/storage';
 import { z } from 'zod';
-import { auditEventFromRow, type PreparedAuditEvent, prepareAuditEvent } from './audit-events.js';
+import { auditEventFromRow } from './audit-events.js';
 import { readPermissionDecisionRowV1 } from './policy/retained-records-v1.js';
-import type { StorageReadTx } from './storage/control-store.js';
-import type { CoreDb, WorkspaceDb } from './storage/db.js';
+import type { WorkspaceDb } from './storage/db.js';
 import {
   type EvidenceBundleRow,
   evidenceBundleFromRow,
@@ -31,6 +31,7 @@ import {
   exportRecurringPortableHistory,
   readRecurringPortableHistory,
 } from './storage/recurring-portable-history.js';
+import { ensureDirectoriesTrackingCreated } from './storage/stored-trees.js';
 import {
   mapVaultUseRow,
   type VaultUseRow,
@@ -40,6 +41,7 @@ import {
 const DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const RECURRING_HISTORY_FEATURE = 'workspace.recurring-history.v1';
 const RECURRING_HISTORY_PATH = 'records/recurring-history.jsonl';
+const CLOSURE_MANIFEST = 'workspace-closure.json';
 const CLOSURE_RECORD_PATHS = [
   'records/core-workspace-registry.jsonl',
   'records/core-workspace-memberships.jsonl',
@@ -53,11 +55,6 @@ const CLOSURE_RECORD_PATHS = [
   RECURRING_HISTORY_PATH,
 ] as const;
 
-/** Durable record families whose legal holds block Workspace deletion. */
-export const WORKSPACE_DELETION_LEGAL_HOLD_OWNERS = [
-  'evidence-bundle',
-  'workspace-quarantine-record',
-] as const;
 const ClosureInventoryEntrySchema = z
   .object({
     path: z.string().min(1),
@@ -124,85 +121,6 @@ export type WorkspaceDeletionClosure = z.infer<typeof WorkspaceDeletionClosureSc
 export type VerifiedWorkspaceDeletionClosure = WorkspaceDeletionClosure & {
   readonly manifestDigest: string;
 };
-
-/** Reads legal-hold quarantine record IDs directly from `workspace_quarantine_records` (RG-A3). */
-function listLegalHoldQuarantineRecordIds(workspaceDb: WorkspaceDb, workspaceId: string): string[] {
-  const hasTable =
-    workspaceDb.sqlite
-      .prepare(
-        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_quarantine_records'`
-      )
-      .get() !== undefined;
-  if (!hasTable) return [];
-  const rows = workspaceDb.sqlite
-    .prepare(
-      `SELECT quarantine_record_id AS id, payload_json AS payloadJson
-       FROM workspace_quarantine_records
-       WHERE workspace_id = ?
-       ORDER BY quarantine_record_id`
-    )
-    .all(workspaceId) as Array<{ readonly id: string; readonly payloadJson: string }>;
-  const holdIds: string[] = [];
-  for (const row of rows) {
-    const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
-    if (parsed.retentionClass === 'legal-hold') {
-      holdIds.push(row.id);
-    }
-  }
-  return holdIds;
-}
-
-/** Returns product-safe legal-hold record ids from every current durable owner (RG-A3). */
-export function listWorkspaceDeletionHoldRecordIds(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string
-): string[] {
-  const evidenceIds = (
-    workspaceDb.sqlite
-      .prepare(
-        `SELECT evidence_bundle_id
-         FROM evidence_bundles
-         WHERE workspace_id = ? AND retention_class = 'legal-hold'
-         ORDER BY evidence_bundle_id`
-      )
-      .all(workspaceId) as Array<{ evidence_bundle_id: string }>
-  ).map(({ evidence_bundle_id }) => evidence_bundle_id);
-  const quarantineIds = listLegalHoldQuarantineRecordIds(workspaceDb, workspaceId);
-  const recordIds: Record<(typeof WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)[number], string[]> = {
-    'evidence-bundle': evidenceIds,
-    'workspace-quarantine-record': quarantineIds,
-  };
-  return [
-    ...new Set(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS.flatMap((owner) => recordIds[owner])),
-  ].sort();
-}
-
-/** Prepares the Core audit fact committed with the selected terminal deletion. */
-export function prepareWorkspaceDeletionTerminalAudit(input: {
-  coreDb: CoreDb;
-  workspaceId: string;
-  requestId: string;
-  actorId: string;
-  revision: number;
-  rootLockId?: string;
-}): PreparedAuditEvent {
-  const { actorId, revision, rootLockId, workspaceId, requestId } = input;
-  return prepareAuditEvent({
-    workspaceId,
-    requestId,
-    actor: rootLockId
-      ? { id: 'openkit-operator', kind: 'system', responsibleUserId: null }
-      : { id: actorId, kind: 'user' },
-    category: 'command',
-    action: 'workspace.delete',
-    resource: `workspace:${workspaceId}`,
-    resourceRevision: revision,
-    outcome: 'succeeded',
-    summary: rootLockId
-      ? `Offline MOVE retired under root lock ${rootLockId} with a verified operational backup and retention closure.`
-      : 'Workspace deleted with a verified operational backup and retention closure.',
-  });
-}
 
 function assertSafeWorkspacePathSegment(value: string, label: string): void {
   if (
@@ -328,52 +246,15 @@ function readClosureWorkspaceRecords(workspaceSqlite: WorkspaceDb['sqlite'], wor
   };
 }
 
-/** Creates, seals, and verifies one immutable Workspace deletion closure. */
-export function createWorkspaceDeletionClosure(input: {
-  coreDb: CoreDb;
-  dataRoot: string;
-  repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb;
-  workspaceId: string;
-  requestId: string;
-  originalOwnerUserId: string;
-  sourceRegistryRevision: number;
-  closureId: string;
-  cutoffTimestamp: string;
-  recoveryBackupId: string;
-  recoveryBackupManifestDigest: string;
-}): VerifiedWorkspaceDeletionClosure {
-  const workspaceDb = input.repositoryWorkspaceDb(input.workspaceId);
-  const coreTx: StorageReadTx = {
-    get: <TRow = unknown>(sql: string, ...params: unknown[]) =>
-      input.coreDb.sqlite.prepare(sql).get(...params) as TRow | undefined,
-    all: <TRow = unknown>(sql: string, ...params: unknown[]) =>
-      input.coreDb.sqlite.prepare(sql).all(...params) as TRow[],
-  };
-  try {
-    return createWorkspaceDeletionClosureOffMain({
-      coreTx,
-      workspaceSqlite: workspaceDb.sqlite,
-      dataRoot: input.dataRoot,
-      workspaceId: input.workspaceId,
-      requestId: input.requestId,
-      originalOwnerUserId: input.originalOwnerUserId,
-      sourceRegistryRevision: input.sourceRegistryRevision,
-      closureId: input.closureId,
-      cutoffTimestamp: input.cutoffTimestamp,
-      recoveryBackupId: input.recoveryBackupId,
-      recoveryBackupManifestDigest: input.recoveryBackupManifestDigest,
-    });
-  } finally {
-    workspaceDb.sqlite.close();
-  }
+/** What only Core knows about a Workspace: its registry row and the Audit events about it. */
+export interface WorkspaceClosureCoreRecords {
+  readonly registry: readonly unknown[];
+  readonly auditEvents: readonly unknown[];
 }
 
-/**
- * Creates, seals, and verifies one immutable Workspace deletion closure off-Main inside the
- * storage worker using Core's read transaction and a strictly read-only Workspace generation handle.
- */
-export function createWorkspaceDeletionClosureOffMain(input: {
-  readonly coreTx: StorageReadTx;
+/** Seals the records that outlive a Workspace, and proves that they can be read. */
+export function createWorkspaceDeletionClosure(input: {
+  readonly core: WorkspaceClosureCoreRecords;
   readonly workspaceSqlite: WorkspaceDb['sqlite'];
   readonly dataRoot: string;
   readonly workspaceId: string;
@@ -391,34 +272,14 @@ export function createWorkspaceDeletionClosureOffMain(input: {
     input.workspaceId,
     input.closureId
   );
-  // Refuse collisions BEFORE creating or deleting anything; never remove a pre-existing closure.
-  if (lstatSync(closureRoot, { throwIfNoEntry: false })) {
-    throw new Error(`Workspace deletion closure already exists: ${input.closureId}`);
-  }
-  const exportsRoot = join(input.dataRoot, 'server', 'exports');
-  const closuresRoot = join(exportsRoot, 'workspace-closures');
-  const workspaceClosuresRoot = join(closuresRoot, input.workspaceId);
-  const stagingRoot = join(closuresRoot, '.staging');
-  const workspaceStagingRoot = join(stagingRoot, input.workspaceId);
-  const createdAncestors: string[] = [];
-  for (const dir of [
-    exportsRoot,
-    closuresRoot,
-    workspaceClosuresRoot,
-    stagingRoot,
-    workspaceStagingRoot,
-  ]) {
-    const stat = lstatSync(dir, { throwIfNoEntry: false });
-    if (!stat) {
-      mkdirPrivate(dir);
-      createdAncestors.push(dir);
-    } else if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new Error(`Workspace deletion closure parent is not a canonical directory: ${dir}`);
-    } else {
-      assertCanonicalDirectory(dir);
-    }
-  }
-  const stageRoot = join(workspaceStagingRoot, `${input.closureId}-${randomUUID()}`);
+  const closures = ['server', 'exports', 'workspace-closures'];
+  const created = ensureDirectoriesTrackingCreated(input.dataRoot, [
+    ...closures,
+    input.workspaceId,
+  ]);
+  const staging = [...closures, '.staging', input.workspaceId];
+  ensureDirectoriesTrackingCreated(input.dataRoot, staging);
+  const stageRoot = join(input.dataRoot, ...staging, `${input.closureId}-${randomUUID()}`);
   const workspaceRoot = join(input.dataRoot, 'workspaces', input.workspaceId);
   const recordsRoot = join(stageRoot, 'records');
   let published = false;
@@ -436,24 +297,10 @@ export function createWorkspaceDeletionClosureOffMain(input: {
       workspaceAuditEvents,
     } = readClosureWorkspaceRecords(input.workspaceSqlite, input.workspaceId);
     const records = new Map<string, readonly unknown[]>([
-      [
-        'records/core-workspace-registry.jsonl',
-        input.coreTx.all(
-          'SELECT * FROM workspace_registry WHERE workspace_id = ? ORDER BY workspace_id',
-          input.workspaceId
-        ),
-      ],
+      ['records/core-workspace-registry.jsonl', input.core.registry],
       ['records/core-workspace-memberships.jsonl', memberRows],
       ['records/core-workspace-invitations.jsonl', invitationRows],
-      [
-        'records/core-audit-events.jsonl',
-        input.coreTx
-          .all(
-            'SELECT * FROM audit_events WHERE workspace_id = ? ORDER BY created_at, audit_event_id',
-            input.workspaceId
-          )
-          .map(auditEventFromRow),
-      ],
+      ['records/core-audit-events.jsonl', input.core.auditEvents],
       ['records/workspace-audit-events.jsonl', workspaceAuditEvents],
       ['records/permission-decisions.jsonl', permissionDecisions],
       ['records/vault-use.jsonl', vaultUseRecords],
@@ -505,10 +352,7 @@ export function createWorkspaceDeletionClosureOffMain(input: {
       recoveryBackupManifestDigest: input.recoveryBackupManifestDigest,
       contentInventory,
     });
-    writePrivateText(
-      join(stageRoot, 'workspace-closure.json'),
-      `${JSON.stringify(manifest, null, 2)}\n`
-    );
+    writePrivateText(join(stageRoot, CLOSURE_MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
     // Sync staged closure tree bottom-up and verify before exclusive publication rename.
     fsyncDirectory(recordsRoot);
     if (copiedEvidenceDirs.length > 0) {
@@ -516,37 +360,12 @@ export function createWorkspaceDeletionClosureOffMain(input: {
       fsyncDirectory(join(stageRoot, 'evidence'));
     }
     fsyncDirectory(stageRoot);
-    verifyWorkspaceDeletionClosure({
-      closureRoot: stageRoot,
-      expectedDeploymentId,
-      workspaceId: input.workspaceId,
-      requestId: input.requestId,
-      originalOwnerUserId: input.originalOwnerUserId,
-      sourceRegistryRevision: input.sourceRegistryRevision,
-      closureId: input.closureId,
-      recoveryBackupId: input.recoveryBackupId,
-      recoveryBackupManifestDigest: input.recoveryBackupManifestDigest,
-    });
-    if (lstatSync(closureRoot, { throwIfNoEntry: false })) {
-      throw new Error(`Workspace deletion closure collision at publication: ${input.closureId}`);
-    }
+    const verified = verifyWorkspaceDeletionClosure(stageRoot, manifest);
     renameSync(stageRoot, closureRoot);
     published = true;
-    fsyncDirectory(workspaceClosuresRoot);
-    for (const dir of [...createdAncestors].reverse()) {
-      fsyncDirectory(dirname(dir));
-    }
-    return verifyWorkspaceDeletionClosure({
-      closureRoot,
-      expectedDeploymentId,
-      workspaceId: input.workspaceId,
-      requestId: input.requestId,
-      originalOwnerUserId: input.originalOwnerUserId,
-      sourceRegistryRevision: input.sourceRegistryRevision,
-      closureId: input.closureId,
-      recoveryBackupId: input.recoveryBackupId,
-      recoveryBackupManifestDigest: input.recoveryBackupManifestDigest,
-    });
+    fsyncDirectory(dirname(closureRoot));
+    for (const dir of [...created].reverse()) fsyncDirectory(dirname(dir));
+    return verified;
   } catch (error) {
     if (!published) {
       rmSync(stageRoot, { force: true, recursive: true });
@@ -555,48 +374,55 @@ export function createWorkspaceDeletionClosureOffMain(input: {
   }
 }
 
-/** Verifies one exact immutable Workspace deletion closure without repairing it. */
-export function verifyWorkspaceDeletionClosure(input: {
-  closureRoot: string;
-  expectedDeploymentId?: string | undefined;
-  workspaceId: string;
-  requestId: string;
-  originalOwnerUserId: string;
-  sourceRegistryRevision: number;
-  closureId: string;
-  recoveryBackupId: string;
-  recoveryBackupManifestDigest: string;
-}): VerifiedWorkspaceDeletionClosure {
-  assertCanonicalDirectory(input.closureRoot);
-  const manifestPath = join(input.closureRoot, 'workspace-closure.json');
-  const stat = lstatSync(manifestPath);
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    throw new Error('Workspace deletion closure manifest is not a regular file.');
-  }
-  const manifestText = readFileSync(manifestPath, 'utf8');
-  const manifest = WorkspaceDeletionClosureSchema.parse(JSON.parse(manifestText));
-  if (
-    (input.expectedDeploymentId !== undefined &&
-      manifest.sourceDeploymentId !== input.expectedDeploymentId) ||
-    manifest.sourceWorkspaceId !== input.workspaceId ||
-    manifest.deletionRequestId !== input.requestId ||
-    manifest.originalOwnerUserId !== input.originalOwnerUserId ||
-    manifest.sourceRegistryRevision !== input.sourceRegistryRevision ||
-    manifest.closureId !== input.closureId ||
-    manifest.recoveryBackupId !== input.recoveryBackupId ||
-    manifest.recoveryBackupManifestDigest !== input.recoveryBackupManifestDigest
-  ) {
-    throw new Error('Workspace deletion closure identity is contradictory.');
-  }
-  const actual = listRegularFiles(input.closureRoot)
-    .filter((path) => path !== manifestPath)
-    .map((path) => inventoryEntry(input.closureRoot, path))
+const EXPECTED_OF_CLOSURE = [
+  'sourceDeploymentId',
+  'sourceWorkspaceId',
+  'deletionRequestId',
+  'originalOwnerUserId',
+  'sourceRegistryRevision',
+  'closureId',
+  'recoveryBackupId',
+  'recoveryBackupManifestDigest',
+  'manifestDigest',
+] as const;
+
+/** What a caller knows about a closure before it reads one. */
+type ExpectedClosure = Partial<
+  Pick<VerifiedWorkspaceDeletionClosure, (typeof EXPECTED_OF_CLOSURE)[number]>
+>;
+
+/** Reads the manifest of a closure, and refuses one that is not the expected closure. */
+export function readWorkspaceDeletionClosure(
+  closureRoot: string,
+  expected: ExpectedClosure
+): VerifiedWorkspaceDeletionClosure {
+  assertCanonicalDirectory(closureRoot);
+  const text = readCanonicalTextFile(join(closureRoot, CLOSURE_MANIFEST));
+  const closure = {
+    ...WorkspaceDeletionClosureSchema.parse(JSON.parse(text)),
+    manifestDigest: digestText(text),
+  };
+  for (const key of EXPECTED_OF_CLOSURE)
+    if (expected[key] !== undefined && expected[key] !== closure[key])
+      throw new Error(`Workspace deletion closure has another ${key}.`);
+  return closure;
+}
+
+/** Proves that a closure is the expected one, is whole and can be read. */
+export function verifyWorkspaceDeletionClosure(
+  closureRoot: string,
+  expected: ExpectedClosure
+): VerifiedWorkspaceDeletionClosure {
+  const closure = readWorkspaceDeletionClosure(closureRoot, expected);
+  const actual = listRegularFiles(closureRoot)
+    .filter((path) => path !== join(closureRoot, CLOSURE_MANIFEST))
+    .map((path) => inventoryEntry(closureRoot, path))
     .sort((left, right) => compareCodeUnits(left.path, right.path));
-  if (JSON.stringify(actual) !== JSON.stringify(manifest.contentInventory)) {
+  if (JSON.stringify(actual) !== JSON.stringify(closure.contentInventory)) {
     throw new Error('Workspace deletion closure inventory verification failed.');
   }
   const evidenceManifestText = readFileSync(
-    join(input.closureRoot, 'records', 'evidence-manifests.jsonl'),
+    join(closureRoot, 'records', 'evidence-manifests.jsonl'),
     'utf8'
   );
   const retainedEvidenceIds = new Set(
@@ -612,25 +438,15 @@ export function verifyWorkspaceDeletionClosure(input: {
       )
       .map((bundle) => bundle.id)
   );
-  assertClosureShape(input.closureRoot, retainedEvidenceIds);
-  const text = readFileSync(join(input.closureRoot, RECURRING_HISTORY_PATH), 'utf8');
+  assertClosureShape(closureRoot, retainedEvidenceIds);
+  const text = readFileSync(join(closureRoot, RECURRING_HISTORY_PATH), 'utf8');
   const history = readRecurringPortableHistory(JSON.parse(text));
-  if (history.schedules.some((s) => s.workspaceId !== input.workspaceId))
+  if (history.schedules.some((s) => s.workspaceId !== closure.sourceWorkspaceId))
     throw new Error('Recurring closure Workspace mismatch.');
-  return { ...manifest, manifestDigest: digestText(manifestText) };
+  return closure;
 }
 
-/** Returns the exact server-owned closure root for later recovery verification. */
-export function existingWorkspaceDeletionClosureRoot(
-  dataRoot: string,
-  workspaceId: string,
-  closureId: string
-): string {
-  const root = workspaceDeletionClosureRoot(dataRoot, workspaceId, closureId);
-  assertCanonicalDirectory(root);
-  return root;
-}
-
+/** The place of a closure. */
 export function workspaceDeletionClosureRoot(
   dataRoot: string,
   workspaceId: string,
@@ -700,7 +516,7 @@ function assertClosureShape(root: string, retainedEvidenceIds: ReadonlySet<strin
   const rootNames = new Set(readdirSync(root).sort());
   const expectedRootNames = new Set([
     'records',
-    'workspace-closure.json',
+    CLOSURE_MANIFEST,
     ...(retainedEvidenceIds.size > 0 ? ['evidence'] : []),
   ]);
   if (
