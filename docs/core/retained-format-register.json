@@ -340,7 +340,7 @@
       "class": "canonical replay authority",
       "versionMarkerOrIdentity": "SQL schema_version 1; worker_environment.prepare scope, requestId and input hash; exact authored Artifact v1 and original publication Turn",
       "readerBoundary": "findKeptFacts in C/storage/core-write-operation-table.ts checks schema_version and accepts only credentialRef for this metadata extension, in idempotency_requests.response_json. Explicit null means local. Token and session IDs use SchedulerCredentialRef. Revalidate the original credential; never infer current authority from the receipt. Only the exact open publication Turn pins receipt expiry.",
-      "fixtureSources": "C/worker-environments/worker-environment-repair-contract.test.ts",
+      "fixtureSources": "C/storage/worker-environment-repair-contract.test.ts",
       "gapOrLimit": "Fresh installation. No portable authority or migration from a prerelease completed-result receipt."
     },
     {
@@ -350,7 +350,7 @@
       "class": "canonical replay authority",
       "versionMarkerOrIdentity": "SQL schema_version 1; worker_environment.purge scope, requestId and input hash; storage reference",
       "readerBoundary": "readKeptFacts in C/storage/core-write-operation-table.ts checks schema_version and accepts only purgeResult with outcome, state, revision and updatedAt, in idempotency_requests.response_json. The summary of the audit event worker_environment.purge.recorded holds the same purgeResult with the input hash and the storage reference, and answers after the receipt expires. A later settlement never changes the answer. The receipt and the audit event commit together and only the receipt ends, after seven days. One of them missing earlier, a contradiction between them, or another schema_version is recovery_required, whatever the input.",
-      "fixtureSources": "C/worker-environments/worker-environment-repair-contract.test.ts",
+      "fixtureSources": "C/storage/worker-environment-repair-contract.test.ts",
       "gapOrLimit": "Fresh installation. No migration from a prerelease receipt without purgeResult."
     },
     {

@@ -40,32 +40,32 @@ import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { mutateExecutionSandboxLifecycleOffMain } from '../storage/execution-turn-storage-ops.js';
-import { serverStoragePath } from '../storage/fs-layout.js';
-import { applyServerOwnerJournal } from '../storage/migrate.js';
-import { readNanoHostDesiredObjectOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
-import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import {
-  mutateWorkerStorageBindingOffMain,
-  readWorkerStorageBindingOffMain,
-  settleExpiredWorkerStoragePurgesOffMain,
-} from '../storage/worker-storage-binding-storage-ops.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createWorkerEnvironmentActivation } from './worker-environment-activation.js';
-import { createWorkerEnvironmentOperations } from './worker-environment-operations.js';
+import { createWorkerEnvironmentActivation } from '../worker-environments/worker-environment-activation.js';
+import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
   createWorkerEnvironmentPreparation,
   materializeRuntimeImage,
   readWorkerEnvironmentTargetManifest,
-} from './worker-environment-preparation.js';
+} from '../worker-environments/worker-environment-preparation.js';
 import {
   checkWorkerEnvironmentPrepareOffMain,
   listPendingWorkerEnvironmentPreparationsOffMain,
   readWorkerEnvironmentPreparationOffMain,
   verifyPendingWorkerEnvironmentPrepareOffMain,
-} from './worker-environment-storage-ops.js';
+} from '../worker-environments/worker-environment-storage-ops.js';
+import { commandInputHash } from './control-store-input.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { mutateExecutionSandboxLifecycleOffMain } from './execution-turn-storage-ops.js';
+import { serverStoragePath } from './fs-layout.js';
+import { applyServerOwnerJournal } from './migrate.js';
+import { readNanoHostDesiredObjectOffMain } from './nanohost-desired-objects-storage-ops.js';
+import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import {
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+  settleExpiredWorkerStoragePurgesOffMain,
+} from './worker-storage-binding-storage-ops.js';
 
 const fixtures: StorageFixture[] = [];
 
