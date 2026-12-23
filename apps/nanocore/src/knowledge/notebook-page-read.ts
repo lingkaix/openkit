@@ -2,10 +2,14 @@ import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { parseDocument } from 'yaml';
 import {
+  type KnowledgeConformance,
+  type KnowledgeValidationError,
   type OkfDocument,
+  type ParseScopeKnowledgeSchemaResult,
   parseOkfDocument,
   stringFrontmatterField,
   stringListFrontmatterField,
+  validateKnowledgePageProfile,
 } from './okf.js';
 
 /** Byte ranges that the Kernel searches: the body, the description and the tags. */
@@ -35,7 +39,8 @@ export function searchedRanges(
 export function readNotebookPage(
   id: string,
   content: string,
-  owner: KnowledgeOwnerScope['kind']
+  owner: KnowledgeOwnerScope['kind'],
+  scopeSchema?: ParseScopeKnowledgeSchemaResult
 ): {
   readonly id: string;
   readonly content: string;
@@ -45,11 +50,20 @@ export function readNotebookPage(
   readonly isSensitive: boolean;
   readonly sourceReferences: readonly string[];
   readonly textRanges: readonly { readonly start: number; readonly end: number }[];
+  readonly conformance: KnowledgeConformance;
+  readonly validationErrors: readonly KnowledgeValidationError[];
 } {
-  const { document, ok } = parseOkfDocument({ path: `knowledge/pages/${id}.md`, content });
+  const path = `knowledge/pages/${id}.md`;
+  const { document, ok } = parseOkfDocument({ path, content });
   const references = document && stringListFrontmatterField(document, 'source_refs');
   const sensitivity = document && stringFrontmatterField(document, 'sensitivity');
   const parsed = ok ? document : null;
+  const report = validateKnowledgePageProfile({
+    path,
+    content,
+    ...(parsed ? { document: parsed } : {}),
+    ...(scopeSchema ? { scopeSchema } : {}),
+  });
   return {
     id,
     content,
@@ -64,5 +78,7 @@ export function readNotebookPage(
     textRanges: parsed
       ? searchedRanges(content, parsed.body)
       : [{ start: 0, end: Buffer.byteLength(content) }],
+    conformance: report.conformance,
+    validationErrors: report.errors,
   };
 }

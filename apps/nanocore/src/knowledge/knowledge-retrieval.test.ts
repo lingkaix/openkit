@@ -70,9 +70,12 @@ function notebookOf(
       sensitivity: 'normal',
       sourceReferences: [],
       isOpen: true,
+      isSensitive: false,
       textRanges: document
         ? searchedRanges(content, document.body)
         : [{ start: 0, end: Buffer.byteLength(content) }],
+      conformance: 'scope-schema-valid',
+      validationErrors: [],
     });
   }
   const notebook = {

@@ -758,6 +758,32 @@ export function validateKnowledgePageCandidate(input: {
   /** Exact page scope supplied by current owner admission, including its retained Knowledge Base. */
   pageScopeId?: string;
 }): KnowledgeProfileValidationReport {
+  const report = validateKnowledgePageProfile(input);
+  if (report.conformance !== 'scope-schema-valid') return report;
+  const document =
+    input.document ?? parseOkfDocument({ path: input.path, content: input.content }).document;
+  if (!document) return report;
+
+  const referenceErrors = knowledgeReferenceErrors(
+    document,
+    input.registeredSources,
+    input.knowledgeIds,
+    input.resolvedReferences,
+    input.pageScopeId
+  );
+
+  return referenceErrors.length === 0 ? report : { ...report, errors: referenceErrors };
+}
+
+/** Profile and Scope Schema of one page, without the references that depend on who may read it. */
+export function validateKnowledgePageProfile(input: {
+  readonly path: string;
+  readonly content: string;
+  readonly document?: OkfDocument;
+  readonly scopeSchemaText?: string;
+  readonly scopeSchema?: ParseScopeKnowledgeSchemaResult;
+  readonly expectedOwnerScope?: KnowledgeOwnerScope;
+}): KnowledgeProfileValidationReport {
   const parsed = input.document
     ? { ok: true as const, document: input.document, errors: [] as [] }
     : parseOkfDocument({ path: input.path, content: input.content });
@@ -782,25 +808,11 @@ export function validateKnowledgePageCandidate(input: {
     return buildReport('OpenKit-profile-valid', parsedSchema.errors);
   }
 
-  const schemaReport = validateScopeKnowledgeSchema(
+  return validateScopeKnowledgeSchema(
     parsed.document,
     parsedSchema.schema,
     input.expectedOwnerScope
   );
-
-  if (schemaReport.conformance !== 'scope-schema-valid') {
-    return schemaReport;
-  }
-
-  const referenceErrors = knowledgeReferenceErrors(
-    parsed.document,
-    input.registeredSources,
-    input.knowledgeIds,
-    input.resolvedReferences,
-    input.pageScopeId
-  );
-
-  return referenceErrors.length === 0 ? schemaReport : { ...schemaReport, errors: referenceErrors };
 }
 
 /**

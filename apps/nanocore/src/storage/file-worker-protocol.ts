@@ -9,7 +9,11 @@ import type {
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
-import type { OkfDocument } from '../knowledge/okf.js';
+import type {
+  KnowledgeConformance,
+  KnowledgeValidationError,
+  OkfDocument,
+} from '../knowledge/okf.js';
 import type {
   FileWorkerGatewaySupplyObservation,
   GatewaySupplySubscriptionPairInput,
@@ -124,6 +128,7 @@ export type FileWorkerRequest =
       readonly repoPath: string;
       readonly revision: string;
       readonly ownerKind: KnowledgeOwnerScope['kind'];
+      readonly scopeSchemaText: string;
     }
   | {
       readonly id: number;
@@ -748,6 +753,8 @@ export interface FileWorkerStoredNotebookPage {
   readonly isSensitive: boolean;
   readonly sourceReferences: readonly string[];
   readonly textRanges: readonly { readonly start: number; readonly end: number }[];
+  readonly conformance: KnowledgeConformance;
+  readonly validationErrors: readonly KnowledgeValidationError[];
 }
 
 /** The pages of one notebook revision, read inside the file worker. */

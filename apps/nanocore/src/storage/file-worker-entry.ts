@@ -64,7 +64,7 @@ import {
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { validateNotebookCandidate } from '../knowledge/notebook-validation.js';
-import { parseOkfDocument } from '../knowledge/okf.js';
+import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
@@ -1030,8 +1030,12 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         sources: true,
       });
       const pages: FileWorkerStoredNotebookPage[] = [];
+      // Retrieval used to validate every candidate page on Main after the parse moved here.
+      const scopeSchema = parseScopeKnowledgeSchema(request.scopeSchemaText);
       for (const id of pageIds)
-        pages.push(readNotebookPage(id, snapshot.files[`${id}.md`] as string, request.ownerKind));
+        pages.push(
+          readNotebookPage(id, snapshot.files[`${id}.md`] as string, request.ownerKind, scopeSchema)
+        );
       const answer: FileWorkerStoredNotebook = {
         pages,
         pointerTexts: snapshot.sources ?? {},

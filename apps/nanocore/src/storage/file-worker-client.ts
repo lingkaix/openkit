@@ -594,6 +594,7 @@ export function fileWorkerReadNotebookPages(
     readonly repoPath: string;
     readonly revision: string;
     readonly ownerKind: 'workspace' | 'user' | 'server';
+    readonly scopeSchemaText: string;
   },
   signal?: AbortSignal
 ): Promise<FileWorkerStoredNotebook> {
@@ -603,6 +604,7 @@ export function fileWorkerReadNotebookPages(
       repoPath: input.repoPath,
       revision: input.revision,
       ownerKind: input.ownerKind,
+      scopeSchemaText: input.scopeSchemaText,
     },
     signal
   );

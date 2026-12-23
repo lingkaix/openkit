@@ -12,13 +12,14 @@ import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
 import { pageScopeOf } from './notebook-edit.js';
 import { readNotebookPage } from './notebook-page-read.js';
 import {
+  type KnowledgeConformance,
+  type KnowledgeValidationError,
+  knowledgeReferenceErrors,
   type OkfDocument,
   parseKnowledgePageSourceReference,
-  parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
   stringListFrontmatterField,
-  validateKnowledgePageCandidate,
 } from './okf.js';
 import type { SourcePointer } from './source-pointers.js';
 import {
@@ -64,6 +65,9 @@ export interface NotebookPage {
   readonly isSensitive: boolean;
   /** Byte ranges that the Kernel searches. */
   readonly textRanges: readonly { readonly start: number; readonly end: number }[];
+  /** Profile and Scope Schema of this page, without its references. */
+  readonly conformance: KnowledgeConformance;
+  readonly validationErrors: readonly KnowledgeValidationError[];
 }
 
 /** A notebook at the revision that was current when it was read. */
@@ -201,6 +205,7 @@ export async function readStoredNotebook(
         repoPath: notebook.path,
         revision,
         ownerKind: ownerScope.kind,
+        scopeSchemaText: given.scopeSchemaText,
       },
       signal
     );
@@ -364,8 +369,6 @@ export function openNotebook(
   }
 
   const contradicted = unresolvedNotebookSubjects(all, pageScopeId);
-  // Each exclusion used to parse the same Scope Schema again; mixed retrieval still held Main.
-  const scopeSchema = parseScopeKnowledgeSchema(scopeSchemaText);
   const knowledgeIds = new Set(
     [...all.values()].flatMap(({ document }) =>
       document ? [stringFrontmatterField(document, 'openkit_entry_id') ?? document.conceptId] : []
@@ -398,19 +401,20 @@ export function openNotebook(
       ...(contentDigest ? { eligibilityReason } : {}),
     });
     if (!document) return lower('parse_invalid');
-    const { conformance, errors } = validateKnowledgePageCandidate({
-      path: `knowledge/pages/${page.id}.md`,
-      content: page.content,
-      document,
-      pageScopeId,
-      scopeSchema,
-      registeredSources,
-      knowledgeIds,
-      // Whatever an open page cites was found.
-      resolvedReferences: new Set(page.isOpen ? page.sourceReferences : []),
-    });
-    if (conformance !== 'scope-schema-valid') return lower('scope_conformance_failed');
+    if (page.conformance !== 'scope-schema-valid') return lower('scope_conformance_failed');
     if (!page.isOpen) return { reason: 'policy_excluded', contentDigest: null };
+    // The file worker already checked the profile and the Scope Schema of these bytes.
+    const errors = [
+      ...page.validationErrors,
+      ...knowledgeReferenceErrors(
+        document,
+        registeredSources,
+        knowledgeIds,
+        // Whatever an open page cites was found.
+        new Set(page.isOpen ? page.sourceReferences : []),
+        pageScopeId
+      ),
+    ];
     if (errors.length > 0) return lower('validation_errors');
     const field = (name: string) => stringFrontmatterField(document, name);
     const state = field('openkit_status') as PageState;
