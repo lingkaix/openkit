@@ -169,7 +169,7 @@ export function admitWorkerTurnEffects(
 export function admitWorkerTurn(
   writer: HistoryWriter,
   thread: ThreadRow,
-  turn: Pick<Turn, 'id' | 'triggerActor'> & {
+  turn: Pick<Turn, 'id' | 'triggerActor' | 'fileInputs'> & {
     readonly triggerSource: NonNullable<Turn['triggerSource']>;
   },
   facts: WorkerTurnFacts,

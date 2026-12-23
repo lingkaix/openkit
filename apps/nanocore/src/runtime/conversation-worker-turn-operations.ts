@@ -12,8 +12,10 @@ import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
 import {
   type ConversationMessageContent,
   messageSemantics,
+  messageTitle,
   parseMessageContent,
   personMessage,
+  publishMessageFiles,
   selectedArtifacts,
   selectionItemIds,
   selectionItems,
@@ -215,7 +217,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
             completedAt: null,
             durationMs: null,
           },
-          preview: (input.text || artifacts[0]?.title || written.thread.name || 'Task').slice(
+          preview: (messageTitle(input, artifacts) || written.thread.name || 'Task').slice(
             0,
             NAME_LENGTH
           ),
@@ -245,7 +247,10 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
             handoff,
           ],
         });
-        createThread(writer, taskThread(input, artifacts[0]?.title, written.thread, threadId, now));
+        createThread(
+          writer,
+          taskThread(input, messageTitle(input, artifacts), written.thread, threadId, now)
+        );
       }
 
       admitWorkerTurn(
@@ -255,26 +260,27 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
           id: turnId,
           triggerActor: actor,
           triggerSource: { kind: 'handoff', summary: 'Task Worker handoff.' },
+          ...(input.fileInputs ? { fileInputs: input.fileInputs } : {}),
         },
         facts,
         input.ingress
       );
       putItems(writer, turnId, selectionItems(input, artifacts, { threadId, turnId, at: now }));
       audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);
+      publishMessageFiles(input, { threadId, turnId });
     },
   },
 });
 
 /** The Thread of a new Task. The whole Workspace sees it, whoever started it (`A-POL-53`). */
 function taskThread(
-  { owner, text: words }: GiveToWorkerInput,
-  /** Names a Task that a person starts with an Artifact and no words. */
-  artifactTitle: string | undefined,
+  { owner }: GiveToWorkerInput,
+  title: string | undefined,
   from: Thread,
   id: string,
   now: string
 ): Thread {
-  const name = ((words.trim() || artifactTitle) ?? '').split(/\r?\n/, 1)[0]!.slice(0, NAME_LENGTH);
+  const name = (title ?? '').trim().split(/\r?\n/, 1)[0]!.slice(0, NAME_LENGTH);
   return {
     id,
     owner,

@@ -25,7 +25,10 @@ import type { EntryPort } from './operation-invocation.js';
 type RouteContext = Context<{ Variables: AuthVariables }>;
 
 /** Handles an operation whose request body is a stream of files instead of JSON. */
-export type FileBodyHandler = (context: RouteContext) => Promise<Response>;
+export type FileBodyHandler = (
+  context: RouteContext,
+  requestId: string | undefined
+) => Promise<Response>;
 
 /** Registers one HTTP route for each JSON operation. The invoker validates and admits every call. */
 export function registerOperationJsonRoutes(input: {
@@ -47,6 +50,7 @@ export function registerOperationJsonRoutes(input: {
         const bootstrap = operationUsesBootstrapSecret(definition);
         if (bootstrap && c.get('bootstrapSecretAdmission') !== true)
           throw new OperationError('core.auth.unauthenticated', 'Authentication required.', 401);
+        const requestId = readRequestId(definition, c.req.header('x-openkit-request-id'));
         if (
           definition.binaryRequestBody &&
           c.req.header('content-type') === definition.binaryRequestBody.mediaType
@@ -59,10 +63,9 @@ export function registerOperationJsonRoutes(input: {
               503
             );
           return definition.mutating && input.trackMutating
-            ? await input.trackMutating(id, () => handler(c))
-            : await handler(c);
+            ? await input.trackMutating(id, () => handler(c, requestId))
+            : await handler(c, requestId);
         }
-        const requestId = readRequestId(definition, c.req.header('x-openkit-request-id'));
         const args = bindRequestId(id, definition, await readOperationBody(c, id), requestId);
         const entry: OperationInvocationContext = bootstrap
           ? { kind: 'bootstrap', delivery: 'human', signal: c.req.raw.signal }

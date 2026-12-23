@@ -6,7 +6,7 @@ import type {
 import type { Turn } from '@openkit/protocol';
 import type { AttentionSource } from '../attention.js';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
-import type { CoreServices } from '../composition/core-module.js';
+import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { type AssistantTurns, assistantResultItem } from '../internal-agents/assistant-turn.js';
 import {
@@ -21,6 +21,7 @@ import type { TurnExecution } from '../runtime/turn-execution.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
+import { type CheckMessage, createMessageFileBody, sendWithoutBytes } from './message-files.js';
 import { readConversationNavigation } from './navigation.js';
 import { listConversationTargets } from './targets.js';
 import { createWorkerMessages } from './worker-messages.js';
@@ -38,7 +39,12 @@ export function createConversationOperations(
   execution: TurnExecution | undefined,
   admission: TurnAdmission,
   attention: AttentionSource
-): Pick<Operations, 'conversation.navigation' | 'conversation.targets' | 'conversation.submit'> {
+): Pick<CoreModule, 'fileBodies'> & {
+  readonly operations: Pick<
+    Operations,
+    'conversation.navigation' | 'conversation.targets' | 'conversation.submit'
+  >;
+} {
   const { dataRoot, runtimeConfig } = services;
   const assistant = createAssistantReplies(services, gateway, turns);
   const workers = createWorkerMessages(admission);
@@ -64,7 +70,49 @@ export function createConversationOperations(
       ),
     });
 
-  return {
+  /** Checks a message against the facts of this moment. It stores nothing. */
+  const checkMessage: CheckMessage = async ({ workspaceId, ...request }, context) => {
+    assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+    const actor = publicOperationActor(context);
+    const place = await readConversationPlace(
+      historyOf(workspaceId, context),
+      request.threadId
+    ).catch((error: unknown) => {
+      if (error instanceof OperationError && error.code === 'not_found')
+        throw conflict('target_missing', 'Conversation Thread is unavailable.', error);
+      throw error;
+    });
+    if (place.thread.entryPath !== 'conversation')
+      throw conflict(
+        'thread_entry_path_mismatch',
+        'Conversation submission cannot continue this Thread.'
+      );
+
+    // The connection of the caller does not limit the run, so its signal is not passed on.
+    const history = workspaceHistory(dataRoot, workspaceId, context.caller);
+    const message = {
+      request,
+      thread: place.thread,
+      history,
+      actor,
+      actorRef: context.actorRef,
+      authentication: context.authentication ?? null,
+      ingress: context.ingress,
+    };
+    // A repeat gets the first result, also when the same message would be refused by now.
+    const required = () => requireTarget(targetsOf(workspaceId, context, place), request);
+    if (request.targetRef !== ASSISTANT_TARGET_REF) {
+      context.observeSuccessStatus?.(202);
+      return workers.check(message, place.workerTurn?.agentId ?? null, required);
+    }
+    const { isRepeat, reply } = await assistant.check(message, required);
+    return {
+      isRepeat,
+      send: async (files) => answered(await reply(files), workspaceId, request.targetRef),
+    };
+  };
+
+  const operations: ReturnType<typeof createConversationOperations>['operations'] = {
     'conversation.navigation': ({ workspaceId, limit, cursor }, context) =>
       readConversationNavigation(
         historyOf(workspaceId, context),
@@ -83,44 +131,12 @@ export function createConversationOperations(
         threadId ? await readConversationPlace(historyOf(workspaceId, context), threadId) : null
       ),
 
-    'conversation.submit': async ({ workspaceId, ...request }, context) => {
-      assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
-      const actor = publicOperationActor(context);
-      const place = await readConversationPlace(
-        historyOf(workspaceId, context),
-        request.threadId
-      ).catch((error: unknown) => {
-        if (error instanceof OperationError && error.code === 'not_found')
-          throw conflict('target_missing', 'Conversation Thread is unavailable.', error);
-        throw error;
-      });
-      if (place.thread.entryPath !== 'conversation')
-        throw conflict(
-          'thread_entry_path_mismatch',
-          'Conversation submission cannot continue this Thread.'
-        );
-
-      // The connection of the caller does not limit the run, so its signal is not passed on.
-      const history = workspaceHistory(dataRoot, workspaceId, context.caller);
-      const message = {
-        request,
-        thread: place.thread,
-        history,
-        actor,
-        actorRef: context.actorRef,
-        authentication: context.authentication ?? null,
-        ingress: context.ingress,
-      };
-      const required = () => requireTarget(targetsOf(workspaceId, context, place), request);
-      // A repeat gets the first result, also when the same message would be refused by now.
-      if (request.targetRef !== ASSISTANT_TARGET_REF) {
-        context.observeSuccessStatus?.(202);
-        return workers.give(message, place.workerTurn?.agentId ?? null, required);
-      }
-      if (!(await assistant.isRepeat(message))) required();
-      const turn = await assistant.reply(message);
-      return answered(turn, workspaceId, request.targetRef);
-    },
+    'conversation.submit': async (input, context) =>
+      sendWithoutBytes(await checkMessage(input, context), input),
+  };
+  return {
+    operations,
+    fileBodies: { 'conversation.submit': createMessageFileBody(services, checkMessage) },
   };
 }
 
@@ -139,7 +155,7 @@ function requireTarget(
       target.availability === 'busy' ? 'thread_busy' : 'target_unavailable',
       target.unavailableReason ?? 'Conversation target is unavailable.'
     );
-  const { logicalModelId, workerStorageChoice, fileInputs } = request;
+  const { logicalModelId, workerStorageChoice } = request;
   if (logicalModelId && !target.logicalModels.some(({ id }) => id === logicalModelId))
     throw conflict(
       'model_not_allowed',
@@ -149,12 +165,6 @@ function requireTarget(
     throw conflict(
       'worker_storage_choice_not_applicable',
       'Worker environment choice is not accepted for this conversation target.'
-    );
-  if (fileInputs?.length)
-    throw new OperationError(
-      'operation_storage_unavailable',
-      'This server cannot take files with a message now. The message was not sent.',
-      503
     );
   return target;
 }

@@ -48,6 +48,7 @@ import {
   visibleThread,
   writerOf,
 } from './thread-command-operations.js';
+import { publishTurnFiles } from './turn-files.js';
 
 type CaptureCoverage = z.infer<typeof StoredCaptureCoverageV1Schema>;
 
@@ -59,6 +60,10 @@ export interface ConversationMessageContent {
   readonly reasoningEffort?: Turn['reasoningEffort'];
   /** The Artifact versions that the person points to. The Turn shows each of them. */
   readonly artifacts?: readonly ArtifactSelection[] | undefined;
+  /** The files that the person sends, in order. The Turn that gets the message keeps them. */
+  readonly fileInputs?: Turn['fileInputs'];
+  /** Where the uploaded files are until the message is stored. A repeat does not need them. */
+  readonly filesPath?: string | undefined;
   /** What else the person asked for. It is not stored, but a repeat must ask for the same. */
   readonly conditions?: Readonly<Record<string, unknown>> | undefined;
   /** Directory of the Workspace's files, in which the versions are kept. */
@@ -116,10 +121,12 @@ export function conversationTurnId(input: MessageIdentity): string {
 
 /** Reads what a person sends. */
 export function parseMessageContent(payload: unknown): ConversationMessageContent {
-  const { logicalModelId, reasoningEffort, artifacts, conditions } =
+  const { logicalModelId, reasoningEffort, artifacts, fileInputs, filesPath, conditions } =
     payload as Partial<ConversationMessageContent>;
   const effort = StoredTurnPayloadV1Shape.reasoningEffort.safeParse(reasoningEffort);
   if (!effort.success) return refuse('invalid_request', 'reasoning-effort');
+  const files = StoredTurnPayloadV1Shape.fileInputs.safeParse(fileInputs);
+  if (!files.success) return refuse('invalid_request', 'file-inputs');
   const ids = (artifacts ?? []).map((one) => `${one.artifactId}:${one.artifactVersion}`);
   if (new Set(ids).size !== ids.length) return refuse('invalid_request', 'artifacts');
   return {
@@ -129,6 +136,8 @@ export function parseMessageContent(payload: unknown): ConversationMessageConten
     workspaceRoot: text(payload, 'workspaceRoot'),
     ...(effort.data === undefined ? {} : { reasoningEffort: effort.data }),
     ...(ids.length > 0 ? { artifacts } : {}),
+    ...(files.data?.length ? { fileInputs: files.data } : {}),
+    ...(filesPath === undefined ? {} : { filesPath: text(payload, 'filesPath') }),
     ...(conditions && Object.keys(conditions).length > 0 ? { conditions } : {}),
   };
 }
@@ -140,6 +149,7 @@ export const messageSemantics = (message: ConversationMessageContent) => ({
   targetRef: message.targetRef,
   ...(message.reasoningEffort ? { reasoningEffort: message.reasoningEffort } : {}),
   ...(message.artifacts ? { artifacts: message.artifacts } : {}),
+  ...(message.fileInputs ? { fileInputs: message.fileInputs } : {}),
   ...(message.conditions ? { conditions: message.conditions } : {}),
 });
 
@@ -240,6 +250,22 @@ export function selectedArtifacts(
     ({ artifactId, artifactVersion }) =>
       requireArtifactVersion(tx, request, artifactId, artifactVersion).artifact
   );
+}
+
+/** What names a message that a person sent without words: the first thing that it carries. */
+export const messageTitle = (
+  { text: words, fileInputs }: ConversationMessageContent,
+  artifacts: ReturnType<typeof selectedArtifacts>
+): string | undefined => (words.trim() ? words : (artifacts[0]?.title ?? fileInputs?.[0]?.name));
+
+/** Gives the files of a message to its Turn. Nothing can refuse the message after this. */
+export function publishMessageFiles(
+  input: ConversationMessageContent,
+  turn: { readonly threadId: string; readonly turnId: string }
+): void {
+  if (Boolean(input.fileInputs) !== Boolean(input.filesPath))
+    refuse('invalid_request', 'message-files');
+  publishTurnFiles(input, turn);
 }
 
 /**
@@ -354,6 +380,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
           error: null,
           agentId: input.agentId,
           ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+          ...(input.fileInputs ? { fileInputs: input.fileInputs } : {}),
           agentProfileId: null,
           configVersion: null,
           // The person's own words start it. What it reads later can only add to this.
@@ -362,7 +389,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
           completedAt: null,
           durationMs: null,
         },
-        preview: (input.text || artifacts[0]?.title || input.name).slice(0, 120),
+        preview: (messageTitle(input, artifacts) || input.name).slice(0, 120),
         start: false,
         captureCoverage: input.captureCoverage,
       });
@@ -374,6 +401,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       ]);
       startTurn(writer, turnId);
       audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);
+      publishMessageFiles(input, { threadId, turnId });
     },
   },
   place: {

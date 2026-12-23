@@ -17,13 +17,6 @@ export function createConversationsModule(
 ): CoreModule {
   return {
     owner: 'Conversations',
-    operations: createConversationOperations(
-      services,
-      gateway,
-      turns,
-      execution,
-      admission,
-      attention
-    ),
+    ...createConversationOperations(services, gateway, turns, execution, admission, attention),
   };
 }

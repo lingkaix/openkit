@@ -237,11 +237,14 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     submit: async (
       history: WorkspaceHistoryScope,
       message: ConversationMessage,
-      role: AssistantRole
+      role: AssistantRole,
+      /** Learns that the message is stored, while its answer is still to come. */
+      stored?: () => void
     ): Promise<Turn> => {
       const { turn, replayed } = await submitConversationTurn(history, message);
       // Nothing may be awaited before this: a repeat gets its reply later and must find the run.
       if (!replayed) start(turn, history, role);
+      stored?.();
       const turnId = conversationTurnId(message);
       // A failure to end the Turn shows in the stored Turn, which is read next.
       await runs.get(turnId)?.ended;

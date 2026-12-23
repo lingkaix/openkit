@@ -1,7 +1,13 @@
-import { createReadStream } from 'node:fs';
+import { rename } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { ArtifactVersion, ArtifactVersionRecord } from '@openkit/protocol';
-import { verifyCanonicalFileAsync } from '@openkit/storage';
+import {
+  createPrivateTree,
+  ensureTreeDirectory,
+  removePrivateTree,
+  syncTreeDirectory,
+} from '@openkit/storage';
 import {
   artifactStorageOperations,
   type CommitArtifactVersionInput,
@@ -18,8 +24,9 @@ import {
 import {
   ArtifactPayloadCleanupError,
   ArtifactPayloadIntegrityError,
-  type StagedArtifactPayload,
+  openVerifiedPayload,
   stageArtifactPayload,
+  UPLOAD_PREFIX,
 } from './storage/artifacts/file-payload.js';
 import { artifactFilePayloadPath } from './storage/artifacts/file-records.js';
 import { contentMount } from './storage/content-body.js';
@@ -27,8 +34,10 @@ import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
-/** Metadata and the accepting transaction of one version, beside the uploaded bytes. */
-const VERSION_RECORD_BYTES = 65_536n;
+/** Metadata and the accepting transaction, beside the uploaded bytes. */
+const RECORD_BYTES = 65_536n;
+/** What a file system needs for one file and its directory, beside the bytes of the file. */
+const FILE_BYTES = 8192n;
 
 const { ops } = artifactStorageOperations;
 
@@ -138,14 +147,112 @@ export async function introduceArtifact(
     .value;
 }
 
+/** One file of an upload, as its sender describes it. */
+interface ExpectedFile {
+  readonly byteLength: number;
+  readonly contentDigest: string;
+  /** Starts to read the bytes. The files are opened one after the other, in their order. */
+  readonly open: () => Readable;
+}
+
+/** Files that are complete and exact, durable, and still private. */
+export interface UploadedFiles {
+  /** Holds each file as `<its place in the order>/payload`. An owner takes files by moving them. */
+  readonly directory: string;
+  /**
+   * Gives back the space of the upload, and removes what no owner took. It is called at the end by
+   * itself; call it before that when the work on the files goes on for long after they are stored.
+   */
+  readonly settle: () => Promise<void>;
+}
+
 /**
- * Receives one upload, verifies it, and hands its private path to `accept`.
+ * Receives an upload, verifies each file, and hands the private files to `accept`.
  *
- * Space for the upload and its record stays reserved until the private copy is gone. When that
+ * Space for the upload and its records stays reserved until the private copies are gone. When that
  * removal fails, the reservation stays too, because the space is still in use.
  */
-export async function withUploadedFile<T>(
+export async function withUploadedFiles<T>(
   input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    /** The directory of the Workspace that the files go to. */
+    readonly destination: 'artifacts' | 'threads';
+    readonly admission: FileStorageAdmission;
+    readonly files: readonly ExpectedFile[];
+    readonly signal?: AbortSignal | undefined;
+  },
+  accept: (files: UploadedFiles) => Promise<T>
+): Promise<T> {
+  const { files } = input;
+  const workspaceRoot = resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId);
+  const stagingParent = resolveDataRootPath(input.dataRoot, 'workspaces', '.staging');
+  const destination = resolveDataRootPath(workspaceRoot, input.destination);
+  const signal = input.signal ? { signal: input.signal } : {};
+  const none = { stagingBytes: 0n, extractionBytes: 0n, derivativeBytes: 0n, publicationBytes: 0n };
+  const stagingBytes = files.reduce(
+    (total, { byteLength }) => total + BigInt(byteLength) + FILE_BYTES,
+    0n
+  );
+  const reservation = await input.admission.reserveTargetsAsync(
+    [
+      { path: stagingParent, writes: { ...none, stagingBytes } },
+      { path: destination, writes: { ...none, publicationBytes: RECORD_BYTES } },
+    ],
+    { sameDevice: true, ...signal }
+  );
+  let directory: string | undefined;
+  let settled: Promise<void> | undefined;
+  const settle = () => {
+    settled ??= (async () => {
+      if (directory) await removePrivateTree(directory);
+      reservation.release();
+    })();
+    return settled;
+  };
+  let result: T;
+  try {
+    await ensureTreeDirectory(stagingParent);
+    directory = await createPrivateTree(stagingParent, UPLOAD_PREFIX);
+    for (const [index, file] of files.entries()) {
+      const source = file.open();
+      try {
+        const staged = await stageArtifactPayload({
+          workspaceRoot,
+          stagingParent: directory,
+          source,
+          expectedByteLength: file.byteLength,
+          expectedDigest: file.contentDigest,
+          reservation,
+          ...signal,
+        });
+        await rename(dirname(staged.path), join(directory, String(index)));
+      } finally {
+        source.destroy();
+      }
+    }
+    await syncTreeDirectory(directory);
+    await reservation.assertAvailableAsync();
+    result = await accept({ directory, settle });
+  } catch (error) {
+    if (error instanceof ArtifactPayloadCleanupError) throw error;
+    await settle().catch((cleanup) => {
+      throw new ArtifactPayloadCleanupError([error, cleanup], { cause: error });
+    });
+    throw error;
+  }
+  await settle();
+  return result;
+}
+
+/** Receives one file and hands its private path to `accept`. */
+export async function withUploadedFile<T>(
+  {
+    source,
+    byteLength,
+    contentDigest,
+    ...input
+  }: {
     readonly dataRoot: string;
     readonly workspaceId: string;
     readonly admission: FileStorageAdmission;
@@ -156,48 +263,17 @@ export async function withUploadedFile<T>(
   },
   accept: (path: string) => Promise<T>
 ): Promise<T> {
-  const workspaceRoot = resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId);
-  const stagingParent = resolveDataRootPath(input.dataRoot, 'workspaces', '.staging');
-  const destination = resolveDataRootPath(workspaceRoot, 'artifacts');
-  const signal = input.signal ? { signal: input.signal } : {};
-  const none = { stagingBytes: 0n, extractionBytes: 0n, derivativeBytes: 0n, publicationBytes: 0n };
-  let staged: StagedArtifactPayload | undefined;
   try {
-    const reservation = await input.admission.reserveTargetsAsync(
-      [
-        { path: stagingParent, writes: { ...none, stagingBytes: BigInt(input.byteLength) } },
-        { path: destination, writes: { ...none, publicationBytes: VERSION_RECORD_BYTES } },
-      ],
-      { sameDevice: true, ...signal }
+    return await withUploadedFiles(
+      {
+        ...input,
+        destination: 'artifacts',
+        files: [{ byteLength, contentDigest, open: () => source }],
+      },
+      ({ directory }) => accept(join(directory, '0', 'payload'))
     );
-    const settle = async () => {
-      await staged?.remove();
-      reservation.release();
-    };
-    let result: T;
-    try {
-      staged = await stageArtifactPayload({
-        workspaceRoot,
-        stagingParent,
-        source: input.source,
-        expectedByteLength: input.byteLength,
-        expectedDigest: input.contentDigest,
-        reservation,
-        ...signal,
-      });
-      await reservation.assertAvailableAsync();
-      result = await accept(staged.path);
-    } catch (error) {
-      if (error instanceof ArtifactPayloadCleanupError) throw error;
-      await settle().catch((cleanup) => {
-        throw new ArtifactPayloadCleanupError([error, cleanup], { cause: error });
-      });
-      throw error;
-    }
-    await settle();
-    return result;
   } finally {
-    input.source.destroy();
+    source.destroy();
   }
 }
 
@@ -245,22 +321,9 @@ export async function openArtifactContent(
 ): Promise<Readable> {
   const { content } = artifact;
   if (content.format !== 'file') return Readable.from([Buffer.from(content.body, 'utf8')]);
-  const path = artifactFilePayloadPath(workspaceFilesRoot(scope), artifact.id, artifact.version);
-  try {
-    await verifyCanonicalFileAsync(
-      path,
-      { byteLength: content.byteLength, contentDigest: artifact.contentDigest },
-      5,
-      scope.signal
-    );
-  } catch (cause) {
-    scope.signal?.throwIfAborted();
-    throw new OperationError('recovery_required', 'The Artifact original is unavailable.', 503, {
-      cause,
-    });
-  }
-  return createReadStream(path, {
-    highWaterMark: 65_536,
-    ...(scope.signal ? { signal: scope.signal } : {}),
-  });
+  return openVerifiedPayload(
+    artifactFilePayloadPath(workspaceFilesRoot(scope), artifact.id, artifact.version),
+    { byteLength: content.byteLength, contentDigest: artifact.contentDigest },
+    scope.signal
+  );
 }

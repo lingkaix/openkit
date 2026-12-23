@@ -19,7 +19,9 @@ import {
   type ConversationMessage,
   isConversationTurnSubmitted,
 } from '../runtime/conversation-turns.js';
+import { openTurnFile } from '../runtime/turn-files.js';
 import { getThread, type WorkspaceHistoryScope } from '../runtime/work-history.js';
+import type { ReceivedFiles } from './message-files.js';
 
 export const ASSISTANT_TARGET_REF = 'internal-role:assistant';
 /** The role under which people and administrators choose the model of the Personal Assistant. */
@@ -28,6 +30,11 @@ const NAME = 'The Assistant';
 
 /** How much of a selected Artifact a question holds. The Assistant can read the rest with a Tool. */
 const PREVIEW = { bytes: 2048, lines: 50 } as const;
+/** How much text of its files a question holds. No Tool reads the rest, so it is more than a preview. */
+const FILE_TEXT_BYTES = 49_152;
+/** How many files a question names one by one. */
+const NAMED_FILES = 100;
+const READABLE = /^(text\/(plain|markdown)|application\/json)$/;
 
 /** A message to the Personal Assistant, admitted for one person in one Thread. */
 export interface AssistantMessage {
@@ -40,13 +47,17 @@ export interface AssistantMessage {
   readonly ingress?: ConversationMessage['ingress'];
 }
 
+/** What a message carries besides words. A repeat must name the same. */
+export const contentOf = ({ artifactRefs, fileInputs }: SubmitConversationRequest) => ({
+  ...(artifactRefs.length > 0 ? { artifacts: artifactRefs } : {}),
+  ...(fileInputs?.length ? { fileInputs } : {}),
+});
+
 /** What a person set for a message besides its content. A repeat must name the same. */
 export const conditionsOf = ({
-  fileInputs,
   fileHandoffConfirmed,
   workerStorageChoice,
 }: SubmitConversationRequest): Readonly<Record<string, unknown>> => ({
-  ...(fileInputs?.length ? { fileInputs } : {}),
   ...(fileHandoffConfirmed ? { fileHandoffConfirmed } : {}),
   ...(workerStorageChoice ? { workerStorageChoice } : {}),
 });
@@ -107,7 +118,7 @@ export function createAssistantReplies(
       }),
       reasoningEffort: request.reasoningEffort,
       systemPrompt: assembleBuiltInSystemPrompt('quick-chat'),
-      text: await questionText({ ...history, signal }, request),
+      text: await questionText({ ...history, signal }, request, turn),
       tools: createAssistantTools({
         workspaceId,
         threadId: thread.id,
@@ -162,29 +173,40 @@ export function createAssistantReplies(
       targetRef: request.targetRef,
       captureCoverage: captureCoverageOf(runtimeConfig.current(), history.owner.workspaceId),
       reasoningEffort: request.reasoningEffort,
-      ...(request.artifactRefs.length > 0 ? { artifacts: request.artifactRefs } : {}),
+      ...contentOf(request),
       conditions: conditionsOf(request),
     };
   }
 
   return {
-    /** Whether this message was accepted before. The same request with other content is refused. */
-    isRepeat: (message: AssistantMessage): Promise<boolean> =>
-      isConversationTurnSubmitted(message.history, submission(message)),
-    /** Answers one message. A repeat of the request returns the first Turn and asks no model. */
-    reply: async (message: AssistantMessage): Promise<Turn> => {
+    /**
+     * Checks one message. The same request with other content is refused.
+     *
+     * @param required Checks a new message against what the Assistant offers now.
+     */
+    check: async (message: AssistantMessage, required: () => void) => {
+      const isRepeat = await isConversationTurnSubmitted(message.history, submission(message));
+      if (!isRepeat) required();
       await requireConversation(message.actor, message.thread);
-      return await turns.submit(message.history, submission(message), {
-        name: NAME,
-        answer: (run) => answer(message, run),
-      });
+      return {
+        isRepeat,
+        /** Answers the message. A repeat of the request returns the first Turn and asks no model. */
+        reply: (files: ReceivedFiles | null): Promise<Turn> =>
+          turns.submit(
+            message.history,
+            { ...submission(message), filesPath: files?.path },
+            { name: NAME, answer: (run) => answer(message, run) },
+            files?.stored
+          ),
+      };
     },
   };
 
-  /** The words of the person, followed by the start of each Artifact that they point to. */
+  /** The words of the person, followed by the start of each Artifact and file that they sent. */
   async function questionText(
     history: WorkspaceHistoryScope,
-    { input, artifactRefs }: AssistantMessage['request']
+    { input, artifactRefs }: AssistantMessage['request'],
+    turn: AssistantRun['turn']
   ): Promise<string> {
     const previews = await Promise.all(
       artifactRefs.map(async ({ artifactId, artifactVersion }) => {
@@ -194,24 +216,58 @@ export function createAssistantReplies(
         const bytes =
           content.format === 'file' ? content.byteLength : Buffer.byteLength(content.body);
         const readable =
-          content.format !== 'file' ||
-          (/^(text\/(plain|markdown)|application\/json)$/.test(content.mediaType) &&
-            bytes <= PREVIEW.bytes);
+          content.format !== 'file' || (READABLE.test(content.mediaType) && bytes <= PREVIEW.bytes);
         if (!readable) return `${identity}: a file of ${bytes} bytes.`;
         const body =
           content.format === 'file'
             ? Buffer.concat(await (await openArtifactContent(history, record)).toArray())
             : Buffer.from(content.body);
-        // `stream` leaves out a character that the limit cuts in two.
-        const text = new TextDecoder()
-          .decode(body.subarray(0, PREVIEW.bytes), { stream: true })
+        const text = decoded(body.subarray(0, PREVIEW.bytes))
           .split('\n')
           .slice(0, PREVIEW.lines)
           .join('\n');
-        const shown = Buffer.byteLength(text);
-        return `${identity} (${shown < bytes ? `the first ${shown} of ${bytes} bytes` : 'complete text'}):\n${text}`;
+        return shownText(identity, text, bytes);
       })
     );
-    return [input, ...previews].filter(Boolean).join('\n\n');
+    return [input, ...previews, ...(await filesText(history, turn))].filter(Boolean).join('\n\n');
   }
+}
+
+/** The files of a message, with their text as far as a question has room for it. */
+async function filesText(
+  history: WorkspaceHistoryScope,
+  turn: AssistantRun['turn']
+): Promise<string[]> {
+  const files = turn.fileInputs ?? [];
+  let room = FILE_TEXT_BYTES;
+  const shown: string[] = [];
+  for (const [ordinal, file] of files.slice(0, NAMED_FILES).entries()) {
+    const { name, mediaType, sizeBytes } = file;
+    const identity = `File ${JSON.stringify(name)} (${mediaType})`;
+    if (!READABLE.test(mediaType) || (room === 0 && sizeBytes > 0)) {
+      shown.push(`${identity}: ${sizeBytes} bytes that are not shown here.`);
+      continue;
+    }
+    const parts: Buffer[] = [];
+    let length = 0;
+    for await (const part of await openTurnFile(history, turn, ordinal, file, history.signal)) {
+      parts.push(part);
+      length += part.byteLength;
+      if (length >= room) break;
+    }
+    const text = decoded(Buffer.concat(parts).subarray(0, room));
+    room -= Math.min(room, length);
+    shown.push(shownText(identity, text, sizeBytes));
+  }
+  if (files.length > shown.length)
+    shown.push(`${files.length - shown.length} more files that are not shown here.`);
+  return shown;
+}
+
+/** The text of the first bytes. `stream` leaves out a character that the limit cuts in two. */
+const decoded = (bytes: Uint8Array) => new TextDecoder().decode(bytes, { stream: true });
+
+function shownText(identity: string, text: string, byteLength: number): string {
+  const shown = Buffer.byteLength(text);
+  return `${identity} (${shown < byteLength ? `the first ${shown} of ${byteLength} bytes` : 'complete text'}):\n${text}`;
 }

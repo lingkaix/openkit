@@ -70,7 +70,7 @@ export interface WorkerInput {
  */
 export async function readWorkerInput(
   scope: WorkspaceHistoryScope,
-  { id: turnId, threadId, items }: Turn
+  { id: turnId, threadId, items, fileInputs }: Turn
 ): Promise<WorkerInput | null> {
   const target = (await historyTarget(scope, 'read')) as StorageDbTarget<'workspace'>;
   const outcomes = await getCoreStorageClient(scope.dataRoot).read(
@@ -82,7 +82,7 @@ export async function readWorkerInput(
   const message = items.find(({ id }) => id === workerInputId(turnId));
   const parts = [
     message?.type === 'user-message' ? message.text.trim() && message.text : undefined,
-    message?.type === 'user-message' && !message.text.trim() && withoutWords(items),
+    message?.type === 'user-message' && !message.text.trim() && withoutWords(items, fileInputs),
     outcomes &&
       `What became of your earlier requests in this Thread, as JSON:\n${JSON.stringify(outcomes.outcomes)}`,
   ];
@@ -96,10 +96,18 @@ export async function readWorkerInput(
     : null;
 }
 
-/** A person can send an Artifact without a word. The Worker then learns what it got, and that nobody asked for more. */
-function withoutWords(items: Turn['items']): string {
-  const titles = items.flatMap((item) => (item.type === 'artifact-reference' ? [item.title] : []));
-  return `The person sent this without words: ${JSON.stringify(titles)}. Read it, tell the person what is in it, and ask what to do with it if that is not clear.`;
+/** How many of the things in a message its words name one by one. */
+const NAMED_CONTENT = 100;
+
+/** A person can send Artifacts and files without a word. The Worker then learns what it got, and that nobody asked for more. */
+function withoutWords(items: Turn['items'], fileInputs: Turn['fileInputs'] = []): string {
+  const titles = [
+    ...items.flatMap((item) => (item.type === 'artifact-reference' ? [item.title] : [])),
+    ...fileInputs.map(({ name }) => name),
+  ];
+  const more = titles.length - NAMED_CONTENT;
+  const named = `${JSON.stringify(titles.slice(0, NAMED_CONTENT))}${more > 0 ? ` and ${more} more` : ''}`;
+  return `The person sent this without words: ${named}. Read it, tell the person what is in it, and ask what to do with it if that is not clear.`;
 }
 
 /** The one attempt that gives an input to a Worker. */

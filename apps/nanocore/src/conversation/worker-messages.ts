@@ -1,7 +1,4 @@
-import type {
-  ConversationTargetCatalog,
-  SubmitConversationResponse,
-} from '@openkit/app-api-schemas';
+import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { OperationError } from '../operation-error.js';
 import {
   findWorkerMessage,
@@ -12,7 +9,8 @@ import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { getTurn } from '../runtime/work-history.js';
 import { projectProductTurn } from '../turn-error-presentation.js';
-import { type AssistantMessage, conditionsOf } from './assistant-reply.js';
+import { type AssistantMessage, conditionsOf, contentOf } from './assistant-reply.js';
+import type { CheckedMessage } from './message-files.js';
 import { agentOfWorkspaceWorker, isThreadWorker } from './targets.js';
 
 type Target = ConversationTargetCatalog['targets'][number];
@@ -25,12 +23,16 @@ type Target = ConversationTargetCatalog['targets'][number];
  */
 export function createWorkerMessages(admission: TurnAdmission) {
   return {
-    /** @param requireTarget Checks a new message and says what its target offers now. */
-    give: async (
+    /**
+     * Checks one message. The same request with other content is refused.
+     *
+     * @param requireTarget Checks a new message and says what its target offers now.
+     */
+    check: async (
       message: AssistantMessage,
       threadAgentId: string | null,
       requireTarget: () => Target
-    ): Promise<SubmitConversationResponse> => {
+    ): Promise<CheckedMessage> => {
       const { actor, history, request, thread } = message;
       const { workspaceId } = history.owner;
       const { input, logicalModelId, reasoningEffort, requestId, targetRef } = request;
@@ -47,57 +49,64 @@ export function createWorkerMessages(admission: TurnAdmission) {
         logicalModelId: logicalModelId ?? null,
         targetRef,
         reasoningEffort,
-        ...(request.artifactRefs.length > 0 ? { artifacts: request.artifactRefs } : {}),
+        ...contentOf(request),
         conditions: conditionsOf(request),
       };
-      let work = await findWorkerMessage(history, sent);
-      if (!work || work.status === 'pending') {
-        if (!work) {
-          const target = requireTarget();
-          // The whole Workspace sees a Task, so nothing leaves a private conversation unasked (`A-POL-53`).
-          if (newTask && thread.visibility === 'private' && !request.fileHandoffConfirmed)
-            throw new OperationError(
-              'file_handoff_confirmation_required',
-              'The whole Workspace can see a Task. Confirm that this message may leave your private conversation.',
-              403
-            );
-          const agentId = newTask ? agentOfWorkspaceWorker(targetRef) : threadAgentId;
-          const facts = admission.checkWorkerTurn('turn.start', actor, workspaceId, {
-            input,
-            ...(agentId ? { agentId } : {}),
-            ...(agentId && target.profileId ? { profileId: target.profileId } : {}),
-            ...(logicalModelId ? { modelId: logicalModelId } : {}),
-            ...(reasoningEffort ? { reasoningEffort } : {}),
-          });
-          work = await giveToWorker(history, sent, facts);
-        }
-        // A repeat hands over a Turn that the first request stored and could not hand over.
-        await admission.begin({ workspaceId, threadId: work.threadId, turnId: work.id }, actor, {
-          requestId,
-          modelId: work.logicalModelId ?? logicalModelId,
-          ...(request.workerStorageChoice
-            ? { workerStorageChoice: request.workerStorageChoice }
-            : {}),
+      /** What the admission decides about a new message. */
+      const admitted = () => {
+        const target = requireTarget();
+        // The whole Workspace sees a Task, so nothing leaves a private conversation unasked (`A-POL-53`).
+        if (newTask && thread.visibility === 'private' && !request.fileHandoffConfirmed)
+          throw new OperationError(
+            'file_handoff_confirmation_required',
+            'The whole Workspace can see a Task. Confirm that this message may leave your private conversation.',
+            403
+          );
+        const agentId = newTask ? agentOfWorkspaceWorker(targetRef) : threadAgentId;
+        return admission.checkWorkerTurn('turn.start', actor, workspaceId, {
+          input,
+          ...(agentId ? { agentId } : {}),
+          ...(agentId && target.profileId ? { profileId: target.profileId } : {}),
+          ...(logicalModelId ? { modelId: logicalModelId } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
         });
-      }
-      const turn = await getTurn(history, work.id);
-      const item = turn.items.find(({ id }) => id === workerInputId(turn.id));
-      if (!item) throw new Error('A Worker Turn has the message that started it.');
-      return {
-        outcome: 'accepted',
-        explanation: newTask
-          ? 'A Worker does this as a new Task in its own Thread.'
-          : 'The Worker of this Thread goes on with this message.',
-        turn: projectProductTurn(turn),
-        item,
-        handoff: null,
-        originatingWorkspaceId: workspaceId,
-        originatingThreadId: thread.id,
-        receivingWorkspaceId: workspaceId,
-        receivingThreadId: turn.threadId,
-        targetRef,
-        logicalModelId: turn.logicalModelId ?? logicalModelId ?? null,
       };
+      const earlier = await findWorkerMessage(history, sent);
+      const facts = earlier ? null : admitted();
+      const send: CheckedMessage['send'] = async (files) => {
+        const work = facts
+          ? await giveToWorker(history, { ...sent, filesPath: files?.path }, facts)
+          : earlier!;
+        files?.stored();
+        // A repeat hands over a Turn that the first request stored and could not hand over.
+        if (facts || work.status === 'pending')
+          await admission.begin({ workspaceId, threadId: work.threadId, turnId: work.id }, actor, {
+            requestId,
+            modelId: work.logicalModelId ?? logicalModelId,
+            ...(request.workerStorageChoice
+              ? { workerStorageChoice: request.workerStorageChoice }
+              : {}),
+          });
+        const turn = await getTurn(history, work.id);
+        const item = turn.items.find(({ id }) => id === workerInputId(turn.id));
+        if (!item) throw new Error('A Worker Turn has the message that started it.');
+        return {
+          outcome: 'accepted',
+          explanation: newTask
+            ? 'A Worker does this as a new Task in its own Thread.'
+            : 'The Worker of this Thread goes on with this message.',
+          turn: projectProductTurn(turn),
+          item,
+          handoff: null,
+          originatingWorkspaceId: workspaceId,
+          originatingThreadId: thread.id,
+          receivingWorkspaceId: workspaceId,
+          receivingThreadId: turn.threadId,
+          targetRef,
+          logicalModelId: turn.logicalModelId ?? logicalModelId ?? null,
+        };
+      };
+      return { isRepeat: earlier !== null, send };
     },
   };
 }

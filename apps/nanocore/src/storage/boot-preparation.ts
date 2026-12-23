@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import { UPLOAD_PREFIX } from './artifacts/file-payload.js';
 import {
   assertSqliteIntegrity,
   type CoreDb,
@@ -42,6 +43,7 @@ export async function prepareDatabases(
   options: { readonly freshInitialization: boolean }
 ): Promise<{ readonly migrationIds: string[] }> {
   reapInterruptedWorkspaceCopies(dataRoot);
+  removeInterruptedUploads(dataRoot);
   if (!options.freshInitialization) await verifyExistingCoreBaseline(dataRoot);
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);
   try {
@@ -254,4 +256,16 @@ function reapInterruptedWorkspaceCopies(dataRoot: string): void {
       }
     }
   }
+}
+
+/**
+ * Removes the files of uploads that a crash cut off. No record names them: an accepted file has left
+ * this directory. What a Host sends lies here too, and its owner finds it again after a start.
+ */
+function removeInterruptedUploads(dataRoot: string): void {
+  const staging = join(dataRoot, 'workspaces', '.staging');
+  if (!existsSync(staging)) return;
+  for (const name of readdirSync(staging))
+    if (name.startsWith(UPLOAD_PREFIX) || name.startsWith('artifact-version-'))
+      removeTree(join(staging, name));
 }

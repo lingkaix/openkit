@@ -46,6 +46,7 @@ import {
 } from './history-records.js';
 import { expectWorkerFile } from './kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
+import { turnFilePath } from './turn-files.js';
 import { OBSERVATION_RECORDS, type ObservationRow } from './turn-observation-records.js';
 import { readKeptObservation, readObservationCutoff } from './turn-observations.js';
 import { settleRestoredWork } from './workspace-drain.js';
@@ -178,8 +179,13 @@ const conversations: WorkspaceRecords = {
       decodeThreadRow(copy.owner, row);
     const threadOf = new Map<string, string>();
     for (const row of copy.rows<Parameters<typeof decodeTurnRow>[1]>('control_turns')) {
-      decodeTurnRow(copy.owner, row);
+      const { turn } = decodeTurnRow(copy.owner, row);
       threadOf.set(row.id, row.thread_id);
+      for (const [ordinal, file] of (turn.fileInputs ?? []).entries())
+        copy.requireBytes(turnFilePath(turn, ordinal), {
+          byteLength: file.sizeBytes,
+          contentDigest: file.contentDigest,
+        });
     }
     for (const row of copy.rows<
       Omit<StoredItemColumns, 'thread_id'> & { readonly kind: string; readonly sequence: number }

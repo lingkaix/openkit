@@ -6,6 +6,7 @@ import {
   type RetrievalTraceReference,
   responsibleUserIdForActor,
   type Turn,
+  type TurnFileInput,
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
@@ -40,6 +41,7 @@ import {
   type ThreadAccessEntry,
 } from './thread-access.js';
 import type { WorkerInput } from './turn-commands.js';
+import { openTurnFile } from './turn-files.js';
 import { getThreadAudience, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
 import {
   contextPathRef,
@@ -55,10 +57,10 @@ import { handoffIds, recordInputHandoff, type WorkerPlace } from './worker-conte
  * The Context Package: what a Worker can read before it works.
  *
  * It holds the message, the overview of the notebook, the pages that fit the message, the Material of
- * the Thread, and what the person selected. A Worker gets the beginning of each text; the complete
- * original lies beside it in `originals`, named by its digest. Core keeps exactly the bytes that it
- * gave, and no second copy of an original. Everything is read with the rights of the person whose work
- * it is, less what the rules of the Thread close to the Agent.
+ * the Thread, and what the person selected or sent with it. A Worker gets the beginning of each text;
+ * the complete original lies beside it in `originals`, named by its digest. Core keeps exactly the
+ * bytes that it gave, and no second copy of an original. Everything is read with the rights of the
+ * person whose work it is, less what the rules of the Thread close to the Agent.
  */
 
 /** Rules that chose the content of a package. A reader of an old package learns them from this name. */
@@ -181,6 +183,18 @@ export async function prepareWorkerContext(
   files.set('knowledge-overview.md', knowledge.overview);
   used += knowledge.overview.byteLength;
   if (tokensOf(used) > CONTEXT_TOKENS) throw tooLarge('The message with what it selects');
+
+  // Every file of the message goes to the Worker. Only the text to read first depends on the room.
+  for (const [ordinal, file] of (turn.fileInputs ?? []).entries()) {
+    const source = await turnFileSource(scope, turn, ordinal, file);
+    const { packagePath } = source.entry;
+    if (take(packagePath, source.preview)) sources.push(source);
+    else {
+      const named = withoutPreview(source, 'resource_limited');
+      files.set(packagePath, named.preview);
+      sources.push(named);
+    }
+  }
 
   // Core also reads what waits in a Thread that is closed to the Agent, to record why it stayed there.
   const queued = await readQueuedThreadMaterial(
@@ -439,6 +453,10 @@ type SourceIdentity =
       readonly kind: 'material';
       readonly reference: { readonly scopeId: string; readonly objectId: string };
       readonly revisionId: string;
+    }
+  | {
+      readonly kind: 'turn-input';
+      readonly reference: { readonly scopeId: string; readonly objectId: string };
     };
 
 /** One original that the Worker gets completely. */
@@ -533,14 +551,8 @@ async function artifactSource(
     for await (const part of await openArtifactContent({ ...scope, signal }, record))
       yield* streamOf(part as Buffer);
   };
-  const signal = scope.signal ?? new AbortController().signal;
-  const text = TEXT_MEDIA.has(mediaType)
-    ? beginningOf(await firstBytesOf(open(signal)), byteLength)
-    : null;
-  const reason = TEXT_MEDIA.has(mediaType) ? 'invalid_utf8' : 'unsupported';
-  const preview = text ?? Buffer.from(JSON.stringify({ status: 'unavailable', reason }), 'utf8');
-  return {
-    entry: {
+  return originalSource(
+    {
       source: {
         kind: 'artifact',
         reference: {
@@ -554,10 +566,72 @@ async function artifactSource(
       mediaType,
       name: title,
       packagePath: `sources/artifacts/${artifactId}/${artifactVersion}.txt`,
+    },
+    String(artifactVersion),
+    open,
+    scope.signal
+  );
+}
+
+/** One file that the person sent with the message. It belongs to the Turn, as the message does. */
+function turnFileSource(
+  scope: WorkspaceHistoryScope,
+  turn: Turn,
+  ordinal: number,
+  file: TurnFileInput
+): Promise<SelectedSource> {
+  const { name, mediaType, sizeBytes: byteLength, contentDigest } = file;
+  const objectId = String(ordinal);
+  return originalSource(
+    {
+      source: {
+        kind: 'turn-input',
+        reference: {
+          scopeId: `input/turn/${scope.owner.workspaceId}/${turn.threadId}/${turn.id}`,
+          objectId,
+        },
+      },
+      originalDigest: contentDigest,
+      byteLength,
+      mediaType,
+      name,
+      packagePath: `sources/turn-inputs/${ordinal}.txt`,
+    },
+    objectId,
+    async function* (signal) {
+      for await (const part of await openTurnFile(scope, turn, ordinal, file, signal))
+        yield* streamOf(part as Buffer);
+    },
+    scope.signal
+  );
+}
+
+/** Describes one original with the beginning of its text, or with the reason why there is none. */
+async function originalSource(
+  original: Omit<SelectedSource['entry'], 'projection'>,
+  revision: string,
+  open: ContextFile['open'],
+  signal = new AbortController().signal
+): Promise<SelectedSource> {
+  const { originalDigest: digest, byteLength, mediaType } = original;
+  const isText = TEXT_MEDIA.has(mediaType);
+  const preview = isText ? beginningOf(await firstBytesOf(open(signal)), byteLength) : null;
+  const projection = projectionOf({ revision, digest, byteLength }, preview ?? Buffer.alloc(0));
+  const source = { entry: { ...original, projection }, preview: preview ?? Buffer.alloc(0), open };
+  return preview ? source : withoutPreview(source, isText ? 'invalid_utf8' : 'unsupported');
+}
+
+/** The same original with the reason why the Worker reads nothing of it first. */
+function withoutPreview({ entry, open }: SelectedSource, reason: string): SelectedSource {
+  const { originalDigest: digest, byteLength, projection } = entry;
+  const preview = Buffer.from(JSON.stringify({ status: 'unavailable', reason }), 'utf8');
+  return {
+    entry: {
+      ...entry,
       projection: projectionOf(
-        { revision: String(artifactVersion), digest: contentDigest, byteLength },
+        { revision: projection.sourceRevision, digest, byteLength },
         preview,
-        text !== null
+        false
       ),
     },
     preview,

@@ -1,8 +1,9 @@
+import { createReadStream } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
-import { stagePrivateFile } from '@openkit/storage';
-
+import { stagePrivateFile, verifyCanonicalFileAsync } from '@openkit/storage';
+import { OperationError } from '../../operation-error.js';
 import {
   FileAdmissionError,
   FileByteAdmission,
@@ -87,4 +88,28 @@ export async function stageArtifactPayload(input: {
     ArtifactPayloadIntegrityError,
     ArtifactPayloadCleanupError
   );
+}
+
+/** How the private directory of an upload begins. A start of Core removes what a crash left of them. */
+export const UPLOAD_PREFIX = 'artifact-upload-';
+
+/**
+ * Opens a stored original for its reader.
+ *
+ * The bytes are verified before the first one leaves, so a changed file is refused.
+ */
+export async function openVerifiedPayload(
+  path: string,
+  expected: { readonly byteLength: number; readonly contentDigest: string },
+  signal?: AbortSignal
+): Promise<Readable> {
+  try {
+    await verifyCanonicalFileAsync(path, expected, 5, signal);
+  } catch (cause) {
+    signal?.throwIfAborted();
+    throw new OperationError('recovery_required', 'The original of a file is unavailable.', 503, {
+      cause,
+    });
+  }
+  return createReadStream(path, { highWaterMark: 65_536, ...(signal ? { signal } : {}) });
 }

@@ -634,12 +634,22 @@
       "gapOrLimit": "Fresh-install v0.2.0 format; no migration path."
     },
     {
+      "family": "Files of a message",
+      "predecessorLocation": "Workspace files: `W/threads/<threadId>/turns/<turnId>/inputs/<ordinal>/payload`; `fileInputs` in the record of the Turn",
+      "predecessorOwner": "C/runtime/turn-files.ts; C/storage/retained-work-metadata-v1.ts",
+      "class": "canonical original bytes that a person sent with a message",
+      "versionMarkerOrIdentity": "The record of the Turn, with its schemaVersion 1; size and SHA-256 digest of each file; the place in the list is the ordinal",
+      "readerBoundary": "`fileInputs` of a Turn is the only list of its files. A name is what people call a file, and never a path. Files below `inputs` that no Turn names belong to a message that was not accepted; a reader ignores them. C/runtime/turn-files.ts verifies size and digest before a reader gets the first byte. A backup or an export needs each file with its bytes. Absence of `fileInputs` means a message without files.",
+      "fixtureSources": "C/conversation/files-with-a-message.contract.test.ts",
+      "gapOrLimit": "The place and the shape are those of v0.2.0-rc.4; no message of rc.4 was read in a test."
+    },
+    {
       "family": "Worker Context Packages and their delivery records",
       "predecessorLocation": "Workspace files: `W/threads/<threadId>/turns/<turnId>/context-package/` and `context-package.json` beside it",
       "predecessorOwner": "C/runtime/worker-context.ts",
       "class": "canonical record of what one Worker got to read",
       "versionMarkerOrIdentity": "JSON schemaVersion 1 in the record and in `package.json`; policyVersion worker-context-v1 in `package.json` alone; `ctxpkg_<turnId>`; the digest of the package names every file by path, length and content",
-      "readerBoundary": "Readers ignore unknown additive fields. The index `package.json` alone names the selected pages, the Material revision and the Artifact versions; the record beside it names the launch, the environment package, the search trace with the digest of its bytes, what stayed out and why, and the two records of Files (`workspace_input_snapshots`, `workspace_materialization_records`). The record and the two records of Files say what was placed for the Worker. Only `worker_turn_checkpoints.context_digest` with a `ctxpkg_sha256_` value says that the Worker started with the package; Core writes it after the Worker answered its start. A Turn without that value, as every Turn of 0.2.0-rc.4 or earlier, whose checkpoint names the digest of the Task request there, counts when something came back from its Worker: the Turn completed, its transcript was collected, or a capability call names the environment package. A backup or an export needs the record, the index, each kept file and the search trace of a package that counts, with their bytes. Complete originals are not kept a second time. A source reference `context-package:<turnId>@<digest>` in a notebook names one package.",
+      "readerBoundary": "Readers ignore unknown additive fields. The index `package.json` alone names the selected pages, the Material revision, the Artifact versions and the files of the message; the record beside it names the launch, the environment package, the search trace with the digest of its bytes, what stayed out and why, and the two records of Files (`workspace_input_snapshots`, `workspace_materialization_records`). The record and the two records of Files say what was placed for the Worker. Only `worker_turn_checkpoints.context_digest` with a `ctxpkg_sha256_` value says that the Worker started with the package; Core writes it after the Worker answered its start. A Turn without that value, as every Turn of 0.2.0-rc.4 or earlier, whose checkpoint names the digest of the Task request there, counts when something came back from its Worker: the Turn completed, its transcript was collected, or a capability call names the environment package. A backup or an export needs the record, the index, each kept file and the search trace of a package that counts, with their bytes. Complete originals are not kept a second time. A source reference `context-package:<turnId>@<digest>` in a notebook names one package.",
       "fixtureSources": "C/runtime/worker-context.contract.test.ts",
       "gapOrLimit": "The shape is the one of v0.2.0-rc.4 with optional additive fields; no package of rc.4 was read in a test."
     },
