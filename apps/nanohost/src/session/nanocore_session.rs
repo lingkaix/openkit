@@ -6557,6 +6557,20 @@ mod tests {
                     }
                 }
             }
+            // The login keeps the token of its Worker, and only the Host names the bridge.
+            let login = |name: &'static str, value: &'static str| Request::builder()
+                .method(Method::POST).uri("/worker-control/harness/login")
+                .header("authorization", "Bearer fixture").header(name, value).body(()).unwrap();
+            let (response, _) = client.send_request(login("x-fixture-metadata", "a"), true).unwrap();
+            assert_eq!(response.await.unwrap().status(), StatusCode::NO_CONTENT);
+            done_rx.recv().await.unwrap().unwrap();
+            let (_, headers) = seen_rx.try_recv().unwrap();
+            assert_eq!(headers["x-openkit-integration-binding"], "trusted-bridge-binding");
+            assert_eq!(headers["authorization"], "Bearer fixture");
+            let named = login("x-openkit-integration-binding", "client-supplied-binding");
+            let (response, _) = client.send_request(named, true).unwrap();
+            assert_eq!(response.await.unwrap().status(), StatusCode::BAD_REQUEST);
+            assert!(done_rx.recv().await.unwrap().is_err() && seen_rx.try_recv().is_err());
             nested_driver.abort();
             nested_server.abort();
             outer_driver.abort();

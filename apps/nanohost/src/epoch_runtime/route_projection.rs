@@ -22,6 +22,7 @@ const SANDBOX_BINDING_HEADER: &str = "x-openkit-sandbox-binding";
 const SANDBOX_INTEGRATION_BINDING_HEADER: &str = "x-openkit-integration-binding";
 const HARNESS_POLL_PATH: &str = "/worker-control/harness/poll";
 const HARNESS_RESULT_PATH: &str = "/worker-control/harness/result";
+const HARNESS_LOGIN_PATH: &str = "/worker-control/harness/login";
 
 type OuterSendFuture = Pin<
     Box<
@@ -199,12 +200,15 @@ impl OuterRouteProjection {
             return Err("sandbox route path rejected");
         }
         let private_harness_route = path == HARNESS_POLL_PATH || path == HARNESS_RESULT_PATH;
+        // Core accepts the login of a Worker only through the bridge of its own Sandbox.
+        let names_bridge = private_harness_route || path == HARNESS_LOGIN_PATH;
         if request.headers().contains_key(SANDBOX_BINDING_HEADER)
+            || (names_bridge
+                && request
+                    .headers()
+                    .contains_key(SANDBOX_INTEGRATION_BINDING_HEADER))
             || (private_harness_route
                 && (request.headers().contains_key(http::header::AUTHORIZATION)
-                    || request
-                        .headers()
-                        .contains_key(SANDBOX_INTEGRATION_BINDING_HEADER)
                     || request.headers().contains_key("x-openkit-harness-binding")))
         {
             send_nested_status(&mut respond, StatusCode::BAD_REQUEST)?;
@@ -246,7 +250,7 @@ impl OuterRouteProjection {
         for (name, value) in &parts.headers {
             builder = builder.header(name, value);
         }
-        if private_harness_route {
+        if names_bridge {
             let binding = http::HeaderValue::from_str(sandbox_integration_binding_ref)
                 .map_err(|_| "Harness binding header invalid")?;
             builder = builder.header(SANDBOX_INTEGRATION_BINDING_HEADER, binding);

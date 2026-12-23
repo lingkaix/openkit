@@ -431,6 +431,18 @@ pub fn start_effect_observation(
 pub fn finish_effect_observation(observation: &mut Observation, outcome: &ExecutorOutcome) {
     let returned = !matches!(outcome, ExecutorOutcome::Unknown { .. });
     observation.finish(returned);
+    // Core tells people only that the Host refused; the reason stays in the journal of this Host.
+    let (end, reason, detail) = match outcome {
+        ExecutorOutcome::Failed { cause, detail, .. } => ("failed", cause, detail),
+        ExecutorOutcome::Unknown { what, detail, .. } => ("ended unproved", what, detail),
+        ExecutorOutcome::Succeeded { .. } | ExecutorOutcome::Absent { .. } => return,
+    };
+    let inner = detail.as_ref().and_then(|value| value["cause"].as_str());
+    eprintln!(
+        "nanohost effect {end}: {reason}{}{}",
+        if inner.is_some() { ": " } else { "" },
+        inner.unwrap_or_default()
+    );
 }
 
 /// Maps an `ExecAbortReason` to a canonical `ExecutorOutcome` (pre-contact vs post-contact vs Stop).
