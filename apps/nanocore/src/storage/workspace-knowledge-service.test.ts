@@ -1737,4 +1737,31 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       }),
     ]);
   });
+
+  it('refuses a notebook page that cannot be read, and stores nothing', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ctx = makeContext(fixture.workspaceId, ownerId);
+    const listed0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    await expect(
+      ops['knowledge.notebook.create'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          baseRevision: listed0.notebookRevision,
+          path: 'broken.md',
+          summary: 'Add a broken page',
+          content: 'No section heading',
+        },
+        ctx
+      )
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    const listed = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    expect(listed.pages).toEqual([]);
+    expect(listed.notebookRevision).toBe(listed0.notebookRevision);
+  });
 });

@@ -1,8 +1,9 @@
 import { type KnowledgeOwnerScope, parseReferenceUri } from '@openkit/protocol';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { fileWorkerValidateNotebookCandidate } from '../storage/file-worker-client.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
 import { NotebookError } from './notebook-error.js';
-import { pinnedNotebookPage, validateNotebookCandidate } from './notebook-validation.js';
+import { pinnedNotebookPage } from './notebook-validation.js';
 import { attributedNotebookPageBytes, parseOkfDocument } from './okf.js';
 import { assertSourcePointerEdit, type SourcePointer } from './source-pointers.js';
 
@@ -172,14 +173,19 @@ export async function checkNotebookEdit(input: {
   });
   if (invalidReferences.length > 0)
     throw new NotebookError('invalid_request', undefined, ['unresolved_reference']);
-  const validation = validateNotebookCandidate({
+  const registeredSourceRecord: Record<string, string | null> = {};
+  for (const [id, digest] of registeredSources) registeredSourceRecord[id] = digest;
+  const resolvedReferenceRecord: Record<string, readonly string[]> = {};
+  for (const [pageId, references] of resolvedReferences)
+    resolvedReferenceRecord[pageId] = [...references];
+  const validation = await fileWorkerValidateNotebookCandidate({
     ownerScope,
     pageScopeId,
-    base: { files: baseFiles },
-    candidate: { files: candidateFiles },
+    baseFiles,
+    candidateFiles,
     scopeSchemaText,
-    registeredSources,
-    resolvedReferences,
+    registeredSources: registeredSourceRecord,
+    resolvedReferences: resolvedReferenceRecord,
   });
   if (validation.errors.length > 0)
     throw new NotebookError(

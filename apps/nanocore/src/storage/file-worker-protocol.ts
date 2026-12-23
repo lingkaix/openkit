@@ -1,4 +1,5 @@
 import type { AgentEnvironmentPackage, WorkspaceExportManifest } from '@openkit/config-schema';
+import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type {
   ConfigDeleteInput,
   ConfigListInput,
@@ -114,6 +115,18 @@ export type FileWorkerRequest =
       readonly kind: 'list-notebook-pages';
       readonly repoPath: string;
       readonly revision: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'validate-notebook-candidate';
+      readonly ownerScope: KnowledgeOwnerScope;
+      readonly pageScopeId?: string;
+      readonly baseFiles: Readonly<Record<string, string>>;
+      readonly candidateFiles: Readonly<Record<string, string>>;
+      readonly scopeSchemaText: string;
+      readonly registeredSources: Readonly<Record<string, string | null>>;
+      readonly resolvedReferences: Readonly<Record<string, readonly string[]>>;
+      readonly suppressedPageIds?: readonly string[];
     }
   | {
       readonly id: number;
@@ -696,6 +709,19 @@ export interface FileWorkerKnowledgeSearchMatch {
   readonly id: string;
   readonly title: string;
   readonly sourceRefs: readonly string[];
+}
+
+/** The validation of one notebook candidate, done inside the file worker. */
+export interface FileWorkerNotebookValidation {
+  readonly changedPaths: readonly string[];
+  readonly removedPaths: readonly string[];
+  readonly sourceReferences: readonly string[];
+  readonly errors: readonly {
+    readonly pageId: string;
+    readonly code: string;
+    readonly target?: string;
+  }[];
+  readonly diagnosticsTruncated: boolean;
 }
 
 /** One listed notebook page, parsed and hashed inside the file worker. */

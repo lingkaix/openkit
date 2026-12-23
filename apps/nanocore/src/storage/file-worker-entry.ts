@@ -61,6 +61,7 @@ import {
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument } from '../knowledge/okf.js';
 import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
 import {
@@ -987,6 +988,28 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       }
       pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       return { pages };
+    }
+
+    case 'validate-notebook-candidate': {
+      // knowledge.notebook.create used to parse every candidate page on Main; 300 pages held Main ~100 ms.
+      const registeredSources = new Map<string, string | null>();
+      for (const [id, digest] of Object.entries(request.registeredSources))
+        registeredSources.set(id, digest);
+      const resolvedReferences = new Map<string, ReadonlySet<string>>();
+      for (const [pageId, references] of Object.entries(request.resolvedReferences))
+        resolvedReferences.set(pageId, new Set(references));
+      return validateNotebookCandidate({
+        ownerScope: request.ownerScope,
+        ...(request.pageScopeId === undefined ? {} : { pageScopeId: request.pageScopeId }),
+        base: { files: request.baseFiles },
+        candidate: { files: request.candidateFiles },
+        scopeSchemaText: request.scopeSchemaText,
+        registeredSources,
+        resolvedReferences,
+        ...(request.suppressedPageIds === undefined
+          ? {}
+          : { suppressedPageIds: request.suppressedPageIds }),
+      });
     }
 
     case 'config-list':

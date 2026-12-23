@@ -35,6 +35,7 @@ import type {
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerNotebookListPage,
+  FileWorkerNotebookValidation,
   FileWorkerReply,
   FileWorkerRequest,
   FileWorkerRetireRestoreSlotInput,
@@ -87,6 +88,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read-tree' }>, 'id'>
@@ -578,6 +580,19 @@ export function fileWorkerListNotebookPages(
       signal
     )
     .then((res) => res.pages);
+}
+
+export function fileWorkerValidateNotebookCandidate(
+  input: Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id' | 'kind'>,
+  signal?: AbortSignal
+): Promise<FileWorkerNotebookValidation> {
+  return sharedFileWorker.call<FileWorkerNotebookValidation>(
+    {
+      kind: 'validate-notebook-candidate',
+      ...input,
+    },
+    signal
+  );
 }
 
 export function fileWorkerListConfigFiles(
