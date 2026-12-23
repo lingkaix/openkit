@@ -15,32 +15,16 @@ export function isServerMcpReference(
   );
 }
 
-/** Requires the same active material identity and owner in Core and the existing backend inventory. */
-export async function isCurrentServerMcpMaterial(
+/** Whether a shared tool credential can be used with this open Vault now. Core alone knows that. */
+export const isUsableServerMcpReference = (
   backend: VaultBackend,
   reference: VaultReferenceRecord
-): Promise<boolean> {
-  if (
-    backend.health().state !== 'available' ||
-    !isServerMcpReference(reference) ||
-    reference.status !== 'active'
-  )
-    return false;
-  const { referenceId } = reference;
-  const [inventory] = await backend.listReferences({ ownerScope: 'server', referenceId });
-  return (
-    inventory !== undefined &&
-    !inventory.revoked &&
-    inventory.ownerScope === 'server' &&
-    inventory.workspaceId === undefined &&
-    inventory.userId === undefined &&
-    inventory.providerSubscriptionAccount === undefined &&
-    inventory.currentVersion === reference.currentVersion &&
-    inventory.backendKind === reference.backendKind &&
-    reference.backendKind === backend.kind &&
-    reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
-  );
-}
+): boolean =>
+  backend.health().state === 'available' &&
+  isServerMcpReference(reference) &&
+  reference.status === 'active' &&
+  reference.backendKind === backend.kind &&
+  reference.backendLocator === `${backend.kind}://server/vault/${reference.referenceId}`;
 
 /** Classifies the existing Server Gateway grant partition without strengthening revocation to active-only. */
 export function isServerMcpGrant(value: VaultGrantRecord | null): value is VaultGrantRecord & {

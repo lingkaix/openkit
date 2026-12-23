@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { rotateSecret, storeSecret } from '../test-support/vault-files.js';
 import type { VaultEntryMetadata } from './vault-backend.js';
 import {
   createEncryptedFileVaultBackend,
@@ -17,7 +18,7 @@ const of = (workspaceId: string): VaultEntryMetadata => ({ ownerScope: 'workspac
 let storeDir: string;
 let backend: ReturnType<typeof createEncryptedFileVaultBackend>;
 const store = (referenceId: string, metadata: VaultEntryMetadata) =>
-  backend.store({ referenceId, material: `secret of ${referenceId}`, metadata });
+  storeSecret(backend, { referenceId, material: `secret of ${referenceId}`, metadata });
 const inStore = (...path: string[]) => join(storeDir, 'entries', ...path);
 const references = () => readdirSync(inStore()).sort();
 const KEPT = [id('other'), id('person'), id('server')].sort();
@@ -34,9 +35,9 @@ afterEach(() => rmSync(storeDir, { recursive: true, force: true }));
 
 it('removes every version of a secret, also of one that a crash left without its state', () => {
   // A-STO-101; ENG-DELETED-FINAL-1223
-  backend.rotate({ referenceId: id('gone'), material: 'later secret' });
+  rotateSecret(backend, { referenceId: id('gone'), material: 'later secret' });
   store(id('revoked'), of(DELETED));
-  backend.revoke({ referenceId: id('revoked') });
+  backend.erase({ referenceId: id('revoked') });
   store(id('begun'), of(DELETED));
   rmSync(inStore(id('begun'), 'state.json'));
 

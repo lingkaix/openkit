@@ -359,19 +359,19 @@ export function createVaultOperationImplementations(dependencies: {
    * Stores a withdrawal and does everything that follows from it. No step keeps another one from
    * running, so neither a file nor a record that is late leaves a Worker with a withdrawn credential.
    *
-   * `record` gets the one outcome of the stored change and of its `files`. Without it the caller, or
-   * the transaction of `store`, records the change.
+   * `record` gets the one outcome of the stored change. Without it the caller, or the transaction of
+   * `store`, records the change. `erase` destroys the material afterwards and does not change it.
    */
   async function withdraw<T>(
     credential: WithdrawnCredential,
     store: () => Promise<T>,
     {
       record,
-      files,
+      erase,
       askAgain = SAME_REQUEST,
     }: {
       readonly record?: RecordVaultChange;
-      readonly files?: () => Promise<unknown>;
+      readonly erase?: () => Promise<void>;
       readonly askAgain?: string;
     } = {}
   ): Promise<T> {
@@ -383,12 +383,8 @@ export function createVaultOperationImplementations(dependencies: {
         throw error;
       }
     );
-    const change = async () => {
-      await storing;
-      await files?.();
-    };
     const [changed, stored, contained] = await Promise.allSettled([
-      record ? recordVaultChange(change, record, { isUnrecorded: isVaultRefusal }) : change(),
+      record ? recordVaultChange(() => storing, record, { isUnrecorded: isVaultRefusal }) : storing,
       storing,
       // Nobody may keep the credential, also when nobody knows whether the withdrawal is stored.
       storing
@@ -399,6 +395,7 @@ export function createVaultOperationImplementations(dependencies: {
         .then((isNeeded) =>
           isNeeded ? closeRevokedCredentialBindings(revocationDeps, credential, askAgain) : null
         ),
+      storing.then(erase),
     ]);
     if (stored.status === 'rejected' && !isUnknownVaultEnd(stored.reason))
       throw changed.status === 'rejected' ? changed.reason : stored.reason;
@@ -1318,38 +1315,31 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
       if (action === 'create') {
         const referenceId = allocateEntityId('vault');
-        const inventory = await backend.store({
-          referenceId,
-          material: input.material!,
-          metadata: { ownerScope: 'workspace', workspaceId },
-        });
-        try {
-          if (inventory.currentVersion !== 1 || inventory.revoked)
-            throw new Error('Invalid initial version.');
-          const created = await publicMutation(
-            'reference-create',
-            {
-              referenceId,
-              ownerScope: 'workspace',
-              workspaceId,
-              secretKind: input.secretKind!,
-              displayName: input.secretKind!,
-              backendKind: backend.kind,
-              backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
-            },
-            c
-          );
-          if (!created.inserted) throw new Error('Reference conflict.');
-          return projectReference(created.reference);
-        } catch (error) {
-          // Nothing refers to the stored secret. Without that certainty it stays.
-          if (!isUnknownVaultEnd(error) && !isVaultRefusal(error))
-            await backend.revoke({ referenceId }).catch((revokeError: unknown) =>
-              // A person finds it in the inventory.
-              logRedactedErrorCause('vault.unreferenced_secret_kept', revokeError)
+        const created = await backend.store(
+          {
+            referenceId,
+            material: input.material!,
+            metadata: { ownerScope: 'workspace', workspaceId },
+          },
+          async () => {
+            const { inserted, reference } = await publicMutation(
+              'reference-create',
+              {
+                referenceId,
+                ownerScope: 'workspace',
+                workspaceId,
+                secretKind: input.secretKind!,
+                displayName: input.secretKind!,
+                backendKind: backend.kind,
+                backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
+              },
+              c
             );
-          throw error;
-        }
+            if (!inserted) throw new Error('Reference conflict.');
+            return reference;
+          }
+        );
+        return projectReference(created);
       }
       const referenceId = input.referenceId!;
       const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
@@ -1362,8 +1352,8 @@ export function createVaultOperationImplementations(dependencies: {
       // A repeated revocation asks again for the proof that no Worker has the secret any more.
       if (reference.status !== 'active' && !(action === 'revoke' && reference.status === 'revoked'))
         return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
-      /** A use needs the exact version that Core knows. A revocation needs only the owner. */
-      const validateInventory = async () => {
+      /** A grant is for a secret that can be used now. */
+      const requireUsableSecret = async () => {
         const [inventory] = await backend.listReferences({
           ownerScope: 'workspace',
           workspaceId,
@@ -1390,12 +1380,12 @@ export function createVaultOperationImplementations(dependencies: {
         const result = await withdraw(
           { referenceId, owner },
           () => publicMutation('reference-revoke', { referenceId }, c, reference),
-          { record, files: () => backend.revoke({ referenceId, owner }) }
+          { record, erase: () => backend.erase({ referenceId, owner }) }
         );
         return projectReference(result);
       }
-      await validateInventory();
       if (action === 'grant') {
+        await requireUsableSecret();
         if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
           return vaultFailure('Grant expiry must be in the future.', 'invalid_request', 400);
         if (input.injectionPath === 'runtime-env' && reference.secretKind !== 'github-token')
@@ -1438,20 +1428,19 @@ export function createVaultOperationImplementations(dependencies: {
         return grant as WorkspaceVaultGrant;
       }
       assertCoreMayRotateCredentialFamily(reference);
-      const rotated = await backend.rotate({
-        referenceId,
-        material: input.material!,
-        expectedVersion: reference.currentVersion,
-      });
-      const result = await publicMutation(
-        'reference-advance',
-        {
-          referenceId,
-          currentVersion: rotated.currentVersion,
-          expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
-        },
-        c,
-        reference
+      const result = await backend.rotate(
+        { reference, material: input.material! },
+        (currentVersion) =>
+          publicMutation(
+            'reference-advance',
+            {
+              referenceId,
+              currentVersion,
+              expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
+            },
+            c,
+            reference
+          )
       );
       return projectReference(result);
     };
@@ -1606,9 +1595,6 @@ export function createVaultOperationImplementations(dependencies: {
       }
 
       providerApiKeyWrites.add(referenceId);
-      /** The new key is stored, and its record failed. */
-      let isUnreferenced = false;
-
       const change = async () => {
         const backend = vaultUnlockState.backend();
 
@@ -1621,10 +1607,11 @@ export function createVaultOperationImplementations(dependencies: {
           );
         }
 
-        let reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
+        const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
         const [inventory] = await backend.listReferences({ ownerScope: 'server', referenceId });
 
-        if (Boolean(reference) !== Boolean(inventory)) {
+        // Files that Core has no reference for are not written over.
+        if (inventory && !reference) {
           return providerApiKeyError(
             c,
             'Provider API-key storage requires recovery.',
@@ -1633,124 +1620,61 @@ export function createVaultOperationImplementations(dependencies: {
           );
         }
 
-        if (!reference && !inventory) {
-          const stored = await backend.store({
-            material: input.apiKey,
-            metadata: { ownerScope: 'server' },
-            referenceId,
-          });
-          isUnreferenced = true;
-
-          if (stored.currentVersion !== 1 || stored.revoked) {
-            throw new Error('Provider API-key Vault store returned an invalid initial version.');
-          }
-
-          const created = await publicMutation(
-            'reference-create',
-            {
-              backendKind: backend.kind,
-              backendLocator: `${backend.kind}://server/vault/${referenceId}`,
-              displayName: 'Provider API key',
-              ownerScope: 'server',
-              referenceId,
-              secretKind: 'provider-api-key',
-            },
-            c
+        if (!reference) {
+          await backend.store(
+            { material: input.apiKey, metadata: { ownerScope: 'server' }, referenceId },
+            async () => {
+              const created = await publicMutation(
+                'reference-create',
+                {
+                  backendKind: backend.kind,
+                  backendLocator: `${backend.kind}://server/vault/${referenceId}`,
+                  displayName: 'Provider API key',
+                  ownerScope: 'server',
+                  referenceId,
+                  secretKind: 'provider-api-key',
+                },
+                c
+              );
+              if (!created.inserted)
+                throw new Error('Provider API-key Vault reference already exists.');
+              return created.reference;
+            }
           );
-
-          if (!created.inserted) {
-            throw new Error('Provider API-key Vault reference already exists.');
-          }
-          reference = created.reference;
-          isUnreferenced = false;
-        } else if (reference && inventory) {
-          const exactReference =
-            reference.ownerScope === 'server' &&
-            reference.workspaceId === null &&
-            reference.userId === null &&
-            reference.displayName === 'Provider API key' &&
-            reference.secretKind === 'provider-api-key' &&
-            reference.backendKind === backend.kind &&
-            reference.backendLocator === `${backend.kind}://server/vault/${referenceId}` &&
-            reference.status === 'active';
-          const exactInventory =
-            inventory.ownerScope === 'server' &&
-            inventory.backendKind === backend.kind &&
-            !inventory.revoked &&
-            inventory.workspaceId === undefined &&
-            inventory.userId === undefined &&
-            inventory.providerSubscriptionAccount === undefined;
-
-          if (!exactReference || !exactInventory) {
-            return providerApiKeyError(
-              c,
-              'Provider API-key storage requires recovery.',
-              'provider_api_key_recovery_required',
-              409
-            );
-          }
-          if (inventory.currentVersion === reference.currentVersion + 1) {
-            reference = await publicMutation(
-              'reference-advance',
-              {
-                currentVersion: inventory.currentVersion,
-                expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
-                referenceId,
-              },
-              c,
-              reference
-            );
-          } else if (inventory.currentVersion !== reference.currentVersion) {
-            return providerApiKeyError(
-              c,
-              'Provider API-key storage requires recovery.',
-              'provider_api_key_recovery_required',
-              409
-            );
-          }
-
-          await c.recheckAdmission?.();
-          assertCoreMayRotateCredentialFamily(reference);
-          const rotated = await backend.rotate({
-            material: input.apiKey,
-            referenceId,
-            expectedVersion: inventory.currentVersion,
-          });
-          reference = await publicMutation(
+          return;
+        }
+        const isExactReference =
+          reference.ownerScope === 'server' &&
+          reference.workspaceId === null &&
+          reference.userId === null &&
+          reference.displayName === 'Provider API key' &&
+          reference.secretKind === 'provider-api-key' &&
+          reference.backendKind === backend.kind &&
+          reference.backendLocator === `${backend.kind}://server/vault/${referenceId}` &&
+          reference.status === 'active';
+        if (!isExactReference || inventory?.revoked)
+          return providerApiKeyError(
+            c,
+            'Provider API-key storage requires recovery.',
+            'provider_api_key_recovery_required',
+            409
+          );
+        assertCoreMayRotateCredentialFamily(reference);
+        await backend.rotate({ reference, material: input.apiKey }, (currentVersion) =>
+          publicMutation(
             'reference-advance',
             {
-              currentVersion: rotated.currentVersion,
+              currentVersion,
               expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
               referenceId,
             },
             c,
             reference
-          );
-        }
-
-        if (!reference) {
-          throw new Error('Provider API-key Vault reference was not stored.');
-        }
-      };
-      const undoing = async () => {
-        try {
-          await change();
-        } catch (error) {
-          // A key whose end is unknown stays. The other one is not used, and needs an inspection.
-          if (isUnreferenced && !isUnknownVaultEnd(error) && !isVaultRefusal(error))
-            await vaultUnlockState
-              .backend()
-              .revoke({ referenceId })
-              .catch((revokeError: unknown) =>
-                logRedactedErrorCause('vault.unreferenced_secret_kept', revokeError)
-              );
-          throw error;
-        }
+          )
+        );
       };
       const failureCode = (isUnknown: boolean) =>
-        isUnknown || isUnreferenced
-          ? 'provider_api_key_recovery_required'
-          : 'provider_api_key_persistence_failed';
+        isUnknown ? 'provider_api_key_recovery_required' : 'provider_api_key_persistence_failed';
       const record: RecordVaultChange = (outcome) =>
         recordVaultAdminAudit(c, {
           action: 'vault.set_provider_api_key',
@@ -1764,7 +1688,7 @@ export function createVaultOperationImplementations(dependencies: {
         });
 
       try {
-        await recordVaultChange(undoing, record, { isUnrecorded: isVaultRefusal });
+        await recordVaultChange(change, record, { isUnrecorded: isVaultRefusal });
         return response;
       } catch (error) {
         const isUnknown = isUnknownVaultEnd(error);
@@ -1903,23 +1827,28 @@ export function createVaultOperationImplementations(dependencies: {
               'vault_backend_not_available',
               423
             );
-          await backend.store({
-            material,
-            referenceId,
-            metadata: { ownerScope: 'user', userId: actor.userId },
-          });
-          await beforeSubmit();
-          const result = await createVaultReferenceOffMain(coreDb!.dataRoot, {
-            referenceId,
-            ownerScope: 'user',
-            userId: actor.userId,
-            displayName: 'Codex harness Login',
-            secretKind: 'codex-auth-json',
-            backendKind: backend.kind,
-            backendLocator: `${backend.kind}://user/${actor.userId}/vault/${referenceId}`,
-            login: { provider: 'codex', accountId, quarantined: false },
-          });
-          return projectLogin(result.reference);
+          const reference = await backend.store(
+            {
+              material,
+              referenceId,
+              metadata: { ownerScope: 'user', userId: actor.userId },
+            },
+            async () => {
+              await beforeSubmit();
+              const result = await createVaultReferenceOffMain(coreDb!.dataRoot, {
+                referenceId,
+                ownerScope: 'user',
+                userId: actor.userId,
+                displayName: 'Codex harness Login',
+                secretKind: 'codex-auth-json',
+                backendKind: backend.kind,
+                backendLocator: `${backend.kind}://user/${actor.userId}/vault/${referenceId}`,
+                login: { provider: 'codex', accountId, quarantined: false },
+              });
+              return result.reference;
+            }
+          );
+          return projectLogin(reference);
         }
       );
     },
@@ -1976,25 +1905,27 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
       }
 
-      const rebind = async () => {
-        const inventory = await backend.store({
-          material: Buffer.from(input.materialBase64, 'base64'),
-          metadata: { ownerScope: 'workspace', workspaceId },
-          referenceId,
-        });
-        return publicMutation(
-          'reference-rebind',
+      const rebind = () =>
+        backend.store(
           {
-            backendKind: backend.kind,
-            backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
-            currentVersion: inventory.currentVersion,
+            material: Buffer.from(input.materialBase64, 'base64'),
+            metadata: { ownerScope: 'workspace', workspaceId },
             referenceId,
-            workspaceId,
           },
-          c,
-          reference
+          (currentVersion) =>
+            publicMutation(
+              'reference-rebind',
+              {
+                backendKind: backend.kind,
+                backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
+                currentVersion,
+                referenceId,
+                workspaceId,
+              },
+              c,
+              reference
+            )
         );
-      };
       const record: RecordVaultChange = (outcome) =>
         recordVaultAdminAudit(c, {
           action: 'vault.rebind_workspace_reference',

@@ -17,7 +17,7 @@ import {
 } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { revokeVaultReferenceOffMain } from '../vault/vault-storage.js';
+import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
 
@@ -208,18 +208,24 @@ describe('the use of limit resets that expire soon', () => {
     }
   });
 
+  /** The storage makes the next write of this kind. Its answer is lost, and Core cannot read the end. */
+  const loseStorage = async (
+    write: 'advanceVaultReferenceOffMain' | 'revokeVaultReferenceOffMain'
+  ) => {
+    type Write = (...input: never[]) => Promise<unknown>;
+    const real = await vi.importActual<Record<typeof write, Write>>('../vault/vault-storage.js');
+    const spies: Record<typeof write, unknown> = vaultStorage;
+    vi.mocked(spies[write] as Write).mockImplementationOnce(async (...input) => {
+      await real[write](...input);
+      throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+    });
+  };
+
   // The recovery-required error of docs/core/protocol.md: an outcome without proof.
   it('says that nobody knows whether a refreshed credential is stored when the answer is lost', async () => {
     const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
     const { credentials } = await gateway.providerSubscriptionAccountManager.getPairHandle(pair);
-    const { fileWorkerVault: ask } = await vi.importActual<
-      typeof import('../storage/file-worker-client.js')
-    >('../storage/file-worker-client.js');
-    vi.mocked(fileWorkerVault).mockImplementation(async (step, secrets) => {
-      const answer = await ask(step, secrets);
-      if (step.kind !== 'rotate') return answer;
-      throw new FileWorkerError('recovery_required', 'The answer is lost.');
-    });
+    await loseStorage('advanceVaultReferenceOffMain');
     await expect(
       credentials.modify(PROVIDER, async () => ({
         type: 'oauth',
@@ -233,11 +239,13 @@ describe('the use of limit resets that expire soon', () => {
       ({ action }) => action === 'provider_subscription.credential.rotate'
     );
     expect(rotations).toMatchObject([{ outcome: 'unknown', errorCode: 'recovery_required' }]);
+    // It was stored, so the next use has it.
+    expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-refreshed' });
   });
 
   // The anchor is A-VLT-13 in docs/core/vault.md.
   it.each(['file', 'record'] as const)(
-    'ends the open uses of a removed account before the answer, also when the answer of the %s is lost',
+    'ends the open uses of a removed account before the answer, also when its %s does not follow',
     async (step) => {
       const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
       const ended: string[] = [];
@@ -253,32 +261,27 @@ describe('the use of limit resets that expire soon', () => {
           typeof import('../storage/file-worker-client.js')
         >('../storage/file-worker-client.js');
         vi.mocked(fileWorkerVault).mockImplementation(async (request, secrets) => {
-          const answer = await ask(request, secrets);
-          if (request.kind !== 'revoke') return answer;
-          throw new FileWorkerError('recovery_required', 'The answer is lost.');
+          if (request.kind !== 'erase') return ask(request, secrets);
+          throw new FileWorkerError('recovery_required', 'The file is still there.');
         });
+        await accounts.deleteAccount(pair);
+        vi.mocked(fileWorkerVault).mockReset();
       } else {
-        const real = await vi.importActual<typeof import('../vault/vault-storage.js')>(
-          '../vault/vault-storage.js'
-        );
-        vi.mocked(revokeVaultReferenceOffMain).mockImplementationOnce(async (...input) => {
-          await real.revokeVaultReferenceOffMain(...input);
-          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+        await loseStorage('revokeVaultReferenceOffMain');
+        await expect(accounts.deleteAccount(pair)).rejects.toMatchObject({
+          code: 'recovery_required',
         });
+        expect(ended).toHaveLength(1);
+        // The same request completes the removal.
+        await accounts.deleteAccount(pair);
       }
-      await expect(accounts.deleteAccount(pair)).rejects.toMatchObject({
-        code: 'recovery_required',
-      });
-      expect(ended).toHaveLength(1);
-      vi.mocked(fileWorkerVault).mockReset();
-      const revoked = (await vault.backend().listReferences()).filter((one) => one.revoked);
-      expect(revoked.map(({ referenceId }) => referenceId)).toEqual(ended);
-
-      // The same request completes the removal.
-      await accounts.deleteAccount(pair);
+      expect(new Set(ended).size).toBe(1);
       await expect(accounts.getPairHandle(pair)).rejects.toMatchObject({
         code: 'provider_subscription_account_not_found',
       });
+      await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+      const revoked = (await vault.backend().listReferences()).filter((one) => one.revoked);
+      expect(revoked.map(({ referenceId }) => referenceId)).toEqual([ended[0]]);
     }
   );
 });

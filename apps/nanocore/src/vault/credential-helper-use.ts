@@ -334,7 +334,11 @@ export async function performCredentialHelperUse(
       receiptId: input.receiptId,
       launchId: input.packageSnapshot.scope.launchId,
       resolvingPath: 'plan',
-    }).resolve({ referenceId: input.reference.referenceId, version: input.materialVersion });
+    }).resolve({
+      referenceId: input.reference.referenceId,
+      version: input.materialVersion,
+      reference: input.reference,
+    });
     await input.recheckAuthority();
     const value =
       typeof material === 'string'

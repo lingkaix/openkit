@@ -15,6 +15,7 @@ import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '..
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import { readThreadRow } from '../runtime/history-records.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -1623,7 +1624,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         if (writer.state === 'fenced') refuse('credential_family_busy', 'writer-fenced');
         return reference;
       }
-      if (payload.currentVersion !== reference.currentVersion + 1) {
+      // A person can replace a version of the files that Core never knew, so a number can be left out.
+      if (payload.currentVersion < reference.currentVersion) {
         refuse('vault_reference_conflict', 'version-step');
       }
       const timestamp = payload.now ?? new Date().toISOString();
@@ -3115,6 +3117,34 @@ async function resolveVaultTarget(
   return userTarget(dataRoot, owner.userId);
 }
 
+/**
+ * Makes one write, and learns from what is stored whether it was made when its answer is lost. The read
+ * waits in the same queue as the write, so what it finds is final. The end stays unknown only when
+ * that read fails too.
+ *
+ * @param readStored Answers as the write would, or with null when it was not made.
+ */
+async function decidedWrite<T>(
+  write: () => Promise<T>,
+  readStored: () => Promise<T | null>
+): Promise<T> {
+  const [written] = await Promise.allSettled([write()]);
+  if (written.status === 'fulfilled') return written.value;
+  const error: unknown = written.reason;
+  if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown') throw error;
+  const [stored] = await Promise.allSettled([readStored()]);
+  if (stored.status === 'fulfilled' && stored.value !== null) return stored.value;
+  const isUnread = stored.status === 'rejected';
+  throw new ControlStoreWorkerError(
+    isUnread ? 'commit-unknown' : 'unavailable',
+    isUnread ? 'unknown' : 'not-committed',
+    undefined,
+    undefined,
+    null,
+    { cause: isUnread ? new AggregateError([error, stored.reason]) : error }
+  );
+}
+
 export async function listVaultHomesOffMain(dataRoot: string): Promise<VaultHomesInventory> {
   return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.homesList, {});
 }
@@ -3192,21 +3222,28 @@ export async function createVaultReferenceOffMain(
   input: CreateVaultReferenceInput & { readonly audit?: PreparedAuditEvent | undefined }
 ): Promise<CreateVaultReferenceResult> {
   const target = await resolveVaultTarget(dataRoot, input, 'write');
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceCreate, {
-    referenceId: input.referenceId,
-    ownerScope: input.ownerScope,
-    ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
-    ...(input.userId !== undefined ? { userId: input.userId } : {}),
-    displayName: input.displayName,
-    secretKind: input.secretKind,
-    backendKind: input.backendKind,
-    ...(input.backendLocator !== undefined ? { backendLocator: input.backendLocator } : {}),
-    ...(input.login !== undefined ? { login: input.login } : {}),
-    ...(input.now !== undefined
-      ? { now: typeof input.now === 'function' ? input.now() : input.now }
-      : {}),
-    ...(input.audit !== undefined ? { audit: input.audit } : {}),
-  });
+  const { value } = await decidedWrite(
+    () =>
+      getCoreStorageClient(dataRoot).write(target, vaultOps.referenceCreate, {
+        referenceId: input.referenceId,
+        ownerScope: input.ownerScope,
+        ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        ...(input.userId !== undefined ? { userId: input.userId } : {}),
+        displayName: input.displayName,
+        secretKind: input.secretKind,
+        backendKind: input.backendKind,
+        ...(input.backendLocator !== undefined ? { backendLocator: input.backendLocator } : {}),
+        ...(input.login !== undefined ? { login: input.login } : {}),
+        ...(input.now !== undefined
+          ? { now: typeof input.now === 'function' ? input.now() : input.now }
+          : {}),
+        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      }),
+    async () => {
+      const reference = await getVaultReferenceOffMain(dataRoot, input, input.referenceId);
+      return reference && { value: { inserted: true, reference } };
+    }
+  );
   return value;
 }
 
@@ -3227,16 +3264,23 @@ export async function advanceVaultReferenceOffMain(
         ? input.now()
         : input.now
       : undefined;
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
-    ownerScope: owner.ownerScope,
-    ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
-    ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
-    referenceId: input.referenceId,
-    currentVersion: input.currentVersion,
-    expectedWriterGeneration: input.expectedWriterGeneration,
-    ...(nowStr !== undefined ? { now: nowStr } : {}),
-    ...(input.audit !== undefined ? { audit: input.audit } : {}),
-  });
+  const { value } = await decidedWrite(
+    () =>
+      getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
+        ownerScope: owner.ownerScope,
+        ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
+        ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
+        referenceId: input.referenceId,
+        currentVersion: input.currentVersion,
+        expectedWriterGeneration: input.expectedWriterGeneration,
+        ...(nowStr !== undefined ? { now: nowStr } : {}),
+        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      }),
+    async () => {
+      const reference = await getVaultReferenceOffMain(dataRoot, owner, input.referenceId);
+      return reference?.currentVersion === input.currentVersion ? { value: reference } : null;
+    }
+  );
   return value;
 }
 
@@ -3310,14 +3354,25 @@ export async function revokeVaultReferenceOffMain(
         ? input.now()
         : input.now
       : undefined;
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRevoke, {
+  const request = {
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
     ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
     referenceId: input.referenceId,
     ...(nowStr !== undefined ? { now: nowStr } : {}),
-    ...(input.audit !== undefined ? { audit: input.audit } : {}),
-  });
+  };
+  const { value } = await decidedWrite(
+    () =>
+      getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRevoke, {
+        ...request,
+        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      }),
+    async () =>
+      (await getVaultReferenceOffMain(dataRoot, owner, input.referenceId))?.status === 'revoked'
+        ? // It is stored with its record. The same write again only tells what follows from it.
+          getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRevoke, request)
+        : null
+  );
   // The server database holds its grants, plans and receipts together, so that write did everything.
   if (owner.ownerScope === 'server') return value.reference;
   return finishWithdrawal(value.reference, async (attempt) => {
@@ -3342,17 +3397,25 @@ export async function rebindWorkspaceVaultReferenceOffMain(
   input: RebindWorkspaceVaultReferenceInput & { readonly audit?: PreparedAuditEvent | undefined }
 ): Promise<VaultReferenceRecord> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRebind, {
-    referenceId: input.referenceId,
-    workspaceId: input.workspaceId,
-    backendKind: input.backendKind,
-    backendLocator: input.backendLocator,
-    currentVersion: input.currentVersion,
-    ...(input.now !== undefined
-      ? { now: typeof input.now === 'function' ? input.now() : input.now }
-      : {}),
-    ...(input.audit !== undefined ? { audit: input.audit } : {}),
-  });
+  const { value } = await decidedWrite(
+    () =>
+      getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRebind, {
+        referenceId: input.referenceId,
+        workspaceId: input.workspaceId,
+        backendKind: input.backendKind,
+        backendLocator: input.backendLocator,
+        currentVersion: input.currentVersion,
+        ...(input.now !== undefined
+          ? { now: typeof input.now === 'function' ? input.now() : input.now }
+          : {}),
+        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      }),
+    async () => {
+      const owner = { ownerScope: 'workspace', workspaceId: input.workspaceId } as const;
+      const reference = await getVaultReferenceOffMain(dataRoot, owner, input.referenceId);
+      return reference && reference.status !== 'unbound' ? { value: reference } : null;
+    }
+  );
   return value;
 }
 
@@ -3402,14 +3465,18 @@ export async function setVaultLoginStateOffMain(
   }
 ): Promise<VaultReferenceRecord> {
   const target = userTarget(dataRoot, input.userId);
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    vaultOps.referenceLoginState,
-    {
-      userId: input.userId,
-      referenceId: input.referenceId,
-      quarantined: input.quarantined,
-      ...(input.now !== undefined ? { now: input.now } : {}),
+  const { value } = await decidedWrite(
+    () =>
+      getCoreStorageClient(dataRoot).write(target, vaultOps.referenceLoginState, {
+        userId: input.userId,
+        referenceId: input.referenceId,
+        quarantined: input.quarantined,
+        ...(input.now !== undefined ? { now: input.now } : {}),
+      }),
+    async () => {
+      const owner = { ownerScope: 'user', userId: input.userId } as const;
+      const reference = await getVaultReferenceOffMain(dataRoot, owner, input.referenceId);
+      return reference?.login?.quarantined === input.quarantined ? { value: reference } : null;
     }
   );
   if (!input.quarantined) return value;
@@ -3539,29 +3606,38 @@ export async function createVaultGrantOffMain(
     }
   }
   const target = await resolveVaultTarget(dataRoot, input, 'write');
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.grantCreate, {
-    grantId: input.grantId,
-    vaultReferenceId: input.vaultReferenceId,
-    ownerScope: input.ownerScope,
-    ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
-    ...(input.userId !== undefined ? { userId: input.userId } : {}),
-    ...(referenceOrigin !== undefined ? { referenceOrigin } : {}),
-    ...(input.subjectSummary !== undefined ? { subjectSummary: input.subjectSummary } : {}),
-    ...(input.targetAgentId !== undefined ? { targetAgentId: input.targetAgentId } : {}),
-    ...(input.targetLaunchId !== undefined ? { targetLaunchId: input.targetLaunchId } : {}),
-    ...(input.targetCapabilityId !== undefined
-      ? { targetCapabilityId: input.targetCapabilityId }
-      : {}),
-    allowedInjectionPaths: [...input.allowedInjectionPaths],
-    lifetime: input.lifetime,
-    ...(input.policyDecisionId !== undefined ? { policyDecisionId: input.policyDecisionId } : {}),
-    ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
-    ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-    ...(input.now !== undefined
-      ? { now: typeof input.now === 'function' ? input.now() : input.now }
-      : {}),
-    ...(input.audit !== undefined ? { audit: input.audit } : {}),
-  });
+  const { value } = await decidedWrite(
+    () =>
+      getCoreStorageClient(dataRoot).write(target, vaultOps.grantCreate, {
+        grantId: input.grantId,
+        vaultReferenceId: input.vaultReferenceId,
+        ownerScope: input.ownerScope,
+        ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+        ...(input.userId !== undefined ? { userId: input.userId } : {}),
+        ...(referenceOrigin !== undefined ? { referenceOrigin } : {}),
+        ...(input.subjectSummary !== undefined ? { subjectSummary: input.subjectSummary } : {}),
+        ...(input.targetAgentId !== undefined ? { targetAgentId: input.targetAgentId } : {}),
+        ...(input.targetLaunchId !== undefined ? { targetLaunchId: input.targetLaunchId } : {}),
+        ...(input.targetCapabilityId !== undefined
+          ? { targetCapabilityId: input.targetCapabilityId }
+          : {}),
+        allowedInjectionPaths: [...input.allowedInjectionPaths],
+        lifetime: input.lifetime,
+        ...(input.policyDecisionId !== undefined
+          ? { policyDecisionId: input.policyDecisionId }
+          : {}),
+        ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
+        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+        ...(input.now !== undefined
+          ? { now: typeof input.now === 'function' ? input.now() : input.now }
+          : {}),
+        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      }),
+    async () => {
+      const grant = await getVaultGrantOffMain(dataRoot, input, input.grantId);
+      return grant && { value: grant };
+    }
+  );
   return value;
 }
 
@@ -3583,19 +3659,39 @@ export async function revokeVaultGrantOffMain(
         ? input.now()
         : input.now
       : undefined;
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.grantRevoke, {
+  const request = {
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
     ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
     grantId: input.grantId,
     ...(nowStr !== undefined ? { now: nowStr } : {}),
-    ...(input.audit !== undefined ? { audit: input.audit } : {}),
-  });
+  };
+  const { value } = await decidedWrite(
+    () =>
+      getCoreStorageClient(dataRoot).write(target, vaultOps.grantRevoke, {
+        ...request,
+        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      }),
+    async () =>
+      (await getVaultGrantOffMain(dataRoot, owner, input.grantId))?.status === 'revoked'
+        ? // It is stored with its record. The same write again only tells what follows from it.
+          getCoreStorageClient(dataRoot).write(target, vaultOps.grantRevoke, request)
+        : null
+  );
   if (owner.ownerScope === 'server') return value.grant;
   return finishWithdrawal(value.grant, (attempt) =>
     attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr))
   );
 }
+
+/** The database that a grant of a Workspace or a person lives in. */
+const originOfGrant = (
+  { workspaceId, userId }: VaultGrantRecord,
+  target: StorageDbTarget
+): VaultSupplyOrigin =>
+  workspaceId
+    ? { scope: 'workspace', id: workspaceId, generation: target.generation ?? 1 }
+    : { scope: 'user', id: userId!, generation: 1 };
 
 export async function narrowVaultGrantOffMain(
   dataRoot: string,
@@ -3632,7 +3728,7 @@ export async function narrowVaultGrantOffMain(
         : input.now
       : undefined;
   try {
-    const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.grantNarrow, {
+    const request = {
       ownerScope: sourceGrant.ownerScope,
       ...(sourceGrant.workspaceId !== undefined ? { workspaceId: sourceGrant.workspaceId } : {}),
       ...(sourceGrant.userId !== undefined ? { userId: sourceGrant.userId } : {}),
@@ -3658,7 +3754,19 @@ export async function narrowVaultGrantOffMain(
       referenceVerifiedActive,
       ...(nowStr !== undefined ? { now: nowStr } : {}),
       ...(input.audit !== undefined ? { audit: input.audit } : {}),
-    });
+    };
+    const { value } = await decidedWrite(
+      () => getCoreStorageClient(dataRoot).write(target, vaultOps.grantNarrow, request),
+      async () => {
+        const [revokedGrant, grant] = await Promise.all([
+          getVaultGrantOffMain(dataRoot, sourceGrant, input.grantId),
+          getVaultGrantOffMain(dataRoot, sourceGrant, input.replacementGrantId),
+        ]);
+        return revokedGrant && grant
+          ? { value: { revokedGrant, grant, origin: originOfGrant(sourceGrant, target) } }
+          : null;
+      }
+    );
     const narrowed = { revokedGrant: value.revokedGrant, grant: value.grant };
     if (sourceGrant.ownerScope === 'server') return narrowed;
     return await finishWithdrawal(narrowed, (attempt) =>
@@ -3736,10 +3844,10 @@ export async function createVaultGrantCommandOffMain(
   input: VaultGrantCreateCommandParams
 ): Promise<VaultGrantRecord> {
   const target = await resolveVaultTarget(dataRoot, input, 'write');
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    vaultOps.grantCreateCommand,
-    buildGrantCreateCommandPayload(input)
+  const payload = buildGrantCreateCommandPayload(input);
+  const { value } = await decidedWrite(
+    () => getCoreStorageClient(dataRoot).write(target, vaultOps.grantCreateCommand, payload),
+    () => getCoreStorageClient(dataRoot).findReplay(target, vaultOps.grantCreateCommand, payload)
   );
   return value;
 }
@@ -3783,47 +3891,59 @@ export async function narrowVaultGrantCommandOffMain(
         : input.now
       : undefined;
   try {
-    const { value, replayed } = await getCoreStorageClient(dataRoot).write(
-      target,
-      vaultOps.grantNarrowCommand,
-      {
-        replacementGrantId: input.replacementGrantId ?? allocateEntityId('grant'),
-        caller: input.caller,
-        actor: input.actor,
-        commandName: input.commandName,
-        requestId: input.requestId,
-        ownerScope: sourceGrant.ownerScope,
-        ...(sourceGrant.workspaceId !== undefined ? { workspaceId: sourceGrant.workspaceId } : {}),
-        ...(sourceGrant.userId !== undefined ? { userId: sourceGrant.userId } : {}),
-        grantId: input.grantId,
-        constraints: {
-          ...(input.constraints.targetAgentId !== undefined
-            ? { targetAgentId: input.constraints.targetAgentId }
-            : {}),
-          ...(input.constraints.targetLaunchId !== undefined
-            ? { targetLaunchId: input.constraints.targetLaunchId }
-            : {}),
-          ...(input.constraints.targetCapabilityId !== undefined
-            ? { targetCapabilityId: input.constraints.targetCapabilityId }
-            : {}),
-          ...(input.constraints.allowedInjectionPaths !== undefined
-            ? { allowedInjectionPaths: [...input.constraints.allowedInjectionPaths] }
-            : {}),
-          ...(input.constraints.expiresAt !== undefined
-            ? { expiresAt: input.constraints.expiresAt }
-            : {}),
-        },
-        referenceVerifiedActive,
-        ...(nowStr !== undefined ? { now: nowStr } : {}),
-        ...(input.audit !== undefined ? { audit: input.audit } : {}),
+    const request = {
+      replacementGrantId: input.replacementGrantId ?? allocateEntityId('grant'),
+      caller: input.caller,
+      actor: input.actor,
+      commandName: input.commandName,
+      requestId: input.requestId,
+      ownerScope: sourceGrant.ownerScope,
+      ...(sourceGrant.workspaceId !== undefined ? { workspaceId: sourceGrant.workspaceId } : {}),
+      ...(sourceGrant.userId !== undefined ? { userId: sourceGrant.userId } : {}),
+      grantId: input.grantId,
+      constraints: {
+        ...(input.constraints.targetAgentId !== undefined
+          ? { targetAgentId: input.constraints.targetAgentId }
+          : {}),
+        ...(input.constraints.targetLaunchId !== undefined
+          ? { targetLaunchId: input.constraints.targetLaunchId }
+          : {}),
+        ...(input.constraints.targetCapabilityId !== undefined
+          ? { targetCapabilityId: input.constraints.targetCapabilityId }
+          : {}),
+        ...(input.constraints.allowedInjectionPaths !== undefined
+          ? { allowedInjectionPaths: [...input.constraints.allowedInjectionPaths] }
+          : {}),
+        ...(input.constraints.expiresAt !== undefined
+          ? { expiresAt: input.constraints.expiresAt }
+          : {}),
+      },
+      referenceVerifiedActive,
+      ...(nowStr !== undefined ? { now: nowStr } : {}),
+      ...(input.audit !== undefined ? { audit: input.audit } : {}),
+    };
+    const { value, replayed } = await decidedWrite<{
+      readonly value: { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
+      readonly replayed: boolean;
+    }>(
+      () => getCoreStorageClient(dataRoot).write(target, vaultOps.grantNarrowCommand, request),
+      async () => {
+        const made = await getCoreStorageClient(dataRoot).findReplay(
+          target,
+          vaultOps.grantNarrowCommand,
+          request
+        );
+        // It is this command itself, so what follows from it is still to be done.
+        return made && { value: made.value, replayed: false };
       }
     );
     if (!replayed && sourceGrant.ownerScope !== 'server') {
-      const origin: VaultSupplyOrigin =
-        sourceGrant.ownerScope === 'workspace' && sourceGrant.workspaceId
-          ? { scope: 'workspace', id: sourceGrant.workspaceId, generation: target.generation ?? 1 }
-          : { scope: 'user', id: sourceGrant.userId!, generation: 1 };
-      await cascadeGrantRevocationOffMain(dataRoot, input.grantId, origin, nowStr);
+      await cascadeGrantRevocationOffMain(
+        dataRoot,
+        input.grantId,
+        originOfGrant(sourceGrant, target),
+        nowStr
+      );
     }
     return value;
   } catch (error) {

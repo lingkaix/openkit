@@ -65,7 +65,7 @@ import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { isCurrentServerMcpMaterial } from './server-mcp-authority.js';
+import { isUsableServerMcpReference } from './server-mcp-authority.js';
 import {
   createVaultGrantOffMain,
   findVaultGrantOffMain,
@@ -251,7 +251,7 @@ async function validateCurrentReference(
       409
     );
   if (terms.ownerScope === 'server') {
-    if (!reference || !(await isCurrentServerMcpMaterial(backend, reference)))
+    if (!reference || !isUsableServerMcpReference(backend, reference))
       throw new PendingRequestCommandError(
         'vault_reference_not_active',
         'Current shared-MCP material authority is unavailable.',

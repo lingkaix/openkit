@@ -1,26 +1,31 @@
 import { join } from 'node:path';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { FileWorkerError, fileWorkerVault } from '../storage/file-worker-client.js';
+import { fileWorkerVault } from '../storage/file-worker-client.js';
+import { settleVaultFiles } from './settled-vault-files.js';
 import {
+  type CommitVaultVersion,
   createLockedVaultBackend,
+  isUnknownVaultEnd,
   type VaultBackend,
   VaultBackendError,
-  VaultChangeUnknownError,
+  type VaultEntryMetadata,
+  type VaultEraseInput,
   type VaultListReferencesInput,
   type VaultReferenceInventoryEntry,
   type VaultResolveInput,
-  type VaultRevokeInput,
   type VaultRotateInput,
   type VaultSecretMaterial,
   type VaultStoreInput,
 } from './vault-backend.js';
+import type { VaultReferenceRecord } from './vault-references.js';
 import {
   changesVault,
   type VaultStep,
   type VaultStepAnswer,
   type VaultUse,
 } from './vault-steps.js';
+import { getVaultReferenceOffMain } from './vault-storage.js';
 
 /** Required raw encrypted-file unlock key length. */
 const RAW_UNLOCK_KEY_BYTES = 32;
@@ -116,9 +121,14 @@ class ProcessVaultUnlockState implements VaultUnlockState {
   #locks = 0;
   /** Two unlocks end in the order in which they were asked. */
   #lastUnlock: Promise<unknown> = Promise.resolve();
+  readonly #inTurn: InTurn;
 
   constructor(input: CreateVaultUnlockStateInput) {
     this.#input = input;
+    const inTurn = oneAtATime();
+    // Whoever waits for a turn already counts as a file writer. Otherwise a copy of the deployment and
+    // two changes of a secret could wait for each other.
+    this.#inTurn = (work) => getCoreStorageClient(input.dataRoot).asFileWriter(() => inTurn(work));
   }
 
   backend(): VaultBackend {
@@ -160,8 +170,8 @@ class ProcessVaultUnlockState implements VaultUnlockState {
         : given
     );
     try {
-      const vault = new UnlockedVault(this.#input, key);
-      await vault.open();
+      const vault = new UnlockedVault(this.#input, key, this.#inTurn);
+      await this.#inTurn(() => vault.open());
       if (this.#locks !== locks) throw new VaultBackendError('vault-locked', LOCKED);
       this.#key?.wipe();
       this.#key = key;
@@ -197,18 +207,32 @@ class UnlockedVault implements VaultBackend {
   readonly kind = 'encrypted-file' as const;
   readonly #input: CreateVaultUnlockStateInput;
   readonly #key: VaultKey;
+  /**
+   * Changes of a secret and the settlement of an unlock do not overlap: a version that is prepared is
+   * either about to be committed, or nobody commits it any more.
+   */
+  readonly #inTurn: InTurn;
   #isEndingExpired = false;
   /** Null after a read that failed. */
   #known: ReadonlyMap<string, VaultReferenceInventoryEntry> | null = null;
 
-  constructor(input: CreateVaultUnlockStateInput, key: VaultKey) {
+  constructor(input: CreateVaultUnlockStateInput, key: VaultKey, inTurn: InTurn) {
     this.#input = input;
     this.#key = key;
+    this.#inTurn = inTurn;
   }
 
-  /** Opens the store on disk, and makes it when there is none. */
+  /** Opens the store on disk, makes it when there is none, and finishes what a crash left. */
   async open(): Promise<void> {
     this.#know(await this.#run({ kind: 'open' }));
+    const isChanged = await settleVaultFiles(this.#input.dataRoot, (use) => this.#run(use)).catch(
+      (error) => {
+        // The metadata decides each use, so files that are not settled give nobody a wrong secret.
+        logRedactedErrorCause('vault_files_unsettled', error);
+        return true;
+      }
+    );
+    if (isChanged) await this.#readAll();
   }
 
   health(): ReturnType<VaultBackend['health']> {
@@ -225,10 +249,6 @@ class UnlockedVault implements VaultBackend {
     return (await this.#run({ kind: 'resolve', input })).secret!;
   }
 
-  async assertResolutionCurrent(input: VaultResolveInput): Promise<void> {
-    await this.#run({ kind: 'assert-current', input });
-  }
-
   async listReferences(
     input: VaultListReferencesInput = {}
   ): Promise<VaultReferenceInventoryEntry[]> {
@@ -237,18 +257,38 @@ class UnlockedVault implements VaultBackend {
     return [...answer.references!];
   }
 
-  store(input: VaultStoreInput): Promise<VaultReferenceInventoryEntry> {
-    const material = bytesOf(input.material);
-    return this.#change({ kind: 'store', input: { ...input, material } }, material);
+  store(
+    { referenceId, material, metadata }: VaultStoreInput,
+    commit: CommitVaultVersion
+  ): Promise<VaultReferenceRecord> {
+    return this.#change(referenceId, material, metadata, commit, (known) => {
+      if (known && known.status !== 'unbound')
+        throw new VaultBackendError('backend-unavailable', 'Vault reference already exists.');
+      return 0;
+    });
   }
 
-  rotate(input: VaultRotateInput): Promise<VaultReferenceInventoryEntry> {
-    const material = bytesOf(input.material);
-    return this.#change({ kind: 'rotate', input: { ...input, material } }, material);
+  rotate(
+    { reference, material }: VaultRotateInput,
+    commit: CommitVaultVersion
+  ): Promise<VaultReferenceRecord> {
+    return this.#change(reference.referenceId, material, ownerOf(reference), commit, (known) => {
+      if (known?.status !== 'active')
+        throw new VaultBackendError('reference-revoked', 'Vault reference is not active.');
+      if (known.currentVersion !== reference.currentVersion)
+        throw new VaultBackendError('version-expired', 'Vault material generation changed.');
+      return known.currentVersion;
+    });
   }
 
-  revoke(input: VaultRevokeInput): Promise<VaultReferenceInventoryEntry> {
-    return this.#change({ kind: 'revoke', input });
+  async erase(input: VaultEraseInput): Promise<void> {
+    try {
+      this.#learn(await this.#run({ kind: 'erase', input }));
+    } catch (error) {
+      if (error instanceof VaultBackendError && error.code === 'reference-not-found') return;
+      logRedactedErrorCause('vault_withdrawn_secret_kept', error);
+      await this.#readAll();
+    }
   }
 
   knownReferences(): readonly VaultReferenceInventoryEntry[] {
@@ -262,25 +302,66 @@ class UnlockedVault implements VaultBackend {
   }
 
   /**
-   * Changes one secret. When a change did not come to its end, nobody knows what is stored, so Core
-   * reads all references again before it answers.
+   * Prepares a version, lets Core commit it, and publishes it. Only the commit decides: when it fails,
+   * the version is discarded, and when nobody knows how it ended, the version waits for the next
+   * change or unlock, which reads what Core stored.
+   *
+   * @param requireBase Checks the reference as it is now, and answers with its committed version.
    */
-  async #change(
-    use: VaultUse,
-    material?: Uint8Array<ArrayBuffer>
-  ): Promise<VaultReferenceInventoryEntry> {
-    try {
-      const changed = (await this.#run(use, material)).references![0]!;
-      if (this.#known) this.#known = new Map(this.#known).set(changed.referenceId, changed);
-      return changed;
-    } catch (error) {
-      this.#known = null;
-      if (this.#key.isActive)
-        await this.listReferences().catch((cause) =>
-          logRedactedErrorCause('vault_references_unread', cause)
+  #change(
+    referenceId: string,
+    material: VaultSecretMaterial,
+    metadata: VaultEntryMetadata,
+    commit: CommitVaultVersion,
+    requireBase: (known: VaultReferenceRecord | null) => number
+  ): Promise<VaultReferenceRecord> {
+    // The caller may wipe its material as soon as this returns.
+    const bytes = bytesOf(material);
+    return this.#inTurn(async () => {
+      const leftover = (kind: 'publish' | 'discard', version: number) =>
+        this.#run({ kind, input: { referenceId, version } }).then(
+          (answer) => this.#learn(answer),
+          // The secret is changed or not, whatever its files say. The next unlock finishes them.
+          (error) => logRedactedErrorCause('vault_files_unsettled', error)
         );
-      throw error;
-    }
+      try {
+        const committedVersion = requireBase(
+          await getVaultReferenceOffMain(this.#input.dataRoot, metadata, referenceId)
+        );
+        const { version } = await this.#run(
+          {
+            kind: 'prepare',
+            input: { referenceId, material: bytes, metadata, committedVersion },
+          },
+          bytes
+        );
+        const [committed] = await Promise.allSettled([commit(version!)]);
+        if (committed.status === 'rejected') {
+          if (!isUnknownVaultEnd(committed.reason)) await leftover('discard', version!);
+          throw committed.reason;
+        }
+        await leftover('publish', version!);
+        return committed.value;
+      } finally {
+        if (bytes.byteLength) bytes.fill(0);
+      }
+    });
+  }
+
+  async #readAll(): Promise<void> {
+    this.#known = null;
+    if (this.#key.isActive)
+      await this.listReferences().catch((cause) =>
+        logRedactedErrorCause('vault_references_unread', cause)
+      );
+  }
+
+  /** Takes over what a step wrote. */
+  #learn({ references = [] }: VaultStepAnswer): void {
+    if (!this.#known) return;
+    const known = new Map(this.#known);
+    for (const entry of references) known.set(entry.referenceId, entry);
+    this.#known = known;
   }
 
   #know({ references }: VaultStepAnswer): void {
@@ -340,11 +421,6 @@ async function ask(
   try {
     return await fileWorkerVault(step, secrets);
   } catch (cause) {
-    const isUnknown =
-      cause instanceof FileWorkerError &&
-      cause.code === 'recovery_required' &&
-      ['store', 'rotate', 'revoke'].includes(step.kind);
-    if (isUnknown) throw new VaultChangeUnknownError({ cause });
     throw new VaultBackendError('backend-unavailable', 'The Vault files cannot be reached.', {
       cause,
     });
@@ -362,3 +438,21 @@ function granted(answer: VaultStepAnswer): VaultStepAnswer {
 /** The bytes of a secret in a buffer that one step owns. */
 const bytesOf = (material: VaultSecretMaterial): Uint8Array<ArrayBuffer> =>
   typeof material === 'string' ? new TextEncoder().encode(material) : new Uint8Array(material);
+
+/** Whose secret a reference is, as its files say it. */
+const ownerOf = ({ ownerScope, workspaceId, userId }: VaultReferenceRecord) => ({
+  ownerScope,
+  ...(workspaceId === null ? {} : { workspaceId }),
+  ...(userId === null ? {} : { userId }),
+});
+
+/** Runs work one after the other, in the order in which it was asked. */
+type InTurn = <T>(work: () => Promise<T>) => Promise<T>;
+const oneAtATime = (): InTurn => {
+  let last: Promise<unknown> = Promise.resolve();
+  return (work) => {
+    const mine = last.then(work);
+    last = mine.catch(() => undefined);
+    return mine;
+  };
+};

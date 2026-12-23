@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
@@ -6,13 +5,8 @@ import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { VaultUseOwnerScope, VaultUseResolvingPath } from '../storage/schema/index.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
-import {
-  type VaultBackend,
-  VaultBackendError,
-  type VaultReferenceInventoryEntry,
-  type VaultResolveInput,
-  type VaultSecretMaterial,
-} from './vault-backend.js';
+import { type VaultBackend, VaultBackendError, type VaultSecretMaterial } from './vault-backend.js';
+import type { VaultReferenceRecord } from './vault-references.js';
 import {
   createVaultUseRecordOffMain,
   getVaultGrantOffMain,
@@ -61,20 +55,33 @@ export interface CreateVaultUseAuditedBackendInput {
   readonly createUseId?: () => string;
 }
 
+/** The secret that one use asks for. */
+export interface VaultUseRequest {
+  readonly referenceId: string;
+  /** The version that the caller decided on. Without it a use gets the version that Core knows. */
+  readonly version?: number;
+  /** The reference, when the caller has just read it. Core then does not read it again before the use. */
+  readonly reference?: VaultReferenceRecord;
+}
+
+/** Opens a secret and records that. */
+export interface VaultUseAuditedBackend {
+  resolve(use: VaultUseRequest): Promise<VaultSecretMaterial>;
+}
+
 /**
- * Wraps a vault backend so every resolve attempt emits a non-secret VaultUse record.
+ * Opens secrets for one purpose and records each attempt as a VaultUse without the secret.
  *
- * @param input Backend, database, scope, and resolution metadata.
- * @returns The audited resolution of this use.
+ * What Core stores about a reference decides whether it can be used, and with which version. The files
+ * of the Vault only hold the material.
  */
 export function createVaultUseAuditedBackend(
   input: CreateVaultUseAuditedBackendInput
-): Pick<VaultBackend, 'resolve'> {
-  return new VaultUseAuditedBackend(input);
+): VaultUseAuditedBackend {
+  return new AuditedVaultUse(input);
 }
 
-/** Vault backend wrapper that records resolve attempts. */
-class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
+class AuditedVaultUse implements VaultUseAuditedBackend {
   private readonly input: CreateVaultUseAuditedBackendInput;
 
   public constructor(input: CreateVaultUseAuditedBackendInput) {
@@ -84,68 +91,76 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
   /**
    * Resolves material and records a VaultUse row for success or typed failure.
    *
-   * @param resolveInput Reference and optional version to resolve.
-   * @returns Secret material from the wrapped backend.
-   * @throws VaultBackendError when the wrapped backend cannot resolve material.
+   * @throws VaultBackendError when the reference cannot be used now or its material cannot be opened.
    */
-  public async resolve(resolveInput: VaultResolveInput): Promise<VaultSecretMaterial> {
+  public async resolve(use: VaultUseRequest): Promise<VaultSecretMaterial> {
     let version: number;
     let material: VaultSecretMaterial;
     try {
-      const entry = await this.assertResolutionScopeAsync(
-        resolveInput.referenceId,
-        resolveInput.version
+      const reference = await this.requireUsable(
+        use.referenceId,
+        use.reference ?? (await this.readReference(use)),
+        use.version
       );
-      version = resolveInput.version ?? entry.currentVersion;
-      material = await this.input.backend.resolve({ ...resolveInput, version });
+      version = reference.currentVersion;
+      const { ownerScope, workspaceId, userId } = reference;
+      material = await this.input.backend.resolve({
+        referenceId: use.referenceId,
+        version,
+        owner: {
+          ownerScope,
+          ...(workspaceId === null ? {} : { workspaceId }),
+          ...(userId === null ? {} : { userId }),
+        },
+      });
     } catch (error) {
       if (error instanceof VaultBackendError)
-        await this.recordUse(resolveInput, 'failed', error.code, resolveInput.version ?? null);
+        await this.recordUse(use, 'failed', error.code, use.version ?? null);
       throw error;
     }
     // Evidence failure is a storage failure, never another backend resolution failure or an automatic second Use.
-    await this.recordUse(resolveInput, 'succeeded', null, version);
-    // Native evidence waits cannot retain authority to a locked, revoked or expired generation.
-    // The backend owns that validation; do not recurse through audited resolution.
-    const current = await this.assertResolutionScopeAsync(
-      resolveInput.referenceId,
-      resolveInput.version
-    );
-    if (resolveInput.version === undefined && current.currentVersion !== version)
-      throw new VaultBackendError('version-expired', 'Vault material generation changed.');
-    await this.input.backend.assertResolutionCurrent({ ...resolveInput, version });
+    await this.recordUse(use, 'succeeded', null, version);
+    // The secret can have been withdrawn or replaced, or the Vault locked, while Core recorded the use.
+    await this.requireUsable(use.referenceId, await this.readReference(use), version);
+    if (this.input.backend.health().state !== 'available')
+      throw new VaultBackendError('vault-locked', 'Vault backend is locked.');
     return material;
   }
 
-  private scopeMatches(entry: VaultReferenceInventoryEntry): boolean {
-    return (
-      entry.ownerScope === this.input.ownerScope &&
-      (entry.ownerScope !== 'workspace' || entry.workspaceId === this.input.workspaceId)
+  private readReference({ referenceId, reference }: VaultUseRequest) {
+    const { ownerScope, workspaceId, userId } = reference ?? { ...this.input, userId: null };
+    return getVaultReferenceOffMain(
+      this.input.db.dataRoot,
+      {
+        ownerScope,
+        ...(ownerScope === 'workspace' && workspaceId ? { workspaceId } : {}),
+        ...(ownerScope === 'user' && userId ? { userId } : {}),
+      },
+      referenceId
     );
   }
 
-  /**
-   * Rejects implicit cross-scope secret resolution before material leaves the backend.
-   * Performs cross-scope validation off Main through Vault and Identity registered reads.
-   */
-  private async assertResolutionScopeAsync(
+  /** Answers with the reference only when this use may have the asked version of it now. */
+  private async requireUsable(
     referenceId: string,
-    requestedVersion?: number
-  ): Promise<VaultReferenceInventoryEntry> {
-    const [entry] = await this.input.backend.listReferences({ referenceId });
-    if (!entry)
-      throw new VaultBackendError('reference-not-found', 'Vault reference material was not found.');
-    if (!this.scopeMatches(entry)) {
-      await this.assertUserLoginUseOffMain(entry, requestedVersion);
-    }
-    return entry;
+    reference: VaultReferenceRecord | null,
+    version: number | undefined
+  ): Promise<VaultReferenceRecord> {
+    if (!reference || reference.referenceId !== referenceId || reference.status === 'unbound')
+      throw new VaultBackendError('reference-not-found', 'Vault reference was not found.');
+    if (reference.status !== 'active')
+      throw new VaultBackendError('reference-revoked', 'Vault reference is revoked.');
+    const isOfThisScope =
+      reference.ownerScope === this.input.ownerScope &&
+      (reference.ownerScope !== 'workspace' || reference.workspaceId === this.input.workspaceId);
+    if (!isOfThisScope) await this.assertUserLoginUseOffMain(reference);
+    if (version !== undefined && version !== reference.currentVersion)
+      throw new VaultBackendError('version-expired', 'Vault material generation changed.');
+    return reference;
   }
 
   /** Validates the one reviewed cross-scope Login join off Main; zero Main SQLite reads. */
-  private async assertUserLoginUseOffMain(
-    entry: VaultReferenceInventoryEntry,
-    requestedVersion?: number
-  ): Promise<void> {
+  private async assertUserLoginUseOffMain(reference: VaultReferenceRecord): Promise<void> {
     const input = this.input;
     const refuse: () => never = () => {
       throw new VaultBackendError(
@@ -154,8 +169,8 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
       );
     };
     if (
-      entry.ownerScope !== 'user' ||
-      !entry.userId ||
+      reference.ownerScope !== 'user' ||
+      !reference.userId ||
       input.ownerScope !== 'workspace' ||
       input.db.scope !== 'workspace' ||
       input.workspaceId !== input.db.workspaceId ||
@@ -165,18 +180,13 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
       refuse();
 
     const dataRoot = input.db.dataRoot;
-    const [grant, reference, userActive] = await Promise.all([
+    const [grant, userActive] = await Promise.all([
       getVaultGrantOffMain(
         dataRoot,
         { ownerScope: 'workspace', workspaceId: input.workspaceId },
         input.grantId
       ),
-      getVaultReferenceOffMain(
-        dataRoot,
-        { ownerScope: 'user', userId: entry.userId },
-        entry.referenceId
-      ),
-      isCanonicalUserActiveOffMain(dataRoot, entry.userId),
+      isCanonicalUserActiveOffMain(dataRoot, reference.userId),
     ]);
     const effectAuthority =
       grant?.issuance === 'target' &&
@@ -184,22 +194,17 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
         (isTargetIssuedEffectAuthority(grant.approvalId) && grant.policyDecisionId !== null));
     if (
       !grant ||
-      !reference ||
       !effectAuthority ||
       grant.ownerScope !== 'workspace' ||
       grant.workspaceId !== input.workspaceId ||
-      grant.vaultReferenceId !== entry.referenceId ||
+      grant.vaultReferenceId !== reference.referenceId ||
       grant.status !== 'active' ||
       !grant.allowedInjectionPaths.includes('runtime-token') ||
       (grant.expiresAt !== null &&
         grant.expiresAt <= (input.now ?? (() => new Date().toISOString()))()) ||
-      reference.ownerScope !== 'user' ||
-      reference.userId !== entry.userId ||
       !userActive ||
-      reference.status !== 'active' ||
       reference.login?.provider !== 'codex' ||
       reference.login.quarantined ||
-      reference.currentVersion !== entry.currentVersion ||
       !currentWorkspaceAuthority(
         { dataRoot },
         input.workspaceId,
@@ -211,8 +216,6 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
       )
     )
       refuse();
-    if (requestedVersion !== undefined && requestedVersion !== entry.currentVersion)
-      throw new VaultBackendError('version-expired', 'Vault material generation changed.');
 
     if (
       input.planId !== undefined ||
@@ -230,8 +233,7 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
         !plan.packageSnapshotId
       )
         refuse();
-      // Keep strict comparison against immutable caller consumer identity; full AEP snapshot checks stay in Execution.
-      if (!input.launchId || !isDeepStrictEqual(input.actor, input.actor)) refuse();
+      if (!input.launchId) refuse();
     }
   }
 
@@ -239,7 +241,7 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
    * Records one non-secret use row and its linked audit event atomically in one transaction.
    */
   private async recordUse(
-    resolveInput: VaultResolveInput,
+    { referenceId }: VaultUseRequest,
     outcome: 'succeeded' | 'failed',
     failureCode: string | null,
     materialVersion: number | null
@@ -257,7 +259,7 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
             category: 'system',
             errorCode: failureCode,
             outcome,
-            resource: `vault:${resolveInput.referenceId}`,
+            resource: `vault:${referenceId}`,
             severity: outcome === 'succeeded' ? 'info' : 'error',
             summary:
               outcome === 'succeeded'
@@ -286,7 +288,7 @@ class VaultUseAuditedBackend implements Pick<VaultBackend, 'resolve'> {
       resolvingPath: this.input.resolvingPath,
       usedAt,
       useId: (this.input.createUseId ?? (() => allocateEntityId('vu')))(),
-      vaultReferenceId: resolveInput.referenceId,
+      vaultReferenceId: referenceId,
       workspaceId: this.input.workspaceId ?? null,
       ...(audit ? { audit } : {}),
     });

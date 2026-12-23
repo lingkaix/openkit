@@ -17,6 +17,7 @@ import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { storeSecret } from '../test-support/vault-files.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultUnlockState, vaultStoreDir } from '../vault/vault-unlock-state.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -202,12 +203,12 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const masterKey = randomBytes(32);
     const subVaultRefId = allocateEntityId('vault');
     const backend = createEncryptedFileVaultBackend({ storeDir, masterKey });
-    backend.store({
+    storeSecret(backend, {
       referenceId: vaultRefId,
       material: 'fixture-off-main-diagnostics-key',
       metadata: { ownerScope: 'server' },
     });
-    backend.store({
+    storeSecret(backend, {
       referenceId: subVaultRefId,
       material: JSON.stringify({
         access: 'tok-access',

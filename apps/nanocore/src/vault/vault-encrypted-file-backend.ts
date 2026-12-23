@@ -7,12 +7,11 @@ import {
   assertVaultEntryMetadata,
   VaultBackendError,
   type VaultEntryMetadata,
+  type VaultEraseInput,
   type VaultListReferencesInput,
   type VaultReferenceInventoryEntry,
   type VaultResolveInput,
-  type VaultRevokeInput,
-  type VaultRotateInput,
-  type VaultStoreInput,
+  type VaultSecretMaterial,
 } from './vault-backend.js';
 import {
   assertEncryptedFileVaultRegularFile,
@@ -37,6 +36,21 @@ const ENTRY_TEMP_FILE_PATTERN =
   /^\.([1-9][0-9]*)\.enc\.([1-9][0-9]*)(?:\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})?\.tmp$/;
 const STATE_TEMP_FILE_PATTERN =
   /^\.state\.json\.([1-9][0-9]*)(?:\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})?\.tmp$/;
+
+/** A new version to prepare. */
+export interface VaultPrepareInput {
+  readonly referenceId: string;
+  readonly material: VaultSecretMaterial;
+  readonly metadata: VaultEntryMetadata;
+  /** The version that Core knows as the current one, or zero for a new secret. */
+  readonly committedVersion: number;
+}
+
+/** One version of one secret. */
+export interface VaultVersion {
+  readonly referenceId: string;
+  readonly version: number;
+}
 
 /** Input used to create an unlocked encrypted-file vault backend. */
 interface CreateEncryptedFileVaultBackendInput {
@@ -90,6 +104,26 @@ interface ReferenceSnapshot {
   readonly state: EncryptedFileReferenceState;
   /** Authenticated entries by version. */
   readonly entries: ReadonlyMap<number, EncryptedFileVaultEntry>;
+}
+
+/** What the files say about one reference, without its secret. */
+export interface VaultReferenceFiles {
+  readonly referenceId: string;
+  readonly owner: Pick<VaultListReferencesInput, 'workspaceId' | 'userId'> &
+    Pick<VaultEntryMetadata, 'ownerScope'>;
+  /** Zero while no version was published. */
+  readonly publishedVersion: number;
+  /** Whether a version beyond the published one is there. */
+  readonly isPrepared: boolean;
+  readonly isRevoked: boolean;
+  /** Whether the reference is revoked and no material is left. */
+  readonly isErased: boolean;
+}
+
+/** What the files say about all references. */
+export interface VaultFilesInspection {
+  readonly readable: readonly VaultReferenceFiles[];
+  readonly unreadable: readonly string[];
 }
 
 /** Files that a revocation destroys. */
@@ -206,6 +240,24 @@ function removeInterruptedWrites(storeDir: string): void {
   }
 }
 
+/** The state that names a version as the current one. Its entry holds everything that the state says. */
+const stateOfEntry = ({
+  referenceId,
+  version,
+  createdAt,
+  metadata,
+  associatedData,
+}: EncryptedFileVaultEntry): EncryptedFileReferenceState =>
+  writeRetainedV1({
+    currentVersion: version,
+    metadata: metadataFields(metadata),
+    referenceId,
+    revoked: false,
+    updatedAt: createdAt,
+    versionCount: version,
+    versionExpirations: associatedData.versionExpirations,
+  });
+
 /** Reads whose secret a reference holds, or null when it holds something that does not tell it. */
 function ownerOfReference(
   storeDir: string,
@@ -287,16 +339,6 @@ class EncryptedFileVaultBackend {
   }
 
   /**
-   * Validates current authority for the selected version without returning plaintext.
-   *
-   * @param input Reference id and optional exact version.
-   * @throws VaultBackendError under the same current predicates as material resolution.
-   */
-  public assertResolutionCurrent(input: VaultResolveInput): void {
-    this.requireResolutionVersion(input);
-  }
-
-  /**
    * Owns the shared current key, authenticated snapshot, revocation and exact-version predicate.
    *
    * @param input Reference id and optional version.
@@ -308,11 +350,13 @@ class EncryptedFileVaultBackend {
     if (input.version !== undefined) {
       assertSafeMaterialVersion(input.version);
     }
-    const snapshot = this.requireSnapshot(input.referenceId);
+    const snapshot = this.requireSnapshot(input.referenceId, input.version);
 
     if (snapshot.state.revoked) {
       throw new VaultBackendError('reference-revoked', 'Vault reference material is revoked.');
     }
+    if (input.owner && !matchesFilter(snapshot.state.metadata, input.owner))
+      throw unavailable('Encrypted-file vault material belongs to another owner.');
 
     const version = input.version ?? snapshot.state.currentVersion;
     if (this.isExpired(snapshot.state, version)) {
@@ -327,123 +371,123 @@ class EncryptedFileVaultBackend {
   }
 
   /**
-   * Stores version one for a new reference.
+   * Writes the next version of a secret. Nobody can use it: neither the state nor Core names it.
    *
-   * @param input Reference id, secret material, and exact owner metadata.
-   * @returns Authenticated non-secret inventory.
-   * @throws VaultBackendError when the reference exists or material cannot be stored.
+   * @returns The number of the prepared version.
+   * @throws VaultBackendError when the material here cannot be the one that Core knows.
    */
-  public store(input: VaultStoreInput): VaultReferenceInventoryEntry {
-    this.assertReferenceId(input.referenceId);
+  public prepare(input: VaultPrepareInput): number {
+    const { referenceId, material, committedVersion } = input;
+    this.assertReferenceId(referenceId);
     assertVaultEntryMetadata(input.metadata);
-
-    if (pathExistsWithoutFollowing(referenceDir(this.storeDir, input.referenceId))) {
-      throw unavailable('Vault reference material already exists.');
-    }
-
+    let metadata = metadataFields(input.metadata);
+    let version = 1;
+    let versionExpirations: Record<string, string> = {};
     const createdAt = this.now();
-    const metadata = metadataFields(input.metadata);
+    if (committedVersion === 0) {
+      if (pathExistsWithoutFollowing(statePath(this.storeDir, referenceId)))
+        throw unavailable('Vault reference material already exists.');
+    } else {
+      const { state, entries } = this.requireSnapshot(referenceId, committedVersion);
+      if (state.revoked)
+        throw new VaultBackendError('reference-revoked', 'Vault reference material is revoked.');
+      if (!matchesFilter(state.metadata, input.metadata))
+        throw unavailable('Encrypted-file vault material belongs to another owner.');
+      // What a lost step left is finished first, so that the next version follows a published one.
+      const published = readReferenceState(this.storeDir, referenceId)?.currentVersion ?? 0;
+      if (published < state.currentVersion) this.writeReferenceState(referenceId, state);
+      if (state.currentVersion === Number.MAX_SAFE_INTEGER)
+        throw unavailable('Encrypted-file vault material version cannot be rotated further.');
+      for (const known of entries.keys())
+        if (this.isExpired(state, known)) this.letGoOfVersion(referenceId, known);
+      metadata = metadataFields(state.metadata);
+      version = state.currentVersion + 1;
+      versionExpirations = this.rotatedExpirations(state, createdAt);
+    }
+    this.discard({ referenceId, version });
     try {
       sealEncryptedFileVaultEntry({
         createdAt,
         masterKey: this.masterKey,
-        material: input.material,
+        material,
         metadata,
-        referenceId: input.referenceId,
+        referenceId,
         storeDir: this.storeDir,
-        version: 1,
-        versionExpirations: {},
-      });
-      this.writeReferenceState(
-        input.referenceId,
-        writeRetainedV1({
-          currentVersion: 1,
-          metadata,
-          referenceId: input.referenceId,
-          revoked: false,
-          updatedAt: createdAt,
-          versionCount: 1,
-          versionExpirations: {},
-        })
-      );
-    } catch (error) {
-      if (error instanceof VaultBackendError) {
-        throw error;
-      }
-      throw unavailable('Encrypted-file vault material could not be stored.', { cause: error });
-    }
-    return this.inventory(input.referenceId, this.requireSnapshot(input.referenceId));
-  }
-
-  /**
-   * Rotates a live reference to a new version.
-   *
-   * @param input Reference id and replacement material.
-   * @returns Authenticated inventory for the new current version.
-   * @throws VaultBackendError when the current reference is not strictly valid and active.
-   */
-  public rotate(input: VaultRotateInput): VaultReferenceInventoryEntry {
-    this.assertReferenceId(input.referenceId);
-    const snapshot = this.requireSnapshot(input.referenceId);
-    if (snapshot.state.revoked) {
-      throw new VaultBackendError('reference-revoked', 'Vault reference material is revoked.');
-    }
-
-    if (
-      input.expectedVersion !== undefined &&
-      input.expectedVersion !== snapshot.state.currentVersion
-    )
-      throw new VaultBackendError('version-expired', 'Vault material generation changed.');
-
-    for (const version of snapshot.entries.keys()) {
-      if (this.isExpired(snapshot.state, version)) this.letGoOfVersion(input.referenceId, version);
-    }
-    const updatedAt = this.now();
-    if (snapshot.state.currentVersion === Number.MAX_SAFE_INTEGER) {
-      throw unavailable('Encrypted-file vault material version cannot be rotated further.');
-    }
-    const nextVersion = snapshot.state.currentVersion + 1;
-    const versionExpirations = this.rotatedExpirations(snapshot.state, updatedAt);
-    try {
-      sealEncryptedFileVaultEntry({
-        createdAt: updatedAt,
-        masterKey: this.masterKey,
-        material: input.material,
-        metadata: snapshot.state.metadata,
-        referenceId: input.referenceId,
-        storeDir: this.storeDir,
-        version: nextVersion,
+        version,
         versionExpirations,
       });
-      this.writeReferenceState(
-        input.referenceId,
-        writeRetainedV1({
-          currentVersion: nextVersion,
-          metadata: snapshot.state.metadata,
-          referenceId: input.referenceId,
-          revoked: false,
-          updatedAt,
-          versionCount: nextVersion,
-          versionExpirations,
-        })
-      );
     } catch (error) {
-      if (error instanceof VaultBackendError) {
-        throw error;
-      }
-      throw unavailable('Encrypted-file vault material could not be rotated.', { cause: error });
+      if (error instanceof VaultBackendError) throw error;
+      throw unavailable('Encrypted-file vault material could not be stored.', { cause: error });
     }
-    return this.inventory(input.referenceId, this.requireSnapshot(input.referenceId));
+    return version;
+  }
+
+  /** Makes a version that Core committed the current one. A repetition changes nothing. */
+  public publish({ referenceId, version }: VaultVersion): VaultReferenceInventoryEntry {
+    this.assertReferenceId(referenceId);
+    const { state, entries } = this.requireSnapshot(referenceId, version);
+    if (state.revoked)
+      throw new VaultBackendError('reference-revoked', 'Vault reference material is revoked.');
+    if (state.currentVersion !== version)
+      throw new VaultBackendError('version-expired', 'Vault material generation changed.');
+    this.writeReferenceState(referenceId, state);
+    return this.inventory(referenceId, { state, entries });
+  }
+
+  /** Destroys what was prepared from `version` on. A version that is or was the current one stays. */
+  public discard({ referenceId, version }: VaultVersion): void {
+    this.assertReferenceId(referenceId);
+    const present = this.referenceVersions(referenceId);
+    const published = readReferenceState(this.storeDir, referenceId)?.currentVersion ?? 0;
+    for (const prepared of present)
+      if (prepared >= version && prepared > published) this.destroyVersion(referenceId, prepared);
+    const dir = referenceDir(this.storeDir, referenceId);
+    if (pathExistsWithoutFollowing(dir) && readdirSync(dir).length === 0) rmdirSync(dir);
   }
 
   /**
-   * Revokes a reference after authenticating every discovered material file.
+   * Tells what the files of each reference say, for a comparison with what Core knows. It opens no
+   * secret. References that do not tell it are named in `unreadable`.
+   */
+  public inspect(): VaultFilesInspection {
+    const readable: VaultReferenceFiles[] = [];
+    const unreadable: string[] = [];
+    for (const referenceId of this.referenceIds()) {
+      try {
+        const versions = this.referenceVersions(referenceId);
+        const owner = ownerOfReference(this.storeDir, referenceId);
+        const state = readReferenceState(this.storeDir, referenceId);
+        if (!owner?.ownerScope) throw unavailable('Nothing tells whose secret this is.');
+        const { ownerScope, workspaceId, userId } = owner;
+        readable.push({
+          referenceId,
+          owner: {
+            ownerScope,
+            ...(workspaceId === undefined ? {} : { workspaceId }),
+            ...(userId === undefined ? {} : { userId }),
+          },
+          publishedVersion: state?.currentVersion ?? 0,
+          isErased: state?.revoked === true && versions.length === 0,
+          isRevoked: state?.revoked ?? false,
+          isPrepared: versions.some((version) => version > (state?.currentVersion ?? 0)),
+        });
+      } catch (error) {
+        logRedactedErrorCause('vault_reference_unreadable', error);
+        unreadable.push(referenceId);
+      }
+    }
+    return { readable, unreadable };
+  }
+
+  /**
+   * Destroys the material of a withdrawn reference after authenticating every file of it.
    *
-   * @param input Reference id to revoke.
+   * @param input Reference id to erase.
    * @returns Revoked tombstone inventory after verified material destruction.
    * @throws VaultBackendError when any discovered material cannot be safely attributed.
    */
-  public revoke(input: VaultRevokeInput): VaultReferenceInventoryEntry {
+  public erase(input: VaultEraseInput): VaultReferenceInventoryEntry {
     this.assertReferenceId(input.referenceId);
     const artifacts = this.revocationArtifacts(input.referenceId);
     let state: EncryptedFileReferenceState | undefined;
@@ -580,32 +624,35 @@ class EncryptedFileVaultBackend {
   }
 
   /**
-   * Loads and authenticates one strict ordinary-operation snapshot. An unfinished file beside it
-   * closes nothing. A complete version that the state does not name closes this reference, until a
-   * person revokes it: the write that made it has an unknown outcome.
+   * Loads and authenticates one reference. A version beyond its state is prepared: Core has not
+   * committed it, or did not come to publish it. It counts only when `committedVersion` names it.
    *
    * @param referenceId Stable reference id.
+   * @param committedVersion The version that Core knows as the current one.
    * @returns Validated state and authenticated present entries.
    * @throws VaultBackendError when state and material disagree.
    */
-  private requireSnapshot(referenceId: string): ReferenceSnapshot {
-    const present = this.referenceVersions(referenceId);
-    const state = readReferenceState(this.storeDir, referenceId);
+  private requireSnapshot(referenceId: string, committedVersion = 0): ReferenceSnapshot {
+    const all = this.referenceVersions(referenceId);
+    const published = readReferenceState(this.storeDir, referenceId);
+    const isUnpublished =
+      committedVersion > (published?.currentVersion ?? 0) && all.includes(committedVersion);
+    const state =
+      isUnpublished && !published?.revoked
+        ? stateOfEntry(this.authenticateEntry(referenceId, committedVersion))
+        : published;
     if (!state) {
-      if (
-        present.length === 0 &&
-        !pathExistsWithoutFollowing(referenceDir(this.storeDir, referenceId))
-      ) {
+      if (all.length === 0 && !pathExistsWithoutFollowing(referenceDir(this.storeDir, referenceId)))
         throw new VaultBackendError(
           'reference-not-found',
           'Vault reference material was not found.'
         );
-      }
       throw unavailable('Encrypted-file vault reference state is missing.');
     }
+    if (published && !sameMetadata(published.metadata, state.metadata))
+      throw unavailable('Encrypted-file vault entry metadata contradicts state.');
     if (state.revoked) return { entries: new Map(), state };
-    if (present.some((version) => version > state.currentVersion))
-      throw unavailable('Encrypted-file vault material contradicts its state.');
+    const present = all.filter((version) => version <= state.currentVersion);
     if (state.versionCount !== state.currentVersion || !present.includes(state.currentVersion)) {
       throw unavailable('Encrypted-file vault current material is missing.');
     }

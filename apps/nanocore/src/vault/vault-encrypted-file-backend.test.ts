@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
-
+import { rotateSecret, storeSecret } from '../test-support/vault-files.js';
 import * as vaultBackend from './vault-backend.js';
 import { VaultBackendError } from './vault-backend.js';
 import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
@@ -58,7 +58,7 @@ describe('encrypted-file vault backend', () => {
     expect(headerText).not.toContain(masterKey.toString('base64'));
     expect(headerText).not.toContain(masterKey.toString('hex'));
 
-    firstBackend.store({
+    storeSecret(firstBackend, {
       material: 'ghp_FAKE_a572',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
@@ -139,7 +139,7 @@ describe('encrypted-file vault backend', () => {
     const headerPath = join(storeDir, 'header.json');
     const backend = createEncryptedFileVaultBackend({ masterKey, storeDir });
 
-    backend.store({
+    storeSecret(backend, {
       material: 'ghp_FAKE_a572',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
@@ -282,7 +282,7 @@ describe('encrypted-file vault backend', () => {
       storeDir,
     });
 
-    const inventory = backend.store({
+    const inventory = storeSecret(backend, {
       material: Buffer.from('ghp_FAKE_a572'),
       metadata: {
         ownerScope: 'workspace',
@@ -326,7 +326,7 @@ describe('encrypted-file vault backend', () => {
       storeDir: externalStoreDir,
     });
     const externalReferenceId = 'vault_00000000-0000-73a2-b16b-e16f5ac85523';
-    externalBackend.store({
+    storeSecret(externalBackend, {
       material: 'external_secret_must_not_escape',
       metadata: { ownerScope: 'server' },
       referenceId: externalReferenceId,
@@ -349,7 +349,7 @@ describe('encrypted-file vault backend', () => {
       .toThrow('backend-unavailable');
     expect
       .soft(() =>
-        backend.store({
+        storeSecret(backend, {
           material: 'must_not_escape_the_store',
           metadata: { ownerScope: 'server' },
           referenceId: 'vault_00000000-0000-7477-bc0f-c59650afed4a',
@@ -376,7 +376,7 @@ describe('encrypted-file vault backend', () => {
     const referenceDir = join(storeDir, 'entries', referenceId);
     const externalReferenceDir = join(externalRoot, referenceId);
 
-    backend.store({
+    storeSecret(backend, {
       material: 'first_secret',
       metadata: { ownerScope: 'server' },
       referenceId,
@@ -396,7 +396,7 @@ describe('encrypted-file vault backend', () => {
       })
       .toThrow('backend-unavailable');
     expect
-      .soft(() => backend.rotate({ material: 'must_not_escape_the_store', referenceId }))
+      .soft(() => rotateSecret(backend, { material: 'must_not_escape_the_store', referenceId }))
       .toThrow(VaultBackendError);
     expect.soft(readdirSync(externalReferenceDir).sort()).toEqual(externalNamesBefore);
     for (const [fileName, content] of externalFilesBefore) {
@@ -420,14 +420,14 @@ describe('encrypted-file vault backend', () => {
     ).toThrow('reference-not-found');
     expect(existsSync(join(storeDir, 'entries'))).toBe(false);
 
-    backend.store({
+    storeSecret(backend, {
       material: 'ghp_FAKE_a572',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
     });
 
     expect(() =>
-      backend.store({
+      storeSecret(backend, {
         material: 'changed_secret',
         metadata: { ownerScope: 'server' },
         referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
@@ -444,7 +444,7 @@ describe('encrypted-file vault backend', () => {
     });
 
     expect(() =>
-      backend.store({
+      storeSecret(backend, {
         material: 'ghp_FAKE_a572',
         metadata: { ownerScope: 'server', workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201' },
         referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
@@ -458,7 +458,7 @@ describe('encrypted-file vault backend', () => {
     const masterKey = Buffer.alloc(32, 9);
     const backend = createEncryptedFileVaultBackend({ masterKey, storeDir });
 
-    const stored = backend.store({
+    const stored = storeSecret(backend, {
       material: 'subscription_secret',
       metadata: {
         ownerScope: 'server',
@@ -476,7 +476,7 @@ describe('encrypted-file vault backend', () => {
         subscriptionProviderId: 'xai',
       },
     });
-    backend.rotate({
+    rotateSecret(backend, {
       material: 'rotated_subscription_secret',
       referenceId: 'vault_00000000-0000-74a6-9dc6-af55fa43eb8f',
     });
@@ -494,7 +494,7 @@ describe('encrypted-file vault backend', () => {
     const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
     const backend = createEncryptedFileVaultBackend({ masterKey: Buffer.alloc(32, 9), storeDir });
 
-    backend.store({
+    storeSecret(backend, {
       material: 'entry_only_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-731b-8bf2-16a1252c2b27',
@@ -511,7 +511,7 @@ describe('encrypted-file vault backend', () => {
     const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
     const backend = createEncryptedFileVaultBackend({ masterKey: Buffer.alloc(32, 9), storeDir });
 
-    backend.store({
+    storeSecret(backend, {
       material: 'state_only_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7fd5-8f52-bdaca086a645',
@@ -524,42 +524,6 @@ describe('encrypted-file vault backend', () => {
     ).toThrow('backend-unavailable');
   });
 
-  it('closes a reference with a complete version that its state does not name, and no other', () => {
-    const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
-    const masterKey = Buffer.alloc(32, 9);
-    const backend = createEncryptedFileVaultBackend({ masterKey, storeDir });
-
-    backend.store({
-      material: 'current_secret',
-      metadata: { ownerScope: 'server' },
-      referenceId: 'vault_00000000-0000-79c2-881d-93cd6e20cf74',
-    });
-    sealEncryptedFileVaultEntry({
-      createdAt: '2026-07-05T01:10:00.000Z',
-      masterKey,
-      material: 'orphan_secret',
-      metadata: { ownerScope: 'server' },
-      referenceId: 'vault_00000000-0000-79c2-881d-93cd6e20cf74',
-      storeDir,
-      version: 2,
-      versionExpirations: {},
-    } as never);
-
-    const referenceId = 'vault_00000000-0000-79c2-881d-93cd6e20cf74';
-    const other = 'vault_00000000-0000-7fd5-8f52-bdaca086a645';
-    backend.store({
-      material: 'other_secret',
-      metadata: { ownerScope: 'server' },
-      referenceId: other,
-    });
-    expect(() => backend.listReferences({ referenceId })).toThrow('backend-unavailable');
-    expect(() => backend.listReferences()).toThrow('backend-unavailable');
-    for (const version of [undefined, 1, 2])
-      expect(() => backend.resolve({ referenceId, version })).toThrow('backend-unavailable');
-    expect(backend.listReferences({ referenceId: other })).toHaveLength(1);
-    expect(Buffer.from(backend.resolve({ referenceId: other })).toString()).toBe('other_secret');
-  });
-
   it('fails closed when current entry metadata contradicts state', () => {
     const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
     const backend = createEncryptedFileVaultBackend({ masterKey: Buffer.alloc(32, 9), storeDir });
@@ -570,7 +534,7 @@ describe('encrypted-file vault backend', () => {
       'state.json'
     );
 
-    backend.store({
+    storeSecret(backend, {
       material: 'mismatched_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7669-9098-86ad2961a1ef',
@@ -595,7 +559,7 @@ describe('encrypted-file vault backend', () => {
       'state.json'
     );
 
-    backend.store({
+    storeSecret(backend, {
       material: 'huge_state_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7f91-ac99-431b1c1f1f40',
@@ -626,7 +590,7 @@ describe('encrypted-file vault backend', () => {
     const entryPath = join(referenceDir, '1.enc');
     const unsafeEntryPath = join(referenceDir, '9007199254740993.enc');
 
-    backend.store({
+    storeSecret(backend, {
       material: 'unsafe_filename_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7238-adf9-8eb418522c47',
@@ -655,7 +619,7 @@ describe('encrypted-file vault backend', () => {
     const backend = createEncryptedFileVaultBackend({ masterKey: Buffer.alloc(32, 9), storeDir });
     const referenceId = 'vault_00000000-0000-7645-a69d-79606a0b9ae4';
 
-    backend.store({
+    storeSecret(backend, {
       material: 'unsafe_direct_version_secret',
       metadata: { ownerScope: 'server' },
       referenceId,
@@ -702,13 +666,13 @@ describe('encrypted-file vault backend', () => {
       '2.enc'
     );
 
-    backend.store({
+    storeSecret(backend, {
       material: 'first_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
     });
 
-    const rotated = backend.rotate({
+    const rotated = rotateSecret(backend, {
       material: 'second_secret',
       referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
     });
@@ -731,7 +695,7 @@ describe('encrypted-file vault backend', () => {
       ).toString('utf8')
     ).toBe('first_secret');
 
-    const revoked = backend.revoke({ referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70' });
+    const revoked = backend.erase({ referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70' });
 
     expect(existsSync(firstEntryPath)).toBe(false);
     expect(existsSync(secondEntryPath)).toBe(false);
@@ -770,12 +734,12 @@ describe('encrypted-file vault backend', () => {
     const statePath = join(referenceDir, 'state.json');
     const entryPaths = [1, 2, 3].map((version) => join(referenceDir, `${version}.enc`));
 
-    backend.store({
+    storeSecret(backend, {
       material: 'first_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c',
     });
-    backend.rotate({
+    rotateSecret(backend, {
       material: 'second_secret',
       referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c',
     });
@@ -802,7 +766,7 @@ describe('encrypted-file vault backend', () => {
       .soft(() => backend.resolve({ referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c' }))
       .toThrow('reference-revoked');
 
-    const revoked = backend.revoke({ referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c' });
+    const revoked = backend.erase({ referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c' });
 
     expect(revoked).toMatchObject({
       referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c',
@@ -831,7 +795,7 @@ describe('encrypted-file vault backend', () => {
       '2.enc'
     );
 
-    backend.store({
+    storeSecret(backend, {
       material: 'first_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7366-94bb-1926692eabfe',
@@ -848,7 +812,7 @@ describe('encrypted-file vault backend', () => {
     } as never);
 
     expect(
-      backend.revoke({ referenceId: 'vault_00000000-0000-7366-94bb-1926692eabfe' })
+      backend.erase({ referenceId: 'vault_00000000-0000-7366-94bb-1926692eabfe' })
     ).toMatchObject({ revoked: true });
     expect(existsSync(firstEntryPath)).toBe(false);
     expect(existsSync(extraEntryPath)).toBe(false);
@@ -873,7 +837,7 @@ describe('encrypted-file vault backend', () => {
       const secondEntryPath = join(referenceDir, '2.enc');
       const entryTempPath = join(referenceDir, `.2.enc.${suffix}.tmp`);
 
-      backend.store({
+      storeSecret(backend, {
         material: 'first_secret',
         metadata: { ownerScope: 'server' },
         referenceId: 'vault_00000000-0000-7703-a0ed-bba6a2bbc169',
@@ -901,7 +865,7 @@ describe('encrypted-file vault backend', () => {
         )
         .toBe('first_secret');
 
-      const revoked = backend.revoke({ referenceId: 'vault_00000000-0000-7703-a0ed-bba6a2bbc169' });
+      const revoked = backend.erase({ referenceId: 'vault_00000000-0000-7703-a0ed-bba6a2bbc169' });
 
       expect(revoked).toMatchObject({
         currentVersion: 1,
@@ -930,7 +894,7 @@ describe('encrypted-file vault backend', () => {
       const statePath = join(referenceDir, 'state.json');
       const stateTempPath = join(referenceDir, `.state.json.${suffix}.tmp`);
 
-      backend.store({
+      storeSecret(backend, {
         material: 'state_temp_secret',
         metadata: { ownerScope: 'server' },
         referenceId: 'vault_00000000-0000-75ef-936c-e9644868d706',
@@ -946,7 +910,7 @@ describe('encrypted-file vault backend', () => {
         )
         .toBe('state_temp_secret');
 
-      const revoked = backend.revoke({ referenceId: 'vault_00000000-0000-75ef-936c-e9644868d706' });
+      const revoked = backend.erase({ referenceId: 'vault_00000000-0000-75ef-936c-e9644868d706' });
 
       expect(revoked).toMatchObject({
         referenceId: 'vault_00000000-0000-75ef-936c-e9644868d706',
@@ -972,7 +936,7 @@ describe('encrypted-file vault backend', () => {
         const firstEntryPath = join(referenceDir, '1.enc');
         const entryTempPath = join(referenceDir, `.2.enc.${suffix}.tmp`);
 
-        backend.store({
+        storeSecret(backend, {
           material: 'stored_material',
           metadata: { ownerScope: 'server' },
           referenceId,
@@ -991,7 +955,7 @@ describe('encrypted-file vault backend', () => {
         }
 
         expect(backend.listReferences()).toMatchObject([{ referenceId, currentVersion: 1 }]);
-        expect(backend.revoke({ referenceId })).toMatchObject({ revoked: true });
+        expect(backend.erase({ referenceId })).toMatchObject({ revoked: true });
         expect(readdirSync(referenceDir)).toEqual(['state.json']);
       }
     );
@@ -1009,7 +973,7 @@ describe('encrypted-file vault backend', () => {
         masterKey: Buffer.alloc(32, 9),
         storeDir,
       });
-      backend.store({
+      storeSecret(backend, {
         material: 'synthetic_attributable_material',
         metadata: { ownerScope: 'server' },
         referenceId,
@@ -1025,7 +989,7 @@ describe('encrypted-file vault backend', () => {
       );
       expect(() => backend.listReferences()).toThrow('backend-unavailable');
       expect(() => backend.resolve({ referenceId })).toThrow('backend-unavailable');
-      expect(() => backend.revoke({ referenceId })).toThrow('backend-unavailable');
+      expect(() => backend.erase({ referenceId })).toThrow('backend-unavailable');
       expect(readdirSync(referenceDir).sort()).toEqual(namesBefore);
       expect(
         filesBefore.every(([name, bytes]) => readFileSync(join(referenceDir, name)).equals(bytes))
@@ -1043,7 +1007,7 @@ describe('encrypted-file vault backend', () => {
     const firstEntryPath = join(referenceDir, '1.enc');
     const malformedEntryPath = join(referenceDir, '2.enc');
 
-    backend.store({
+    storeSecret(backend, {
       material: 'first_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-735e-94c9-41a514def93b',
@@ -1052,7 +1016,7 @@ describe('encrypted-file vault backend', () => {
     const stateBefore = readFileSync(statePath, 'utf8');
 
     expect(() =>
-      backend.revoke({ referenceId: 'vault_00000000-0000-735e-94c9-41a514def93b' })
+      backend.erase({ referenceId: 'vault_00000000-0000-735e-94c9-41a514def93b' })
     ).toThrow('backend-unavailable');
     expect(readFileSync(statePath, 'utf8')).toBe(stateBefore);
     expect(existsSync(firstEntryPath)).toBe(true);
@@ -1073,15 +1037,15 @@ describe('encrypted-file vault backend', () => {
         storeDir,
       });
       try {
-        backend.store({
+        storeSecret(backend, {
           material: 'synthetic_first_material',
           metadata: { ownerScope: 'server' },
           referenceId,
         });
         now = '2026-07-05T01:00:10.000Z';
-        backend.rotate({ referenceId, material: 'synthetic_second_material' });
+        rotateSecret(backend, { referenceId, material: 'synthetic_second_material' });
         now = '2026-07-05T01:00:20.000Z';
-        backend.rotate({ referenceId, material: 'synthetic_third_material' });
+        rotateSecret(backend, { referenceId, material: 'synthetic_third_material' });
         expect(existsSync(join(referenceDir, '1.enc'))).toBe(true);
         expect(
           Buffer.from(backend.resolve({ referenceId, version: 1 })).equals(
@@ -1092,7 +1056,7 @@ describe('encrypted-file vault backend', () => {
         now = '2026-07-05T01:01:11.000Z';
         const address = () =>
           operation === 'rotation'
-            ? backend.rotate({ referenceId, material: 'synthetic_fourth_material' })
+            ? rotateSecret(backend, { referenceId, material: 'synthetic_fourth_material' })
             : backend.listReferences();
         // Expired material must survive until the entire addressed reference authenticates.
         const currentPath = join(referenceDir, '3.enc');
@@ -1157,12 +1121,12 @@ describe('encrypted-file vault backend', () => {
       '1.enc'
     );
 
-    backend.store({
+    storeSecret(backend, {
       material: 'first_secret',
       metadata: { ownerScope: 'server' },
       referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
     });
-    backend.rotate({
+    rotateSecret(backend, {
       material: 'second_secret',
       referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
     });
@@ -1189,109 +1153,6 @@ describe('encrypted-file vault backend', () => {
       )
     ).toContain('"1": "2026-07-05T01:11:00.000Z"');
   });
-
-  it.each(['revoke', 'entry-corruption', 'state-corruption'] as const)(
-    'revalidates a selected version without resolving material after %s',
-    (withdrawal) => {
-      const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-revalidation-'));
-      const referenceId = testEntityId('vault', `revalidation_${withdrawal}`);
-      const material = 'synthetic_revalidation_material';
-      const backend = createEncryptedFileVaultBackend({
-        masterKey: Buffer.alloc(32, 9),
-        now: () => '2026-07-05T01:00:00.000Z',
-        storeDir,
-      });
-      const resolve = vi.spyOn(backend, 'resolve');
-      try {
-        backend.store({ referenceId, material, metadata: { ownerScope: 'server' } });
-        // Backend Implementation: only material resolution may return material.
-        expect(backend.assertResolutionCurrent({ referenceId })).toBeUndefined();
-        expect(backend.assertResolutionCurrent({ referenceId, version: 1 })).toBeUndefined();
-        if (withdrawal === 'revoke') backend.revoke({ referenceId });
-        else {
-          // Fault injection starts only after the real store owner produced valid state.
-          const name = withdrawal === 'entry-corruption' ? '1.enc' : 'state.json';
-          const path = join(storeDir, 'entries', referenceId, name);
-          const corrupted = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
-          if (withdrawal === 'entry-corruption') {
-            const tag = Buffer.from(corrupted.tag as string, 'base64');
-            tag[0] = tag[0]! ^ 1;
-            corrupted.tag = tag.toString('base64');
-          } else {
-            corrupted.updatedAt = '2026-07-05T01:00:00.001Z';
-          }
-          writeFileSync(path, `${JSON.stringify(corrupted)}\n`, { mode: 0o600 });
-        }
-        let failure: unknown;
-        try {
-          backend.assertResolutionCurrent({ referenceId, version: 1 });
-        } catch (error) {
-          failure = error;
-        }
-        expect(failure).toBeInstanceOf(VaultBackendError);
-        expect(failure).toMatchObject({
-          code: withdrawal === 'revoke' ? 'reference-revoked' : 'backend-unavailable',
-        });
-        expect(String(failure)).not.toContain(material);
-        expect(String(failure)).not.toContain(storeDir);
-        // Validation is not another material-resolution attempt (Backend Implementation, Vault-Use).
-        expect(resolve).not.toHaveBeenCalled();
-      } finally {
-        resolve.mockRestore();
-        rmSync(storeDir, { recursive: true, force: true });
-      }
-    }
-  );
-
-  it('revalidates exact prior-version grace and destroys expired material without resolving it', () => {
-    const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-revalidation-grace-'));
-    const referenceId = testEntityId('vault', 'revalidation_grace');
-    let now = '2026-07-05T01:00:00.000Z';
-    const backend = createEncryptedFileVaultBackend({
-      masterKey: Buffer.alloc(32, 9),
-      now: () => now,
-      rotationGraceMs: 1_000,
-      storeDir,
-    });
-    const resolve = vi.spyOn(backend, 'resolve');
-    const firstPath = join(storeDir, 'entries', referenceId, '1.enc');
-    const secondPath = join(storeDir, 'entries', referenceId, '2.enc');
-    try {
-      backend.store({
-        referenceId,
-        material: 'synthetic_prior_material',
-        metadata: { ownerScope: 'server' },
-      });
-      now = '2026-07-05T01:00:10.000Z';
-      expect(backend.rotate({ referenceId, material: 'synthetic_current_material' })).toMatchObject(
-        {
-          currentVersion: 2,
-        }
-      );
-      const currentBefore = readFileSync(secondPath);
-      now = '2026-07-05T01:00:10.999Z';
-      expect(backend.assertResolutionCurrent({ referenceId, version: 1 })).toBeUndefined();
-      // The existing owner expires prior material only after its authenticated deadline.
-      now = '2026-07-05T01:00:11.000Z';
-      expect(backend.assertResolutionCurrent({ referenceId, version: 1 })).toBeUndefined();
-      expect(existsSync(firstPath)).toBe(true);
-      now = '2026-07-05T01:00:11.001Z';
-      expect(() => backend.assertResolutionCurrent({ referenceId, version: 1 })).toThrow(
-        'version-expired'
-      );
-      expect(existsSync(firstPath)).toBe(false);
-      expect(() => backend.assertResolutionCurrent({ referenceId, version: 1 })).toThrow(
-        'version-expired'
-      );
-      expect(backend.assertResolutionCurrent({ referenceId, version: 2 })).toBeUndefined();
-      expect(backend.assertResolutionCurrent({ referenceId })).toBeUndefined();
-      expect(readFileSync(secondPath).equals(currentBefore)).toBe(true);
-      expect(resolve).not.toHaveBeenCalled();
-    } finally {
-      resolve.mockRestore();
-      rmSync(storeDir, { recursive: true, force: true });
-    }
-  });
 });
 
 // Freeze F1: a reference state's format is admitted before its family fields or material.
@@ -1304,7 +1165,7 @@ describe('encrypted-file reference-state retained format', () => {
     const statePath = join(storeDir, 'entries', referenceId, 'state.json');
     const backend = createEncryptedFileVaultBackend({ masterKey, now, storeDir });
     try {
-      const stored = backend.store({
+      const stored = storeSecret(backend, {
         referenceId,
         material: 'synthetic_format_first_material',
         metadata: { ownerScope: 'server' },
@@ -1322,7 +1183,7 @@ describe('encrypted-file reference-state retained format', () => {
       ).toBe(true);
       expect(readFileSync(statePath).equals(initialBytes)).toBe(true);
       expect(
-        reopened.rotate({ referenceId, material: 'synthetic_format_second_material' })
+        rotateSecret(reopened, { referenceId, material: 'synthetic_format_second_material' })
       ).toMatchObject({ referenceId, currentVersion: 2, revoked: false });
       expect(JSON.parse(readFileSync(statePath, 'utf8')).schemaVersion).toBe(1);
       expect(
@@ -1330,7 +1191,7 @@ describe('encrypted-file reference-state retained format', () => {
           Buffer.from('synthetic_format_second_material')
         )
       ).toBe(true);
-      const tombstone = reopened.revoke({ referenceId });
+      const tombstone = reopened.erase({ referenceId });
       const finalBytes = readFileSync(statePath);
       expect(JSON.parse(finalBytes.toString('utf8')).schemaVersion).toBe(1);
       expect(tombstone).toMatchObject({ referenceId, currentVersion: 2, revoked: true });
@@ -1364,7 +1225,7 @@ describe('encrypted-file reference-state retained format', () => {
         mockRestore(): void;
       }> = [];
       try {
-        backend.store({ referenceId, material, metadata: { ownerScope: 'server' } });
+        storeSecret(backend, { referenceId, material, metadata: { ownerScope: 'server' } });
         // Fault only the real owner's completed state. Current family fields otherwise stay valid.
         const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
         delete state.schemaVersion;
@@ -1393,10 +1254,9 @@ describe('encrypted-file reference-state retained format', () => {
         );
         for (const operation of [
           () => backend.resolve({ referenceId }),
-          () => backend.assertResolutionCurrent({ referenceId }),
           () => backend.listReferences({ referenceId }),
-          () => backend.rotate({ referenceId, material: 'synthetic_format_replacement' }),
-          () => backend.revoke({ referenceId }),
+          () => rotateSecret(backend, { referenceId, material: 'synthetic_format_replacement' }),
+          () => backend.erase({ referenceId }),
         ]) {
           for (const spy of spies) spy.mockClear();
           let failure: unknown;
@@ -1444,7 +1304,7 @@ describe('encrypted-file reference-state retained format', () => {
     const referenceDir = join(storeDir, 'entries', referenceId);
     const statePath = join(referenceDir, 'state.json');
     try {
-      backend.store({
+      storeSecret(backend, {
         referenceId,
         material: 'synthetic_attributable_current_material',
         metadata: { ownerScope: 'server' },
@@ -1459,7 +1319,7 @@ describe('encrypted-file reference-state retained format', () => {
         }
       );
       expect(() => backend.resolve({ referenceId })).toThrow('backend-unavailable');
-      expect(backend.revoke({ referenceId })).toMatchObject({
+      expect(backend.erase({ referenceId })).toMatchObject({
         referenceId,
         currentVersion: 1,
         revoked: true,

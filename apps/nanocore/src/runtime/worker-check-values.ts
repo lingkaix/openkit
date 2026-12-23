@@ -191,7 +191,7 @@ async function readSecrets(
           grantId: grant.grantId,
           planId,
           launchId,
-        }).resolve({ referenceId, version: supply.materialVersion });
+        }).resolve({ referenceId, version: supply.materialVersion, reference });
         secrets.push(vaultSecretMaterialToString(material));
       } catch (cause) {
         if (!(cause instanceof VaultBackendError)) throw cause;

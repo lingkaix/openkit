@@ -64,15 +64,15 @@ const presentedInferenceAuth = Symbol('subscription-presented-auth');
 /**
  * Carries the version returned by this exact fenced read or write into stock OAuth derivation.
  * @param credential Stock credential returned by the existing credential-store operation.
- * @param entry Exact Vault inventory entry observed while the pair fence is held.
+ * @param reference Core reference observed while the pair fence is held.
  * @returns A request-local credential with non-enumerable material identity.
  */
 function versionedCredential(
   credential: OAuthCredential,
-  entry: VaultReferenceInventoryEntry
+  reference: VaultReferenceRecord
 ): OAuthCredential {
   return Object.defineProperty({ ...credential }, credentialVersion, {
-    value: `${entry.referenceId}:${entry.currentVersion}`,
+    value: `${reference.referenceId}:${reference.currentVersion}`,
   });
 }
 
@@ -325,11 +325,11 @@ type PairInspection =
       readonly coreReference: VaultReferenceRecord;
     }
   | {
-      /** Existing account in the exact already-started removal prefix. */
-      readonly kind: 'current-tombstone';
+      /** A credential that nobody can use any more, or that nobody can prove. Only a removal ends it. */
+      readonly kind: 'ended';
       /** Durable account authority. */
       readonly record: ProviderSubscriptionAccountRecord;
-      /** Exact backend-recognized current tombstone. */
+      /** What the files say about it. */
       readonly entry: VaultReferenceInventoryEntry;
       /** Exact active-or-revoked Core reference row. */
       readonly coreReference: VaultReferenceRecord;
@@ -352,6 +352,12 @@ type PairInspection =
       /** Exact Core row when the legacy publisher reached Core insertion. */
       readonly coreReference: VaultReferenceRecord | null;
     };
+
+/** What the files and Core say about one credential of an account. */
+interface AccountEntry {
+  readonly entry: VaultReferenceInventoryEntry;
+  readonly coreReference: VaultReferenceRecord;
+}
 
 /** Cached pair runtime generation used to invalidate released handles. */
 interface PairHandleState {
@@ -745,7 +751,7 @@ export class ProviderSubscriptionAccountManager {
       if (
         options.expectedVersion !== undefined &&
         options.expectedVersion !==
-          `${inspection.entry.referenceId}:${inspection.entry.currentVersion}`
+          `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`
       )
         throw providerUnavailableError();
       const record = inspection.record;
@@ -763,7 +769,7 @@ export class ProviderSubscriptionAccountManager {
       if (prior && auditCheck.replaced) throw resetConflictError();
       if (auditCheck.pendingRequestId && auditCheck.pendingRequestId !== redeemRequestId)
         throw resetConflictError();
-      const credential = await this.resolveCredential(inspection.entry.referenceId);
+      const credential = await this.resolveCredential(inspection.coreReference);
       if (typeof credential.accountId !== 'string' || !credential.accountId)
         throw providerUnavailableError();
       const presented: CodexPresentedCredential = {
@@ -1498,7 +1504,7 @@ export class ProviderSubscriptionAccountManager {
                 await this.readAccount(candidate),
                 inventory
               );
-              if (candidateInspection.kind === 'current-tombstone') {
+              if (candidateInspection.kind === 'ended') {
                 throw persistenceError();
               }
             }
@@ -1523,8 +1529,8 @@ export class ProviderSubscriptionAccountManager {
           const current =
             inspection.kind === 'live'
               ? versionedCredential(
-                  await this.resolveCredential(inspection.entry.referenceId),
-                  inspection.entry
+                  await this.resolveCredential(inspection.coreReference),
+                  inspection.coreReference
                 )
               : undefined;
           let replacement: Awaited<ReturnType<typeof update>>;
@@ -1540,37 +1546,25 @@ export class ProviderSubscriptionAccountManager {
           const credential = requireOAuthCredential(replacement);
 
           if (inspection.kind === 'live') {
-            return this.withLifecycleAudit(
+            const { coreReference } = inspection;
+            const reference = await this.withLifecycleAudit(
               'provider_subscription.credential.rotate',
               pair,
-              async () => {
-                const entry = await this.currentBackend().rotate({
-                  material: serializeOAuthCredential(credential),
-                  referenceId: inspection.entry.referenceId,
-                  expectedVersion: inspection.entry.currentVersion,
-                });
-                if (
-                  entry.referenceId !== inspection.entry.referenceId ||
-                  entry.currentVersion !== inspection.entry.currentVersion + 1 ||
-                  entry.revoked ||
-                  !samePair(entry.providerSubscriptionAccount, pair)
-                ) {
-                  throw persistenceError();
-                }
-                state.observation = undefined;
-                try {
-                  await this.advanceCoreVersion(inspection.coreReference, entry.currentVersion);
-                  await this.writeLoggedInProjection(inspection.record);
-                } catch (cause) {
-                  throw new ProviderSubscriptionAccountError(
-                    'provider_subscription_projection_failed',
-                    'Provider subscription projection failed.',
-                    { cause }
-                  );
-                }
-                return versionedCredential(credential, entry);
-              }
+              () =>
+                this.currentBackend().rotate(
+                  { reference: coreReference, material: serializeOAuthCredential(credential) },
+                  (currentVersion) =>
+                    advanceActiveVaultReferenceVersion(this.coreDb, {
+                      currentVersion,
+                      expectedWriterGeneration: vaultCredentialWriterOf(coreReference).generation,
+                      now: this.now,
+                      referenceId: coreReference.referenceId,
+                    })
+                )
             );
+            state.observation = undefined;
+            await this.writeLoggedInProjection(inspection.record);
+            return versionedCredential(credential, reference);
           }
 
           return this.withLifecycleAudit(
@@ -1586,47 +1580,32 @@ export class ProviderSubscriptionAccountManager {
                 throw persistenceError();
               }
 
-              const created = await createVaultReferenceWithInsertEvidence(this.coreDb, {
-                backendKind: 'encrypted-file',
-                backendLocator: `encrypted-file://server/vault/${referenceId}`,
-                displayName: VAULT_REFERENCE_DISPLAY_NAME,
-                now: this.now,
-                ownerScope: 'server',
-                referenceId,
-                secretKind: VAULT_REFERENCE_SECRET_KIND,
-              });
-              if (!created.inserted || !isExactCoreReference(created.reference, referenceId)) {
-                throw persistenceError();
-              }
-              const [taken] = await this.currentBackend().listReferences({ referenceId });
-              if (taken) {
-                throw persistenceError();
-              }
-
-              const entry = await this.currentBackend().store({
-                material: serializeOAuthCredential(credential),
-                metadata: {
-                  ownerScope: 'server',
-                  providerSubscriptionAccount: pair,
+              const reference = await this.currentBackend().store(
+                {
+                  material: serializeOAuthCredential(credential),
+                  metadata: { ownerScope: 'server', providerSubscriptionAccount: pair },
+                  referenceId,
                 },
-                referenceId,
+                async () => {
+                  const created = await createVaultReferenceWithInsertEvidence(this.coreDb, {
+                    backendKind: 'encrypted-file',
+                    backendLocator: `encrypted-file://server/vault/${referenceId}`,
+                    displayName: VAULT_REFERENCE_DISPLAY_NAME,
+                    now: this.now,
+                    ownerScope: 'server',
+                    referenceId,
+                    secretKind: VAULT_REFERENCE_SECRET_KIND,
+                  });
+                  if (!created.inserted || !isExactCoreReference(created.reference, referenceId))
+                    throw persistenceError();
+                  return created.reference;
+                }
+              );
+              await this.writeLoggedInProjection({
+                ...inspection.record,
+                vaultReferenceId: referenceId,
               });
-              if (entry.revoked || !isExactInitialEntry(entry, referenceId, pair)) {
-                throw persistenceError();
-              }
-              try {
-                await this.writeLoggedInProjection({
-                  ...inspection.record,
-                  vaultReferenceId: referenceId,
-                });
-              } catch (cause) {
-                throw new ProviderSubscriptionAccountError(
-                  'provider_subscription_projection_failed',
-                  'Provider subscription projection failed.',
-                  { cause }
-                );
-              }
-              return versionedCredential(credential, entry);
+              return versionedCredential(credential, reference);
             }
           );
         }).catch((error) => {
@@ -1640,8 +1619,8 @@ export class ProviderSubscriptionAccountManager {
           const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
           return inspection.kind === 'live'
             ? versionedCredential(
-                await this.resolveCredential(inspection.entry.referenceId),
-                inspection.entry
+                await this.resolveCredential(inspection.coreReference),
+                inspection.coreReference
               )
             : undefined;
         }).catch((error) => {
@@ -1701,7 +1680,7 @@ export class ProviderSubscriptionAccountManager {
       const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
       const version =
         inspection.kind === 'live'
-          ? `${inspection.entry.referenceId}:${inspection.entry.currentVersion}`
+          ? `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`
           : undefined;
       if (state.observation && state.observation.version !== version) state.observation = undefined;
       return version;
@@ -1733,7 +1712,7 @@ export class ProviderSubscriptionAccountManager {
             if (!proof || (await currentVersion()) !== proof.version) return undefined;
             const inspection = await this.inspectPair(pair);
             if (inspection.kind !== 'live') return undefined;
-            const credential = await this.resolveCredential(inspection.entry.referenceId);
+            const credential = await this.resolveCredential(inspection.coreReference);
             if (credential.access !== resolved.auth.apiKey) return undefined;
             if (
               pair.subscriptionProviderId === 'openai-codex' &&
@@ -1867,7 +1846,7 @@ export class ProviderSubscriptionAccountManager {
     const state = this.handles.get(pairKey(record));
     const version =
       inspection.kind === 'live'
-        ? `${inspection.entry.referenceId}:${inspection.entry.currentVersion}`
+        ? `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`
         : undefined;
     if (state?.observation && state.observation.version !== version) state.observation = undefined;
     const account = snapshot(record, inspection.kind === 'live' ? 'logged_in' : 'logged_out');
@@ -1903,7 +1882,6 @@ export class ProviderSubscriptionAccountManager {
     }
     const inspection = this.requireExistingOrdinaryInspection(classified);
     if (inspection.kind === 'live') {
-      await this.advanceCoreVersion(inspection.coreReference, inspection.entry.currentVersion);
       const record = this.loggedInRecord(inspection.record);
       if (!isDeepStrictEqual(record, inspection.record)) {
         await this.writeAccount(record);
@@ -1921,18 +1899,19 @@ export class ProviderSubscriptionAccountManager {
   /**
    * Resolves and validates the latest credential before destructive removal.
    *
-   * @param inspection Live or current-tombstone inspection.
+   * @param inspection Live or ended inspection.
    */
   private async readLiveCredentialForRemoval(
-    inspection: Extract<PairInspection, { kind: 'live' | 'current-tombstone' }>
+    inspection: Extract<PairInspection, { kind: 'live' | 'ended' }>
   ): Promise<void> {
     if (inspection.kind === 'live') {
-      await this.resolveCredential(inspection.entry.referenceId);
+      await this.resolveCredential(inspection.coreReference);
     }
   }
 
   /**
-   * Completes backend, Core, and account credential removal in fixed order.
+   * Removes a credential: Core withdraws it, its open uses end, its material is erased, and the account
+   * forgets it. A removal that was interrupted is finished in the same way.
    *
    * @param pair Provider-slot identity.
    * @param inspection Exact credential or residue admitted for removal.
@@ -1944,51 +1923,29 @@ export class ProviderSubscriptionAccountManager {
     audit: boolean
   ): Promise<void> {
     const operation = async (): Promise<void> => {
-      let coreReference = inspection.coreReference;
-      if (inspection.kind === 'live') {
-        coreReference = await this.advanceCoreVersion(
-          inspection.coreReference,
-          inspection.entry.currentVersion
+      const { coreReference } = inspection;
+      if (coreReference) {
+        const { currentVersion, referenceId } = coreReference;
+        await endUsesAfter(
+          async () => {
+            const revoked =
+              coreReference.status === 'active'
+                ? await revokeVaultReference(this.coreDb, { now: this.now, referenceId })
+                : coreReference;
+            if (
+              revoked.status !== 'revoked' ||
+              revoked.currentVersion !== currentVersion ||
+              !isExactCoreReference(revoked, referenceId)
+            )
+              throw persistenceError();
+          },
+          async () => {
+            // Unpublished material never had a provider runtime binding to invalidate.
+            if (inspection.kind !== 'unpublished') await this.onReferenceRevoked(referenceId);
+          },
+          () => this.currentBackend().erase({ referenceId, owner: { ownerScope: 'server' } })
         );
       }
-      const entry = inspection.kind === 'missing-material' ? undefined : inspection.entry;
-      const revoke = async (): Promise<void> => {
-        if (entry && !entry.revoked) {
-          const tombstone = await this.currentBackend().revoke({
-            referenceId: entry.referenceId,
-          });
-          if (
-            !tombstone.revoked ||
-            tombstone.referenceId !== entry.referenceId ||
-            tombstone.backendKind !== entry.backendKind ||
-            tombstone.ownerScope !== entry.ownerScope ||
-            tombstone.workspaceId !== entry.workspaceId ||
-            tombstone.userId !== entry.userId ||
-            tombstone.currentVersion !== entry.currentVersion ||
-            !samePair(tombstone.providerSubscriptionAccount, pair)
-          ) {
-            throw persistenceError();
-          }
-        }
-        if (!coreReference) return;
-        const { currentVersion, referenceId } = coreReference;
-        const revoked =
-          coreReference.status === 'active'
-            ? await revokeVaultReference(this.coreDb, { now: this.now, referenceId })
-            : coreReference;
-        if (
-          revoked.status !== 'revoked' ||
-          revoked.currentVersion !== currentVersion ||
-          !isExactCoreReference(revoked, referenceId)
-        ) {
-          throw persistenceError();
-        }
-      };
-      await endUsesAfter(revoke, async () => {
-        // Unpublished material never had a provider runtime binding to invalidate.
-        if (coreReference && inspection.kind !== 'unpublished')
-          await this.onReferenceRevoked(coreReference.referenceId);
-      });
 
       const state = this.handles.get(pairKey(pair));
       if (state) state.observation = undefined;
@@ -2039,15 +1996,16 @@ export class ProviderSubscriptionAccountManager {
     record: ProviderSubscriptionAccountRecord | null,
     inventory: readonly VaultReferenceInventoryEntry[]
   ): Promise<PairInspection> {
-    const entries = inventory.filter((entry) => samePair(entry.providerSubscriptionAccount, pair));
-    const live = entries.filter((entry) => !entry.revoked);
-    const revoked = entries.filter((entry) => entry.revoked);
+    const entries: AccountEntry[] = [];
+    for (const entry of inventory)
+      if (samePair(entry.providerSubscriptionAccount, pair))
+        entries.push({
+          entry,
+          coreReference: await this.requireExactCoreReference(entry.referenceId),
+        });
 
     if (!record) {
-      if (live.length > 0) {
-        throw persistenceError();
-      }
-      await this.assertCompletedHistory(revoked);
+      this.assertCompletedHistory(entries);
       return { kind: 'absent' };
     }
 
@@ -2055,50 +2013,24 @@ export class ProviderSubscriptionAccountManager {
       return this.classifyUnboundPair(record, entries, inventory);
     }
 
-    const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
-    const currentRevoked = revoked.filter((entry) => entry.referenceId === record.vaultReferenceId);
-    const history = revoked.filter((entry) => entry.referenceId !== record.vaultReferenceId);
-    await this.assertCompletedHistory(history);
-
-    if (currentLive.length === 1 && live.length === 1 && currentRevoked.length === 0) {
-      const entry = currentLive[0];
-      if (!entry) {
-        throw persistenceError();
-      }
-      const coreReference = await this.requireExactCoreReference(entry.referenceId);
-      if (
-        coreReference.status !== 'active' ||
-        coreReference.currentVersion < 1 ||
-        coreReference.currentVersion > entry.currentVersion
-      ) {
-        throw persistenceError();
-      }
-      return { coreReference, entry, kind: 'live', record };
-    }
-
-    if (currentRevoked.length === 1 && live.length === 0 && revoked.length === history.length + 1) {
-      const entry = currentRevoked[0];
-      if (!entry) {
-        throw persistenceError();
-      }
-      const coreReference = await this.requireExactCoreReference(entry.referenceId);
-      if (
-        !['active', 'revoked'].includes(coreReference.status) ||
-        coreReference.currentVersion !== entry.currentVersion
-      ) {
-        throw persistenceError();
-      }
-      return {
-        coreReference,
-        entry,
-        kind: 'current-tombstone',
-        record,
-      };
+    const [current, ...repeated] = entries.filter(
+      ({ entry }) => entry.referenceId === record.vaultReferenceId
+    );
+    if (repeated.length > 0) throw persistenceError();
+    this.assertCompletedHistory(entries.filter((entry) => entry !== current));
+    if (current) {
+      const { coreReference, entry } = current;
+      // Core decides. Files that are ahead of it hold a version that nobody can prove.
+      const isLive =
+        coreReference.status === 'active' &&
+        !entry.revoked &&
+        entry.currentVersion <= coreReference.currentVersion;
+      return { ...current, kind: isLive ? 'live' : 'ended', record };
     }
 
     // Whole inventory can omit R only when the backend proves its physical absence.
     const referenceId = record.vaultReferenceId;
-    if (live.length === 0 && !inventory.some((entry) => entry.referenceId === referenceId)) {
+    if (!inventory.some((entry) => entry.referenceId === referenceId)) {
       await this.assertNoCompetingBinding(pair, referenceId);
       const coreReference = await getVaultReferenceOffMain(
         this.coreDb.dataRoot,
@@ -2122,22 +2054,17 @@ export class ProviderSubscriptionAccountManager {
   /** Joins an unbound account to completed history and at most one unpublished first version. */
   private async classifyUnboundPair(
     record: ProviderSubscriptionAccountRecord,
-    entries: readonly VaultReferenceInventoryEntry[],
+    entries: readonly AccountEntry[],
     inventory: readonly VaultReferenceInventoryEntry[]
   ): Promise<Extract<PairInspection, { kind: 'unbound' | 'unpublished' }>> {
     let unpublished: Extract<PairInspection, { kind: 'unpublished' }> | undefined;
-    const ids = new Set<string>();
-    for (const entry of entries) {
+    for (const { entry, coreReference } of entries) {
       const { referenceId } = entry;
-      const coreReference = await this.requireExactCoreReference(referenceId);
-      if (ids.has(referenceId) || coreReference.currentVersion !== entry.currentVersion) {
-        throw persistenceError();
-      }
-      ids.add(referenceId);
-      if (entry.revoked && coreReference.status === 'revoked') continue;
+      if (coreReference.status === 'revoked') continue;
       if (
         unpublished ||
         coreReference.status !== 'active' ||
+        coreReference.currentVersion !== entry.currentVersion ||
         !isExactInitialEntry(entry, referenceId, record) ||
         inventory.some((candidate) => candidate !== entry && candidate.referenceId === referenceId)
       ) {
@@ -2165,28 +2092,10 @@ export class ProviderSubscriptionAccountManager {
     }
   }
 
-  /**
-   * Validates immutable completed-history rows against exact revoked Core state.
-   *
-   * @param entries Completed backend tombstone candidates.
-   */
-  private async assertCompletedHistory(
-    entries: readonly VaultReferenceInventoryEntry[]
-  ): Promise<void> {
-    const ids = new Set<string>();
-    for (const entry of entries) {
-      if (ids.has(entry.referenceId)) {
-        throw persistenceError();
-      }
-      ids.add(entry.referenceId);
-      const coreReference = await this.requireExactCoreReference(entry.referenceId);
-      if (
-        coreReference.status !== 'revoked' ||
-        coreReference.currentVersion !== entry.currentVersion
-      ) {
-        throw persistenceError();
-      }
-    }
+  /** Requires that Core has withdrawn every earlier credential. The files are only erased after that. */
+  private assertCompletedHistory(entries: readonly AccountEntry[]): void {
+    if (entries.some(({ coreReference }) => coreReference.status !== 'revoked'))
+      throw persistenceError();
   }
 
   /**
@@ -2208,41 +2117,12 @@ export class ProviderSubscriptionAccountManager {
   }
 
   /**
-   * Advances one exact active Core reference monotonically one version at a time.
-   *
-   * @param reference Initial exact Core reference row.
-   * @param targetVersion Backend current material version.
-   * @returns Exact active Core reference at the target version.
-   */
-  private async advanceCoreVersion(
-    reference: VaultReferenceRecord,
-    targetVersion: number
-  ): Promise<VaultReferenceRecord> {
-    let current = reference;
-    while (current.currentVersion < targetVersion) {
-      current = await advanceActiveVaultReferenceVersion(this.coreDb, {
-        currentVersion: current.currentVersion + 1,
-        expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
-        now: this.now,
-        referenceId: current.referenceId,
-      });
-      if (!isExactCoreReference(current, reference.referenceId)) {
-        throw persistenceError();
-      }
-    }
-    if (current.currentVersion !== targetVersion || current.status !== 'active') {
-      throw persistenceError();
-    }
-    return current;
-  }
-
-  /**
    * Resolves one credential through the existing audited provider Vault path.
    *
-   * @param referenceId Bound internal Vault reference id.
+   * @param reference The reference of the account as Core just read it.
    * @returns Complete validated OAuth credential.
    */
-  private async resolveCredential(referenceId: string): Promise<OAuthCredential> {
+  private async resolveCredential(reference: VaultReferenceRecord): Promise<OAuthCredential> {
     const backend = createVaultUseAuditedBackend({
       backend: this.currentBackend(),
       db: this.coreDb,
@@ -2250,7 +2130,11 @@ export class ProviderSubscriptionAccountManager {
       ownerScope: 'server',
       resolvingPath: 'provider',
     });
-    const material = await backend.resolve({ referenceId });
+    const material = await backend.resolve({
+      referenceId: reference.referenceId,
+      version: reference.currentVersion,
+      reference,
+    });
     if (typeof material === 'string') {
       try {
         return requireOAuthCredential(JSON.parse(material));
@@ -2386,7 +2270,7 @@ export class ProviderSubscriptionAccountManager {
       inspection.kind === 'live' &&
       (errorClass === 'invalid_grant' || errorClass === 'reused' || errorClass === 'expired')
     ) {
-      const version = `${inspection.entry.referenceId}:${inspection.entry.currentVersion}`;
+      const version = `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`;
       const prior = state.observation?.version === version ? state.observation : undefined;
       state.observation = {
         ...(prior ?? {}),
@@ -2616,12 +2500,22 @@ export class ProviderSubscriptionAccountManager {
   }
 
   /**
-   * Persists logged-in status after one backend material commit.
+   * Persists logged-in status after Core committed a credential. The credential is changed also when
+   * this fails.
    *
    * @param record Bound durable account record.
    */
   private async writeLoggedInProjection(record: ProviderSubscriptionAccountRecord): Promise<void> {
-    await this.writeAccount(this.loggedInRecord(record));
+    try {
+      await this.writeAccount(this.loggedInRecord(record));
+    } catch (cause) {
+      if (normalizeAccountError(cause).code === 'recovery_required') throw cause;
+      throw new ProviderSubscriptionAccountError(
+        'provider_subscription_projection_failed',
+        'Provider subscription projection failed.',
+        { cause }
+      );
+    }
   }
 }
 
@@ -2920,8 +2814,8 @@ function pairKey(pair: ProviderSubscriptionAccountPair): string {
 /** Tells whether a list can show an account in this state. An absent one is left out. */
 const isListed = (
   inspection: PairInspection
-): inspection is Exclude<PairInspection, { kind: 'current-tombstone' | 'missing-material' }> =>
-  inspection.kind !== 'current-tombstone' && inspection.kind !== 'missing-material';
+): inspection is Exclude<PairInspection, { kind: 'ended' | 'missing-material' }> =>
+  inspection.kind !== 'ended' && inspection.kind !== 'missing-material';
 
 /**
  * Checks exact object keys against one allowlist.

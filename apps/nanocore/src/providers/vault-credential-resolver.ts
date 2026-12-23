@@ -144,7 +144,7 @@ export function readVaultReferenceId(secretRef: string): string | null {
   return isEntityId('vault', referenceId) ? referenceId : null;
 }
 
-/** Whether Core knows this reference as an active server key in this backend. */
+/** Whether Core knows this reference as a server key in this backend. A removal can be repeated. */
 async function isServerProviderKey(
   { dataRoot }: VaultDataRootOwner,
   backend: VaultBackend,
@@ -153,7 +153,7 @@ async function isServerProviderKey(
   const reference = await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, referenceId);
   return (
     reference?.ownerScope === 'server' &&
-    reference.status === 'active' &&
+    reference.status !== 'unbound' &&
     reference.secretKind === 'provider-api-key' &&
     reference.backendKind === backend.kind &&
     reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
@@ -162,7 +162,7 @@ async function isServerProviderKey(
 
 /**
  * Revokes one exact server key reference before its Provider profile is removed.
- * Backend material and the Core cascade are separate effects; failure requires inspection.
+ * Core withdraws the reference first. Its material is erased afterwards.
  *
  * @param input Existing Core and current backend dependencies.
  * @param secretRef Exact authored Vault reference; external references cannot be revoked here.
@@ -189,7 +189,6 @@ export async function revokeVaultProviderCredential(
     if (!(await isServerProviderKey(input.coreDb, backend, referenceId))) {
       throw new Error('Vault storage requires inspection.');
     }
-    await backend.revoke({ referenceId, owner: { ownerScope: 'server' } });
     await revokeVaultReference(input.coreDb, { referenceId });
   } catch (cause) {
     if (isUnknownVaultEnd(cause)) throw new VaultChangeUnknownError({ cause });
@@ -199,4 +198,5 @@ export async function revokeVaultProviderCredential(
       { cause }
     );
   }
+  await backend.erase({ referenceId, owner: { ownerScope: 'server' } });
 }

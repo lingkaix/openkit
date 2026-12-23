@@ -18,33 +18,49 @@ Login quarantine is visible through the existing redacted Login inventory and Us
 
 - VaultGrant metadata requires immutable `issuance: target | imported-history`. Normal issuance writes `target`. `makeVaultHistoryInert` (`../storage/vault-portable.ts`) writes `imported-history` into the portable copy of a Workspace, including when the source record claims `target`; no other path writes it. Canonical readers refuse missing or unknown provenance, and duplicate issuance cannot upgrade imported history. Injection plans, Worker MCP and AEP preparation require target issuance before effects and retain each consuming owner's current-authority predicate. Reference rebind, restart and re-export do not promote a historical grant. Entity IDs use the shared Protocol allocator; their shape grants no authority.
 
+## How a Change Is Decided
+
+The commit of the metadata decides each change of a secret. A change is made if and only if that commit happened. The encrypted files only hold material: they prepare it before the commit, and publish or erase it afterwards.
+
+- A creation or a rotation first writes the next version into the files. Nobody can use this version, because neither Core nor `state.json` names it. Core then stores the version in the metadata, and the files publish it. When the commit is refused, the old version still works and the prepared one is discarded.
+- A withdrawal commits first and ends the open uses. Its material is erased beside that. Erasing changes neither the answer nor the Audit. When it fails, the log says so (`vault_withdrawn_secret_kept`) and the next unlock repeats it.
+- When the answer of a commit is lost, `vault-storage.ts` reads whether the change is stored, so the caller gets an ordinary answer. Only when Core cannot read it either is the end unknown: the caller gets `recovery_required` (a provider key keeps its own code `provider_api_key_recovery_required`), the Audit says `unknown` once, the open uses of a withdrawn or replaced credential are closed, and the prepared version stays until the next change or unlock reads what is stored.
+- A use needs the active reference in the metadata and gets exactly the version that the metadata names. What the files say about versions permits nothing.
+- An unlock settles what a crash or a failed file step left (`settled-vault-files.ts`): it publishes a committed version, discards a version that was never committed, and erases the material of a withdrawn reference. It guesses nothing. Published material without a reference, and files that are ahead of the metadata, stay as they are, nobody can use them, and the log names them (`vault_references_need_inspection`).
+
+The files of a reference can be ahead of its metadata only from v0.2.0-rc.4 or earlier, where the file step came first and a fault could come between both steps. Such a reference stays closed. A new secret for the same reference makes it usable again, and a subscription account needs its removal and a new sign-in.
+
+Three limits are accepted. A crash between a commit and an Audit event that is written after it leaves the change without that event: the stored fact decides, and the event only tells about it. When the commit of a refreshed subscription credential is refused, the refreshed token is discarded although the provider may have ended the old one, and the person signs in again. Data goes forward only: v0.2.0-rc.4 and earlier refuse a reference that still has a prepared version.
+
 ## File Map
 
 - `vault-backend.ts`, `vault-encrypted-file-*`, `vault-key-file.ts`, and `vault-store-directory.ts` own the encrypted-file backend contract and material storage mechanics.
 
 - `removeSecretsOfWorkspaces` in `vault-encrypted-file-backend.ts` removes the stored secrets of deleted Workspaces, also while the Vault is locked. `../storage/README.md` tells when Core does it.
 
-- `vault-unlock-state.ts` owns the process-local locked or available backend state. It holds the key and asks the file worker for each step.
+- `vault-unlock-state.ts` owns the process-local locked or available backend state. It holds the key, asks the file worker for each step, and runs the steps around a commit. Changes and unlocks run one after the other, so a prepared version belongs to the change that runs or to nobody.
+
+- `settled-vault-files.ts` brings the files to what the metadata says at each unlock.
 
 - `vault-references.ts` and `vault-grants.ts` own non-secret durable Vault records.
 
-- `vault-references.ts` also owns idempotent insert evidence, active equal-or-next material-version advancement, and atomic dependent-state revocation.
+- `vault-references.ts` also owns idempotent insert evidence, advancement to a later material version, and atomic dependent-state revocation.
 
-- `vault-use-audited-backend.ts` owns audited material resolution across server and workspace scopes. The audited backend retains one actual material resolution over its original native Use and Audit acknowledgements.
+- `vault-use-audited-backend.ts` owns audited material resolution across server and workspace scopes. It decides each use on the metadata: on the reference that the caller has just read, or on its own read when the caller has none, and once more after the record of the use.
 
-- `vault-steps.ts` is what the file worker does for the Vault. Each step opens the store, does one thing and ends without a wait, so no other change of a secret comes between its check and its write.
+- `vault-steps.ts` is what the file worker does for the Vault. Each step opens the store, does one thing and ends without a wait.
 
-- `recorded-vault-change.ts` is the one place that decides how a change of the Vault ended (`succeeded`, `failed` or `unknown`) and writes its one Audit event. The steps below it only return or throw. A record that is written in the same transaction as its change stays there: the narrowing of a grant and the changes of Server MCP secrets and grants. The rotation of a Server MCP secret uses both, under one Audit id, because its file step comes before that transaction.
+- `recorded-vault-change.ts` is the one place that decides how a change of the Vault ended (`succeeded`, `failed` or `unknown`) and writes its one Audit event. The steps below it only return or throw. A record that is written in the same transaction as its change stays there: the narrowing of a grant and the changes of Server MCP secrets and grants. The creation and the rotation of a Server MCP secret use both, under one Audit id: the transaction holds the record of a change that is made, and a failure gets its record afterwards.
 
 - `ended-credential-uses.ts` is the one step for a change that takes a credential, or its earlier material, out of use: it closes the open uses before anybody gets an answer, also when nobody knows whether the change is stored. A step that fails too stays visible beside the lost answer. Every Server MCP rotation, revocation and narrowing passes it through `changeCredential` in `server-mcp-vault-operations.ts`, which always closes the shared sessions, and so does the removal of a subscription account. A withdrawal in a Workspace goes through `withdraw`, which also stops the Workers.
 
 - No file of the Vault is used on the main thread. A message to the file worker carries a copy of the key and the material of that one step, both move with it, and the side that is done with them wipes them. A reason that names a file stays in the log of the server.
 
-- A change runs under `asFileWriter`, so it waits while a copy of the whole deployment is made. A read does not wait for that copy. When the end of a change is lost, the caller gets `recovery_required` (a provider key keeps its own code `provider_api_key_recovery_required`), the Audit says `unknown` and not `failed`, nothing is undone on a guess, and Core reads again which secrets there are.
+- A change runs under `asFileWriter`, so it waits while a copy of the whole deployment is made. The copy holds all of a change or nothing of it, and a read does not wait for it.
 
 - An expired version is refused by the time alone. A read leaves its file, and a later change on the file worker destroys it.
 
-- `knownReferences()` answers without a wait from what Core last read. It is a hint for availability and permits nothing: each use is proved at the store.
+- `knownReferences()` answers without a wait from what Core last read. It is a hint for availability and permits nothing: the metadata decides each use.
 
 - `vault-admin-audit-events.ts` and `vault-operation-implementations.ts` own administrative audit projection and App API behavior.
 

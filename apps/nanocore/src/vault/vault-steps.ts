@@ -2,14 +2,17 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   VaultBackendError,
   type VaultBackendErrorCode,
+  type VaultEraseInput,
   type VaultListReferencesInput,
   type VaultReferenceInventoryEntry,
   type VaultResolveInput,
-  type VaultRevokeInput,
-  type VaultRotateInput,
-  type VaultStoreInput,
 } from './vault-backend.js';
-import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
+import {
+  createEncryptedFileVaultBackend,
+  type VaultFilesInspection,
+  type VaultPrepareInput,
+  type VaultVersion,
+} from './vault-encrypted-file-backend.js';
 import { verifyEncryptedFileVaultKey } from './vault-encrypted-file-store.js';
 import { loadEncryptedFileVaultKeyFile } from './vault-key-file.js';
 
@@ -32,11 +35,18 @@ export interface VaultStorePlace {
 export type VaultUse =
   /** Makes the store when there is none, and removes what interrupted writes left. */
   | { readonly kind: 'open' }
-  | { readonly kind: 'resolve' | 'assert-current'; readonly input: VaultResolveInput }
+  | { readonly kind: 'resolve'; readonly input: VaultResolveInput }
   | { readonly kind: 'list'; readonly input: VaultListReferencesInput }
-  | { readonly kind: 'store'; readonly input: VaultStoreInput }
-  | { readonly kind: 'rotate'; readonly input: VaultRotateInput }
-  | { readonly kind: 'revoke'; readonly input: VaultRevokeInput }
+  /** Tells what the files of every reference say, for a comparison with what Core knows. */
+  | { readonly kind: 'inspect' }
+  /** Writes a version that nobody can use yet. */
+  | { readonly kind: 'prepare'; readonly input: VaultPrepareInput }
+  /** Makes a version that Core committed the current one. */
+  | { readonly kind: 'publish'; readonly input: VaultVersion }
+  /** Destroys what was prepared and not committed. */
+  | { readonly kind: 'discard'; readonly input: VaultVersion }
+  /** Destroys the material of a withdrawn reference. */
+  | { readonly kind: 'erase'; readonly input: VaultEraseInput }
   /** Destroys expired versions that a read left in place. */
   | { readonly kind: 'end-expired'; readonly referenceIds: readonly string[] };
 
@@ -60,17 +70,20 @@ export interface VaultStepAnswer {
   readonly secret?: Uint8Array<ArrayBuffer>;
   /** What the step read or wrote. Not there when the files of the store cannot be read. */
   readonly references?: readonly VaultReferenceInventoryEntry[];
+  /** The number of a prepared version. */
+  readonly version?: number;
+  readonly inspection?: VaultFilesInspection;
   /** References with versions that are expired and still have a file. */
   readonly expired?: readonly string[];
 }
 
 /** Whether a step writes files. */
 export const changesVault = ({ kind }: Pick<VaultStep, 'kind'>): boolean =>
-  kind === 'open' ||
-  kind === 'store' ||
-  kind === 'rotate' ||
-  kind === 'revoke' ||
-  kind === 'end-expired';
+  kind !== 'load-key' &&
+  kind !== 'check-key' &&
+  kind !== 'resolve' &&
+  kind !== 'list' &&
+  kind !== 'inspect';
 
 /** Does one step. A refusal is an answer, and its cause stays in the log of this thread. */
 export function runVaultStep(step: VaultStep): VaultStepAnswer {
@@ -127,19 +140,19 @@ function run(step: VaultStep): VaultStepAnswer {
     }
     case 'resolve':
       return withExpired(files, () => ({ secret: ownBuffer(files.resolve(step.input)) }));
-    case 'assert-current':
-      return withExpired(files, () => {
-        files.assertResolutionCurrent(step.input);
-        return {};
-      });
     case 'list':
       return withExpired(files, () => ({ references: files.listReferences(step.input) }));
-    case 'store':
-      return { references: [files.store(step.input)] };
-    case 'rotate':
-      return { references: [files.rotate(step.input)] };
-    case 'revoke':
-      return { references: [files.revoke(step.input)] };
+    case 'inspect':
+      return { inspection: files.inspect() };
+    case 'prepare':
+      return { version: files.prepare(step.input) };
+    case 'publish':
+      return { references: [files.publish(step.input)] };
+    case 'discard':
+      files.discard(step.input);
+      return {};
+    case 'erase':
+      return { references: [files.erase(step.input)] };
     case 'end-expired':
       for (const referenceId of step.referenceIds)
         refusalOr(() => files.listReferences({ referenceId }));

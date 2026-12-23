@@ -35,7 +35,7 @@ export async function createVaultReferenceWithInsertEvidence(
 }
 
 /**
- * Advances an active vault reference by exactly one material version.
+ * Advances an active vault reference to a later material version.
  */
 export async function advanceActiveVaultReferenceVersion(
   coreDb: DataRootOwner,

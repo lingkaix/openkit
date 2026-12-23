@@ -7,6 +7,7 @@ import {
 } from '@openkit/config-schema';
 import { OperationError } from '../operation-error-core.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
 
 /** Concrete Vault backend kind supported by NanoCore. */
 export type VaultBackendKind = 'encrypted-file';
@@ -87,6 +88,8 @@ export interface VaultResolveInput {
   readonly referenceId: string;
   /** Optional explicit version; current version is used when omitted. */
   readonly version?: number;
+  /** Whose material this must be. Material of anyone else is refused. */
+  readonly owner?: Pick<VaultListReferencesInput, 'ownerScope' | 'workspaceId' | 'userId'>;
 }
 
 /** Input used to store initial secret material. */
@@ -101,16 +104,20 @@ export interface VaultStoreInput {
 
 /** Input used to rotate secret material. */
 export interface VaultRotateInput {
-  /** Stable vault reference id. */
-  readonly referenceId: string;
+  /** The reference as the caller read it. Another current version refuses the change. */
+  readonly reference: VaultReferenceRecord;
   /** New secret material version. */
   readonly material: VaultSecretMaterial;
-  /** The version that this one replaces. Another current version refuses the change. */
-  readonly expectedVersion?: number | undefined;
 }
 
-/** Input used to revoke a vault reference. */
-export interface VaultRevokeInput {
+/**
+ * Stores in the metadata of Core that `version` is the current one, and answers with the reference.
+ * This write alone decides whether a secret is changed.
+ */
+export type CommitVaultVersion = (version: number) => Promise<VaultReferenceRecord>;
+
+/** Input used to erase the material of a withdrawn reference. */
+export interface VaultEraseInput {
   /** Stable vault reference id. */
   readonly referenceId: string;
   /** Whose material this must be. Material of anyone else stays. */
@@ -132,8 +139,11 @@ export interface VaultListReferencesInput {
 /**
  * The Vault as the rest of Core uses it.
  *
- * Its files are read and written off the main thread. A refusal is a `VaultBackendError`. A change
- * whose result nobody knows is an `OperationError` with `recovery_required`: it may have happened.
+ * Its files are read and written off the main thread. A refusal is a `VaultBackendError`.
+ *
+ * The metadata of Core decides every change. The files prepare a version that nobody can use before
+ * that, and publish or erase afterwards. What a file step leaves is finished at the next unlock, so
+ * it never changes the outcome of a change.
  */
 export interface VaultBackend {
   /** Concrete backend kind. */
@@ -143,16 +153,14 @@ export interface VaultBackend {
   /** Resolves one secret material version. The caller owns the bytes. */
   resolve(input: VaultResolveInput): Promise<VaultSecretMaterial>;
   /**
-   * Checks that one selected version can still be used, without returning material or making another
-   * resolution attempt.
+   * Stores the material of a new reference, or of an imported one that has none, when `commit` stores
+   * the reference. A failure of `commit` is thrown as it is.
    */
-  assertResolutionCurrent(input: VaultResolveInput): Promise<void>;
-  /** Stores version 1 of the material of a new reference. */
-  store(input: VaultStoreInput): Promise<VaultReferenceInventoryEntry>;
-  /** Gives a reference a new current version. */
-  rotate(input: VaultRotateInput): Promise<VaultReferenceInventoryEntry>;
-  /** Destroys every version of a reference. */
-  revoke(input: VaultRevokeInput): Promise<VaultReferenceInventoryEntry>;
+  store(input: VaultStoreInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
+  /** Gives a reference a new current version when `commit` stores it. */
+  rotate(input: VaultRotateInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
+  /** Destroys the material of a reference that Core has withdrawn. It never fails the withdrawal. */
+  erase(input: VaultEraseInput): Promise<void>;
   /** Lists non-secret inventory metadata of the asked references, each proven by its files. */
   listReferences(input?: VaultListReferencesInput): Promise<VaultReferenceInventoryEntry[]>;
   /**
@@ -310,10 +318,6 @@ class LockedVaultBackend implements VaultBackend {
     throw this.lockedError();
   }
 
-  public async assertResolutionCurrent(): Promise<never> {
-    throw this.lockedError();
-  }
-
   public async store(): Promise<never> {
     throw this.lockedError();
   }
@@ -322,9 +326,8 @@ class LockedVaultBackend implements VaultBackend {
     throw this.lockedError();
   }
 
-  public async revoke(): Promise<never> {
-    throw this.lockedError();
-  }
+  /** The next unlock erases it. */
+  public async erase(): Promise<void> {}
 
   public async listReferences(): Promise<never> {
     throw this.lockedError();

@@ -30,7 +30,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
+import { isUsableServerMcpReference } from '../vault/server-mcp-authority.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import {
   createVaultInjectionPlanOffMain,
@@ -216,27 +216,7 @@ export async function previewMcpDiscovery(
           grant.allowedInjectionPaths.length !== 1 ||
           grant.allowedInjectionPaths[0] !== 'gateway-only' ||
           reference.backendKind !== backend.kind ||
-          (scope.kind === 'server' && !(await isCurrentServerMcpMaterial(backend, reference)))
-        ) {
-          throw new OperationError(
-            'forbidden',
-            'MCP preview credential authority is unavailable.',
-            403
-          );
-        }
-        const [inventory] = await backend.listReferences({
-          ownerScope: scope.kind,
-          referenceId: reference.referenceId,
-          ...(workspaceId ? { workspaceId } : {}),
-        });
-        if (
-          !inventory ||
-          inventory.revoked ||
-          inventory.currentVersion !== reference.currentVersion ||
-          inventory.ownerScope !== scope.kind ||
-          (inventory.workspaceId ?? null) !== workspaceId ||
-          inventory.userId !== undefined ||
-          inventory.providerSubscriptionAccount !== undefined
+          (scope.kind === 'server' && !isUsableServerMcpReference(backend, reference))
         ) {
           throw new OperationError(
             'forbidden',
@@ -377,7 +357,11 @@ export async function previewMcpDiscovery(
           resolvingPath: 'grant',
           grantId: grant.grantId,
           planId,
-        }).resolve({ referenceId: reference.referenceId, version: reference.currentVersion });
+        }).resolve({
+          referenceId: reference.referenceId,
+          version: reference.currentVersion,
+          reference,
+        });
         const value = vaultSecretMaterialToString(material);
         await recheck();
         if (!value.length) {

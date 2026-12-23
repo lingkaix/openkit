@@ -75,27 +75,32 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
   await vault.unlock({ masterKey: randomBytes(32) });
   const referenceId = allocateEntityId('vault');
   const grantId = allocateEntityId('grant');
-  await vault.backend().store({
-    referenceId,
-    material: JSON.stringify({
-      tokens: {
-        access_token: material.access,
-        refresh_token: REFRESH,
-        account_id: material.account,
-      },
-    }),
-    metadata: { ownerScope: 'user', userId: ownerId },
-  });
-  await vaultStorage.createVaultReferenceOffMain(dataRoot, {
-    referenceId,
-    ownerScope: 'user',
-    userId: ownerId,
-    displayName: 'Codex harness Login',
-    secretKind: 'codex-auth-json',
-    backendKind: 'encrypted-file',
-    backendLocator: `encrypted-file://user/${ownerId}/vault/${referenceId}`,
-    login: { provider: 'codex', accountId: ACCOUNT, quarantined: false },
-  });
+  await vault.backend().store(
+    {
+      referenceId,
+      material: JSON.stringify({
+        tokens: {
+          access_token: material.access,
+          refresh_token: REFRESH,
+          account_id: material.account,
+        },
+      }),
+      metadata: { ownerScope: 'user', userId: ownerId },
+    },
+    async () =>
+      (
+        await vaultStorage.createVaultReferenceOffMain(dataRoot, {
+          referenceId,
+          ownerScope: 'user',
+          userId: ownerId,
+          displayName: 'Codex harness Login',
+          secretKind: 'codex-auth-json',
+          backendKind: 'encrypted-file',
+          backendLocator: `encrypted-file://user/${ownerId}/vault/${referenceId}`,
+          login: { provider: 'codex', accountId: ACCOUNT, quarantined: false },
+        })
+      ).reference
+  );
   await vaultStorage.createVaultGrantOffMain(dataRoot, {
     grantId,
     vaultReferenceId: referenceId,

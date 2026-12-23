@@ -20,11 +20,10 @@ import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import { endUsesAfter } from './ended-credential-uses.js';
 import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
 import {
-  isCurrentServerMcpMaterial,
   isServerMcpGrant,
   isServerMcpReference,
+  isUsableServerMcpReference,
 } from './server-mcp-authority.js';
-import { recordVaultAuditEvent } from './vault-admin-audit-events.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { closeRevokedCredentialBindings } from './vault-operation-implementations.js';
 import {
@@ -149,10 +148,10 @@ export function createServerMcpVaultOperationImplementations(
   const changeCredential = <T>(
     store: () => Promise<T>,
     {
-      files,
+      erase,
       closeBindings,
     }: {
-      readonly files?: () => Promise<unknown>;
+      readonly erase?: () => Promise<void>;
       readonly closeBindings?: () => Promise<void>;
     } = {}
   ): Promise<T> =>
@@ -169,7 +168,46 @@ export function createServerMcpVaultOperationImplementations(
         if (failures.length > 0)
           throw failures.length === 1 ? failures[0] : new AggregateError(failures);
       },
-      files
+      erase
+    );
+
+  /** The one Audit event of a change of material. Its id keeps it the only one. */
+  const auditEventOf = (
+    context: AdmittedOperationContext,
+    requestId: string,
+    change: 'secret-create' | 'secret-rotate',
+    referenceId: string
+  ) => ({
+    auditEventId: allocateEntityId('aud'),
+    workspaceId: null,
+    actor: context.actorRef,
+    ...(context.authentication ? { authentication: context.authentication } : {}),
+    requestId,
+    action: `vault.server-mcp-${change}`,
+    resource: `vault-reference:${referenceId}`,
+  });
+
+  /** Records a change that is not made, or whose end is unknown. A change that is made holds its record. */
+  const recordFailure = <T>(
+    event: ReturnType<typeof auditEventOf>,
+    done: 'created' | 'rotated',
+    change: () => Promise<T>
+  ): Promise<T> =>
+    recordVaultChange(
+      change,
+      async (outcome) => {
+        if (outcome === 'succeeded') return;
+        await recordServerAuditEvent(dataRoot, {
+          ...event,
+          outcome,
+          errorCode: 'recovery_required',
+          summary:
+            outcome === 'unknown'
+              ? `Nobody knows whether this Server MCP credential was ${done}.`
+              : `The Server MCP credential was not ${done}. Nothing changed.`,
+        });
+      },
+      { isUnrecorded: isVaultRefusal }
     );
 
   const requireReference = async (id: string) => {
@@ -190,7 +228,7 @@ export function createServerMcpVaultOperationImplementations(
         409
       );
     }
-    if (!(await isCurrentServerMcpMaterial(vault, value))) {
+    if (!isUsableServerMcpReference(vault, value)) {
       throw new OperationError(
         'recovery_required',
         'Server MCP credential requires inspection.',
@@ -232,58 +270,31 @@ export function createServerMcpVaultOperationImplementations(
         const vault = backend();
         const actor = publicOperationActor(context);
         const referenceId = allocateEntityId('vault');
-        await recordVaultAuditEvent({
-          coreDb: coreOwner,
-          actor: context.actorRef,
-          authentication: context.authentication,
-          requestId: input.requestId,
-          action: 'vault.server-mcp-secret-create',
-          resource: `vault-reference:${referenceId}`,
-          outcome: 'unknown',
-          summary:
-            'Shared MCP material storage started; inspect this exact reference and backend inventory if no receipt is available.',
-        });
         requireAdministratorOperation(coreOwner, actor, 'api.call', undefined, 'mcp');
         await context.recheckAdmission?.();
-        const inventory = await vault.store({
-          referenceId,
-          material: input.material,
-          metadata: { ownerScope: 'server' },
-        });
-        if (inventory.currentVersion !== 1 || inventory.revoked) {
-          throw new OperationError(
-            'recovery_required',
-            'Server MCP credential requires inspection.',
-            409
-          );
-        }
-        const audit = prepareAuditEvent({
-          workspaceId: null,
-          actor: context.actorRef,
-          ...(context.authentication ? { authentication: context.authentication } : {}),
-          requestId: input.requestId,
-          action: 'vault.server-mcp-secret-create',
-          outcome: 'succeeded',
-          resource: `vault-reference:${referenceId}`,
-          summary: 'Server MCP credential created.',
-        });
-        const result = await createVaultReferenceOffMain(dataRoot, {
-          referenceId,
-          ownerScope: 'server',
-          secretKind: 'mcp-credential',
-          displayName: 'Shared MCP credential',
-          backendKind: vault.kind,
-          backendLocator: `${vault.kind}://server/vault/${referenceId}`,
-          audit,
-        });
-        if (!result.inserted) {
-          throw new OperationError(
-            'recovery_required',
-            'Server MCP credential requires inspection.',
-            409
-          );
-        }
-        return projectReference(result.reference);
+        const event = auditEventOf(context, input.requestId, 'secret-create', referenceId);
+        const created = await recordFailure(event, 'created', () =>
+          vault.store(
+            { referenceId, material: input.material, metadata: { ownerScope: 'server' } },
+            async () => {
+              const { reference } = await createVaultReferenceOffMain(dataRoot, {
+                referenceId,
+                ownerScope: 'server',
+                secretKind: 'mcp-credential',
+                displayName: 'Shared MCP credential',
+                backendKind: vault.kind,
+                backendLocator: `${vault.kind}://server/vault/${referenceId}`,
+                audit: prepareAuditEvent({
+                  ...event,
+                  outcome: 'succeeded',
+                  summary: 'Server MCP credential created.',
+                }),
+              });
+              return reference;
+            }
+          )
+        );
+        return projectReference(created);
       } catch (error) {
         fail(error);
       }
@@ -294,51 +305,24 @@ export function createServerMcpVaultOperationImplementations(
         const { vault, value: current } = await requireCurrentBackendReference(input.referenceId);
         assertCoreMayRotateCredentialFamily(current);
         await context.recheckAdmission?.();
-        const event = {
-          auditEventId: allocateEntityId('aud'),
-          workspaceId: null,
-          actor: context.actorRef,
-          ...(context.authentication ? { authentication: context.authentication } : {}),
-          requestId: input.requestId,
-          action: 'vault.server-mcp-secret-rotate',
-          resource: `vault-reference:${input.referenceId}`,
-        };
-        const rotate = () =>
-          recordVaultChange(
-            async () => {
-              const rotated = await vault.rotate({
-                referenceId: input.referenceId,
-                material: input.material,
-                expectedVersion: current.currentVersion,
-              });
-              return advanceVaultReferenceOffMain(dataRoot, {
+        const event = auditEventOf(context, input.requestId, 'secret-rotate', input.referenceId);
+        const updated = await changeCredential(() =>
+          recordFailure(event, 'rotated', () =>
+            vault.rotate({ reference: current, material: input.material }, (currentVersion) =>
+              advanceVaultReferenceOffMain(dataRoot, {
                 owner: { ownerScope: 'server' },
                 referenceId: input.referenceId,
-                currentVersion: rotated.currentVersion,
+                currentVersion,
                 expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
                 audit: prepareAuditEvent({
                   ...event,
                   outcome: 'succeeded',
                   summary: 'Server MCP credential rotated.',
                 }),
-              });
-            },
-            // The transaction of the new version holds its record. The same id keeps it the only one.
-            async (outcome) => {
-              if (outcome === 'succeeded') return;
-              await recordServerAuditEvent(dataRoot, {
-                ...event,
-                outcome,
-                errorCode: 'recovery_required',
-                summary:
-                  outcome === 'unknown'
-                    ? 'Nobody knows whether this Server MCP credential was rotated.'
-                    : 'Server MCP credential rotation failed. Inspect this reference.',
-              });
-            },
-            { isUnrecorded: isVaultRefusal }
-          );
-        const updated = await changeCredential(rotate);
+              })
+            )
+          )
+        );
         return projectReference(updated);
       } catch (error) {
         fail(error);
@@ -368,7 +352,7 @@ export function createServerMcpVaultOperationImplementations(
               audit,
             }),
           {
-            files: async () => backend().revoke({ referenceId: input.referenceId }),
+            erase: () => vaultUnlockState.backend().erase({ referenceId: input.referenceId }),
             closeBindings: () =>
               closeRevokedCredentialBindings(
                 {

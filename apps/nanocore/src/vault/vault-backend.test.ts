@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   assertVaultEntryMetadata,
   createLockedVaultBackend,
   VaultBackendError,
 } from './vault-backend.js';
+import type { VaultReferenceRecord } from './vault-references.js';
 
 describe('vault backend boundary', () => {
   it('reports locked health without blocking NanoCore boot', () => {
@@ -28,12 +29,12 @@ describe('vault backend boundary', () => {
     const material = 'live_secret_value';
     const referenceId = 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3';
     const metadata = { ownerScope: 'server' } as const;
+    const commit = vi.fn();
     for (const use of [
       () => backend.resolve({ referenceId }),
-      () => backend.assertResolutionCurrent({ referenceId }),
-      () => backend.store({ referenceId, material, metadata }),
-      () => backend.rotate({ referenceId, material }),
-      () => backend.revoke({ referenceId }),
+      () => backend.store({ referenceId, material, metadata }, commit),
+      () =>
+        backend.rotate({ reference: { referenceId } as VaultReferenceRecord, material }, commit),
       () => backend.listReferences(),
       async () => backend.knownReferences(),
     ]) {
@@ -45,6 +46,9 @@ describe('vault backend boundary', () => {
       expect(error).toMatchObject({ code: 'vault-locked' });
       expect(String(error)).not.toContain(material);
     }
+    expect(commit).not.toHaveBeenCalled();
+    // A withdrawal is decided without the files. The next unlock erases the material.
+    await expect(backend.erase({ referenceId })).resolves.toBeUndefined();
   });
 
   it.each([

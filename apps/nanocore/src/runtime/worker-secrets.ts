@@ -188,7 +188,7 @@ export async function openWorkerSecrets(
         planId,
         launchId,
       })
-        .resolve({ referenceId, version: currentVersion })
+        .resolve({ referenceId, version: currentVersion, reference })
         .catch((error: unknown) => {
           throw refused(`The Vault cannot open the secret ${id} of this Agent now.`, error);
         })

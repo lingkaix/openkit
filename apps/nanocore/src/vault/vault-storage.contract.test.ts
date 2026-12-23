@@ -1,42 +1,31 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  auditStorageOperations,
-  listServerAuditEvents,
-  listWorkspaceAuditEvents,
-  prepareAuditEvent,
-} from '../audit-events.js';
+import { listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
 import { getGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { configureOwnedSqlite } from '../storage/control-store-config.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from '../storage/db.js';
-import { FileWorkerError, fileWorkerVault } from '../storage/file-worker-client.js';
-import { userDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { makeVaultHistoryInert } from '../storage/vault-portable.js';
-import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
-import { recordVaultAdminAuditEvent } from './vault-admin-audit-events.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
-import * as vaultStorage from './vault-storage.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultGrantOffMain,
@@ -57,55 +46,11 @@ import {
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
 
-vi.mock('../storage/file-worker-client.js', { spy: true });
-vi.mock('./vault-storage.js', { spy: true });
-vi.mock('./vault-admin-audit-events.js', { spy: true });
-
-/** The file worker makes the next change of this kind, and its answer is lost. */
-async function loseAnswerOf(kind: 'store' | 'rotate' | 'revoke'): Promise<void> {
-  const { fileWorkerVault: ask } = await vi.importActual<
-    typeof import('../storage/file-worker-client.js')
-  >('../storage/file-worker-client.js');
-  let isLost = false;
-  vi.mocked(fileWorkerVault).mockImplementation(async (step, secrets) => {
-    const answer = await ask(step, secrets);
-    if (step.kind !== kind || isLost) return answer;
-    isLost = true;
-    throw new FileWorkerError('recovery_required', 'The answer is lost.');
-  });
-}
-
-type LostRecord =
-  | 'createVaultReferenceOffMain'
-  | 'advanceVaultReferenceOffMain'
-  | 'revokeVaultReferenceOffMain'
-  | 'rebindWorkspaceVaultReferenceOffMain'
-  | 'createVaultGrantOffMain'
-  | 'createVaultGrantCommandOffMain'
-  | 'revokeVaultGrantOffMain'
-  | 'narrowVaultGrantOffMain'
-  | 'narrowVaultGrantCommandOffMain'
-  | 'setVaultLoginStateOffMain';
-type LostAnswer = 'store' | 'rotate' | 'revoke' | LostRecord;
-
-/** The storage worker makes the next write of this kind, and its answer is lost. */
-async function loseRecordOf(write: LostRecord): Promise<void> {
-  type Write = (...input: never[]) => Promise<unknown>;
-  const real = (await vi.importActual<Record<LostRecord, Write>>('./vault-storage.js'))[write];
-  const spies: Record<LostRecord, unknown> = vaultStorage;
-  vi.mocked(spies[write] as Write).mockImplementationOnce(async (...input) => {
-    await real(...input);
-    throw new ControlStoreWorkerError('commit-unknown', 'unknown');
-  });
-}
-
 const openDbs: Array<{ close(): void }> = [];
 const tempRoots: string[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  vi.mocked(fileWorkerVault).mockReset();
-  vi.mocked(recordVaultAdminAuditEvent).mockReset();
   for (const db of openDbs.splice(0)) {
     try {
       db.close();
@@ -129,8 +74,6 @@ async function setupVaultFixture(): Promise<{
   context: AdmittedOperationContext;
   unlockState: ReturnType<typeof createVaultUnlockState>;
   masterKey: Uint8Array;
-  /** Makes every secret that the Workspace has now one that came with an import. */
-  asImported: () => void;
 }> {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-contract-'));
   tempRoots.push(dataRoot);
@@ -217,206 +160,7 @@ async function setupVaultFixture(): Promise<{
     context,
     unlockState,
     masterKey,
-    asImported: () => makeVaultHistoryInert(wsSqlite),
   };
-}
-
-/** A Vault with its administrative, Server MCP and personal operations. */
-async function openVaultWorld() {
-  const fixture = await setupVaultFixture();
-  const { dataRoot, unlockState, context } = fixture;
-  const vaultOps = createVaultOperationImplementations({
-    coreDb: { dataRoot },
-    dataRoot,
-    vaultUnlockState: unlockState,
-    policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
-    stopWorkersOf: async () => {},
-    closeMcpCredentialGrants: async () => {},
-  });
-  const mcpOps = createServerMcpVaultOperationImplementations({
-    dataRoot,
-    vaultUnlockState: unlockState,
-    closeMcpCredentialGrants: async () => {},
-  });
-  const personal: AdmittedOperationContext = {
-    ...context,
-    delivery: 'human',
-    recheckAdmission: async () => {},
-  };
-  return { ...fixture, vaultOps, mcpOps, personal };
-}
-
-type VaultChangeCase =
-  | 'secret-create'
-  | 'secret-rotate'
-  | 'secret-revoke'
-  | 'grant-create'
-  | 'grant-revoke'
-  | 'grant-narrow'
-  | 'provider-api-key-set'
-  | 'provider-api-key-set again'
-  | 'reference-rebind'
-  | 'grant-withdraw'
-  | 'login-quarantine'
-  | 'login-release'
-  | `server-mcp-${'secret-create' | 'secret-rotate' | 'secret-revoke' | 'grant-create' | 'grant-revoke' | 'grant-narrow'}`;
-
-/** Makes what the operation needs, and returns the operation. */
-/** The action that the Audit names for a change. */
-const auditActionOf = (operation: VaultChangeCase): string => {
-  const named: Partial<Record<VaultChangeCase, string>> = {
-    'secret-create': 'vault.workspace_create',
-    'secret-rotate': 'vault.workspace_rotate',
-    'secret-revoke': 'vault.workspace_revoke',
-    'grant-create': 'vault.workspace_grant',
-    'grant-revoke': 'vault.workspace_revoke-grant',
-    'grant-narrow': 'vault.workspace_narrow-grant',
-    'provider-api-key-set': 'vault.set_provider_api_key',
-    'provider-api-key-set again': 'vault.set_provider_api_key',
-    'reference-rebind': 'vault.rebind_workspace_reference',
-  };
-  return named[operation] ?? `vault.${operation}`;
-};
-
-/** Makes what the change needs. `target` is the reference whose material it can replace. */
-async function prepareChange(
-  world: Awaited<ReturnType<typeof openVaultWorld>>,
-  operation: VaultChangeCase
-): Promise<{ readonly change: () => Promise<unknown>; readonly target: string }> {
-  const {
-    dataRoot,
-    asImported,
-    workspaceId,
-    ownerUserId,
-    context,
-    personal,
-    vaultOps,
-    mcpOps,
-    unlockState,
-  } = world;
-  const material = 'FAKE-second';
-  if (operation.startsWith('server-mcp-')) {
-    const requestId = randomUUID;
-    const { referenceId } = await mcpOps['vault.server-mcp-secret-create'](
-      { requestId: requestId(), material: 'FAKE-first' },
-      context
-    );
-    const { grantId } = await mcpOps['vault.server-mcp-grant-create'](
-      { requestId: requestId(), referenceId },
-      context
-    );
-    const changes: Partial<Record<VaultChangeCase, () => unknown>> = {
-      'server-mcp-secret-create': () =>
-        mcpOps['vault.server-mcp-secret-create']({ requestId: requestId(), material }, context),
-      'server-mcp-secret-rotate': () =>
-        mcpOps['vault.server-mcp-secret-rotate'](
-          { requestId: requestId(), referenceId, material },
-          context
-        ),
-      'server-mcp-secret-revoke': () =>
-        mcpOps['vault.server-mcp-secret-revoke']({ requestId: requestId(), referenceId }, context),
-      'server-mcp-grant-create': () =>
-        mcpOps['vault.server-mcp-grant-create']({ requestId: requestId(), referenceId }, context),
-      'server-mcp-grant-revoke': () =>
-        mcpOps['vault.server-mcp-grant-revoke']({ requestId: requestId(), grantId }, context),
-      'server-mcp-grant-narrow': () =>
-        mcpOps['vault.server-mcp-grant-narrow'](
-          {
-            requestId: requestId(),
-            grantId,
-            constraints: { targetCapabilityId: 'mcp.list-tools' },
-          },
-          context
-        ),
-    };
-    return { change: async () => changes[operation]!(), target: referenceId };
-  }
-
-  // An imported Workspace knows its secret and has no material for it.
-  const unbound = allocateEntityId('vault');
-  await createVaultReferenceOffMain(dataRoot, {
-    referenceId: unbound,
-    ownerScope: 'workspace',
-    workspaceId,
-    displayName: 'Imported secret',
-    secretKind: 'api-key',
-    backendKind: 'encrypted-file',
-    backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${unbound}`,
-  });
-  asImported();
-
-  const secret = { workspaceId, secretKind: 'api-key', material: 'FAKE-first' } as const;
-  const { referenceId } = await vaultOps['vault.secret-create'](secret, context);
-  const asked = { workspaceId, referenceId };
-  const { grantId } = await vaultOps['vault.grant-create'](asked, context);
-  const setKey = () =>
-    vaultOps['vault.provider-api-key-set']({ providerId: 'openai', apiKey: material }, context);
-  let target = referenceId;
-  if (operation === 'provider-api-key-set again') {
-    const isOlder = new Set(
-      unlockState
-        .backend()
-        .knownReferences()
-        .map((one) => one.referenceId)
-    );
-    await setKey();
-    const stored = await unlockState.backend().listReferences();
-    target = stored.find((one) => !isOlder.has(one.referenceId))!.referenceId;
-  }
-
-  const login = allocateEntityId('vault');
-  await createVaultReferenceOffMain(dataRoot, {
-    referenceId: login,
-    ownerScope: 'user',
-    userId: ownerUserId,
-    displayName: 'Codex harness Login',
-    secretKind: 'codex-auth-json',
-    backendKind: 'encrypted-file',
-    backendLocator: `encrypted-file://user/${ownerUserId}/vault/${login}`,
-    login: { provider: 'codex', accountId: 'FAKE-account', quarantined: false },
-  });
-  const shared = allocateEntityId('grant');
-  await createVaultGrantOffMain(dataRoot, {
-    grantId: shared,
-    vaultReferenceId: login,
-    ownerScope: 'workspace',
-    workspaceId,
-    allowedInjectionPaths: ['runtime-file'],
-    lifetime: 'workspace',
-    subjectSummary: 'Shared Login',
-  });
-  if (operation === 'login-release')
-    await vaultOps['vault.login-quarantine']({ referenceId: login }, personal);
-
-  const changes: Partial<Record<VaultChangeCase, () => unknown>> = {
-    'secret-create': () => vaultOps['vault.secret-create'](secret, context),
-    'secret-rotate': () => vaultOps['vault.secret-rotate']({ ...asked, material }, context),
-    'secret-revoke': () => vaultOps['vault.secret-revoke'](asked, context),
-    'grant-create': () => vaultOps['vault.grant-create'](asked, context),
-    'grant-revoke': () => vaultOps['vault.grant-revoke']({ workspaceId, grantId }, context),
-    'grant-narrow': () =>
-      vaultOps['vault.grant-narrow'](
-        { workspaceId, grantId, constraints: { targetCapabilityId: 'mcp.list-tools' } },
-        context
-      ),
-    'provider-api-key-set': setKey,
-    'provider-api-key-set again': setKey,
-    'reference-rebind': () =>
-      vaultOps['vault.reference-rebind'](
-        {
-          workspaceId,
-          referenceId: unbound,
-          materialBase64: Buffer.from(material).toString('base64'),
-        },
-        context
-      ),
-    'grant-withdraw': () =>
-      vaultOps['vault.grant-withdraw']({ workspaceId, grantId: shared }, personal),
-    'login-quarantine': () => vaultOps['vault.login-quarantine']({ referenceId: login }, personal),
-    'login-release': () => vaultOps['vault.login-release']({ referenceId: login }, personal),
-  };
-  return { change: async () => changes[operation]!(), target };
 }
 
 describe('Vault Tier 1 storage contracts', () => {
@@ -671,200 +415,6 @@ describe('Vault Tier 1 storage contracts', () => {
         owner: { ownerScope: 'workspace', workspaceId },
       })
     ).rejects.toMatchObject({ status: 400 });
-  });
-
-  /*
-   * Every operation that changes the Vault, against each answer that can be lost: the step is made and
-   * Core does not learn it. The caller gets the recovery-required error of docs/core/protocol.md, and
-   * docs/core/evidence.md asks for the record of the decision. A record that is written together with
-   * its change says "succeeded", because it exists only when the change does.
-   */
-  it.each<[operation: VaultChangeCase, lost: LostAnswer, recorded: string[]]>([
-    ['secret-create', 'store', ['unknown']],
-    ['secret-create', 'createVaultReferenceOffMain', ['unknown']],
-    ['secret-rotate', 'rotate', ['unknown']],
-    ['secret-rotate', 'advanceVaultReferenceOffMain', ['unknown']],
-    ['secret-revoke', 'revoke', ['unknown']],
-    ['secret-revoke', 'revokeVaultReferenceOffMain', ['unknown']],
-    ['grant-create', 'createVaultGrantOffMain', ['unknown']],
-    ['grant-revoke', 'revokeVaultGrantOffMain', ['unknown']],
-    ['grant-narrow', 'narrowVaultGrantOffMain', ['succeeded']],
-    ['provider-api-key-set', 'store', ['unknown']],
-    ['provider-api-key-set', 'createVaultReferenceOffMain', ['unknown']],
-    ['provider-api-key-set again', 'rotate', ['unknown']],
-    ['provider-api-key-set again', 'advanceVaultReferenceOffMain', ['unknown']],
-    ['reference-rebind', 'store', ['unknown']],
-    ['reference-rebind', 'rebindWorkspaceVaultReferenceOffMain', ['unknown']],
-    ['grant-withdraw', 'revokeVaultGrantOffMain', ['unknown']],
-    ['login-quarantine', 'setVaultLoginStateOffMain', ['unknown']],
-    ['login-release', 'setVaultLoginStateOffMain', ['unknown']],
-    // The first record says that the storage of this secret started.
-    ['server-mcp-secret-create', 'store', ['unknown']],
-    ['server-mcp-secret-create', 'createVaultReferenceOffMain', ['unknown', 'succeeded']],
-    ['server-mcp-secret-rotate', 'rotate', ['unknown']],
-    ['server-mcp-secret-rotate', 'advanceVaultReferenceOffMain', ['succeeded']],
-    ['server-mcp-secret-revoke', 'revoke', ['succeeded']],
-    ['server-mcp-secret-revoke', 'revokeVaultReferenceOffMain', ['succeeded']],
-    ['server-mcp-grant-create', 'createVaultGrantCommandOffMain', ['succeeded']],
-    ['server-mcp-grant-revoke', 'revokeVaultGrantOffMain', ['succeeded']],
-    ['server-mcp-grant-narrow', 'narrowVaultGrantCommandOffMain', ['succeeded']],
-  ])(
-    '%s: a lost answer of %s is unknown to the caller, and is recorded as %j',
-    async (operation, lost, recorded) => {
-      const world = await openVaultWorld();
-      const { dataRoot, ownerUserId, workspaceId, localActor, unlockState } = world;
-      await withWorkerWorkspaceMembership(
-        { dataRoot },
-        { mode: 'all', actor: localActor },
-        async () => {
-          const { change, target } = await prepareChange(world, operation);
-          const audits = async () => {
-            const personal = existsSync(userDbPath(dataRoot, ownerUserId))
-              ? await getCoreStorageClient(dataRoot).read(
-                  userTarget(dataRoot, ownerUserId),
-                  auditStorageOperations.ops.list,
-                  { dbKey: userTarget(dataRoot, ownerUserId).dbKey, caller: CORE_CALLER }
-                )
-              : [];
-            return [
-              ...(await listServerAuditEvents(dataRoot, CORE_CALLER)),
-              ...(await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)),
-              // The Policy decision of a personal operation has a record of its own.
-              ...personal.filter(({ action }) => action !== 'permission.decision'),
-            ];
-          };
-          const before = new Set((await audits()).map(({ id }) => id));
-          const secrets = await unlockState.backend().listReferences();
-          const file = ['store', 'rotate', 'revoke'].find((kind) => kind === lost);
-          if (file) await loseAnswerOf(file as 'store' | 'rotate' | 'revoke');
-          else await loseRecordOf(lost as LostRecord);
-
-          const failure = await change().then(
-            () => null,
-            (error: unknown) => error
-          );
-          expect(failure).toMatchObject({
-            code: operation.startsWith('provider-api-key-set')
-              ? 'provider_api_key_recovery_required'
-              : 'recovery_required',
-            status: 409,
-          });
-          expect(String(failure)).not.toContain('FAKE-');
-          // A person who withdraws a credential learns that the same request makes sure of it.
-          if (/^(secret|grant)-(revoke|withdraw)|quarantine/.test(operation) && !file)
-            expect(String(failure)).toContain('Send the same request again');
-
-          const added = (await audits()).filter(({ id }) => !before.has(id));
-          const action = auditActionOf(operation);
-          expect(added.map((event) => `${event.action} ${event.outcome}`).sort()).toEqual(
-            recorded.map((outcome) => `${action} ${outcome}`).sort()
-          );
-          // Nothing is undone on a guess, and no file step runs for a withdrawal that may not be stored.
-          const stored = await unlockState.backend().listReferences();
-          const isStored = /secret-create|key-set$|rebind/.test(operation);
-          expect(stored).toHaveLength(secrets.length + (isStored ? 1 : 0));
-          expect(stored.filter(({ revoked }) => revoked)).toHaveLength(lost === 'revoke' ? 1 : 0);
-          // The new material of a rotation stays, and no other secret changes.
-          const isRotation = /rotate|again/.test(operation);
-          for (const { referenceId, currentVersion } of secrets)
-            expect(
-              stored.find((one) => one.referenceId === referenceId)?.currentVersion,
-              referenceId === target ? 'the changed secret' : 'another secret'
-            ).toBe(currentVersion + (isRotation && referenceId === target ? 1 : 0));
-        }
-      );
-    }
-  );
-
-  it('keeps one record of a change whose last record may be missing, and says that it is made', async () => {
-    const { dataRoot, workspaceId, localActor, context, unlockState } = await setupVaultFixture();
-    const vaultOps = createVaultOperationImplementations({
-      coreDb: { dataRoot },
-      dataRoot,
-      vaultUnlockState: unlockState,
-    });
-    const real = await vi.importActual<typeof import('./vault-admin-audit-events.js')>(
-      './vault-admin-audit-events.js'
-    );
-    vi.mocked(recordVaultAdminAuditEvent).mockImplementationOnce(async (event) => {
-      await real.recordVaultAdminAuditEvent(event);
-      throw new ControlStoreWorkerError('commit-unknown', 'unknown');
-    });
-    await withWorkerWorkspaceMembership(
-      { dataRoot },
-      { mode: 'all', actor: localActor },
-      async () => {
-        await expect(
-          vaultOps['vault.secret-create'](
-            { workspaceId, secretKind: 'api-key', material: 'FAKE-first' },
-            context
-          )
-        ).rejects.toMatchObject({
-          code: 'recovery_required',
-          message: expect.stringContaining('was made'),
-        });
-        const events = await listServerAuditEvents(dataRoot, CORE_CALLER);
-        expect(events.filter(({ action }) => action === 'vault.workspace_create')).toMatchObject([
-          { outcome: 'succeeded' },
-        ]);
-      }
-    );
-  });
-
-  it('keeps both causes for the operator when an unknown change cannot be recorded either', async () => {
-    const { dataRoot, workspaceId, localActor, context, unlockState } = await setupVaultFixture();
-    const vaultOps = createVaultOperationImplementations({
-      coreDb: { dataRoot },
-      dataRoot,
-      vaultUnlockState: unlockState,
-    });
-    const unrecorded = new Error('The Audit cannot be written.');
-    await loseAnswerOf('store');
-    vi.mocked(recordVaultAdminAuditEvent).mockRejectedValueOnce(unrecorded);
-    await withWorkerWorkspaceMembership(
-      { dataRoot },
-      { mode: 'all', actor: localActor },
-      async () => {
-        const failure = await vaultOps['vault.secret-create'](
-          { workspaceId, secretKind: 'api-key', material: 'FAKE-first' },
-          context
-        ).then(
-          () => null,
-          (error: unknown) => error as Error
-        );
-        expect(failure).toMatchObject({ code: 'recovery_required', status: 409 });
-        const { errors } = (failure as Error).cause as AggregateError;
-        expect(errors).toHaveLength(2);
-        expect(errors[1]).toBe(unrecorded);
-      }
-    );
-  });
-
-  it('says that nobody knows whether the key of a removed provider was revoked', async () => {
-    const { dataRoot, localActor, context, unlockState } = await setupVaultFixture();
-    const vaultOps = createVaultOperationImplementations({
-      coreDb: { dataRoot },
-      dataRoot,
-      vaultUnlockState: unlockState,
-    });
-    await withWorkerWorkspaceMembership(
-      { dataRoot },
-      { mode: 'all', actor: localActor },
-      async () => {
-        await vaultOps['vault.provider-api-key-set'](
-          { providerId: 'openai', apiKey: 'FAKE-key' },
-          context
-        );
-        const [key] = await unlockState.backend().listReferences();
-        await loseAnswerOf('revoke');
-        await expect(
-          revokeVaultProviderCredential(
-            { coreDb: { dataRoot }, vaultBackend: () => unlockState.backend() },
-            `vault://${key?.referenceId}`
-          )
-        ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-      }
-    );
   });
 
   it('binds Server MCP grant creation to one receipted grant and rejects grant-ID conflicts (A1)', async () => {

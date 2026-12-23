@@ -360,20 +360,25 @@ describe('Vault rows only the storage owner can arrange', () => {
     const requestId = allocateEntityId('ar');
     const now = new Date().toISOString();
 
-    await unlockState.backend().store({
-      referenceId,
-      material: `intent-secret-${randomBytes(8).toString('hex')}`,
-      metadata: { ownerScope: 'workspace', workspaceId },
-    });
-    await createVaultReferenceOffMain(dataRoot, {
-      referenceId,
-      ownerScope: 'workspace',
-      workspaceId,
-      displayName: 'Intent key',
-      secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
-    });
+    await unlockState.backend().store(
+      {
+        referenceId,
+        material: `intent-secret-${randomBytes(8).toString('hex')}`,
+        metadata: { ownerScope: 'workspace', workspaceId },
+      },
+      async () =>
+        (
+          await createVaultReferenceOffMain(dataRoot, {
+            referenceId,
+            ownerScope: 'workspace',
+            workspaceId,
+            displayName: 'Intent key',
+            secretKind: 'api-key',
+            backendKind: 'encrypted-file',
+            backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
+          })
+        ).reference
+    );
 
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     await createThread(history, {
@@ -485,20 +490,25 @@ describe('Vault rows only the storage owner can arrange', () => {
     const referenceId = allocateEntityId('vault');
     const threadId = allocateEntityId('th');
     const now = new Date().toISOString();
-    await unlockState.backend().store({
-      referenceId,
-      material: `b1-secret-${randomBytes(8).toString('hex')}`,
-      metadata: { ownerScope: 'workspace', workspaceId },
-    });
-    await createVaultReferenceOffMain(dataRoot, {
-      referenceId,
-      ownerScope: 'workspace',
-      workspaceId,
-      displayName: 'Reviewed grant key',
-      secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
-    });
+    await unlockState.backend().store(
+      {
+        referenceId,
+        material: `b1-secret-${randomBytes(8).toString('hex')}`,
+        metadata: { ownerScope: 'workspace', workspaceId },
+      },
+      async () =>
+        (
+          await createVaultReferenceOffMain(dataRoot, {
+            referenceId,
+            ownerScope: 'workspace',
+            workspaceId,
+            displayName: 'Reviewed grant key',
+            secretKind: 'api-key',
+            backendKind: 'encrypted-file',
+            backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
+          })
+        ).reference
+    );
     await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
       id: threadId,
       owner: { kind: 'workspace', workspaceId },

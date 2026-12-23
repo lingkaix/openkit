@@ -167,6 +167,7 @@ async function requireCurrent(
     throw new Error('The login of a Worker or its grant is not current.');
   return {
     grant,
+    reference,
     login: reference.login,
     ownerId: reference.userId,
     version: reference.currentVersion,
@@ -296,9 +297,9 @@ export function createWorkerLogin(
     const { environment, run, declared, version } = caller;
     requireTime(run);
     const { workspaceId, triggerActor, launchId } = environment.scope;
-    const { login, material } = await whileAuthorized(caller, async () => ({
-      ...(await plannedLogin(caller)),
-      material: readMaterial(
+    const { login, material } = await whileAuthorized(caller, async () => {
+      const planned = await plannedLogin(caller);
+      const material = readMaterial(
         vaultSecretMaterialToString(
           await createVaultUseAuditedBackend({
             backend: vault.backend(),
@@ -310,10 +311,11 @@ export function createWorkerLogin(
             grantId: declared.grantId,
             planId: declared.planId,
             launchId,
-          }).resolve({ referenceId: declared.referenceId, version })
+          }).resolve({ referenceId: declared.referenceId, version, reference: planned.reference })
         )
-      ),
-    }));
+      );
+      return { login: planned.login, material };
+    });
     if (material.account_id !== login.accountId)
       throw new Error('A stored login belongs to another account.');
     run.keepSecret(material.access_token);

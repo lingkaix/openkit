@@ -6,22 +6,23 @@ import { isUnknownVaultEnd, VaultChangeUnknownError } from './vault-backend.js';
  *
  * @param change Stores the change. A definite failure ends nothing and is thrown as it is.
  * @param endUses Closes what still uses the credential. It has to bear a repetition.
- * @param files The later step of a stored change. It does not run on a guess.
+ * @param erase Destroys the material of a stored withdrawal. It does not run on a guess, and it does not
+ * change the outcome.
  * @throws `VaultChangeUnknownError` when nobody knows whether the change is stored. A step that fails
  * too stays visible beside it.
  */
 export async function endUsesAfter<T>(
   change: () => Promise<T>,
   endUses: () => Promise<void>,
-  files?: () => Promise<unknown>
+  erase?: () => Promise<void>
 ): Promise<T> {
   const [stored] = await Promise.allSettled([change()]);
   if (stored.status === 'rejected' && !isUnknownVaultEnd(stored.reason)) throw stored.reason;
-  const later = await Promise.allSettled([
-    stored.status === 'fulfilled' ? files?.() : undefined,
+  const [ended] = await Promise.allSettled([
     endUses(),
+    stored.status === 'fulfilled' ? erase?.() : undefined,
   ]);
-  const failures = [stored, ...later].flatMap((step) =>
+  const failures = [stored, ended].flatMap((step) =>
     step.status === 'rejected' ? [step.reason as unknown] : []
   );
   if (stored.status === 'fulfilled' && failures.length === 0) return stored.value;
