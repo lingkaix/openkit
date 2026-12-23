@@ -279,12 +279,13 @@ describe('the Coordinator of a Goal', () => {
     'gives no work %s',
     async (_when, planOf, resources) => {
       const refusals: unknown[] = [];
-      const planned: { agentId?: string; notAfter?: string } = planOf();
+      let planned: { agentId?: string; notAfter?: string } = {};
       const goal = await openGoal(seed, provider, async (view) => {
         const { record, results } = view;
         if (record.goal.activePlanVersionId === null) {
           if (record.cards.length > 0 || results.length !== 1)
             return planFirst(view) ?? { text: 'Proposed.' };
+          planned = planOf();
           const plan = proposal(results[0], planned);
           return { toolCalls: [{ name: 'goal_plan_propose', arguments: plan }] };
         }

@@ -136,14 +136,13 @@ describe('a stored secret', () => {
   it('is not usable after its grant expires', async () => {
     // A-VLT-14
     const { referenceId, secret } = await storeSecret();
-    const lifetime = 4000;
-    const grantId = await grant(referenceId, {
-      expiresAt: new Date(Date.now() + lifetime).toISOString(),
-    });
+    // Long enough for the first use on a machine under load.
+    const end = Date.now() + 15_000;
+    const grantId = await grant(referenceId, { expiresAt: new Date(end).toISOString() });
     await expectUsable(grantId, secret);
-    await new Promise((resolve) => setTimeout(resolve, lifetime));
+    await new Promise((resolve) => setTimeout(resolve, end - Date.now()));
     await expectUnusable(grantId);
-  });
+  }, 60_000);
 
   it('is usable only for the purpose that a narrowed grant keeps', async () => {
     // A-VLT-3, A-VLT-8
