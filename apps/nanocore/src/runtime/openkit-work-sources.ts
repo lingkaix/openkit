@@ -101,11 +101,12 @@ interface Original extends MediaByteSource {
   readonly mediaType: string;
 }
 
-const unavailable = (reason: string) =>
+const unavailable = (reason: string, cause?: unknown) =>
   new OperationError(
     'source_unavailable',
     `This source cannot be given now (${reason}). Nothing of it was shown.`,
-    409
+    409,
+    { cause }
   );
 
 /** The index of the Context Package that this Worker got, as Core kept it. */
@@ -187,7 +188,7 @@ export function createWorkSourceTools(services: CoreServices) {
       authority,
     }).catch((error: unknown) => {
       logRedactedErrorCause('work_source_not_admitted', error);
-      throw unavailable('the person of this work may not read it now');
+      throw unavailable('the person of this work may not read it now', error);
     });
     const scope = { ...workspaceHistory(dataRoot, workspaceId, caller), signal: use.signal };
     return { scope, caller, isOwnOpen };
@@ -227,8 +228,8 @@ export function createWorkSourceTools(services: CoreServices) {
       if (!isOwnOpen) throw unavailable('the Thread is closed to this Agent');
     if (selected.kind === 'knowledge') {
       const { knowledgePageId, contentDigest, notebookRevision } = selected.entry;
-      const notebook = await readNotebookPages(scope, threadId).catch(() => {
-        throw unavailable('the notebook is not readable now');
+      const notebook = await readNotebookPages(scope, threadId).catch((cause: unknown) => {
+        throw unavailable('the notebook is not readable now', cause);
       });
       const page = notebook.pages.get(knowledgePageId);
       if (!page?.isOpen || page.isSensitive) throw unavailable('not open for this Worker');
@@ -257,8 +258,8 @@ export function createWorkSourceTools(services: CoreServices) {
         materialId,
         revisionId,
         caller
-      ).catch(() => {
-        throw unavailable('not readable for this work any more');
+      ).catch((cause: unknown) => {
+        throw unavailable('not readable for this work any more', cause);
       });
       const bytes = Buffer.from(revision.content, 'utf8');
       if (revision.contentDigest !== entry.originalDigest) throw unavailable('changed');
@@ -278,9 +279,11 @@ export function createWorkSourceTools(services: CoreServices) {
       const ordinal = Number(objectId);
       // The message belongs to its person, also in a Thread that is closed to the Agent.
       const person = caller.kind === 'user' ? { ...caller, closed: undefined } : caller;
-      const turn = await getTurnMetadata({ ...scope, caller: person }, turnId).catch(() => {
-        throw unavailable('not readable for this work any more');
-      });
+      const turn = await getTurnMetadata({ ...scope, caller: person }, turnId).catch(
+        (cause: unknown) => {
+          throw unavailable('not readable for this work any more', cause);
+        }
+      );
       const file = turn.fileInputs?.[ordinal];
       if (file?.contentDigest !== entry.originalDigest) throw unavailable('changed');
       return {
@@ -298,9 +301,11 @@ export function createWorkSourceTools(services: CoreServices) {
     }
     const { objectId: artifactId } = entry.source.reference;
     const { artifactVersion } = entry.source;
-    const record = await readArtifact(scope, artifactId, artifactVersion).catch(() => {
-      throw unavailable('not readable for this work any more');
-    });
+    const record = await readArtifact(scope, artifactId, artifactVersion).catch(
+      (cause: unknown) => {
+        throw unavailable('not readable for this work any more', cause);
+      }
+    );
     if (record.artifact.contentDigest !== entry.originalDigest) throw unavailable('changed');
     return {
       sourceKey: `artifact/workspace/${workspaceId}/${artifactId}`,
@@ -590,8 +595,10 @@ async function matchLines(
   if (request.mode === 'regex') {
     try {
       new RegExp(request.query, 'u');
-    } catch {
-      throw new OperationError('invalid_request', 'The query is not a valid pattern.', 400);
+    } catch (cause) {
+      throw new OperationError('invalid_request', 'The query is not a valid pattern.', 400, {
+        cause,
+      });
     }
   }
   const worker = new Worker(MATCHER, {
@@ -608,10 +615,10 @@ async function matchLines(
   try {
     const [found] = await once(worker, 'message', { signal: ended });
     return found;
-  } catch (error) {
-    logRedactedErrorCause('work_source_search_failed', error);
+  } catch (cause) {
     throw unavailable(
-      signal.aborted ? 'cancelled' : ended.aborted ? 'search took too long' : 'search failed'
+      signal.aborted ? 'cancelled' : ended.aborted ? 'search took too long' : 'search failed',
+      cause
     );
   } finally {
     void worker.terminate();
