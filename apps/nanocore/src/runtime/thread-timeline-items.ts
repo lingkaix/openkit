@@ -40,9 +40,16 @@ export function presentItem(
   };
   const complete = { ...base, detail: { kind: 'complete' as const, value: item } };
   const { previewBytes } = reader.shape.limits;
-  if (jsonBytes(item) <= previewBytes && jsonBytes(complete) <= budget) return complete;
-
   const body = itemBodyText(item);
+  // A body that is already larger than the preview cannot fit as a complete Item.
+  if (
+    Buffer.byteLength(body.text) <= previewBytes &&
+    jsonBytes(item) <= previewBytes &&
+    jsonBytes(complete) <= budget
+  ) {
+    return complete;
+  }
+
   const text = Buffer.from(body.text);
   for (let size = Math.min(previewBytes, text.byteLength); ; size = Math.floor(size * 0.75)) {
     const preview = previewUtf8(text, body.side, size);
