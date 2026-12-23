@@ -124,17 +124,26 @@ export function storeContentBody(
   owner: ContentOwner,
   body: string
 ): ContentBody {
+  if (Buffer.byteLength(body) <= CONTENT_BODY_LIMITS.inlineBytes)
+    return inlineContentBody(owner, body);
+  const content = fileContentBody(owner, body);
+  storeContentFile(root, body);
+  return content;
+}
+
+/** Makes the immutable file of a body that `fileContentBody` describes. */
+export function storeContentFile(root: string | null, body: string): void {
+  if (root === null) throw new Error('Content body cannot be stored.');
   const bytes = Buffer.from(body, 'utf8');
-  if (bytes.length <= CONTENT_BODY_LIMITS.inlineBytes) return inlineContentBody(owner, body);
-  if (
-    root === null ||
-    bytes.length > CONTENT_BODY_LIMITS.fileBytes ||
-    bytes.toString('utf8') !== body
-  ) {
+  publishImmutableFile(join(root, 'sha256'), sha256Hex(bytes), bytes);
+}
+
+/** Describes a body as one immutable file, which `storeContentFile` makes. */
+export function fileContentBody(owner: ContentOwner, body: string): ContentBody {
+  const bytes = Buffer.from(body, 'utf8');
+  if (bytes.length > CONTENT_BODY_LIMITS.fileBytes || bytes.toString('utf8') !== body)
     throw new Error('Content body cannot be stored.');
-  }
   const digest = sha256Hex(bytes);
-  publishImmutableFile(join(root, 'sha256'), digest, bytes);
   return {
     reference: ContentReferenceSchema.parse({
       knowledgeBaseId: null,

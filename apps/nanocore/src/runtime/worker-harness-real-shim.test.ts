@@ -2004,13 +2004,15 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     ]);
     const { kept, receipts } = await observing([whole, secret], async () => {});
     const belowOf = (id: string) => kept.filter(({ parent }) => parent === id);
-    const [first, second, end] = belowOf('worker:obs-0');
-    const bytesOf = ({ body }: (typeof kept)[number] = first!) =>
+    const content = belowOf('worker:obs-0');
+    const bytesOf = ({ body }: (typeof kept)[number]) =>
       Buffer.from(body && 'representation' in body.reference ? body.reference.body : '', 'base64');
-    expect(Buffer.concat([bytesOf(first), bytesOf(second)])).toEqual(whole);
-    expect(end).toMatchObject({ type: 'capture.published', payload: { chunkCount: 2 } });
+    expect(Buffer.concat(content.map(bytesOf)).equals(whole)).toBe(true);
+    expect(content.at(-1)).toMatchObject({ type: 'capture.published', payload: { chunkCount: 2 } });
     // Content with a credential is left out as a whole, not only the part that shows it.
     expect(belowOf('worker:obs-1').map(({ type, body }) => [type, body])).toEqual([
+      // The first part is larger than one row, so two rows show that it was here.
+      ['capture.content', undefined],
       ['capture.content', undefined],
       ['capture.unavailable', undefined],
     ]);
@@ -2038,7 +2040,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
       expect(await recordTurnObservations(env.coreHistory, turnId, fill)).toBe('open');
     });
     expect(kept.filter(({ obs }) => obs === 'worker-shim')).toEqual([]);
-    expect(kept.at(-1)).toMatchObject({ payload: { reason: 'truncated' } });
+    expect(kept).toHaveLength(TURN_OBSERVATION_LIMITS.rows - 2);
     // The Worker heard it, and sent nothing of either content.
     expect(receipts).toMatchObject([
       { observationOmitted: true, event: { type: 'observation.recorded' } },

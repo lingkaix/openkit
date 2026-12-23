@@ -1,13 +1,24 @@
 import { z } from 'zod';
-import { type ContentBody, ContentBodySchema } from '../storage/content-body.js';
+import {
+  CONTENT_BODY_LIMITS,
+  type ContentBody,
+  ContentBodySchema,
+  type ContentOwner,
+  fileContentBody,
+  inlineContentBody,
+  readInlineContentBody,
+  storeContentFile,
+} from '../storage/content-body.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import type { ObservationTruncation } from '../storage/work-observation-collection.js';
 
 /*
  * The record of what was seen during one Turn.
  *
  * Its room is limited, and running out of it stops no work. An observation that announces content
  * takes the room for all of it at once: for each part, and for the row that ends it. So content that
- * was let in always fits, and what does not fit leaves nothing behind.
+ * was let in always fits, and what does not fit leaves nothing behind. The first observation that does
+ * not fit closes the record, and the Turn says so (`closeTurnIntake`).
  *
  * Announced content ends once. Either it was published, which means that all of it is here and is what
  * was announced, or a gap says why it is not.
@@ -15,10 +26,19 @@ import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operat
 
 /** The most that one Turn keeps. What comes after it is not kept, and the Turn goes on. */
 export const TURN_OBSERVATION_LIMITS = {
+  /** Observations, and the parts and endings of the content that they announce. */
   rows: 4_096,
+  /** Stored records without the text of their bodies. */
   metadata: 8 * 1024 * 1024,
   bodies: 64 * 1024 * 1024,
 } as const;
+/** The most that one stored record takes, with a body that is kept in it. */
+export const OBSERVATION_ROW_BYTES = 65_536;
+/** Base64 text in one row. A larger part takes two rows. Each holds whole groups of four characters. */
+const PIECE_CHARACTERS = 32_768;
+const PIECE_BYTES = (PIECE_CHARACTERS / 4) * 3;
+/** The most bytes that one part of announced content holds. */
+export const CONTENT_PART_BYTES = (CONTENT_BODY_LIMITS.inlineBytes / 4) * 3;
 
 /** One thing that Core, the model gateway, a Worker or a Host saw during a Turn. */
 export const TurnObservationSchema = z
@@ -56,7 +76,10 @@ export const StoredTurnObservationSchema = z.object({
   turnId: z.string().min(1),
   body: ContentBodySchema.optional(),
   /** Room that the Turn has used or promised, up to and with this observation. */
-  charged: z.object({ rows: chargedAmount, metadata: chargedAmount, bodies: chargedAmount }),
+  charged: z
+    .object({ rows: chargedAmount, metadata: chargedAmount, bodies: chargedAmount })
+    // A record of an earlier release does not have it.
+    .default({ rows: 0, metadata: 0, bodies: 0 }),
 });
 type StoredRecord = z.infer<typeof StoredTurnObservationSchema>;
 
@@ -82,7 +105,7 @@ export function announcedContent({ payload }: TurnObservation): AnnouncedContent
 export const MissingContentSchema = z.object({
   content: z.object({
     state: z.literal('unavailable'),
-    reason: z.string().min(1),
+    reason: z.string().min(1).max(64),
     expectedObservationId: z.string().min(1),
   }),
 });
@@ -91,14 +114,23 @@ export const contentPartId = (observationId: string, index: number) =>
   `${observationId}/content/${index}`;
 /** The row that says how the content of an observation ended. */
 export const contentEndId = (observationId: string) => `${observationId}/content/end`;
-/** The row that says that a Turn takes no more observations. */
-const FULL_ID = 'capture:full';
 
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+/** The size of a record without the text of its body. That text counts as a body. */
+function metadataSize(record: StoredRecord): number {
+  const { body } = record;
+  if (!body || !('representation' in body.reference)) return size(record);
+  return size({ ...record, body: { ...body, reference: { ...body.reference, body: '' } } });
+}
+
+type Charge = StoredRecord['charged'];
+const NOTHING: Charge = { rows: 0, metadata: 0, bodies: 0 };
 
 /** Opens the record of one Turn for more. The caller decides whether the Turn still takes it. */
 export function openObservationRecord(
   tx: StorageReadTx & StorageWriteTx,
+  owner: ContentOwner,
   turnId: string,
   now: string
 ) {
@@ -113,24 +145,39 @@ export function openObservationRecord(
   const find = (id: string) => read('AND id = ?', id);
   let last = read('ORDER BY sequence DESC LIMIT 1');
 
-  function insert(
+  /**
+   * The next row. `promised` is the room that an observation takes besides its own row, or null for a
+   * row whose room was taken before.
+   */
+  function next(
     observation: TurnObservation,
-    body?: ContentBody,
-    charge: StoredRecord['charged'] = { rows: 0, metadata: 0, bodies: 0 }
-  ): void {
-    const { rows = 0, metadata = 0, bodies = 0 } = last?.charged ?? {};
-    const record: StoredRecord = {
-      ...observation,
-      v: 1,
-      seq: (last?.seq ?? 0) + 1,
-      turnId,
-      ...(body ? { body } : {}),
-      charged: {
-        rows: rows + charge.rows,
-        metadata: metadata + charge.metadata,
-        bodies: bodies + charge.bodies,
-      },
-    };
+    body: ContentBody | undefined,
+    promised: Charge | null
+  ): StoredRecord {
+    const taken = last?.charged ?? NOTHING;
+    for (let own = 0; ; ) {
+      const record: StoredRecord = {
+        ...observation,
+        v: 1,
+        seq: (last?.seq ?? 0) + 1,
+        turnId,
+        ...(body ? { body } : {}),
+        charged: promised
+          ? {
+              rows: taken.rows + promised.rows + 1,
+              metadata: taken.metadata + promised.metadata + own,
+              bodies: taken.bodies + promised.bodies + (body?.byteLength ?? 0),
+            }
+          : taken,
+      };
+      // The record holds the total that its own size is part of, so a longer total can add a digit.
+      const bytes = metadataSize(record);
+      if (!promised || bytes === own) return record;
+      own = bytes;
+    }
+  }
+
+  function insert(record: StoredRecord): void {
     tx.run(
       `INSERT INTO control_work_observations (turn_id, sequence, id, schema_version, record_json)
        VALUES (?, ?, ?, 1, ?)`,
@@ -142,16 +189,17 @@ export function openObservationRecord(
     last = record;
   }
 
-  const partOf = (
+  const pieceOf = (
     { id, ts, obs }: TurnObservation,
-    place: { readonly index: number; readonly byteOffset: number }
+    place: { readonly index: number; readonly byteOffset: number },
+    isSecond: boolean
   ): TurnObservation => ({
-    id: contentPartId(id, place.index),
+    id: isSecond ? `${contentPartId(id, place.index)}/2` : contentPartId(id, place.index),
     type: 'capture.content',
     ts,
     obs,
     parent: id,
-    payload: { ...place, encoding: 'base64' },
+    payload: { index: place.index, byteOffset: place.byteOffset, encoding: 'base64' },
   });
   const endOf = (
     { id }: TurnObservation,
@@ -166,64 +214,98 @@ export function openObservationRecord(
     payload,
   });
 
-  /** All the room that an observation needs, with the content that it announces. */
-  function chargeOf(observation: TurnObservation, text: string | undefined) {
+  /** The room for the content that an observation announces. No row of it can need more. */
+  function promisedFor(observation: TurnObservation): Charge {
     const content = announcedContent(observation);
-    const own = { rows: 1, metadata: size(observation), bodies: Buffer.byteLength(text ?? '') };
-    if (!content) return own;
+    if (!content) return NOTHING;
     const { bytes, chunkCount } = content;
-    // No part describes itself with more than the last one could.
-    const part = size(partOf(observation, { index: chunkCount, byteOffset: bytes }));
+    const largest = (row: TurnObservation, body?: ContentBody) =>
+      metadataSize({
+        ...row,
+        v: 1,
+        seq: 2 * TURN_OBSERVATION_LIMITS.rows,
+        turnId,
+        ...(body ? { body } : {}),
+        charged: { ...TURN_OBSERVATION_LIMITS },
+      });
+    const piece = largest(pieceOf(observation, { index: chunkCount, byteOffset: bytes }, true), {
+      ...inlineContentBody(owner, ''),
+      byteLength: PIECE_CHARACTERS,
+    });
+    const pieces = chunkCount + Math.min(chunkCount, Math.floor(bytes / PIECE_BYTES));
     return {
-      rows: own.rows + chunkCount + 1,
-      metadata:
-        own.metadata + chunkCount * part + size(endOf(observation, 'capture.published', content)),
-      bodies: own.bodies + bytes,
+      rows: chunkCount + 1,
+      metadata: pieces * piece + largest(endOf(observation, 'capture.published', content)),
+      bodies: bytes,
     };
   }
 
   const record = {
     find,
-    isFull: () => find(FULL_ID) !== null,
-    /** Keeps a new observation, or keeps the note that the Turn has no room for it. */
+    /** How many observations are kept, without the rows that belong to announced content. */
+    countObservations: (): number =>
+      tx.get<{ readonly count: number }>(
+        `SELECT count(*) AS count FROM control_work_observations
+         WHERE turn_id = ? AND json_extract(record_json, '$.type') NOT LIKE 'capture.%'`,
+        turnId
+      )!.count,
+    lastSequence: () => last?.seq ?? 0,
+    /** Keeps a new observation, or keeps nothing and answers which limit it crosses. */
     keep(
       observation: TurnObservation,
       text: string | undefined,
-      store: () => ContentBody | undefined
-    ): boolean {
-      const charge = chargeOf(observation, text);
-      const { rows = 0, metadata = 0, bodies = 0 } = last?.charged ?? {};
-      // One row stays free for the note that the Turn is full.
+      contentRoot: string
+    ): ObservationTruncation['reason'] | null {
+      const promised = promisedFor(observation);
+      const inline =
+        text === undefined || Buffer.byteLength(text) <= CONTENT_BODY_LIMITS.inlineBytes
+          ? next(
+              observation,
+              text === undefined ? undefined : inlineContentBody(owner, text),
+              promised
+            )
+          : null;
+      const isFile = text !== undefined && (!inline || size(inline) > OBSERVATION_ROW_BYTES);
+      const row =
+        inline && !isFile ? inline : next(observation, fileContentBody(owner, text!), promised);
+      if (row.charged.rows > TURN_OBSERVATION_LIMITS.rows) return 'row-count';
       if (
-        rows + charge.rows >= TURN_OBSERVATION_LIMITS.rows ||
-        metadata + charge.metadata > TURN_OBSERVATION_LIMITS.metadata ||
-        bodies + charge.bodies > TURN_OBSERVATION_LIMITS.bodies
-      ) {
-        insert({
-          id: FULL_ID,
-          type: 'capture.unavailable',
-          ts: now,
-          obs: 'nanocore',
-          payload: { reason: 'truncated' },
-        });
-        return false;
-      }
-      insert(observation, store(), charge);
+        row.charged.metadata > TURN_OBSERVATION_LIMITS.metadata ||
+        size(row) > OBSERVATION_ROW_BYTES
+      )
+        return 'metadata-bytes';
+      if (row.charged.bodies > TURN_OBSERVATION_LIMITS.bodies) return 'body-bytes';
+      if (isFile) storeContentFile(contentRoot, text!);
+      insert(row);
       const content = announcedContent(observation);
       if (content?.chunkCount === 0) record.publish(observation, content);
-      return true;
+      return null;
     },
     /** Keeps one part of announced content. Its room was taken when the content was announced. */
     keepPart(
       observation: TurnObservation,
-      place: { readonly index: number; readonly byteOffset: number },
-      body: ContentBody | undefined
+      { index, byteOffset }: { readonly index: number; readonly byteOffset: number },
+      data: string
     ): void {
-      insert(partOf(observation, place), body);
+      for (let at = 0; at < data.length; at += PIECE_CHARACTERS) {
+        const place = { index, byteOffset: byteOffset + (at / 4) * 3 };
+        const body = inlineContentBody(owner, data.slice(at, at + PIECE_CHARACTERS));
+        insert(next(pieceOf(observation, place, at > 0), body, null));
+      }
+    },
+    /** One kept part of announced content, or null. */
+    readPart(observationId: string, index: number) {
+      const first = find(contentPartId(observationId, index));
+      if (!first) return null;
+      const second = find(`${first.id}/2`);
+      const data = [first, second]
+        .map((piece) => (piece?.body && readInlineContentBody(owner, piece.body)) ?? '')
+        .join('');
+      return { byteOffset: Number(first.payload.byteOffset), bytes: Buffer.from(data, 'base64') };
     },
     /** Ends announced content that is complete and proved. */
     publish(observation: TurnObservation, content: AnnouncedContent): void {
-      insert(endOf(observation, 'capture.published', { ...content }));
+      insert(next(endOf(observation, 'capture.published', { ...content }), undefined, null));
     },
     /** Ends announced content that will never be complete. Nothing of it stays readable. */
     giveUp(observation: TurnObservation, reason: string): void {
@@ -235,7 +317,7 @@ export function openObservationRecord(
         turnId,
         observation.id
       );
-      insert(endOf(observation, 'capture.unavailable', { reason }));
+      insert(next(endOf(observation, 'capture.unavailable', { reason }), undefined, null));
     },
   };
   return record;
@@ -244,6 +326,7 @@ export function openObservationRecord(
 /** Ends the record of a Turn that ends: content that did not arrive in full is a gap from now on. */
 export function closeTurnObservations(
   tx: StorageReadTx & StorageWriteTx,
+  owner: ContentOwner,
   turnId: string,
   now: string
 ): void {
@@ -260,7 +343,7 @@ export function closeTurnObservations(
     turnId
   );
   if (open.length === 0) return;
-  const record = openObservationRecord(tx, turnId, now);
+  const record = openObservationRecord(tx, owner, turnId, now);
   for (const { json } of open)
     record.giveUp(StoredTurnObservationSchema.parse(JSON.parse(json)), 'capture-failed');
 }

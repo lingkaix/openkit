@@ -1,10 +1,14 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { TURN_OBSERVATION_LIMITS } from './turn-observation-records.js';
+import {
+  CONTENT_PART_BYTES,
+  OBSERVATION_ROW_BYTES,
+  TURN_OBSERVATION_LIMITS,
+} from './turn-observation-records.js';
 import {
   listTurnObservations,
   recordObservationContent,
@@ -72,6 +76,9 @@ const seen = (id: string, text = 'seen') => ({
   payload: { text },
 });
 
+const digest = (bytes: string | Buffer) =>
+  `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+
 function capture(turn: { id: string; threadId: string }, secrets: string[] = []) {
   return new ModelCapture(
     {
@@ -120,20 +127,116 @@ it('keeps an observation once, in order, for those who may see the Turn', async 
   });
 });
 
-it('says once that a Turn is full, keeps what it had, and lets the Turn go on', async () => {
+/** What the Turn says about observations that it had no room for, read after a restart of storage. */
+async function cutoffOf(turnId: string) {
+  const row = fixture.workspace
+    .prepare('SELECT record_json AS json FROM control_turns WHERE id = ?')
+    .get(turnId) as { readonly json: string };
+  const { observationCutoff, requiredFeatures } = JSON.parse(row.json);
+  return { ...observationCutoff?.summary, requiredFeatures };
+}
+
+it('fills a Turn to the last observation, says what crossed, and lets the Turn go on', async () => {
   const { id } = await runningTurn();
-  const many = Array.from({ length: TURN_OBSERVATION_LIMITS.rows + 5 }, (_, n) => seen(`o${n}`));
-  expect(await recordTurnObservations(as(CORE_CALLER), id, many)).toBe('full');
-  expect(await recordTurnObservations(as(CORE_CALLER), id, [seen('late')])).toBe('full');
-  const kept = (await listTurnObservations(as(OWNER), id))!;
-  expect(kept).toHaveLength(TURN_OBSERVATION_LIMITS.rows);
-  expect(kept.at(-1)).toMatchObject({
-    type: 'capture.unavailable',
-    payload: { reason: 'truncated' },
-  });
-  const ended = await endTurn(as(CORE_CALLER), id, { outcome: 'completed' });
+  const core = as(CORE_CALLER);
+  const { rows } = TURN_OBSERVATION_LIMITS;
+  const many = Array.from({ length: rows }, (_, n) => seen(`o${n}`));
+  expect(await recordTurnObservations(core, id, many)).toBe('open');
+  expect((await cutoffOf(id)).requiredFeatures).toBeUndefined();
+  const crossing = [many[0]!, seen('crossing'), seen('next'), seen('next')];
+  expect(await recordTurnObservations(core, id, crossing)).toBe('full');
+  const cutoff = {
+    reason: 'row-count',
+    omittedCount: 2,
+    firstOmittedSequence: rows + 1,
+    lastOmittedSequence: rows + 2,
+    tail: 'unknown',
+    requiredFeatures: ['openkit.work-observations.v1', 'openkit.work-observations.truncation.v1'],
+  };
+  expect(await cutoffOf(id)).toEqual(cutoff);
+
+  // The same input gets the same answer. Other content under that name is not the same input.
+  expect(await recordTurnObservations(core, id, [seen('crossing')])).toBe('full');
+  await expect(
+    recordTurnObservations(core, id, [seen('crossing', 'something else')])
+  ).rejects.toMatchObject({ code: 'conflict' });
+  expect(await recordTurnObservations(core, id, [seen('late')])).toBe('full');
+  expect(await recordTurnObservations(core, id, [many[1]!])).toBe('open');
+  expect(await listTurnObservations(as(OWNER), id)).toHaveLength(rows);
+
+  const ended = await endTurn(core, id, { outcome: 'completed' });
   expect(ended.status).toBe('completed');
-  expect(await recordTurnObservations(as(CORE_CALLER), id, [seen('after')])).toBe('ended');
+  expect(await recordTurnObservations(core, id, [seen('crossing')])).toBe('full');
+  expect(await recordTurnObservations(core, id, [seen('after')])).toBe('ended');
+  expect(await cutoffOf(id)).toEqual(cutoff);
+});
+
+it('counts stored records without their bodies, and keeps each record in its bound', async () => {
+  const { id } = await runningTurn();
+  const core = as(CORE_CALLER);
+  const large = Array.from({ length: 2_200 }, (_, n) => seen(`o${n}`, 'é'.repeat(2_000)));
+  expect(await recordTurnObservations(core, id, large)).toBe('full');
+  expect(await cutoffOf(id)).toMatchObject({ reason: 'metadata-bytes' });
+  const sizes = () =>
+    fixture.workspace
+      .prepare(
+        `SELECT turn_id, sum(octet_length(record_json)) AS total, max(octet_length(record_json)) AS largest
+         FROM control_work_observations WHERE turn_id = ? GROUP BY turn_id`
+      )
+      .get(id) as { readonly total: number; readonly largest: number };
+  expect(sizes().total).toBeLessThanOrEqual(TURN_OBSERVATION_LIMITS.metadata);
+  expect(sizes().total).toBeGreaterThan(TURN_OBSERVATION_LIMITS.metadata - sizes().largest);
+
+  // A record that is larger than one row can be is not kept, and says so.
+  const wide = await runningTurn();
+  expect(await recordTurnObservations(core, wide.id, [seen('wide', 'x'.repeat(66_000))])).toBe(
+    'full'
+  );
+  expect(await cutoffOf(wide.id)).toMatchObject({ reason: 'metadata-bytes', omittedCount: 1 });
+
+  // The largest part of a Worker, and a body that fills its row, stay whole in rows of that bound.
+  const turn = await runningTurn();
+  const parts = [
+    randomBytes(CONTENT_PART_BYTES),
+    randomBytes(CONTENT_PART_BYTES),
+    Buffer.from('z'),
+  ];
+  const whole = Buffer.concat(parts);
+  const content = { bytes: whole.byteLength, sha256: digest(whole), chunkCount: parts.length };
+  const body = '"'.repeat(60_000);
+  await recordTurnObservations(core, turn.id, [
+    { ...seen('native'), payload: { content } },
+    { ...seen('answer'), body },
+  ]);
+  let byteOffset = 0;
+  for (const [index, bytes] of parts.entries()) {
+    const part = { observationId: 'native', index, byteOffset, data: bytes.toString('base64') };
+    for (const _ of ['first', 'again'])
+      expect(await recordObservationContent(core, turn.id, part)).toBe('open');
+    byteOffset += bytes.byteLength;
+  }
+  const { largest } = fixture.workspace
+    .prepare(
+      'SELECT max(octet_length(record_json)) AS largest FROM control_work_observations WHERE turn_id = ?'
+    )
+    .get(turn.id) as { readonly largest: number };
+  expect(largest).toBeLessThanOrEqual(OBSERVATION_ROW_BYTES);
+  const rows = (await listTurnObservations(as(OWNER), turn.id))!;
+  expect(rows.at(-1)).toMatchObject({ id: 'native/content/end', type: 'capture.published' });
+  let end = 0;
+  const kept = rows
+    .filter(({ type }) => type === 'capture.content')
+    .map(({ payload, body }) => {
+      const bytes = Buffer.from((body!.reference as { body: string }).body, 'base64');
+      expect(payload.byteOffset).toBe(end);
+      end += bytes.byteLength;
+      return bytes;
+    });
+  expect(Buffer.concat(kept).equals(whole)).toBe(true);
+  // This body is short enough, but not once it is written into a record. So it is a file.
+  const answer = rows.find(({ id }) => id === 'answer')!.body!;
+  expect(answer).toMatchObject({ byteLength: 60_000, reference: { contentDigest: digest(body) } });
+  expect(answer.reference).not.toHaveProperty('representation');
 });
 
 it('keeps the request before the provider is asked, and the response when it ends', async () => {
@@ -293,8 +396,7 @@ it('asks no provider for a Turn that has ended, and fails no work over a lost re
 /** An observation that announces content, and the parts of that content. */
 function announcing(id: string, parts: readonly string[], totalParts = parts.length) {
   const bytes = Buffer.from(parts.join(''));
-  const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-  const content = { bytes: bytes.byteLength, sha256, chunkCount: totalParts };
+  const content = { bytes: bytes.byteLength, sha256: digest(bytes), chunkCount: totalParts };
   return {
     observation: { ...seen(id), payload: { content } },
     part: (index: number, change: { data?: string | null; byteOffset?: number } = {}) => {
@@ -359,32 +461,70 @@ it('publishes announced content once, when all of it came in order and is what w
 it('takes the room for all of the content when it is announced, or for none of it', async () => {
   const { id } = await runningTurn();
   const core = as(CORE_CALLER);
-  // The last observation that fits needs four rows. One more row stays free for the note.
-  const many = Array.from({ length: TURN_OBSERVATION_LIMITS.rows - 5 }, (_, n) => seen(`o${n}`));
+  // The last observation that fits needs four rows.
+  const { rows: limit } = TURN_OBSERVATION_LIMITS;
+  const many = Array.from({ length: limit - 4 }, (_, n) => seen(`o${n}`));
   const fits = announcing('fits', ['one', 'two']);
   const late = announcing('late', ['one', 'two']);
   expect(await recordTurnObservations(core, id, [...many, fits.observation])).toBe('open');
   expect(await recordTurnObservations(core, id, [late.observation])).toBe('full');
+  const changed = announcing('late', ['one', 'other']);
+  await expect(recordTurnObservations(core, id, [changed.observation])).rejects.toMatchObject({
+    code: 'conflict',
+  });
   // Another observer has filled the Turn, and what was let in still arrives in full.
   for (const index of [0, 1, 1])
     expect(await recordObservationContent(core, id, fits.part(index))).toBe('open');
   expect(await recordObservationContent(core, id, late.part(0))).toBe('full');
   expect(await recordTurnObservations(core, id, [fits.observation])).toBe('open');
   const rows = await rowsOf(id);
-  expect(rows).toHaveLength(TURN_OBSERVATION_LIMITS.rows);
-  expect(rows.slice(-5).map(({ id, reason }) => reason ?? id)).toEqual([
+  expect(rows).toHaveLength(limit);
+  expect(rows.slice(-4).map(({ id }) => id)).toEqual([
     'fits',
-    'truncated',
     'fits/content/0',
     'fits/content/1',
     'fits/content/end',
   ]);
+  expect(await cutoffOf(id)).toMatchObject({
+    reason: 'row-count',
+    firstOmittedSequence: limit - 2,
+    omittedCount: 1,
+  });
 
   const other = await runningTurn();
   const huge = announcing('huge', ['x']);
   huge.observation.payload.content.bytes = TURN_OBSERVATION_LIMITS.bodies + 1;
+  huge.observation.payload.content.chunkCount = 1_366;
   expect(await recordTurnObservations(core, other.id, [huge.observation])).toBe('full');
-  expect(await rowsOf(other.id)).toMatchObject([{ reason: 'truncated' }]);
+  expect(await rowsOf(other.id)).toEqual([]);
+  expect(await cutoffOf(other.id)).toMatchObject({ reason: 'body-bytes', firstOmittedSequence: 1 });
+});
+
+it('refuses content that its own announcement rules out, before it keeps any of it', async () => {
+  const { id } = await runningTurn();
+  const core = as(CORE_CALLER);
+  const announce = (name: string, content: object) =>
+    recordTurnObservations(core, id, [{ ...seen(name), payload: { content } }]);
+  const sha256 = `sha256:${'0'.repeat(64)}`;
+  for (const [name, content] of Object.entries({
+    'empty with another digest': { bytes: 0, chunkCount: 0, sha256 },
+    'bytes without a part': { bytes: 1, chunkCount: 0, sha256 },
+    'an empty part': { bytes: 1, chunkCount: 2, sha256 },
+    'a part that is too large': { bytes: CONTENT_PART_BYTES + 1, chunkCount: 1, sha256 },
+  }))
+    await expect(announce(name, content)).rejects.toMatchObject({ code: 'conflict' });
+  await expect(
+    recordTurnObservations(core, id, [{ ...seen('own'), type: 'capture.published' }])
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+  expect(await rowsOf(id)).toEqual([]);
+
+  const native = announcing('native', ['a', 'b']);
+  await recordTurnObservations(core, id, [native.observation]);
+  for (const data of ['ab', 'abcde'])
+    await expect(
+      recordObservationContent(core, id, native.part(0, { data }))
+    ).rejects.toMatchObject({ code: 'conflict' });
+  expect((await rowsOf(id)).map(({ id }) => id)).toEqual(['native']);
 });
 
 it('says why announced content is missing, and keeps nothing of it', async () => {

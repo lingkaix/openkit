@@ -91,7 +91,10 @@ async function setup(missingChild = false) {
 
 it('goal.create checks the same Thread closure before returning a stored receipt', async () => {
   const { threadId, create, client, target } = await setup();
-  const restricted = { ...caller, closed: { threadIds: [threadId], workspaceIds: [] } };
+  const restricted = {
+    ...caller,
+    closed: { threadIds: [threadId], restrictedThreadIds: [], workspaceIds: [] },
+  };
   await expect(
     client.write(target, goalOperations.ops['goal.create'], { ...create, caller: restricted })
   ).rejects.toMatchObject({ code: 'not_found' });

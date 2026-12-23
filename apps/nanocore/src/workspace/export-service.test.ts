@@ -1096,23 +1096,16 @@ describe('workspace export-service (off-Main)', () => {
       preview: 'Truncated obs turn',
       start: true,
     });
-    await recordTurnObservations(
-      {
-        dataRoot: fixture.dataRoot,
-        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-        caller: CORE_CALLER,
-      },
-      turnId,
-      [
-        {
-          id: 'capture:full',
-          type: 'capture.unavailable',
-          ts: now,
-          obs: 'nanocore',
-          payload: { reason: 'truncated' },
-        },
-      ]
-    );
+    const observation = {
+      id: 'too-large',
+      type: 'runtime.observed',
+      ts: now,
+      obs: 'worker-shim' as const,
+      payload: { text: 'x'.repeat(70_000) },
+    };
+    expect(
+      await recordTurnObservations({ ...scope, caller: CORE_CALLER }, turnId, [observation])
+    ).toBe('full');
     await endTurn({ ...scope, caller: CORE_CALLER }, turnId, {
       outcome: 'completed',
       completedAt: now,
@@ -1126,6 +1119,30 @@ describe('workspace export-service (off-Main)', () => {
     });
     expect(exported.manifest.requiredFeatures).toContain('openkit.work-observations.v1');
     expect(exported.manifest.requiredFeatures).toContain(WORK_OBSERVATION_TRUNCATION_FEATURE);
+    const turnsPath = join(
+      fixture.dataRoot,
+      'server',
+      'exports',
+      'workspaces',
+      fixture.workspaceId,
+      exported.exportId,
+      'records',
+      'turns.jsonl'
+    );
+    const [header] = readFileSync(turnsPath, 'utf8').trim().split('\n');
+    expect(JSON.parse(header!)).toMatchObject({
+      id: turnId,
+      observationTruncation: {
+        reason: 'metadata-bytes',
+        omittedCount: 1,
+        firstOmittedSequence: 1,
+        lastOmittedSequence: 1,
+        tail: 'unknown',
+      },
+      requiredFeatures: ['openkit.work-observations.v1', WORK_OBSERVATION_TRUNCATION_FEATURE],
+    });
+    // Which observation it was stays private.
+    expect(header).not.toContain('too-large');
 
     const okRes = await streamWorkspaceExportArchiveOffMain({
       dataRoot: fixture.dataRoot,

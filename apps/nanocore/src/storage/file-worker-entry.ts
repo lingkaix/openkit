@@ -168,7 +168,10 @@ import {
   RECURRING_PORTABLE_PATHS,
 } from './recurring-portable-history.js';
 import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
-import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
+import {
+  ObservationTruncationSchema,
+  WORK_OBSERVATION_TRUNCATION_FEATURE,
+} from './work-observation-collection.js';
 import {
   assertWorkspaceArchiveFilePath,
   SUPPORTED_WORKSPACE_EXPORT_FEATURES,
@@ -599,29 +602,11 @@ export function verifyWorkspaceExportTreeSync(input: {
       );
     }
   }
-  if (inventoryPaths.has('records/turn-observations.jsonl')) {
-    const obsText = readCanonicalTextFile(
-      join(input.exportRoot, 'records', 'turn-observations.jsonl')
+  if (!hasTruncationFeature && exportsTruncatedObservations(input.exportRoot, inventoryPaths)) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Truncated work observations require openkit.work-observations.truncation.v1 feature declaration.'
     );
-    let sawTruncation = false;
-    for (const line of obsText.split('\n')) {
-      if (!line.trim()) continue;
-      const row = JSON.parse(line) as {
-        readonly id?: unknown;
-        readonly type?: unknown;
-        readonly payload?: { readonly reason?: unknown; readonly truncation?: unknown };
-      };
-      if (isObservationTruncationRecord(row)) {
-        sawTruncation = true;
-        break;
-      }
-    }
-    if (sawTruncation && !hasTruncationFeature) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Truncated work observations require openkit.work-observations.truncation.v1 feature declaration.'
-      );
-    }
   }
   verifyExportedWorkerPackagesSync({
     exportRoot: input.exportRoot,
@@ -638,15 +623,47 @@ export function verifyWorkspaceExportTreeSync(input: {
   };
 }
 
-function isObservationTruncationRecord(row: {
-  readonly id?: unknown;
-  readonly type?: unknown;
-  readonly payload?: { readonly reason?: unknown; readonly truncation?: unknown } | undefined;
-}): boolean {
+/** Whether a Turn of an export says that its record of observations is incomplete. */
+function exportsTruncatedObservations(
+  exportRoot: string,
+  inventoryPaths: ReadonlySet<string>
+): boolean {
+  const linesOf = (path: string) =>
+    inventoryPaths.has(path)
+      ? readCanonicalTextFile(join(exportRoot, ...path.split('/')))
+          .split('\n')
+          .filter((line) => line.trim())
+      : [];
+  let isTruncated = false;
+  for (const line of linesOf('records/turns.jsonl')) {
+    const { observationTruncation: summary, requiredFeatures } = JSON.parse(line) as {
+      readonly observationTruncation?: unknown;
+      readonly requiredFeatures?: unknown;
+    };
+    const isDeclared =
+      Array.isArray(requiredFeatures) &&
+      requiredFeatures.includes(WORK_OBSERVATION_TRUNCATION_FEATURE);
+    if (
+      isDeclared !== (summary !== undefined) ||
+      !ObservationTruncationSchema.optional().safeParse(summary).success
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'A Turn contradicts itself about its omitted observations.'
+      );
+    }
+    isTruncated ||= isDeclared;
+  }
+  // Until 0.2.0-rc.4, the last observation of the Turn said it.
   return (
-    row.id === 'capture:full' ||
-    (row.type === 'capture.unavailable' && row.payload?.reason === 'truncated') ||
-    (row.type === 'turn.reap' && row.payload?.truncation !== undefined)
+    isTruncated ||
+    linesOf('records/turn-observations.jsonl').some((line) => {
+      const row = JSON.parse(line) as {
+        readonly type?: unknown;
+        readonly payload?: { readonly truncation?: unknown };
+      };
+      return row.type === 'turn.reap' && row.payload?.truncation !== undefined;
+    })
   );
 }
 
@@ -1080,13 +1097,10 @@ async function prepareWorkspaceExportPlanAsync(input: {
   addJsonl('records/item-revisions.jsonl', itemRevisions);
   addJsonl('records/turn-events.jsonl', turnEvents);
 
-  // 4. Turn observations (hydrating file-backed bodies off-Main) + truncation detection (B1).
+  // 4. Turn observations (hydrating file-backed bodies off-Main).
   const hydratedObservations: Array<Record<string, unknown>> = [];
-  let hasObservationTruncation = snapshot.truncatedTurnIds.length > 0;
+  const hasObservationTruncation = snapshot.turns.some((turn) => turn.observationTruncation);
   for (const obs of snapshot.observations) {
-    if (isObservationTruncationRecord(obs)) {
-      hasObservationTruncation = true;
-    }
     const { body, ...rest } = obs;
     if (!body) {
       hydratedObservations.push(rest);
@@ -1097,7 +1111,7 @@ async function prepareWorkspaceExportPlanAsync(input: {
       hydratedObservations.push({ ...rest, bodyText: utf8.decode(bytes) });
     }
   }
-  addJsonl('records/turn-observations.jsonl', hydratedObservations);
+  addJsonl('records/turn-observations.jsonl', hydratedObservations, hasObservationTruncation);
 
   // 5. Recurring portable history (all three canonical families).
   addJsonl(RECURRING_PORTABLE_PATHS.schedules, snapshot.recurring.schedules, true);
@@ -1259,7 +1273,7 @@ async function prepareWorkspaceExportPlanAsync(input: {
     hasGenerativePresentations: snapshot.tables.some(
       (dump) => dump.table === 'generative_presentations' && dump.rows.length > 0
     ),
-    hasObservations: hydratedObservations.length > 0,
+    hasObservations: hydratedObservations.length > 0 || hasObservationTruncation,
     hasObservationTruncation,
     totalContentBytes,
     manifestEstimateBytes,

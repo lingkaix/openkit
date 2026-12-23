@@ -63,6 +63,7 @@ import {
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
 import type { StoredTurnObservation } from '../runtime/turn-observation-records.js';
+import { readObservationCutoff } from '../runtime/turn-observations.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
@@ -156,7 +157,7 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { sealWorkspaceVaultInTx } from '../storage/vault-derived-native.js';
-import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
+import type { ObservationTruncation } from '../storage/work-observation-collection.js';
 import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
 import {
   ServerWorkspaceBackupPurposeSchema,
@@ -7211,7 +7212,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             },
             threads: [],
             turns: [],
-            truncatedTurnIds: [],
             workerAdmissions: [],
             workerCheckpointLaunches: [],
             productEntries: [],
@@ -7249,21 +7249,24 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           compareCodeUnits(left.createdAt, right.createdAt) || compareCodeUnits(left.id, right.id)
       );
 
-      const turns: TurnMetadata[] = [];
-      const truncatedTurnIds: string[] = [];
+      const turns: WorkspaceExportTurn[] = [];
       for (const thread of threads) {
         let afterOrder = 0;
         for (;;) {
           const page = listTurnRows(ctx.tx, owner, thread.id, afterOrder, 500);
           if (page.length === 0) break;
           for (const row of page) {
-            turns.push(row.turn);
-            if (
-              row.stored.requiredFeatures?.includes(WORK_OBSERVATION_TRUNCATION_FEATURE) ||
-              Object.hasOwn(row.record, 'observationCutoff')
-            ) {
-              truncatedTurnIds.push(row.turn.id);
-            }
+            // The header says what the record of the Turn omitted. What was omitted stays private.
+            const cutoff = readObservationCutoff(row);
+            turns.push(
+              cutoff
+                ? {
+                    ...row.turn,
+                    observationTruncation: cutoff.summary,
+                    requiredFeatures: row.stored.requiredFeatures ?? [],
+                  }
+                : row.turn
+            );
           }
           afterOrder = page.at(-1)!.admissionOrder;
           if (page.length < 500) break;
@@ -7456,7 +7459,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         },
         threads,
         turns,
-        truncatedTurnIds,
         workerAdmissions,
         workerCheckpointLaunches,
         productEntries,
@@ -8289,6 +8291,12 @@ export interface WorkspaceExportTableDump {
   readonly rows: readonly Record<string, unknown>[];
 }
 
+/** One Turn in an export. A Turn whose record of observations is incomplete says so. */
+export type WorkspaceExportTurn = TurnMetadata & {
+  readonly observationTruncation?: ObservationTruncation;
+  readonly requiredFeatures?: readonly string[];
+};
+
 /** Off-Main Workspace export snapshot collected inside one read transaction. */
 export interface WorkspaceExportSnapshotOutput {
   /** Existing export handle when a repeat public requestId already committed on this Workspace. */
@@ -8302,8 +8310,7 @@ export interface WorkspaceExportSnapshotOutput {
     readonly record: Record<string, unknown>;
   };
   readonly threads: readonly Thread[];
-  readonly turns: readonly TurnMetadata[];
-  readonly truncatedTurnIds: readonly string[];
+  readonly turns: readonly WorkspaceExportTurn[];
   readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
   readonly workerCheckpointLaunches: readonly WorkspaceExportWorkerCheckpointLaunch[];
   readonly productEntries: readonly WorkspaceExportProductEntry[];

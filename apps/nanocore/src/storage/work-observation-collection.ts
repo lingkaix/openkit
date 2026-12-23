@@ -60,6 +60,7 @@ export const ObservationCutoffSchema = z.strictObject({
   retainedSequence: z.int().nonnegative(),
   summary: ObservationTruncationSchema,
 });
+export type ObservationCutoff = z.infer<typeof ObservationCutoffSchema>;
 
 /** A position conflict is independent of whether collection has sealed. */
 export const OBSERVATION_POSITION_CONFLICT = {

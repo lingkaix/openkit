@@ -14,6 +14,10 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import type { TurnState } from '../storage/retained-work-metadata-v1.js';
+import {
+  type ObservationCutoff,
+  WORK_OBSERVATION_TRUNCATION_FEATURE,
+} from '../storage/work-observation-collection.js';
 import { claimAgent, releaseAgent, releaseEffects } from './agent-turns.js';
 import { endPendingGatesOfTurn, pendingGateEffects } from './gate-records.js';
 import {
@@ -177,13 +181,39 @@ export function updateTurnFacts(writer: HistoryWriter, turnId: string, facts: Tu
   if (contextInfluenceWasCleared(row.turn, { ...row.turn, ...facts })) {
     refuseHistoryConflict('influence-cleared');
   }
+  writeTurnFacts(writer, row, facts);
+}
+
+/** Says for good which observation of a live Turn was the first that its record had no room for. */
+export function closeTurnIntake(
+  writer: Pick<HistoryWriter, 'tx' | 'now'>,
+  row: TurnRow,
+  observationCutoff: ObservationCutoff
+): void {
+  if (row.record.observationCutoff !== undefined) refuseHistoryConflict('intake-closed');
+  const requiredFeatures = [
+    ...new Set([
+      ...(row.stored.requiredFeatures ?? []),
+      'openkit.work-observations.v1',
+      WORK_OBSERVATION_TRUNCATION_FEATURE,
+    ]),
+  ];
+  writeTurnFacts(writer, row, { observationCutoff, requiredFeatures });
+}
+
+function writeTurnFacts(
+  writer: Pick<HistoryWriter, 'tx' | 'now'>,
+  row: TurnRow,
+  facts: Readonly<Record<string, unknown>>
+): void {
+  const { id } = row.turn;
   runObjectFactWrite(writer.tx, {
     kind: 'fact',
     object: 'Turn',
     ownerModule: 'History',
-    subjectKey: { id: turnId },
+    subjectKey: { id },
     expectedVersion: row.revision,
-    originalKey: `turn-facts:${turnId}:${row.revision}`,
+    originalKey: `turn-facts:${id}:${row.revision}`,
     recordOriginalCommit: false,
     committedAt: writer.now,
     decide: () => ({ authorized: true, patch: { record: { ...row.record, ...facts } } }),
@@ -370,7 +400,7 @@ export function endTurn(
     });
   }
 
-  closeTurnObservations(writer.tx, turnId, writer.now);
+  closeTurnObservations(writer.tx, writer.owner, turnId, writer.now);
 
   const row = requireTurn(writer, turnId);
   const completedAt = ending.completedAt ?? writer.now;

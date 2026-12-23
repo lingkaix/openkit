@@ -110,7 +110,7 @@ export const REQUIRED_FEATURE_REGISTRY = {
     id: 'openkit.work-observations.truncation.v1',
     status: 'active',
     description:
-      'A Turn reap reports the retained observation prefix and its bounded omission summary.',
+      'A Turn states that its record of observations is incomplete, with one bounded omission summary.',
   },
   'openkit.work-observations.v1': {
     id: 'openkit.work-observations.v1',

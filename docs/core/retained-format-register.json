@@ -79,8 +79,8 @@
       "predecessorOwner": "D; X",
       "class": "retained evidence",
       "versionMarkerOrIdentity": "SQL schema_version 1; row v=1; openkit.work-observations.v1 Turn feature; J(scope)",
-      "readerBoundary": "C/storage/work-observations.ts checks the marker, header and closed event/observer core, and admits configured-model identity under the llm-gateway observer. Canonical observer labels are nanocore, llm-gateway, worker-shim and nanohost",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "readerBoundary": "C/runtime/turn-observation-records.ts reads the row; the Turn row holds observationCutoff (first omitted input, its digest, last kept sequence, public summary) exactly when its requiredFeatures name openkit.work-observations.truncation.v1, and a Turn with only one of them is recovery_required. One record is at most 65,536 bytes; base64 content of a larger part takes two rows. C/storage/work-observations.ts checks the marker, header and closed event/observer core, and admits configured-model identity under the llm-gateway observer. Canonical observer labels are nanocore, llm-gateway, worker-shim and nanohost",
+      "fixtureSources": "C/runtime/turn-observations.test.ts; C/workspace/export-service.test.ts",
       "gapOrLimit": "Historical core/gateway/sidecar observer aliases refuse. Capture profile is not a whole-record format version. The shared dispatch owner emits `config.model` before adapter conversion, independently of content capture. The Workspace Worker closeout transaction retains at most one version 1 `worker.collection-lost` observation per Turn with the missing operations. No release-pair qualification is claimed."
     },
     {
