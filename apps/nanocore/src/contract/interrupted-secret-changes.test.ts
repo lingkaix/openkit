@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { copyFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -55,7 +56,7 @@ afterAll(disposeCores);
 
 it('an interrupted replacement closes its secret and no other, until a person revokes it', async () => {
   // A-VLT-13, A-VLT-16
-  const { workspaceId, administrator } = team;
+  const { workspaceId, administrator, owner } = team;
   const call = (operation: string, input: object) =>
     core.call(operation, { workspaceId, ...input }, administrator.session);
   const grant = (referenceId: string) =>
@@ -66,6 +67,16 @@ it('an interrupted replacement closes its secret and no other, until a person re
   expect((await call('vault.secret-rotate', replace)).status).toBeGreaterThanOrEqual(400);
   expect((await versionsOf(dataRoot, disputed)).sort()).toEqual(['1.enc', '2.enc']);
   ok(await grant(other));
+  const thread = { workspaceId, name: 'Asks for a grant', visibility: 'workspace' };
+  const { id: threadId } = ok(await core.call('thread.create', thread, owner.session));
+  const terms = { ownerScope: 'workspace', lifetime: 'workspace', injectionPath: 'gateway-only' };
+  const ask = (referenceId: string) => {
+    const requestId = randomUUID();
+    const input = { workspaceId, threadId, requestId, terms: { ...terms, referenceId } };
+    return core.call('vault.grant-request', input, owner.session, requestId);
+  };
+  expect((await ask(disputed)).status).toBeGreaterThanOrEqual(400);
+  ok(await ask(other));
 
   ok(await call('vault.secret-revoke', { referenceId: disputed }));
   expect(await versionsOf(dataRoot, disputed)).toEqual([]);

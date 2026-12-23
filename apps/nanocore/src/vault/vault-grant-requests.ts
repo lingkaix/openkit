@@ -261,7 +261,11 @@ function validateCurrentReference(
   }
   if (personalLoginReference(reference, terms)) {
     const material = backend
-      .listReferences({ ownerScope: 'user', userId: reference.userId })
+      .listReferences({
+        ownerScope: 'user',
+        userId: reference.userId,
+        referenceId: reference.referenceId,
+      })
       .find((row) => row.referenceId === reference.referenceId);
     if (
       reference.status !== 'active' ||
@@ -298,7 +302,7 @@ function validateCurrentReference(
       409
     );
   const material = backend
-    .listReferences({ ownerScope: 'workspace', workspaceId })
+    .listReferences({ ownerScope: 'workspace', workspaceId, referenceId: reference.referenceId })
     .find((row) => row.referenceId === reference.referenceId);
   if (
     !material ||

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
@@ -557,36 +556,10 @@ export async function copyWorkspaceTree(
   return staged;
 }
 
-/** Tells whether a copy that was just made equals an earlier backup of the same Workspace. */
-function holdsTheSame(
-  { dataRoot, workspaceId, sourceGeneration, capturedRevision }: BackupIdentity,
-  backupId: string,
-  files: ReturnType<typeof measureTree>['files'],
-  { directories }: Pick<WalkedWorkspaceBackupSource, 'directories'>
-): boolean {
-  const { manifest } = verifyServerWorkspaceBackupSealSync({
-    bundleDir: workspaceBackupDir(dataRoot, workspaceId, backupId),
-    expectedWorkspaceId: workspaceId,
-    expectedBackupId: backupId,
-    expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-  });
-  return isDeepStrictEqual(
-    [
-      manifest.sourceGeneration,
-      manifest.capturedRevision,
-      manifest.inventory,
-      manifest.directories,
-    ],
-    [sourceGeneration, capturedRevision, files, directories]
-  );
-}
-
 export async function captureWorkspaceBackupAsync(
   input: BackupIdentity & {
     readonly knowledgeBaseIds?: readonly string[] | undefined;
     readonly omittedVolumes?: readonly string[] | undefined;
-    /** A backup that makes this one needless when it holds the same. */
-    readonly unlessLike?: string | undefined;
   }
 ): Promise<FileWorkerWorkspaceBackupVerifyResult> {
   const { dataRoot, workspaceId, sourceGeneration, purpose, request } = input;
@@ -607,11 +580,6 @@ export async function captureWorkspaceBackupAsync(
     input,
     async (stageDir) => {
       const staged = await copyWorkspaceTree(walked, stageDir);
-      if (input.unlessLike && holdsTheSame(input, input.unlessLike, staged.files, walked))
-        throw new WorkerTaskError(
-          'unchanged',
-          `The Workspace is as the backup ${input.unlessLike} holds it.`
-        );
       return {
         knowledgeBaseIds: input.knowledgeBaseIds,
         inventory: [...staged.files],

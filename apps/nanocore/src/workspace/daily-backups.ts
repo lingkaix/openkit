@@ -53,8 +53,9 @@ const requestOfDay = (workspaceId: string, day: string): ServerWorkspaceBackupRe
 
 /**
  * Makes one backup of each Active Workspace on every UTC day, without a request, and keeps the
- * newest seven of them. Backups that a person asked for, and copies that belong to a restore or a
- * deletion, count for the day but are never removed here.
+ * newest seven of them. A day without a change gets its copy too, so an earlier copy that was
+ * damaged on the disk never stands in for a sound one. Backups that a person asked for, and copies
+ * that belong to a restore or a deletion, are never counted and never removed here.
  *
  * The backups themselves say what is done, so a new start needs no record of its own.
  */
@@ -74,27 +75,21 @@ export function createDailyWorkspaceBackups({
 
   const scope = (workspaceId: string) => ({ dataRoot, workspaceId });
 
-  /** Makes the backup of the day when the Workspace changed, and tells whether a copy was made. */
+  /** Makes the backup of the day when there is none, and tells whether a copy was made. */
   async function backUp(workspaceId: string, day: string): Promise<boolean> {
     const { backups } = await fileWorkerListWorkspaceBackups(scope(workspaceId), shutdown);
-    const newest = backups.find(({ purpose }) => purpose === 'backup');
+    const newest = backups.find(isDaily);
     if (newest && newest.createdAt.slice(0, 10) >= day) return false;
-    try {
-      await captureWorkspaceBackupOffMain(dataRoot, {
-        caller: CORE_CALLER,
-        workspaceId,
-        backupId: allocateEntityId('wsbak'),
-        purpose: 'backup',
-        requestBinding: requestOfDay(workspaceId, day),
-        unlessLike: newest?.backupId,
-        fileAdmission,
-        signal: shutdown,
-      });
-      return true;
-    } catch (error) {
-      if (codeOf(error) === 'workspace_backup_unchanged') return false;
-      throw error;
-    }
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      workspaceId,
+      backupId: allocateEntityId('wsbak'),
+      purpose: 'backup',
+      requestBinding: requestOfDay(workspaceId, day),
+      fileAdmission,
+      signal: shutdown,
+    });
+    return true;
   }
 
   /** Records the newest daily backup, and removes the daily backups that are too many. */

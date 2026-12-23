@@ -293,7 +293,6 @@ export type FileWorkerRequest =
       readonly omittedVolumes?: readonly string[] | undefined;
       readonly createdAt: string;
       readonly maxAllowedBytes?: number | undefined;
-      readonly unlessLike?: string | undefined;
     }
   | {
       readonly id: number;
@@ -699,7 +698,6 @@ export type FileWorkerErrorCode =
   | 'idempotency_key_conflict'
   | 'recovery_required'
   | 'storage_capacity_unavailable'
-  | 'unchanged'
   | 'io_error';
 
 export type FileWorkerReply =

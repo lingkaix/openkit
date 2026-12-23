@@ -153,7 +153,7 @@ describe('a Workspace that nobody backs up', () => {
     expect(names).not.toContain('Of the second day');
   });
 
-  it('keeps the backups of the last seven days with a change, and every backup that a person made', async () => {
+  it('gets one on each day, also without a change; Core keeps the newest seven and every backup that a person made', async () => {
     const { workspaceId } = team;
     let day = await startDay(await copyRoot(team.dataRoot), 0);
     const made = [await backupOfDay(day)];
@@ -166,16 +166,15 @@ describe('a Workspace that nobody backs up', () => {
       )
     );
     for (let later = 1; later <= 8; later += 1) {
-      await write(day, `Before day ${later}`);
+      if (later <= 4) await write(day, `Before day ${later}`);
       await day.core.stop();
+      if (later === 7) {
+        // The backup of an unchanged day gets lost on the disk. The next day still has its own.
+        const shelf = join(day.core.dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+        await truncate(join(shelf, made.at(-1)!, 'db', 'workspace.sqlite'), 4096);
+      }
       day = await startDay(day.core.dataRoot, later);
       made.push(await backupOfDay(day));
-    }
-    // Two days without a change need no copy of their own, and take no older one away.
-    for (const later of [9, 10]) {
-      await day.core.stop();
-      day = await startDay(day.core.dataRoot, later);
-      await expect.poll(() => threadNames(day)).toHaveLength(8);
     }
     expect((await ownActs(day, 'workspace.backup-capture', workspaceId)).map(backupOf)).toEqual(
       [...made].reverse()
@@ -186,6 +185,8 @@ describe('a Workspace that nobody backs up', () => {
       .poll(async () => (await ownActs(day, 'workspace.backup-remove', workspaceId)).map(backupOf))
       .toEqual([...removed].reverse());
     for (const backupId of removed) expect((await verify(day, backupId)).status).toBe(404);
+    const [damaged] = made.splice(6, 1);
+    expect((await verify(day, damaged!)).status).toBeGreaterThanOrEqual(400);
     for (const backupId of [ofPerson, ...made.slice(2)])
       expect(ok(await verify(day, backupId)).disposition).toBe('verified');
   });

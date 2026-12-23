@@ -871,7 +871,6 @@ export function fileWorkerCaptureWorkspaceBackup(
     readonly omittedVolumes?: readonly string[] | undefined;
     readonly createdAt: string;
     readonly maxAllowedBytes?: number | undefined;
-    readonly unlessLike?: string | undefined;
   },
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceBackupVerifyResult> {
