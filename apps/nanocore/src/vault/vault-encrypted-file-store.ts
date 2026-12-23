@@ -197,8 +197,6 @@ export interface OpenEncryptedFileVaultEntryInput {
   readonly version: number;
   /** Raw 32-byte master key used to unwrap the per-entry data key. */
   readonly masterKey: Uint8Array;
-  /** Exact canonical or interrupted-write source filename within the reference directory. */
-  readonly sourceFileName?: string;
 }
 
 /**

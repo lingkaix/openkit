@@ -496,7 +496,7 @@ describe('encrypted-file vault backend', () => {
     ]);
   });
 
-  it('fails closed when an entry exists without strict state', () => {
+  it('neither lists nor resolves an entry without strict state', () => {
     const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
     const backend = createEncryptedFileVaultBackend({ masterKey: Buffer.alloc(32, 9), storeDir });
 
@@ -507,7 +507,7 @@ describe('encrypted-file vault backend', () => {
     });
     rmSync(join(storeDir, 'entries', 'vault_00000000-0000-731b-8bf2-16a1252c2b27', 'state.json'));
 
-    expect(() => backend.listReferences()).toThrow('backend-unavailable');
+    expect(backend.listReferences()).toEqual([]);
     expect(() =>
       backend.resolve({ referenceId: 'vault_00000000-0000-731b-8bf2-16a1252c2b27' })
     ).toThrow('backend-unavailable');
@@ -530,7 +530,7 @@ describe('encrypted-file vault backend', () => {
     ).toThrow('backend-unavailable');
   });
 
-  it('fails closed when an extra material version is absent from state', () => {
+  it('never resolves a material version that the state does not name', () => {
     const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
     const masterKey = Buffer.alloc(32, 9);
     const backend = createEncryptedFileVaultBackend({ masterKey, storeDir });
@@ -551,10 +551,10 @@ describe('encrypted-file vault backend', () => {
       versionExpirations: {},
     } as never);
 
-    expect(() => backend.listReferences()).toThrow('backend-unavailable');
-    expect(() =>
-      backend.resolve({ referenceId: 'vault_00000000-0000-79c2-881d-93cd6e20cf74', version: 2 })
-    ).toThrow('backend-unavailable');
+    const referenceId = 'vault_00000000-0000-79c2-881d-93cd6e20cf74';
+    expect(backend.listReferences()).toMatchObject([{ referenceId, currentVersion: 1 }]);
+    expect(Buffer.from(backend.resolve({ referenceId })).toString()).toBe('current_secret');
+    expect(() => backend.resolve({ referenceId, version: 2 })).toThrow(VaultBackendError);
   });
 
   it('fails closed when current entry metadata contradicts state', () => {
@@ -754,7 +754,7 @@ describe('encrypted-file vault backend', () => {
     expect(backend.listReferences()).toEqual([revoked]);
   });
 
-  it('fails closed on attributable revoked residue and explicit revoke destroys every version', () => {
+  it('never resolves what a revocation left, and the next one destroys every version', () => {
     const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
     const masterKey = Buffer.alloc(32, 9);
     const backend = createEncryptedFileVaultBackend({
@@ -794,10 +794,10 @@ describe('encrypted-file vault backend', () => {
     state.updatedAt = '2026-07-05T01:01:30.000Z';
     writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 
-    expect.soft(() => backend.listReferences()).toThrow('backend-unavailable');
+    expect.soft(backend.listReferences()).toMatchObject([{ revoked: true }]);
     expect
       .soft(() => backend.resolve({ referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c' }))
-      .toThrow('backend-unavailable');
+      .toThrow('reference-revoked');
 
     const revoked = backend.revoke({ referenceId: 'vault_00000000-0000-7e80-b5eb-5e28a5ed589c' });
 
@@ -855,7 +855,7 @@ describe('encrypted-file vault backend', () => {
   });
 
   it.each(WRITER_TEMP_SUFFIXES)(
-    'fails ordinary operations closed but explicit revoke cleans an exact complete entry temp (%s)',
+    'keeps the stored version in use beside an interrupted one, and a revocation destroys both (%s)',
     (_kind, suffix) => {
       const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
       const masterKey = Buffer.alloc(32, 9);
@@ -889,18 +889,22 @@ describe('encrypted-file vault backend', () => {
       rmSync(secondEntryPath);
       writeFileSync(entryTempPath, completeEntry, { mode: 0o600 });
 
-      expect.soft(() => backend.listReferences()).toThrow('backend-unavailable');
+      expect.soft(backend.listReferences()).toMatchObject([{ currentVersion: 1 }]);
       expect
-        .soft(() => backend.resolve({ referenceId: 'vault_00000000-0000-7703-a0ed-bba6a2bbc169' }))
-        .toThrow('backend-unavailable');
+        .soft(
+          Buffer.from(
+            backend.resolve({ referenceId: 'vault_00000000-0000-7703-a0ed-bba6a2bbc169' })
+          ).toString()
+        )
+        .toBe('first_secret');
 
       const revoked = backend.revoke({ referenceId: 'vault_00000000-0000-7703-a0ed-bba6a2bbc169' });
 
       expect(revoked).toMatchObject({
-        currentVersion: 2,
+        currentVersion: 1,
         referenceId: 'vault_00000000-0000-7703-a0ed-bba6a2bbc169',
         revoked: true,
-        versionCount: 2,
+        versionCount: 1,
       });
       expect(existsSync(firstEntryPath)).toBe(false);
       expect(existsSync(entryTempPath)).toBe(false);
@@ -910,7 +914,7 @@ describe('encrypted-file vault backend', () => {
   );
 
   it.each(WRITER_TEMP_SUFFIXES)(
-    'fails ordinary operations closed but explicit revoke cleans an exact complete state temp (%s)',
+    'keeps the stored state in use beside an interrupted one, and a revocation destroys both (%s)',
     (_kind, suffix) => {
       const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
       const backend = createEncryptedFileVaultBackend({
@@ -930,10 +934,14 @@ describe('encrypted-file vault backend', () => {
       });
       writeFileSync(stateTempPath, readFileSync(statePath), { mode: 0o600 });
 
-      expect.soft(() => backend.listReferences()).toThrow('backend-unavailable');
+      expect.soft(backend.listReferences()).toMatchObject([{ currentVersion: 1 }]);
       expect
-        .soft(() => backend.resolve({ referenceId: 'vault_00000000-0000-75ef-936c-e9644868d706' }))
-        .toThrow('backend-unavailable');
+        .soft(
+          Buffer.from(
+            backend.resolve({ referenceId: 'vault_00000000-0000-75ef-936c-e9644868d706' })
+          ).toString()
+        )
+        .toBe('state_temp_secret');
 
       const revoked = backend.revoke({ referenceId: 'vault_00000000-0000-75ef-936c-e9644868d706' });
 
@@ -947,47 +955,9 @@ describe('encrypted-file vault backend', () => {
     }
   );
 
-  it('revokes complete state residue after reopening with the same process PID', () => {
-    const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
-    const referenceId = testEntityId('vault', 'same_pid_restart_state_residue');
-    const referenceDir = join(storeDir, 'entries', referenceId);
-    const statePath = join(referenceDir, 'state.json');
-    const stateTempPath = join(referenceDir, `.state.json.${process.pid}.tmp`);
-    try {
-      const backend = createEncryptedFileVaultBackend({
-        masterKey: Buffer.alloc(32, 9),
-        storeDir,
-      });
-      backend.store({
-        material: 'synthetic_restart_material',
-        metadata: { ownerScope: 'server' },
-        referenceId,
-      });
-      // Preserve a complete interrupted state write, then recreate the public backend owner.
-      writeFileSync(stateTempPath, readFileSync(statePath), { mode: 0o600 });
-      const reopened = createEncryptedFileVaultBackend({
-        masterKey: Buffer.alloc(32, 9),
-        storeDir,
-      });
-      expect(() => reopened.resolve({ referenceId })).toThrow('backend-unavailable');
-      expect(() => reopened.listReferences()).toThrow('backend-unavailable');
-
-      const revoked = reopened.revoke({ referenceId });
-
-      expect(revoked).toMatchObject({ referenceId, currentVersion: 1, revoked: true });
-      expect(existsSync(join(referenceDir, '1.enc'))).toBe(false);
-      expect(existsSync(stateTempPath)).toBe(false);
-      expect(readdirSync(referenceDir)).toEqual(['state.json']);
-      expect(() => reopened.resolve({ referenceId })).toThrow('reference-revoked');
-      expect(reopened.listReferences()).toEqual([revoked]);
-    } finally {
-      rmSync(storeDir, { recursive: true, force: true });
-    }
-  });
-
-  describe.each(WRITER_TEMP_SUFFIXES)('entry attribution with %s names', (_kind, suffix) => {
+  describe.each(WRITER_TEMP_SUFFIXES)('an interrupted write with a %s name', (_kind, suffix) => {
     it.each(['malformed', 'unverifiable'] as const)(
-      'leaves state and every file untouched for an exact %s entry temp',
+      'destroys an exact %s entry temp with the reference',
       (corruption) => {
         const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
         const backend = createEncryptedFileVaultBackend({
@@ -1000,7 +970,7 @@ describe('encrypted-file vault backend', () => {
         const entryTempPath = join(referenceDir, `.2.enc.${suffix}.tmp`);
 
         backend.store({
-          material: 'must_remain_until_attribution_succeeds',
+          material: 'stored_material',
           metadata: { ownerScope: 'server' },
           referenceId,
         });
@@ -1017,19 +987,9 @@ describe('encrypted-file vault backend', () => {
           writeFileSync(entryTempPath, `${JSON.stringify(entry, null, 2)}\n`, { mode: 0o600 });
         }
 
-        const fileNamesBefore = readdirSync(referenceDir).sort();
-        const filesBefore = fileNamesBefore.map(
-          (fileName) => [fileName, readFileSync(join(referenceDir, fileName))] as const
-        );
-
-        expect.soft(() => backend.listReferences()).toThrow('backend-unavailable');
-        expect.soft(() => backend.resolve({ referenceId })).toThrow('backend-unavailable');
-        expect.soft(() => backend.revoke({ referenceId })).toThrow('backend-unavailable');
-
-        expect(readdirSync(referenceDir).sort()).toEqual(fileNamesBefore);
-        for (const [fileName, content] of filesBefore) {
-          expect(readFileSync(join(referenceDir, fileName))).toEqual(content);
-        }
+        expect(backend.listReferences()).toMatchObject([{ referenceId, currentVersion: 1 }]);
+        expect(backend.revoke({ referenceId })).toMatchObject({ revoked: true });
+        expect(readdirSync(referenceDir)).toEqual(['state.json']);
       }
     );
   });

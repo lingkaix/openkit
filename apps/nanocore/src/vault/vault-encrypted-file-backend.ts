@@ -1,6 +1,6 @@
-import { lstatSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, renameSync, rmdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removeTree } from '../storage/stored-trees.js';
 import {
@@ -92,22 +92,12 @@ interface ReferenceSnapshot {
   readonly entries: ReadonlyMap<number, EncryptedFileVaultEntry>;
 }
 
-/** One exact canonical or interrupted-write encrypted material artifact. */
-interface RevocationEntryArtifact {
-  /** Exact source filename within the reference directory. */
-  readonly fileName: string;
-  /** Canonical source path. */
-  readonly path: string;
-  /** Path-bound material version. */
-  readonly version: number;
-}
-
-/** Files admitted only for explicit revocation preflight and cleanup. */
+/** Files that a revocation destroys. */
 interface RevocationArtifactInventory {
-  /** Canonical and exact interrupted-write material files. */
-  readonly entries: readonly RevocationEntryArtifact[];
-  /** Exact interrupted-write state files. */
-  readonly stateTemps: readonly string[];
+  /** Complete versions, which have to prove that they belong to the reference. */
+  readonly versions: readonly number[];
+  /** What interrupted writes left. It was never stored, and half of it proves nothing. */
+  readonly temporaries: readonly string[];
 }
 
 /**
@@ -191,6 +181,32 @@ export function removeSecretsOfWorkspaces(storeDir: string, workspaceIds: readon
     );
 }
 
+const isTemporary = (name: string) =>
+  ENTRY_TEMP_FILE_PATTERN.test(name) || STATE_TEMP_FILE_PATTERN.test(name);
+
+/**
+ * Removes the material that no state names: the rest of a write or of a revocation that Core could
+ * not finish. A complete version without any state stays, because the state can be what is lost.
+ */
+function removeInterruptedWrites(storeDir: string): void {
+  const entriesDir = join(storeDir, 'entries');
+  if (!pathExistsWithoutFollowing(entriesDir)) return;
+  for (const referenceId of readdirSync(entriesDir)) {
+    try {
+      const dir = assertReferenceDirectory(storeDir, referenceId);
+      const state = readReferenceState(storeDir, referenceId);
+      const stored = state?.revoked ? 0 : (state?.currentVersion ?? Number.POSITIVE_INFINITY);
+      for (const name of readdirSync(dir)) {
+        const version = parseCanonicalPositiveInteger(ENTRY_FILE_PATTERN.exec(name)?.[1] ?? '');
+        if (isTemporary(name) || (version ?? 0) > stored) rmSync(join(dir, name));
+      }
+      if (readdirSync(dir).length === 0) rmdirSync(dir);
+    } catch {
+      // Whoever uses this reference learns what is wrong with it.
+    }
+  }
+}
+
 /** Reads whose secret a reference holds, or null when it holds something that does not tell it. */
 function ownerOfReference(
   storeDir: string,
@@ -249,6 +265,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
         masterKey: this.masterKey,
         storeDir: input.storeDir,
       });
+      removeInterruptedWrites(this.storeDir);
     }
   }
 
@@ -451,19 +468,19 @@ class EncryptedFileVaultBackend implements VaultBackend {
       if (
         error instanceof UnsupportedReferenceStateFormatError ||
         !(error instanceof VaultBackendError) ||
-        artifacts.entries.length === 0
+        artifacts.versions.length === 0
       ) {
         throw error;
       }
     }
 
-    if (!state && artifacts.entries.length === 0) {
+    if (!state && artifacts.versions.length === 0) {
       throw new VaultBackendError('reference-not-found', 'Vault reference material was not found.');
     }
-    if (state && !state.revoked && artifacts.entries.length === 0) {
+    if (state && !state.revoked && artifacts.versions.length === 0) {
       throw unavailable('Encrypted-file vault material is missing.');
     }
-    if (state?.revoked && artifacts.entries.length === 0 && artifacts.stateTemps.length === 0) {
+    if (state?.revoked && artifacts.versions.length === 0 && artifacts.temporaries.length === 0) {
       return this.inventory(input.referenceId, { entries: new Map(), state });
     }
 
@@ -473,8 +490,8 @@ class EncryptedFileVaultBackend implements VaultBackend {
       ...(state?.versionExpirations ?? {}),
     };
 
-    for (const artifact of artifacts.entries) {
-      const entry = this.authenticateEntry(input.referenceId, artifact.version, artifact.fileName);
+    for (const version of artifacts.versions) {
+      const entry = this.authenticateEntry(input.referenceId, version);
       metadata ??= metadataFields(entry.metadata);
       if (!sameMetadata(metadata, entry.metadata)) {
         throw unavailable('Encrypted-file vault material attribution is inconsistent.');
@@ -485,7 +502,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
         throw unavailable('Encrypted-file vault material attribution is inconsistent.');
       }
       mergeExpirations(knownExpirations, entry.associatedData.versionExpirations);
-      currentVersion = Math.max(currentVersion, artifact.version);
+      currentVersion = Math.max(currentVersion, version);
     }
     if (!metadata) {
       throw unavailable('Encrypted-file vault material attribution is unavailable.');
@@ -496,7 +513,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       currentVersion,
       knownExpirations,
       updatedAt,
-      artifacts.entries.length
+      artifacts.versions.length
     );
     const tombstone: EncryptedFileReferenceState = writeRetainedV1({
       currentVersion,
@@ -508,14 +525,10 @@ class EncryptedFileVaultBackend implements VaultBackend {
       versionExpirations,
     });
     this.writeReferenceState(input.referenceId, tombstone);
-    for (const artifact of artifacts.entries) {
-      this.destroyArtifact(artifact.path);
-    }
-    for (const stateTempPath of artifacts.stateTemps) {
-      this.destroyArtifact(stateTempPath);
-    }
+    for (const version of artifacts.versions) this.destroyVersion(input.referenceId, version);
+    for (const path of artifacts.temporaries) this.destroyArtifact(path);
     const residue = this.revocationArtifacts(input.referenceId);
-    if (residue.entries.length !== 0 || residue.stateTemps.length !== 0) {
+    if (residue.versions.length !== 0 || residue.temporaries.length !== 0) {
       throw unavailable('Encrypted-file vault material destruction could not be verified.');
     }
     return this.inventory(input.referenceId, { entries: new Map(), state: tombstone });
@@ -551,7 +564,10 @@ class EncryptedFileVaultBackend implements VaultBackend {
     );
   }
 
-  /** Reads the asked references. A deletion can take one away between its listing and its reading. */
+  /**
+   * Reads the asked references. One without a state is not stored yet, or a deletion took it away
+   * after it was listed.
+   */
   private inventoryOf(
     input: VaultListReferencesInput,
     read: (referenceId: string) => VaultReferenceInventoryEntry
@@ -560,7 +576,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       try {
         return [read(referenceId)];
       } catch (error) {
-        if (!pathExistsWithoutFollowing(referenceDir(this.storeDir, referenceId))) return [];
+        if (!pathExistsWithoutFollowing(statePath(this.storeDir, referenceId))) return [];
         throw error;
       }
     };
@@ -594,18 +610,19 @@ class EncryptedFileVaultBackend implements VaultBackend {
   }
 
   /**
-   * Loads and authenticates one strict ordinary-operation snapshot.
+   * Loads and authenticates one strict ordinary-operation snapshot. The state tells which material
+   * is stored. What an interrupted write left beside it is not, and closes nothing.
    *
    * @param referenceId Stable reference id.
    * @returns Validated state and authenticated present entries.
    * @throws VaultBackendError when state and material disagree.
    */
   private requireSnapshot(referenceId: string): ReferenceSnapshot {
-    const versions = this.referenceVersions(referenceId);
+    const present = this.referenceVersions(referenceId);
     const state = readReferenceState(this.storeDir, referenceId);
     if (!state) {
       if (
-        versions.length === 0 &&
+        present.length === 0 &&
         !pathExistsWithoutFollowing(referenceDir(this.storeDir, referenceId))
       ) {
         throw new VaultBackendError(
@@ -615,17 +632,10 @@ class EncryptedFileVaultBackend implements VaultBackend {
       }
       throw unavailable('Encrypted-file vault reference state is missing.');
     }
-    if (state.revoked) {
-      if (versions.length !== 0) {
-        throw unavailable('Encrypted-file vault revoked reference retains material.');
-      }
-      return { entries: new Map(), state };
-    }
+    if (state.revoked) return { entries: new Map(), state };
+    const versions = present.filter((version) => version <= state.currentVersion);
     if (state.versionCount !== state.currentVersion || !versions.includes(state.currentVersion)) {
       throw unavailable('Encrypted-file vault current material is missing.');
-    }
-    if (versions.some((version) => version > state.currentVersion)) {
-      throw unavailable('Encrypted-file vault contains material absent from state.');
     }
 
     const versionSet = new Set(versions);
@@ -670,28 +680,16 @@ class EncryptedFileVaultBackend implements VaultBackend {
    *
    * @param referenceId Stable reference id.
    * @param version Material version.
-   * @param sourceFileName Optional exact canonical or interrupted-write source filename.
    * @returns Validated encrypted entry envelope.
    * @throws VaultBackendError when parsing or authentication fails.
    */
-  private authenticateEntry(
-    referenceId: string,
-    version: number,
-    sourceFileName?: string
-  ): EncryptedFileVaultEntry {
-    const source = sourceFileName ? { sourceFileName } : {};
-    const entry = readEncryptedFileVaultEntry({
-      referenceId,
-      storeDir: this.storeDir,
-      version,
-      ...source,
-    });
+  private authenticateEntry(referenceId: string, version: number): EncryptedFileVaultEntry {
+    const entry = readEncryptedFileVaultEntry({ referenceId, storeDir: this.storeDir, version });
     const material = openEncryptedFileVaultEntry({
       masterKey: this.masterKey,
       referenceId,
       storeDir: this.storeDir,
       version,
-      ...source,
     });
     material.fill(0);
     return entry;
@@ -723,6 +721,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
           assertEncryptedFileVaultRegularFile(join(dir, entry.name));
           continue;
         }
+        if (entry.isFile() && isTemporary(entry.name)) continue;
         const match = entry.isFile() ? ENTRY_FILE_PATTERN.exec(entry.name) : null;
         if (!match) {
           throw unavailable('Encrypted-file vault reference contains an unknown artifact.');
@@ -775,86 +774,21 @@ class EncryptedFileVaultBackend implements VaultBackend {
   }
 
   /**
-   * Enumerates only exact canonical and interrupted-write files admitted for explicit revoke.
+   * Lists what a revocation destroys.
    *
    * @param referenceId Stable reference id.
    * @returns Fully validated cleanup inventory.
    * @throws VaultBackendError when any node, filename, or mode is outside the cleanup grammar.
    */
   private revocationArtifacts(referenceId: string): RevocationArtifactInventory {
-    const entriesDir = join(this.storeDir, 'entries');
+    const versions = this.referenceVersions(referenceId);
     const dir = referenceDir(this.storeDir, referenceId);
-    assertEncryptedFileVaultDirectory(this.storeDir);
-    if (!pathExistsWithoutFollowing(entriesDir)) {
-      return { entries: [], stateTemps: [] };
-    }
-    assertEncryptedFileVaultDirectory(entriesDir);
-    if (!pathExistsWithoutFollowing(dir)) {
-      return { entries: [], stateTemps: [] };
-    }
-
-    try {
-      assertReferenceDirectory(this.storeDir, referenceId);
-      const entries: RevocationEntryArtifact[] = [];
-      const stateTemps: string[] = [];
-
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const path = join(dir, entry.name);
-        if (!entry.isFile()) {
-          throw unavailable('Encrypted-file vault reference contains an unknown artifact.');
-        }
-        assertEncryptedFileVaultRegularFile(path);
-
-        if (entry.name === 'state.json') {
-          continue;
-        }
-
-        const canonicalMatch = ENTRY_FILE_PATTERN.exec(entry.name);
-        if (canonicalMatch) {
-          const versionText = canonicalMatch[1];
-          const version = versionText ? parseCanonicalPositiveInteger(versionText) : undefined;
-          if (version === undefined) {
-            throw unavailable('Encrypted-file vault reference contains an unknown artifact.');
-          }
-          entries.push({ fileName: entry.name, path, version });
-          continue;
-        }
-
-        const entryTempMatch = ENTRY_TEMP_FILE_PATTERN.exec(entry.name);
-        if (entryTempMatch) {
-          const versionText = entryTempMatch[1];
-          const pidText = entryTempMatch[2];
-          const version = versionText ? parseCanonicalPositiveInteger(versionText) : undefined;
-          const pid = pidText ? parseCanonicalPositiveInteger(pidText) : undefined;
-          if (version === undefined || pid === undefined) {
-            throw unavailable('Encrypted-file vault reference contains an unknown artifact.');
-          }
-          entries.push({ fileName: entry.name, path, version });
-          continue;
-        }
-
-        const stateTempMatch = STATE_TEMP_FILE_PATTERN.exec(entry.name);
-        const stateTempPid = stateTempMatch?.[1];
-        if (stateTempPid && parseCanonicalPositiveInteger(stateTempPid) !== undefined) {
-          stateTemps.push(path);
-          continue;
-        }
-
-        throw unavailable('Encrypted-file vault reference contains an unknown artifact.');
-      }
-
-      entries.sort(
-        (left, right) =>
-          left.version - right.version || compareCodeUnits(left.fileName, right.fileName)
-      );
-      stateTemps.sort();
-      return { entries, stateTemps };
-    } catch (error) {
-      if (error instanceof VaultBackendError) {
-        throw error;
-      }
-      throw unavailable('Encrypted-file vault reference could not be inspected.', { cause: error });
-    }
+    if (!pathExistsWithoutFollowing(dir)) return { versions, temporaries: [] };
+    const temporaries = readdirSync(dir)
+      .filter(isTemporary)
+      .map((name) => join(dir, name));
+    temporaries.forEach(assertEncryptedFileVaultRegularFile);
+    return { versions, temporaries };
   }
 
   /**
