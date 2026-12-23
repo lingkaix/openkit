@@ -487,6 +487,7 @@ export function createWorkerEnvironmentPreparation(
       requestId: binding.objectId,
       imageDigest,
       authorize,
+      signal: shutdown,
     });
   }
 
@@ -827,6 +828,7 @@ export function createWorkerEnvironmentPreparation(
           requestId: request.requestId,
           imageDigest,
           authorize,
+          signal: shutdown,
         });
       }
       await requireLiveBaseline(context, authored);

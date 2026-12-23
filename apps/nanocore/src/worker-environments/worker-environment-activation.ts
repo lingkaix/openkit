@@ -187,6 +187,7 @@ export function createWorkerEnvironmentActivation(
         },
         imageDigest: currentCandidate.resolved.image.digest,
         requestId: request.requestId,
+        signal: context.signal,
       });
       if (
         !inspection.environmentDefaults ||

@@ -86,6 +86,24 @@ it('tells a failed transfer of an optional file from a file that does not exist'
   });
 });
 
+it.each(['events.jsonl', 'items.jsonl'] as const)(
+  'keeps the other file when %s cannot be read',
+  async (name) => {
+    const events = await arrived('events.jsonl', completed(1));
+    const items = await arrived('items.jsonl', answer(1, 'It is done.'));
+    rmSync((name === 'events.jsonl' ? events : items).stagingPath!);
+    const read = await readTransferredTranscript({ events, items }, [], subject([completed(1)], 1));
+    const states = read.files.map(({ file }) => [file.name, file.state, file.reason]);
+    expect(states).toEqual(
+      [events, items].map((file) =>
+        file.name === name ? [name, 'failed', 'not_read'] : [file.name, 'delivered', null]
+      )
+    );
+    expect(read.messages).toHaveLength(name === 'events.jsonl' ? 1 : 0);
+    expect(read.problem).toMatchObject({ code: 'worker_transcript_transfer_failed' });
+  }
+);
+
 it('keeps a credential out of the answer, and does not take bytes that are no text for text', async () => {
   const events = await arrived('events.jsonl', completed(1));
   const items = await arrived('items.jsonl', answer(1, 'The key is open-sesame.'));

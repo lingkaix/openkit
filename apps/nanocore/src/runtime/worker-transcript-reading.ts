@@ -46,14 +46,19 @@ export interface TranscriptFileFacts {
   readonly isText: boolean;
 }
 
+/** A file that arrived and could not be read to its end, with the code of the system. */
+interface UnreadFile {
+  readonly readFailure: string;
+}
+
 interface Problem {
   readonly code: string;
   readonly message: string;
 }
 
 export interface ReadTranscriptResult {
-  readonly events: TranscriptFileFacts | null;
-  readonly items: TranscriptFileFacts | null;
+  readonly events: TranscriptFileFacts | UnreadFile | null;
+  readonly items: TranscriptFileFacts | UnreadFile | null;
   /** The answers that the Worker wrote, up to the first line that is not valid. */
   readonly messages: readonly Item[];
   readonly problem: Problem | null;
@@ -70,44 +75,64 @@ export async function readWorkerTranscript({
 }: ReadTranscriptInput): Promise<ReadTranscriptResult> {
   const messages: Item[] = [];
   const itemsFile = await readLines(itemsPath, secrets, itemReader(subject, messages));
-  if (itemsFile && !itemsFile.facts.isText) messages.length = 0;
+  // Core takes no answer from a file that it does not have whole.
+  if (itemsFile && !isWholeText(itemsFile)) messages.length = 0;
   const events = eventReader(subject);
   const eventsFile = await readLines(eventsPath, secrets, events.read);
   return {
-    events: eventsFile?.facts ?? null,
-    items: itemsFile?.facts ?? null,
+    events: factsOf(eventsFile),
+    items: factsOf(itemsFile),
     messages,
     problem:
       notText('events.jsonl', eventsFile) ??
       notText('items.jsonl', itemsFile) ??
-      eventsFile?.problem ??
-      events.missing(eventsFile?.lineCount ?? null) ??
-      itemsFile?.problem ??
-      null,
+      problemOf(eventsFile) ??
+      events.missing(eventsFile && 'facts' in eventsFile ? eventsFile.lineCount : null) ??
+      problemOf(itemsFile),
   };
 }
 
-const notText = (
-  name: string,
-  file: { readonly facts: TranscriptFileFacts } | null
-): Problem | null =>
-  file && !file.facts.isText
+interface ReadFile {
+  readonly facts: TranscriptFileFacts;
+  readonly lineCount: number;
+  readonly problem: Problem | null;
+}
+type FileReading = ReadFile | UnreadFile | null;
+
+const factsOf = (file: FileReading) => (file && 'facts' in file ? file.facts : file);
+const problemOf = (file: FileReading) => (file && 'facts' in file ? file.problem : null);
+const isWholeText = (file: FileReading) => !!file && 'facts' in file && file.facts.isText;
+
+const notText = (name: string, file: FileReading): Problem | null =>
+  file && 'facts' in file && !file.facts.isText
     ? {
         code: 'worker_transcript_invalid',
         message: `The Worker transcript ${name} is not UTF-8 text.`,
       }
     : null;
 
+/** Reads one file. What happens to it says nothing about the other file. */
 async function readLines(
   path: string | null,
   secrets: readonly string[],
   read: LineReader
-): Promise<{
-  readonly facts: TranscriptFileFacts;
-  readonly lineCount: number;
-  readonly problem: Problem | null;
-} | null> {
+): Promise<FileReading> {
   if (path === null) return null;
+  try {
+    return await readWholeFile(path, secrets, read);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    // Only the system can fail here. Any other error is a defect.
+    if (typeof code !== 'string') throw error;
+    return { readFailure: code };
+  }
+}
+
+async function readWholeFile(
+  path: string,
+  secrets: readonly string[],
+  read: LineReader
+): Promise<ReadFile> {
   const hash = createHash('sha256');
   const checkSecrets = createSecretCheck(secrets);
   // Bytes that are no text are never replaced by others.

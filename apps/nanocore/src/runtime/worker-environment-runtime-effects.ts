@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
   PresentReleaseIdentity,
-  ReleaseBuildIdentity,
   WorkerEnvironmentCandidateRef,
 } from '@openkit/app-api-schemas';
 import {
@@ -21,7 +20,7 @@ import {
   workerEnvironmentEffectRequestId as effectRequestId,
   NanoHostEffectNotEnqueuedError,
 } from './nanohost-effect-identity.js';
-import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
+import type { HostImageObjectRequest, NanoHostObjectExchange } from './nanohost-object-exchange.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
 
@@ -126,12 +125,14 @@ export interface WorkerEnvironmentRuntimeEffects {
   }): Promise<PreparedWorkerEnvironmentImage>;
   /**
    * Makes a confirmed image usable on the current process of the Host and inspects it. It uses no
-   * registry, builds nothing and resolves no mutable reference.
+   * registry, builds nothing and resolves no mutable reference. A Host that does not answer in time
+   * ends the wait and nothing else.
    */
   inspectImage(input: {
     readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
     readonly requestId: string;
+    readonly signal: AbortSignal | undefined;
   }): Promise<PreparedWorkerEnvironmentImage>;
   /** Awaits one already-dispatched image result after restart without replay authority. */
   recoverImageEffect(input: {
@@ -165,10 +166,13 @@ export interface WorkerEnvironmentRuntimeEffects {
   }>;
 }
 
+/** How long the Host may take to make a confirmed image usable. It loads the image from its own disk. */
+const IMAGE_ANSWER_MS = 300_000;
+
 /** Creates the narrow environment-operation adapter over the existing NanoHost object exchange. */
 export function createWorkerEnvironmentRuntimeEffects(
   dispatch: { readonly objectExchange?: NanoHostObjectExchange | undefined },
-  _releaseIdentity?: ReleaseBuildIdentity
+  { imageAnswerMs = IMAGE_ANSWER_MS }: { readonly imageAnswerMs?: number } = {}
 ): BoundWorkerEnvironmentEffects {
   const effects: BoundWorkerEnvironmentEffects = {
     async prepareImage(input) {
@@ -291,8 +295,15 @@ export function createWorkerEnvironmentRuntimeEffects(
       }
       // Each process of the Host starts with an empty private Docker store. A reference that is only a
       // digest takes the image from what the Host keeps, and never from a registry.
+      const late = AbortSignal.timeout(imageAnswerMs);
+      const signal = input.signal ? AbortSignal.any([input.signal, late]) : late;
+      const ask = (request: HostImageObjectRequest) =>
+        dispatch.objectExchange!.runImageObject({ ...request, signal }).catch((cause: unknown) => {
+          if (!late.aborted || input.signal?.aborted) throw cause;
+          throw new Error('The Host did not make the Worker image ready in time.', { cause });
+        });
       const acquired = requireDigest(
-        await dispatch.objectExchange.runImageObject({
+        await ask({
           objectId: effectRequestId(input.requestId, 'image.acquire'),
           operation: 'image.acquire',
           spec: { operation: 'acquire', imageReference: imageDigest },
@@ -301,7 +312,7 @@ export function createWorkerEnvironmentRuntimeEffects(
       if (acquired !== imageDigest)
         throw new Error('NanoHost image acquisition returned a different digest.');
       const inspection = parseNanoHostImageInspection(
-        await dispatch.objectExchange.runImageObject({
+        await ask({
           objectId: effectRequestId(input.requestId, 'image.inspect'),
           operation: 'image.inspect',
           spec: { operation: 'inspect', imageDigest },

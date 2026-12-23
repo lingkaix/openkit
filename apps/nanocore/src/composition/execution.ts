@@ -117,7 +117,7 @@ export function createExecutionModule(
   hosts: HostsCoreModule,
   gateway: GatewayModule
 ): ExecutionCoreModule {
-  const { admission, dataRoot, mode, releaseIdentity, runtimeConfig, shutdown } = services;
+  const { admission, dataRoot, mode, runtimeConfig, shutdown } = services;
   const automationStore = new AutomationStore({ dataRoot } as CoreDb);
 
   const requireCurrentAdministrator = async (actor: Actor): Promise<void> => {
@@ -331,10 +331,9 @@ export function createExecutionModule(
     return task;
   };
 
-  const workerEnvironmentRuntimeEffects = createWorkerEnvironmentRuntimeEffects(
-    { objectExchange: hosts.objectExchange },
-    releaseIdentity
-  );
+  const workerEnvironmentRuntimeEffects = createWorkerEnvironmentRuntimeEffects({
+    objectExchange: hosts.objectExchange,
+  });
 
   const workerEnvironmentOperations = createWorkerEnvironmentOperations({
     dataRoot,

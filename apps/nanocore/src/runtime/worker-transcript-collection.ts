@@ -77,7 +77,10 @@ export async function readTransferredTranscript(
     );
     return { files: unread, messages: [], problem: transcriptGap(unread) ?? NOT_READ };
   }
-  const files = [collected(events, read.events), collected(items, read.items)];
+  const files = await Promise.all([
+    withoutUnread(events, read.events),
+    withoutUnread(items, read.items),
+  ]);
   return { files, messages: read.messages, problem: transcriptGap(files) ?? read.problem };
 }
 
@@ -85,6 +88,19 @@ const NOT_READ = {
   code: 'worker_transcript_missing',
   message: 'Required Worker events transcript did not arrive.',
 };
+
+/** A file that could not be read failed like its transfer, and its copy goes. */
+async function withoutUnread(
+  from: TransferredTranscript,
+  read: ReadTranscriptResult['events']
+): Promise<CollectedTranscript> {
+  if (!read || !('readFailure' in read)) return collected(from, read);
+  logRedactedErrorCause('worker_transcript_not_read', new Error(read.readFailure), {
+    name: from.name,
+  });
+  if (from.stagingPath) await removeCopy(from.stagingPath);
+  return collected({ ...from, stagingPath: null, failure: 'not_read' }, null);
+}
 
 const removeCopy = (path: string) => removePrivateTree(dirname(path)).catch(() => {});
 
