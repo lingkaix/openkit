@@ -2,13 +2,15 @@ import type { HttpBindings } from '@hono/node-server';
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { Hono } from 'hono';
-import { asApiError } from './api-errors.js';
+import { HTTPException } from 'hono/http-exception';
+import { asApiError, asOperationError } from './api-errors.js';
 import type { AuthVariables, BetterAuthServer } from './auth/middleware.js';
 import { createRequestAuthentication } from './auth/request-authentication.js';
 import { createBrowserOriginCheck } from './browser-origin.js';
 import type { CoreComposition } from './composition/compose.js';
 import type { CoreApp } from './composition/core-module.js';
 import { createAppOpenApiDocument } from './openapi.js';
+import { projectOperationError } from './operation-error.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
 import { recordRemoteMcpRequest } from './remote-mcp-audit.js';
 import { createHttpTelemetryMiddleware } from './telemetry.js';
@@ -38,6 +40,15 @@ export function createApp(input: {
   const { dataRoot, mode, runtimeConfig } = services;
   const app: CoreApp = new Hono<{ Variables: AuthVariables }>();
 
+  // The storage can fail before any route, when Core reads who is asking. The library for sessions puts
+  // its own error around that failure.
+  app.onError((error, c) => {
+    const known = projectOperationError(error) ?? projectOperationError(error.cause);
+    if (known) return asOperationError(error, known);
+    if (error instanceof HTTPException) return error.getResponse();
+    console.error(error);
+    return c.text('Internal Server Error', 500);
+  });
   app.use(async (c, next) => {
     // A native transport response is sent directly and never returns through this handler.
     const { outgoing } = (c.env ?? {}) as Partial<HttpBindings>;

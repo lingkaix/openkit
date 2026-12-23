@@ -3,9 +3,20 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { workspaceGenerationPath } from './fs-layout.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
+
+/** Makes one table slow to read, as a slow disk does. Gives the way back. */
+function slow(database: Database.Database, table: string): () => void {
+  database.exec(`
+    ALTER TABLE ${table} RENAME TO slow_table;
+    CREATE VIEW ${table} AS SELECT * FROM slow_table WHERE (
+      WITH RECURSIVE steps(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM steps WHERE n < 10000000)
+      SELECT count(*) FROM steps
+    ) > 0`);
+  return () => database.exec(`DROP VIEW ${table}; ALTER TABLE slow_table RENAME TO ${table}`);
+}
 
 it('says that the storage is busy when a read or a write took too long, and answers the next one', async () => {
   // A-FLT-82: the owner did not do it, and the cause ends with no action.
@@ -26,17 +37,9 @@ it('says that the storage is busy when a read or a write took too long, and answ
   );
   const busy = { status: 503, body: { code: 'operation_storage_unavailable' } };
   try {
-    // A slow disk, as a table that takes long to read.
-    database.exec(`
-      ALTER TABLE workspace_materials RENAME TO slow_materials;
-      CREATE VIEW workspace_materials AS SELECT * FROM slow_materials WHERE (
-        WITH RECURSIVE steps(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM steps WHERE n < 10000000)
-        SELECT count(*) FROM steps
-      ) > 0`);
+    const recover = slow(database, 'workspace_materials');
     expect(await list()).toMatchObject(busy);
-    database.exec(
-      'DROP VIEW workspace_materials; ALTER TABLE slow_materials RENAME TO workspace_materials'
-    );
+    recover();
     expect(ok(await list())).toEqual(before);
 
     // Another writer holds the database for longer than Core waits.
@@ -45,6 +48,26 @@ it('says that the storage is busy when a read or a write took too long, and answ
     database.exec('ROLLBACK');
     expect(ok(await list())).toEqual(before);
     ok(await create());
+  } finally {
+    database.close();
+  }
+}, 60_000);
+
+it('says that the storage is busy when it cannot read who is asking', async () => {
+  // A-FLT-82
+  const { workspaceId, owner, dataRoot } = await seedTeam();
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const read = () => core.call('workspace.dashboard', { workspaceId }, owner.session);
+  ok(await read());
+  const database = new Database(coreDbPath(dataRoot));
+  try {
+    const recover = slow(database, 'session');
+    expect(await read()).toMatchObject({
+      status: 503,
+      body: { code: 'operation_storage_unavailable' },
+    });
+    recover();
+    ok(await read());
   } finally {
     database.close();
   }
