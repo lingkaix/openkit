@@ -53,7 +53,7 @@ test('equal-duration path ties are deterministic and additional shards retain th
 test('runtime discovery, not checked-in timing keys, determines shard membership', async () => {
   const root = resolve('apps/nanocore');
   const files = [
-    'src/workspace-membership.test.ts',
+    'src/retrieval-large-scope.test.ts',
     'src/new-untimed.test.ts',
     'src/another-new.test.ts',
   ].map((file) => ({ moduleId: resolve(root, file) }));
@@ -61,7 +61,7 @@ test('runtime discovery, not checked-in timing keys, determines shard membership
   for (const index of [1, 2]) {
     const sequencer = new CiVitestSequencer({ config: { root, shard: { index, count: 2 } } });
     assert.equal(sequencer.duration(files[1]), timings.fallbackMs);
-    assert.equal(sequencer.duration(files[0]), timings.files['src/workspace-membership.test.ts']);
+    assert.equal(sequencer.duration(files[0]), timings.files['src/retrieval-large-scope.test.ts']);
     shards.push(await sequencer.shard(files));
     assert.deepEqual(await sequencer.sort(files.slice().reverse()), [files[0], files[2], files[1]]);
   }
@@ -204,7 +204,7 @@ test('measured layout keeps every balanced partition within twenty-five predicte
 
 test('checked-in costs are positive per-file milliseconds with named source batches', () => {
   assert.deepEqual(timings.sourceRuns, [48559635979]);
-  assert.equal(Object.keys(timings.files).length, 221);
+  assert.equal(Object.keys(timings.files).length, 176);
   assert(timings.sourceRuns.every(Number.isSafeInteger));
   assert(Number.isSafeInteger(timings.fallbackMs) && timings.fallbackMs > 0);
   assert(Object.keys(timings.files).length > 0);

@@ -9,7 +9,7 @@ Core documents define the product-independent semantics that should remain stabl
 
 The goal is to keep promoted concepts, aspect principles, contracts, lifecycle vocabulary, ownership boundaries, and conformance expectations coherent without mixing core doctrine with implementation plans, lower-level specs, or unresolved questions.
 
-[The lifecycle contract](lifecycle-contract.json) is the single structured authority for target Core lifecycle states, transitions, owners and exits. [The object model](object-model.json) measures current implementation behavior. [The lifecycle census](lifecycle-census.json) records the starting measurements and their revisions.
+[The lifecycle contract](lifecycle-contract.json) is the single structured authority for target Core lifecycle states, transitions, owners and exits.
 
 ## Core Document Definition
 
