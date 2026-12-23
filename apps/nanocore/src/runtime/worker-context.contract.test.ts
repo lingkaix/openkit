@@ -3,11 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -290,9 +288,9 @@ describe('the Material of a Thread', () => {
     const next = await save('Use linseed oil.');
     const second = await conversation.work('Do it again.');
     const shown = { status: 200, body: { material: { lastWorkerSeenRevisionId: next } } };
-    const read = (from: Core) =>
-      from.call('material.thread-read', { workspaceId, threadId }, seed.team.owner.session);
-    expect(await read(core)).toMatchObject(shown);
+    const read = () =>
+      core.call('material.thread-read', { workspaceId, threadId }, seed.team.owner.session);
+    expect(await read()).toMatchObject(shown);
 
     const kept = join(
       ...[core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, 'turns', second.turnId]
@@ -306,27 +304,11 @@ describe('the Material of a Thread', () => {
     const file = join(kept, 'context-package', packagePath);
     const words = await readFile(file);
     await writeFile(file, Buffer.from(words).fill(0x78, 0, 4));
-    expect(await read(core)).toMatchObject(LOST);
+    expect(await read()).toMatchObject(LOST);
     await rm(file);
-    expect(await read(core)).toMatchObject(LOST);
+    expect(await read()).toMatchObject(LOST);
     await writeFile(file, words);
-    expect(await read(core)).toMatchObject(shown);
-
-    // Up to 0.2.0-rc.4 the checkpoint did not name the package. What Core placed still tells of it.
-    await host.disconnect();
-    await core.stop();
-    const database = new Database(
-      workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
-    );
-    const { changes } = database
-      .prepare(`UPDATE worker_turn_checkpoints SET context_digest = NULL WHERE thread_id = ?`)
-      .run(threadId);
-    database.close();
-    expect(changes).toBe(2);
-    const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-    expect(await read(later)).toMatchObject(shown);
-    await rm(join(kept, 'context-package.json'));
-    expect(await read(later)).toMatchObject(LOST);
+    expect(await read()).toMatchObject(shown);
     expect(revisionId).not.toBe(next);
   });
 

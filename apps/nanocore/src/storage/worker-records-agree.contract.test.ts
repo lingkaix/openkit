@@ -258,6 +258,42 @@ describe('the stored records of the work of a Worker', () => {
     expect(backup).toEqual(good);
   }, 300_000);
 
+  it('tell which revision of a Material a Worker of an earlier release got, or that this is lost', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const call = async (operation: string, input: object) =>
+      ok(await core.call(operation, { workspaceId, ...input }, owner.session, randomUUID()));
+    const { id: threadId } = await call('thread.create', { name: 'Work', visibility: 'workspace' });
+    const content = 'Use walnut oil.';
+    const { materialId } = await call('material.create', {
+      ...{ title: 'Plan', kind: 'markdown', sensitivity: 'internal' },
+    });
+    const { revisionId } = await call('material.revision-save', {
+      ...{ materialId, expectedRevisionId: null, content, contentDigest: sha256(content) },
+    });
+    await call('material.bind', { threadId, materialId, expectedBindingState: 'not_bound' });
+    const task = await startTask(core, workspaceId, owner, threadId);
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    await host.disconnect();
+    await core.stop();
+
+    // Up to 0.2.0-rc.4 the checkpoint did not name the package. What Core placed still tells of it.
+    change(core, task.turnId, ['worker_turn_checkpoints', 'context_digest'], () => null);
+    const read = async () => {
+      const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      const { status, body } = await later.call(
+        'material.thread-read',
+        { workspaceId, threadId },
+        owner.session
+      );
+      await later.stop();
+      return [status, body.material?.lastWorkerSeenRevisionId ?? body.code];
+    };
+    expect(await read()).toEqual([200, revisionId]);
+    rmSync(`${contextOf(core, task)}.json`);
+    expect(await read()).toEqual([409, 'recovery_required']);
+  });
+
   it('still name the places that an earlier release recorded', async () => {
     const { workspaceId, owner } = seed.team;
     const core = await startCore({
