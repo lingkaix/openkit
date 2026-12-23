@@ -170,7 +170,7 @@
       "class": "retained evidence",
       "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) through 0001_supply_publication_audit (nullable supply_publication_json with version 1); boot and Vault Audit retain their separate marker boundaries",
       "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
-      "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/catalog/supply-storage.contract.test.ts",
+      "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
     },
     {
@@ -420,7 +420,7 @@
       "class": "canonical decisions and evidence",
       "versionMarkerOrIdentity": "J(workspace) through 0002_supply_publication_audit (nullable supply_publication_json with version 1); Audit and PermissionDecision require schema_version 1; Vault use retains its own boundary",
       "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding; C/storage/vault-native-codecs.ts retains its own validator",
-      "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/catalog/supply-storage.contract.test.ts",
+      "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair."
     },
     {
@@ -644,7 +644,7 @@
       "class": "additive retained catalog marker and completion Audit lineage evidence",
       "versionMarkerOrIdentity": "ResourceCatalogDocument schemaVersion 1 optional `publicationAuditRefs` map (`<targetKind>:<targetId>` -> admission Audit ID); `audit_events.supply_publication_json` version 1 (`scope`, `admissionAuditEventId`, `commandInputDigest`, `baseRevision`, `publishedRevision`, per-target `previousCompletionAuditEventId` and canonical `postPublicationDigest`)",
       "readerBoundary": "packages/config-schema/src/resource-catalog.ts validates closed target keys and Audit IDs; C/catalog/resource-catalog.ts computes canonical per-target digests excluding document revision, unrelated targets, and descriptive extensions; C/catalog/supply-storage.ts verifies unbroken linear per-target completion chains on every write pre-guard, first answer, live receipt hit, and expired lookup, failing closed with recovery_required without back-filling history.",
-      "fixtureSources": "C/catalog/supply-storage.contract.test.ts",
+      "fixtureSources": "C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Pre-CR completion Audit rows without supply_publication_json v1 cannot prove file continuity and refuse replay with recovery_required; old catalog files without publicationAuditRefs remain readable."
     }
   ],

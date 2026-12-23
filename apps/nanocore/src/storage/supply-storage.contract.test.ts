@@ -9,17 +9,8 @@ import { importArtifact } from '../artifacts.js';
 import { appendAuditEvent, listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createSupplyModule } from '../composition/supply.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { controlStoreFor } from '../storage/control-store.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createCatalogOperationImplementations } from './catalog-operations.js';
-import * as resourceCatalog from './resource-catalog.js';
+import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import * as resourceCatalog from '../catalog/resource-catalog.js';
 import {
   buildSkillImportSemanticInput,
   createServerMcpOffMain,
@@ -32,7 +23,16 @@ import {
   stageConnectorOffMain,
   supplyStorageOperations,
   updateServerMcpBindingOffMain,
-} from './supply-storage.js';
+} from '../catalog/supply-storage.js';
+import { createSupplyModule } from '../composition/supply.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { controlStoreFor } from './control-store.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
