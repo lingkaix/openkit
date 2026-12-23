@@ -2,17 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  createStorageOperationRegistry,
-  defineOwnerStorageOperations,
-  executeRegisteredStorageWrite,
-  type SealedStorageOperationBundle,
-} from '../storage/core-write-operation-table.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   createGate,
   expireGate,
@@ -20,9 +9,20 @@ import {
   gateStorageOperations,
   respondGate,
   withdrawGate,
-} from './gate.js';
-import { getTurn, getTurnEvents, workspaceHistory } from './work-history.js';
-import { createThread, createTurn, endTurn } from './work-history-writes.js';
+} from '../runtime/gate.js';
+import { getTurn, getTurnEvents, workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import {
+  createStorageOperationRegistry,
+  defineOwnerStorageOperations,
+  executeRegisteredStorageWrite,
+  type SealedStorageOperationBundle,
+} from './core-write-operation-table.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const GUEST_ID = 'usr_00000000-0000-7000-8000-000000000002';
 const TIME = '2026-12-22T00:00:00.000Z';
