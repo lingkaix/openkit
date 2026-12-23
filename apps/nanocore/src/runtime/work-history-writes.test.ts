@@ -1,8 +1,11 @@
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createGate, getGate } from './gate.js';
 import {
   getThread,

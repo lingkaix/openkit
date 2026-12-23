@@ -16,8 +16,8 @@ import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
 import { changeThread, openThread } from '../runtime/thread-commands.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../runtime/work-history.js';
 import { cancelTurn, createTurn, endTurn } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';

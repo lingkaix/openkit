@@ -7,8 +7,8 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { ensureLocalUser } from '../storage/test-support/local-user.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
 import { createCredentialOperationImplementations } from './credential-operations.js';
 
 describe('Token lifecycle attribution', () => {

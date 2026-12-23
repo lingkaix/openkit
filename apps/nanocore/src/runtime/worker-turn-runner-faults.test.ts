@@ -32,12 +32,15 @@ import {
 import { serverStoragePath, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { storageOf } from '../test-support/host-storage.js';
 import { besideResult } from '../test-support/outside-host.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { admitStartedTurn } from './turn-commands.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';

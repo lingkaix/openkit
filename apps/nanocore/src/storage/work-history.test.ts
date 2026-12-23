@@ -15,9 +15,9 @@ import {
   serverHistory,
   workspaceHistory,
 } from '../runtime/work-history.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { type ContentOwner, contentMount, inlineContentBody } from './content-body.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 const MEMBER = user('usr_00000000-0000-7000-8000-000000000001');

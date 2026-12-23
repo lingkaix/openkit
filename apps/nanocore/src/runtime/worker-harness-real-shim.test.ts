@@ -34,11 +34,14 @@ import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-sto
 import { serverStoragePath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { readAcceptedWorkerFinalStatusOffMain } from '../storage/worker-control-storage-ops.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { besideResult } from '../test-support/outside-host.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { createGate, respondGate } from './gate.js';
 import {

@@ -19,7 +19,10 @@ import { openThread } from './runtime/thread-commands.js';
 import { workspaceHistory } from './runtime/work-history.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import type { StorageWriteTx } from './storage/core-write-operation-table.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from './storage/test-support/storage-fixture.js';
 import { getWorkspaceMaterialAsync, saveWorkspaceMaterialRevision } from './workspace-materials.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';

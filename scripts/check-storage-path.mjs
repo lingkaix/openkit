@@ -92,7 +92,7 @@ for (const entry of readdirSync(source, { recursive: true, withFileTypes: true }
   }
   const path = join(entry.parentPath, entry.name);
   const file = relative(source, path);
-  if (file.startsWith('test-support/')) continue;
+  if (file.startsWith('test-support/') || file.startsWith('storage/test-support/')) continue;
   sources.set(file, withoutComments(readFileSync(path, 'utf8')));
 }
 const statements = new Map([...sources].map(([file, text]) => [file, writeStatements(text)]));

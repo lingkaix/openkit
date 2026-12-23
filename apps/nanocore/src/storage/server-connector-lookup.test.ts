@@ -15,10 +15,10 @@ import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import { createVaultModule } from '../composition/vault.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 function connectorDeclaration(summary: string) {
   return {

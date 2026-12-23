@@ -17,9 +17,9 @@ import {
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createThread } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { fileWorkerExists, shutdownFileWorker } from './file-worker-client.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const fixtures: StorageFixture[] = [];
 

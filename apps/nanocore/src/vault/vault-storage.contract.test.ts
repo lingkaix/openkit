@@ -12,9 +12,12 @@ import { createThread } from '../runtime/work-history-writes.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../storage/test-support/local-user.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';

@@ -22,7 +22,6 @@ import { getAppApiRouteDefinition } from '../openapi.js';
 import { OperationError } from '../operation-error.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
@@ -34,6 +33,7 @@ import {
   knowledgePackageArchive,
   stageKnowledgePackage,
 } from './knowledge-package/archive.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 function knowledgePage(
   workspaceId: string,

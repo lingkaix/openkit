@@ -16,7 +16,10 @@ import {
   shutdownFileWorker,
 } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';

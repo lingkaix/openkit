@@ -32,6 +32,10 @@ import { coreDbPath, serverStoragePath, workspaceDbPath } from '../storage/fs-la
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { mutateNanoHostDesiredObjectsOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { startCore } from '../test-support/core-process.js';
 import { storageOf } from '../test-support/host-storage.js';
@@ -42,7 +46,6 @@ import {
   WORKER_AGENT,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { admitStartedTurn } from './turn-commands.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';

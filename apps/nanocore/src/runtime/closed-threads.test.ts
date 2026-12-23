@@ -5,8 +5,11 @@ import { listArtifacts } from '../artifacts.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { knowledgeWorkOperations } from './knowledge-work-operations.js';
 import { openThread } from './thread-commands.js';
 import {

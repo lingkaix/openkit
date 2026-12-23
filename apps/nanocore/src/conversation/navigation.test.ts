@@ -11,9 +11,9 @@ import { markItemsSeen } from '../runtime/thread-read-receipts.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { addUserDatabase, createStorageFixture } from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { addUserDatabase, createStorageFixture } from '../test-support/storage-fixture.js';
 import { readConversationNavigation } from './navigation.js';
 
 let core: Core;

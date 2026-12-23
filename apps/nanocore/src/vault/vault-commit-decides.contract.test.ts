@@ -34,11 +34,14 @@ import {
 } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../storage/test-support/local-user.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { makeVaultHistoryInert } from '../storage/vault-portable.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { rotateSecret } from '../test-support/vault-files.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { recordVaultAdminAuditEvent } from './vault-admin-audit-events.js';

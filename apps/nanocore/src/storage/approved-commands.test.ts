@@ -10,10 +10,10 @@ import {
 import { createGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';

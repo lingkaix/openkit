@@ -13,9 +13,9 @@ import {
 } from '../runtime/turn-observations.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 const OWNER = {

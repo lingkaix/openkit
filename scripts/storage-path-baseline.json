@@ -35,32 +35,10 @@
   "storage/evidence-bundle-records.ts": {
     "native-database": 2
   },
-  "storage/external-trigger-fault.test-support.ts": {
-    "native-database": 4
-  },
   "storage/fs-layout.ts": {
     "native-database": 18
   },
   "storage/layout-report.ts": {
-    "native-database": 2
-  },
-  "storage/test-support/credential-carrier.fixture.ts": {
-    "native-database": 2
-  },
-  "storage/test-support/data-root-admission.ts": {
-    "native-database": 4
-  },
-  "storage/test-support/vault-owner-files.ts": {
-    "native-database": 4
-  },
-  "storage/test-support/vault-retained-fixtures.ts": {
-    "native-database": 5,
-    "second-writer": 2
-  },
-  "storage/test-support/workspace-deletion-routes.fixture.ts": {
-    "native-database": 2
-  },
-  "storage/test-support/workspace-retirement.fixture.ts": {
     "native-database": 2
   },
   "storage/vault-home-readers.ts": {

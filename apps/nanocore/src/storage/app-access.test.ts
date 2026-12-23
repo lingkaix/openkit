@@ -3,7 +3,6 @@ import { dirname } from 'node:path';
 import { MessageChannel } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { changeTables } from './control-store.js';
 import {
   ANSWERS_NO_RECORD,
@@ -15,6 +14,7 @@ import { lightAppDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { authorizeWorkspaceCaller, type StorageCaller } from './storage-caller.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { lightAppTarget, workspaceGenerationTarget } from './workspace-target.js';
 
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000001';

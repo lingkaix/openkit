@@ -13,7 +13,7 @@ import { projectOperationError } from '../operation-error.js';
 import { openThread } from '../runtime/thread-commands.js';
 import { listThreadItems, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const userId = allocateEntityId('usr');
 const otherMember = allocateEntityId('usr');

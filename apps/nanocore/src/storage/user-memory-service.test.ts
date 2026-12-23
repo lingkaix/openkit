@@ -16,11 +16,6 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
 import { userMemoryStorageOperations } from '../storage-operations/knowledge.js';
-import {
-  addUserDatabase,
-  createStorageFixture,
-  type StorageFixture,
-} from '../test-support/storage-fixture.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   CoreStorageClient,
@@ -30,6 +25,11 @@ import {
 import * as fileWorkerClient from './file-worker-client.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { userDbPath, userMemoryRoot } from './fs-layout.js';
+import {
+  addUserDatabase,
+  createStorageFixture,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { userTarget, workspaceTarget } from './workspace-target.js';
 
 function makeUserMemoryPage(

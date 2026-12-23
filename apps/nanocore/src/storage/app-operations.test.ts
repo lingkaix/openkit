@@ -10,9 +10,9 @@ import { appSender, createKernelOperations } from '../generative-kernel/commands
 import { MAX_RESTORE_BYTES, snapshotRoot } from '../generative-kernel/snapshots.js';
 import { allocateAppId } from '../generative-kernel/uuid.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { lightAppRoot } from './app-db.js';
 import { lightAppDbPath } from './fs-layout.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { lightAppTarget, workspaceGenerationTarget } from './workspace-target.js';
 
 const userId = allocateEntityId('usr');

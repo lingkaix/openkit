@@ -6,11 +6,11 @@ import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
 import { createGate, respondGate } from '../runtime/gate.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const caller = {

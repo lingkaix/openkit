@@ -1,6 +1,6 @@
-import { getLocalUserId } from '../auth/identity.js';
-import type { CoreDb } from '../storage/db.js';
-import { ensureUserLayout } from '../storage/fs-layout.js';
+import { getLocalUserId } from '../../auth/identity.js';
+import type { CoreDb } from '../db.js';
+import { ensureUserLayout } from '../fs-layout.js';
 
 /** Explicit canonical identity for fixtures that assert exact local-owner bytes. */
 export const FIXTURE_LOCAL_USER_ID = 'usr_00000000-0000-7000-8000-000000000001';

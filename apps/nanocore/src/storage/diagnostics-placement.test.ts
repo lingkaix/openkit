@@ -16,12 +16,12 @@ import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { storeSecret } from '../test-support/vault-files.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState, vaultStoreDir } from '../vault/vault-unlock-state.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 

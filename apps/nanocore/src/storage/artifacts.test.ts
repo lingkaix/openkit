@@ -20,9 +20,9 @@ import {
 } from '../artifacts.js';
 import { openThread } from '../runtime/thread-commands.js';
 import { listThreadItems, workspaceHistory } from '../runtime/work-history.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';

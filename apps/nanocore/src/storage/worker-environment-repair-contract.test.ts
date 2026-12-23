@@ -40,7 +40,6 @@ import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createWorkerEnvironmentActivation } from '../worker-environments/worker-environment-activation.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
@@ -61,6 +60,7 @@ import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { readNanoHostDesiredObjectOffMain } from './nanohost-desired-objects-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import {
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,

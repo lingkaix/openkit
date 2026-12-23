@@ -4,8 +4,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { coreDbPath, userDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
+import { shutdownAllCoreStorageClients } from '../core-write-entry.js';
+import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -26,14 +26,14 @@ function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Data
   sqlite.pragma('journal_mode = WAL');
   const journal = JSON.parse(
     readFileSync(
-      fileURLToPath(new URL(`../../drizzle/${family}/meta/_journal.json`, import.meta.url)),
+      fileURLToPath(new URL(`../../../drizzle/${family}/meta/_journal.json`, import.meta.url)),
       'utf8'
     )
   ) as { readonly entries: ReadonlyArray<{ readonly tag: string }> };
   for (const entry of journal.entries) {
     sqlite.exec(
       readFileSync(
-        fileURLToPath(new URL(`../../drizzle/${family}/${entry.tag}.sql`, import.meta.url)),
+        fileURLToPath(new URL(`../../../drizzle/${family}/${entry.tag}.sql`, import.meta.url)),
         'utf8'
       )
     );

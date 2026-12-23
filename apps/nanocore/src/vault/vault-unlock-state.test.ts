@@ -4,10 +4,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { FIXTURE_LOCAL_USER_ID } from '../storage/test-support/local-user.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { rotateSecret, storeSecret } from '../test-support/vault-files.js';
 import { type VaultBackend, vaultSecretMaterialToString } from './vault-backend.js';
 import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';

@@ -8,7 +8,10 @@ import { openThread } from './runtime/thread-commands.js';
 import { workspaceHistory } from './runtime/work-history.js';
 import { createTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from './storage/test-support/storage-fixture.js';
 import { createTurnOperations } from './turn-operations.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';

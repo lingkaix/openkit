@@ -29,7 +29,6 @@ import {
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
 } from '../runtime/worker-storage-binding-records.js';
-import { createStorageFixture } from '../test-support/storage-fixture.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
@@ -47,6 +46,7 @@ import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p
 import { applyServerOwnerJournal } from './migrate.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
 import {
   getWorkerBackendSessionByPackageOffMain,

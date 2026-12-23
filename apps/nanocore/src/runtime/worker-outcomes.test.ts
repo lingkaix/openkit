@@ -4,8 +4,11 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { recordedTurnRevision } from '../storage/recorded-turn-revision.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { answerGate, createGate, type GateRecord, getGate, respondGate } from './gate.js';
 import { deliverOutcomes, onThreadSettled, waitingWorker } from './gate-delivery.js';
 import { changeThread, openThread } from './thread-commands.js';

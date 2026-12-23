@@ -23,13 +23,13 @@ import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin, planWorkerLogin } from '../runtime/worker-login.js';
-import { createStorageFixture } from '../test-support/storage-fixture.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import * as executionStorage from './execution-turn-storage-ops.js';
+import { createStorageFixture } from './test-support/storage-fixture.js';
 
 const ACCESS = 'access-token-of-the-login-owner';
 const REFRESH = 'refresh-token-that-never-leaves-core';

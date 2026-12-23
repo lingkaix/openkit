@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { listServerAuditEvents } from '../audit-events.js';
-import { createStorageFixture } from '../test-support/storage-fixture.js';
+import { createStorageFixture } from '../storage/test-support/storage-fixture.js';
 import {
   recordBootAuditEvent,
   recordBootStartAuditEvent,

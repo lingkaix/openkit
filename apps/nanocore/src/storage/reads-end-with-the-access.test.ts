@@ -11,7 +11,7 @@ import { createKernelOperations } from '../generative-kernel/commands.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { arrangeActionRules } from '../test-support/conversation-policy.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 /**
  * What happens after Core decided about a read of Actions, and before it reads the first App. Core also
