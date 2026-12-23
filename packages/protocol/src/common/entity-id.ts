@@ -98,9 +98,8 @@ const patterns = Object.fromEntries(
 
 /** Returns the canonical kind rule for schemas and their generated JSON Schema projection. */
 export function entityIdPattern(kind: EntityKind): RegExp {
-  const pattern = patterns[kind];
-  if (!pattern) throw new TypeError('Unknown entity kind');
-  return pattern;
+  if (!kinds.has(kind)) throw new TypeError('Unknown entity kind');
+  return patterns[kind];
 }
 
 /** Checks canonical text only at a boundary that already names the expected kind. */

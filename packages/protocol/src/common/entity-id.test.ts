@@ -18,6 +18,9 @@ describe('canonical entity identifiers', () => {
     expect(() => entityIdPattern('not-a-kind' as (typeof ENTITY_KINDS)[number])).toThrow(
       'Unknown entity kind'
     );
+    expect(() => entityIdPattern('constructor' as (typeof ENTITY_KINDS)[number])).toThrow(
+      'Unknown entity kind'
+    );
   });
 
   it.each(['host', 'hepoch', 'sbx', 'sbxi', 'wkr'] as const)(
