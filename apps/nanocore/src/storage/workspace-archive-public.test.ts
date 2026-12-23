@@ -3,15 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
-import { openCoreDb } from './storage/db.js';
-import { workspaceGenerationPath } from './storage/fs-layout.js';
 import {
   disposeCores,
   joinWorkspace,
   ok,
   seedTeam,
   startCore,
-} from './test-support/core-process.js';
+} from '../test-support/core-process.js';
+import { openCoreDb } from './db.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
 
