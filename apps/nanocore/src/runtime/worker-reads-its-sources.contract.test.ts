@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
+import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -149,6 +150,7 @@ const FILES = {
     mediaType: 'application/pdf',
     bytes: Buffer.from('%PDF-1.4\ngarbage'),
   },
+  row: { title: 'Row', mediaType: 'application/pdf', bytes: pdf([`${'a'.repeat(48)}!`]) },
   photo: { title: 'Photo', mediaType: 'image/png', bytes: picture(40, 30, '#ff0000') },
   notes: {
     title: 'Notes',
@@ -193,6 +195,50 @@ async function workerWith(
     })
   ) as Record<Name, string>;
   return { core, host, worker, paths, call, threadId };
+}
+
+/** A Worker that runs a new Task whose message came with these files, and the paths it got. */
+async function workerWithFiles(names: readonly Name[]) {
+  const { workspaceId, owner } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  host.worker = (turn) => turn.start();
+  const call: Call = async (operation, input, by = owner) =>
+    ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
+  const { id: threadId } = await call('thread.create', { name: 'Talk', visibility: 'workspace' });
+  const requestId = randomUUID();
+  const files = names.map((name) => FILES[name]);
+  const message = Buffer.from(
+    JSON.stringify({
+      ...{ workspaceId, threadId, targetRef: 'new-task-worker', input: 'Look at these.' },
+      ...{ fileHandoffConfirmed: true, requestId },
+      fileInputs: files.map(({ title, mediaType, bytes }) => ({
+        ...{ name: title, mediaType, sizeBytes: bytes.byteLength, contentDigest: sha(bytes) },
+      })),
+    })
+  );
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(message.byteLength);
+  const reply = await core.request(
+    '/api/app/operations/conversation.submit',
+    {
+      headers: {
+        'content-type': CONVERSATION_FILE_MEDIA_TYPE,
+        'x-openkit-request-id': requestId,
+      },
+      body: Buffer.concat([length, message, ...files.map(({ bytes }) => bytes)]),
+    },
+    owner.session
+  );
+  const { turn } = ok(reply);
+  const worker = await workerTurn(host, { workspaceId, threadId: turn.threadId, turnId: turn.id });
+  const { sourceFiles } = await packageIndex(core, worker);
+  const paths = Object.fromEntries(
+    names.map((name) => [
+      name,
+      sourceFiles.find((source: { name: string }) => source.name === FILES[name].title).packagePath,
+    ])
+  ) as Record<Name, string>;
+  return { core, worker, paths, threadId: turn.threadId as string };
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: each case reads the fields of its own reply.
@@ -262,6 +308,41 @@ describe('the Tools for sources', () => {
       expect(await facts(worker, 'work_source_read', { path })).toMatchObject({
         code: 'source_not_selected',
       });
+  });
+});
+
+describe('the files that a person sent with the message', () => {
+  it('are read, searched and seen like every other source', async () => {
+    const { worker, paths } = await workerWithFiles(['notes', 'report', 'photo']);
+    expect((await facts(worker, 'work_source_read', { path: paths.notes })).text).toMatch(
+      /^Line 1\n/
+    );
+    const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+    expect(read).toMatchObject({ eof: true, coverage: { complete: true, totalPages: 2 } });
+    expect(read.text).toContain('Beta oak');
+    expect(
+      await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' })
+    ).toMatchObject({ hits: [{ page: 2 }], original: { digest: sha(FILES.report.bytes) } });
+    const seen = await use(worker, 'work_source_view', { path: paths.photo });
+    expect(seen.content.map(({ type }) => type)).toEqual(['text', 'image']);
+    expect(JSON.parse(seen.content[0]?.text ?? '')).toMatchObject({
+      original: { digest: sha(FILES.photo.bytes), width: 40, height: 30 },
+    });
+  });
+
+  it('stay readable for the Worker when the rules of the Thread close it to the Agent', async () => {
+    const { owner, workspaceId } = seed.team;
+    const { core, worker, paths, threadId } = await workerWithFiles(['report']);
+    await restrictThread(core, workspaceId, owner, {
+      ...{ target: threadId, readers: [owner] },
+      actions: [
+        ...['thread.read', 'turn.run', 'runtime.launch', 'workspace.read'],
+        ...['workspace.write', 'llm.gateway.use'],
+      ],
+      agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
+    });
+    const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+    expect(read.text).toContain('Alpha walnut');
   });
 });
 
@@ -379,6 +460,23 @@ describe('work_source_search', () => {
   });
 });
 
+describe('a search pattern that is made to be slow', () => {
+  it('ends its own call with a reason, and Core and the next call go on', async () => {
+    const { core, worker, paths } = await workerWith(['row']);
+    const slow = facts(worker, 'work_source_search', {
+      ...{ path: paths.row, mode: 'regex', query: '^(a+)+$' },
+    });
+    expect((await core.request('/api/health', { method: 'GET' })).status).toBe(200);
+    expect(await slow).toMatchObject({
+      code: 'source_unavailable',
+      message: expect.stringContaining('search took too long'),
+    });
+    expect(
+      await facts(worker, 'work_source_search', { path: paths.row, mode: 'exact', query: 'aaa!' })
+    ).toMatchObject({ hits: [{ page: 1 }] });
+  });
+});
+
 describe('work_source_view', () => {
   it('shows a picture as a bounded JPEG, with what it shows', async () => {
     const { worker, paths } = await workerWith(['photo']);
@@ -388,7 +486,9 @@ describe('work_source_view', () => {
     expect(image?.mimeType).toBe('image/jpeg');
     const bytes = Buffer.from(image?.data ?? '', 'base64');
     expect(bytes.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
-    expect(result.structuredContent).toMatchObject({
+    // A client that prefers structured content would give its agent the facts without the picture.
+    expect(result.structuredContent).toBeUndefined();
+    expect(JSON.parse(result.content[0]?.text ?? '')).toMatchObject({
       original: { digest: sha(FILES.photo.bytes), width: 40, height: 30 },
       page: null,
       delivered: { digest: sha(bytes), byteLength: bytes.byteLength, mediaType: 'image/jpeg' },
@@ -399,7 +499,7 @@ describe('work_source_view', () => {
     const { worker, paths } = await workerWith(['report']);
     const result = await use(worker, 'work_source_view', { path: paths.report, page: 2 });
     expect(result.content.map(({ type }) => type)).toEqual(['text', 'image']);
-    expect(result.structuredContent).toMatchObject({
+    expect(JSON.parse(result.content[0]?.text ?? '')).toMatchObject({
       page: 2,
       coordinateSpace: 'pdf-page-raster-72dpi',
     });

@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -26,7 +27,8 @@ import {
   WorkSearchSourceArgsSchema,
   WorkViewSourceArgsSchema,
 } from './openkit-work-supply.js';
-import { workspaceHistory } from './work-history.js';
+import { openTurnFile } from './turn-files.js';
+import { getTurnMetadata, workspaceHistory } from './work-history.js';
 import { readerOf } from './worker-context.js';
 import { contextPathRef, readKeptContext } from './worker-context-format.js';
 import type { CallingWorker, CheckedCall, ToolUse } from './worker-tool-server.js';
@@ -70,6 +72,11 @@ interface SourceEntry {
         readonly kind: 'material';
         readonly reference: { readonly objectId: string };
         readonly revisionId: string;
+      }
+    | {
+        readonly kind: 'turn-input';
+        /** The place of the file in the list of files of the message. */
+        readonly reference: { readonly objectId: string };
       };
   readonly originalDigest: string;
   readonly byteLength: number;
@@ -215,7 +222,7 @@ export function createWorkSourceTools(services: CoreServices) {
   ): Promise<Original> {
     const { workspaceId, threadId, turnId } = environment.scope;
     const { scope, caller, isOwnOpen } = await readerNow(environment, use);
-    // A Thread closed to the Agent gives it only what its message gave: the Artifacts of the message.
+    // A Thread closed to the Agent gives it only what its message gave: the files and the Artifacts.
     if (selected.kind === 'knowledge' || selected.entry.source.kind === 'material')
       if (!isOwnOpen) throw unavailable('the Thread is closed to this Agent');
     if (selected.kind === 'knowledge') {
@@ -264,6 +271,29 @@ export function createWorkSourceTools(services: CoreServices) {
         open: async function* () {
           yield bytes;
         },
+      };
+    }
+    if (entry.source.kind === 'turn-input') {
+      const { objectId } = entry.source.reference;
+      const ordinal = Number(objectId);
+      // The message belongs to its person, also in a Thread that is closed to the Agent.
+      const person = caller.kind === 'user' ? { ...caller, closed: undefined } : caller;
+      const turn = await getTurnMetadata({ ...scope, caller: person }, turnId).catch(() => {
+        throw unavailable('not readable for this work any more');
+      });
+      const file = turn.fileInputs?.[ordinal];
+      if (file?.contentDigest !== entry.originalDigest) throw unavailable('changed');
+      return {
+        sourceKey: `input/turn/${workspaceId}/${threadId}/${turnId}/${objectId}`,
+        revision: objectId,
+        originalDigest: file.contentDigest,
+        byteLength: file.sizeBytes,
+        mediaType: file.mediaType,
+        open: (signal) => ({
+          [Symbol.asyncIterator]: async function* () {
+            yield* bounded(await openTurnFile(scope, turn, ordinal, file, signal));
+          },
+        }),
       };
     }
     const { objectId: artifactId } = entry.source.reference;
@@ -512,12 +542,12 @@ export function createWorkSourceTools(services: CoreServices) {
         },
         delivered: seen.delivered,
       };
+      // No `structuredContent`: a client that prefers it gives its agent the facts without the picture.
       return {
         content: [
           { type: 'text', text: JSON.stringify(facts) },
           { type: 'image', data: seen.bytes.toString('base64'), mimeType: 'image/jpeg' },
         ],
-        structuredContent: facts,
       };
     };
     return { run, givesMcpResult: true };
@@ -574,23 +604,15 @@ async function matchLines(
     },
     resourceLimits: { maxOldGenerationSizeMb: SEARCH.heapMb },
   });
+  const ended = AbortSignal.any([signal, AbortSignal.timeout(SEARCH.timeoutMs)]);
   try {
-    return await new Promise((resolve, reject) => {
-      const stop = (error: OperationError) => {
-        void worker.terminate();
-        reject(error);
-      };
-      const timer = setTimeout(() => stop(unavailable('search took too long')), SEARCH.timeoutMs);
-      signal.addEventListener('abort', () => stop(unavailable('cancelled')), { once: true });
-      worker.once('message', (found) => {
-        clearTimeout(timer);
-        resolve(found);
-      });
-      worker.once('error', () => {
-        clearTimeout(timer);
-        reject(unavailable('search failed'));
-      });
-    });
+    const [found] = await once(worker, 'message', { signal: ended });
+    return found;
+  } catch (error) {
+    logRedactedErrorCause('work_source_search_failed', error);
+    throw unavailable(
+      signal.aborted ? 'cancelled' : ended.aborted ? 'search took too long' : 'search failed'
+    );
   } finally {
     void worker.terminate();
   }
