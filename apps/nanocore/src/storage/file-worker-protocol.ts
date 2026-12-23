@@ -132,6 +132,11 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'parse-scope-schema';
+      readonly scopeSchemaText: string;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'validate-notebook-candidate';
       readonly ownerScope: KnowledgeOwnerScope;
       readonly pageScopeId?: string;

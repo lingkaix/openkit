@@ -44,6 +44,7 @@ import {
   fileWorkerEnsureWorkspaceKnowledgeConfig,
   fileWorkerExists,
   fileWorkerListNotebookPages,
+  fileWorkerParseScopeSchema,
   fileWorkerReadVerifiedText,
   fileWorkerSyncTree,
   fileWorkerWriteAtomic,
@@ -83,11 +84,7 @@ import {
 } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
 import { pageDigest, validateNotebookCandidate } from './notebook-validation.js';
-import {
-  attributedNotebookPageBytes,
-  createDefaultScopeKnowledgeSchemaText,
-  parseScopeKnowledgeSchema,
-} from './okf.js';
+import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -634,7 +631,7 @@ export async function loadNotebookForHead(
     head.schemaContent,
     signal
   );
-  const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
+  const parsedSchema = await fileWorkerParseScopeSchema(scopeSchemaText, signal);
   if (!parsedSchema.ok) throw new NotebookError('recovery_required');
   const notebook = new KnowledgeNotebook({
     repositoryPath: notebookRepoPath(workspaceRoot),
@@ -654,7 +651,7 @@ export async function decodeWorkspaceSourcePointers(
   rawPointers: Readonly<Record<string, string>>
 ): Promise<Map<string, SourcePointer>> {
   const result = new Map<string, SourcePointer>();
-  const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
+  const parsedSchema = await fileWorkerParseScopeSchema(scopeSchemaText);
   for (const [id, content] of Object.entries(rawPointers)) {
     result.set(
       id,

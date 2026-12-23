@@ -20,6 +20,7 @@ import type {
   ConfigSaveResult,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type { ParseScopeKnowledgeSchemaResult } from '../knowledge/okf.js';
 import type {
   ReadTranscriptInput,
   ReadTranscriptResult,
@@ -94,6 +95,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
@@ -606,6 +608,17 @@ export function fileWorkerReadNotebookPages(
       ownerKind: input.ownerKind,
       scopeSchemaText: input.scopeSchemaText,
     },
+    signal
+  );
+}
+
+export function fileWorkerParseScopeSchema(
+  scopeSchemaText: string,
+  signal?: AbortSignal
+): Promise<ParseScopeKnowledgeSchemaResult> {
+  // The file worker already parses this schema when it reads pages; Main only needs the same answer.
+  return sharedFileWorker.call<ParseScopeKnowledgeSchemaResult>(
+    { kind: 'parse-scope-schema', scopeSchemaText },
     signal
   );
 }

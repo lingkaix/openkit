@@ -1045,6 +1045,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       return answer;
     }
 
+    case 'parse-scope-schema': {
+      // loadNotebookForHead and Source decode used to parse the Scope Schema YAML on Main.
+      return parseScopeKnowledgeSchema(request.scopeSchemaText);
+    }
+
     case 'validate-notebook-candidate': {
       // knowledge.notebook.create used to parse every candidate page on Main; 300 pages held Main ~100 ms.
       const registeredSources = new Map<string, string | null>();
