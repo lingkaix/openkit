@@ -34,7 +34,9 @@ The Turn that gets the message names the files in `fileInputs`, and their bytes 
 
 Core checks everything about a message before it stores the first byte of a file, and again after the last one. A message that needs the confirmation of `A-POL-53` is refused before its files are sent. A repeat of an accepted message needs no bytes.
 
-An accepted message has all its files, exact and durable. A refused, cut or wrong transfer leaves no Turn, no message and no file. When Core stops during a transfer, the next start removes what arrived. When Core stops between the move of the files and the commit, the files stay without a Turn. No reader takes them for files of a message, and the same request replaces them.
+An accepted message has all its files, exact and durable. A refused, cut or wrong transfer leaves no Turn, no message and no file. When Core stops during a transfer, the next start removes what arrived. A write can also fail between the move of the files and its commit. No reader takes such files for files of a message, and the same request replaces them. They enter no export and no backup: Core removes them when it starts and before each copy of the Workspace, while nobody writes. It removes them, and does not only skip them, because the deletion of a Workspace refuses a file that the last copy does not name.
+
+Core removes only files of a Turn that the history does not know: no Turn and no entry has this Turn ID. When the history knows the Turn, every file stays, also one that the Turn does not name. All files of a Turn move at once, so such a file shows a damaged record, and it can be the only original.
 
 A Worker gets each file as an original beside its Context Package, with the beginning of a text file to read first as long as the package has room. An Agent that may work for a Thread but not read it gets the files too, because they are a part of the message. The Assistant gets the text of the files up to one limit for the whole question, and the names of the others.
 

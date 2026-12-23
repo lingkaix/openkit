@@ -486,7 +486,6 @@ describe('the files of a message', () => {
     const left = [
       placeOf(core.dataRoot, threadId, `tu_${randomUUID()}`, 0),
       placeOf(core.dataRoot, `th_${randomUUID()}`, `tu_${randomUUID()}`, 0),
-      placeOf(core.dataRoot, threadId, turn.id, 1),
     ];
     for (const path of left) await putFile(path, 'A lost osprey');
     const backupId = newBackupId();
@@ -503,6 +502,32 @@ describe('the files of a message', () => {
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     expect(await filesWith(next, 'A lost osprey')).toEqual([]);
     expect(String(await readFile(accepted))).toBe('Only merlin.');
+  });
+
+  it.each([
+    ['loses the list of its files', '"fileHnputs":['],
+    ['cannot be read', '"fileInputs":{'],
+  ])('stay when the record of their message %s', async (_, damaged) => {
+    const { core } = await openWorkers(seed);
+    const { threadId, send } = await writer(core);
+    const message = { input: 'Keep it.' };
+    const files = [textFile('one.txt', 'Only merlin.')];
+    const requestId = randomUUID();
+    const { turn } = ok(await send(message, files, requestId));
+    await core.stop();
+    const databases = join(core.dataRoot, 'workspaces', seed.team.workspaceId, 'db');
+    const [database] = await readdir(databases);
+    const path = join(databases, database!);
+    const intact = String(await readFile(path, 'latin1'));
+    await writeFile(path, intact.replaceAll('"fileInputs":[', damaged), 'latin1');
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await copies(next);
+    expect(String(await readFile(placeOf(core.dataRoot, threadId, turn.id, 0)))).toBe(
+      'Only merlin.'
+    );
+    const { ask } = inThread(next, threadId);
+    expect((await ask(message, files, requestId)).status).toBeGreaterThanOrEqual(400);
   });
 
   it('are complete before a repeat says that Core has the message', async () => {

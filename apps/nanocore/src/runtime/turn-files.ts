@@ -53,8 +53,11 @@ export function publishTurnFiles(
 }
 
 /**
- * Removes the files of messages that Core did not accept: no Turn names them. Nobody writes to the
- * Workspace meanwhile. The files of a Turn that cannot be read stay.
+ * Removes the files of messages that Core did not accept: nothing in the history knows their Turn.
+ * Nobody writes to the Workspace meanwhile.
+ *
+ * When the history knows the Turn, everything stays. A write moves all files of a Turn at once, so a
+ * file that such a Turn does not name shows a damaged record, and it can be an original.
  */
 export function removeFilesWithoutTurn(tx: StorageReadTx, workspaceRoot: string): void {
   // It follows no link.
@@ -68,17 +71,13 @@ export function removeFilesWithoutTurn(tx: StorageReadTx, workspaceRoot: string)
     for (const turnId of directoriesIn(join(workspaceRoot, 'threads', threadId, 'turns'))) {
       const directory = join(workspaceRoot, directoryOf(threadId, turnId));
       if (!directoriesIn(dirname(directory)).includes(basename(directory))) continue;
-      const turn = tx.get<{ readonly files: number | null }>(
-        `SELECT CASE WHEN json_valid(record_json)
-           THEN coalesce(json_array_length(record_json, '$.fileInputs'), 0) END AS files
-         FROM control_turns WHERE id = ? AND thread_id = ?`,
+      const known = tx.get(
+        `SELECT 1 FROM control_turns WHERE id = ?
+         UNION ALL SELECT 1 FROM control_product_entries WHERE turn_id = ? LIMIT 1`,
         turnId,
-        threadId
+        turnId
       );
-      if (!turn) removePrivateTreeSync(directory);
-      else if (turn.files !== null)
-        for (const ordinal of readdirSync(directory))
-          if (!(Number(ordinal) < turn.files)) removePrivateTreeSync(join(directory, ordinal));
+      if (!known) removePrivateTreeSync(directory);
     }
 }
 
