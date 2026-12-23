@@ -12,7 +12,11 @@ import {
   ok,
   startCore,
 } from '../test-support/core-process.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   accepted,
   endOfTask,
@@ -346,6 +350,38 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
       await putBack();
     }
     ok(await backUp(core));
+  }, 180_000);
+
+  it('is refused when the disk does not give back a search of an agent inside Core', async () => {
+    // A-STO-30: the Knowledge Manager keeps its searches where the ones of a Worker are.
+    const core = await start(await copyRoot(written));
+    const { workspaceId, owner } = seed.team;
+    const question = { workspaceId, question: 'What is on the page lapwing?' };
+    provider.answer = (request) => {
+      // biome-ignore lint/suspicious/noExplicitAny: A result is read by its documented members.
+      const found = lastToolResult(request) as any;
+      const use = (name: string, input: object) => ({ toolCalls: [{ name, arguments: input }] });
+      if (found === undefined) return use('knowledge_retrieval', { query: 'lapwing' });
+      const answer = { answer: 'Nothing.', citationIds: [], uncertainty: 'Nobody knows.' };
+      return use('knowledge_result', answer);
+    };
+    const { threadId, turnId } = ok(await core.call('knowledge.ask', question, owner.session));
+    const [trace, ...others] = await filesBelow(
+      placeOf(core),
+      join('threads', threadId, 'turns', turnId, 'retrieval-traces')
+    );
+    expect(others).toEqual([]);
+    const ofWorker = (await filesBelow(placeOf(core), 'threads')).find(
+      (path) => path.includes(task.turnId) && path.includes('/retrieval-traces/')
+    );
+    const openWorker = await close(core, ofWorker!);
+    const lost = [{ turnId: task.turnId, path: ofWorker, state: 'missing' }];
+    expect(lostIn(ok(await backUp(core)))).toEqual(lost);
+    const open = await close(core, trace!);
+    expect(await backUp(core)).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
+    await open();
+    await openWorker();
+    expect(lostIn(ok(await backUp(core)))).toEqual([]);
   }, 180_000);
 
   it('is refused while the Worker still works, and made once its work ended', async () => {
