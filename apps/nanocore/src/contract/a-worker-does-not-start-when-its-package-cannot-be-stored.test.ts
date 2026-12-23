@@ -2,7 +2,6 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -56,6 +55,5 @@ describe('a Worker whose package cannot be stored', () => {
 
     await host.disconnect();
     await core.stop();
-    await shutdownCoreStorageClient(core.dataRoot);
   });
 });

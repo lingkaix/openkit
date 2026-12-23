@@ -12,7 +12,6 @@ import {
   type WorkerSeed,
   type WorkerTask,
 } from '../test-support/outside-host.js';
-import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 
 /*
@@ -98,7 +97,6 @@ describe('a Worker whose start cannot be recorded', () => {
 
     await host.disconnect();
     await core.stop();
-    await shutdownCoreStorageClient(core.dataRoot);
   });
 
   /** One Turn that ends without the Host being asked to start its Worker. */
@@ -157,6 +155,5 @@ describe('a Worker whose start cannot be recorded', () => {
 
     await host.disconnect();
     await core.stop();
-    await shutdownCoreStorageClient(core.dataRoot);
   });
 });

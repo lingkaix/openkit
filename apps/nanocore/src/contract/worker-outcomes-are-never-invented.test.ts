@@ -214,6 +214,54 @@ describe('the files a Host sends for a Worker', () => {
     await host.disconnect();
     await core.stop();
   });
+
+  it.each([true, false])(
+    'finish after a report of no new files, and a later Turn stores files, still changing: %s',
+    async (stillChanging) => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      const archive = (mark: number) =>
+        Buffer.from(`OPENKIT_ARCHIVE_V1\nfile:report.md\ncontent:${mark}\n`);
+      const leave = async (turn: WorkerTurn, mark: number) => {
+        host.leave(turn, archive(mark));
+        await completeTurn(turn);
+      };
+
+      host.worker = (turn) => leave(turn, 1);
+      const first = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
+
+      host.worker = completeTurn;
+      host.collected = (mode) =>
+        mode === 'capture' ? { outcome: 'no_new_head', unstable: stillChanging } : undefined;
+      const second = await startTask(core, workspaceId, owner, first.threadId);
+      const ended = await endOfTask(core, host, second, owner);
+      expect(ended.status).toBe('completed');
+      expect(await filesOf(core, second.turnId)).toContainEqual(
+        expect.objectContaining({
+          action: 'files.capture.published',
+          outcome: 'succeeded',
+          summary: expect.stringContaining('no_new_head'),
+        })
+      );
+
+      host.collected = () => undefined;
+      host.worker = (turn) => leave(turn, 3);
+      const third = await startTask(core, workspaceId, owner, first.threadId);
+      expect((await endOfTask(core, host, third, owner)).status).toBe('completed');
+
+      await core.kill();
+      await host.disconnect();
+      const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      await host.connect();
+      host.worker = (turn) => leave(turn, 4);
+      const fourth = await startTask(again, workspaceId, owner, first.threadId);
+      expect((await endOfTask(again, host, fourth, owner)).status).toBe('completed');
+      await host.disconnect();
+      await again.stop();
+    },
+    240_000
+  );
 });
 
 describe('a Worker Task after a crash of Core', () => {
