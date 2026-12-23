@@ -183,7 +183,7 @@ impl NanoHostOpenShellClient {
             .await
         {
             Ok(IncarnationCreate::Ready(sandbox)) => Ok(sandbox),
-            Err(IncarnationCreateFailure::Unproved(error, _)) => Err(error),
+            Err(IncarnationCreateFailure::Unproved(error)) => Err(error),
             Ok(IncarnationCreate::Rejected(_))
             | Err(IncarnationCreateFailure::ObservationUnproved(_)) => Err(AddressError::Unknown),
         }
@@ -250,48 +250,6 @@ impl NanoHostOpenShellClient {
     ) -> mpsc::UnboundedReceiver<(String, String)> {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.fixture_accepted_create = Some(sender);
-        receiver
-    }
-
-    /// Authenticates the stock provider's admitted identity before its delayed provisioning ends.
-    pub async fn fixture_dispatch_pending_create(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-        original_intent: &str,
-        mut spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-        projection: &Path,
-    ) -> Result<String, AddressError> {
-        bound.create_labels(original_intent, &mut spec.labels)?;
-        let request = Self::sandbox_create_request(
-            spec,
-            policy,
-            (mounts, Some(projection)),
-            bound.name().to_owned(),
-            bound.scope().workspace,
-        )
-        .map_err(|_| AddressError::Conflict)?;
-        let response = self
-            .connected()
-            .map_err(|_| AddressError::Unknown)?
-            .raw_grpc()
-            .create_sandbox(request)
-            .await
-            .map_err(|_| AddressError::Unknown)?;
-        let meta = response
-            .into_inner()
-            .sandbox
-            .and_then(|sandbox| sandbox.metadata)
-            .ok_or(AddressError::Unknown)?;
-        bound.observe(&meta.workspace, &meta.name, &meta.id, &meta.labels)?;
-        Ok(meta.id)
-    }
-
-    /// Observes real Create dispatches, including refused provider calls.
-    pub fn fixture_track_create_dispatch(&mut self) -> mpsc::UnboundedReceiver<String> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        self.fixture_create_dispatch = Some(sender);
         receiver
     }
 

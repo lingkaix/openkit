@@ -169,25 +169,25 @@ async fn write_credential_slot_secret_seals_at_delivery_and_cleans_staged_dirs_o
     }
 }
 
-
 #[tokio::test]
 async fn refuse_provider_material_for_wrong_sandbox_and_wipe_it() {
-    use crate::boundary_tests::test_support::session_fixture::{admit, collection_facts, resident, sandbox, test_session};
+    use crate::boundary_tests::test_support::session_fixture::{
+        admit, collection_facts, resident, sandbox, test_session,
+    };
     use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant::Run};
     use crate::epoch_runtime::EpochCoordinator;
     use crate::exec_core::{Clock, PublicationDecision, PublicationProposal, ReceiptStore};
     use serde_json::json;
 
-    let root = crate::boundary_tests::session_test_peer::FixtureRoot(std::env::temp_dir().join(
-        format!(
+    let root =
+        crate::boundary_tests::session_test_peer::FixtureRoot(std::env::temp_dir().join(format!(
             "nanohost-rg-b8-provider-iso-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ),
-    ));
+        )));
     fs::create_dir_all(&root.0).unwrap();
     let (host, _) = EpochCoordinator::collection_fixture(&root.0);
     let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
@@ -197,7 +197,8 @@ async fn refuse_provider_material_for_wrong_sandbox_and_wipe_it() {
         &inputs.rebuild_marker,
         &inputs.selection_context,
         host.physical_epoch(),
-    ).unwrap();
+    )
+    .unwrap();
     let mut s = test_session(&host, store);
     let id = EpochCoordinator::COLLECTION_FIXTURE_ID;
     resident(&mut s, "native-a".into());
@@ -212,7 +213,11 @@ async fn refuse_provider_material_for_wrong_sandbox_and_wipe_it() {
     assert_eq!(
         s.control.publish(
             create.key.clone(),
-            PublicationProposal::NewSandboxFacts { sandbox_id: other.into(), facts, carrier: None },
+            PublicationProposal::NewSandboxFacts {
+                sandbox_id: other.into(),
+                facts,
+                carrier: None
+            },
             s.clock.now()
         ),
         PublicationDecision::Accepted
@@ -220,7 +225,9 @@ async fn refuse_provider_material_for_wrong_sandbox_and_wipe_it() {
     assert_eq!(
         s.control.publish(
             create.key,
-            PublicationProposal::TransitionRunning { facts: json!({"state":"created"}) },
+            PublicationProposal::TransitionRunning {
+                facts: json!({"state":"created"})
+            },
             s.clock.now()
         ),
         PublicationDecision::Accepted

@@ -42,10 +42,6 @@ impl AttemptGrant {
 }
 
 impl AttemptExitNotice {
-    pub(crate) fn returned_bridge_ready_for_test(&self) -> bool {
-        self.returns.bridge.as_ref().is_some_and(|b| b.is_alive())
-    }
-
     pub(crate) fn for_unit_test(
         key: AttemptKey,
         outcome: ExecutorOutcome,

@@ -208,59 +208,6 @@ pub async fn observe_from_sources_with_ctx(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub async fn observe_from_sources_with_handle(
-    handle: Option<&crate::exec_core::AttemptHandle>,
-    ctx: &crate::exec_core::ExecCtx,
-    socket: &std::path::Path,
-    sandbox_id: &str,
-    sandbox_name: &str,
-    docker_binary: &std::path::Path,
-    proc_root: &std::path::Path,
-    cgroup_root: &std::path::Path,
-) -> Option<serde_json::Value> {
-    if let Some(handle) = handle {
-        observe_from_sources(
-            handle,
-            socket,
-            sandbox_id,
-            sandbox_name,
-            docker_binary,
-            proc_root,
-            cgroup_root,
-        )
-        .await
-    } else {
-        #[cfg(test)]
-        {
-            observe_from_sources_with_ctx(
-                ctx,
-                socket,
-                sandbox_id,
-                sandbox_name,
-                docker_binary,
-                proc_root,
-                cgroup_root,
-            )
-            .await
-        }
-        #[cfg(not(test))]
-        {
-            let _ = (
-                ctx,
-                socket,
-                sandbox_id,
-                sandbox_name,
-                docker_binary,
-                proc_root,
-                cgroup_root,
-            );
-            None
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn observe_from_sources(
     handle: &crate::exec_core::AttemptHandle,

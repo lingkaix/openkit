@@ -1278,21 +1278,6 @@ impl Drop for MaterialUnit {
     }
 }
 
-/// Independent observer for checking whether a `StagedTempDir` has been cleaned off-loop.
-#[derive(Clone, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub struct StagedDirCleanupObserver {
-    cleaned: Arc<AtomicBool>,
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl StagedDirCleanupObserver {
-    /// Returns true once `StagedTempDir::remove_now()` has succeeded.
-    pub fn is_cleaned(&self) -> bool {
-        self.cleaned.load(Ordering::SeqCst)
-    }
-}
-
 /// Non-secret disk staging directory removed on the isolated cleanup lane before `AttemptExited` (D8).
 #[derive(Debug)]
 pub struct StagedTempDir {
@@ -1337,13 +1322,6 @@ impl StagedTempDir {
     /// Returns the root path of the staging directory.
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    /// Returns an independent observer for off-loop cleanup completion.
-    pub fn cleanup_observer(&self) -> StagedDirCleanupObserver {
-        StagedDirCleanupObserver {
-            cleaned: Arc::clone(&self.cleaned),
-        }
     }
 
     /// Writes a non-secret file inside the staging directory with `0o600` permissions.

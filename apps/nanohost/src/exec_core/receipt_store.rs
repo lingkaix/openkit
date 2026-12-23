@@ -23,8 +23,6 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use super::capabilities::CredentialSelectionContext;
 #[cfg(test)]
 use super::fixtures::ReconnectGateHook;
-#[cfg(test)]
-use super::kernel::{HostKernel, KernelAction, KernelEvent};
 use crate::contract::StorageAttachmentRequest;
 
 /// Single filesystem abstraction for all `ReceiptStore` disk operations (Clean Room 3).
@@ -817,7 +815,7 @@ pub struct ReceiptRecord {
 #[cfg(test)]
 enum CreateAdmission {
     First,
-    Replay(CreateOutcome),
+    Replay,
 }
 
 /// Durable stop admission either authorizes first teardown, reports in-flight, or replays (G5).
@@ -825,14 +823,7 @@ enum CreateAdmission {
 enum StopAdmission {
     First,
     InFlight,
-    Replay {
-        #[allow(dead_code)]
-        storage_ref: String,
-        #[allow(dead_code)]
-        scope_digest: String,
-        attachment_generation: u64,
-        outcome_digest: String,
-    },
+    Replay,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

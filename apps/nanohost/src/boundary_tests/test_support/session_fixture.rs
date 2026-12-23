@@ -532,9 +532,6 @@ async fn serve_connection(
 
 type HostFuture = Pin<Box<dyn Future<Output = Result<(), crate::NanoHostRunFailure>>>>;
 
-/// Hold the first connection's work after its first exchange. The next
-/// connection must keep both an in-flight route and a fresh route.
-
 pub(crate) fn sandbox_object(mut input: Value, origin: &str) -> Value {
     let q = input.as_object_mut().unwrap().remove("requestId").unwrap();
     let mut spec = input.clone();
@@ -1399,8 +1396,8 @@ pub(super) async fn start_stock_gateway_peer(
                                 }
                             });
                             // The Worker polls over nested H2, also after a poll without an answer.
-                            let shim_task = if let Some(payload) = worker_poll {
-                                Some(tokio::spawn(async move {
+                            let shim_task = worker_poll.map(|payload| {
+                                tokio::spawn(async move {
                                     let (mut send_req, conn) =
                                         match h2::client::handshake(shim_side).await {
                                             Ok(pair) => pair,
@@ -1433,10 +1430,8 @@ pub(super) async fn start_stock_gateway_peer(
                                     }
                                     // Keep nested H2 bridge open until NanoHost closes ForwardTcp on bridge.close.
                                     let _ = driver.await;
-                                }))
-                            } else {
-                                None
-                            };
+                                })
+                            });
                             let mut pending = Vec::<u8>::new();
                             while let Some(Ok(chunk)) = body.data().await {
                                 let _ = body.flow_control().release_capacity(chunk.len());

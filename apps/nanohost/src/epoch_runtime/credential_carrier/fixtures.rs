@@ -2,25 +2,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::path::Path;
-use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
 use super::{CredentialCarrier, CredentialMount, INVALID};
 
 impl CredentialCarrier {
-    pub(crate) fn empty_for_test(root: &Path, sandbox_id: &str) -> Self {
-        Self {
-            namespace: None,
-            root: root.to_path_buf(),
-            sandbox_id: sandbox_id.to_owned(),
-            bindings: Vec::new(),
-            mount_points: Vec::new(),
-            projection: None,
-            staged_secrets: Mutex::new(Vec::new()),
-        }
-    }
-
     pub(crate) fn import(
         &mut self,
         sandbox_id: &str,

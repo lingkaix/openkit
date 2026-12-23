@@ -65,16 +65,3 @@ pub(crate) async fn fetch_transfer_import_bytes(
     )
     .await
 }
-
-pub(crate) async fn exchange_objects(
-    authority: &str,
-    sender: &mut h2::client::SendRequest<Bytes>,
-    inventory: &crate::contract::HostObjectInventory,
-) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
-    super::nanocore_session::exchange_objects_inner(
-        authority,
-        &SessionSender::for_test(sender.clone()),
-        inventory,
-    )
-    .await
-}

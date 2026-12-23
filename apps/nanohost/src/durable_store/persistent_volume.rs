@@ -1437,33 +1437,6 @@ impl PersistentVolumeStore {
     }
 
     #[cfg(test)]
-    fn docker_output(&self, arguments: &[&str]) -> Result<Vec<u8>, &'static str> {
-        let deadline = ExecDeadline::from_std_deadline(Instant::now() + DOCKER_TIMEOUT);
-        let mut child = self
-            .docker_command()
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|_| "private Docker inspection failed")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("private Docker inspection failed")?;
-        let reader = NonBlockingPipeReader::new(stdout, || {
-            deadline.check().map_err(|_| ())?;
-            Ok(deadline.remaining())
-        })
-        .map_err(|_| "private Docker inspection failed")?;
-        let output = read_bounded(reader, MAX_DOCKER_INSPECT_BYTES);
-        if wait_child(&mut child, DOCKER_TIMEOUT).is_err() {
-            return Err("private Docker inspection failed");
-        }
-        output.map_err(|_| "private Docker inspection failed")
-    }
-
-    #[cfg(test)]
     fn docker_extract_seed(
         &self,
         container: &str,

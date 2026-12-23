@@ -43,14 +43,15 @@ async fn ready_peer(
         let (request, mut respond) = request.unwrap();
         let path = request.uri().path().to_owned();
         let mut body = request.into_body();
-        let bytes = crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
-            &mut connection,
-            &mut body,
-            false,
-        )
-        .await
-        .unwrap()
-        .expect("complete fixture request");
+        let bytes =
+            crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
+                &mut connection,
+                &mut body,
+                false,
+            )
+            .await
+            .unwrap()
+            .expect("complete fixture request");
         if path == "/api/nanohost/transport/session/admit" {
             assert!(!admitted);
             assert_eq!(bytes, b"{}");

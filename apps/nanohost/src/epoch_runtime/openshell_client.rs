@@ -37,10 +37,8 @@ use tower::{Service, ServiceExt, service_fn};
 use super::credential_carrier::StorageMount;
 use super::environment_provider::{AbsenceProof, Absent, EnvironmentProvider, ProviderInventory};
 #[cfg(test)]
-use super::fault::CreateUncertainty;
-use super::fault::{
-    CreateCertaintyLossPoint, EpochFault, WatchedTask, record_task_abort, record_task_return,
-};
+use super::fault::{CreateCertaintyLossPoint, CreateUncertainty};
+use super::fault::{EpochFault, WatchedTask, record_task_abort, record_task_return};
 #[cfg(test)]
 use super::fixtures::{
     KeepAbsent, KeepPresent, LifecycleEffectError, Present, fixture_finished_watched_task,
@@ -2068,6 +2066,7 @@ where
                 EpochFault::TerminalSession => "terminal-session-failure",
                 EpochFault::MemberExited(_) => "member-exited",
                 EpochFault::IdentityMismatch => "identity-mismatch",
+                #[cfg(test)]
                 EpochFault::CreateOutcomeUncertain(_) => "create-outcome-uncertain",
                 EpochFault::DeleteOutcomeUncertain => "delete-outcome-uncertain",
             });
@@ -2241,17 +2240,14 @@ pub(super) async fn dormant_provider_create_inner(
 /// Distinguishes a closed provider request from uncertain Create delivery.
 pub enum IncarnationCreateFailure {
     /// No trustworthy error reply or ready object was received.
-    Unproved(
-        AddressError,
-        #[cfg_attr(not(test), allow(dead_code))] CreateCertaintyLossPoint,
-    ),
+    Unproved(AddressError),
     /// The peer replied, but the exact scoped inventory could not be proved.
     ObservationUnproved(&'static str),
 }
 
 impl From<AddressError> for IncarnationCreateFailure {
     fn from(error: AddressError) -> Self {
-        Self::Unproved(error, CreateCertaintyLossPoint::CreateRequestUnproved)
+        Self::Unproved(error)
     }
 }
 
@@ -2364,7 +2360,7 @@ impl NanoHostOpenShellClient {
             .await
         {
             Ok(IncarnationCreate::Ready(sandbox)) => Ok(sandbox),
-            Err(IncarnationCreateFailure::Unproved(error, _)) => Err(error),
+            Err(IncarnationCreateFailure::Unproved(error)) => Err(error),
             Ok(IncarnationCreate::Rejected(_))
             | Err(IncarnationCreateFailure::ObservationUnproved(_)) => Err(AddressError::Unknown),
         }
@@ -2485,28 +2481,14 @@ impl NanoHostOpenShellClient {
                         .inspect_incarnation_inner(bound)
                         .await
                         .and_then(|sandbox| sandbox.ok_or(AddressError::Unknown))
-                        .map_err(|error| {
-                            IncarnationCreateFailure::Unproved(
-                                error,
-                                CreateCertaintyLossPoint::ReadyObservationUnproved,
-                            )
-                        })?;
+                        .map_err(IncarnationCreateFailure::Unproved)?;
                     if observed.id != accepted_id {
                         return Err(AddressError::Conflict.into());
                     }
                     match observed.phase {
                         SandboxPhase::Ready => return Ok(IncarnationCreate::Ready(observed)),
-                        SandboxPhase::Error => {
-                            return Err(IncarnationCreateFailure::Unproved(
-                                AddressError::Unknown,
-                                CreateCertaintyLossPoint::ReadyErrorPhase,
-                            ));
-                        }
-                        SandboxPhase::Deleting => {
-                            return Err(IncarnationCreateFailure::Unproved(
-                                AddressError::Unknown,
-                                CreateCertaintyLossPoint::ReadyObservationUnproved,
-                            ));
+                        SandboxPhase::Error | SandboxPhase::Deleting => {
+                            return Err(AddressError::Unknown.into());
                         }
                         _ => {
                             if deadline

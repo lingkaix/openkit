@@ -20,4 +20,4 @@ pub(crate) use nanocore_session::{
 };
 
 #[cfg(test)]
-pub(crate) use fixtures::{exchange_objects, fetch_transfer_import_bytes, run_outer_session};
+pub(crate) use fixtures::{fetch_transfer_import_bytes, run_outer_session};

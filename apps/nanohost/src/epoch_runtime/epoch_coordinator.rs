@@ -61,7 +61,7 @@ use super::fixtures::tests::{
 #[cfg(test)]
 use super::fixtures::{
     INCARNATION_STOP_ALLOWANCE, IncarnationResources, LifecycleEffectError, LifecycleEffectOutput,
-    ReservedCreate, StopIncarnationError, race_cancel_deadline,
+    StopIncarnationError, race_cancel_deadline,
 };
 use super::route_projection::OuterRouteProjection;
 use super::source_projection::SourceProjection;
@@ -78,9 +78,8 @@ use crate::durable_store::PersistentVolumeStore;
 use super::credential_carrier::StorageMount;
 #[cfg(test)]
 use super::openshell_client::{
-    IncarnationCreate, IncarnationCreateFailure, LifecycleEffectKind, LifecycleEffectRequest,
-    LifecycleEffectResult, WorkerBootstrapCompletion, WorkerBootstrapMonitor,
-    WorkerBootstrapRequest,
+    LifecycleEffectKind, LifecycleEffectRequest, LifecycleEffectResult, WorkerBootstrapCompletion,
+    WorkerBootstrapMonitor, WorkerBootstrapRequest,
 };
 #[cfg(test)]
 use super::sandbox_bridge::{
@@ -1589,16 +1588,6 @@ impl EpochCoordinator {
         }))
     }
 
-    /// Runs off-loop readiness checks against `SharedReceiptStore` (O1, D6).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn execute_readiness_check_shared(
-        input: ReadinessCheckInput,
-        receipts: crate::exec_core::SharedReceiptStore,
-    ) -> Result<ReadinessCheckOutput, (&'static str, Vec<(String, String)>)> {
-        Self::execute_readiness_check_cancellable(input, receipts, Arc::new(AtomicBool::new(false)))
-            .await
-    }
-
     /// Runs off-loop readiness checks against `SharedReceiptStore` with inter-stage cancellation
     /// (R2-4 C4: read-only probes stop at stage boundaries when the session attempt ends).
     pub async fn execute_readiness_check_cancellable(
@@ -1867,15 +1856,6 @@ impl EpochCoordinator {
                 live_mounts: output.live_mounts.into_iter().collect(),
             },
         ))
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn commit_readiness_check(
-        &mut self,
-        output: ReadinessCheckOutput,
-    ) -> Result<(), &'static str> {
-        let (state, inventory) = self.prepare_readiness_inventory_commit(output)?;
-        state.record_readiness_inventory(inventory)
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
@@ -2158,203 +2138,6 @@ impl EpochCoordinator {
             attachment_generation: incarnation.storage.attachment_generation,
             stopped: incarnation.stop_deadline.is_some(),
         }
-    }
-
-    /// A scoped Create failure must not end an independent original on the same Epoch.
-    #[cfg(test)]
-    fn has_create_sibling(&self, incarnation_id: &str) -> bool {
-        self.incarnation_bindings().is_some_and(|bindings| {
-            bindings
-                .admitted_slots
-                .keys()
-                .any(|candidate| candidate != incarnation_id)
-        })
-    }
-
-    /// Creates the exact original once and binds its verified native object identity.
-    #[cfg(test)]
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-    fn create_reserved_incarnation_inner(
-        &mut self,
-        request: &LifecycleEffectRequest,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-    ) -> Result<ReservedCreate, &'static str> {
-        self.create_reserved_incarnation_before(
-            request,
-            spec,
-            policy,
-            mounts,
-            Instant::now() + Duration::from_secs(120),
-            None,
-        )
-    }
-
-    /// Creates the exact original once bounded by `deadline` and optional `cancel` (G4, G8).
-    #[cfg(test)]
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-    fn create_reserved_incarnation_before(
-        &mut self,
-        request: &LifecycleEffectRequest,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-        deadline: Instant,
-        cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
-    ) -> Result<ReservedCreate, &'static str> {
-        use crate::contract::BoundAddress;
-
-        let id = self
-            .incarnation_id_for_name(request.sandbox_id())
-            .ok_or("sandbox Create has no original reservation")?
-            .to_owned();
-        let incarnation = self
-            .incarnation_bindings()
-            .and_then(|bindings| bindings.admitted_slots.get(&id))
-            .ok_or("sandbox Create has no original reservation")?;
-        if incarnation.original_request != request.request_id()
-            || incarnation.attempt != request.attempt_lineage()
-            || incarnation.native_id.is_some()
-            || incarnation.stop_deadline.is_some()
-        {
-            return Err("sandbox Create original reservation conflicts");
-        }
-        let projection = self
-            .source_projection
-            .as_ref()
-            .map(|projection| projection.prepare(request.sandbox_id(), mounts))
-            .transpose()?;
-        if let Some(ingress) = &self.docker_ingress {
-            ingress.admit(request.sandbox_id())?;
-        }
-        if let Some(path) = &projection
-            && let Some(row) = self.live_sandboxes.get_mut(&id)
-            && let Some(carrier) = row.credentials.as_mut()
-            && let Some(first) = mounts.iter().position(|mount| mount.credential.is_some())
-        {
-            carrier.record_projection(path.clone(), first);
-            row.credential_view = Some(carrier.mount_view());
-        }
-        if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
-        {
-            return Err("sandbox Create deadline exceeded");
-        }
-        let started = Instant::now();
-        let create_deadline = deadline.min(Instant::now() + Duration::from_secs(120));
-        let result = {
-            let incarnation = self
-                .incarnation_bindings()
-                .and_then(|bindings| bindings.admitted_slots.get(&id))
-                .ok_or("sandbox Create lost its original reservation")?;
-            let scope = self.incarnation_scope();
-            let mut rows = [self.incarnation_row(incarnation)];
-            let address = BoundAddress::from_rows(scope, &mut rows, &incarnation.id)
-                .map_err(|_| "sandbox Create original address conflicts")?;
-            {
-                self.runtime.block_on(race_cancel_deadline(
-                    self.client.create_projected_incarnation(
-                        &address,
-                        request.request_id(),
-                        spec,
-                        policy,
-                        (mounts, projection.as_deref()),
-                        tokio::time::Instant::from_std(create_deadline),
-                    ),
-                    create_deadline,
-                    cancel,
-                ))
-            }
-            .map_err(|_| "sandbox Create interrupted after contact")?
-        };
-        let sandbox = match result {
-            Ok(IncarnationCreate::Ready(sandbox)) => sandbox,
-            Ok(IncarnationCreate::Rejected(resident)) => {
-                let original = self
-                    .incarnation_bindings_mut()
-                    .and_then(|bindings| bindings.admitted_slots.get_mut(&id))
-                    .ok_or("sandbox Create lost its original reservation")?;
-                let absent = resident.is_none();
-                original.native_id = resident.map(|sandbox| sandbox.id);
-                let id = original.id.clone();
-                let epoch = self.physical_epoch.clone();
-                let stopped = self
-                    .stop_selected_incarnation(
-                        &id,
-                        &epoch,
-                        request.sandbox_id(),
-                        absent,
-                        deadline,
-                        cancel,
-                    )
-                    .map_err(|_| "sandbox Create rejected cleanup identity conflicts")?;
-                if stopped.state != "deleted" {
-                    return Err("sandbox Create rejected cleanup unproved");
-                }
-                return Ok(ReservedCreate::Rejected);
-            }
-            Err(failure) => {
-                let (loss, reason) = match failure {
-                    IncarnationCreateFailure::ObservationUnproved(reason) => {
-                        (CreateCertaintyLossPoint::CreateRequestUnproved, reason)
-                    }
-                    IncarnationCreateFailure::Unproved(_, loss) => {
-                        (loss, "sandbox Create provider result unproved")
-                    }
-                };
-                if self.has_create_sibling(&id) {
-                    // Hold the uncertain writer without withdrawing an independent route.
-                    if let Some(ingress) = &self.docker_ingress {
-                        let _ = ingress.close(request.sandbox_id());
-                    }
-                } else {
-                    let _ = self.settle::<()>(Err(EpochFault::CreateOutcomeUncertain(
-                        CreateUncertainty::new(
-                            loss,
-                            request.sandbox_id(),
-                            request.request_id(),
-                            started.elapsed(),
-                        ),
-                    )));
-                }
-                return Err(reason);
-            }
-        };
-        self.incarnation_bindings_mut()
-            .and_then(|bindings| bindings.admitted_slots.get_mut(&id))
-            .ok_or("sandbox Create lost its original reservation")?
-            .native_id = Some(sandbox.id.clone());
-        let credential_mismatch = self
-            .live_sandboxes
-            .get(&id)
-            .and_then(|row| row.credentials.as_ref())
-            .is_some_and(|carrier| {
-                let obs_ctx = self.test_observe_ctx(std::time::Duration::from_secs(10));
-                {
-                    self.runtime
-                        .block_on(crate::observe::observe_credential_mounts(
-                            &obs_ctx,
-                            self.image_backend.docker_socket(),
-                            &sandbox.id,
-                            &sandbox.name,
-                        ))
-                }
-                .ok_or("credential mount proof unavailable")
-                .and_then(|rows| carrier.verify_mounts(&rows))
-                .is_err()
-            });
-        #[cfg(test)]
-        {
-            self.current_sandbox = Some(sandbox.clone());
-        }
-        self.live_sandboxes
-            .get_mut(&id)
-            .ok_or("sandbox Create lost its original resources")?
-            .sandbox = Some(sandbox);
-        if credential_mismatch {
-            return Err("sandbox Create credential mounts unproved");
-        }
-        Ok(ReservedCreate::Ready)
     }
 
     /// Selects the exact admitted row before reading its provider's live native identity.
@@ -2919,52 +2702,6 @@ impl EpochCoordinator {
         Ok(values)
     }
 
-    /// Verifies the selected image and prepares one exact retained attachment.
-    #[cfg(test)]
-    fn prepare_storage_inner(
-        &mut self,
-        sandbox_id: &str,
-        image_digest: &str,
-        request: &StorageAttachmentRequest,
-    ) -> Result<Vec<StorageMount>, &'static str> {
-        #[cfg(test)]
-        if let Some(error) = self.fixture_storage_failure {
-            return Err(error);
-        }
-        #[cfg(test)]
-        if let Some(layout) = &self.fixture_storage_layout {
-            let mut mounts: Vec<StorageMount> = self
-                .persistent_volumes
-                .attach(sandbox_id, request, layout)?
-                .into_iter()
-                .map(StorageMount::from)
-                .collect();
-            if self.has_s0_docker() {
-                return Ok(mounts);
-            }
-            // The fake Gateway has no filesystem. Project only its mount sources
-            // beneath the fixed native root; keep actual attachment bytes in TMPDIR.
-            for mount in &mut mounts {
-                mount.source = Path::new(crate::contract::Contract::PERSISTENT_VOLUME_ROOT)
-                    .join("create-fixture")
-                    .join(
-                        mount
-                            .source
-                            .file_name()
-                            .ok_or("fixture volume name unavailable")?,
-                    );
-            }
-            return Ok(mounts);
-        }
-        let layout = self.persistent_volumes.inspect_image(image_digest)?;
-        Ok(self
-            .persistent_volumes
-            .attach(sandbox_id, request, &layout)?
-            .into_iter()
-            .map(StorageMount::from)
-            .collect())
-    }
-
     /// Removal follows exact native absence. A failure enters the existing Epoch fence.
     #[cfg(test)]
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -3005,25 +2742,6 @@ impl EpochCoordinator {
     ) -> serde_json::Value {
         self.persistent_volumes
             .inspect(storage_ref, attachment_generation)
-    }
-
-    #[cfg(test)]
-    fn has_live_incarnation_bridge(&self, id: &str) -> bool {
-        self.live_sandboxes
-            .get(id)
-            .is_some_and(|row| harness_bridge_is_live(row.bridge.as_ref(), row.bootstrap.as_ref()))
-    }
-
-    /// Reports only whether a bridge exists for poll routing, not authority for an operation.
-    #[cfg(test)]
-    fn has_live_bridge_inner(&self) -> bool {
-        #[cfg(test)]
-        if harness_bridge_is_live(self.bridge.as_ref(), self.worker_bootstrap_monitor.as_ref()) {
-            return true;
-        }
-        self.live_sandboxes
-            .keys()
-            .any(|id| self.has_live_incarnation_bridge(id))
     }
 
     /// Settles one definite native Sandbox deletion before releasing retained state.
@@ -3769,6 +3487,7 @@ fn invalidation_trigger(fault: &EpochFault) -> &'static str {
         EpochFault::TerminalSession => "terminal-session-failure",
         EpochFault::MemberExited(_) => "member-exit",
         EpochFault::IdentityMismatch => "member-identity-change",
+        #[cfg(test)]
         EpochFault::CreateOutcomeUncertain(_) => "uncertain-create",
         EpochFault::DeleteOutcomeUncertain => "uncertain-delete",
     }
@@ -3806,6 +3525,7 @@ pub(super) fn finished_watched_task(tasks: &HarnessTaskHandles) -> Option<Member
 /// Projects one fault into the closed private invalidation-report fields.
 fn invalidation_report_fields(fault: &EpochFault) -> Vec<(&'static str, String)> {
     match fault {
+        #[cfg(test)]
         EpochFault::CreateOutcomeUncertain(context) => vec![
             ("operation", "sandbox.create".to_string()),
             ("sandbox", context.sandbox_lineage.clone()),

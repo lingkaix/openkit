@@ -24,29 +24,12 @@ impl HostControl {
         )
     }
 
-    pub(crate) fn target_count_for_test(&self) -> usize {
-        self.targets.test_sandbox_state_len()
-    }
-
     pub(crate) fn sandbox_facts(&self, sandbox_id: &str) -> Option<&SandboxFacts> {
         self.targets.test_sandbox_facts(sandbox_id)
     }
 
     pub(crate) fn provider_material_count(&self, sandbox_id: &str) -> usize {
         self.targets.test_provider_material_count(sandbox_id)
-    }
-
-    pub(crate) fn set_sandbox_create_request(
-        &mut self,
-        sandbox_id: &str,
-        create_request_id: String,
-    ) {
-        self.targets
-            .test_seed_sandbox_create_request(sandbox_id, create_request_id);
-    }
-
-    pub(crate) fn static_provider_bindings(&self, sandbox_id: &str) -> Vec<StaticProviderBinding> {
-        self.targets.test_static_provider_bindings(sandbox_id)
     }
 
     pub(crate) fn provider_secret_views(&self, sandbox_id: &str) -> Vec<RevocableView> {

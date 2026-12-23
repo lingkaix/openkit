@@ -1,11 +1,11 @@
 //! R6 / T09: Core supplies incarnation IDs, not provider names. Only the
 //! proved native Sandbox may supply the bytes for a retained transfer.
 
+use crate::boundary_tests::session_test_peer::FixtureRoot;
+use crate::boundary_tests::test_support::session_fixture::{Dispatch, Observation};
 use crate::boundary_tests::test_support::session_fixture::{
     completion, resident, start, test_session,
 };
-use crate::boundary_tests::test_support::session_fixture::{Dispatch, Observation};
-use crate::boundary_tests::session_test_peer::FixtureRoot;
 use crate::contract::HostObjectKind;
 use crate::contract::sandbox_name;
 use crate::epoch_runtime::EpochCoordinator;

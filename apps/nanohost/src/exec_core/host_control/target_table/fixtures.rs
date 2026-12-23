@@ -8,10 +8,6 @@ use super::{
 };
 
 impl TargetTable {
-    pub fn test_sandbox_state_len(&self) -> usize {
-        self.sandbox_state.len()
-    }
-
     pub fn test_standing_bootstrap_count(&self) -> usize {
         self.sandbox_state
             .values()
@@ -97,23 +93,6 @@ impl TargetTable {
 
     pub fn test_provider_material_count(&self, sandbox_id: &str) -> usize {
         self.provider_material.get(sandbox_id).map_or(0, Vec::len)
-    }
-
-    pub fn test_seed_sandbox_create_request(
-        &mut self,
-        sandbox_id: &str,
-        create_request_id: String,
-    ) {
-        if let Some(owned) = self.sandbox_state.get_mut(sandbox_id) {
-            owned.original_request = create_request_id;
-        }
-    }
-
-    pub fn test_static_provider_bindings(&self, sandbox_id: &str) -> Vec<StaticProviderBinding> {
-        self.provider_material
-            .get(sandbox_id)
-            .map(|entries| entries.iter().map(|entry| entry.binding.clone()).collect())
-            .unwrap_or_default()
     }
 
     pub fn test_provider_secret_views(&self, sandbox_id: &str) -> Vec<RevocableView> {

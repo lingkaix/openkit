@@ -11,26 +11,19 @@ mod sandbox_worker;
 mod workspace_collect;
 
 #[cfg(test)]
-pub(crate) use file_transfer::{
-    H2TransferImportFetcher, OpenShellTransferClient, SandboxTransferClient, TransferImportFetcher,
-    prove_sandbox_with_ctx, run_transfer_import_attempt,
-};
+pub(crate) use file_transfer::SandboxTransferClient;
 pub(crate) use file_transfer::{TransferExportWorkerDeps, TransferImportWorkerDeps};
 
 pub(crate) use image_acquisition::ImageWorkerDeps;
 #[cfg(test)]
-pub(crate) use image_acquisition::{
-    BuildDefinition, BuildPlan, EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF,
-    ImageEffectRequest,
-};
+pub(crate) use image_acquisition::{BuildDefinition, BuildPlan, ImageEffectRequest};
 
 pub(crate) use sandbox_worker::{
     ControlPublicationMsg, OwnerControlBridge, SandboxStopWorkerDeps, SandboxWorkerDeps,
 };
 #[cfg(test)]
 pub(crate) use sandbox_worker::{
-    parse_sandbox_environment, parse_storage_attachment, stopped_writer_projection,
-    storage_targets_allowed,
+    parse_sandbox_environment, parse_storage_attachment, storage_targets_allowed,
 };
 
 pub(crate) use workspace_collect::TransferCollectWorkerDeps;

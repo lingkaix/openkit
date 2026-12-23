@@ -1046,7 +1046,7 @@ impl AttemptHandle<true> {
     ///
     /// Exists only on `AttemptHandle<true>`, minted solely for `HostObjectKind::Sandbox` +
     /// `AttemptOp::StartObject`. Only `workers::sandbox_worker::create_unwind::CreateUnwind::run`
-    /// may call this method (enforced statically by `check-host-exec.mjs`).
+    /// may call this method.
     pub async fn run_create_unwind<T, F>(&self, label: &'static str, action: F) -> Result<T, String>
     where
         F: FnOnce() -> T + Send + 'static,

@@ -28,8 +28,6 @@ pub(crate) use credential_carrier::{CredentialCarrier, StorageMount};
 
 pub(crate) use docker_image::DockerImageBackend;
 
-#[cfg(test)]
-pub(crate) use docker_ingress::DockerIngress;
 pub(crate) use docker_ingress::DockerIngressHandle;
 
 #[cfg(test)]
@@ -59,9 +57,6 @@ pub(crate) use fault::{
 };
 pub(crate) use fault::{EpochFault, MemberFailureSignal};
 
-#[cfg(test)]
-pub(crate) use mount_ops::{mount_present, unmount};
-
 pub(crate) use openshell_client::{
     IncarnationCreate, IncarnationCreateFailure, NanoHostOpenShellClient,
     StaticProviderActivationError,
@@ -85,8 +80,6 @@ pub(crate) use sandbox_bridge::{
 pub(crate) use sandbox_bridge::{FileEffectRequest, OpenSandboxBridge, RetainedExportResult};
 
 pub(crate) use source_projection::SourceProjection;
-#[cfg(test)]
-pub(crate) use source_projection::observe_readiness_containers;
 
 pub(crate) use standing_vault::StandingResourceVault;
 

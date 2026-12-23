@@ -130,12 +130,6 @@ pub struct IncarnationResources {
 
 pub const INCARNATION_STOP_ALLOWANCE: Duration = Duration::from_secs(90);
 
-/// The Create either bound a ready resident or proved and cleaned up a rejection.
-pub enum ReservedCreate {
-    Ready,
-    Rejected,
-}
-
 /// Existing lifecycle state with optional delete-only, host-observed diagnostics.
 pub struct LifecycleEffectOutput {
     /// Unchanged lifecycle result state.

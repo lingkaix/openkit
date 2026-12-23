@@ -205,12 +205,12 @@ impl ReceiptStore {
         }
         match self.read_record(request_id) {
             Ok(mut previous) => {
-                let outcome = previous.outcome.take().ok_or_else(invalid)?;
+                previous.outcome.take().ok_or_else(invalid)?;
                 previous.extensions.retain(|key, _| key == "hostBinding");
                 if previous != record {
                     return Err(invalid());
                 }
-                Ok(CreateAdmission::Replay(outcome))
+                Ok(CreateAdmission::Replay)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.write_record(&record)?;
@@ -266,12 +266,6 @@ impl ReceiptStore {
         match self.read_record(request_id) {
             Ok(mut previous) => {
                 let outcome = previous.outcome.take();
-                let prev_scope = previous
-                    .extensions
-                    .get("scopeDigest")
-                    .and_then(Value::as_str)
-                    .unwrap_or(scope_digest)
-                    .to_owned();
                 previous.extensions.clear();
                 let mut expected = record;
                 expected.extensions.clear();
@@ -279,12 +273,7 @@ impl ReceiptStore {
                     return Err(invalid());
                 }
                 match outcome {
-                    Some(CreateOutcome::Created { outcome_digest }) => Ok(StopAdmission::Replay {
-                        storage_ref: previous.storage_ref,
-                        scope_digest: prev_scope,
-                        attachment_generation: previous.attachment_generation,
-                        outcome_digest,
-                    }),
+                    Some(CreateOutcome::Created { .. }) => Ok(StopAdmission::Replay),
                     None => Ok(StopAdmission::InFlight),
                     Some(CreateOutcome::EffectFailed { .. }) => Err(invalid()),
                 }

@@ -30,14 +30,15 @@ async fn import_fixture_bytes(command: serde_json::Value) -> RawImportEntry {
             "/api/nanohost/transport/objects/bytes/import"
         );
         let mut stream = request.into_body();
-        let input = crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
-            &mut connection,
-            &mut stream,
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let input =
+            crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
+                &mut connection,
+                &mut stream,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&input).unwrap(),
             serde_json::json!({"objectId":command["requestId"]})

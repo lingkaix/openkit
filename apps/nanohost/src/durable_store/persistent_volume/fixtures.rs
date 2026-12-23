@@ -10,12 +10,12 @@ use serde_json::Value;
 static FIXTURE_PREPARED_LAYOUTS: OnceLock<Mutex<BTreeMap<(PathBuf, String), ImageStorageLayout>>> =
     OnceLock::new();
 
-use crate::contract::{StorageAttachmentRequest, VolumeMount, validate_digest};
+use crate::contract::{StorageAttachmentRequest, VolumeMount};
 
 use super::{
     ImageStorageLayout, PersistentVolumeStore, StoredAttachment, StoredTarget, filesystem_capacity,
-    parse_image_inspect, path_present_nofollow, validate_attachment_request,
-    verify_private_directory, verify_volume_directory,
+    path_present_nofollow, validate_attachment_request, verify_private_directory,
+    verify_volume_directory,
 };
 
 impl PersistentVolumeStore {
@@ -37,12 +37,6 @@ impl PersistentVolumeStore {
     pub(crate) fn open_for_test(root: PathBuf, docker_socket: PathBuf) -> Self {
         Self::open_at(root, docker_socket, unsafe { libc::geteuid() })
             .expect("open test persistent volume store")
-    }
-
-    pub(crate) fn inspect_image(&self, digest: &str) -> Result<ImageStorageLayout, &'static str> {
-        validate_digest(digest)?;
-        let output = self.docker_output(&["image", "inspect", "--format", "{{json .}}", digest])?;
-        parse_image_inspect(digest, &output)
     }
 
     pub(crate) fn attach(

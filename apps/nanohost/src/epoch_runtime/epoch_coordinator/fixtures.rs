@@ -19,9 +19,8 @@ use crate::durable_store::{ImageStore, PersistentVolumeStore};
 use super::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochIncarnationBindings, EpochMemberMonitor,
     FenceCompletionLatch, LifecycleEffectError, LifecycleEffectKind, LifecycleEffectOutput,
-    LifecycleEffectRequest, MemberFailureSignal, NanoHostOpenShellClient, OpenSandboxBridge,
-    OuterRouteProjection, ReservedCreate, StopIncarnationError, StorageMount,
-    WorkerBootstrapMonitor, WorkerBootstrapRequest, observe_fresh_writer_renewal,
+    LifecycleEffectRequest, MemberFailureSignal, NanoHostOpenShellClient, OuterRouteProjection,
+    StopIncarnationError, StorageMount, WorkerBootstrapRequest, observe_fresh_writer_renewal,
     openshell_create_gateway_fixture_for,
 };
 
@@ -70,18 +69,6 @@ impl EpochCoordinator {
         storage: &StorageAttachmentRequest,
     ) -> Result<(), crate::contract::AddressError> {
         self.reserve_incarnation_inner(id, request, storage)
-    }
-
-    pub(crate) fn create_reserved_incarnation(
-        &mut self,
-        request: &LifecycleEffectRequest,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-    ) -> Result<ReservedCreate, &'static str> {
-        tokio::task::block_in_place(|| {
-            self.create_reserved_incarnation_inner(request, spec, policy, mounts)
-        })
     }
 
     pub(crate) fn stop_incarnation(
@@ -213,52 +200,6 @@ impl EpochCoordinator {
         (coordinator, worktree)
     }
 
-    /// Keep the original writer when the empty daemon takes over the fixture ledger.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn fixture_sibling_stop(
-        &mut self,
-        root: &Path,
-    ) -> Arc<std::sync::atomic::AtomicUsize> {
-        let reads = self.fixture_empty_stop_daemon(root);
-        let ingress = self.docker_ingress.as_mut().unwrap();
-        ingress.incarnation_bindings = std::mem::take(&mut self.fixture_incarnation_bindings);
-        ingress.admit(Self::COLLECTION_FIXTURE_NAME).unwrap();
-        reads
-    }
-
-    /// Connects the real stop and projection owners to the S0 lab's private daemon.
-    pub(crate) fn fixture_s0_docker(
-        &mut self,
-        socket: &Path,
-        gate: super::DockerIngress,
-        cgroup_root: &Path,
-        daemon_namespace: Option<(u32, PathBuf)>,
-    ) -> PathBuf {
-        let namespace_path = if let Some((pid, run_root)) = daemon_namespace {
-            self.run_root = run_root;
-            format!("/proc/{pid}/ns/mnt")
-        } else {
-            "/proc/self/ns/mnt".to_owned()
-        };
-        let mount_namespace = Arc::new(
-            std::fs::File::open(namespace_path)
-                .expect("S0 private mount namespace")
-                .into(),
-        );
-        fs::create_dir_all(&self.run_root).expect("S0 private Epoch runtime root");
-        let sources = self.run_root.join("sources");
-        self.source_projection = Some(
-            super::SourceProjection::start(mount_namespace, sources.clone())
-                .expect("S0 stock read-only source parent"),
-        );
-        self.docker_ingress = Some(gate);
-        self.image_backend = DockerImageBackend::new(socket.to_owned());
-        self.persistent_volumes = PersistentVolumeStore::open_fixed(socket.to_owned())
-            .expect("S0 private retained Volume root");
-        self.fixture_stop_cgroup_root = Some(cgroup_root.to_owned());
-        sources
-    }
-
     pub(crate) fn has_s0_docker(&self) -> bool {
         self.fixture_stop_cgroup_root.is_some() && self.source_projection.is_some()
     }
@@ -330,75 +271,6 @@ impl EpochCoordinator {
         reads
     }
 
-    /// Stops the fixture at the real provider's admitted Create reply, before readiness.
-    pub(crate) async fn fixture_begin_pending_s0_create(
-        &mut self,
-        request: &LifecycleEffectRequest,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-    ) {
-        use crate::contract::BoundAddress;
-        let name = request.sandbox_id();
-        let sources = self.source_projection.as_ref().expect("S0 source owner");
-        let projection = sources.prepare(name, mounts).expect("S0 original sources");
-        self.docker_ingress
-            .as_ref()
-            .expect("S0 Docker admission")
-            .admit(name)
-            .expect("S0 original Docker gate");
-        let id = self
-            .incarnation_id_for_name(name)
-            .expect("S0 Create reservation")
-            .to_owned();
-        let native = {
-            let original = self
-                .incarnation_bindings()
-                .and_then(|bindings| bindings.admitted_slots.get(&id))
-                .expect("S0 Create reservation");
-            let scope = self.incarnation_scope();
-            let mut rows = [self.incarnation_row(original)];
-            let bound = BoundAddress::from_rows(scope, &mut rows, &original.id).unwrap();
-            self.client
-                .fixture_dispatch_pending_create(
-                    &bound,
-                    request.request_id(),
-                    spec,
-                    policy,
-                    mounts,
-                    &projection,
-                )
-                .await
-                .expect("stock Create is admitted before the Docker hold releases")
-        };
-        self.incarnation_bindings_mut()
-            .and_then(|bindings| bindings.admitted_slots.get_mut(&id))
-            .expect("S0 Create reservation")
-            .native_id = Some(native);
-    }
-
-    /// Transfers only the unchanged physical Epoch owners to an empty simulated stop worker.
-    pub(crate) fn fixture_move_s0_epoch_to(&mut self, replacement: &mut Self) {
-        replacement.docker_ingress = self.docker_ingress.take();
-        replacement.live_sandboxes = std::mem::take(&mut self.live_sandboxes);
-        replacement.source_projection = self.source_projection.take();
-        replacement.fixture_stop_cgroup_root = self.fixture_stop_cgroup_root.take();
-        replacement.run_root = self.run_root.clone();
-        replacement.physical_epoch = self.physical_epoch.clone();
-        std::mem::swap(
-            &mut replacement.persistent_volumes,
-            &mut self.persistent_volumes,
-        );
-        std::mem::swap(&mut replacement.image_backend, &mut self.image_backend);
-    }
-
-    /// Counts calls at the real stock Gateway client boundary in S0.
-    pub(crate) fn fixture_track_create_dispatch(
-        &mut self,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<String> {
-        self.client.fixture_track_create_dispatch()
-    }
-
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
     pub(crate) fn fixture_invalidation_reports(&mut self, root: &Path) {
         self.fixture_invalidation_reports_with_members(root, root.join("fence-started"), Vec::new())
@@ -432,34 +304,9 @@ impl EpochCoordinator {
             EpochMemberMonitor::start_with_namespaces(vec![child], None, marker, Some(inspection));
     }
 
-    /// Installs an InspectionState so a transport-only fixture can report live Sandboxes across reconnect.
-    pub(crate) fn fixture_attach_inspection_state(
-        &mut self,
-        state: Arc<crate::observe::InspectionState>,
-    ) {
-        self.monitor.inspection = Some(state);
-    }
-
-    /// Installs the accepted Harness bridge and its matching liveness monitor for App replacement.
-    pub(crate) fn fixture_accept_harness_bridge(
-        &mut self,
-        bridge: OpenSandboxBridge,
-        bootstrap: WorkerBootstrapMonitor,
-    ) -> Result<(), EpochFault> {
-        self.monitor.watch_harness(&bootstrap)?;
-        self.bridge = Some(bridge);
-        self.worker_bootstrap_monitor = Some(bootstrap);
-        Ok(())
-    }
-
     /// Injects a fault through the real monitor's report-before-fence path.
     pub(crate) fn fixture_invalidation_requester(&self) -> mpsc::SyncSender<Option<EpochFault>> {
         self.monitor.fence.clone()
-    }
-
-    /// A cold coordinator behind the fixture's replacement barrier, never a live owner.
-    pub(crate) fn fixture_successor_epoch(&mut self) {
-        self.physical_epoch = "hepoch_019af584-0000-7abc-8123-456789abcdee".into();
     }
 
     pub(crate) fn resolve_collection(
@@ -476,25 +323,12 @@ impl EpochCoordinator {
         self.provider_capture_check_values_inner(command)
     }
 
-    pub(crate) fn prepare_storage(
-        &mut self,
-        sandbox_id: &str,
-        image_digest: &str,
-        request: &StorageAttachmentRequest,
-    ) -> Result<Vec<StorageMount>, &'static str> {
-        self.prepare_storage_inner(sandbox_id, image_digest, request)
-    }
-
     pub(crate) fn inspect_storage(
         &self,
         storage_ref: &str,
         attachment_generation: u64,
     ) -> serde_json::Value {
         self.inspect_storage_inner(storage_ref, attachment_generation)
-    }
-
-    pub(crate) fn has_live_bridge(&self) -> bool {
-        self.has_live_bridge_inner()
     }
 
     pub(crate) fn delete_sandbox(

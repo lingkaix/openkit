@@ -30,9 +30,9 @@ pub(crate) use object_contract::HostDesiredObject;
 #[cfg(test)]
 pub(crate) use object_contract::{
     CANCEL_JOIN_GRACE_MS, DEADLINE_IMAGE_ACQUIRE_MS, DEADLINE_IMAGE_BUILD_MS,
-    DEADLINE_IMAGE_INSPECT_MS, DEADLINE_SANDBOX_RELEASE_MS, EXCHANGE_INTERVAL_MS, HostSessionRef,
-    MAX_OBJECTS, MAX_SNAPSHOT_BYTES, OBJECT_SCHEMA_VERSION, canonical_json_string,
-    parse_image_spec, parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
+    DEADLINE_IMAGE_INSPECT_MS, EXCHANGE_INTERVAL_MS, HostSessionRef, MAX_OBJECTS,
+    MAX_SNAPSHOT_BYTES, OBJECT_SCHEMA_VERSION, canonical_json_string, parse_image_spec,
+    parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
 };
 pub(crate) use object_contract::{
     FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostImageObjectSpec,
@@ -45,8 +45,7 @@ pub(crate) use object_contract::{
 pub(crate) use openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
 #[cfg(test)]
 pub(crate) use openshell_address::{
-    EPOCH_LABEL, GATEWAY_WORKSPACE, INCARNATION_LABEL, command_address, receipt_binding,
-    sandbox_name,
+    EPOCH_LABEL, GATEWAY_WORKSPACE, INCARNATION_LABEL, receipt_binding, sandbox_name,
 };
 
 #[cfg(test)]

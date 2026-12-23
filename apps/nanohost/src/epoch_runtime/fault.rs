@@ -73,38 +73,37 @@ pub(super) fn trace_member_failure(failure: &MemberFailure) {
 }
 
 /// Closed certainty-loss points retained for an accepted sandbox create.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateCertaintyLossPoint {
     /// The Gateway create request did not produce a proved response.
     CreateRequestUnproved,
     /// The Gateway create response omitted a usable accepted identity.
-    #[cfg(test)]
     CreateResponseInvalid,
     /// A typed Ready observation could not be obtained.
     ReadyObservationUnproved,
     /// The accepted Sandbox entered the terminal Error phase.
     ReadyErrorPhase,
     /// The accepted Sandbox did not become Ready before the fixed deadline.
-    #[cfg(test)]
     ReadyTimeout,
 }
 
+#[cfg(test)]
 impl CreateCertaintyLossPoint {
     /// Returns the exact private evidence literal for this certainty-loss point.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CreateRequestUnproved => "create-request-unproved",
-            #[cfg(test)]
             Self::CreateResponseInvalid => "create-response-invalid",
             Self::ReadyObservationUnproved => "ready-observation-unproved",
             Self::ReadyErrorPhase => "ready-error-phase",
-            #[cfg(test)]
             Self::ReadyTimeout => "ready-timeout",
         }
     }
 }
 
 /// Bounded private context for one uncertain sandbox create.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateUncertainty {
     pub(super) certainty_loss: CreateCertaintyLossPoint,
@@ -148,6 +147,9 @@ pub enum EpochFault {
     /// Observed runtime identity does not match the active epoch.
     IdentityMismatch,
     /// Sandbox creation outcome cannot be proved.
+    ///
+    /// Only the test Create path raises it: a production Create settles its own request.
+    #[cfg(test)]
     CreateOutcomeUncertain(CreateUncertainty),
     /// Sandbox deletion outcome cannot be proved.
     DeleteOutcomeUncertain,

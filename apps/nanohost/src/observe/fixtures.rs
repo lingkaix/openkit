@@ -4,12 +4,6 @@
 use super::live_inspection::{Failure, InspectionServer};
 use super::resource_summary::observe_from_sources_with_ctx;
 
-pub(crate) fn provider_for_endpoint(
-    endpoint: &str,
-) -> Result<opentelemetry_sdk::trace::SdkTracerProvider, opentelemetry_otlp::ExporterBuildError> {
-    super::telemetry::provider_for_endpoint(endpoint)
-}
-
 struct TraceHeaders<'a>(&'a http::HeaderMap);
 
 impl opentelemetry::propagation::Extractor for TraceHeaders<'_> {

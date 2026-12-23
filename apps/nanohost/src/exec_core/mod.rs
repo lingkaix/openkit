@@ -24,17 +24,13 @@ pub(crate) use kernel::{ExactStopProof, ExecutorOutcome, StopVerifierMintKey};
 
 // --- Base identity & custody handles ---
 #[cfg(test)]
-pub(crate) use capabilities::{
-    AttemptId, SandboxStorageTuple, StandingServiceKind, StandingServiceRecord,
-};
+pub(crate) use capabilities::{AttemptId, SandboxStorageTuple};
 pub(crate) use capabilities::{
     AttemptKey, AttemptOp, CredentialSelectionContext, RetainedCleanupFacts, SandboxFacts,
     StandingCustodyHandle, StandingCustodyId, WriterAbsenceProof,
 };
 
 // --- Control owner & physical boundary entries ---
-#[cfg(test)]
-pub(crate) use host_control::EpochHealth;
 pub(crate) use host_control::{
     ControlAction, ControlEvent, HostControl, PublicationDecision, PublicationProposal,
     PublicationRefusal,
@@ -43,14 +39,11 @@ pub(crate) use host_control::{
 // --- Attempt runtime & execution handles ---
 #[allow(unused_imports)]
 pub(crate) use attempt_runtime::JoinTicket;
+#[cfg(test)]
+pub(crate) use attempt_runtime::spawn_epoch_standing_task;
 pub(crate) use attempt_runtime::{
     AttemptExitNotice, AttemptGrant, AttemptHandle, AttemptLoans, AttemptProof, AttemptResidue,
     AttemptReturns, AttemptRuntime, AttemptWorkResult, BlockingError, LaneConfig, SpawnOutcome,
-};
-#[cfg(test)]
-pub(crate) use attempt_runtime::{
-    ChildResource, ReapSignal, attempt_residue_from_failure, spawn_epoch_blocking,
-    spawn_epoch_standing_task,
 };
 
 // --- Execution context, clock, deadlines, and single Epoch owner ---
@@ -69,8 +62,6 @@ pub(crate) use credential_slots::{
 };
 
 // --- Guarded delivery & receipt rights (ReceiptStoreAccess stays sealed) ---
-#[cfg(test)]
-pub(crate) use guarded_mutation::MutationDisposition;
 pub(crate) use guarded_mutation::{
     DispositionKind, GuardedMutation, IssueResult, ValidateDecision,
 };
@@ -88,11 +79,11 @@ pub(crate) use receipt_store::{
 
 // --- Lock-free revocable material & staging ---
 #[cfg(test)]
-pub(crate) use staging::{DeferredSecret, SecretBufError, SecretWipeObserver};
+pub(crate) use staging::DeferredSecret;
 pub(crate) use staging::{
     FileStage, ImportEntry, MaterialRevocationScope, MaterialUnit, RevocableView, ScrubbedBytes,
     SealedSecret, SecretBuf, StagedTempDir, VerifiedFile,
 };
 
 #[cfg(test)]
-pub(crate) use fixtures::{ReconnectGateHook, write_credential_slot};
+pub(crate) use fixtures::write_credential_slot;

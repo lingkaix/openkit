@@ -2072,9 +2072,7 @@ async fn issue_sandbox_create(
         Err(failure) => {
             let reason = match failure {
                 IncarnationCreateFailure::ObservationUnproved(reason) => reason,
-                IncarnationCreateFailure::Unproved(_, _) => {
-                    "sandbox Create provider result unproved"
-                }
+                IncarnationCreateFailure::Unproved(_) => "sandbox Create provider result unproved",
             };
             IssueResult::EpochFault {
                 reason: reason.to_owned(),
