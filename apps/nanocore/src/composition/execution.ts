@@ -45,7 +45,7 @@ import { submissionIdOf } from '../runtime/submission-mark.js';
 import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
 import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
 import { admitStartedTurn, recordInputConsumed } from '../runtime/turn-commands.js';
-import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
+import { TOO_MANY_WAIT, type TurnExecution, type TurnStart } from '../runtime/turn-execution.js';
 import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
@@ -469,6 +469,8 @@ export function createExecutionModule(
     if (before.revision !== expected.expectedRevision) {
       throw new Error('Worker storage changed.');
     }
+    // The work that runs is only stopped when the new work can at least wait.
+    if (!runner.turnExecution.canWait()) throw new Error(TOO_MANY_WAIT.message);
     const history = workspaceHistory(dataRoot, replaceNow.workspaceId, caller);
     for (const member of residentMembers) {
       if (!member.turnId) continue;

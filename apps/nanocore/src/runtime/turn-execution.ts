@@ -26,7 +26,19 @@ export interface TurnStart {
   readonly credential: { readonly kind: 'token' | 'session'; readonly id: string } | null;
   /** The server administrator token that the request used. */
   readonly serverAdminTokenId: string | null;
+  /** Set for work that nobody asked for just now, and that therefore nobody could ask for again later. */
+  readonly mayWaitAlways?: boolean | undefined;
 }
+
+/** How many Turns can wait for a Worker in the whole server. A request beyond that is refused. */
+export const WAITING_TURN_LIMIT = 20;
+
+/** Tells a person that no more work can wait now. */
+export const TOO_MANY_WAIT = {
+  code: 'scheduler_queue_full',
+  message: `${WAITING_TURN_LIMIT} other Turns already wait for a Worker on this server. Send this again when one of them has started.`,
+  status: 409,
+};
 
 /**
  * How Turn admission hands a Turn to the owner of Worker execution.
@@ -42,6 +54,8 @@ export interface TurnStart {
 export interface TurnExecution {
   /** What an Agent setup may require of the Worker backend. */
   readonly supportedFeatures: readonly string[];
+  /** Whether one more Turn can wait for a Worker. `begin` decides again. */
+  readonly canWait: () => boolean;
   /**
    * Starts the Turn, or keeps it in the queue. A repeat for the same Turn changes nothing.
    *

@@ -30,7 +30,12 @@ import {
   isTurnInterruptionRecorded,
   recordTurnInterruption,
 } from './turn-commands.js';
-import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
+import {
+  type AdmittedTurn,
+  TOO_MANY_WAIT,
+  type TurnExecution,
+  type TurnStart,
+} from './turn-execution.js';
 import { getTurnMetadata, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
 
 /** What a person can choose for one Worker Turn. */
@@ -90,13 +95,15 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
    *
    * @param command The Workflow Coordinator chooses the Agent of a Task, and only a ready one. A Turn
    * names its Agent or has a configured default.
+   * @param isStored Whether an earlier request stored this Turn already. It then needs no more room.
    * @returns What the command stores with the Turn.
    */
   function checkWorkerTurn(
     command: StartCommand,
     actor: Actor,
     workspaceId: string,
-    request: WorkerTurnRequest
+    request: WorkerTurnRequest,
+    isStored = false
   ): WorkerTurnFacts {
     const mayLaunch = authorizeWorkspace(admission, actor, workspaceId, {
       mutating: true,
@@ -104,6 +111,10 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     });
     if (!mayLaunch) {
       const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+      throw new OperationError(code, message, status);
+    }
+    if (!isStored && !requireExecution().canWait()) {
+      const { code, message, status } = TOO_MANY_WAIT;
       throw new OperationError(code, message, status);
     }
     return checkSetup(command, actor.userId, workspaceId, request);

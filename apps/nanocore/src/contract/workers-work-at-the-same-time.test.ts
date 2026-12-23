@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -133,4 +134,88 @@ describe('a Host with room for two Workers', () => {
       });
     expect(startedOn(host).sort()).toEqual(tasks.map(({ turnId }) => turnId).sort());
   });
+  it('starts the oldest work first after Core was away, whichever Workspace it is in', async () => {
+    const { core, host, atWork, letEnd } = await openTwoPlaces();
+    const { workspaceId, owner } = seed.team;
+    const other = ok(await core.call('workspace.create', { name: 'Other' }, owner.session)).id;
+    await host.disconnect();
+    const tasks: WorkerTask[] = [];
+    for (const place of [workspaceId, other, workspaceId, other])
+      tasks.push(await startTask(core, place, owner));
+    await core.stop();
+    const next: Core = await startCore({
+      ...{ dataRoot: core.dataRoot, mode: 'server', identified: true },
+    });
+    await host.connect();
+    const [first, second, third, fourth] = tasks as [
+      WorkerTask,
+      WorkerTask,
+      WorkerTask,
+      WorkerTask,
+    ];
+    await atWork(first);
+    await atWork(second);
+    expect(startedOn(host)).toEqual([first.turnId, second.turnId]);
+    for (const task of [first, second]) letEnd(task);
+    await atWork(third);
+    await atWork(fourth);
+    for (const task of [third, fourth]) letEnd(task);
+    for (const task of tasks)
+      expect(await endOfTask(next, host, task, owner)).toMatchObject({ status: 'completed' });
+    expect(startedOn(host)).toEqual(tasks.map(({ turnId }) => turnId));
+  });
+
+  it('lets 20 Turns wait, and refuses more until one of them has started', async () => {
+    const { core, give, atWork, letEnd, status } = await openTwoPlaces();
+    const { workspaceId, owner } = seed.team;
+    const newThread = async (): Promise<string> => {
+      const input = { workspaceId, name: 'More', visibility: 'workspace' };
+      return ok(await core.call('thread.create', input, owner.session)).id;
+    };
+    const ask = (threadId: string, requestId: string = randomUUID()) => {
+      const input = { workspaceId, threadId, input: 'Do the work.' };
+      return core.call('task.start', input, owner.session, requestId);
+    };
+    const [first, second] = [await give(), await give()];
+    await atWork(first);
+    await atWork(second);
+    const oldest = await give();
+    for (let waiting = 1; waiting < 18; waiting += 1) await give();
+
+    // Two more can wait. Of three requests that come together, one starts nothing now or later.
+    const threads = [await newThread(), await newThread(), await newThread()];
+    const requests = threads.map((threadId) => ({ threadId, requestId: randomUUID() }));
+    const replies = await Promise.all(
+      requests.map(({ threadId, requestId }) => ask(threadId, requestId))
+    );
+    const outcomes = await Promise.all(
+      replies.map(async ({ body }, index) => {
+        if (!body.turn) return body.code;
+        const turnId = body.turn.id;
+        const { status, error } = await readTask(
+          core,
+          { workspaceId, threadId: threads[index]!, turnId },
+          owner
+        );
+        return error?.code ?? status;
+      })
+    );
+    expect(outcomes.filter((outcome) => outcome === 'scheduler_queue_full')).toHaveLength(1);
+
+    const late = await newThread();
+    const refused = await ask(late);
+    expect([refused.status, refused.body.code]).toEqual([409, 'scheduler_queue_full']);
+    const items = await core.call('thread.items', { workspaceId, threadId: late }, owner.session);
+    expect(ok(items).items).toEqual([]);
+    const accepted = outcomes.findIndex((outcome) => outcome !== 'scheduler_queue_full');
+    const { threadId, requestId } = requests[accepted]!;
+    expect(ok(await ask(threadId, requestId)).turn.id).toBe(replies[accepted]!.body.turn.id);
+
+    letEnd(first);
+    await atWork(oldest);
+    expect(await status(second)).toBe('running');
+    await expect
+      .poll(async () => (await ask(late)).body.turn?.status, { timeout: 30_000 })
+      .toBe('pending');
+  }, 300_000);
 });

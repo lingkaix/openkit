@@ -59,6 +59,7 @@ export function createWorkerOutcomeDelivery(
         storageChoice: null,
         credential: null,
         serverAdminTokenId: null,
+        mayWaitAlways: true,
       }
     );
   }

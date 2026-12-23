@@ -106,8 +106,10 @@ import {
   type Steerability,
   type SteerMessage,
   steerRefusalOf,
+  TOO_MANY_WAIT,
   type TurnExecution,
   type TurnStart,
+  WAITING_TURN_LIMIT,
 } from './turn-execution.js';
 import { concludeInstruction, holdInstruction } from './turn-steer-obligations.js';
 import type { SteerResult } from './turn-steer-operations.js';
@@ -474,6 +476,9 @@ export function createWorkerTurnRunner(deps: {
   let waitsForCapacity = false;
   /** How many Turns wait until the one before them in their Thread gave everything back. */
   let turnsBeforeClaim = 0;
+  /** Whether a Turn left the queue and has no place yet. */
+  let isPlacing = false;
+  const canWait = () => queue.length + turnsBeforeClaim + (isPlacing ? 1 : 0) < WAITING_TURN_LIMIT;
   /** The launches that got a credential which was withdrawn while their Sandbox was still open. */
   const withdrawnLaunches = new Set<string>();
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
@@ -485,6 +490,8 @@ export function createWorkerTurnRunner(deps: {
   let reconcileAllInFlight: Promise<void> | null = null;
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   let reconcileRetryDelayMs = RECONCILE_RETRY_MS;
+  /** Whether the Turns that waited before a restart are in the queue again. Before that nobody gets a place. */
+  let isRecovered = false;
   let pumping = false;
   let pumpPromise: Promise<void> | null = null;
   let wakeWaiter: (() => void) | null = null;
@@ -510,7 +517,7 @@ export function createWorkerTurnRunner(deps: {
   async function claimFreeThread(
     { threadId, turnId }: AdmittedTurn,
     claim: () => Promise<WorkerTurnClaimResult>
-  ): Promise<WorkerTurnClaim> {
+  ): Promise<Exclude<WorkerTurnClaimResult, { readonly status: 'thread-held' }>> {
     const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
     turnsBeforeClaim += 1;
     try {
@@ -659,7 +666,7 @@ export function createWorkerTurnRunner(deps: {
   function notifyPump(): void {
     wakeWaiter?.();
     wakeWaiter = null;
-    if (!pumping && !shutdown.aborted) {
+    if (isRecovered && !pumping && !shutdown.aborted) {
       pumping = true;
       pumpPromise = runPump().finally(() => {
         pumping = false;
@@ -3315,9 +3322,11 @@ export function createWorkerTurnRunner(deps: {
         });
         continue;
       }
+      isPlacing = true;
       await new Promise<void>((placed) => {
         void runJob(next, placed).finally(placed);
       });
+      isPlacing = false;
     }
   }
 
@@ -3345,6 +3354,7 @@ export function createWorkerTurnRunner(deps: {
 
   const turnExecution: TurnExecution = {
     supportedFeatures: [...DEFAULT_SUPPORTED_FEATURES],
+    canWait,
     steerability,
     steer,
 
@@ -3371,6 +3381,7 @@ export function createWorkerTurnRunner(deps: {
         history,
         turn
       );
+      const mayWait = start.mayWaitAlways || canWait();
       const claim = await claimFreeThread(turn, () =>
         claimWorkerTurnOffMain(
           dataRoot,
@@ -3391,10 +3402,22 @@ export function createWorkerTurnRunner(deps: {
             workspaceRoots,
             credentialRef: start.credential,
             serverAdminTokenId: start.serverAdminTokenId,
+            canWait: mayWait,
           },
           shutdown
         )
       );
+      if (claim.status === 'too-many-wait') {
+        // Requests that came together all found room. The Turn of this one ends, so that nothing runs later.
+        const { code, message } = TOO_MANY_WAIT;
+        await safeEndTurn(turn.workspaceId, turn.turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: { code, message },
+          requestId: start.requestId,
+        });
+        return;
+      }
       if (claim.status === 'already-owned') {
         // Exact repeat / lost reply for a Turn already claimed: if still queued (open + not_accepted)
         // and not yet tracked in memory, resume the exact same claim once; never launch a second Worker.
@@ -3576,10 +3599,12 @@ export function createWorkerTurnRunner(deps: {
         credentialRef: null,
         workspaceRoots: reservation.workspaceRoots,
         serverAdminTokenId: null,
+        // Its schedule keeps at most one occurrence that waits, and this one was accepted.
+        canWait: true,
       },
       shutdown
     );
-    if (claim.status === 'thread-held') throw threadHeld();
+    if (claim.status === 'thread-held' || claim.status === 'too-many-wait') throw threadHeld();
     if (claim.status === 'already-owned') {
       // Across restart before the Host connects, reattach the exact proved unsubmitted attempt
       // (open + not_accepted) once; preserve exclusion for any accepted, unknown, or closing attempt (9f9083994 A1).
@@ -3897,6 +3922,13 @@ export function createWorkerTurnRunner(deps: {
         }
       }
 
+      // The loop above reads one Workspace after the other. The Turns get their places in the order in
+      // which Core admitted them, which is the order of the attempts here.
+      const admitted = new Map(openAttempts.map(({ attemptId }, index) => [attemptId, index]));
+      const orderOf = ({ claim }: QueuedWorkerJob) =>
+        admitted.get(claim.attemptId) ?? admitted.size;
+      queue.sort((one, other) => orderOf(one) - orderOf(other));
+
       // CR-PLACE-RELEASE-1222 (A1): Before serving the first /objects/exchange or any JOIN/bind,
       // lock EVERY busy/allocating Sandbox to whole-stop (begin-stop: S2/S6/S7 or S3/S8/S9) and
       // advance its standing host_desired_objects row from 'run' to 'absent' (or Mark-0 'forget').
@@ -3950,6 +3982,7 @@ export function createWorkerTurnRunner(deps: {
     },
 
     start() {
+      isRecovered = true;
       if (queue.length > 0) notifyPump();
       void triggerReconcileUnreleasedSandboxes();
     },

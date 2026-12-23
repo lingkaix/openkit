@@ -333,6 +333,8 @@ const ClaimTurnInputSchema = z.strictObject({
   attemptId: z.string().min(1),
   launchId: z.string().min(1),
   packageSnapshotId: z.string().min(1),
+  /** Whether one more Turn can wait for a Worker. A Turn that has its claim keeps it without that. */
+  canWait: z.boolean(),
 });
 type ClaimTurnInput = z.output<typeof ClaimTurnInputSchema>;
 
@@ -349,8 +351,11 @@ export interface WorkerTurnClaim {
   readonly workspaceRootsJson: string;
 }
 
-/** The claim, or that an earlier attempt in the Thread did not give everything back yet. */
-export type WorkerTurnClaimResult = WorkerTurnClaim | { readonly status: 'thread-held' };
+/** The claim, or why there is none: an earlier attempt still holds the Thread, or too many Turns wait. */
+export type WorkerTurnClaimResult =
+  | WorkerTurnClaim
+  | { readonly status: 'thread-held' }
+  | { readonly status: 'too-many-wait' };
 
 const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -1335,6 +1340,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (conflictingLiveAttempt !== undefined) {
         return { status: 'thread-held' };
       }
+      if (!input.canWait) return { status: 'too-many-wait' };
 
       const workspaceRootsJson = JSON.stringify(input.workspaceRoots);
       ctx.tx.run(

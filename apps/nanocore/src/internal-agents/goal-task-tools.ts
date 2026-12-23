@@ -85,7 +85,7 @@ export function createGoalTaskTools(
   const { workspaceId, threadId, goalId, turnId } = goal;
 
   /** What the person may do now, for a Worker that this Agent runs. Refuses what no person may start. */
-  const checkPerson = (agentId: string, input: string) =>
+  const checkPerson = (agentId: string, input: string, isStored: boolean) =>
     withWorkerWorkspaceMembership(
       services.admission,
       workspaceAuthority(services.admission, actor, workspaceId),
@@ -106,10 +106,14 @@ export function createGoalTaskTools(
         );
         const { code, message, status } = WORKSPACE_ACCESS_DENIED;
         if (!kernel) throw new OperationError(code, message, status);
-        const facts = admission.checkWorkerTurn('task.start', actor, workspaceId, {
-          input,
-          agentId,
-        });
+        const request = { input, agentId };
+        const facts = admission.checkWorkerTurn(
+          'task.start',
+          actor,
+          workspaceId,
+          request,
+          isStored
+        );
         return { kernel, facts };
       }
     );
@@ -147,7 +151,7 @@ export function createGoalTaskTools(
         signal,
       }
     );
-    const { kernel: humanKernel, facts } = await checkPerson(agentId, text);
+    const { kernel: humanKernel, facts } = await checkPerson(agentId, text, before !== null);
     const refusal = whyPlanRefuses({
       ...{ domain, workspaceId, agentId, humanKernel },
       resources: work.resources.flatMap((given) =>
