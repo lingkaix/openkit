@@ -1,8 +1,10 @@
 // openkit-test-platform: posix
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -16,6 +18,9 @@ import {
   type WorkerSeed,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
+
+/** A new identity for a backup. */
+const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
 
 const sha256 = (bytes: Buffer | string) =>
   `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -109,6 +114,73 @@ describe('evidence of a Worker transcript', () => {
     });
     await again.stop();
   });
+
+  it('is in no good backup when the record says something else than the files or the package', async () => {
+    // A-STO-30, A-STO-95
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const task = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    await host.disconnect();
+
+    /** Asks for a backup until no other backup holds the Workspace. */
+    const backUp = async (from: Core) => {
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const { status, body } = await from.call(
+          'workspace.backup-capture',
+          { workspaceId, backupId: newBackupId(), purpose: 'backup' },
+          administrator.session
+        );
+        if (body?.code !== 'workspace_frozen' || Date.now() > deadline)
+          return { status, says: body?.disposition ?? body?.code };
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    };
+    const good = { status: 200, says: 'sealed' };
+    expect(await backUp(core)).toEqual(good);
+    await core.stop();
+
+    /** Changes the stored record of the Turn while no Core runs. */
+    const change = (column: string, to: (value: string) => string) => {
+      const database = new Database(
+        workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+      );
+      const { value } = database
+        .prepare(`SELECT ${column} AS value FROM runtime_evidence WHERE policy_digest IS NOT NULL
+          AND phase = 'transcript-collection' AND turn_id = ?`)
+        .get(task.turnId) as { readonly value: string };
+      const changed = to(value);
+      expect(changed).not.toBe(value);
+      database
+        .prepare(
+          `UPDATE runtime_evidence SET ${column} = ?
+           WHERE phase = 'transcript-collection' AND turn_id = ?`
+        )
+        .run(changed, task.turnId);
+      database.close();
+      return () => change(column, () => value);
+    };
+    const lastDigit = (value: string) => value.slice(0, -1) + (value.endsWith('0') ? '1' : '0');
+    for (const [column, to] of [
+      ['download_manifest_json', (value) => value.replace('events.jsonl', 'evdnts.jsonl')],
+      ['policy_digest', lastDigit],
+      ['launch_id', lastDigit],
+    ] as const satisfies readonly (readonly [string, (value: string) => string])[]) {
+      const undo = change(column, to);
+      const damaged = await startCore({
+        dataRoot: core.dataRoot,
+        mode: 'server',
+        identified: true,
+      });
+      expect(await backUp(damaged), column).toEqual({ status: 409, says: 'recovery_required' });
+      await damaged.stop();
+      undo();
+    }
+    const repaired = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    expect(await backUp(repaired)).toEqual(good);
+    await repaired.stop();
+  }, 120_000);
 
   it('names the bytes that arrived when they are no text, and keeps them in quarantine', async () => {
     const { workspaceId, owner } = seed.team;

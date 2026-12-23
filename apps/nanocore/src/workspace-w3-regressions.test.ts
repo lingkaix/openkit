@@ -443,9 +443,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       ],
     });
     const catalogRev1Text = readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8');
-    mkdirSync(join(workspaceRoot, 'evidence', 'bundles'), { recursive: true });
+    mkdirSync(join(workspaceRoot, 'evidence', 'backend', 'evb_1'), { recursive: true });
     mkdirSync(join(workspaceRoot, 'runtime', 'launches'), { recursive: true });
-    writeFileSync(join(workspaceRoot, 'evidence', 'bundles', 'ev1.json'), '{"ok":true}\n');
+    writeFileSync(
+      join(workspaceRoot, 'evidence', 'backend', 'evb_1', 'events.jsonl'),
+      '{"ok":true}\n'
+    );
     writeFileSync(join(workspaceRoot, 'runtime', 'launches', 'l1.json'), '{"launch":1}\n');
 
     // A3: create a pending invitation before backup.
@@ -616,9 +619,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(readWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(
       skillV1.catalog.revision
     );
-    expect(readFileSync(join(workspaceRoot, 'evidence', 'bundles', 'ev1.json'), 'utf8')).toBe(
-      '{"ok":true}\n'
-    );
+    expect(
+      readFileSync(join(workspaceRoot, 'evidence', 'backend', 'evb_1', 'events.jsonl'), 'utf8')
+    ).toBe('{"ok":true}\n');
     expect(readFileSync(join(workspaceRoot, 'runtime', 'launches', 'l1.json'), 'utf8')).toBe(
       '{"launch":1}\n'
     );
@@ -3941,7 +3944,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
       // Verified transcript runtime evidence linking verifiedBundleId + AEP snapshot policyDigest.
       insertRuntimeEvidence.run(
-        `rte_${sha256Hex(packageSnapshotId).slice(0, 24)}`,
+        verifiedBundleId.replace('evb_', 'rte_'),
         ws.id,
         threadId,
         turnId,
@@ -3963,13 +3966,13 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
       // Withheld transcript runtime evidence (items.jsonl withheld -> in downloadManifest, NOT on disk).
       insertRuntimeEvidence.run(
-        `rte_${sha256Hex('withheld-rte').slice(0, 24)}`,
+        withheldBundleId.replace('evb_', 'rte_'),
         ws.id,
         threadId,
         turnId,
         launchId,
         'items.jsonl withheld due to credential.',
-        aepPolicyDigest,
+        null, // The package could not be read then.
         JSON.stringify([
           {
             path: 'events.jsonl',
@@ -3995,7 +3998,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         turnId,
         launchId,
         'Worker wrote no transcript files.',
-        aepPolicyDigest,
+        null,
         JSON.stringify([]),
         `events.jsonl: the Worker wrote none. Package ${packageSnapshotId}.`,
         'failed',

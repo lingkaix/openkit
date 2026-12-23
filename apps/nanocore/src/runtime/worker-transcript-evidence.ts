@@ -1,4 +1,5 @@
 import { basename, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
@@ -16,9 +17,13 @@ import {
   evidenceBundleFromRow,
   recordEvidenceBundleInTx,
 } from '../storage/evidence-bundle-records.js';
+import {
+  type AgentEnvironmentPackageSnapshotReadRecord,
+  admittedPolicyDigest,
+} from './aep-snapshot-worker-ops.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
-import { readTurnRow } from './history-records.js';
-import { recordRuntimeEvidenceInTx } from './runtime-evidence-v1.js';
+import { historyIntegrityError, readTurnRow } from './history-records.js';
+import { type RuntimeEvidence, recordRuntimeEvidenceInTx } from './runtime-evidence-v1.js';
 
 /** What Core knows about one file that a Worker writes about its Turn, before it looks at its records. */
 export const TranscriptFileSchema = z.strictObject({
@@ -143,6 +148,69 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
     },
   },
 });
+
+/** The package that started a Worker, as far as its transcript depends on it. */
+type StartingPackage = Pick<
+  AgentEnvironmentPackageSnapshotReadRecord,
+  'snapshotId' | 'launchId' | 'threadId' | 'turnId' | 'retainedSnapshot'
+>;
+
+/**
+ * Proves that the record of a transcript still says what Core found: the files that it keeps, and the
+ * Policy of the package that started this Worker for this Turn. What Core could not measure has no
+ * measurement in the record, and that stays readable.
+ */
+export function verifyTranscriptRecord(
+  tx: StorageReadTx,
+  record: RuntimeEvidence,
+  packages: readonly StartingPackage[],
+  /** Size of a file that the bundle keeps. */
+  sizeOf: (path: string) => number
+): void {
+  const disagrees = (check: string): never => {
+    throw historyIntegrityError(`transcript-${check}`);
+  };
+  const started = packages.find(({ snapshotId }) => recordId('rte', snapshotId) === record.id);
+  if (
+    record.policyDigest !== null &&
+    (!started ||
+      started.launchId !== record.launchId ||
+      started.threadId !== record.threadId ||
+      started.turnId !== record.turnId ||
+      admittedPolicyDigest(started.retainedSnapshot) !== record.policyDigest)
+  )
+    disagrees('package');
+
+  const bundleId = record.id.replace(/^rte_/, 'evb_');
+  const row = tx.get<EvidenceBundleRow>(
+    'SELECT * FROM evidence_bundles WHERE evidence_bundle_id = ?',
+    bundleId
+  );
+  const bundle = row ? evidenceBundleFromRow(row) : null;
+  if (!isDeepStrictEqual(record.evidenceBundleIds, bundle ? [bundleId] : [])) disagrees('bundle');
+  if (
+    bundle &&
+    (bundle.sourceKind !== 'worker-transcript' ||
+      bundle.launchId !== record.launchId ||
+      bundle.threadId !== record.threadId ||
+      bundle.turnId !== record.turnId)
+  )
+    disagrees('bundle');
+
+  const measured = new Map(record.downloadManifest.map((file) => [file.path, file]));
+  for (const { path, digest } of record.downloadManifest) {
+    TranscriptFileSchema.shape.name.parse(path);
+    if (!record.contentDigests.includes(digest)) disagrees('digest');
+  }
+  bundle?.rawEvidenceRefs.forEach(({ ref }, index) => {
+    const digest = bundle.contentDigests[index]!;
+    const file = measured.get(ref);
+    if (!record.contentDigests.includes(digest)) disagrees('digest');
+    // Core that ended before the Turn did kept the file and cannot say how large it was.
+    if (!file && record.outcome === 'unknown') return;
+    if (file?.digest !== digest || file.size !== sizeOf(`${bundleId}/${ref}`)) disagrees('file');
+  });
+}
 
 /**
  * Tells which files are kept. Only the stored bundle decides that: a write whose answer was lost may

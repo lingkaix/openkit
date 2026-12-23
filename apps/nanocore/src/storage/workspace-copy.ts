@@ -97,7 +97,10 @@ export interface WorkspaceRecords {
   /** What a person would call these records. */
   readonly name: string;
   readonly tables: readonly string[];
-  /** Files and directories, relative to the Workspace. */
+  /**
+   * Files and directories, relative to the Workspace. A path that ends with `*` stands for every
+   * name with that start. No file has two owners.
+   */
   readonly paths: readonly string[];
   /** Directories that no copy holds, because Core makes them again or keeps nothing in them. */
   readonly leftOut?: readonly string[] | undefined;
@@ -122,7 +125,14 @@ export class UnreadableWorkspaceRecordsError extends Error {
   }
 }
 
-const covers = (path: string, file: string) => file === path || file.startsWith(`${path}/`);
+/** The records that a file belongs to. */
+export function ownersOf(all: readonly WorkspaceRecords[], file: string): string[] {
+  const covers = (path: string) =>
+    path.endsWith('*')
+      ? file.startsWith(path.slice(0, -1))
+      : file === path || file.startsWith(`${path}/`);
+  return all.flatMap(({ name, paths }) => paths.filter(covers).map(() => name));
+}
 
 /** Directories at the top of a Workspace that no copy holds. */
 export function leftOutOfCopies(all: readonly WorkspaceRecords[]): ReadonlySet<string> {
@@ -139,10 +149,9 @@ export function requireOwners(all: readonly WorkspaceRecords[], copy: WorkspaceC
     )
     .find(({ name }) => !tables.has(name));
   if (unknown) throw new UnreadableWorkspaceRecordsError(`table ${unknown.name}`, 'no owner');
-  const paths = all.flatMap((records) => records.paths);
   for (const file of copy.files) {
-    if (!paths.some((path) => covers(path, file)))
-      throw new UnreadableWorkspaceRecordsError(`file ${file}`, 'no owner');
+    if (ownersOf(all, file).length !== 1)
+      throw new UnreadableWorkspaceRecordsError(`file ${file}`, 'not exactly one owner');
   }
 }
 

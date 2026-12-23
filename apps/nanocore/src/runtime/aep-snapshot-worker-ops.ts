@@ -70,6 +70,10 @@ function launchesRootAtDatabasePath(databasePath: string): string {
   return join(dirname(dirname(databasePath)), 'runtime', 'launches');
 }
 
+/** Identity of the Policy that a package was admitted with, in the serialization of its snapshot. */
+export const admittedPolicyDigest = ({ policy }: AgentEnvironmentPackage): string =>
+  `sha256:${sha256Hex(JSON.stringify(policy))}`;
+
 function snapshotDigest(snapshot: Readonly<Record<string, unknown>>): string {
   return sha256Hex(JSON.stringify(snapshot));
 }

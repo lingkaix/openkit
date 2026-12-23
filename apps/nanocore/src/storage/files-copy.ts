@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   StagedWorkspaceReviewReaderSchema,
   WorkspaceChangeSetReaderSchema,
@@ -13,12 +14,14 @@ import {
 } from '../runtime/workspace-snapshot-chain.js';
 import { StoredWorkspaceReconciliationRecordV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
 import { listWorkspaceMaterialRevisions, listWorkspaceMaterials } from '../workspace-materials.js';
+import { type EvidenceBundleRow, evidenceBundleFromRow } from './evidence-bundle-records.js';
 import { readStoredApplyPlanV1 } from './workspace-apply-plan-records.js';
 import {
   mapWorkspaceApplyResultRow,
   type WorkspaceApplyResultRow,
 } from './workspace-apply-result-records.js';
 import { readPayload, WorkspaceCopyFileError, type WorkspaceRecords } from './workspace-copy.js';
+import { readCaptureClaim } from './workspace-reconciliation-records.js';
 import { readWorkspaceWorkInputInTx } from './workspace-work-inputs-storage-ops.js';
 
 type StoredPayload = Parameters<typeof readPayload>[0];
@@ -98,16 +101,29 @@ const changes: WorkspaceRecords = {
       );
     // A capture whose acceptance is not known yet has its bytes in files, and a record names them.
     for (const row of copy.rows<StoredPayload>('workspace_reconciliation_records')) {
-      const { backendHandleSummary, evidenceBundleIds } = readPayload(
-        row,
-        StoredWorkspaceReconciliationRecordV1Schema
-      );
-      const identity = WorkspaceCollectionIdentitySchema.safeParse(
-        (backendHandleSummary as { readonly identity?: unknown } | null)?.identity
-      );
-      if (!identity.success || evidenceBundleIds.length === 0) continue;
-      if (!(await readRawWorkspaceCaptureAt(copy.root, identity.data)))
-        throw new WorkspaceCopyFileError(`${CAPTURES}/${identity.data.collectionId} is missing.`);
+      const record = readPayload(row, StoredWorkspaceReconciliationRecordV1Schema);
+      const bundles = record.evidenceBundleIds.map((id) => {
+        const bundle = copy.tx.get<EvidenceBundleRow>(
+          'SELECT * FROM evidence_bundles WHERE evidence_bundle_id = ?',
+          id
+        );
+        if (!bundle) throw new Error('A file change names evidence that does not exist.');
+        return evidenceBundleFromRow(bundle);
+      });
+      const claim = readCaptureClaim(record);
+      if (!claim) continue;
+      const source = await readRawWorkspaceCaptureAt(copy.root, claim.identity);
+      if (!source)
+        throw new WorkspaceCopyFileError(`${CAPTURES}/${claim.identity.collectionId} is missing.`);
+      const [bundle] = bundles;
+      if (
+        source.result.sha256 !== claim.digest ||
+        bundle?.sourceKind !== 'workspace-capture-raw' ||
+        bundle.launchId !== claim.identity.launchId ||
+        bundle.turnId !== claim.identity.turnId ||
+        !isDeepStrictEqual(bundle.contentDigests, [claim.digest])
+      )
+        throw new Error('A capture does not agree with the evidence of its source.');
     }
     for (const row of copy.rows<{
       readonly input_id: string;

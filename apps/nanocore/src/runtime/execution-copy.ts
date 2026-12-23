@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { readRetainedV1 } from '@openkit/protocol';
 import {
@@ -16,6 +17,8 @@ import {
 } from '../storage/workspace-copy.js';
 import { listExportableAgentEnvironmentPackageSnapshotsInWorker } from './aep-snapshot-worker-ops.js';
 import { readKeptExecution, readKeptExecutionStep } from './execution-journal.js';
+import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
+import { verifyTranscriptRecord } from './worker-transcript-evidence.js';
 
 type StoredPayload = Parameters<typeof readPayload>[0];
 type StoredRecord = { readonly schema_version: number; readonly record_json: string };
@@ -66,6 +69,19 @@ const workers: WorkspaceRecords = {
         `SELECT DISTINCT package_snapshot_id AS id FROM ${table} WHERE package_snapshot_id IS NOT NULL`
       ))
         if (!known.has(id)) throw new WorkspaceCopyFileError(`The package ${id} is missing.`);
+    for (const row of copy.rows<RuntimeEvidenceRow>(
+      'runtime_evidence',
+      '*, schema_version AS schemaVersion'
+    )) {
+      const record = runtimeEvidenceFromRow(row);
+      if (record.phase === 'transcript-collection')
+        verifyTranscriptRecord(
+          copy.tx,
+          record,
+          packages,
+          (file) => statSync(copy.requireFile(`evidence/backend/${file}`)).size
+        );
+    }
   },
 };
 

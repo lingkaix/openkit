@@ -131,6 +131,28 @@ export function persistWorkspaceReconciliationRecordV1(
   return parsed;
 }
 
+const captureBundleId = ({ collectionId }: WorkspaceCollectionIdentity) =>
+  `evb_capture_${collectionId}`;
+
+/** What a stored record says about the source of a capture, or null when it says nothing of one. */
+export function readCaptureClaim({
+  backendHandleSummary: { identity, candidateDigest },
+  evidenceBundleIds,
+}: Pick<WorkspaceReconciliationRecord, 'backendHandleSummary' | 'evidenceBundleIds'>): {
+  readonly identity: WorkspaceCollectionIdentity;
+  readonly bundleId: string;
+  readonly digest: string;
+} | null {
+  if (identity === undefined) return null;
+  const capture = WorkspaceCollectionIdentitySchema.parse(identity);
+  const bundleId = captureBundleId(capture);
+  if (!isDeepStrictEqual(evidenceBundleIds, candidateDigest === null ? [] : [bundleId]))
+    throw new Error('A capture does not name the evidence of its source.');
+  return candidateDigest === null
+    ? null
+    : { identity: capture, bundleId, digest: String(candidateDigest) };
+}
+
 /**
  * Links arrived source to existing restricted evidence and recovery authority, without accepting capture.
  * @param tx Confined storage write transaction of the owning Workspace.
@@ -212,7 +234,7 @@ export function recordWorkspaceCaptureRecovery(
     if (!source || old.candidateDigest !== null) return prior;
   }
   const timestamp = source?.result.collectedAt ?? prior?.startedAt ?? new Date().toISOString();
-  const bundleId = `evb_capture_${identity.collectionId}`;
+  const bundleId = captureBundleId(identity);
   const materializations = listWorkspaceMaterializationRecords(tx, identity.workspaceId).filter(
     (record) => record.packageSnapshotId === anchor.packageSnapshotId
   );

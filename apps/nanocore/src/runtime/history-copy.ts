@@ -57,7 +57,8 @@ const conversations: WorkspaceRecords = {
     'control_work_observations',
     'pending_requests',
   ],
-  paths: [],
+  // Texts that are too long for their rows.
+  paths: [`${EVIDENCE}/sha256`],
   verify: (copy) => {
     const history = historyOf(copy);
     for (const row of copy.rows<Parameters<typeof decodeThreadRow>[1]>('control_threads'))
@@ -157,7 +158,8 @@ const evaluations: WorkspaceRecords = {
 const evidence: WorkspaceRecords = {
   name: 'evidence',
   tables: ['evidence_bundles', 'runtime_evidence'],
-  paths: ['evidence'],
+  // One directory for each bundle.
+  paths: [`${EVIDENCE}/evb_*`],
   verify: (copy) => {
     const known = new Set<string>();
     for (const row of copy.rows<EvidenceBundleRow>('evidence_bundles')) {

@@ -1,5 +1,4 @@
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { sha256Hex } from '@openkit/protocol/digest';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
@@ -17,16 +16,13 @@ import type {
   AgentEnvironmentPackageSnapshotRecord,
 } from './aep-snapshot-worker-ops.js';
 
+export { admittedPolicyDigest } from './aep-snapshot-worker-ops.js';
 export {
   type AgentEnvironmentPackageSnapshotReadRecord,
   type AgentEnvironmentPackageSnapshotRecord,
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
 };
-
-/** Identity of the Policy that a package was admitted with, in the serialization of its snapshot. */
-export const admittedPolicyDigest = ({ policy }: AgentEnvironmentPackage): string =>
-  `sha256:${sha256Hex(JSON.stringify(policy))}`;
 
 function attachRetainedSnapshot(
   serialized: SerializedAepSnapshotRecord
