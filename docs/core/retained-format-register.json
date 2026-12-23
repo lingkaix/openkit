@@ -75,11 +75,11 @@
     },
     {
       "family": "Work observations",
-      "predecessorLocation": "Core/Workspace SQLite: `control_work_observations`",
+      "predecessorLocation": "Core/Workspace SQLite: `control_work_observations` (column `content` from core `0002_observation_content` and workspace `0003_observation_content`)",
       "predecessorOwner": "D; X",
       "class": "retained evidence",
       "versionMarkerOrIdentity": "SQL schema_version 1; row v=1; openkit.work-observations.v1 Turn feature; J(scope)",
-      "readerBoundary": "C/runtime/turn-observation-records.ts reads the row; the Turn row holds observationCutoff (first omitted input, its digest, last kept sequence, public summary) exactly when its requiredFeatures name openkit.work-observations.truncation.v1, and a Turn with only one of them is recovery_required. One record is at most 65,536 bytes; base64 content of a larger part takes two rows. C/storage/work-observations.ts checks the marker, header and closed event/observer core, and admits configured-model identity under the llm-gateway observer. Canonical observer labels are nanocore, llm-gateway, worker-shim and nanohost",
+      "readerBoundary": "C/runtime/turn-observation-records.ts reads the row; the Turn row holds observationCutoff (first omitted input, its digest, last kept sequence, public summary) exactly when its requiredFeatures name openkit.work-observations.truncation.v1, and a Turn with only one of them is recovery_required. One record is at most 65,536 bytes. The nullable column content holds the bytes of one part of announced content; its record (type capture.content) names their length and SHA-256, and a row where they disagree is recovery_required. A gap leaves neither bytes nor digest. C/storage/work-observations.ts checks the marker, header and closed event/observer core, and admits configured-model identity under the llm-gateway observer. Canonical observer labels are nanocore, llm-gateway, worker-shim and nanohost",
       "fixtureSources": "C/runtime/turn-observations.test.ts; C/workspace/export-service.test.ts",
       "gapOrLimit": "Historical core/gateway/sidecar observer aliases refuse. Capture profile is not a whole-record format version. The shared dispatch owner emits `config.model` before adapter conversion, independently of content capture. The Workspace Worker closeout transaction retains at most one version 1 `worker.collection-lost` observation per Turn with the missing operations. No release-pair qualification is claimed."
     },
@@ -568,7 +568,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0001_supply_publication_audit; J(workspace): 0000_baseline..0002_supply_publication_audit; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0002_observation_content; J(workspace): 0000_baseline..0003_observation_content; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."

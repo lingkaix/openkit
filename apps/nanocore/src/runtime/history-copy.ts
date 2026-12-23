@@ -37,6 +37,7 @@ import {
   historyIntegrityError,
 } from './history-records.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
+import type { ObservationRow } from './turn-observation-records.js';
 import { readKeptObservation } from './turn-observations.js';
 import { settleRestoredWork } from './workspace-drain.js';
 
@@ -97,8 +98,8 @@ const conversations: WorkspaceRecords = {
       )
         throw historyIntegrityError('item-artifact');
     }
-    for (const row of copy.rows<{ readonly record_json: string }>('control_work_observations'))
-      readKeptObservation(history, row.record_json);
+    for (const row of copy.rows<ObservationRow>('control_work_observations'))
+      readKeptObservation(history, row);
     for (const row of copy.rows<StoredGateRow>('pending_requests')) rowToGateRecord(row);
   },
 };

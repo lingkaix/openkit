@@ -22,6 +22,13 @@
       "when": 1797974400000,
       "tag": "0002_supply_publication_audit",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798000000000,
+      "tag": "0003_observation_content",
+      "breakpoints": true
     }
   ]
 }

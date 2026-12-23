@@ -16,6 +16,7 @@ import { mayReadThreadRecord } from '../storage/storage-caller.js';
 import {
   type ObservationCutoff,
   ObservationCutoffSchema,
+  type ObservationTruncation,
   WORK_OBSERVATION_TRUNCATION_FEATURE,
 } from '../storage/work-observation-collection.js';
 import { type HistoryReader, readBody } from './history-events.js';
@@ -39,9 +40,10 @@ import {
   MissingContentSchema,
   type NewTurnObservation,
   OBSERVATION_RECORDS,
+  type ObservationRow,
   openObservationRecord,
+  readObservationRow,
   type StoredTurnObservation,
-  StoredTurnObservationSchema,
   type TurnObservation,
   TurnObservationSchema,
 } from './turn-observation-records.js';
@@ -58,7 +60,7 @@ export type ObservationIntake = 'open' | 'full' | 'ended';
 interface AppendInput extends HistoryRequest {
   readonly contentRoot: string;
   readonly turnId: string;
-  readonly observations: readonly NewTurnObservation[];
+  readonly observation: NewTurnObservation;
 }
 
 interface AppendContentInput extends HistoryRequest {
@@ -85,17 +87,17 @@ function parseTurnId(payload: unknown): string {
 
 function parseAppend(payload: unknown): AppendInput {
   const input = payload as Partial<AppendInput>;
-  const observations = z
-    .array(TurnObservationSchema.extend({ body: z.string().optional() }))
-    .safeParse(input?.observations);
-  if (!observations.success || typeof input.contentRoot !== 'string') {
+  const observation = TurnObservationSchema.extend({ body: z.string().optional() }).safeParse(
+    input?.observation
+  );
+  if (!observation.success || typeof input.contentRoot !== 'string') {
     return refuse('invalid_request', 'observation');
   }
   return {
     ...parseHistoryRequest(payload),
     contentRoot: input.contentRoot,
     turnId: parseTurnId(payload),
-    observations: observations.data,
+    observation: observation.data,
   };
 }
 
@@ -117,9 +119,18 @@ function parseAppendContent(payload: unknown): AppendContentInput {
   return { ...parseHistoryRequest(payload), turnId: parseTurnId(payload), ...part.data };
 }
 
+/** One stored row as a reader gets it. The bytes of a part of announced content are its body, in base64. */
+export function shownObservation(row: ObservationRow): StoredTurnObservation {
+  const { record, content } = readObservationRow(row);
+  const { v: _v, charged: _charged, ...observation } = record;
+  return content
+    ? { ...observation, content: Buffer.from(content).toString('base64') }
+    : observation;
+}
+
 /** Reads one kept observation, with a body that is kept beside it. */
-export function readKeptObservation(reader: HistoryReader, recordJson: string): void {
-  const { body } = StoredTurnObservationSchema.parse(JSON.parse(recordJson));
+export function readKeptObservation(reader: HistoryReader, row: ObservationRow): void {
+  const { body } = readObservationRow(row).record;
   if (body) readBody(reader, body);
 }
 
@@ -164,62 +175,58 @@ function refuseImpossibleContent(observation: TurnObservation): void {
     refuse('conflict', 'observation-content-impossible');
 }
 
-function appendObservations(ctx: StorageWriteContext, input: AppendInput): ObservationIntake {
-  const opened = openTurn(ctx, input.owner, input.turnId);
-  const { record, turn, cutoff, closed } = opened;
-  for (const [at, { body: text, ...observation }] of input.observations.entries()) {
-    const stored = record.find(observation.id);
-    if (stored) {
-      const { v: _v, seq: _seq, turnId: _turn, charged: _charged, body, ...rest } = stored;
-      const sent = JSON.parse(JSON.stringify(observation));
-      const kept = body?.reference.contentDigest;
-      if (
-        !isDeepStrictEqual(rest, sent) ||
-        kept !== (text === undefined ? undefined : `sha256:${sha256Hex(text)}`)
-      )
-        refuse('conflict', 'observation-changed');
-      continue;
-    }
-    if (cutoff?.observationId === observation.id) {
-      if (cutoff.digest !== digestOf(observation, text)) refuse('conflict', 'observation-changed');
-      return 'full';
-    }
-    const missing = MissingContentSchema.safeParse(observation.payload);
-    const announcer = missing.success && record.find(observation.parent ?? '');
-    if (closed) {
-      // The row that ends announced content has its room, so a closed record still takes the reason.
-      if (closed === 'full' && missing.success && announcer && announcedContent(announcer))
-        record.giveUp(announcer, missing.data.content.reason);
-      return closed;
-    }
-    // These rows are the record's own.
-    if (observation.type.startsWith('capture.')) refuse('invalid_request', 'observation-type');
-    refuseImpossibleContent(observation);
-    if (missing.success && !(announcer && announcedContent(announcer)))
-      refuse('conflict', 'observation-content-not-announced');
-    const reason = record.keep(observation, text, input.contentRoot);
-    if (reason) {
-      const omitted = new Set(
-        input.observations.slice(at).flatMap(({ id }) => (record.find(id) ? [] : [id]))
-      );
-      const first = record.countObservations() + 1;
-      closeTurnIntake(ctx, turn, {
-        observationId: observation.id,
-        digest: digestOf(observation, text),
-        retainedSequence: record.lastSequence(),
-        summary: {
-          reason,
-          omittedCount: omitted.size,
-          firstOmittedSequence: first,
-          lastOmittedSequence: first + omitted.size - 1,
-          tail: 'unknown',
-        },
-      });
-      return 'full';
-    }
-    if (missing.success && announcer) record.giveUp(announcer, missing.data.content.reason);
+function appendObservation(ctx: StorageWriteContext, input: AppendInput): ObservationIntake {
+  const { body: text, ...observation } = input.observation;
+  // These rows are the record's own.
+  if (observation.type.startsWith('capture.')) refuse('invalid_request', 'observation-type');
+  refuseImpossibleContent(observation);
+  const { record, turn, cutoff, closed } = openTurn(ctx, input.owner, input.turnId);
+  const stored = record.find(observation.id);
+  if (stored) {
+    const { v: _v, seq: _seq, turnId: _turn, charged: _charged, body, ...rest } = stored;
+    const sent = JSON.parse(JSON.stringify(observation));
+    const kept = body?.reference.contentDigest;
+    if (
+      !isDeepStrictEqual(rest, sent) ||
+      kept !== (text === undefined ? undefined : `sha256:${sha256Hex(text)}`)
+    )
+      refuse('conflict', 'observation-changed');
+    return 'open';
   }
-  return 'open';
+  if (cutoff?.observationId === observation.id) {
+    if (cutoff.digest !== digestOf(observation, text)) refuse('conflict', 'observation-changed');
+    return 'full';
+  }
+  const missing = MissingContentSchema.safeParse(observation.payload);
+  const parent = missing.success ? record.find(observation.parent ?? '') : null;
+  const announcer = parent && announcedContent(parent) ? parent : null;
+  const giveUp = () => {
+    if (missing.success && announcer) record.giveUp(announcer, missing.data.content.reason);
+  };
+  if (closed) {
+    // The row that ends announced content has its room, so a closed record still takes the reason.
+    if (closed === 'full') giveUp();
+    return closed;
+  }
+  if (missing.success && !announcer) refuse('conflict', 'observation-content-not-announced');
+  const reason = record.keep(observation, text, input.contentRoot);
+  if (reason) {
+    const position = record.countObservations() + 1;
+    closeTurnIntake(ctx, turn, {
+      observationId: observation.id,
+      digest: digestOf(observation, text),
+      retainedSequence: record.lastSequence(),
+      summary: {
+        reason,
+        omittedCount: 1,
+        firstOmittedSequence: position,
+        lastOmittedSequence: position,
+        tail: 'unknown',
+      },
+    });
+  }
+  giveUp();
+  return reason ? 'full' : 'open';
 }
 
 /**
@@ -242,7 +249,8 @@ function appendContent(ctx: StorageWriteContext, input: AppendContentInput): Obs
   const bytes = data === null ? null : Buffer.from(data, 'base64');
   const stored = record.readPart(observationId, index);
   if (stored) {
-    if (bytes && stored.byteOffset === byteOffset && stored.bytes.equals(bytes)) return 'open';
+    if (bytes && stored.byteOffset === byteOffset && stored.content && bytes.equals(stored.content))
+      return 'open';
     return refuse('conflict', 'observation-content-changed');
   }
   if (hasEnded) return 'ended';
@@ -251,10 +259,14 @@ function appendContent(ctx: StorageWriteContext, input: AppendContentInput): Obs
     return 'open';
   }
 
-  const readPart = (at: number) =>
-    record.readPart(observationId, at) ?? refuse('conflict', 'observation-content-order');
+  const readPart = (at: number) => {
+    const part = record.readPart(observationId, at);
+    return part?.content
+      ? { ...part, content: part.content }
+      : refuse('conflict', 'observation-content-order');
+  };
   const before = index === 0 ? null : readPart(index - 1);
-  if (byteOffset !== (before ? before.byteOffset + before.bytes.byteLength : 0))
+  if (byteOffset !== (before ? before.byteOffset + before.bytes : 0))
     return refuse('conflict', 'observation-content-order');
   // What is left must fit the parts that are left. For the last part, nothing is left.
   const left = content.bytes - byteOffset - bytes.byteLength;
@@ -263,11 +275,11 @@ function appendContent(ctx: StorageWriteContext, input: AppendContentInput): Obs
     return refuse('conflict', 'observation-content-different');
   if (partsLeft === 0) {
     const hash = createHash('sha256');
-    for (let earlier = 0; earlier < index; earlier += 1) hash.update(readPart(earlier).bytes);
+    for (let earlier = 0; earlier < index; earlier += 1) hash.update(readPart(earlier).content);
     if (`sha256:${hash.update(bytes).digest('hex')}` !== content.sha256)
       return refuse('conflict', 'observation-content-different');
   }
-  record.keepPart(observation, { index, byteOffset }, data);
+  record.keepPart(observation, { index, byteOffset }, bytes);
   if (partsLeft === 0) record.publish(observation, content);
   return 'open';
 }
@@ -293,11 +305,11 @@ export const turnObservationOperations = defineOwnerStorageOperations('History',
       caller.kind === 'core'
         ? { allowed: true as const, grant: caller }
         : { allowed: false as const, refusal: 'forbidden' as const },
-    // Each observation has its own identity, so a repeated write needs no receipt.
+    // An observation has its own identity, so a repeated write needs no receipt.
     receipt: { mode: 'none' },
     answer: ANSWERS_NO_RECORD,
     validateOutput: (value: unknown) => value as ObservationIntake,
-    handler: appendObservations,
+    handler: appendObservation,
   },
   appendContent: {
     kind: 'write',
@@ -326,53 +338,50 @@ export const turnObservationOperations = defineOwnerStorageOperations('History',
     },
     bindSubject: ({ owner }: ListInput) => historyDbKey(owner),
     authorize: authorizeHistoryCaller,
-    validateOutput: (value: unknown) =>
-      value as { rows: StoredTurnObservation[]; next: number | null } | null,
+    validateOutput: (value: unknown) => value as (ObservationList & { next: number | null }) | null,
     handler: ({ tx }: StorageReadContext, { owner, caller, turnId, after }: ListInput) => {
       const turn = readTurnRow(tx, owner, turnId);
       const thread = turn && readThreadRow(tx, owner, turn.turn.threadId);
       if (!thread || !mayReadThreadRecord(thread.thread, caller)) return null;
-      const rows: StoredTurnObservation[] = [];
+      const truncation = readObservationCutoff(turn)?.summary ?? null;
+      const observations: StoredTurnObservation[] = [];
       let bytes = 0;
       let next = after;
       for (;;) {
-        const row = tx.get<{ readonly json: string }>(
+        const row = tx.get<ObservationRow>(
           `${OBSERVATION_RECORDS} AND sequence > ? ORDER BY sequence LIMIT 1`,
           turnId,
           next
         );
-        if (!row) return { rows, next: null };
-        const {
-          v: _v,
-          charged: _charged,
-          ...observation
-        } = StoredTurnObservationSchema.parse(JSON.parse(row.json));
-        rows.push(observation);
+        if (!row) return { observations, truncation, next: null };
+        const observation = shownObservation(row);
+        observations.push(observation);
         next = observation.seq;
-        bytes += Buffer.byteLength(row.json);
-        if (rows.length >= PAGE_ROWS || bytes >= PAGE_BYTES) return { rows, next };
+        bytes += Buffer.byteLength(row.record_json) + (row.content?.byteLength ?? 0);
+        if (observations.length >= PAGE_ROWS || bytes >= PAGE_BYTES)
+          return { observations, truncation, next };
       }
     },
   },
 });
 
 /**
- * Records what was seen during a live Turn. Call it as Core, with `CORE_CALLER` in the scope.
+ * Records one thing that was seen during a live Turn. Call it as Core, with `CORE_CALLER` in the scope.
  *
  * Observations never decide work: a Turn that is full or has ended takes nothing new, and the answer
  * says so. A repeat of what is kept is answered like the first time.
  */
-export async function recordTurnObservations(
+export async function recordTurnObservation(
   scope: HistoryScope,
   turnId: string,
-  observations: readonly NewTurnObservation[]
+  observation: NewTurnObservation
 ): Promise<ObservationIntake> {
   const { dataRoot, owner, caller, signal } = scope;
   return (
     await getCoreStorageClient(dataRoot).write(
       await historyTarget(scope, 'read'),
       turnObservationOperations.ops.append,
-      { owner, caller, contentRoot: contentMount(dataRoot, owner).root, turnId, observations },
+      { owner, caller, contentRoot: contentMount(dataRoot, owner).root, turnId, observation },
       { signal }
     )
   ).value;
@@ -395,26 +404,33 @@ export async function recordObservationContent(
   ).value;
 }
 
-/** Lists what was seen during one Turn, in order, or null when the caller may not see the Turn. */
+/** What was seen during one Turn, in order, and what the first omission says when it is incomplete. */
+export interface ObservationList {
+  readonly observations: readonly StoredTurnObservation[];
+  readonly truncation: ObservationTruncation | null;
+}
+
+/** Lists what was seen during one Turn, or null when the caller may not see the Turn. */
 export async function listTurnObservations(
   scope: HistoryScope,
   turnId: string
-): Promise<StoredTurnObservation[] | null> {
+): Promise<ObservationList | null> {
   const { dataRoot, owner, caller, signal } = scope;
   const target = await historyTarget(scope, 'read');
   const observations: StoredTurnObservation[] = [];
-  let after: number | null = 0;
-  while (after !== null) {
-    const page: { rows: StoredTurnObservation[]; next: number | null } | null =
-      await getCoreStorageClient(dataRoot).read(
-        target,
-        turnObservationOperations.ops.list,
-        { owner, caller, turnId, after },
-        { signal }
-      );
+  for (let after = 0; ; ) {
+    const page: (ObservationList & { next: number | null }) | null = await getCoreStorageClient(
+      dataRoot
+    ).read(
+      target,
+      turnObservationOperations.ops.list,
+      { owner, caller, turnId, after },
+      { signal }
+    );
     if (!page) return null;
-    observations.push(...page.rows);
+    observations.push(...page.observations);
+    // The last page is the newest, so its answer about the omission is too.
+    if (page.next === null) return { observations, truncation: page.truncation };
     after = page.next;
   }
-  return observations;
 }

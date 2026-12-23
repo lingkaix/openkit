@@ -1012,9 +1012,9 @@ async function prepareWorkspaceExportPlanAsync(input: {
   const hydratedObservations: Array<Record<string, unknown>> = [];
   const hasObservationTruncation = snapshot.turns.some((turn) => turn.observationTruncation);
   for (const obs of snapshot.observations) {
-    const { body, ...rest } = obs;
+    const { body, content, ...rest } = obs;
     if (!body) {
-      hydratedObservations.push(rest);
+      hydratedObservations.push(content === undefined ? rest : { ...rest, bodyText: content });
     } else if ('representation' in body.reference) {
       hydratedObservations.push({ ...rest, bodyText: body.reference.body });
     } else {

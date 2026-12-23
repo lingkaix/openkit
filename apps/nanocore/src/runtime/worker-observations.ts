@@ -2,7 +2,7 @@ import type { WorkerCanonicalEventRecord } from '@openkit/worker-protocol';
 import {
   type ObservationIntake,
   recordObservationContent,
-  recordTurnObservations,
+  recordTurnObservation,
 } from './turn-observations.js';
 import type { HistoryScope } from './work-history.js';
 import { createSecretCheck } from './worker-file-secrets.js';
@@ -38,19 +38,17 @@ export function createWorkerObservationKeeper(
   return async ({ type, data }) => {
     const id = `worker:${data.observationId}`;
     if (type === 'observation.recorded')
-      return recordTurnObservations(history, turnId, [
-        {
-          id,
-          type: 'runtime.observed',
-          ts: data.observedAt,
-          obs: 'worker-shim',
-          // The content that the Worker announced earlier and does not send.
-          ...('expectedObservationId' in data.content && data.content.expectedObservationId
-            ? { parent: `worker:${data.content.expectedObservationId}` }
-            : {}),
-          payload: { ...data },
-        },
-      ]);
+      return recordTurnObservation(history, turnId, {
+        id,
+        type: 'runtime.observed',
+        ts: data.observedAt,
+        obs: 'worker-shim',
+        // The content that the Worker announced earlier and does not send.
+        ...('expectedObservationId' in data.content && data.content.expectedObservationId
+          ? { parent: `worker:${data.content.expectedObservationId}` }
+          : {}),
+        payload: { ...data },
+      });
     if (content?.id !== id) content = { id, check: createSecretCheck(secrets) };
     let isWithheld = false;
     try {

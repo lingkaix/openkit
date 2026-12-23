@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -18,7 +18,7 @@ import { createMcpConfig, importWorkspaceSkill } from '../catalog/resource-catal
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import { OperationError } from '../operation-error.js';
-import { recordTurnObservations } from '../runtime/turn-observations.js';
+import { recordObservationContent, recordTurnObservation } from '../runtime/turn-observations.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { CONTENT_BODY_LIMITS } from '../storage/content-body.js';
@@ -1103,9 +1103,19 @@ describe('workspace export-service (off-Main)', () => {
       obs: 'worker-shim' as const,
       payload: { text: 'x'.repeat(70_000) },
     };
-    expect(
-      await recordTurnObservations({ ...scope, caller: CORE_CALLER }, turnId, [observation])
-    ).toBe('full');
+    const core = { ...scope, caller: CORE_CALLER };
+    const bytes = Buffer.from('What the Worker saw.');
+    const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+    const content = { bytes: bytes.byteLength, sha256, chunkCount: 1 };
+    const data = bytes.toString('base64');
+    await recordTurnObservation(core, turnId, { ...observation, id: 'log', payload: { content } });
+    await recordObservationContent(core, turnId, {
+      observationId: 'log',
+      index: 0,
+      byteOffset: 0,
+      data,
+    });
+    expect(await recordTurnObservation(core, turnId, observation)).toBe('full');
     await endTurn({ ...scope, caller: CORE_CALLER }, turnId, {
       outcome: 'completed',
       completedAt: now,
@@ -1135,12 +1145,23 @@ describe('workspace export-service (off-Main)', () => {
       observationTruncation: {
         reason: 'metadata-bytes',
         omittedCount: 1,
-        firstOmittedSequence: 1,
-        lastOmittedSequence: 1,
+        firstOmittedSequence: 2,
+        lastOmittedSequence: 2,
         tail: 'unknown',
       },
       requiredFeatures: ['openkit.work-observations.v1', WORK_OBSERVATION_TRUNCATION_FEATURE],
     });
+    const rows = readFileSync(join(turnsPath, '..', 'turn-observations.jsonl'), 'utf8');
+    expect(
+      rows
+        .trimEnd()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+    ).toMatchObject([
+      { id: 'log' },
+      { id: 'log/content/0', bodyText: data },
+      { id: 'log/content/end', type: 'capture.published' },
+    ]);
     // Which observation it was stays private.
     expect(header).not.toContain('too-large');
 

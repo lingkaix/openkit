@@ -5,7 +5,7 @@ import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import type { NewTurnObservation } from '../runtime/turn-observation-records.js';
-import { recordTurnObservations } from '../runtime/turn-observations.js';
+import { recordTurnObservation } from '../runtime/turn-observations.js';
 import {
   getTurnCaptureCoverage,
   type HistoryScope,
@@ -87,9 +87,9 @@ async function keep(
   turnId: string,
   observation: NewTurnObservation
 ): Promise<void> {
-  let intake: Awaited<ReturnType<typeof recordTurnObservations>>;
+  let intake: Awaited<ReturnType<typeof recordTurnObservation>>;
   try {
-    intake = await recordTurnObservations(history, turnId, [observation]);
+    intake = await recordTurnObservation(history, turnId, observation);
   } catch (error) {
     throw new ModelCaptureError({ cause: error });
   }
@@ -196,7 +196,7 @@ export class ModelCapture {
     );
     this.received.clear();
     try {
-      await recordTurnObservations(this.history, this.context.turnId, [response]);
+      await recordTurnObservation(this.history, this.context.turnId, response);
     } catch (error) {
       // The request stays without a response, which is how this gap shows.
       console.warn('A model response could not be kept with its Turn.', error);

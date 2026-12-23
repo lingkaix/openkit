@@ -51,7 +51,7 @@ import {
   submittedInput,
 } from './turn-commands.js';
 import { TURN_OBSERVATION_LIMITS } from './turn-observation-records.js';
-import { listTurnObservations, recordTurnObservations } from './turn-observations.js';
+import { listTurnObservations, recordTurnObservation } from './turn-observations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from './work-history-writes.js';
 import { createWorkerHarnessBroker, HarnessCommandUnsentError } from './worker-harness-broker.js';
@@ -1972,7 +1972,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const finished = await env.waitForTerminal(task.turnId);
     expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
     expect(lost.size).toBeGreaterThan(0);
-    const kept = (await listTurnObservations(env.coreHistory, task.turnId))!;
+    const kept = (await listTurnObservations(env.coreHistory, task.turnId))!.observations;
 
     await env.stopEnv();
     env.fixture.core.close();
@@ -2005,14 +2005,11 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const { kept, receipts } = await observing([whole, secret], async () => {});
     const belowOf = (id: string) => kept.filter(({ parent }) => parent === id);
     const content = belowOf('worker:obs-0');
-    const bytesOf = ({ body }: (typeof kept)[number]) =>
-      Buffer.from(body && 'representation' in body.reference ? body.reference.body : '', 'base64');
+    const bytesOf = ({ content }: (typeof kept)[number]) => Buffer.from(content ?? '', 'base64');
     expect(Buffer.concat(content.map(bytesOf)).equals(whole)).toBe(true);
     expect(content.at(-1)).toMatchObject({ type: 'capture.published', payload: { chunkCount: 2 } });
     // Content with a credential is left out as a whole, not only the part that shows it.
-    expect(belowOf('worker:obs-1').map(({ type, body }) => [type, body])).toEqual([
-      // The first part is larger than one row, so two rows show that it was here.
-      ['capture.content', undefined],
+    expect(belowOf('worker:obs-1').map(({ type, content }) => [type, content])).toEqual([
       ['capture.content', undefined],
       ['capture.unavailable', undefined],
     ]);
@@ -2037,7 +2034,9 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
         obs: 'nanocore' as const,
         payload: {},
       }));
-      expect(await recordTurnObservations(env.coreHistory, turnId, fill)).toBe('open');
+      await Promise.all(
+        fill.map((observation) => recordTurnObservation(env.coreHistory, turnId, observation))
+      );
     });
     expect(kept.filter(({ obs }) => obs === 'worker-shim')).toEqual([]);
     expect(kept).toHaveLength(TURN_OBSERVATION_LIMITS.rows - 2);

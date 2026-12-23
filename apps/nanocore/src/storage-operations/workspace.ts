@@ -63,7 +63,7 @@ import {
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
 import type { StoredTurnObservation } from '../runtime/turn-observation-records.js';
-import { readObservationCutoff } from '../runtime/turn-observations.js';
+import { readObservationCutoff, shownObservation } from '../runtime/turn-observations.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
@@ -7243,8 +7243,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly sequence: number;
         readonly schema_version: number;
         readonly record_json: string;
+        readonly content: Uint8Array | null;
       }>(
-        `SELECT turn_id, sequence, schema_version, record_json
+        `SELECT turn_id, sequence, schema_version, record_json, content
          FROM control_work_observations
          ORDER BY turn_id, sequence`
       );
@@ -7252,12 +7253,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (row.schema_version !== 1) {
           throw refusal('recovery_required', 'workspace-export-obs-version', 'read');
         }
-        const parsed = JSON.parse(row.record_json) as StoredTurnObservation & {
-          readonly v?: unknown;
-          readonly charged?: unknown;
-        };
-        const { v: _v, charged: _charged, ...rest } = parsed;
-        return rest;
+        return shownObservation(row);
       });
 
       // 4. Read ALL Artifact versions.
