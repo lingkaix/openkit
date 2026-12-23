@@ -25,10 +25,7 @@ import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './capture-fence.js';
-import { readFixtureNanoHost, syntheticSchedulerEpoch } from './demo-data.js';
 import { assertNanoCoreBuilt, assertRetrievalKernel, startIsolatedWebStack } from './servers.js';
-
-const SYNTHETIC_LOCAL_EPOCH = syntheticSchedulerEpoch(1);
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.
@@ -497,7 +494,8 @@ test('preserves Material delivery and delivers a durable simulator answer on the
 }) => {
   const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
   const client = createCoreClient({ baseUrl: stack.coreUrl });
-  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const workspaceId = stack.demo?.workspaceId;
+  if (!workspaceId) throw new Error('The local stack created no Demo Workspace.');
   const content = '# Release revision one\n\nExact worker input.\n';
   const contentDigest = `sha256:${createHash('sha256').update(content).digest('hex')}`;
 
@@ -769,45 +767,6 @@ test('preserves Material delivery and delivers a durable simulator answer on the
   }
 });
 
-/** Reads the authored fixture Agent defaults and `target_local` through one admitted owner opening. */
-async function readFixtureNativeState(dataRoot: string) {
-  const [{ AuthoredAgentConfigSchema }, { readImageEnvironment, resolvePublicNativeEnvironment }] =
-    await Promise.all([
-      import('../../../nanocore/dist/agents/manifest.js'),
-      import('../../../nanocore/dist/runtime/native-environment.js'),
-    ]);
-  const manifest = AuthoredAgentConfigSchema.parse(
-    JSON.parse(readFileSync(join(dataRoot, 'config', 'agents', 'codex.agent.jsonc'), 'utf8'))
-  );
-  return readFixtureNanoHost(dataRoot, async (readSnapshot) => {
-    const [{ defaults }, target] = await Promise.all([
-      readImageEnvironment(undefined, manifest, 'defaults', readSnapshot),
-      readSnapshot('nanohost.runtime-target', { targetId: 'target_local' }),
-    ]);
-    if (target.state !== 'ready')
-      throw new Error(`Web e2e NanoHost RuntimeTarget read: ${target.reason}.`);
-    return {
-      environment: resolvePublicNativeEnvironment(manifest, defaults),
-      target: target.value,
-    };
-  });
-}
-
-/**
- * Reads isolated fixture `target_local` from the acknowledged NanoHost owner.
- *
- * @param dataRoot Stack-owned NanoCore data root.
- * @returns Durable target projection, or null when the row is absent.
- */
-async function readFixtureLocalRuntimeTarget(dataRoot: string) {
-  return readFixtureNanoHost(dataRoot, async (readSnapshot) => {
-    const target = await readSnapshot('nanohost.runtime-target', { targetId: 'target_local' });
-    if (target.state !== 'ready')
-      throw new Error(`Web e2e NanoHost RuntimeTarget read: ${target.reason}.`);
-    return target.value;
-  });
-}
-
 test('restarts Core on the same port and data root before final cleanup', async () => {
   test.setTimeout(45_000);
   const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
@@ -826,20 +785,16 @@ test('restarts Core on the same port and data root before final cleanup', async 
         { message: 'NanoCore did not publish a positive lock PID.' }
       )
       .toBeDefined();
-    const { environment: beforeEnvironment, target: beforeTarget } =
-      await readFixtureNativeState(dataRoot);
-    expect(beforeEnvironment).toEqual({
-      imageDigest: `sha256:${'a'.repeat(64)}`,
-      defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-      values: {},
+    const listed = await fetch(`${coreUrl}/api/app/operations/workspace.list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
     });
-    expect(beforeTarget).toMatchObject({
-      freshEmpty: true,
-      physicalEpoch: SYNTHETIC_LOCAL_EPOCH,
-      predecessorFenced: true,
-      ready: true,
-      targetId: 'target_local',
-    });
+    expect(listed.status).toBe(200);
+    const before = (await listed.json()) as {
+      items: Array<{ workspace: { id: string; name: string } }>;
+    };
+    expect(before.items.some((item) => item.workspace.id === stack.demo?.workspaceId)).toBe(true);
     await stack.restartCore();
     let secondPid: number | undefined;
     await expect
@@ -851,41 +806,29 @@ test('restarts Core on the same port and data root before final cleanup', async 
         { message: 'NanoCore did not publish a positive lock PID.' }
       )
       .toBeDefined();
-    const { environment: afterEnvironment, target: afterTarget } =
-      await readFixtureNativeState(dataRoot);
-    expect(afterEnvironment).toEqual(beforeEnvironment);
 
     expect(stack.coreUrl).toBe(coreUrl);
     expect(stack.dataRoot).toBe(dataRoot);
     expect(secondPid).not.toBe(firstPid);
     await expect(fetch(`${coreUrl}/api/health`)).resolves.toMatchObject({ ok: true });
-    expect(afterTarget).toMatchObject({
-      freshEmpty: true,
-      physicalEpoch: SYNTHETIC_LOCAL_EPOCH,
-      predecessorFenced: true,
-      ready: true,
-      targetId: 'target_local',
+    const relisted = await fetch(`${coreUrl}/api/app/operations/workspace.list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
     });
-    expect(afterTarget?.connectionGeneration).toBeGreaterThan(beforeTarget!.connectionGeneration);
+    expect(relisted.status).toBe(200);
+    await expect(relisted.json()).resolves.toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          workspace: expect.objectContaining({ id: stack.demo?.workspaceId }),
+        }),
+      ]),
+    });
   } finally {
     await stack.stop();
   }
 
   expect(existsSync(dataRoot)).toBe(false);
-});
-
-test('does not create a ready synthetic RuntimeTarget when the local stack disables the simulator', async () => {
-  test.setTimeout(45_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: false });
-
-  try {
-    const target = await readFixtureLocalRuntimeTarget(stack.dataRoot);
-    expect(target).toBeNull();
-  } finally {
-    await stack.stop();
-  }
-
-  expect(existsSync(stack.dataRoot)).toBe(false);
 });
 
 /**

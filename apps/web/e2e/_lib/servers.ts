@@ -21,11 +21,7 @@ import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
-import {
-  confirmFixtureAssistantContext,
-  seedDemoWorkspaceDataRoot,
-  seedSyntheticLocalSchedulerTarget,
-} from './demo-data.js';
+import { type LocalDemoSetup, setupLocalDemo } from './demo-data.js';
 import {
   seedSimulatorInferenceConfig,
   startFixtureAssistantProvider,
@@ -78,6 +74,8 @@ export interface IsolatedWebStack {
   coreUrl: string;
   /** Temporary NanoCore data root. */
   dataRoot: string;
+  /** Demo Workspace created through the running local Core, when the stack is local. */
+  demo: LocalDemoSetup | null;
   /** Web HTTP base URL. */
   webUrl: string;
   /** Positive process id recorded when this fixture spawned the Web server launcher. */
@@ -153,6 +151,7 @@ export async function startIsolatedWebStack(
   let corePort = corePorts[0]!;
   let coreUrl = `http://127.0.0.1:${corePort}`;
   let webUrl = webUrls[0]!;
+  let demo: LocalDemoSetup | null = null;
   let assistantProvider: Awaited<ReturnType<typeof startFixtureAssistantProvider>> | undefined;
   const writeServerConfig = async (): Promise<void> => {
     await writeFile(
@@ -189,8 +188,9 @@ export async function startIsolatedWebStack(
 
     if (mode === 'local') {
       if (options.withAssistant) assistantProvider = await startFixtureAssistantProvider();
-      await seedDemoWorkspaceDataRoot(dataRoot, assistantProvider?.baseUrl);
-      if (assistantProvider) await confirmFixtureAssistantContext(dataRoot);
+      if (options.useSimulator ?? true) {
+        await seedSimulatorInferenceConfig(dataRoot, assistantProvider?.baseUrl);
+      }
     }
   } catch (error) {
     await Promise.allSettled([
@@ -292,8 +292,8 @@ export async function startIsolatedWebStack(
     await stopProcess(core);
     core = spawnCore();
     await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
-    if (mode === 'local' && (options.useSimulator ?? true)) {
-      await seedSyntheticLocalSchedulerTarget(dataRoot);
+    if (mode === 'local') {
+      demo = await setupLocalDemo(coreUrl);
     }
   };
 
@@ -328,8 +328,8 @@ export async function startIsolatedWebStack(
         core = spawnCore();
       }
     }
-    if (mode === 'local' && (options.useSimulator ?? true)) {
-      await seedSyntheticLocalSchedulerTarget(dataRoot);
+    if (mode === 'local') {
+      demo = await setupLocalDemo(coreUrl);
     }
     for (let attempt = 0; attempt < webPorts.length; attempt += 1) {
       const webPort = webPorts[attempt]!;
@@ -402,6 +402,7 @@ export async function startIsolatedWebStack(
     corePid: core.pid,
     coreUrl,
     dataRoot,
+    demo,
     webPid: web.pid,
     webUrl,
     restartCore,

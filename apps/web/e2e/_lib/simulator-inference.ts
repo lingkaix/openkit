@@ -56,6 +56,18 @@ export async function seedSimulatorInferenceConfig(
               },
             ],
           },
+          {
+            id: 'smart',
+            displayName: 'Smart',
+            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+            routes: [
+              {
+                id: 'simulator-smart',
+                providerProfileId: 'agent-openrouter',
+                providerModel: 'openai/gpt-5.2',
+              },
+            ],
+          },
         ],
         requiredFeatures: [],
         extensions: {},

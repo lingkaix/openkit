@@ -1,9 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
-
-const DEMO_WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000001';
-const PERSONAL_WORKSPACE_ID = 'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28';
-const DEMO_WORKSPACE_NAME = 'Demo Workspace';
 
 /** Retains the confirmation and refusal through the existing Workspace settings action. */
 test('refuses direct deletion of an Active Workspace after exact confirmation', async ({
@@ -13,6 +10,8 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
   let stack: IsolatedWebStack | null = null;
   try {
     stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+    const demo = stack.demo;
+    if (!demo) throw new Error('The local stack created no Demo Workspace.');
     await page.addInitScript(
       ([workspaceId, personalWorkspaceId]) => {
         localStorage.setItem(
@@ -23,13 +22,13 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
           })
         );
       },
-      [DEMO_WORKSPACE_ID, PERSONAL_WORKSPACE_ID]
+      [demo.workspaceId, demo.personalWorkspaceId]
     );
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${stack.webUrl}/settings/general`);
 
     const displayName = page.getByLabel('Display name');
-    await expect(displayName).toHaveValue(DEMO_WORKSPACE_NAME);
+    await expect(displayName).toHaveValue(demo.workspaceName);
     await page.getByRole('button', { name: 'Delete Workspace' }).click();
     const dialog = page.getByRole('dialog', { name: 'Delete Workspace' });
     await expect(dialog).toBeVisible();
@@ -37,7 +36,7 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
     await expect(confirm).toBeDisabled();
     await dialog.getByLabel('Type the Workspace name').fill('Wrong name');
     await expect(confirm).toBeDisabled();
-    await dialog.getByLabel('Type the Workspace name').fill(DEMO_WORKSPACE_NAME);
+    await dialog.getByLabel('Type the Workspace name').fill(demo.workspaceName);
     await expect(confirm).toBeEnabled();
 
     const deleteResponse = page.waitForResponse(
@@ -50,13 +49,36 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
     expect(response.status()).toBe(409);
     await expect(response.json()).resolves.toMatchObject({
       code: 'workspace_lifecycle_conflict',
-      message: expect.stringContaining('workspace.archive'),
+      message: 'Workspace must be archived before permanent deletion.',
     });
     await expect(
       dialog.getByText('Deletion conflicts with the current Workspace state.')
     ).toBeVisible();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
-    await expect(displayName).toHaveValue(DEMO_WORKSPACE_NAME);
+    await expect(displayName).toHaveValue(demo.workspaceName);
+
+    const archived = await fetch(`${stack.coreUrl}/api/app/operations/workspace.archive`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-openkit-request-id': randomUUID(),
+      },
+      body: JSON.stringify({ workspaceId: demo.workspaceId }),
+    });
+    expect(archived.status, await archived.text()).toBe(200);
+
+    await page.getByRole('button', { name: 'Delete Workspace' }).click();
+    const archivedDialog = page.getByRole('dialog', { name: 'Delete Workspace' });
+    await expect(archivedDialog).toBeVisible();
+    await archivedDialog.getByLabel('Type the Workspace name').fill(demo.workspaceName);
+    const archivedDelete = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/app/operations/workspace.delete' &&
+        response.request().method() === 'POST'
+    );
+    await archivedDialog.getByRole('button', { name: 'Permanently delete' }).click();
+    const archivedResponse = await archivedDelete;
+    expect(archivedResponse.status(), await archivedResponse.text()).toBe(200);
   } finally {
     await stack?.stop();
   }

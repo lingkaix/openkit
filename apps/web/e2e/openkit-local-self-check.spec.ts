@@ -21,6 +21,13 @@ import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js'
 
 let stack: IsolatedWebStack | null = null;
 
+/** Demo Workspace created by the local stack through a running Core. */
+function demoWorkspaceId(): string {
+  const workspaceId = stack?.demo?.workspaceId;
+  if (!workspaceId) throw new Error('The local stack created no Demo Workspace.');
+  return workspaceId;
+}
+
 test.afterEach(async () => {
   const current = stack;
   stack = null;
@@ -229,7 +236,7 @@ async function getJson<T>(path: string, input?: Record<string, unknown>): Promis
 async function proposalOriginal(artifact: ProposalArtifactSummary): Promise<string> {
   if (!stack) throw new Error('The isolated Web stack is not running.');
   const query = new URLSearchParams({
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    workspaceId: demoWorkspaceId(),
     artifactId: artifact.id,
     artifactVersion: String(artifact.version),
   });
@@ -257,7 +264,7 @@ async function createMaterial(
   title: string,
   content: string
 ): Promise<MaterialSummary> {
-  await page.goto(`${stack?.webUrl}/materials/ws_00000000-0000-7000-8000-000000000001/${threadId}`);
+  await page.goto(`${stack?.webUrl}/materials/${demoWorkspaceId()}/${threadId}`);
   await page
     .getByRole('button', { name: /^New Material$/ })
     .first()
@@ -274,10 +281,7 @@ async function createMaterial(
     )
       return false;
     const input = response.request().postDataJSON();
-    return (
-      input.workspaceId === 'ws_00000000-0000-7000-8000-000000000001' &&
-      input.materialId === materialId
-    );
+    return input.workspaceId === demoWorkspaceId() && input.materialId === materialId;
   });
   await page.getByRole('button', { name: /^Save$/ }).click();
   const saved = await saveResponse;
@@ -286,7 +290,7 @@ async function createMaterial(
 
   const response = await getJson<{ materials: MaterialSummary[] }>(
     '/api/app/operations/material.list',
-    { workspaceId: 'ws_00000000-0000-7000-8000-000000000001' }
+    { workspaceId: demoWorkspaceId() }
   );
   const material = response.materials.find((candidate) => candidate.title === title);
   expect(material, `Material ${title} must be server-visible after browser save`).toBeTruthy();
@@ -303,7 +307,7 @@ async function createMaterial(
 async function materialRevisions(materialId: string): Promise<MaterialRevision[]> {
   return (
     await getJson<{ revisions: MaterialRevision[] }>('/api/app/operations/material.revision-list', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
       materialId: materialId,
     })
   ).revisions;
@@ -324,7 +328,7 @@ async function materialRevision(
     await getJson<{ revision: MaterialRevisionView }>(
       '/api/app/operations/material.revision-read',
       {
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId: demoWorkspaceId(),
         materialId: materialId,
         revisionId: revisionId,
       }
@@ -343,7 +347,7 @@ async function materialRevision(
  */
 async function startTaskTurn(page: Page, threadId: string, input: string): Promise<void> {
   if (!stack) throw new Error('The isolated Web stack is not running.');
-  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const workspaceId = demoWorkspaceId();
   const requestId = createRequestId();
   const response = await postWhenCaptureAllows(
     page.request,
@@ -387,7 +391,7 @@ async function startTaskTurn(page: Page, threadId: string, input: string): Promi
 async function threadTurnIds(threadId: string): Promise<Set<string>> {
   const dashboard = ThreadDashboardResponseSchema.parse(
     await getJson('/api/app/operations/thread.dashboard', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
       threadId,
     })
   );
@@ -404,7 +408,7 @@ async function waitForAnswerTurn(
       async () => {
         const dashboard = ThreadDashboardResponseSchema.parse(
           await getJson('/api/app/operations/thread.dashboard', {
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            workspaceId: demoWorkspaceId(),
             threadId,
           })
         );
@@ -419,8 +423,6 @@ async function waitForAnswerTurn(
     .toBe(true);
 }
 
-/** Demo Workspace named by this fixture. Not an account identifier. */
-const MATERIAL_WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000001';
 /** Bounds one failure attachment. Extra rows are counted, then dropped. */
 const RETAINED_ROW_CAP = 8;
 /** Stops a failure-path read from buffering an unbounded public document. */
@@ -592,7 +594,7 @@ async function retainOutcomeDeliveryFailure(
   } = {
     kind: 'outcome-delivery-observation',
     operation: 'thread.dashboard',
-    workspaceId: MATERIAL_WORKSPACE_ID,
+    workspaceId: demoWorkspaceId(),
     threadId: retainedToken(threadId, 'nonpublic-id') ?? 'nonpublic-id',
     deliveredTurnCount: null,
     truncated: false,
@@ -605,7 +607,7 @@ async function retainOutcomeDeliveryFailure(
   const dashboard = await readPublicOperation(
     '/api/app/operations/thread.dashboard',
     {
-      workspaceId: MATERIAL_WORKSPACE_ID,
+      workspaceId: demoWorkspaceId(),
       threadId,
     },
     signal
@@ -642,7 +644,7 @@ async function retainOutcomeDeliveryFailure(
         const read = await readPublicOperation(
           '/api/app/operations/turn.read',
           {
-            workspaceId: MATERIAL_WORKSPACE_ID,
+            workspaceId: demoWorkspaceId(),
             threadId,
             turnId: turn.id,
           },
@@ -748,12 +750,10 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     )
       return false;
     const input = response.request().postDataJSON();
-    return (
-      input.workspaceId === 'ws_00000000-0000-7000-8000-000000000001' && input.threadId === threadId
-    );
+    return input.workspaceId === demoWorkspaceId() && input.threadId === threadId;
   });
   await page.goto(
-    `${stack.webUrl}/materials/ws_00000000-0000-7000-8000-000000000001/${threadId}/${primary.materialId}`
+    `${stack.webUrl}/materials/${demoWorkspaceId()}/${threadId}/${primary.materialId}`
   );
   const projectionResponse = await materialProjectionResponse;
   const projectionBody = await projectionResponse.text();
@@ -787,10 +787,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     )
       return false;
     const input = response.request().postDataJSON();
-    return (
-      input.workspaceId === 'ws_00000000-0000-7000-8000-000000000001' &&
-      input.materialId === primary.materialId
-    );
+    return input.workspaceId === demoWorkspaceId() && input.materialId === primary.materialId;
   });
   await save.click();
   const revisionTwoSave = await saveResponse;
@@ -824,7 +821,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       .locator('dd')
   ).toHaveText('Unknown / none / not available');
 
-  await page.goto(`${stack.webUrl}/tasks/ws_00000000-0000-7000-8000-000000000001/${threadId}`);
+  await page.goto(`${stack.webUrl}/tasks/${demoWorkspaceId()}/${threadId}`);
   await page.getByRole('textbox', { name: 'Tone' }).fill('Concise');
   const beforeAnswer = await threadTurnIds(threadId);
   const answerResponse = page.waitForResponse(isQuestionAnswerResponse);
@@ -873,7 +870,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
 
   const artifacts = (
     await getJson<{ items: ProposalArtifactSummary[] }>('/api/app/operations/artifact.list', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
     })
   ).items;
   const proposals = (
@@ -882,7 +879,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
         const reviews = (
           await getJson<{ reviews: ProposalReviewSummary[] }>(
             '/api/app/operations/artifact.review-list',
-            { workspaceId: 'ws_00000000-0000-7000-8000-000000000001', artifactId: artifact.id }
+            { workspaceId: demoWorkspaceId(), artifactId: artifact.id }
           )
         ).reviews;
         return reviews.some(
@@ -896,7 +893,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   expect(proposals).toHaveLength(2);
   const proposalTexts = await Promise.all(proposals.map(proposalOriginal));
   await page.goto(
-    `${stack.webUrl}/goals/ws_00000000-0000-7000-8000-000000000001/${threadId}/artifacts/${proposals[0]!.id}`
+    `${stack.webUrl}/goals/${demoWorkspaceId()}/${threadId}/artifacts/${proposals[0]!.id}`
   );
   await expect(page.getByRole('region', { name: /reviewed artifact proposal/i })).toBeVisible();
   await expect(page.getByRole('region', { name: /recorded base revision/i })).toContainText(
@@ -944,7 +941,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   await expect(page.getByRole('status', { name: 'Artifact review' })).toContainText('Approved');
   const decidedReview = (
     await getJson<{ reviews: ArtifactReviewView[] }>('/api/app/operations/artifact.review-list', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
       artifactId: proposals[0]!.id,
     })
   ).reviews.find((review) => review.artifactVersion === proposals[0]!.version)!;
@@ -956,7 +953,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   await page.setViewportSize(previousViewport);
 
   await page.goto(
-    `${stack.webUrl}/materials/ws_00000000-0000-7000-8000-000000000001/${threadId}/${primary.materialId}`
+    `${stack.webUrl}/materials/${demoWorkspaceId()}/${threadId}/${primary.materialId}`
   );
   await expect(materialEditor).toHaveValue(proposalTexts[0]!);
   const revisionsAfterApply = await materialRevisions(primary.materialId);
@@ -976,7 +973,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   );
   const materialAfterApply = (
     await getJson<{ material: MaterialSummary }>('/api/app/operations/material.read', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
       materialId: primary.materialId,
     })
   ).material;
@@ -990,10 +987,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     )
       return false;
     const input = response.request().postDataJSON();
-    return (
-      input.workspaceId === 'ws_00000000-0000-7000-8000-000000000001' &&
-      input.materialId === primary.materialId
-    );
+    return input.workspaceId === demoWorkspaceId() && input.materialId === primary.materialId;
   });
   await page.getByRole('button', { name: /^Save$/ }).click();
   const revisionThreeSave = await revisionThreeSaveResponse;
@@ -1015,7 +1009,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   );
   const materialAfterUserSave = (
     await getJson<{ material: MaterialSummary }>('/api/app/operations/material.read', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
       materialId: primary.materialId,
     })
   ).material;
@@ -1025,7 +1019,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     .sort();
 
   await page.goto(
-    `${stack.webUrl}/goals/ws_00000000-0000-7000-8000-000000000001/${threadId}/artifacts/${proposals[1]!.id}`
+    `${stack.webUrl}/goals/${demoWorkspaceId()}/${threadId}/artifacts/${proposals[1]!.id}`
   );
   const reviewedProposal = page.getByRole('region', { name: /reviewed artifact proposal/i });
   const recordedBase = page.getByRole('region', { name: /recorded base revision/i });
@@ -1041,14 +1035,14 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   );
   const materialAfterConflict = (
     await getJson<{ material: MaterialSummary }>('/api/app/operations/material.read', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
       materialId: primary.materialId,
     })
   ).material;
   expect(materialAfterConflict.currentRevisionId).toBe(userRevision.revisionId);
   const retainedProposal = (
     await getJson<{ items: ProposalArtifactSummary[] }>('/api/app/operations/artifact.list', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
     })
   ).items.find((artifact) => artifact.id === proposals[1]!.id)!;
   expect(retainedProposal.version).toBe(proposals[1]!.version);
@@ -1065,7 +1059,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     revisionTwoContent
   );
   await page.goto(
-    `${stack.webUrl}/materials/ws_00000000-0000-7000-8000-000000000001/${threadId}/${primary.materialId}`
+    `${stack.webUrl}/materials/${demoWorkspaceId()}/${threadId}/${primary.materialId}`
   );
   const recoveredRevisions = await materialRevisions(primary.materialId);
   expect(recoveredRevisions.map((revision) => revision.revisionId).sort()).toEqual(
@@ -1087,7 +1081,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   const recoveredProjection = (
     await getJson<{ material: ThreadMaterialSummary | null }>(
       '/api/app/operations/material.thread-read',
-      { workspaceId: 'ws_00000000-0000-7000-8000-000000000001', threadId: threadId }
+      { workspaceId: demoWorkspaceId(), threadId: threadId }
     )
   ).material;
   expect(recoveredProjection).not.toBeNull();
@@ -1130,7 +1124,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       .locator('dd')
   ).toHaveText('Unknown / none / not available');
   await page.goto(
-    `${stack.webUrl}/goals/ws_00000000-0000-7000-8000-000000000001/${threadId}/artifacts/${proposals[0]!.id}`
+    `${stack.webUrl}/goals/${demoWorkspaceId()}/${threadId}/artifacts/${proposals[0]!.id}`
   );
   await expect(page.getByRole('region', { name: 'Recorded feedback range' })).toContainText(
     chosenRange.originalText
@@ -1138,14 +1132,14 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   await expect(page.getByText('Use the first exact candidate.', { exact: true })).toBeVisible();
   const recoveredReview = (
     await getJson<{ reviews: ArtifactReviewView[] }>('/api/app/operations/artifact.review-list', {
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId: demoWorkspaceId(),
       artifactId: proposals[0]!.id,
     })
   ).reviews.find((review) => review.artifactVersion === proposals[0]!.version)!;
   expect(recoveredReview.rangeFeedback).toEqual(chosenRange);
   expect(recoveredReview.candidateSelections).toEqual(decidedReview.candidateSelections);
   const beforeUse = await threadTurnIds(threadId);
-  const sourceWorkspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const sourceWorkspaceId = demoWorkspaceId();
   const projected = (
     await getJson<{
       items: Array<{
