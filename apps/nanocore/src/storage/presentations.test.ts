@@ -7,13 +7,13 @@ import {
 } from '@openkit/protocol/retained';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createKernelOperations } from '../generative-kernel/commands.js';
+import { createPresentationOperations } from '../generative-ui/commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { projectOperationError } from '../operation-error.js';
 import { openThread } from '../runtime/thread-commands.js';
 import { listThreadItems, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn } from '../runtime/work-history-writes.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createPresentationOperations } from './commands.js';
 
 const userId = allocateEntityId('usr');
 const otherMember = allocateEntityId('usr');
