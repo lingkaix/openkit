@@ -90,10 +90,16 @@ Run `src/runtime/worker-context.contract.test.ts` after a change here.
 
 - The Gateway accepts only Streamable HTTP. It checks the transport before opening or reusing a session, including for previously prepared calls.
 
-## File Groups
+## The work of a Goal
 
+A Task of a Goal is a Worker Thread with one more fact: the card that it works for. Its order, its Host, its files, its questions and its recovery are those of every Worker Thread; the Goal adds who may ask for the work, what the approved Plan gives, and when the work is over.
 
-- `goal-*.ts` and `worker-recovery*.ts` own long-running work and recovery lifecycles.
+- `goal-task-operations.ts` starts a Task or sends it the next message. It is the strict point: in the write that admits the Turn it reads the Coordinator Turn, the Plan, the card, the intent and the Task again. It also tells `worker-tools.ts` what limits the Worker of a Task.
+- `goal-decisions.ts` says what the approved Plan gives now, or nothing when its time is over or the Goal stops.
+- `goal-task-state.ts` says whether a Task takes work, and `goal-tasks.ts` creates, stops and ends one. Every Turn in a Task Thread asks it, also one that a person starts.
+- `goal-stop.ts` ends a Goal or a card in two steps: first nothing new starts and the Workers are asked to stop, and the end follows when the last one has ended. `goal-settle-operations.ts` finds that second step in the stored records, after each change and when Core starts, so a crash between the steps loses nothing.
+- `goal-wake-operations.ts` finds the Goals that their Coordinator has to read again.
+- `goal-commands.ts` and `goal-plan.ts` own what a person changes: the intent, the cards and the Plan.
 
 ## Verification
 
