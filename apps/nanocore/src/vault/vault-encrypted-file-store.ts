@@ -698,7 +698,7 @@ export function writeEncryptedFileVaultJsonAtomically(path: string, value: unkno
 }
 
 /** Commits a Vault directory entry without following a link or exposing native errors. */
-function syncEncryptedFileVaultDirectory(path: string): void {
+export function syncEncryptedFileVaultDirectory(path: string): void {
   try {
     if (typeof constants.O_NOFOLLOW !== 'number' || constants.O_NOFOLLOW === 0) {
       throw new Error('No-follow directory synchronization is unavailable.');

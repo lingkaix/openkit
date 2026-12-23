@@ -437,6 +437,12 @@ export type FileWorkerRequest =
     } & FileWorkerDeletedWorkspace)
   | {
       readonly id: number;
+      readonly kind: 'remove-secrets-of-workspaces';
+      readonly dataRoot: string;
+      readonly workspaceIds: readonly string[];
+    }
+  | {
+      readonly id: number;
       readonly kind: 'observe-gateway-supply';
       readonly dataRoot: string;
       readonly vaultStoreDir: string;

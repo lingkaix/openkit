@@ -134,6 +134,11 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-unused-deletion-copies' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'seal-workspace-deletion-closure' }>, 'id'>
   | ({ readonly kind: 'remove-deleted-workspace' } & FileWorkerDeletedWorkspace)
+  | {
+      readonly kind: 'remove-secrets-of-workspaces';
+      readonly dataRoot: string;
+      readonly workspaceIds: readonly string[];
+    }
   | Omit<Extract<FileWorkerRequest, { kind: 'observe-gateway-supply' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
@@ -1151,6 +1156,18 @@ export function fileWorkerRemoveDeletedWorkspace(
   signal?: AbortSignal
 ): Promise<{ readonly removed: boolean }> {
   return sharedFileWorker.call({ kind: 'remove-deleted-workspace', ...victim }, signal);
+}
+
+/** Removes the stored secrets of deleted Workspaces. They stand in the Vault of the deployment. */
+export function fileWorkerRemoveSecretsOfWorkspaces(
+  dataRoot: string,
+  workspaceIds: readonly string[],
+  signal?: AbortSignal
+): Promise<void> {
+  return sharedFileWorker.call(
+    { kind: 'remove-secrets-of-workspaces', dataRoot, workspaceIds },
+    signal
+  );
 }
 
 /**

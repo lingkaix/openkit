@@ -9,6 +9,7 @@ import { ControlStoreWorkerError } from './storage/control-store-worker-error.js
 import { type CoreStorageClient, getCoreStorageClient } from './storage/core-write-entry.js';
 import {
   fileWorkerRemoveDeletedWorkspace,
+  fileWorkerRemoveSecretsOfWorkspaces,
   fileWorkerRemoveUnusedDeletionCopies,
   fileWorkerSealWorkspaceDeletionClosure,
 } from './storage/file-worker-client.js';
@@ -495,15 +496,29 @@ export async function deleteWorkspaceOffMain(
   );
 }
 
-/** Removes what is left of a deleted Workspace. Core tries again whenever it starts. */
-async function cleanUpDeletedWorkspace(victim: FileWorkerDeletedWorkspace): Promise<boolean> {
-  try {
-    await fileWorkerRemoveDeletedWorkspace(victim);
-    return true;
-  } catch (error) {
-    console.warn('The cleanup of a deleted Workspace is not finished.', victim.workspaceId, error);
-    return false;
-  }
+/**
+ * Removes the stored secrets of deleted Workspaces and what is left at their places. One that
+ * cannot be removed keeps no other. Core tries again whenever it starts.
+ */
+async function cleanUpDeletedWorkspaces(
+  dataRoot: string,
+  victims: readonly FileWorkerDeletedWorkspace[]
+): Promise<boolean> {
+  let finished = true;
+  const attempt = async (what: string, removal: Promise<unknown>) => {
+    try {
+      await removal;
+    } catch (error) {
+      console.warn('The cleanup of a deleted Workspace is not finished.', what, error);
+      finished = false;
+    }
+  };
+  const workspaceIds = victims.map(({ workspaceId }) => workspaceId);
+  if (victims.length > 0)
+    await attempt('stored secrets', fileWorkerRemoveSecretsOfWorkspaces(dataRoot, workspaceIds));
+  for (const victim of victims)
+    await attempt(victim.workspaceId, fileWorkerRemoveDeletedWorkspace(victim));
+  return finished;
 }
 
 async function deleteUnderGate(
@@ -565,16 +580,18 @@ async function deleteUnderGate(
           check: 'retired',
         });
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
-        const cleaned = await cleanUpDeletedWorkspace({
-          edge: 'W8',
-          dataRoot,
-          workspaceId: input.workspaceId,
-          retiredGeneration: attempt.committed.retiredGeneration,
-          finalBackupId: attempt.committed.recoveryBackupId,
-          finalManifestDigest: attempt.committed.finalManifestDigest,
-          closureId: attempt.committed.closureId,
-          closureDigest: attempt.committed.closureDigest,
-        });
+        const cleaned = await cleanUpDeletedWorkspaces(dataRoot, [
+          {
+            edge: 'W8',
+            dataRoot,
+            workspaceId: input.workspaceId,
+            retiredGeneration: attempt.committed.retiredGeneration,
+            finalBackupId: attempt.committed.recoveryBackupId,
+            finalManifestDigest: attempt.committed.finalManifestDigest,
+            closureId: attempt.committed.closureId,
+            closureDigest: attempt.committed.closureDigest,
+          },
+        ]);
         return {
           workspaceId: input.workspaceId,
           requestId: input.requestId,
@@ -849,16 +866,18 @@ async function deleteUnderGate(
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
 
         // W8 has committed. Reap only the verified retired root off-Main; a cleanup hold leaves it retired for boot.
-        const cleaned = await cleanUpDeletedWorkspace({
-          edge: 'W8',
-          dataRoot,
-          workspaceId: input.workspaceId,
-          retiredGeneration: committedRetiredGen,
-          finalBackupId: committedBackupId,
-          finalManifestDigest: committedManifestDigest,
-          closureId: committedClosureId,
-          closureDigest: committedClosureDigest,
-        });
+        const cleaned = await cleanUpDeletedWorkspaces(dataRoot, [
+          {
+            edge: 'W8',
+            dataRoot,
+            workspaceId: input.workspaceId,
+            retiredGeneration: committedRetiredGen,
+            finalBackupId: committedBackupId,
+            finalManifestDigest: committedManifestDigest,
+            closureId: committedClosureId,
+            closureDigest: committedClosureDigest,
+          },
+        ]);
         return {
           cleaned,
           recoveryBackupId: committedBackupId,
@@ -926,6 +945,7 @@ export async function recoverWorkspaceLifecyclesOffMain(
     kind: 'deleted-victims',
   });
   if (deletedVictims.kind === 'deleted-victims') {
+    const deleted: FileWorkerDeletedWorkspace[] = [];
     for (const victim of deletedVictims.victims) {
       refuseScope(dataRoot, { scope: 'workspace', id: victim.workspaceId, check: 'retired' });
       if (victim.kind === 'hold') {
@@ -936,7 +956,7 @@ export async function recoverWorkspaceLifecyclesOffMain(
         continue;
       }
       const { workspaceId } = victim;
-      await cleanUpDeletedWorkspace(
+      deleted.push(
         victim.kind === 'w8'
           ? {
               edge: 'W8',
@@ -951,6 +971,7 @@ export async function recoverWorkspaceLifecyclesOffMain(
           : { edge: 'W3', dataRoot, workspaceId }
       );
     }
+    await cleanUpDeletedWorkspaces(dataRoot, deleted);
   }
   await settleInterruptedWorkspaceExports(dataRoot);
 }

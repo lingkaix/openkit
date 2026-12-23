@@ -70,6 +70,7 @@ import {
   recordAgentEnvironmentPackageSnapshotInWorker,
   serializeAepSnapshotRecord,
 } from '../runtime/aep-snapshot-worker-ops.js';
+import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
@@ -1418,6 +1419,13 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'remove-deleted-workspace': {
       return removeDeletedWorkspace(request);
+    }
+
+    case 'remove-secrets-of-workspaces': {
+      return removeSecretsOfWorkspaces(
+        join(request.dataRoot, 'server', 'vault'),
+        request.workspaceIds
+      );
     }
 
     case 'observe-gateway-supply': {

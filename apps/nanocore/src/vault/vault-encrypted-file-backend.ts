@@ -1,7 +1,8 @@
-import { lstatSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { compareCodeUnits, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { removeTree } from '../storage/stored-trees.js';
 import {
   assertVaultEntryMetadata,
   type VaultBackend,
@@ -23,10 +24,14 @@ import {
   readEncryptedFileVaultEntry,
   readEncryptedFileVaultText,
   sealEncryptedFileVaultEntry,
+  syncEncryptedFileVaultDirectory,
   verifyEncryptedFileVaultKey,
   writeEncryptedFileVaultJsonAtomically,
 } from './vault-encrypted-file-store.js';
-import { assertEncryptedFileVaultDirectory } from './vault-store-directory.js';
+import {
+  assertEncryptedFileVaultDirectory,
+  ensureEncryptedFileVaultChildDirectory,
+} from './vault-store-directory.js';
 
 const SAFE_REFERENCE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const ENTRY_FILE_PATTERN = /^([1-9][0-9]*)\.enc$/;
@@ -145,6 +150,75 @@ export function observeEncryptedFileVaultReferencesReadOnly(input: {
     readOnly: true,
   });
   return backend.observeReferencesReadOnly(input.filter);
+}
+
+/**
+ * Removes every stored secret of deleted Workspaces, with all versions and what tells about them.
+ * It needs no key: a Vault that nobody can open must not keep the secret of a deleted Workspace.
+ * Core repeats this when it starts, so each step can follow a crash.
+ *
+ * @throws VaultBackendError when a stored secret does not tell whose it is.
+ */
+export function removeSecretsOfWorkspaces(storeDir: string, workspaceIds: readonly string[]): void {
+  const entriesDir = join(storeDir, 'entries');
+  const removedDir = join(storeDir, 'removed');
+  if (pathExistsWithoutFollowing(removedDir)) removeTree(removedDir);
+  if (!pathExistsWithoutFollowing(entriesDir)) return;
+  assertEncryptedFileVaultDirectory(entriesDir);
+
+  const ofWorkspaces: string[] = [];
+  const ofNobody: string[] = [];
+  for (const entry of readdirSync(entriesDir, { withFileTypes: true })) {
+    const referenceId = entry.name;
+    const owner = entry.isDirectory() ? ownerOfReference(storeDir, referenceId) : null;
+    if (owner === null) ofNobody.push(referenceId);
+    else if (owner.workspaceId && workspaceIds.includes(owner.workspaceId))
+      ofWorkspaces.push(referenceId);
+  }
+  if (ofWorkspaces.length > 0) {
+    // One step takes a reference away, so a reader never finds a part of it.
+    ensureEncryptedFileVaultChildDirectory({ parentDir: storeDir, childName: 'removed' });
+    for (const referenceId of ofWorkspaces)
+      renameSync(join(entriesDir, referenceId), join(removedDir, referenceId));
+    syncEncryptedFileVaultDirectory(entriesDir);
+    syncEncryptedFileVaultDirectory(removedDir);
+    removeTree(removedDir);
+    syncEncryptedFileVaultDirectory(storeDir);
+  }
+  if (ofNobody.length > 0)
+    throw unavailable(
+      `Core cannot tell whose secret ${ofNobody.length} stored references hold, for example "${ofNobody[0]}".`
+    );
+}
+
+/** Reads whose secret a reference holds, or null when it holds something that does not tell it. */
+function ownerOfReference(
+  storeDir: string,
+  referenceId: string
+): Partial<VaultEntryMetadata> | null {
+  try {
+    const state = readReferenceState(storeDir, referenceId);
+    if (state) return state.metadata;
+  } catch {
+    // Each version tells it as well.
+  }
+  const names = readdirSync(referenceDir(storeDir, referenceId));
+  for (const sourceFileName of names) {
+    const version = (ENTRY_FILE_PATTERN.exec(sourceFileName) ??
+      ENTRY_TEMP_FILE_PATTERN.exec(sourceFileName))?.[1];
+    if (!version) continue;
+    try {
+      return readEncryptedFileVaultEntry({
+        storeDir,
+        referenceId,
+        version: Number(version),
+        sourceFileName,
+      }).metadata;
+    } catch {
+      // Another version can still tell it.
+    }
+  }
+  return names.length === 0 ? {} : null;
 }
 
 /** Unlocked encrypted-file Vault backend. */
@@ -372,7 +446,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
     const artifacts = this.revocationArtifacts(input.referenceId);
     let state: EncryptedFileReferenceState | undefined;
     try {
-      state = this.readReferenceState(input.referenceId);
+      state = readReferenceState(this.storeDir, input.referenceId);
     } catch (error) {
       if (
         error instanceof UnsupportedReferenceStateFormatError ||
@@ -457,17 +531,13 @@ class EncryptedFileVaultBackend implements VaultBackend {
   public listReferences(input: VaultListReferencesInput = {}): VaultReferenceInventoryEntry[] {
     this.assertKeyActive();
     if (input.referenceId !== undefined) this.assertReferenceId(input.referenceId);
-    const referenceIds =
-      input.referenceId === undefined ? this.referenceIds() : [input.referenceId];
-    return referenceIds
-      .map((referenceId) => {
-        const snapshot = this.requireSnapshot(referenceId);
-        for (const version of snapshot.entries.keys()) {
-          if (this.isExpired(snapshot.state, version)) this.destroyVersion(referenceId, version);
-        }
-        return this.inventory(referenceId, snapshot);
-      })
-      .filter((entry) => matchesFilter(entry, input));
+    return this.inventoryOf(input, (referenceId) => {
+      const snapshot = this.requireSnapshot(referenceId);
+      for (const version of snapshot.entries.keys()) {
+        if (this.isExpired(snapshot.state, version)) this.destroyVersion(referenceId, version);
+      }
+      return this.inventory(referenceId, snapshot);
+    });
   }
 
   /** Lists authenticated non-secret inventory without modifying or deleting expired versions. */
@@ -476,11 +546,29 @@ class EncryptedFileVaultBackend implements VaultBackend {
   ): VaultReferenceInventoryEntry[] {
     this.assertKeyActive();
     if (input.referenceId !== undefined) this.assertReferenceId(input.referenceId);
-    const referenceIds =
-      input.referenceId === undefined ? this.referenceIds() : [input.referenceId];
-    return referenceIds
-      .map((referenceId) => this.inventory(referenceId, this.requireSnapshot(referenceId)))
-      .filter((entry) => matchesFilter(entry, input));
+    return this.inventoryOf(input, (referenceId) =>
+      this.inventory(referenceId, this.requireSnapshot(referenceId))
+    );
+  }
+
+  /** Reads the asked references. A deletion can take one away between its listing and its reading. */
+  private inventoryOf(
+    input: VaultListReferencesInput,
+    read: (referenceId: string) => VaultReferenceInventoryEntry
+  ): VaultReferenceInventoryEntry[] {
+    const readListed = (referenceId: string) => {
+      try {
+        return [read(referenceId)];
+      } catch (error) {
+        if (!pathExistsWithoutFollowing(referenceDir(this.storeDir, referenceId))) return [];
+        throw error;
+      }
+    };
+    const rows =
+      input.referenceId === undefined
+        ? this.referenceIds().flatMap(readListed)
+        : [read(input.referenceId)];
+    return rows.filter((entry) => matchesFilter(entry, input));
   }
 
   /**
@@ -514,7 +602,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
    */
   private requireSnapshot(referenceId: string): ReferenceSnapshot {
     const versions = this.referenceVersions(referenceId);
-    const state = this.readReferenceState(referenceId);
+    const state = readReferenceState(this.storeDir, referenceId);
     if (!state) {
       if (
         versions.length === 0 &&
@@ -610,70 +698,6 @@ class EncryptedFileVaultBackend implements VaultBackend {
   }
 
   /**
-   * Reads exact path-bound durable state.
-   *
-   * @param referenceId Stable reference id.
-   * @returns Validated state, or undefined when no state file exists.
-   * @throws VaultBackendError when the format is unsupported or admitted v1 state is invalid.
-   */
-  private readReferenceState(referenceId: string): EncryptedFileReferenceState | undefined {
-    const path = statePath(this.storeDir, referenceId);
-    if (!pathExistsWithoutFollowing(path)) {
-      return undefined;
-    }
-
-    let value: unknown;
-    try {
-      assertReferenceDirectory(this.storeDir, referenceId);
-      value = JSON.parse(readEncryptedFileVaultText(path));
-    } catch (cause) {
-      throw unavailable('Encrypted-file vault state is invalid.', { cause });
-    }
-    // Unsupported formats must not enter malformed-v1 revocation recovery.
-    try {
-      readRetainedV1(value, () => undefined);
-    } catch {
-      throw new UnsupportedReferenceStateFormatError();
-    }
-    if (
-      !isRecord(value) ||
-      !hasExactKeys(value, [
-        'schemaVersion',
-        'currentVersion',
-        'metadata',
-        'referenceId',
-        'revoked',
-        'updatedAt',
-        'versionCount',
-        'versionExpirations',
-      ])
-    ) {
-      throw unavailable('Encrypted-file vault state is invalid.');
-    }
-    try {
-      assertVaultEntryMetadata(value.metadata as VaultEntryMetadata);
-    } catch (cause) {
-      throw unavailable('Encrypted-file vault state is invalid.', { cause });
-    }
-    if (
-      !Number.isSafeInteger(value.currentVersion) ||
-      (value.currentVersion as number) < 1 ||
-      value.currentVersion !== value.versionCount ||
-      value.referenceId !== referenceId ||
-      typeof value.revoked !== 'boolean' ||
-      !isCanonicalTimestamp(value.updatedAt) ||
-      !isExpirations(value.versionExpirations) ||
-      !hasExactExpirationVersions(
-        value.versionExpirations as Record<string, string>,
-        value.currentVersion as number
-      )
-    ) {
-      throw unavailable('Encrypted-file vault state is invalid.');
-    }
-    return value as unknown as EncryptedFileReferenceState;
-  }
-
-  /**
    * Lists exact version files and rejects every unknown reference artifact.
    *
    * @param referenceId Stable reference id.
@@ -739,7 +763,6 @@ class EncryptedFileVaultBackend implements VaultBackend {
           if (!entry.isDirectory() || !SAFE_REFERENCE_ID_PATTERN.test(entry.name)) {
             throw unavailable('Encrypted-file vault entries contain an unknown artifact.');
           }
-          assertEncryptedFileVaultDirectory(join(dir, entry.name));
           return entry.name;
         })
         .sort();
@@ -934,6 +957,74 @@ class EncryptedFileVaultBackend implements VaultBackend {
       throw new VaultBackendError('vault-locked', 'Vault backend is locked.');
     }
   }
+}
+
+/**
+ * Reads exact path-bound durable state.
+ *
+ * @param storeDir Encrypted-file store directory.
+ * @param referenceId Stable reference id.
+ * @returns Validated state, or undefined when no state file exists.
+ * @throws VaultBackendError when the format is unsupported or admitted v1 state is invalid.
+ */
+function readReferenceState(
+  storeDir: string,
+  referenceId: string
+): EncryptedFileReferenceState | undefined {
+  const path = statePath(storeDir, referenceId);
+  if (!pathExistsWithoutFollowing(path)) {
+    return undefined;
+  }
+
+  let value: unknown;
+  try {
+    assertReferenceDirectory(storeDir, referenceId);
+    value = JSON.parse(readEncryptedFileVaultText(path));
+  } catch (cause) {
+    throw unavailable('Encrypted-file vault state is invalid.', { cause });
+  }
+  // Unsupported formats must not enter malformed-v1 revocation recovery.
+  try {
+    readRetainedV1(value, () => undefined);
+  } catch {
+    throw new UnsupportedReferenceStateFormatError();
+  }
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, [
+      'schemaVersion',
+      'currentVersion',
+      'metadata',
+      'referenceId',
+      'revoked',
+      'updatedAt',
+      'versionCount',
+      'versionExpirations',
+    ])
+  ) {
+    throw unavailable('Encrypted-file vault state is invalid.');
+  }
+  try {
+    assertVaultEntryMetadata(value.metadata as VaultEntryMetadata);
+  } catch (cause) {
+    throw unavailable('Encrypted-file vault state is invalid.', { cause });
+  }
+  if (
+    !Number.isSafeInteger(value.currentVersion) ||
+    (value.currentVersion as number) < 1 ||
+    value.currentVersion !== value.versionCount ||
+    value.referenceId !== referenceId ||
+    typeof value.revoked !== 'boolean' ||
+    !isCanonicalTimestamp(value.updatedAt) ||
+    !isExpirations(value.versionExpirations) ||
+    !hasExactExpirationVersions(
+      value.versionExpirations as Record<string, string>,
+      value.currentVersion as number
+    )
+  ) {
+    throw unavailable('Encrypted-file vault state is invalid.');
+  }
+  return value as unknown as EncryptedFileReferenceState;
 }
 
 /**
