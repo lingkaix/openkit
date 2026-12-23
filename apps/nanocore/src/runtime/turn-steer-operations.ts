@@ -471,7 +471,7 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
       const { item, record } = requireSteer(ctx.tx, input);
       if (!isMissingReport(input, record)) return;
       const writer = writerOf(ctx, input);
-      const steerReport = storedReport(input.report);
+      const steerReport: TaskSteerReport = { ...storedReport(input.report), isLate: true };
       addItemEvidence(
         writer,
         Object.assign({}, item, readSteerMembers(writer, item.id), { steerReport })

@@ -1461,6 +1461,24 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     env.broker.unregisterHarness(binding.sandboxBindingRef);
   });
 
+  it('sends no instruction to a Harness when nobody records what becomes of it', async () => {
+    // A-FLT-60; live steer: the deciding proof is committed before the acknowledgement.
+    const { broker } = setupRealShimEnvironment();
+    const sandboxBindingRef = 'sbind_unrecorded';
+    broker.registerHarness({
+      harnessInstanceId: 'hinst_unrecorded',
+      requiredAdapterKind: 'codex',
+      sandboxBindingRef,
+      sandboxIntegrationBindingRef: 'sibind_unrecorded',
+    });
+    const body = vi.fn();
+    await expect(
+      broker.sendHarnessCommand(sandboxBindingRef, 'turn.steer', body)
+    ).rejects.toBeInstanceOf(HarnessCommandUnsentError);
+    expect(body).not.toHaveBeenCalled();
+    broker.unregisterHarness(sandboxBindingRef);
+  });
+
   it('stops the Worker in the ordinary time when the result of an instruction cannot be stored', async () => {
     // A-FLT-59; live steer: no acknowledgement without a record, and the interrupt still ends the Worker.
     const env = setupRealShimEnvironment({

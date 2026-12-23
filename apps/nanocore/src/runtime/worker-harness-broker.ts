@@ -266,7 +266,7 @@ export interface WorkerHarnessBroker {
       /**
        * Records the result before the Harness is told that it may forget it, also when the caller no
        * longer waits. While this has not succeeded, the Harness sends the same result again and works
-       * on nothing else.
+       * on nothing else. An instruction is not sent without it.
        */
       readonly record?: RecordHarnessResult | undefined;
     }
@@ -719,6 +719,11 @@ export function createWorkerHarnessBroker(deps: {
       if (signal?.aborted || whileQueued?.aborted) {
         return Promise.reject(
           new HarnessCommandUnsentError(`Aborted before sending Harness ${operation}.`)
+        );
+      }
+      if (operation === 'turn.steer' && !record) {
+        return Promise.reject(
+          new HarnessCommandUnsentError('Nobody records what becomes of this instruction.')
         );
       }
       const parseBody = (value: unknown) =>

@@ -146,7 +146,8 @@ it('keeps the first answer and adds one report of the carrying command that came
   expect(await store(ACCEPTED, report)).toMatchObject({ result: UNKNOWN, report: null });
   expect(stored()).toEqual(before);
 
-  const { command: _command, ...kept } = report;
+  const { command: _command, ...told } = report;
+  const kept = { ...told, isLate: true };
   expect(await add(report)).toMatchObject({ result: UNKNOWN, report: kept });
   const after = stored();
   expect(after).toMatchObject({ completions: 1, audits: before.audits, receipts: before.receipts });

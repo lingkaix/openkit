@@ -89,7 +89,7 @@ const STEER_STATES = {
 
 /**
  * What is known about an instruction that a person sent into a running Turn: the answer that the
- * person got, and beside an unknown one the report that the Worker gave later. An instruction without
+ * person got, and the report of the Worker when it came later than that answer. An instruction without
  * an answer is on its way only while somebody still waits for it. Otherwise it was perhaps delivered.
  */
 function steerState(reader: TimelineReader, item: Item): TimelineItem['steer'] {
@@ -110,7 +110,7 @@ function steerState(reader: TimelineReader, item: Item): TimelineItem['steer'] {
     requestId,
     state: STEER_STATES[disposition],
     reason,
-    ...(disposition === 'unknown' && report.success
+    ...(report.data?.isLate
       ? {
           lateReport: {
             state: STEER_STATES[report.data.disposition],

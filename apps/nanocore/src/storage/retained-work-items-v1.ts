@@ -87,6 +87,8 @@ export const StoredTaskSteerReportV1Schema = z
     /** The code of the Harness for a refusal or an unknown end. */
     reasonCode: z.string().min(1).max(128).optional(),
     exhaustedBound: z.string().min(1).max(128).optional(),
+    /** Present when it came after the answer to the person. Otherwise it is what the answer rests on. */
+    isLate: z.literal(true).optional(),
   })
   .strict();
 export type TaskSteerReport = z.infer<typeof StoredTaskSteerReportV1Schema>;

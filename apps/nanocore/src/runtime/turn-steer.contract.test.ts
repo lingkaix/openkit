@@ -301,6 +301,37 @@ describe('one instruction on its way', () => {
     expect(await steer(task, text, requestId)).toMatchObject(answer);
   }, 180_000);
 
+  it('shows a report of an unknown outcome as late only when it came after the answer', async () => {
+    // A-FLT-60, A-FLT-75, A-PRT-103
+    const { owner } = seed.team;
+    const task = await runningTask();
+    const cannotTell: HarnessAnswer = {
+      disposition: 'unknown',
+      body: { reasonCode: 'outcome_unknown' },
+    };
+    const known = { state: 'unknown', reason: 'steer_outcome_unknown' };
+    for (const [text, isLate] of [
+      ['Unknown at once', false],
+      ['Unknown too late', true],
+    ] as const) {
+      const release = holdInstruction(text, cannotTell);
+      if (!isLate) release();
+      const requestId = randomUUID();
+      const answer = refusedAs('steer_outcome_unknown');
+      expect(await steer(task, text, requestId)).toMatchObject(answer);
+      release();
+      await expect.poll(() => host.settled, { timeout: 30_000 }).toContain(carrierOf(text));
+      expect(await shownState(task, text)).toEqual({
+        requestId,
+        ...known,
+        ...(isLate ? { lateReport: { state: 'unknown', reason: null } } : {}),
+      });
+      expect(await steer(task, text, requestId)).toMatchObject(answer);
+    }
+    accepted(await (await workerTurn(host, task)).finish());
+    await endOfTask(core, host, task, owner);
+  }, 120_000);
+
   it('is taken back when the Turn is stopped before the Worker fetched it', async () => {
     // A-FLT-59; live steer: interrupt races steer, and the Turn ends before dispatch.
     const { owner } = seed.team;
