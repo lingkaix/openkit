@@ -2288,11 +2288,16 @@ export function createWorkerTurnRunner(deps: {
             signal: placementController.signal,
           });
         };
+        // The wait for the Host can be long, and what is in the Sandbox cannot be taken back. So each
+        // file that tells of the work goes only while the person may still read that work.
+        await workerContext.assertReadable();
         await importFile('package-config', sessionPaths.packageRelativePath, packageBytes);
         for (const { relativePath, body, executable } of workerSupply.skills.files)
           await importFile('worker-supply', relativePath, body, executable);
-        for (const file of workerContext.files)
+        for (const file of workerContext.files) {
+          await workerContext.assertReadable();
           await importFile('context', `${sessionPaths.contextRelativePath}/${file.path}`, file);
+        }
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
         await planWorkerLogin(dataRoot, environmentPackage);

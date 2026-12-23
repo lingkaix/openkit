@@ -438,6 +438,8 @@ export class OutsideHost {
   readonly #answered = new Set<string>();
   /** The Sandboxes that this process of the Host never began to make. */
   readonly #waiting = new Set<string>();
+  /** Every file that Core gave to any Sandbox, also one whose Turn never started. */
+  readonly given: { readonly path: string; readonly bytes: Buffer }[] = [];
   readonly #unanswered = new Set<string>();
   /** Whether this process of the Host took the image into its own store, which starts empty. */
   #hasImage = false;
@@ -857,6 +859,7 @@ export class OutsideHost {
       );
       if (status !== 200) throw new Error(`Core refused the file ${spec.relativePath}: ${status}`);
       const end = spec.entryKind === 'directory' ? '/' : '';
+      this.given.push({ path: spec.relativePath, bytes });
       sandbox?.files.set(`${spec.slot}/${spec.relativePath}${end}`, bytes);
       return {
         byteLength: bytes.byteLength,
@@ -1350,7 +1353,8 @@ export async function startTask(
   core: Core,
   workspaceId: string,
   person: Person,
-  threadId?: string
+  threadId?: string,
+  words = 'Do the work.'
 ): Promise<WorkerTask> {
   const thread =
     threadId ??
@@ -1361,7 +1365,7 @@ export async function startTask(
         person.session
       )
     ).id;
-  const input = { workspaceId, threadId: thread, input: 'Do the work.' };
+  const input = { workspaceId, threadId: thread, input: words };
   const { turn } = ok(await core.call('task.start', input, person.session));
   return { workspaceId, threadId: thread, turnId: turn.id };
 }

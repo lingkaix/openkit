@@ -292,29 +292,39 @@ describe('the Material of a Thread', () => {
   });
 });
 
-it('is not given when the person of the work lost the Thread before the Turn starts, also when its Agent keeps it', async () => {
-  const { core, host } = await openBeforeTheHost(seed);
-  const { workspaceId, owner, member } = seed.team;
-  const task = await startTask(core, workspaceId, member);
-  // The rules give the Agent of the member all of it, and take only the reading from the member.
-  const actions = [
-    ...['turn.run', 'runtime.launch', 'workspace.read', 'workspace.write', 'llm.gateway.use'],
-  ];
-  await restrictThread(core, workspaceId, owner, {
-    ...{ target: task.threadId, readers: [member], actions },
-    agent: { agentId: WORKER_AGENT, actions: ['thread.read', ...actions] },
-  });
-  await host.connect();
-  const other = await startTask(core, workspaceId, owner);
-  expect(await endOfTask(core, host, other, owner)).toMatchObject({ status: 'completed' });
-  // Nobody can read this Thread now, so its owner opens it again to see how the work ended.
-  await restrictThread(core, workspaceId, owner, { target: task.threadId, readers: [owner] });
-  expect(await endOfTask(core, host, task, owner)).toMatchObject({
-    status: 'failed',
-    error: { code: 'source_unavailable' },
-  });
-  expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([other.turnId]);
-});
+it.each(['before its Host connected', 'while its Host made room for the Sandbox'])(
+  'is not given when the person of the work lost the Thread %s, also when its Agent keeps it',
+  async (when) => {
+    const isConnected = when !== 'before its Host connected';
+    const { core, host } = await (isConnected ? openWorkers(seed) : openBeforeTheHost(seed));
+    const { workspaceId, owner, member } = seed.team;
+    if (isConnected) host.room = 'full';
+    const words = 'The key is under the third pot.';
+    const task = await startTask(core, workspaceId, member, undefined, words);
+    if (isConnected) await expect.poll(() => host.waiting, { timeout: 20_000 }).toBe(1);
+    // The rules give the Agent of the member all of it, and take only the reading from the member.
+    const actions = [
+      ...['turn.run', 'runtime.launch', 'workspace.read', 'workspace.write', 'llm.gateway.use'],
+    ];
+    await restrictThread(core, workspaceId, owner, {
+      ...{ target: task.threadId, readers: [member], actions },
+      agent: { agentId: WORKER_AGENT, actions: ['thread.read', ...actions] },
+    });
+    if (isConnected) host.room = 'free';
+    else await host.connect();
+    const other = await startTask(core, workspaceId, owner);
+    expect(await endOfTask(core, host, other, owner)).toMatchObject({ status: 'completed' });
+    // Nobody can read this Thread now, so its owner opens it again to see how the work ended.
+    await restrictThread(core, workspaceId, owner, { target: task.threadId, readers: [owner] });
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      status: 'failed',
+      error: { code: 'source_unavailable' },
+    });
+    expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([other.turnId]);
+    expect(host.given.some(({ path }) => path.endsWith('instructions.md'))).toBe(true);
+    expect(host.given.filter(({ bytes }) => bytes.includes(words))).toEqual([]);
+  }
+);
 
 it('is on record exactly as the Worker got it, without a second copy of an original', async () => {
   const { core, host } = await openWorkers(seed);
