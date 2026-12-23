@@ -1912,23 +1912,25 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
   async function observing(
     contents: readonly Buffer[],
     prepare: (env: ReturnType<typeof setupRealShimEnvironment>, turnId: string) => Promise<void>,
-    nameOf = (index: number) => `obs-${index}`
+    /** What the report at this index says: its id, and its place among the observations. */
+    reportOf = (index: number) => ({ id: `obs-${index}`, place: index })
   ) {
     const refusals: unknown[] = [];
     const env = setupRealShimEnvironment({
       onInputReceived: ({ runtimeCapture }) => {
         contents.forEach((body, index) => {
+          const { id, place } = reportOf(index);
           const emitted = runtimeCapture?.emit(
             {
-              observationId: nameOf(index),
+              observationId: id,
               sourceRef: 'source-1',
-              sourceSequence: index,
+              sourceSequence: place,
               observedAt: '2026-12-23T00:00:00.000Z',
               fact: {
                 kind: 'assistant',
                 runtimeOriginRef: null,
                 phase: 'completed',
-                messageRef: `message-${index}`,
+                messageRef: `message-${place}`,
                 representation: 'snapshot',
               },
               content: {
@@ -2066,22 +2068,28 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     ]);
   });
 
-  it('A-FLT-60: writes no second receipt for an observation that the Worker reports twice', async () => {
-    const content = Buffer.from('observed '.repeat(6_000));
-    const { kept, receipts, refusals } = await observing(
-      [content, content],
-      async () => {},
-      () => 'obs-same'
-    );
-    expect(refusals).toMatchObject([{ code: 'conflict' }]);
-    expect(kept.map(({ type }) => type)).toEqual([
-      'runtime.observed',
-      'capture.content',
-      'capture.content',
-      'capture.published',
-    ]);
-    expect(receipts).toHaveLength(3);
-  });
+  it.each([
+    ['the same report', 0, 'worker_observation_reported_twice'],
+    ['another report under its name', 1, 'conflict'],
+  ])(
+    'A-FLT-60: writes nothing for a second report of an observation: %s',
+    async (_, place, code) => {
+      const content = Buffer.from('observed '.repeat(6_000));
+      const { kept, receipts, refusals } = await observing(
+        [content, content],
+        async () => {},
+        (index) => ({ id: 'obs-same', place: index * place })
+      );
+      expect(refusals).toMatchObject([{ code }]);
+      expect(kept.map(({ type }) => type)).toEqual([
+        'runtime.observed',
+        'capture.content',
+        'capture.content',
+        'capture.published',
+      ]);
+      expect(receipts).toHaveLength(3);
+    }
+  );
 
   it('ends interrupted when worker-shim stops live events/append delivery on interrupt with diagnostics.transcript=incomplete (review2-n2-d6dd876c6 B2)', async () => {
     const env = setupRealShimEnvironment({

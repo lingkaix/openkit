@@ -2262,8 +2262,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
 
   /**
    * Refuses to show a Proposal that comes from something that the person forgot: its pages cite that
-   * Source, or it waits since a time when the forgotten page was there to be read. Such a Proposal
-   * can no longer be accepted, and the person can still reject it.
+   * Source, or it was drafted when the forgotten page was there to be read. Such a Proposal can no
+   * longer be accepted. The person can still reject it, and it stays hidden then: only what they
+   * accepted became a page of its own.
    */
   async function assertProposalNotForgottenAsync(
     selected: Awaited<ReturnType<typeof readStoredUserProposalAsync>>,
@@ -2272,7 +2273,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
   ): Promise<void> {
     const { baseFiles, candidateFiles, loaded, paths, proposal, status } = selected;
     const { knowledgeBaseId, memoryRoot, notebook, scopeSchemaText } = loaded;
-    if (status === 'pending' || status === 'deferred')
+    if (status !== 'accepted')
       await assertPagesNotSuppressedAsync(memoryRoot, userId, Object.keys(baseFiles), signal);
     const rawSources = await notebook.readSourcePointersAsync(proposal.candidateRevision);
     const pointers = decodeUserSourcePointers({

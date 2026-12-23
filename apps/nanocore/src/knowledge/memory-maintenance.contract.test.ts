@@ -205,11 +205,13 @@ it('A-POL-59: what comes from something that the person forgot is not shown, not
   const content = page('Lake', 'It is 31 metres deep.', scope, [reference]);
   ok(await self('memory.create', { baseRevision, pageId: 'lake', summary: 'Remember', content }));
 
-  // Two Proposals wait under other names. One cites the Source, and one only repeats what it read.
-  const waiting: string[] = [];
+  // Each Proposal has another name. One cites the Source, and the others only repeat what was read.
+  const drafts: { readonly proposalId: string; readonly path: string; readonly decide: Any }[] = [];
   for (const [id, sources] of [
     ['water', [reference]],
     ['depth', []],
+    ['gauge', []],
+    ['chart', []],
   ] as const) {
     play(
       () =>
@@ -219,15 +221,32 @@ it('A-POL-59: what comes from something that the person forgot is not shown, not
     const { proposalId } = ok(await call('memory.maintain', { instruction: 'Sort it.' }));
     const shown = await self('memory.proposal.read', { proposalId, path: `${id}.md` });
     expect(JSON.stringify(ok(shown))).toContain('31 metres');
-    waiting.push(proposalId);
+    const { proposalDigest, candidateRevision, baseRevision } = ok(shown);
+    const exact = { proposalId, proposalDigest, candidateRevision, baseRevision };
+    drafts.push({
+      proposalId,
+      path: `${id}.md`,
+      decide: (decision: string) => self('memory.proposal.decide', { ...exact, decision }),
+    });
   }
+  const [, , rejected, accepted] = drafts;
+  ok(await rejected!.decide('rejected'));
+  const staysHidden = async () => {
+    for (const { path, proposalId } of drafts)
+      for (const part of proposalId === accepted!.proposalId ? [] : [{}, { path }]) {
+        const answer = await self('memory.proposal.read', { proposalId, ...part });
+        expect(answer.status).toBeGreaterThanOrEqual(400);
+        expect(JSON.stringify(answer.body)).not.toContain('31 metres');
+      }
+  };
+  ok(await accepted!.decide('accepted'));
   await forget('lake');
-  for (const [index, proposalId] of waiting.entries())
-    for (const path of [undefined, `${['water', 'depth'][index]}.md`]) {
-      const answer = await self('memory.proposal.read', { proposalId, ...(path ? { path } : {}) });
-      expect(answer.status).toBeGreaterThanOrEqual(400);
-      expect(JSON.stringify(answer.body)).not.toContain('31 metres');
-    }
+  await staysHidden();
+  // What the person accepted is a page of its own, which they can forget by itself.
+  expect(await read('chart')).toContain('31 metres');
+  // A decision that says no is possible, and shows nothing again.
+  for (const { decide } of drafts.slice(0, 2)) ok(await decide('rejected'));
+  await staysHidden();
 
   // A later run names the Source that it may not read, in either form of a reference.
   for (const cited of [`source:${source.id}`, reference]) {
