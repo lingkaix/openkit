@@ -1705,4 +1705,36 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     );
     expect(result.items).toEqual([]);
   });
+
+  it('lists nested notebook pages with the same digest, updated time, and parent as before', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ctx = makeContext(fixture.workspaceId, ownerId);
+    const listed0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const content = makePage('Nested', 'Body nested', fixture.workspaceId);
+    await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: listed0.notebookRevision,
+        path: 'guides/nested.md',
+        summary: 'Add nested page',
+        content,
+      },
+      ctx
+    );
+    const listed = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    expect(listed.pages).toEqual([
+      expect.objectContaining({
+        id: 'guides/nested',
+        path: 'guides/nested.md',
+        content: expect.stringContaining('Body nested'),
+        contentDigest: digestOf(listed.pages[0]!.content),
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        parentId: 'guides',
+      }),
+    ]);
+  });
 });

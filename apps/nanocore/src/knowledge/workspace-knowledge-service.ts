@@ -43,6 +43,7 @@ import {
   FileWorkerError,
   fileWorkerEnsureWorkspaceKnowledgeConfig,
   fileWorkerExists,
+  fileWorkerListNotebookPages,
   fileWorkerReadVerifiedText,
   fileWorkerSyncTree,
   fileWorkerWriteAtomic,
@@ -85,7 +86,6 @@ import { pageDigest, validateNotebookCandidate } from './notebook-validation.js'
 import {
   attributedNotebookPageBytes,
   createDefaultScopeKnowledgeSchemaText,
-  parseOkfDocument,
   parseScopeKnowledgeSchema,
 } from './okf.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
@@ -1655,30 +1655,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
           head,
           context.signal
         );
-        const snapshot = await loaded.notebook.readRevisionWithSourcesAsync(
-          loaded.head.notebookCommit,
-          { sources: false }
+        const allPages = await fileWorkerListNotebookPages(
+          {
+            repoPath: notebookRepoPath(loaded.workspaceRoot),
+            revision: loaded.head.notebookCommit,
+          },
+          context.signal
         );
-        const allPages = Object.entries(snapshot.files)
-          .map(([path, content]) => {
-            const id = path.slice(0, -3);
-            const parsed = parseOkfDocument({ path, content });
-            const updatedAt =
-              parsed.ok && typeof parsed.document.frontmatter.updated_at === 'string'
-                ? parsed.document.frontmatter.updated_at
-                : null;
-            const slash = id.lastIndexOf('/');
-            const parentId = slash >= 0 ? id.slice(0, slash) : null;
-            return {
-              id,
-              path,
-              content,
-              contentDigest: pageDigest(content),
-              updatedAt,
-              parentId,
-            };
-          })
-          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
         const filtered = input.cursor
           ? allPages.filter((entry) => entry.id > input.cursor!)

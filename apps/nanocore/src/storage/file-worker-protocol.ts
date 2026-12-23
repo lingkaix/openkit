@@ -47,8 +47,9 @@ export type FileWorkerRetireRestoreSlotInput = {
 /**
  * Closed typed request/reply envelope for the shared off-Main file worker thread.
  *
- * File, config, hashing, directory-sync, and Knowledge-body search work run on this worker
- * so the Main event loop never executes synchronous filesystem or heavy body-scanning work.
+ * File, config, hashing, directory-sync, Knowledge-body search, and notebook list parse
+ * run on this worker so the Main event loop never executes synchronous filesystem or
+ * heavy body-scanning work.
  */
 export type FileWorkerRequest =
   | {
@@ -107,6 +108,12 @@ export type FileWorkerRequest =
       readonly repoPath: string;
       readonly revision: string;
       readonly query: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'list-notebook-pages';
+      readonly repoPath: string;
+      readonly revision: string;
     }
   | {
       readonly id: number;
@@ -689,6 +696,16 @@ export interface FileWorkerKnowledgeSearchMatch {
   readonly id: string;
   readonly title: string;
   readonly sourceRefs: readonly string[];
+}
+
+/** One listed notebook page, parsed and hashed inside the file worker. */
+export interface FileWorkerNotebookListPage {
+  readonly id: string;
+  readonly path: string;
+  readonly content: string;
+  readonly contentDigest: string;
+  readonly updatedAt: string | null;
+  readonly parentId: string | null;
 }
 
 export type FileWorkerErrorCode =

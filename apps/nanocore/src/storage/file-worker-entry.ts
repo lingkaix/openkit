@@ -83,6 +83,7 @@ import type {
   FileWorkerBackupDownloadPlan,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerNotebookListPage,
   FileWorkerReply,
   FileWorkerRequest,
   FileWorkerSyncWorkspaceConfigNameResult,
@@ -954,6 +955,38 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       }
       matches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       return { matches };
+    }
+
+    case 'list-notebook-pages': {
+      // knowledge.notebook.list used to parse and hash every page on Main; 300 pages held Main ~80-120 ms.
+      const notebook = new KnowledgeNotebook({
+        repositoryPath: request.repoPath,
+        selectedRevision: request.revision,
+      });
+      const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
+        sources: false,
+      });
+      const pages: FileWorkerNotebookListPage[] = Object.entries(snapshot.files)
+        .map(([path, content]) => {
+          const id = path.slice(0, -3);
+          const parsed = parseOkfDocument({ path, content });
+          const updatedAt =
+            parsed.ok && typeof parsed.document.frontmatter.updated_at === 'string'
+              ? parsed.document.frontmatter.updated_at
+              : null;
+          const slash = id.lastIndexOf('/');
+          const parentId = slash >= 0 ? id.slice(0, slash) : null;
+          return {
+            id,
+            path,
+            content,
+            contentDigest: `sha256:${createHash('sha256').update(content).digest('hex')}`,
+            updatedAt,
+            parentId,
+          };
+        })
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return { pages };
     }
 
     case 'config-list':

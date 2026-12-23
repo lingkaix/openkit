@@ -34,6 +34,7 @@ import type {
   FileWorkerKeepAsFoundInput,
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerNotebookListPage,
   FileWorkerReply,
   FileWorkerRequest,
   FileWorkerRetireRestoreSlotInput,
@@ -85,6 +86,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'sync-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read-tree' }>, 'id'>
@@ -557,6 +559,25 @@ export function fileWorkerSearchKnowledgePages(
       signal
     )
     .then((res) => res.matches);
+}
+
+export function fileWorkerListNotebookPages(
+  input: {
+    readonly repoPath: string;
+    readonly revision: string;
+  },
+  signal?: AbortSignal
+): Promise<readonly FileWorkerNotebookListPage[]> {
+  return sharedFileWorker
+    .call<{ readonly pages: readonly FileWorkerNotebookListPage[] }>(
+      {
+        kind: 'list-notebook-pages',
+        repoPath: input.repoPath,
+        revision: input.revision,
+      },
+      signal
+    )
+    .then((res) => res.pages);
 }
 
 export function fileWorkerListConfigFiles(
