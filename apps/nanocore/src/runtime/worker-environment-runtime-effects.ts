@@ -124,7 +124,10 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly candidate: WorkerEnvironmentCandidateRef;
     readonly image: AgentEnvironmentPackage['runtime']['image'];
   }): Promise<PreparedWorkerEnvironmentImage>;
-  /** Re-inspects a confirmed image without acquisition, building or mutable-reference resolution. */
+  /**
+   * Makes a confirmed image usable on the current process of the Host and inspects it. It uses no
+   * registry, builds nothing and resolves no mutable reference.
+   */
   inspectImage(input: {
     readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
@@ -286,6 +289,17 @@ export function createWorkerEnvironmentRuntimeEffects(
           'NanoHost object exchange is unavailable.'
         );
       }
+      // Each process of the Host starts with an empty private Docker store. A reference that is only a
+      // digest takes the image from what the Host keeps, and never from a registry.
+      const acquired = requireDigest(
+        await dispatch.objectExchange.runImageObject({
+          objectId: effectRequestId(input.requestId, 'image.acquire'),
+          operation: 'image.acquire',
+          spec: { operation: 'acquire', imageReference: imageDigest },
+        })
+      );
+      if (acquired !== imageDigest)
+        throw new Error('NanoHost image acquisition returned a different digest.');
       const inspection = parseNanoHostImageInspection(
         await dispatch.objectExchange.runImageObject({
           objectId: effectRequestId(input.requestId, 'image.inspect'),

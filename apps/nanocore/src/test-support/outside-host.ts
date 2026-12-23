@@ -406,6 +406,8 @@ export class OutsideHost {
   report: Json = LIVE_REPORT;
   /** Whether the native conversation of a Worker exists as soon as its Turn started, and not only later. */
   conversesAtStart = true;
+  /** Whether the Host makes a new Sandbox. Otherwise it refuses before it touches the storage. */
+  creates = true;
   /** Whether the Host proves the end of a Sandbox that Core no longer wants. */
   stops = true;
   /** Whether the Host reads the files of a Worker when Core asks for them. Otherwise it gives no answer. */
@@ -424,6 +426,8 @@ export class OutsideHost {
   readonly #sandboxes = new Map<string, Sandbox>();
   readonly #volumes = new Map<string, Volume>();
   readonly #answered = new Set<string>();
+  /** Whether this process of the Host took the image into its own store, which starts empty. */
+  #hasImage = false;
   #client: ClientHttp2Session | undefined;
   #generation = 0;
   #readiness = 0;
@@ -438,6 +442,7 @@ export class OutsideHost {
     this.#epoch = like ? like.#epoch : allocateEntityId('hepoch');
     this.#receiptStoreId = like ? like.#receiptStoreId : hex(randomUUID());
     if (!like) return;
+    this.#hasImage = like.#hasImage;
     this.#readiness = like.#readiness;
     for (const [id, status] of like.#inventory) this.#inventory.set(id, status);
     for (const [id, sandbox] of like.#sandboxes)
@@ -445,11 +450,12 @@ export class OutsideHost {
         ...sandbox,
         files: new Map(sandbox.files),
       });
-    for (const [storageRef, { worktrees, conversations, targets }] of like.#volumes)
+    for (const [storageRef, { worktrees, conversations, targets, attached }] of like.#volumes)
       this.#volumes.set(storageRef, {
         worktrees: new Map([...worktrees].map(([path, tree]) => [path, { ...tree }])),
         conversations: new Map(conversations),
         targets: new Map(targets),
+        attached: attached && { ...attached },
       });
   }
 
@@ -522,8 +528,10 @@ export class OutsideHost {
   async restart(): Promise<void> {
     await this.disconnect();
     this.#epoch = allocateEntityId('hepoch');
+    this.#hasImage = false;
     this.#applied = 0;
     this.#sandboxes.clear();
+    for (const volume of this.#volumes.values()) if (volume.attached) volume.attached.by = null;
     this.#inventory.clear();
     this.#answered.clear();
     await this.connect();
@@ -623,7 +631,11 @@ export class OutsideHost {
         result: { requestId: object.id, ...result },
       } as HostObjectStatus);
     if (object.kind === 'image') {
-      await done(object.spec.operation === 'inspect' ? this.image : { digest: IMAGE_DIGEST });
+      const inspects = object.spec.operation === 'inspect';
+      if (inspects && !this.#hasImage)
+        return this.#fail(object, 'private Docker inspection failed');
+      this.#hasImage = true;
+      await done(inspects ? this.image : { digest: IMAGE_DIGEST });
     } else if (object.kind === 'sandbox') {
       if (object.want === 'absent') await this.#remove(object.id, object.spec);
       else await this.#open(object.id, object.spec);
@@ -631,7 +643,7 @@ export class OutsideHost {
       const result = await this.#transfer(object.id, object.spec);
       if (result) await done(result);
       else await this.#fail(object);
-    } else throw new Error(`The stand-in Host has no answer for ${object.kind}.`);
+    } else await done(this.#storage(object.spec));
   }
 
   /** What this process reports about an object for which it does nothing, or null when it has to work. */
@@ -677,12 +689,14 @@ export class OutsideHost {
       } as HostObjectStatus);
       return;
     }
-    if (!isAgreedCreate(spec)) return this.#fail({ id, kind: 'sandbox' }, 'effect_failed');
+    if (!this.creates || !isAgreedCreate(spec))
+      return this.#fail({ id, kind: 'sandbox' }, 'effect_failed');
     const { storageRef } = spec.storage;
     const volume = this.#volumes.get(storageRef) ?? {
-      ...{ worktrees: new Map(), conversations: new Map(), targets: new Map() },
+      ...{ worktrees: new Map(), conversations: new Map(), targets: new Map(), attached: null },
     };
     this.#volumes.set(storageRef, volume);
+    volume.attached = { ...spec.storage, by: spec.incarnationId };
     // The storage keeps each directory that a former image used, and the proof names them all.
     for (const { target, volumeRef } of spec.storage.targets) volume.targets.set(target, volumeRef);
     const targets = [...volume.targets]
@@ -718,6 +732,8 @@ export class OutsideHost {
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
   async #remove(id: string, spec: any): Promise<void> {
     this.#sandboxes.delete(id);
+    const volume = this.#volumes.get(spec.storage?.storageRef);
+    if (volume?.attached?.by === spec.incarnationId) volume!.attached!.by = null;
     const base = { id, kind: 'sandbox' };
     await this.#exchange({
       ...base,
@@ -739,6 +755,41 @@ export class OutsideHost {
         writerObservation: {},
       },
     } as HostObjectStatus);
+  }
+
+  /** Loses every storage, as a Host does whose disk was replaced. */
+  loseStorage(): void {
+    this.#volumes.clear();
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  #storage({ operation, storageRef, attachmentGeneration }: any): Json {
+    const volume = this.#volumes.get(storageRef);
+    const attached = volume?.attached;
+    const isAsked = attached?.attachmentGeneration === attachmentGeneration;
+    if (operation === 'purge') {
+      const purged = isAsked && attached?.by === null && this.#volumes.delete(storageRef);
+      return { storageRef, state: purged ? 'purged' : 'unknown' };
+    }
+    return {
+      storageRef,
+      state: !attached
+        ? 'missing'
+        : !isAsked
+          ? 'conflicted'
+          : attached.by
+            ? 'attached'
+            : 'available',
+      attachment: attached?.by
+        ? { generation: attached.attachmentGeneration, sandboxId: attached.by }
+        : null,
+      layoutDigest: attached?.layoutDigest ?? null,
+      scopeDigest: attached?.scopeDigest ?? null,
+      targets: [...(volume?.targets ?? [])].map(([target, volumeRef]) => ({
+        ...{ target, volumeRef, initialized: true },
+      })),
+      capacity: { availableBytes: 1_000_000_000, totalBytes: 2_000_000_000 },
+    };
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
@@ -1036,6 +1087,13 @@ interface Volume {
   readonly conversations: Map<string, string>;
   /** The volume of each directory that a Sandbox ever had here. */
   readonly targets: Map<string, string>;
+  /** The last attachment, and the Sandbox that has it now. */
+  attached: {
+    readonly attachmentGeneration: number;
+    readonly layoutDigest: string;
+    readonly scopeDigest: string;
+    by: string | null;
+  } | null;
 }
 
 /** The headers of a Harness beside a result: the real Host then names only the bridge, not the Sandbox. */
