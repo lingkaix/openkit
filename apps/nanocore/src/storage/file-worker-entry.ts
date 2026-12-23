@@ -1348,10 +1348,12 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         return serializeAepSnapshotRecord(record);
       } catch (error) {
         if (error instanceof AgentEnvironmentSnapshotPreparationError) {
-          throw new WorkerTaskError('invalid_request', 'aep_snapshot_preparation_error');
+          throw new WorkerTaskError('invalid_request', 'aep_snapshot_preparation_error', {
+            cause: error,
+          });
         }
         if (error instanceof AgentEnvironmentSnapshotReadError) {
-          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error', { cause: error });
         }
         throw error;
       }
@@ -1366,7 +1368,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         return record ? serializeAepSnapshotRecord(record) : null;
       } catch (error) {
         if (error instanceof AgentEnvironmentSnapshotReadError) {
-          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error', { cause: error });
         }
         throw error;
       }
@@ -1381,7 +1383,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         return records.map(serializeAepSnapshotRecord);
       } catch (error) {
         if (error instanceof AgentEnvironmentSnapshotReadError) {
-          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error', { cause: error });
         }
         throw error;
       }
@@ -1396,7 +1398,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         return record ? serializeAepSnapshotRecord(record) : null;
       } catch (error) {
         if (error instanceof AgentEnvironmentSnapshotReadError) {
-          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error');
+          throw new WorkerTaskError('not_found', 'aep_snapshot_read_error', { cause: error });
         }
         throw error;
       }

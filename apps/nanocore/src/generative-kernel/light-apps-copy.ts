@@ -1,6 +1,5 @@
 import { join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
-import type { Database } from 'better-sqlite3';
 import { readKeptPresentation } from '../generative-ui/presentations.js';
 import { openAppDbReadOnly } from '../storage/app-db.js';
 import { LIGHT_APP_DB_BASENAME } from '../storage/migrate.js';
@@ -17,6 +16,7 @@ import { collectionTableName, quoteIdent } from './native.js';
 import { assertSnapshotRelations, readLightAppSnapshots, snapshotFile } from './snapshots.js';
 
 const APPS = 'light-apps';
+type AppDatabase = ReturnType<typeof openAppDbReadOnly>;
 
 function verifyApp(copy: WorkspaceCopy, appId: string): void {
   const directory = `${APPS}/${appId}`;
@@ -40,7 +40,7 @@ function verifyApp(copy: WorkspaceCopy, appId: string): void {
 }
 
 /** The records of an App, each with the name of its collection. */
-function* recordsOf(app: Database, appId: string): Generator<unknown> {
+function* recordsOf(app: AppDatabase, appId: string): Generator<unknown> {
   const metadata = metadataOf(app);
   if (metadata.schemaRevision === null || metadata.schemaJson === null) return;
   for (const collection of [...parseSchema(metadata).collections].sort((left, right) =>
@@ -58,13 +58,13 @@ function* recordsOf(app: Database, appId: string): Generator<unknown> {
       };
 }
 
-const metadataOf = (app: Database) => app.prepare<[], AppMetadataRow>(METADATA_SQL).get()!;
+const metadataOf = (app: AppDatabase) => app.prepare<[], AppMetadataRow>(METADATA_SQL).get()!;
 
 /** Reads the databases of the Apps one after the other. */
 function* eachApp(
   copy: WorkspaceCopy,
   appIds: readonly string[],
-  read: (app: Database, appId: string) => Iterable<unknown>
+  read: (app: AppDatabase, appId: string) => Iterable<unknown>
 ): Generator<unknown> {
   for (const appId of appIds) {
     const app = openAppDbReadOnly(copy.requireFile(`${APPS}/${appId}/${LIGHT_APP_DB_BASENAME}`));
@@ -98,7 +98,7 @@ const lightApps: WorkspaceRecords = {
         compareCodeUnits
       );
       if (appIds.length === 0) return;
-      const each = (read: (app: Database, appId: string) => Iterable<unknown>) =>
+      const each = (read: (app: AppDatabase, appId: string) => Iterable<unknown>) =>
         eachApp(copy, appIds, read);
       await out.lines(
         'records/light-apps.jsonl',

@@ -110,14 +110,11 @@ export async function copyWorkspaceForExport(
   makeDirectory(dataRoot, '.staging', 'workspaces', workspaceId, exportId, 'source');
   const { files } = await copyWorkspaceTree(walked, stagedPlaces(input).source);
   const bytes = files.reduce((total, file) => total + file.bytes, 0);
-  if (bytes > input.maxAllowedBytes) throw noRoom();
+  if (bytes > input.maxAllowedBytes) throw new WorkerTaskError(...NO_ROOM);
   return { bytes };
 }
 
-const noRoom = (cause?: unknown) =>
-  new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the export.', {
-    cause,
-  });
+const NO_ROOM = ['storage_capacity_unavailable', 'There is no room for the export.'] as const;
 
 /** Takes the files of an export, or only counts what they will need. */
 class ExportFiles implements WorkspaceExportWriter {
@@ -176,7 +173,7 @@ class ExportFiles implements WorkspaceExportWriter {
     try {
       for (const chunk of chunks) {
         bytes += chunk.byteLength;
-        if (this.bytes + bytes > this.maxBytes) throw noRoom();
+        if (this.bytes + bytes > this.maxBytes) throw new WorkerTaskError(...NO_ROOM);
         if (file !== null) {
           hash.update(chunk);
           for (let done = 0; done < chunk.byteLength; ) done += writeSync(file, chunk, done);
@@ -197,7 +194,7 @@ class ExportFiles implements WorkspaceExportWriter {
     assertWorkspaceArchiveFilePath(path);
     this.inventory.push({ path, digest, bytes });
     this.bytes += bytes;
-    if (this.bytes > this.maxBytes) throw noRoom();
+    if (this.bytes > this.maxBytes) throw new WorkerTaskError(...NO_ROOM);
   }
 }
 
@@ -298,7 +295,8 @@ export async function writeWorkspaceExport(
     syncCanonicalDirectory(root);
     return { fileCount, totalBytes };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOSPC') throw noRoom(error);
+    if ((error as NodeJS.ErrnoException).code === 'ENOSPC')
+      throw new WorkerTaskError(...NO_ROOM, { cause: error });
     throw error;
   }
 }
