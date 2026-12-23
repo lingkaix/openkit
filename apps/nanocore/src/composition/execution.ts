@@ -839,6 +839,7 @@ export function createExecutionModule(
         const results = await runAutomationScanOnce({
           schedules: automationStore,
           resolveSelection: resolveAutomationSelection,
+          whileAdmitting: turnRunner.turnExecution.whileAdmitting,
           onError: (error) => {
             if (!shutdown.aborted) {
               logRedactedErrorCause('automation_scan_error', error, {});
@@ -935,6 +936,7 @@ export function createExecutionModule(
         dataRoot,
         automationStore,
         resolveSelection: resolveAutomationSelection,
+        whileAdmitting: turnRunner.turnExecution.whileAdmitting,
         beginAutomationTurn: (input) => turnRunner.beginAutomationTurn(input),
         shutdown,
       }),

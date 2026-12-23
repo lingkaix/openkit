@@ -7,9 +7,11 @@ import {
   COMPLETED,
   completeTurn,
   endOfTask,
+  firstRun,
   type OutsideHost,
   openWorkers,
   readTask,
+  scheduleWork,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -217,5 +219,31 @@ describe('a Host with room for two Workers', () => {
     await expect
       .poll(async () => (await ask(late)).body.turn?.status, { timeout: 30_000 })
       .toBe('pending');
+  }, 300_000);
+
+  it('counts scheduled work among the 20 that wait, and admits it when there is room', async () => {
+    const { core, give, atWork, letEnd } = await openTwoPlaces();
+    const { workspaceId, owner } = seed.team;
+    const [first, second] = [await give(), await give()];
+    await atWork(first);
+    await atWork(second);
+    const oldest = await give();
+    for (let waiting = 1; waiting < 20; waiting += 1) await give();
+
+    const due = new Date(Date.now() + 1000).toISOString();
+    const scheduled = await scheduleWork(core, workspaceId, owner, due);
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    const place = { workspaceId, threadId: scheduled.threadId };
+    expect(ok(await core.call('thread.items', place, owner.session)).items).toEqual([]);
+
+    letEnd(first);
+    await atWork(oldest);
+    await firstRun(core, workspaceId, owner, scheduled);
+    const thread = { workspaceId, name: 'More', visibility: 'workspace' };
+    const threadId = ok(await core.call('thread.create', thread, owner.session)).id;
+    const input = { workspaceId, threadId, input: 'Do the work.' };
+    expect(await core.call('task.start', input, owner.session)).toMatchObject({
+      ...{ status: 409, body: { code: 'scheduler_queue_full' } },
+    });
   }, 300_000);
 });

@@ -61,6 +61,7 @@ import {
 import {
   findSchedulerAdmissionForOccurrenceOffMain,
   findSchedulerAdmissionForStartOffMain,
+  WAITING_TURN_LIMIT,
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { mutateWorkerBackendSessionOffMain } from '../storage/worker-backend-session-storage-ops.js';
@@ -109,7 +110,6 @@ import {
   TOO_MANY_WAIT,
   type TurnExecution,
   type TurnStart,
-  WAITING_TURN_LIMIT,
 } from './turn-execution.js';
 import { concludeInstruction, holdInstruction } from './turn-steer-obligations.js';
 import type { SteerResult } from './turn-steer-operations.js';
@@ -478,7 +478,11 @@ export function createWorkerTurnRunner(deps: {
   let turnsBeforeClaim = 0;
   /** Whether a Turn left the queue and has no place yet. */
   let isPlacing = false;
-  const canWait = () => queue.length + turnsBeforeClaim + (isPlacing ? 1 : 0) < WAITING_TURN_LIMIT;
+  /** How many Turns are just being stored by somebody else, who gives them to this runner afterwards. */
+  let turnsBeingAdmitted = 0;
+  const waitingTurns = () =>
+    queue.length + turnsBeforeClaim + turnsBeingAdmitted + (isPlacing ? 1 : 0);
+  const canWait = () => waitingTurns() < WAITING_TURN_LIMIT;
   /** The launches that got a credential which was withdrawn while their Sandbox was still open. */
   const withdrawnLaunches = new Set<string>();
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
@@ -516,9 +520,10 @@ export function createWorkerTurnRunner(deps: {
    */
   async function claimFreeThread(
     { threadId, turnId }: AdmittedTurn,
-    claim: () => Promise<WorkerTurnClaimResult>
+    claim: (othersWaiting: number) => Promise<WorkerTurnClaimResult>
   ): Promise<Exclude<WorkerTurnClaimResult, { readonly status: 'thread-held' }>> {
     const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
+    const othersWaiting = waitingTurns();
     turnsBeforeClaim += 1;
     try {
       for (;;) {
@@ -527,7 +532,7 @@ export function createWorkerTurnRunner(deps: {
           .map(({ end }) => end);
         if (before.length > 0)
           await Promise.race([Promise.all(before), delay(remainingTimeMs(deadline), shutdown)]);
-        const claimed = await claim();
+        const claimed = await claim(othersWaiting);
         if (claimed.status !== 'thread-held') return claimed;
         if (!hosts.readCurrentReadiness() || remainingTimeMs(deadline) <= 0) throw threadHeld();
         void triggerReconcileUnreleasedSandboxes();
@@ -3355,6 +3360,15 @@ export function createWorkerTurnRunner(deps: {
   const turnExecution: TurnExecution = {
     supportedFeatures: [...DEFAULT_SUPPORTED_FEATURES],
     canWait,
+    async whileAdmitting(store) {
+      const othersWaiting = waitingTurns();
+      turnsBeingAdmitted += 1;
+      try {
+        return await store(othersWaiting);
+      } finally {
+        turnsBeingAdmitted -= 1;
+      }
+    },
     steerability,
     steer,
 
@@ -3381,8 +3395,7 @@ export function createWorkerTurnRunner(deps: {
         history,
         turn
       );
-      const mayWait = start.mayWaitAlways || canWait();
-      const claim = await claimFreeThread(turn, () =>
+      const claim = await claimFreeThread(turn, (othersWaiting) =>
         claimWorkerTurnOffMain(
           dataRoot,
           {
@@ -3402,7 +3415,7 @@ export function createWorkerTurnRunner(deps: {
             workspaceRoots,
             credentialRef: start.credential,
             serverAdminTokenId: start.serverAdminTokenId,
-            canWait: mayWait,
+            othersWaiting: start.mayWaitAlways ? null : othersWaiting,
           },
           shutdown
         )
@@ -3575,6 +3588,7 @@ export function createWorkerTurnRunner(deps: {
       text: occurrence.snapshot.prompt,
       outcomesDigest: null,
     };
+    turnsBeingAdmitted += 1;
     const claim = await claimWorkerTurnOffMain(
       dataRoot,
       {
@@ -3599,11 +3613,13 @@ export function createWorkerTurnRunner(deps: {
         credentialRef: null,
         workspaceRoots: reservation.workspaceRoots,
         serverAdminTokenId: null,
-        // Its schedule keeps at most one occurrence that waits, and this one was accepted.
-        canWait: true,
+        // It has waited since its reservation, which counted it.
+        othersWaiting: null,
       },
       shutdown
-    );
+    ).finally(() => {
+      turnsBeingAdmitted -= 1;
+    });
     if (claim.status === 'thread-held' || claim.status === 'too-many-wait') throw threadHeld();
     if (claim.status === 'already-owned') {
       // Across restart before the Host connects, reattach the exact proved unsubmitted attempt
@@ -3923,8 +3939,9 @@ export function createWorkerTurnRunner(deps: {
       }
 
       // The loop above reads one Workspace after the other. The Turns get their places in the order in
-      // which Core admitted them, which is the order of the attempts here.
-      const admitted = new Map(openAttempts.map(({ attemptId }, index) => [attemptId, index]));
+      // which Core admitted them, which is the order of this list.
+      const inOrder = await listOpenWorkerAttemptsOffMain(dataRoot, shutdown);
+      const admitted = new Map(inOrder.map(({ attemptId }, index) => [attemptId, index]));
       const orderOf = ({ claim }: QueuedWorkerJob) =>
         admitted.get(claim.attemptId) ?? admitted.size;
       queue.sort((one, other) => orderOf(one) - orderOf(other));

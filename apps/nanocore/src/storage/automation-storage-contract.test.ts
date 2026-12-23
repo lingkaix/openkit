@@ -59,6 +59,9 @@ import { workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
+/** No Turn waits in Execution. */
+const alone = <T>(store: (othersWaiting: number) => Promise<T>) => store(0);
+
 afterEach(async () => {
   await shutdownAllCoreStorageClients();
   for (const root of roots.splice(0)) {
@@ -1735,6 +1738,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const scanDeps = {
       schedules: reopenedStore,
       now: () => '2026-12-22T03:01:00.000Z',
+      whileAdmitting: alone,
       resolveSelection: () => ({
         kind: 'ready' as const,
         agentId: 'agent-default',
@@ -1869,6 +1873,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       {
         schedules: store,
         resolveSelection: readySelection,
+        whileAdmitting: alone,
         now: () => '2026-12-22T04:01:05.000Z',
         createTurn: async (scope, input) => {
           createCalls += 1;
@@ -1989,7 +1994,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       StoreRecordNotFoundError
     );
     const cancelBeforePub = await publishAutomationOccurrence(
-      { schedules: store, resolveSelection: readySelection },
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
       occCancelBefore
     );
     expect(cancelBeforePub.status).toBe('refused');
@@ -2016,7 +2021,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       cancelAfterThreadId
     );
     const cancelAfterPub = await publishAutomationOccurrence(
-      { schedules: store, resolveSelection: readySelection },
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
       occCancelAfter
     );
     expect(cancelAfterPub.status).toBe('accepted');
@@ -2084,7 +2089,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       wsAdditive.close();
     }
     const additivePub = await publishAutomationOccurrence(
-      { schedules: store, resolveSelection: readySelection },
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
       occAdditive
     );
     expect(additivePub.status).toBe('accepted');
@@ -2139,6 +2144,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const deps = {
       schedules: store,
       now: () => '2026-12-22T05:00:15.000Z',
+      whileAdmitting: alone,
       resolveSelection: () => ({
         kind: 'ready' as const,
         agentId: 'agent-default',
@@ -2277,6 +2283,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       dataRoot,
       automationStore: reopenedStore2,
       resolveSelection: deps.resolveSelection,
+      whileAdmitting: alone,
       beginAutomationTurn: async () => {},
       verifyPollWorker: deps.verifyPollWorker,
     });
@@ -2309,6 +2316,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const stoppingTriggerOps = createExternalTriggerOperationImplementations({
       dataRoot,
       automationStore: reopenedStore2,
+      whileAdmitting: alone,
       resolveSelection: async (occ) => {
         await endTurn(historyScope, poll2Source.turnId, {
           outcome: 'completed',
@@ -2379,6 +2387,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const pub = await publishAutomationOccurrence(
       {
         schedules: store,
+        whileAdmitting: alone,
         resolveSelection: () => ({ kind: 'refused', reason: 'selection_unavailable' }),
       },
       idleSlot!
@@ -2433,6 +2442,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       schedules: store,
       now: () => '2026-12-22T07:00:15.000Z',
       resolveSelection: readySelection,
+      whileAdmitting: alone,
       verifyPollWorker: (entry: { readonly turnId: string }, source: { readonly turnId: string }) =>
         entry.turnId === source.turnId,
     };
@@ -2603,6 +2613,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       schedules: reopenedStore,
       now: () => '2026-12-22T07:05:20.000Z',
       resolveSelection: readySelection,
+      whileAdmitting: alone,
     });
     const scanRefused = scanResults.find((r) => r.occurrence.id === unqueuedForScan.id);
     expect(scanRefused?.status).toBe('refused');
@@ -2644,6 +2655,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
           schedules: reopenedStore,
           now: () => '2026-12-22T07:05:35.000Z',
           resolveSelection: readySelection,
+          whileAdmitting: alone,
         } as never,
         {
           source: poll2Source,

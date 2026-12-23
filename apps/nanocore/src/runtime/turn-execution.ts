@@ -1,4 +1,5 @@
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+import { WAITING_TURN_LIMIT } from '../storage/scheduler-storage-ops.js';
 import type { SteerCommand, SteerReport, SteerResult, SteerText } from './turn-steer-operations.js';
 
 /** A Turn that History has stored as queued, and that names everything needed to find the rest. */
@@ -30,9 +31,6 @@ export interface TurnStart {
   readonly mayWaitAlways?: boolean | undefined;
 }
 
-/** How many Turns can wait for a Worker in the whole server. A request beyond that is refused. */
-export const WAITING_TURN_LIMIT = 20;
-
 /** Tells a person that no more work can wait now. */
 export const TOO_MANY_WAIT = {
   code: 'scheduler_queue_full',
@@ -56,6 +54,11 @@ export interface TurnExecution {
   readonly supportedFeatures: readonly string[];
   /** Whether one more Turn can wait for a Worker. `begin` decides again. */
   readonly canWait: () => boolean;
+  /**
+   * Runs `store`, which stores one more Turn that waits, with how many others wait here. Until it is
+   * done, everybody who asks counts this Turn too.
+   */
+  readonly whileAdmitting: <T>(store: (othersWaiting: number) => Promise<T>) => Promise<T>;
   /**
    * Starts the Turn, or keeps it in the queue. A repeat for the same Turn changes nothing.
    *

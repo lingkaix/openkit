@@ -560,7 +560,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       serverAdminTokenId: null,
       credentialRef: null,
       backendId: 'openshell',
-      canWait: true,
+      othersWaiting: 0,
     };
 
     const first = await claimWorkerTurnOffMain(core.dataRoot, claimInput);
@@ -568,7 +568,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const second = await claimWorkerTurnOffMain(core.dataRoot, claimInput);
     expect(second).toEqual({ ...first, status: 'already-owned' });
     // A claim that exists is also given when no other Turn can wait any more.
-    const full = { ...claimInput, canWait: false };
+    const full = { ...claimInput, othersWaiting: 20 };
     expect(await claimWorkerTurnOffMain(core.dataRoot, full)).toEqual(second);
 
     await host.disconnect();

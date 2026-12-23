@@ -64,6 +64,7 @@ import {
   readNanoHostDesiredObject,
   readNanoHostLastSync,
 } from './nanohost-desired-objects-native.js';
+import { isWaitingFull } from './scheduler-storage-ops.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
 import { decodeStoredTurnRow, type StoredTurnColumns } from './turn-record.js';
@@ -334,8 +335,8 @@ const ClaimTurnInputSchema = z.strictObject({
   attemptId: z.string().min(1),
   launchId: z.string().min(1),
   packageSnapshotId: z.string().min(1),
-  /** Whether one more Turn can wait for a Worker. A Turn that has its claim keeps it without that. */
-  canWait: z.boolean(),
+  /** How many others wait in Execution, or null when this Turn may wait beyond the bound. */
+  othersWaiting: z.number().int().nonnegative().nullable(),
 });
 type ClaimTurnInput = z.output<typeof ClaimTurnInputSchema>;
 
@@ -1341,7 +1342,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (conflictingLiveAttempt !== undefined) {
         return { status: 'thread-held' };
       }
-      if (!input.canWait) return { status: 'too-many-wait' };
+      if (input.othersWaiting !== null && isWaitingFull(ctx.readTx, input.othersWaiting)) {
+        return { status: 'too-many-wait' };
+      }
 
       const workspaceRootsJson = JSON.stringify(input.workspaceRoots);
       ctx.tx.run(
@@ -1671,7 +1674,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          FROM scheduler_execution_attempts a
          JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id
          WHERE a.phase <> 'closed'
-         ORDER BY a.created_at ASC, a.attempt_id ASC`
+         ORDER BY e.rowid ASC`
       ),
   },
 

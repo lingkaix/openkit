@@ -4386,6 +4386,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       const extOps = createExternalTriggerOperationImplementations({
         dataRoot: fixture.dataRoot,
         automationStore: {} as never,
+        whileAdmitting: (store) => store(0),
         resolveSelection: () => ({ kind: 'refused', reason: 'authority_denied' }),
         beginAutomationTurn: async () => {},
       });
