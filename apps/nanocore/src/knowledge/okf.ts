@@ -800,29 +800,6 @@ export function validateKnowledgePageCandidate(input: {
 }
 
 /**
- * Returns whether a parsed document satisfies active page conformance.
- *
- * @param document Parsed OKF document.
- * @param schema Scope schema, or the default schema when omitted.
- * @param expectedOwnerScope Trusted owner to compare with page metadata, when supplied.
- * @returns True when the document is active and scope-schema-valid.
- */
-export function isActiveOpenKitKnowledgePage(
-  document: OkfDocument,
-  schema: ScopeKnowledgeSchema = DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
-  expectedOwnerScope?: KnowledgeOwnerScope
-): boolean {
-  if (document.frontmatter.openkit_status !== 'active') {
-    return false;
-  }
-
-  return (
-    validateScopeKnowledgeSchema(document, schema, expectedOwnerScope).conformance ===
-    'scope-schema-valid'
-  );
-}
-
-/**
  * Reads a required string frontmatter field.
  *
  * @param document Parsed OKF document.

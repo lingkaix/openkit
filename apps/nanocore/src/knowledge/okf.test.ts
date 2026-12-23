@@ -8,7 +8,6 @@ import {
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
-  isActiveOpenKitKnowledgePage,
   knowledgeReferenceErrors,
   OPENKIT_KNOWLEDGE_PROFILE_VERSION,
   parseOkfDocument,
@@ -1290,7 +1289,10 @@ function registerOkfScopedProfileTests() {
           field: 'requiredFeatures',
         })
       );
-      expect(isActiveOpenKitKnowledgePage(document)).toBe(false);
+      expect(
+        document.frontmatter.openkit_status === 'active' &&
+          validateScopeKnowledgeSchema(document).conformance === 'scope-schema-valid'
+      ).toBe(false);
     });
 
     it('refuses unknown required semantics without rejecting the external OKF envelope', () => {
@@ -1333,7 +1335,11 @@ function registerOkfScopedProfileTests() {
         scopeSchemaVersion: 'openkit-scope-knowledge-schema-v1',
         errors: [],
       });
-      expect(isActiveOpenKitKnowledgePage(document, undefined, workspace)).toBe(true);
+      expect(
+        document.frontmatter.openkit_status === 'active' &&
+          validateScopeKnowledgeSchema(document, undefined, workspace).conformance ===
+            'scope-schema-valid'
+      ).toBe(true);
     });
 
     it.each([
@@ -1351,7 +1357,11 @@ function registerOkfScopedProfileTests() {
           conformance: 'OKF-compatible',
           errors: [expect.objectContaining({ code: 'profile.scope_mismatch', field: 'scope' })],
         });
-        expect(isActiveOpenKitKnowledgePage(document, undefined, expected)).toBe(false);
+        expect(
+          document.frontmatter.openkit_status === 'active' &&
+            validateScopeKnowledgeSchema(document, undefined, expected).conformance ===
+              'scope-schema-valid'
+        ).toBe(false);
         expect(
           validateKnowledgePageCandidate({
             path: 'pages/scoped.md',
