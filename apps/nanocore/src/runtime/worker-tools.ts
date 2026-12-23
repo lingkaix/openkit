@@ -21,6 +21,7 @@ import {
   type WorkspaceAuthority,
 } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { boundedJsonText } from '../bounded-read-text.js';
 import {
   finishCapabilityCallOffMain,
   mcpToolContactUsage,
@@ -28,6 +29,7 @@ import {
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
+import { redactInternalAgentText, redactInternalAgentValue } from '../internal-agents/redaction.js';
 import { serveStatelessMcp } from '../mcp-stateless-http.js';
 import {
   OperationError,
@@ -48,16 +50,16 @@ import {
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import type { CapturedCall } from './approved-commands.js';
+import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 import type { GateRecord } from './gate.js';
-import { OPENKIT_GENERATIVE_MCP_ID } from './openkit-generative-supply.js';
 import { createOpenkitGenerativeTools } from './openkit-generative-tools.js';
-import { OPENKIT_WORK_MCP_ID } from './openkit-work-supply.js';
 import {
   type CaptureWorkerFile,
   connectWorker,
   createOpenkitWorkTools,
   pendingResult,
 } from './openkit-work-tools.js';
+import type { ShownCall } from './server-call-item.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import { createSecretCheck } from './worker-file-secrets.js';
 import {
@@ -87,6 +89,12 @@ import {
 
 /** A request can carry a question or the description of a file, never the file itself. */
 const REQUEST_BYTES = 512 * 1024;
+
+/**
+ * How much of the arguments and of the result of a call its Thread keeps, each. Every later reader of
+ * the Thread gets them, also a model, so a long result is there for the Worker alone.
+ */
+const SHOWN_BYTES = 16 * 1024;
 
 /** Live objects of Execution that a Tool call needs. */
 export interface WorkerToolPorts {
@@ -359,6 +367,24 @@ export function createWorkerTools(
     const { agentId } = environment.agent;
     const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
     let isSending = false;
+    /** What the Thread may show of this call. Nothing in it is a credential that Core knows. */
+    const shownOf = ({ status, result, isWithheld }: CallEnd): ShownCall => {
+      const checked = <T>(value: T): T | null => {
+        try {
+          createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(value).join('\n')));
+          return redactInternalAgentValue(value) as T;
+        } catch {
+          return null;
+        }
+      };
+      const asked = isRecord(input) ? checked(input) : null;
+      const answer = status === 'succeeded' && !isWithheld ? checked(result) : null;
+      return {
+        arguments: asked && jsonBytes(asked) <= SHOWN_BYTES ? asked : null,
+        result: answer && beginningOf(resultText(answer)),
+        error: status === 'succeeded' ? null : redactInternalAgentText(String(result.message)),
+      };
+    };
     const use: ToolUse = {
       signal,
       authorize: async (operation) => {
@@ -496,7 +522,7 @@ export function createWorkerTools(
     let used = false;
     let deliveredKnowledgeAnswer: string | undefined;
     let schemaSnapshotId: string | null = null;
-    const end =
+    let end =
       first.refusal ??
       (await endOf(async () => {
         // What allowed the call can have changed while its start was written.
@@ -533,22 +559,12 @@ export function createWorkerTools(
           throw error;
         }
       }));
-    await finishCapabilityCallOffMain(owner, {
-      callId: started.id,
-      status: end.status,
-      errorCode: end.code,
-      ...(deliveredKnowledgeAnswer ? { deliveredKnowledgeAnswer } : {}),
-      ...(schemaSnapshotId ? { schemaSnapshotId } : {}),
-      ...(used
-        ? { usage: { call: started, ...mcpToolContactUsage(new Date().toISOString()) } }
-        : {}),
-    });
     // What a server answered is only for a person who may still use it.
     if (used && end.status === 'succeeded' && !server.needsRunningTurn)
       try {
         await authorize();
       } catch {
-        return {
+        end = {
           ...ended(
             'succeeded',
             'authority-changed-after-execution',
@@ -557,6 +573,17 @@ export function createWorkerTools(
           isWithheld: true,
         };
       }
+    await finishCapabilityCallOffMain(owner, {
+      callId: started.id,
+      status: end.status,
+      errorCode: end.code,
+      ...(server.needsRunningTurn ? {} : { shown: shownOf(end) }),
+      ...(deliveredKnowledgeAnswer ? { deliveredKnowledgeAnswer } : {}),
+      ...(schemaSnapshotId ? { schemaSnapshotId } : {}),
+      ...(used
+        ? { usage: { call: started, ...mcpToolContactUsage(new Date().toISOString()) } }
+        : {}),
+    });
     return end;
   }
 
@@ -795,10 +822,10 @@ const asTool = ({ name, description, inputSchema }: ToolDescription): Tool => ({
   inputSchema: { ...inputSchema, type: 'object' },
 });
 
-/** The facts of a call as an agent gets them, whether it reads the text or the structure. */
 /** The text of a result as the agent gets it. */
 const resultText = (result: ToolResult): string => JSON.stringify(result);
 
+/** The facts of a call as an agent gets them, whether it reads the text or the structure. */
 const asResult = ({ status, result }: CallEnd): CallToolResult => ({
   ...(status === 'succeeded' ? {} : { isError: true }),
   content: [{ type: 'text', text: resultText(result) }],
@@ -870,7 +897,20 @@ function callingWorker(
   return { environment, userId, caller: { kind: 'user', userId, isDeploymentAdministrator } };
 }
 
-/** Every text that the model sent, at any depth. */
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+/** A text as far as a Thread keeps it. It says when something is missing. */
+function beginningOf(text: string): string {
+  const beginning = boundedJsonText(text, SHOWN_BYTES);
+  return beginning === text
+    ? text
+    : `${beginning}\n[The rest of this result is not kept. It has ${Buffer.byteLength(text)} bytes.]`;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Every text in the arguments or the result of a call, at any depth. */
 function textsIn(value: unknown): string[] {
   if (typeof value === 'string') return [value];
   return value && typeof value === 'object'

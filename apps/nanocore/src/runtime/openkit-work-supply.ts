@@ -1,4 +1,5 @@
 /** Policy candidate validation reads this metadata without loading native execution or composition. */
+
 import { createHash } from 'node:crypto';
 import {
   AdmitExternalTriggerRequestSchema,
@@ -17,9 +18,9 @@ import {
   UserInputQuestionSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 
 /** Reserved built-in Worker MCP server supplied to every worker AgentSession. */
-export const OPENKIT_WORK_MCP_ID = 'openkit-work';
 
 /** Non-secret question arguments validated before Pending publication. */
 export const WorkRequestInputArgsSchema = z

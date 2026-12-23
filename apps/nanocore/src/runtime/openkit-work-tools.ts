@@ -20,9 +20,9 @@ import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 import {
   OPENKIT_WORK_CATALOG_DIGEST,
-  OPENKIT_WORK_MCP_ID,
   OPENKIT_WORK_TOOLS,
   WorkRequestInputArgsSchema,
   WorkSubmitArtifactArgsSchema,

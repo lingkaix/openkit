@@ -30,9 +30,10 @@ import {
 } from '../config/runtime-config-files.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
-  OPENKIT_GENERATIVE_TOOLS,
-} from '../runtime/openkit-generative-supply.js';
-import { OPENKIT_WORK_MCP_ID, OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
+  OPENKIT_WORK_MCP_ID,
+} from '../runtime/built-in-tool-servers.js';
+import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.js';
+import { OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   listServerPermissionDecisionsOffMain,

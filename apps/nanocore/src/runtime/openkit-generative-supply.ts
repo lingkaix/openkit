@@ -1,4 +1,5 @@
 /** Policy candidate validation reads this metadata without loading native execution or composition. */
+
 import { createHash } from 'node:crypto';
 import {
   ACTION_OPERATION_DEFINITIONS,
@@ -14,9 +15,9 @@ import {
 } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { z } from 'zod';
+import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';
 
 /** Reserved built-in Worker MCP server id. */
-export const OPENKIT_GENERATIVE_MCP_ID = 'openkit-generative';
 
 /** Exact operation table shared by supply projection and native dispatch. */
 export const OPENKIT_GENERATIVE_OPERATION_DEFINITIONS = composeOperationTables(

@@ -1,4 +1,25 @@
 const REDACTED_VALUE = '[redacted]';
+/** Names of members whose value is a secret or can name an account. */
+const SENSITIVE_KEY_PATTERN =
+  /prompt|token|authorization|auth|api[-_]?key|envKey|secret|password|account|codexOAuthAccountSlotId/i;
+
+/**
+ * Redacts every text in a value, and the complete value of a member whose name tells of a secret.
+ *
+ * @param value A value of JSON.
+ * @returns The same shape, safe to show to every reader of a Thread.
+ */
+export function redactInternalAgentValue(value: unknown): unknown {
+  if (typeof value === 'string') return redactInternalAgentText(value);
+  if (Array.isArray(value)) return value.map(redactInternalAgentValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, member]) => [
+      key,
+      SENSITIVE_KEY_PATTERN.test(key) ? REDACTED_VALUE : redactInternalAgentValue(member),
+    ])
+  );
+}
 
 /**
  * Redacts sensitive substrings while preserving complete JSON values and opaque text.

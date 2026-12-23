@@ -10,9 +10,9 @@ import type { CoreServices } from '../composition/core-module.js';
 import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
+import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';
 import {
   OPENKIT_GENERATIVE_CATALOG_DIGEST,
-  OPENKIT_GENERATIVE_MCP_ID,
   OPENKIT_GENERATIVE_TOOL_OPERATIONS,
   OPENKIT_GENERATIVE_TOOLS,
 } from './openkit-generative-supply.js';

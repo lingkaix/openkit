@@ -10,7 +10,7 @@ import type { ProviderProfile } from '../config/providers-loader.js';
 import { createDefaultPiAiGatewayModels } from '../llm/pi-ai-client.js';
 import { normalizeProviderId } from '../providers/profile-capabilities.js';
 import type { ProviderRegistry } from '../providers/registry.js';
-import { OPENKIT_GENERATIVE_MCP_ID } from './openkit-generative-supply.js';
+import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';
 
 /** Current authoritative destination facts used only for public grant admission. */
 export interface PublicNetworkDestinationFacts {

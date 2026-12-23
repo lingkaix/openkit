@@ -33,7 +33,10 @@ import {
   recordProductPermissionDecisionInTx,
 } from '../policy/policy-storage.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
+import { putItems } from '../runtime/history-items.js';
 import { readThreadRow, readTurnRow } from '../runtime/history-records.js';
+import { type ShownCall, serverCallItem, serverCallItemId } from '../runtime/server-call-item.js';
+import { contentMount } from '../storage/content-body.js';
 import { WorkerCapabilityMcpToolSchema } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
@@ -46,6 +49,8 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import type { CapabilityCallFamily } from '../storage/schema/index.js';
 import {
   authorizeServerCaller,
@@ -421,6 +426,14 @@ const CallFinishInputSchema = ScopeTargetSchema.extend({
   schemaSnapshotId: z.string().min(1).optional(),
   auditLineage: AuditLineageSchema.optional(),
   clearItem: z.boolean().optional(),
+  /** What the Thread may show of a call to a tool server of the team. */
+  shown: z
+    .strictObject({
+      arguments: z.record(z.string(), z.unknown()).nullable(),
+      result: z.string().nullable(),
+      error: z.string().min(1).nullable(),
+    })
+    .optional(),
   usage: z
     .object({
       call: z
@@ -1036,10 +1049,11 @@ function capabilityAuditSummary(
 }
 
 /**
- * Whether only the link to a Pending Request, which a Tool call gets after its start, tells this
- * stored call from a repeat of its start. Any other difference is a conflict.
+ * Whether only a link that a Tool call gets after its start tells this stored call from a repeat of its
+ * start: the link to a Pending Request, or to the Item that shows how the call ended. Any other
+ * difference is a conflict.
  */
-function isLinkedToRequest(
+function isLinkedAfterStart(
   tx: StorageReadTx,
   stored: CapabilityCallRow,
   context: GatewayCallContext | ServerGatewayCallContext
@@ -1049,11 +1063,12 @@ function isLinkedToRequest(
     context.family === 'mcp' &&
     context.requestId == null &&
     context.itemId == null &&
-    tx.get(
-      'SELECT 1 AS held FROM pending_requests WHERE thread_id = ? AND request_item_id = ?',
-      stored.thread_id,
-      stored.item_id
-    ) !== undefined
+    (stored.item_id === serverCallItemId(stored.call_id) ||
+      tx.get(
+        'SELECT 1 AS held FROM pending_requests WHERE thread_id = ? AND request_item_id = ?',
+        stored.thread_id,
+        stored.item_id
+      ) !== undefined)
   );
 }
 
@@ -1252,7 +1267,7 @@ export function startCapabilityCallInTx(
     if (
       byId &&
       byId.workspace_id === workspaceId &&
-      (byId.request_id === (context.requestId ?? null) || isLinkedToRequest(tx, byId, context)) &&
+      (byId.request_id === (context.requestId ?? null) || isLinkedAfterStart(tx, byId, context)) &&
       byId.family === context.family &&
       byId.operation === context.operation
     ) {
@@ -1270,7 +1285,7 @@ export function startCapabilityCallInTx(
     stored.capability_id !== protocolCall.capabilityId ||
     stored.thread_id !== protocolCall.threadId ||
     stored.turn_id !== protocolCall.turnId ||
-    (stored.item_id !== protocolCall.itemId && !isLinkedToRequest(tx, stored, context)) ||
+    (stored.item_id !== protocolCall.itemId && !isLinkedAfterStart(tx, stored, context)) ||
     stored.agent_id !== protocolCall.agentId ||
     stored.launch_id !== protocolCall.launchId ||
     stored.package_snapshot_id !== protocolCall.packageSnapshotId ||
@@ -1982,32 +1997,86 @@ export function assertWorkerRawOutputFinalStatusInTx(
   }
 }
 
+/** How a call ends that a prior process left behind. Nobody can say what became of it. */
+const LEFT_BEHIND = {
+  status: 'unknown',
+  errorCode: 'capability_call_recovered_after_restart',
+  shown: {
+    arguments: null,
+    result: null,
+    error: 'Core stopped before this call ended. It is not known whether the call took effect.',
+  },
+} as const;
+
+/** The non-terminal calls of one database. At the start of Core a prior process left them behind. */
+function readRunningCallsInTx(
+  tx: StorageReadTx,
+  scope: 'core' | 'workspace',
+  workspaceId: string | null
+): CapabilityCallRow[] {
+  return scope === 'workspace'
+    ? tx.all<CapabilityCallRow>(
+        "SELECT * FROM capability_calls WHERE status = 'running' AND workspace_id = ?",
+        workspaceId
+      )
+    : tx.all<CapabilityCallRow>(
+        "SELECT * FROM capability_calls WHERE status = 'running' AND workspace_id IS NULL"
+      );
+}
+
 /** Terminates non-terminal capability calls left behind by a prior process inside a write tx. */
 export function recoverRunningCapabilityCallsInTx(
-  tx: StorageWriteTx,
+  ctx: ItemWriteContext,
   scope: 'core' | 'workspace',
   workspaceId: string | null,
   now?: string
 ): number {
-  const calls =
-    scope === 'workspace'
-      ? tx.all<CapabilityCallRow>(
-          "SELECT * FROM capability_calls WHERE status = 'running' AND workspace_id = ?",
-          workspaceId
-        )
-      : tx.all<CapabilityCallRow>(
-          "SELECT * FROM capability_calls WHERE status = 'running' AND workspace_id IS NULL"
-        );
+  const calls = readRunningCallsInTx(ctx.tx, scope, workspaceId);
   const completedAt = now ?? new Date().toISOString();
   for (const call of calls) {
-    finishCapabilityCallInTx(tx, scope, workspaceId, {
-      callId: call.call_id,
-      errorCode: 'capability_call_recovered_after_restart',
-      now: completedAt,
-      status: 'unknown',
-    });
+    const end = { ...LEFT_BEHIND, callId: call.call_id, now: completedAt };
+    showServerCallInTx(ctx, end);
+    finishCapabilityCallInTx(ctx.tx, scope, workspaceId, end);
   }
   return calls.length;
+}
+
+type ItemWriteContext = Pick<StorageWriteContext, 'tx' | 'dataRoot'>;
+interface ShownEnd {
+  readonly callId: string;
+  readonly status: z.infer<typeof TerminalStatusSchema>;
+  readonly errorCode?: string | null | undefined;
+  readonly shown?: ShownCall | undefined;
+  readonly now?: string | undefined;
+}
+
+/** Stores the Item of a call to a tool server of the team, and links the call to it. */
+function showServerCallInTx({ tx, dataRoot }: ItemWriteContext, end: ShownEnd): void {
+  const now = end.now ?? new Date().toISOString();
+  const call = findCapabilityCallByIdInTx(tx, end.callId);
+  const item = serverCallItem(tx, call, end, end.shown, now);
+  if (!item) return;
+  const { owner } = item;
+  const contentRoot = dataRoot ? contentMount(dataRoot, owner).root : null;
+  putItems({ tx, owner, contentRoot, requestId: null, now }, item.turnId, [item]);
+  linkCapabilityCallInTx(tx, end.callId, { itemId: item.id });
+}
+
+/** The Items that the end of these calls stores. */
+function serverCallEffects(tx: StorageReadTx, ends: readonly ShownEnd[]): LifecycleEffect[] {
+  return ends.flatMap((end) => {
+    const call = findCapabilityCallByIdInTx(tx, end.callId);
+    const item = serverCallItem(tx, call, end, undefined, '');
+    return item
+      ? [
+          {
+            object: 'Item' as const,
+            subjectKey: { id: item.id },
+            endsIn: [retainedItemState[item.status]],
+          },
+        ]
+      : [];
+  });
 }
 
 function compareOrdinal(left: string, right: string): number {
@@ -2749,6 +2818,9 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     kind: 'write',
     op: 'gateway.capability-call.finish',
     families: ['core', 'workspace'],
+    lifecycleObjects: ['Turn', 'Item'],
+    effects: (ctx: StorageReadContext, payload: z.infer<typeof CallFinishInputSchema>) =>
+      serverCallEffects(ctx.tx, [payload]),
     validateInput: (payload: unknown): z.infer<typeof CallFinishInputSchema> => {
       const parsed = CallFinishInputSchema.parse(payload);
       if (parsed.usage && parsed.usage.call.id !== parsed.callId) {
@@ -2761,15 +2833,18 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       assertScopeMatch(ctx, payload);
       return { allowed: true as const, grant: null };
     },
-    validateOutput: (value: unknown) =>
-      value as { readonly callId: string; readonly usageIds: readonly string[] },
+    validateOutput: (value: unknown) => value as { readonly callId: string },
     answer: {
       requested: (_ctx: StorageReadContext, payload: z.infer<typeof CallFinishInputSchema>) =>
         payload.callId,
       key: (result: { readonly callId: string }) => result.callId,
+      project: (tx: StorageReadTx, { callId }: z.infer<typeof CallFinishInputSchema>) =>
+        findCapabilityCallByIdInTx(tx, callId)?.completed_at
+          ? { callId }
+          : refuse('capability_call_conflict', 'finish-not-stored'),
     },
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallFinishInputSchema>) => {
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof CallFinishInputSchema>): void => {
       const workspaceId = payload.workspaceId ?? null;
       const targetCall = findCapabilityCallByIdInTx(ctx.tx, payload.callId);
       if (
@@ -2782,15 +2857,17 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       }
       if (payload.schemaSnapshotId !== undefined)
         stampCapabilityCallSchemaSnapshotInTx(ctx.tx, payload.callId, payload.schemaSnapshotId);
-      const usageIds = payload.usage
-        ? recordUsageInTx(ctx.tx, payload.scope, workspaceId, {
-            call: payload.usage.call as StartedCapabilityCall<
-              GatewayCallContext | ServerGatewayCallContext
-            >,
-            records: payload.usage.records,
-            ...(payload.usage.now !== undefined ? { now: payload.usage.now } : {}),
-          })
-        : [];
+      if (payload.usage)
+        recordUsageInTx(ctx.tx, payload.scope, workspaceId, {
+          call: payload.usage.call as StartedCapabilityCall<
+            GatewayCallContext | ServerGatewayCallContext
+          >,
+          records: payload.usage.records,
+          ...(payload.usage.now !== undefined ? { now: payload.usage.now } : {}),
+        });
+      // One time for both, so that the duration and the end of the call agree.
+      const now = payload.now ?? new Date().toISOString();
+      showServerCallInTx(ctx, { ...payload, now });
       finishCapabilityCallInTx(ctx.tx, payload.scope, workspaceId, {
         callId: payload.callId,
         status: payload.status,
@@ -2800,9 +2877,8 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
         deliveredKnowledgeAnswer: payload.deliveredKnowledgeAnswer,
         auditLineage: payload.auditLineage,
         clearItem: payload.clearItem,
-        now: payload.now,
+        now,
       });
-      return { callId: payload.callId, usageIds };
     },
   },
 
@@ -2901,6 +2977,15 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     kind: 'write',
     op: 'gateway.capability-call.recover-running',
     families: ['core', 'workspace'],
+    lifecycleObjects: ['Turn', 'Item'],
+    effects: (ctx: StorageReadContext, payload: z.infer<typeof CallRecoverRunningInputSchema>) =>
+      serverCallEffects(
+        ctx.tx,
+        readRunningCallsInTx(ctx.tx, payload.scope, payload.workspaceId ?? null).map((call) => ({
+          ...LEFT_BEHIND,
+          callId: call.call_id,
+        }))
+      ),
     validateInput: (payload: unknown): z.infer<typeof CallRecoverRunningInputSchema> =>
       CallRecoverRunningInputSchema.parse(payload),
     bindSubject: (payload: z.infer<typeof CallRecoverRunningInputSchema>) => scopeDbKey(payload),
@@ -2919,7 +3004,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       payload: z.infer<typeof CallRecoverRunningInputSchema>
     ) => ({
       recoveredCount: recoverRunningCapabilityCallsInTx(
-        ctx.tx,
+        ctx,
         payload.scope,
         payload.workspaceId ?? null,
         payload.now
@@ -3707,6 +3792,7 @@ export async function finishCapabilityCallOffMain(
     readonly schemaSnapshotId?: string | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly clearItem?: boolean | undefined;
+    readonly shown?: ShownCall | undefined;
     readonly usage?: {
       readonly call: StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>;
       readonly records: readonly UsageMeasurementInput[];
@@ -3715,45 +3801,41 @@ export async function finishCapabilityCallOffMain(
     };
     readonly now?: string | undefined;
   }
-): Promise<{ readonly callId: string; readonly usageIds: readonly string[] }> {
+): Promise<void> {
   const target = await resolveOwnerTarget(owner, 'write');
-  const { value } = await getCoreStorageClient(owner.dataRoot).write(
-    target,
-    gatewayOps.capabilityCallFinish,
-    {
-      scope: owner.scope,
-      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
-      callId: input.callId,
-      status: input.status,
-      ...(input.errorCode !== undefined ? { errorCode: input.errorCode } : {}),
-      ...(input.upstreamHttpStatus !== undefined
-        ? { upstreamHttpStatus: input.upstreamHttpStatus }
-        : {}),
-      ...(input.refusedResultBytes !== undefined
-        ? { refusedResultBytes: input.refusedResultBytes }
-        : {}),
-      ...(input.deliveredKnowledgeAnswer !== undefined
-        ? { deliveredKnowledgeAnswer: input.deliveredKnowledgeAnswer }
-        : {}),
-      ...(input.schemaSnapshotId !== undefined ? { schemaSnapshotId: input.schemaSnapshotId } : {}),
-      ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
-      ...(input.clearItem !== undefined ? { clearItem: input.clearItem } : {}),
-      ...(input.usage !== undefined
-        ? {
-            usage: {
-              ...input.usage,
-              call: {
-                ...input.usage.call,
-                context: input.usage.call.context as z.infer<typeof CallContextInputSchema>,
-              },
-              records: [...input.usage.records],
+  await getCoreStorageClient(owner.dataRoot).write(target, gatewayOps.capabilityCallFinish, {
+    scope: owner.scope,
+    ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+    callId: input.callId,
+    status: input.status,
+    ...(input.errorCode !== undefined ? { errorCode: input.errorCode } : {}),
+    ...(input.upstreamHttpStatus !== undefined
+      ? { upstreamHttpStatus: input.upstreamHttpStatus }
+      : {}),
+    ...(input.refusedResultBytes !== undefined
+      ? { refusedResultBytes: input.refusedResultBytes }
+      : {}),
+    ...(input.deliveredKnowledgeAnswer !== undefined
+      ? { deliveredKnowledgeAnswer: input.deliveredKnowledgeAnswer }
+      : {}),
+    ...(input.schemaSnapshotId !== undefined ? { schemaSnapshotId: input.schemaSnapshotId } : {}),
+    ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
+    ...(input.clearItem !== undefined ? { clearItem: input.clearItem } : {}),
+    ...(input.shown !== undefined ? { shown: input.shown } : {}),
+    ...(input.usage !== undefined
+      ? {
+          usage: {
+            ...input.usage,
+            call: {
+              ...input.usage.call,
+              context: input.usage.call.context as z.infer<typeof CallContextInputSchema>,
             },
-          }
-        : {}),
-      ...(input.now !== undefined ? { now: input.now } : {}),
-    }
-  );
-  return value;
+            records: [...input.usage.records],
+          },
+        }
+      : {}),
+    ...(input.now !== undefined ? { now: input.now } : {}),
+  });
 }
 
 /** Off-Main wrapper for recording usage measurements linked to a started call. */

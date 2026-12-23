@@ -17,6 +17,7 @@ import {
   seedWorkers,
   startTask,
   type WorkerSeed,
+  type WorkerTask,
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
@@ -32,6 +33,8 @@ const SERVER = 'team-tool';
 const SECRET = `fixture-secret-${randomUUID()}`;
 /** The messages that reached the Tool of the server. */
 const received: string[] = [];
+/** What a case does at the moment when a message reaches the Tool. */
+let whenReceived: ((message: string) => void) | undefined;
 
 let upstream: McpHttpStub;
 let listFails = false;
@@ -42,7 +45,10 @@ let seed: WorkerSeed;
 beforeAll(async () => {
   upstream = await createMcpHttpStub({
     toolNames: ['echo', 'erase'],
-    onCall: (message) => received.push(message),
+    onCall: (message) => {
+      received.push(message);
+      whenReceived?.(message);
+    },
     callFaults: true,
     beforeList: async () => {
       if (listFails) throw new Error('Injected list failure.');
@@ -237,7 +243,7 @@ it('A-FLT-60: a repeat of a call whose end is unknown does not reach the server 
 });
 
 it('A-PRT-104: a call that a person approved is named by its request alone', async () => {
-  const { core, worker, calls } = await running(
+  const { core, task, worker, calls } = await running(
     await restrictTool(seed, 'echo', 'require_approval', SERVER)
   );
   received.length = 0;
@@ -259,6 +265,112 @@ it('A-PRT-104: a call that a person approved is named by its request alone', asy
     [idOf(worker, 5, 'asked')]: 'denied',
     [deriveEntityId('cap', ['pending', approvalRequestId])]: 'succeeded',
   });
+  // The Thread shows the approved call once, as the outcome of its request on a later Turn.
+  expect(await shownIn(core, task)).toEqual([]);
+});
+
+/** What the Thread shows of the use of Tools in one Turn, in order. */
+const shownIn = async (core: Core, task: WorkerTask) =>
+  (await readTask(core, task, seed.team.owner)).items.filter(
+    ({ type }: { type: string }) => type === 'tool-call'
+  );
+
+it('shows each call of the server once in the Thread, with how it ended', async () => {
+  const { core, host, task, worker } = await running();
+  const { workspaceId, owner } = seed.team;
+  await call(worker, 'hello', 1);
+  await call(worker, 'hello', 1);
+  await call(worker, 'tool-error', 2);
+  await call(worker, 'crash', 3);
+  await call(worker, 'crash', 3);
+  await call(worker, 7, 4);
+  const token = `ghp_${'a'.repeat(36)}`;
+  await call(worker, token, 5);
+  await call(worker, 'a'.repeat(100_000), 6);
+  // Neither the list that Core read nor a name that is no Tool of this Agent is a use of the server.
+  await namesOf(worker);
+  await call(worker, 'all', 7, 'erase');
+
+  const shown = await shownIn(core, task);
+  const of = (message: unknown, over: object) => ({
+    server: SERVER,
+    tool: 'echo',
+    arguments: { message },
+    result: null,
+    error: null,
+    durationMs: expect.any(Number),
+    ...over,
+  });
+  const text = (value: string) => JSON.stringify({ content: [{ type: 'text', text: value }] });
+  expect(shown).toMatchObject([
+    of('hello', {
+      status: 'completed',
+      result: text('hello'),
+      causationId: idOf(worker, 1, 'hello'),
+    }),
+    of('tool-error', { status: 'failed', error: expect.any(String) }),
+    of('crash', { status: 'failed', error: expect.stringContaining('not known') }),
+    of(7, { status: 'failed', error: expect.any(String) }),
+    of('[redacted]', { status: 'completed', result: text('[redacted]') }),
+    of(null, {
+      status: 'completed',
+      arguments: null,
+      result: expect.stringContaining('The rest of this result is not kept.'),
+    }),
+  ]);
+  expect(shown).toHaveLength(6);
+  expect(JSON.stringify(shown)).not.toContain(token);
+  expect(Buffer.byteLength(shown[5].result)).toBeLessThan(20_000);
+
+  // The record of a call names its Item, and the Thread shows the same Items to a person who looks.
+  const { capabilityCalls } = ok(await core.call('usage.read', { workspaceId }, owner.session));
+  for (const { id, causationId } of shown)
+    expect(capabilityCalls).toContainEqual(
+      expect.objectContaining({ id: causationId, itemId: id })
+    );
+  const { threadId, turnId } = task;
+  const run = { workspaceId, threadId, turnId, view: 'items' };
+  const timeline = await core.call('thread.timeline', run, owner.session);
+  for (const { id } of shown) expect(JSON.stringify(ok(timeline))).toContain(id);
+
+  accepted(await worker.finish());
+  await endOfTask(core, host, task, owner);
+  expect(await shownIn(core, task)).toEqual(shown);
+});
+
+it('shows a call that Policy refuses as declined, and one that waits for a person only as its request', async () => {
+  const refusing = await running(await restrictTool(seed, 'echo', 'prohibit', SERVER));
+  await call(refusing.worker, 'no');
+  expect(await shownIn(refusing.core, refusing.task)).toMatchObject([
+    { status: 'declined', arguments: { message: 'no' }, result: null, error: expect.any(String) },
+  ]);
+
+  const asking = await running(await restrictTool(seed, 'echo', 'require_approval', SERVER));
+  await call(asking.worker, 'asked');
+  expect(await shownIn(asking.core, asking.task)).toEqual([]);
+});
+
+it('says that nobody knows what became of a call during which Core stopped', async () => {
+  const { core, host, task, worker } = await running();
+  await call(worker, 'before', 1);
+  const stopped = new Promise<void>((resolve, reject) => {
+    whenReceived = () => {
+      whenReceived = undefined;
+      core.kill().then(() => resolve(), reject);
+    };
+  });
+  await call(worker, 'lost', 2).catch(() => undefined);
+  await stopped;
+  await host.disconnect();
+  const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  const lost = await eventually('the end of the call', async () => (await shownIn(again, task))[1]);
+  expect(lost).toMatchObject({
+    status: 'failed',
+    tool: 'echo',
+    result: null,
+    error: expect.stringContaining('It is not known'),
+  });
+  expect(await shownIn(again, task)).toHaveLength(2);
 });
 
 /** Uses one of the fixed Tools with which a real Worker reaches the servers of the team. */
