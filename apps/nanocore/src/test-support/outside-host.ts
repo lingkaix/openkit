@@ -118,6 +118,9 @@ export class WorkerTurn {
   readonly #credentials: Readonly<Record<'control' | 'capability' | 'inference', string>>;
   readonly #events: Json[] = [];
   readonly #items: Json[] = [];
+  /** The reports of this Worker in their order, so that a case can send one of them again. */
+  // biome-ignore lint/suspicious/noExplicitAny: The wire of Core is the owner of a report.
+  readonly sent: { readonly path: string; readonly body: any }[] = [];
   #sequence = 0;
 
   constructor(
@@ -181,13 +184,19 @@ export class WorkerTurn {
    *
    * @param read The bytes that the Worker read, when they are not the ones that Core sent.
    */
-  async consume(input: string, read = input): Promise<HostReply> {
+  consume(input: string, read = input): Promise<HostReply> {
     const inputDigest = createHash('sha256').update(read).digest('hex');
-    const event = { type: 'input.consumed', data: { submissionId: input.slice(-64), inputDigest } };
+    const data = { submissionId: input.slice(-64), inputDigest };
+    return this.report({ type: 'input.consumed', data });
+  }
+
+  /** Reports one event of the running work. Its number counts only when Core took it. */
+  async report(event: Json): Promise<HostReply> {
     const record = { ...this.#record(this.#sequence), kind: 'event', event };
-    const reply = await this.#control('events/append', { lineage: this.lineage, record });
+    const reply = await this.control('events/append', { lineage: this.lineage, record });
     if (reply.status === 200) {
-      this.#events.push(record);
+      // The Worker software leaves the content of an observation out of the transcript.
+      if (event.type !== 'observation.content.chunk') this.#events.push(record);
       this.#sequence += 1;
     }
     return reply;
@@ -255,13 +264,15 @@ export class WorkerTurn {
     lineage: Json = this.lineage
   ): Promise<HostReply> {
     const sequence = lineage === this.lineage ? this.#sequence++ : this.#sequence;
-    return this.#control(path, { body, lineage, operation, schemaVersion: 2, sequence });
+    return this.control(path, { body, lineage, operation, schemaVersion: 2, sequence });
   }
 
-  #control(path: string, body: Json): Promise<HostReply> {
+  /** Sends one report as it is, with the credential of this Worker. */
+  readonly control = (path: string, body: Json): Promise<HostReply> => {
+    this.sent.push({ path, body });
     const authorization = `Bearer ${this.#credentials.control}`;
     return this.#post(`/worker-control/${path}`, body, { authorization });
-  }
+  };
 }
 
 /** Requires that Core accepted one report of the Worker. */
@@ -396,9 +407,10 @@ export class OutsideHost {
   readonly commands: HarnessCommand[] = [];
   /** The commands whose result Core took, by their operation. */
   readonly settled: string[] = [];
-  /** An answer in place of the ordinary one; `undefined` keeps the ordinary one. */
+  /** An answer in place of the ordinary one, which `ordinary` gives; `undefined` keeps the ordinary one. */
   answer: (
-    command: HarnessCommand
+    command: HarnessCommand,
+    ordinary: () => HarnessAnswer
   ) => HarnessAnswer | undefined | Promise<HarnessAnswer | undefined> = () => undefined;
   /** What the Host finds when it looks at the Worker image. */
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
@@ -463,6 +475,7 @@ export class OutsideHost {
     for (const [id, sandbox] of like.#sandboxes)
       this.#sandboxes.set(id, {
         ...sandbox,
+        harness: undefined,
         files: new Map(sandbox.files),
       });
     for (const [storageRef, { worktrees, conversations, targets, attached }] of like.#volumes)
@@ -576,7 +589,7 @@ export class OutsideHost {
         await this.#answer(object);
       }
       if (this.harnessAsks)
-        for (const sandbox of this.#sandboxes.values()) await this.#harness(sandbox);
+        for (const sandbox of this.#sandboxes.values()) await this.#attend(sandbox);
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
   }
@@ -600,12 +613,21 @@ export class OutsideHost {
     return { status, bytes: Buffer.concat(chunks) };
   }
 
-  async #post(
+  #post(
     path: string,
     body: unknown,
     headers: Readonly<Record<string, string>> = {}
   ): Promise<HostReply> {
-    const { status, bytes } = await this.#request(path, JSON.stringify(body), headers);
+    return this.forward(path, JSON.stringify(body), headers);
+  }
+
+  /** Carries one request to Core and its answer back, as the bridge of a Sandbox does. */
+  async forward(
+    path: string,
+    body: string,
+    headers: Readonly<Record<string, string>>
+  ): Promise<HostReply> {
+    const { status, bytes } = await this.#request(path, body, headers);
     return { status, text: bytes.toString('utf8') };
   }
 
@@ -1006,6 +1028,20 @@ export class OutsideHost {
     return this.conversesAtStart ? conversationOf(volume, launchId) : before;
   }
 
+  /** Lets the Harness of one Sandbox work. When it takes long, the Host goes on with its own work. */
+  async #attend(sandbox: Sandbox): Promise<void> {
+    if (!sandbox.harness) {
+      sandbox.harness = this.#harness(sandbox);
+      // A failure belongs to the next look at this Sandbox, and to nobody when it is gone.
+      sandbox.harness.catch(() => {});
+    }
+    const isDone = await Promise.race([
+      sandbox.harness.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(resolve, 1_000, false)),
+    ]);
+    if (isDone) sandbox.harness = undefined;
+  }
+
   async #harness(sandbox: Sandbox): Promise<void> {
     const { bindings } = sandbox;
     if (!bindings) return;
@@ -1051,7 +1087,7 @@ export class OutsideHost {
     if (command.operation === 'session.open') sandbox.session = command.body;
     const answer: HarnessAnswer = error
       ? { body: { reasonCode: 'unsupported' }, disposition: 'refused' }
-      : ((await this.answer(command)) ?? ordinary());
+      : ((await this.answer(command, ordinary)) ?? ordinary());
     if (error)
       this.failure ??= new Error(`A Worker refuses this ${command.operation}: ${error.message}`);
     if (!isHarnessResultBodyValid(command.operation, answer))
@@ -1177,6 +1213,8 @@ interface Sandbox {
   bindings?: Readonly<Record<string, string>> | undefined;
   session?: unknown;
   turn?: WorkerTurn;
+  /** What the Harness does now. */
+  harness?: Promise<void> | undefined;
   /** The result that Core did not take yet. */
   unsettled?:
     | {

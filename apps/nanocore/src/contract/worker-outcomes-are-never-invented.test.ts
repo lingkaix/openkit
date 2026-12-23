@@ -16,6 +16,7 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { released } from '../test-support/worker-files.js';
 
 const ANSWER = 'The answer of the Worker';
 
@@ -172,7 +173,74 @@ describe('the end that a person sees of a Worker Turn', () => {
     await worker.finish(CANCELLED);
     expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'interrupted' });
   });
+
+  it('is a cancellation without any work when a person stops it before the Worker got its start', async () => {
+    // A-FLT-59
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { asked, letGo } = holdAnswer(host, 'session.open');
+    const task = await startTask(core, workspaceId, owner);
+    await asked;
+    ok(await core.call('turn.interrupt', { ...task }, owner.session));
+    letGo();
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      ...{ status: 'cancelled', error: null },
+    });
+    await released(core, seed);
+    expect(host.commands.map(({ operation }) => operation)).not.toContain('turn.start');
+    expect(host.turns).toEqual([]);
+  });
+
+  it.each([
+    ['that it started', 'turn.start'],
+    ['what became of an instruction', 'turn.steer'],
+  ])(
+    'comes in the time that a stop has, also when the Worker never says %s',
+    async (_, silentAbout) => {
+      // A-FLT-59
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      host.worker = running;
+      const { asked, letGo } = holdAnswer(host, silentAbout);
+      const task = await startTask(core, workspaceId, owner);
+      if (silentAbout === 'turn.steer') {
+        await workerTurn(host, task);
+        const instruction = { ...task, input: 'Look at the tests.' };
+        await eventually('the instruction at the Worker', async () => {
+          const isSent = host.commands.some(({ operation }) => operation === silentAbout);
+          // A Worker that is not ready yet refuses, and an instruction under way makes this call wait.
+          if (!isSent) void core.call('task.steer', instruction, owner.session).catch(() => {});
+          return isSent || undefined;
+        });
+      }
+      await asked;
+      ok(await core.call('turn.interrupt', { ...task }, owner.session));
+      // Nobody knows what this Worker did, so the end names the time that ran out and no confirmed stop.
+      expect(await endOfTask(core, host, task, owner)).toMatchObject({
+        ...{ status: 'interrupted', error: { code: 'worker_deadline_exceeded' } },
+      });
+      letGo();
+      await released(core, seed);
+    }
+  );
 });
+
+/** Holds the answer of the Harness to this command until the case lets it go. */
+function holdAnswer(host: OutsideHost, operation: string) {
+  let letGo = () => {};
+  const mayAnswer = new Promise<void>((resolve) => {
+    letGo = resolve;
+  });
+  const asked = new Promise<void>((resolve) => {
+    host.answer = async (command) => {
+      if (command.operation !== operation) return undefined;
+      resolve();
+      await mayAnswer;
+      return undefined;
+    };
+  });
+  return { asked, letGo: () => letGo() };
+}
 
 /** What the Audit says about the files of one Turn. */
 async function filesOf(core: Core, turnId: string) {

@@ -640,7 +640,7 @@
       "class": "canonical proof that Files settled the files of one Worker",
       "versionMarkerOrIdentity": "SQL schema_version 1 and JSON schemaVersion 1; the key follows from the Sandbox, the attempt and the package",
       "readerBoundary": "Shared marker check before JSON decode, then one closed record: the lineage, the storage place, the ID and digest of the Files record, and the outcome candidate, empty, no_new_head or unavailable. Each release reads the Files record again and compares the digest. An unavailable outcome says that the files were not collected; it releases the Sandbox and says nothing about the outcome of the Turn.",
-      "fixtureSources": "C/runtime/worker-files-release.contract.test.ts; C/runtime/cr-place-release-1222.test.ts",
+      "fixtureSources": "C/runtime/worker-files-release.contract.test.ts; C/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
       "gapOrLimit": "Fresh-install v0.2.0 format; no migration path."
     },
     {
