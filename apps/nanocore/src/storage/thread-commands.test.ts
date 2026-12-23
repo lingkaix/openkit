@@ -1,19 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createGate, respondGate } from './gate.js';
-import { changeThread, openThread } from './thread-commands.js';
+import { createGate, respondGate } from '../runtime/gate.js';
+import { changeThread, openThread } from '../runtime/thread-commands.js';
 import {
   getThread,
   getTurn,
   listThreads,
   listThreadTurns,
   workspaceHistory,
-} from './work-history.js';
-import { cancelTurn, createTurn, endTurn, updateThread } from './work-history-writes.js';
+} from '../runtime/work-history.js';
+import { cancelTurn, createTurn, endTurn, updateThread } from '../runtime/work-history-writes.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
