@@ -24,7 +24,7 @@ import {
 import { StoredWorkspaceReconciliationRecordV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import type { ControlBackendSessionResult } from './worker-backend-session-storage-ops.js';
-import { listWorkspaceMaterializationRecords } from './workspace-handoff-read.js';
+import { readMaterializationsOfPackage } from './workspace-handoff-read.js';
 
 interface WorkspaceReconciliationRecordRow {
   readonly schemaVersion: unknown;
@@ -235,8 +235,10 @@ export function recordWorkspaceCaptureRecovery(
   }
   const timestamp = source?.result.collectedAt ?? prior?.startedAt ?? new Date().toISOString();
   const bundleId = captureBundleId(identity);
-  const materializations = listWorkspaceMaterializationRecords(tx, identity.workspaceId).filter(
-    (record) => record.packageSnapshotId === anchor.packageSnapshotId
+  const materializations = readMaterializationsOfPackage(
+    tx,
+    identity.workspaceId,
+    anchor.packageSnapshotId
   );
   if (
     materializations.some(

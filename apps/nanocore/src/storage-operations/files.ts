@@ -82,6 +82,8 @@ import {
   listWorkerOutputManifests,
   listWorkspaceInputSnapshots,
   listWorkspaceMaterializationRecords,
+  readWorkspaceHandoff,
+  type WorkspaceHandoff,
 } from '../storage/workspace-handoff-read.js';
 import {
   recordWorkspaceInputSnapshot,
@@ -269,6 +271,7 @@ export type FilesSyncListQuery =
   | { readonly kind: 'review-decision-context'; readonly reviewId: string }
   | { readonly kind: 'input-snapshots' }
   | { readonly kind: 'materializations' }
+  | { readonly kind: 'handoff'; readonly materializationRecordId: string }
   | { readonly kind: 'backend-handles' }
   | { readonly kind: 'output-manifests' }
   | { readonly kind: 'change-sets' }
@@ -405,15 +408,12 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       }
     ) => {
       try {
-        const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
         return {
           inputSnapshots: input.inputSnapshots.map((snapshot) =>
             recordWorkspaceInputSnapshot(ctx.tx, snapshot)
           ),
           materializationRecords: input.materializationRecords.map((record) =>
-            recordWorkspaceMaterializationRecord(ctx.tx, record, {
-              recordEvidence: (bundle) => recordWorkspaceEvidenceBundle(db, bundle),
-            })
+            recordWorkspaceMaterializationRecord(ctx.tx, record)
           ),
         };
       } catch (error: unknown) {
@@ -928,6 +928,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       | WorkspaceApplyPlan[]
       | WorkspaceReconciliationRecord[]
       | WorkspaceQuarantineRecord[]
+      | WorkspaceHandoff
       | null => {
       try {
         const db = readTxAsWorkspaceDb(input.workspaceId, ctx.tx) as WorkspaceDb;
@@ -973,6 +974,12 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId);
           case 'materializations':
             return listWorkspaceMaterializationRecords(ctx.tx, input.workspaceId);
+          case 'handoff':
+            return readWorkspaceHandoff(
+              ctx.tx,
+              input.workspaceId,
+              input.query.materializationRecordId
+            );
           case 'backend-handles':
             return listBackendWorkspaceHandles(ctx.tx, input.workspaceId);
           case 'output-manifests':

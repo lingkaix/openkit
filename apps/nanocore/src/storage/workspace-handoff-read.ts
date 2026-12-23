@@ -49,6 +49,62 @@ export function listWorkspaceMaterializationRecords(
   );
 }
 
+/** The files that one Worker got, and the proof that they were in its place. */
+export interface WorkspaceHandoff {
+  readonly input: WorkspaceInputSnapshot;
+  readonly materialization: WorkspaceMaterializationRecord;
+}
+
+interface PayloadRow {
+  readonly schemaVersion: unknown;
+  readonly payload_json: string;
+}
+
+/** Reads one materialization together with the input that it names. Null unless both are there. */
+export function readWorkspaceHandoff(
+  tx: StorageReadTx,
+  workspaceId: string,
+  materializationRecordId: string
+): WorkspaceHandoff | null {
+  const row = tx.get<PayloadRow>(
+    `SELECT schema_version AS schemaVersion, payload_json FROM workspace_materialization_records
+     WHERE workspace_id = ? AND materialization_record_id = ?`,
+    workspaceId,
+    materializationRecordId
+  );
+  if (!row) return null;
+  const materialization = payloadOf(row, WorkspaceMaterializationRecordReaderSchema);
+  const input = tx.get<PayloadRow>(
+    `SELECT schema_version AS schemaVersion, payload_json FROM workspace_input_snapshots
+     WHERE workspace_id = ? AND input_snapshot_id = ?`,
+    workspaceId,
+    materialization.inputSnapshotId
+  );
+  return input
+    ? { input: payloadOf(input, WorkspaceInputSnapshotReaderSchema), materialization }
+    : null;
+}
+
+/** Reads what was put into the place of the Worker that one package belongs to. */
+export function readMaterializationsOfPackage(
+  tx: StorageReadTx,
+  workspaceId: string,
+  packageSnapshotId: string
+): WorkspaceMaterializationRecord[] {
+  return tx
+    .all<PayloadRow>(
+      `SELECT schema_version AS schemaVersion, payload_json FROM workspace_materialization_records
+       WHERE workspace_id = ? AND package_snapshot_id = ?`,
+      workspaceId,
+      packageSnapshotId
+    )
+    .map((row) => payloadOf(row, WorkspaceMaterializationRecordReaderSchema));
+}
+
+function payloadOf<T>(row: PayloadRow, schema: { parse(value: unknown): T }): T {
+  return schema.parse(readRetainedV1(row, () => JSON.parse(row.payload_json)) as unknown);
+}
+
 /**
  * Lists durable backend workspace handles for one workspace.
  *

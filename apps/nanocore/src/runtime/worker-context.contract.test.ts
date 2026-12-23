@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -77,7 +77,10 @@ async function openThread(core: Core, host: OutsideHost) {
   };
   const file = (path: string) =>
     readFile(join(core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, path), 'utf8');
-  return { workspaceId, threadId, call, work, file };
+  /** What Core keeps beside the package of one Turn. */
+  const record = async (turnId: string) =>
+    JSON.parse(await file(`turns/${turnId}/context-package.json`));
+  return { workspaceId, threadId, call, work, file, record };
 }
 
 type Conversation = Awaited<ReturnType<typeof openThread>>;
@@ -217,6 +220,19 @@ describe('the Material of a Thread', () => {
     expect(third.given.manifest.materialSelections).toMatchObject([{ revisionId: next }]);
   });
 
+  it('comes completely, also when it is larger than one part that the Host takes', async () => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    const text = 'a'.repeat(65_537);
+    await attach(conversation, text);
+    const message = 'b'.repeat(70_000);
+    const { given, worker } = await conversation.work(message);
+    const [source] = given.manifest.sourceFiles;
+    expect(given.original(source.originalDigest)).toBe(text);
+    expect(given.text('instructions.md')).toBe(message);
+    expect(worker.input.startsWith(message)).toBe(true);
+  });
+
   it.each(['restricted', 'excluded'])('stays out and keeps waiting when it is %s', async (why) => {
     const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
@@ -233,9 +249,13 @@ describe('the Material of a Thread', () => {
         expectedInclusionState: 'included',
         expectedQueuedRevisionId: revisionId,
       });
-    const { given } = await conversation.work('Do the plan.');
+    const { given, turnId } = await conversation.work('Do the plan.');
     expect([...given.files.values()].join('\n')).not.toContain('4711');
     expect(await queued()).toBe(revisionId);
+    const reason = why === 'restricted' ? 'sensitive_content' : 'explicit_scope_excluded';
+    expect((await conversation.record(turnId)).materialExclusions).toEqual([
+      expect.objectContaining({ materialId, revisionId, reason }),
+    ]);
   });
 
   it('stays in the queue, as the notebook stays out, when the rules of the Thread let its Agent read neither', async () => {
@@ -243,7 +263,10 @@ describe('the Material of a Thread', () => {
     const conversation = await openThread(core, host);
     const { workspaceId, owner } = seed.team;
     await writePage(conversation, 'Gate', 'The gate of the garden is painted green.');
-    const { revisionId, queued } = await attach(conversation, 'The combination is 4711.');
+    const { materialId, revisionId, queued } = await attach(
+      conversation,
+      'The combination is 4711.'
+    );
     const readers = [owner];
     await restrictThread(core, workspaceId, owner, {
       ...{ target: conversation.threadId, readers },
@@ -253,10 +276,15 @@ describe('the Material of a Thread', () => {
       ],
       agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
     });
-    const { given } = await conversation.work('Which colour has the gate of the garden?');
+    const { given, turnId } = await conversation.work('Which colour has the gate of the garden?');
     expect(given.text('instructions.md')).toBe('Which colour has the gate of the garden?');
     expect([...given.files.values()].join('\n')).not.toContain('4711');
     expect(await queued()).toBe(revisionId);
+    // Core knows why it stayed there. The Worker learns nothing of it.
+    expect((await conversation.record(turnId)).materialExclusions).toEqual([
+      { materialId, revisionId, sensitivity: 'internal', reason: 'policy_excluded' },
+    ]);
+    expect([...given.files.values()].join('\n')).not.toContain(materialId);
     // Its rules do not let it read the Workspace either.
     expect([...given.files.values()].join('\n')).not.toContain('painted green');
   });
@@ -273,13 +301,73 @@ it('is on record exactly as the Worker got it, without a second copy of an origi
       await expect(conversation.file(`${place}/${path}`)).rejects.toThrow('ENOENT');
     else expect(await conversation.file(`${place}/${path}`)).toBe(bytes.toString('utf8'));
   }
-  const record = JSON.parse(await conversation.file(`${place}.json`));
-  const { threadId } = conversation;
-  const { contextPackageDigest } = await conversation.call('turn.read', { threadId, turnId });
+  const record = await conversation.record(turnId);
+  const { threadId, workspaceId, call } = conversation;
+  const proved = async () => (await call('turn.read', { threadId, turnId })).contextPackageDigest;
+  const contextPackageDigest = await proved();
   expect(record).toMatchObject({
     contextPackageId: `ctxpkg_${turnId}`,
     contextPackageDigest,
     launchId: worker.lineage.launchId,
   });
   expect(contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
+
+  // The two records that it names say where the Worker had these files.
+  const base = {
+    commit: null,
+    contentDigest: worker.package.workspace.inputs[0].materialization.contentDigest,
+  };
+  const { items: inputs } = await call('sync.input-snapshot-list');
+  expect(inputs).toContainEqual(
+    expect.objectContaining({ id: record.workspaceInputSnapshotId, writableRoots: [], base })
+  );
+  const { items: placed } = await call('sync.materialization-list');
+  const { startedAt } = await call('turn.read', { threadId, turnId });
+  expect(placed).toContainEqual(
+    expect.objectContaining({
+      id: record.workspaceMaterializationRecordId,
+      inputSnapshotId: record.workspaceInputSnapshotId,
+      materializedRootRef: workerSessionInputPaths(worker.lineage.launchId).contextRoot,
+      createdAt: startedAt,
+      base,
+    })
+  );
+
+  // Without one of its files, or with another text in it, Core proves nothing.
+  const root = join(core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, place);
+  for (const path of ['instructions.md', 'package.json']) {
+    const kept = join(root, path);
+    await rename(kept, `${kept}.away`);
+    expect(await proved()).toBeNull();
+    await writeFile(kept, 'Paint it red.');
+    expect(await proved()).toBeNull();
+    await rm(kept);
+    await rename(`${kept}.away`, kept);
+    expect(await proved()).toBe(contextPackageDigest);
+  }
+});
+
+it('is not on record as given when the Worker did not get a place', async () => {
+  const { core, host } = await openWorkers(seed);
+  const { workspaceId, threadId, call } = await openThread(core, host);
+  host.collected = (mode) => (mode === 'baseline' ? { outcome: 'credential_hit' } : undefined);
+  const { turn } = await call('task.start', { threadId, input: 'Do the plan.' });
+  const task = { workspaceId, threadId, turnId: turn.id };
+  expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({ status: 'failed' });
+  expect(await call('turn.read', { threadId, turnId: turn.id })).toMatchObject({
+    contextPackageDigest: null,
+  });
+  expect((await call('sync.materialization-list')).items).toEqual([]);
+});
+
+it('ends the Turn with the reason when the message alone is more than a Worker can take', async () => {
+  const { core, host } = await openWorkers(seed);
+  const { workspaceId, threadId, call } = await openThread(core, host);
+  const { turn } = await call('task.start', { threadId, input: 'a'.repeat(720_000) });
+  const task = { workspaceId, threadId, turnId: turn.id };
+  expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
+    status: 'failed',
+    error: { code: 'worker_context_too_large' },
+  });
+  expect(host.turns).toEqual([]);
 });

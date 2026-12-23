@@ -572,7 +572,7 @@ it('stops a running Worker from using a server that an administrator turned off,
     return status === 'failed' ? error : undefined;
   });
   expect(ended).toMatchObject({
-    code: 'worker_package_invalid',
+    code: 'mcp-server-unavailable',
     message: expect.stringContaining(SERVER),
   });
 });

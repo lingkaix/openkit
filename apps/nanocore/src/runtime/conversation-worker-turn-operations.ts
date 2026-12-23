@@ -215,7 +215,10 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
             completedAt: null,
             durationMs: null,
           },
-          preview: input.text.slice(0, NAME_LENGTH),
+          preview: (input.text || artifacts[0]?.title || written.thread.name || 'Task').slice(
+            0,
+            NAME_LENGTH
+          ),
           start: true,
           captureCoverage: facts.captureCoverage,
         });

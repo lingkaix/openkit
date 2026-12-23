@@ -96,8 +96,8 @@ const keeper =
     });
 
 /**
- * Checks that Core lists each input that the Worker of a Turn was given, and no other: what it was,
- * where the Worker had it, and what Core has to clean up. Answers how each list shows it.
+ * Checks that Core lists each input that the Worker of a Turn was given, and no other: what it was
+ * and where the Worker had it. Answers how each list shows it.
  */
 async function inputsOfTheWorker(turnId: string): Promise<readonly (readonly [string, string])[]> {
   const list = async (operation: string) =>
@@ -118,15 +118,10 @@ async function inputsOfTheWorker(turnId: string): Promise<readonly (readonly [st
   expect(given).toEqual(
     expect.arrayContaining(placed.map(({ inputSnapshotId }) => inputSnapshotId))
   );
-  const handles = (await list('sync.backend-handle-list')).map(
-    ({ materializationRecordId }) => materializationRecordId
-  );
-  expect(handles).toEqual(expect.arrayContaining(placed.map(({ id }) => id)));
   // A Worker without inputs leaves the lists empty, and they stay so.
   return [
     ['sync.materialization-list', String(placed[0]?.id ?? '"items":[]')],
     ['sync.input-snapshot-list', String(placed[0]?.inputSnapshotId ?? '"items":[]')],
-    ['sync.backend-handle-list', String(placed[0]?.id ?? '"items":[]')],
   ];
 }
 

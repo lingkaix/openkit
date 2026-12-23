@@ -202,7 +202,8 @@ export function admitWorkerTurn(
       completedAt: null,
       durationMs: null,
     },
-    preview: facts.text?.slice(0, 120) ?? thread.thread.preview ?? '',
+    // A person can point to Artifacts without a word; the Thread then keeps the preview that it has.
+    preview: facts.text?.slice(0, 120) || thread.thread.preview,
     start: false,
     captureCoverage: facts.captureCoverage,
   });

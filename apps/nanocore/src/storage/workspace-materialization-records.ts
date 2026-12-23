@@ -1,12 +1,5 @@
-import { createHash } from 'node:crypto';
 import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
-  type BackendWorkspaceHandle,
-  BackendWorkspaceHandleReaderSchema,
-  BackendWorkspaceHandleSchema,
-  type EvidenceBundleRecord,
-  type RuntimeEvidenceRecord,
-  RuntimeEvidenceRecordSchema,
   type WorkspaceInputSnapshot,
   WorkspaceInputSnapshotReaderSchema,
   WorkspaceInputSnapshotSchema,
@@ -14,17 +7,12 @@ import {
   WorkspaceMaterializationRecordReaderSchema,
   WorkspaceMaterializationRecordSchema,
 } from '@openkit/protocol/retained';
-import {
-  recordRuntimeEvidenceInTx,
-  StoredRuntimeEvidenceV1Schema,
-} from '../runtime/runtime-evidence-v1.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 
 const HANDOFF_REFUSAL_PREFIXES = {
   snapshot_conflict: 'Workspace input snapshot replay conflict',
   materialization_conflict: 'Workspace materialization replay conflict',
   materialization_not_recorded: 'Workspace materialization was not recorded',
-  handle_conflict: 'Backend workspace handle replay conflict',
 } as const;
 
 /** Closed replay refusal for Workspace input snapshot and materialization handoffs. */
@@ -35,11 +23,6 @@ export class WorkspaceBackendHandoffRefusal extends Error {
   ) {
     super(`${HANDOFF_REFUSAL_PREFIXES[code]}: ${recordId}`);
   }
-}
-
-interface RecordWorkspaceMaterializationRecordOptions {
-  readonly promoteEvidence?: boolean;
-  readonly recordEvidence?: (bundle: EvidenceBundleRecord) => void;
 }
 
 /** Persists one original input snapshot, preserving exact replay. */
@@ -87,11 +70,10 @@ export function recordWorkspaceInputSnapshot(
   return parsed;
 }
 
-/** Persists one original materialization with its handle and evidence. */
+/** Persists one original materialization, preserving exact replay. */
 export function recordWorkspaceMaterializationRecord(
   tx: StorageWriteTx,
-  record: WorkspaceMaterializationRecord,
-  options: RecordWorkspaceMaterializationRecordOptions = {}
+  record: WorkspaceMaterializationRecord
 ): WorkspaceMaterializationRecord {
   const parsed = WorkspaceMaterializationRecordSchema.parse(record);
   const existing = tx.get<{ schemaVersion: unknown; payload_json: string }>(
@@ -137,153 +119,5 @@ export function recordWorkspaceMaterializationRecord(
       throw new WorkspaceBackendHandoffRefusal('materialization_not_recorded', parsed.id);
     }
   }
-  if (options.promoteEvidence === false) {
-    return parsed;
-  }
-
-  recordBackendWorkspaceHandle(tx, inferBackendWorkspaceHandle(parsed), true);
-  options.recordEvidence?.({
-    id: `evb_workspace_materialization_${parsed.id}`,
-    workspaceId: parsed.workspaceId,
-    threadId: null,
-    goalId: null,
-    turnId: null,
-    launchId: null,
-    backendType: parsed.backendKind,
-    sourceKind: 'workspace-materialization',
-    summary: `Workspace materialization recorded: strategy ${parsed.strategy}, backend ${parsed.backendKind}`,
-    rawEvidenceRefs: [],
-    redactedEvidenceRefs: parsed.readinessEvidence,
-    contentDigests: [parsed.policyDigest],
-    retentionClass: 'workspace-audit',
-    sensitivityClass: 'product-safe',
-    importStatus: 'promoted',
-    requiredFeatures: ['evidence.bundle.v1'],
-    createdAt: parsed.createdAt,
-  });
-  recordMaterializationRuntimeEvidence(tx, parsed);
   return parsed;
-}
-
-/** Persists one original backend handle, preserving mutable cleanup progress on exact replay. */
-export function recordBackendWorkspaceHandle(
-  tx: StorageWriteTx,
-  handle: BackendWorkspaceHandle,
-  preserveCleanupProgress = false
-): void {
-  const parsed = BackendWorkspaceHandleSchema.parse(handle);
-  const existing = tx.get<{ schemaVersion: unknown; payload_json: string }>(
-    `SELECT schema_version AS schemaVersion, payload_json
-     FROM backend_workspace_handles
-     WHERE workspace_id = ? AND backend_workspace_handle_id = ?`,
-    parsed.workspaceId,
-    parsed.id
-  );
-  if (existing) {
-    const stored = BackendWorkspaceHandleReaderSchema.parse(
-      readRetainedV1(existing, () => JSON.parse(existing.payload_json)) as unknown
-    );
-    const replayed = preserveCleanupProgress
-      ? { ...parsed, cleanupStatus: stored.cleanupStatus, updatedAt: stored.updatedAt }
-      : parsed;
-    if (JSON.stringify(stored) !== JSON.stringify(replayed)) {
-      throw new WorkspaceBackendHandoffRefusal('handle_conflict', parsed.id);
-    }
-    return;
-  }
-  tx.run(
-    `INSERT INTO backend_workspace_handles (
-      schema_version,
-      backend_workspace_handle_id,
-      workspace_id,
-      materialization_record_id,
-      backend_kind,
-      package_snapshot_id,
-      worker_session_id,
-      payload_json,
-      created_at,
-      updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    writeRetainedV1({}).schemaVersion,
-    parsed.id,
-    parsed.workspaceId,
-    parsed.materializationRecordId,
-    parsed.backendKind,
-    parsed.packageSnapshotId,
-    parsed.workerSessionId,
-    JSON.stringify(parsed),
-    parsed.createdAt,
-    parsed.updatedAt
-  );
-}
-
-/** Derives the original redacted handle from a materialization. */
-function inferBackendWorkspaceHandle(
-  record: WorkspaceMaterializationRecord
-): BackendWorkspaceHandle {
-  return BackendWorkspaceHandleSchema.parse({
-    backendKind: record.backendKind,
-    cleanupStatus: 'pending',
-    createdAt: record.createdAt,
-    id: `bwh_${record.id}`,
-    materializationRecordId: record.id,
-    packageSnapshotId: record.packageSnapshotId,
-    retention: 'until-reconciliation',
-    transportRefs: [{ kind: 'materialized-root', ref: record.materializedRootRef }],
-    updatedAt: record.createdAt,
-    workerSessionId: record.workerSessionId,
-    workspaceId: record.workspaceId,
-  });
-}
-
-function recordMaterializationRuntimeEvidence(
-  tx: StorageWriteTx,
-  record: WorkspaceMaterializationRecord
-): RuntimeEvidenceRecord {
-  const versionRef = record.readinessEvidence
-    .map((evidence) => evidence.ref)
-    .find((ref) => ref.startsWith('version:'));
-  const capabilitySummary =
-    [...new Set(record.readinessEvidence.map((evidence) => evidence.kind))].join(', ') || null;
-  const runtimeEvidence = StoredRuntimeEvidenceV1Schema.parse(
-    RuntimeEvidenceRecordSchema.parse({
-      id: `rte_${createHash('sha256').update(record.id).digest('hex').slice(0, 24)}`,
-      workspaceId: record.workspaceId,
-      threadId: null,
-      turnId: null,
-      goalId: null,
-      taskId: null,
-      launchId: null,
-      backendType: record.backendKind,
-      backendVersion: versionRef ? versionRef.slice('version:'.length) : null,
-      placement: 'unknown',
-      phase: 'capability-negotiation',
-      summary: `Workspace materialization recorded: strategy ${record.strategy}, backend ${record.backendKind}`,
-      policyDigest: record.policyDigest,
-      workerImage: null,
-      sandboxSummary: `materialized root ${record.materializedRootRef}`,
-      capabilitySummary,
-      uploadManifest: [],
-      downloadManifest: [],
-      transcriptSummary: null,
-      workspaceChangeSummary: null,
-      controlSummary: null,
-      outcome: 'succeeded',
-      exitCode: null,
-      signal: null,
-      stopReason: null,
-      errorCode: null,
-      errorMessage: null,
-      redactedStdoutSummary: null,
-      redactedStderrSummary: null,
-      evidenceBundleIds: [`evb_workspace_materialization_${record.id}`],
-      contentDigests: [record.policyDigest],
-      requiredFeatures: ['runtime.evidence.v1'],
-      createdAt: record.createdAt,
-      startedAt: record.createdAt,
-      completedAt: record.createdAt,
-      collectedAt: record.createdAt,
-    })
-  );
-  return recordRuntimeEvidenceInTx(tx, runtimeEvidence);
 }

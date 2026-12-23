@@ -212,28 +212,34 @@ describe('a new Task', () => {
     expect(host.turns).toHaveLength(1);
   });
 
-  it('takes an Artifact without words, and tells the Worker which one it got', async () => {
-    const { core, host } = await openWorkers(seed);
-    const { submit, threads } = await writer(core, 'workspace');
-    const { workspaceId, owner } = seed.team;
-    const file = { title: 'Door notes', bytes: 'The door is blue.' };
-    const { artifactId } = ok(await importFile(core, workspaceId, file, owner.session));
-    const artifactRefs = [{ artifactId, artifactVersion: 1 }];
-    const reply = await submit({ input: ' ', artifactRefs });
-    expect(reply.status).toBe(202);
-    const { end, worker } = await workOf(core, host, reply.body);
-    expect(end.status).toBe('completed');
-    expect(worker.input).toContain('Door notes');
-    const files = [...worker.place.files.values()].map((bytes) => Buffer.from(bytes).toString());
-    expect(files).toContainEqual(expect.stringContaining('The door is blue.'));
-    const { receivingThreadId } = reply.body;
-    expect(
-      (await threads()).find(({ id }: { id: string }) => id === receivingThreadId)
-    ).toMatchObject({ name: 'Door notes' });
+  it.each(['', ' '])(
+    'takes an Artifact without words (%j), and tells the Worker which one it got',
+    async (input) => {
+      const { core, host } = await openWorkers(seed);
+      const { submit, threads } = await writer(core, 'workspace');
+      const { workspaceId, owner } = seed.team;
+      const file = { title: 'Door notes', bytes: 'The door is blue.' };
+      const { artifactId } = ok(await importFile(core, workspaceId, file, owner.session));
+      const artifactRefs = [{ artifactId, artifactVersion: 1 }];
+      const requestId = randomUUID();
+      const reply = await submit({ input, artifactRefs }, requestId);
+      expect(reply.status).toBe(202);
+      const { end, worker } = await workOf(core, host, reply.body);
+      expect(end.status).toBe('completed');
+      expect(worker.input).toContain('Door notes');
+      const files = [...worker.place.files.values()].map((bytes) => Buffer.from(bytes).toString());
+      expect(files).toContainEqual(expect.stringContaining('The door is blue.'));
+      const { receivingThreadId } = reply.body;
+      expect(
+        (await threads()).find(({ id }: { id: string }) => id === receivingThreadId)
+      ).toMatchObject({ name: 'Door notes' });
+      const again = await submit({ input, artifactRefs }, requestId);
+      expect(again.body.turn.id).toBe(reply.body.turn.id);
 
-    expect((await submit({ input: ' ' })).status).toBe(400);
-    expect(host.turns).toHaveLength(1);
-  });
+      expect((await submit({ input })).status).toBe(400);
+      expect(host.turns).toHaveLength(1);
+    }
+  );
 
   it('runs with the model that was accepted, also when another one is the default by then', async () => {
     const { workspaceId, owner } = seed.team;

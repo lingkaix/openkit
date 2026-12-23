@@ -1786,7 +1786,7 @@ export function createWorkerTurnRunner(deps: {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
         error: {
-          code: 'worker_package_invalid',
+          code: error instanceof OperationError ? error.code : 'worker_package_invalid',
           message: errorMessageOf(error, 'Worker environment package could not be constructed.'),
         },
         requestId: start.requestId,
@@ -2383,9 +2383,7 @@ export function createWorkerTurnRunner(deps: {
           );
         }
 
-        // The Worker still may read what it got, and that is on record before it can read any of it.
         await workerContext.assertReadable();
-        await workerContext.record();
 
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
         // Bounds turn.start reply wait, final-status wait, transcript export, keepTranscript, workspace.collect, and capturePublish.
@@ -2485,14 +2483,20 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         );
-        activeRunRecord.toolGrants = (
-          await startWorkerTurn(
-            history,
-            turnId,
-            environmentPackage.supply.mcpServers,
-            start.requestId
-          )
-        ).toolGrants;
+        const started = await startWorkerTurn(
+          history,
+          turnId,
+          environmentPackage.supply.mcpServers,
+          start.requestId
+        );
+        activeRunRecord.toolGrants = started.toolGrants;
+        // What the Worker can read is on record before it gets the message.
+        await workerContext.record({
+          backendKind: 'openshell',
+          backendSessionId,
+          requiredCapabilities: environmentPackage.backend.requiredCapabilities,
+          startedAt: started.turn.startedAt ?? now,
+        });
         await bindWorkerCheckpointOffMain(dataRoot, {
           workspaceId,
           threadId,

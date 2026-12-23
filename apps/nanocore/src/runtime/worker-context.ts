@@ -7,7 +7,6 @@ import {
   responsibleUserIdForActor,
   type Turn,
 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { openArtifactContent, readArtifact, workspaceFilesRoot } from '../artifacts.js';
@@ -42,6 +41,15 @@ import {
 } from './thread-access.js';
 import type { WorkerInput } from './turn-commands.js';
 import { getThreadAudience, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
+import {
+  contextPathRef,
+  digestOf,
+  digestOfContext,
+  digestOfPlaced,
+  originalPath,
+  placedFiles,
+} from './worker-context-format.js';
+import { type ContextPlace, handoffIds, recordContextHandoff } from './worker-context-record.js';
 
 /*
  * The Context Package: what a Worker can read before it works.
@@ -55,6 +63,8 @@ import { getThreadAudience, type WorkspaceHistoryScope, workspaceHistory } from 
 
 /** Rules that chose the content of a package. A reader of an old package learns them from this name. */
 const POLICY_VERSION = 'worker-context-v1';
+/** The largest index of a package. */
+const MANIFEST_BYTES = 16_777_216;
 /** What the texts of one package may take from the model, together with the message. */
 const CONTEXT_TOKENS = 240_000;
 /** An estimate for text of any language, and what a model needs beside it. */
@@ -62,6 +72,8 @@ const tokensOf = (bytes: number) => Math.ceil(bytes / 3) + 4096;
 /** The beginning of a text that a Worker gets. */
 const PREVIEW = { bytes: 2048, lines: 50 };
 const OVERVIEW_BYTES = 4096;
+/** The Host takes a file in parts of this size. */
+const PART_BYTES = 65_536;
 /** Pages of the notebook that Core selects for a message. */
 const SELECTED_PAGES = 5;
 const TEXT_MEDIA = new Set(['text/plain', 'text/markdown', 'application/json']);
@@ -102,8 +114,8 @@ export interface WorkerContext {
   readonly keep: () => Promise<void>;
   /** Requires that the Worker may still read all of it. */
   readonly assertReadable: () => Promise<void>;
-  /** Records what this Worker gets, before it starts. */
-  readonly record: () => Promise<unknown>;
+  /** Records that the Worker has all of it in its place, before it gets the message. */
+  readonly record: (place: ContextPlace) => Promise<void>;
   /** Takes the Material out of the queue, once the Worker has it. */
   readonly settle: () => Promise<void>;
 }
@@ -114,9 +126,12 @@ interface ContextOwner {
   readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
 }
 
-const digestOf = (bytes: string | Uint8Array) => `sha256:${sha256Hex(bytes)}`;
-const byPath = <T extends { readonly path: string }>(files: readonly T[]) =>
-  [...files].sort((left, right) => compareCodeUnits(left.path, right.path));
+const tooLarge = (what: string) =>
+  new OperationError(
+    'worker_context_too_large',
+    `${what} is more than one Worker can take. Shorten the message or select less.`,
+    409
+  );
 
 const unavailable = (message: string, cause?: unknown) =>
   new OperationError('source_unavailable', message, 409, { cause });
@@ -148,7 +163,7 @@ export async function prepareWorkerContext(
     return true;
   };
 
-  // What the person selected comes first. A Worker never starts without it.
+  // What a Worker never starts without: the message, what the person selected, and the overview.
   const shown = turn.items.flatMap((item) => (item.type === 'artifact-reference' ? [item] : []));
   for (const { artifactId, artifactVersion } of new Map(
     shown.map((item) => [`${item.artifactId}/${item.artifactVersion}`, item])
@@ -159,29 +174,35 @@ export async function prepareWorkerContext(
     sources.push(source);
   }
 
-  const queued = reader.isOwnOpen ? await readQueuedThreadMaterial(scope, threadId) : null;
-  const material = queued && materialSource(workspaceId, queued);
-  const materialExclusion = queued && exclusionOf(queued);
-  const hasMaterial =
-    !!material && !materialExclusion && take(material.entry.packagePath, material.preview);
-  if (hasMaterial) sources.push(material);
-
   const knowledge = await selectKnowledge(owner, run, scope);
   files.set('knowledge-overview.md', knowledge.overview);
   used += knowledge.overview.byteLength;
+  if (tokensOf(used) > CONTEXT_TOKENS) throw tooLarge('The message with what it selects');
+
+  // Core also reads what waits in a Thread that is closed to the Agent, to record why it stayed there.
+  const queued = await readQueuedThreadMaterial(
+    reader.isOwnOpen ? scope : { ...scope, caller: CORE_CALLER },
+    threadId
+  );
+  const materialExclusion =
+    queued && (exclusionOf(queued) ?? (reader.isOwnOpen ? null : 'policy_excluded'));
+  const material = queued && !materialExclusion ? materialSource(workspaceId, queued) : null;
+  const hasMaterial = !!material && take(material.entry.packagePath, material.preview);
+  if (hasMaterial) sources.push(material);
+
   const delivered = knowledge.pages.filter(({ entry, preview }) =>
     take(entry.packagePath, preview)
   );
 
   const inventoryOf = (entries: Iterable<[string, Uint8Array]>) =>
-    byPath(
-      [...entries].map(([path, bytes]) => ({
+    [...entries]
+      .map(([path, bytes]) => ({
         path,
         byteLength: bytes.byteLength,
         contentDigest: digestOf(bytes),
       }))
-    );
-  const materialSelections = hasMaterial ? [materialSelection(queued, material)] : [];
+      .sort((left, right) => compareCodeUnits(left.path, right.path));
+  const materialSelections = queued && hasMaterial ? [materialSelection(queued, material)] : [];
   const contextPackageId = `ctxpkg_${turnId}`;
   // What the Worker reads as the index of the package. It is also the only record of these facts.
   const manifest = {
@@ -206,23 +227,21 @@ export async function prepareWorkerContext(
     workerRequestDigest: digestOf(instructions),
     workerRequestItemId: input.itemId,
   };
-  files.set('package.json', Buffer.from(canonicalJsonText(manifest), 'utf8'));
+  const manifestBytes = Buffer.from(canonicalJsonText(manifest), 'utf8');
+  if (manifestBytes.byteLength > MANIFEST_BYTES) throw tooLarge('The index of the package');
+  files.set('package.json', manifestBytes);
 
   const originals = new Map(
-    sources.map(({ entry, open }) => [
-      `originals/${entry.originalDigest.slice('sha256:'.length)}`,
-      { byteLength: entry.byteLength, contentDigest: entry.originalDigest, open },
-    ])
+    sources.map(({ entry, open }) => [originalPath(entry.originalDigest), open])
   );
-  const fileInventory = inventoryOf(files);
-  const given = byPath([
-    ...fileInventory.map((entry) => ({
-      ...entry,
-      open: () => streamOf(files.get(entry.path) as Buffer),
-    })),
-    ...[...originals].map(([path, original]) => ({ path, ...original })),
-  ]);
-  const { contextBudgetTokens: _budget, ...facts } = manifest;
+  const given = placedFiles(
+    inventoryOf(files),
+    sources.map(({ entry }) => entry)
+  ).map((entry) => ({
+    ...entry,
+    open: originals.get(entry.path) ?? (() => streamOf(files.get(entry.path) as Buffer)),
+  }));
+  const placeDigest = digestOfPlaced(given);
   const record = {
     launchId,
     packageSnapshotId,
@@ -253,12 +272,11 @@ export async function prepareWorkerContext(
             },
           ]
         : [],
-    workspaceInputSnapshotId: `wis_${packageSnapshotId}_context_${turnId}`,
-    workspaceMaterializationRecordId: `wmr_${packageSnapshotId}_context_${turnId}`,
+    ...handoffIds(packageSnapshotId, turnId),
   };
-  const digest = `ctxpkg_sha256_${sha256Hex(canonicalJsonText({ ...facts, ...record, fileInventory }))}`;
+  const digest = digestOfContext(record, manifestBytes);
 
-  const pathRef = `threads/${threadId}/turns/${turnId}/context-package`;
+  const pathRef = contextPathRef(threadId, turnId);
   const directory = join(workspaceFilesRoot(scope), pathRef);
   return {
     workspaceInput: {
@@ -270,15 +288,7 @@ export async function prepareWorkerContext(
       materialization: {
         strategy: 'filesystem',
         slotId: 'context',
-        contentDigest: digestOf(
-          canonicalJsonText(
-            given.map(({ path, byteLength, contentDigest }) => ({
-              path,
-              byteLength,
-              contentDigest,
-            }))
-          )
-        ),
+        contentDigest: placeDigest,
       },
     },
     files: given,
@@ -297,17 +307,19 @@ export async function prepareWorkerContext(
           await readArtifact(now, entry.source.reference.objectId, entry.source.artifactVersion);
       await knowledge.assertReadable(now);
     },
-    record: () =>
-      inWorkspace(dataRoot, workspaceId, () =>
+    record: async (place) => {
+      await recordContextHandoff(scope, { ...record, contentDigest: placeDigest }, place);
+      await inWorkspace(dataRoot, workspaceId, () =>
         fileWorkerWriteAtomic(
           `${directory}.json`,
           canonicalJsonText({ ...record, contextPackageDigest: digest }),
           { createDirs: true, dirSync: true, signal }
         )
-      ),
+      );
+    },
     settle: async () => {
       // A newer revision that a person saved since then stays in the queue for the next Worker.
-      if (hasMaterial)
+      if (queued && hasMaterial)
         await executeControlMaterialCommand(
           { dataRoot, workspaceId },
           {
@@ -482,8 +494,10 @@ function projectionOf(
   };
 }
 
+/** Gives a text in parts that the Host accepts. An empty text has none. */
 async function* streamOf(bytes: Uint8Array): AsyncIterable<Uint8Array> {
-  yield bytes;
+  for (let start = 0; start < bytes.byteLength; start += PART_BYTES)
+    yield bytes.subarray(start, start + PART_BYTES);
 }
 
 /** Reads the first bytes of an original and leaves the rest. */
@@ -519,7 +533,8 @@ async function artifactSource(
   const byteLength =
     content.format === 'file' ? content.byteLength : Buffer.byteLength(content.body, 'utf8');
   const open = async function* (signal: AbortSignal) {
-    yield* (await openArtifactContent({ ...scope, signal }, record)) as AsyncIterable<Buffer>;
+    for await (const part of await openArtifactContent({ ...scope, signal }, record))
+      yield* streamOf(part as Buffer);
   };
   const signal = scope.signal ?? new AbortController().signal;
   const text = TEXT_MEDIA.has(mediaType)
