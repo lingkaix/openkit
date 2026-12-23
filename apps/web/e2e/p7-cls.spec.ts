@@ -1,6 +1,6 @@
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 type Rect = { x: number; y: number; width: number; height: number };
 type ShiftSource = { node: string; previousRect: Rect; currentRect: Rect };
@@ -23,14 +23,13 @@ function formatShifts(score: number, turnMarkMs: number, shifts: ShiftRecord[]):
   return lines.join('\n');
 }
 
-test('phone retains a stable layout through a simulator run', async ({ page }) => {
+test('phone retains a stable layout through a Worker run', async ({ page }) => {
   test.setTimeout(180_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  const stack = await startWorkerWebStack();
   try {
-    const client = createCoreClient({ baseUrl: stack.coreUrl });
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspaceId = workspaces[0]?.workspace.id;
-    if (!workspaceId) throw new Error('The simulator must provide an accessible workspace.');
+    const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Phone layout lifecycle',
@@ -104,13 +103,14 @@ test('phone retains a stable layout through a simulator run', async ({ page }) =
         }
       }).observe({ type: 'layout-shift', buffered: true });
     });
+    await signInStandInOwner(stack, page);
     await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible();
     const turnMarkMs = await page.evaluate(() => performance.now());
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
+      modelId: 'smart',
       input: 'Prepare a deterministic plan.',
     });
     const turnId = turn.id;
@@ -135,9 +135,9 @@ test('phone retains a stable layout through a simulator run', async ({ page }) =
         item.turnId === turnId && item.type === 'assistant-message' && item.status === 'completed'
     );
     if (message?.type !== 'assistant-message') {
-      throw new Error('The simulator must complete the submitted run with an assistant body.');
+      throw new Error('The Worker must complete the submitted run with an assistant body.');
     }
-    expect(message.text).toBe('Reviewing workspace context. Preparing a deterministic plan.');
+    expect(message.text).toBe('The work is done.');
     await page.getByRole('button', { name: 'All activity', exact: true }).click();
     await expect(page.getByRole('article').getByText(message.text, { exact: true })).toBeVisible({
       timeout: 60_000,

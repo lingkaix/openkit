@@ -3,18 +3,22 @@ import { createCoreClient } from '@openkit/core-client';
 import { type Browser, expect, type Page, test } from '@playwright/test';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  ownerCookie,
+  signInStandInOwner,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
 let taskPath = '';
 
 test.beforeAll(async ({ request }) => {
   test.setTimeout(180_000);
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
-  const { items } = await client.operations['workspace.list']({});
-  const workspaceId = items[0]?.workspace.id;
-  if (!workspaceId) throw new Error('The isolated simulator has no accessible Workspace.');
+  stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+  const workspaceId = stack.demo?.workspaceId;
+  if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
   const thread = await client.operations['thread.create']({
     workspaceId,
     name: 'Actions check',
@@ -26,11 +30,25 @@ test.beforeAll(async ({ request }) => {
     request,
     `${stack.coreUrl}/api/app/operations/task.start`,
     {
-      headers: { 'x-openkit-request-id': requestId },
+      headers: { 'x-openkit-request-id': requestId, ...ownerCookie(stack) },
       data: { workspaceId, threadId: thread.id, input: 'Summarize the release.', requestId },
     }
   );
   expect(started.status(), await started.text()).toBe(202);
+  await expect
+    .poll(
+      async () => {
+        const { items } = await client.operations['thread.items']({
+          workspaceId,
+          threadId: thread.id,
+        });
+        return items.some(
+          (item) => item.type === 'assistant-message' && item.status === 'completed'
+        );
+      },
+      { timeout: 30_000 }
+    )
+    .toBe(true);
   taskPath = `/tasks/${workspaceId}/${thread.id}`;
 });
 test.afterAll(async () => {
@@ -45,7 +63,10 @@ async function newPage(browser: Browser, touch: boolean): Promise<Page> {
     viewport: touch ? { width: 390, height: 844 } : { width: 1440, height: 900 },
     ...(touch ? { hasTouch: true, isMobile: true } : {}),
   });
-  return context.newPage();
+  const page = context.newPage();
+  if (!stack) throw new Error('The server stack is not running.');
+  await signInStandInOwner(stack, await page);
+  return page;
 }
 
 /** Visible accent Buttons, and visible Buttons that span their container (P8, F22). */

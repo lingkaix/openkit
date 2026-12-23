@@ -6,7 +6,7 @@ import {
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 const TOTAL_RUNS = 5_000;
 const TOTAL_ITEMS = 10_000;
@@ -21,13 +21,11 @@ test('measures the visible run while sustained deltas arrive at spec scale', asy
   page,
 }, testInfo) => {
   test.setTimeout(180_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
-    const workspaceId = workspace.id;
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Scale measure',
@@ -38,7 +36,7 @@ test('measures the visible run while sustained deltas arrive at spec scale', asy
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
+      modelId: 'smart',
       input: 'Reply with one short sentence so the scale measure has a visible run.',
     });
     let resolvedItemId = '';
@@ -310,6 +308,7 @@ test('measures the visible run while sustained deltas arrive at spec scale', asy
       predicate: (message) => message.text().includes('measure-stream-open'),
       timeout: 30_000,
     });
+    await signInStandInOwner(stack, page);
     await page.goto(`${stack.webUrl}/chat/${workspaceId}/${threadId}`);
     await streamOpened;
     const live = page.getByText('Scale run 5000').last();

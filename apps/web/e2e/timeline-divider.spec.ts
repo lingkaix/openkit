@@ -9,7 +9,7 @@ import {
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 const shotsDir =
   process.env.OPENKIT_E2E_SHOTS_DIR ?? join(tmpdir(), 'openkit-e2e-shots', 'timeline-divider');
@@ -121,17 +121,15 @@ function runEntry(input: {
  */
 test('opens a long tail at the catch-up divider and follows a short one', async ({ page }) => {
   test.setTimeout(240_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   let releaseStream = () => {};
   const streamHeld = new Promise<void>((resolve) => {
     releaseStream = resolve;
   });
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
-    const workspaceId = workspace.id;
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const userId = allocateEntityId('usr');
     const longThread = await client.operations['thread.create']({
       workspaceId,
@@ -142,7 +140,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
       workspaceId,
       threadId: longThread.id,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
+      modelId: 'smart',
       input: 'Reply with one short sentence so the divider check has a run.',
     });
     const shortThread = await client.operations['thread.create']({
@@ -154,7 +152,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
       workspaceId,
       threadId: shortThread.id,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
+      modelId: 'smart',
       input: 'Reply with one short sentence so the short tail has a run.',
     });
 
@@ -460,6 +458,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
     await mkdir(shotsDir, { recursive: true });
     await armLayoutShift(page);
 
+    await signInStandInOwner(stack, page);
     for (const viewport of [
       { name: 'desktop', width: 1280, height: 800 },
       { name: 'phone', width: 360, height: 740 },

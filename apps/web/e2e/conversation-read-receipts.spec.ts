@@ -1,17 +1,15 @@
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 /** Real API reads do not mark a reply read; its displayed body does, and Core retains that receipt. */
 test('records an actually displayed reply and retains it after Core restart', async ({ page }) => {
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
 
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
-    const workspaceId = workspace.id;
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Read receipt browser proof',
@@ -21,8 +19,8 @@ test('records an actually displayed reply and retains it after Core restart', as
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
-      input: 'Prepare the deterministic simulator reply for the read receipt check.',
+      modelId: 'smart',
+      input: 'Prepare the reply for the read receipt check.',
     });
     await expect
       .poll(
@@ -36,7 +34,7 @@ test('records an actually displayed reply and retains it after Core restart', as
               item.text.trim().length > 0
           );
         },
-        { timeout: 20_000, message: 'The simulator must publish a completed assistant body.' }
+        { timeout: 20_000, message: 'The Worker must publish a completed assistant body.' }
       )
       .toBe(true);
     const { items } = await client.operations['thread.items'](selector);
@@ -45,7 +43,7 @@ test('records an actually displayed reply and retains it after Core restart', as
         item.turnId === turn.id && item.type === 'assistant-message' && item.status === 'completed'
     );
     if (!message || message.type !== 'assistant-message') {
-      throw new Error('The completed simulator assistant message is missing.');
+      throw new Error('The completed assistant message is missing.');
     }
 
     // Fetch every existing Thread projection while the browser has displayed no message body.
@@ -73,6 +71,7 @@ test('records an actually displayed reply and retains it after Core restart', as
       }
     });
     await page.setViewportSize({ width: 1000, height: 900 });
+    await signInStandInOwner(stack, page);
     await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
     await page.bringToFront();
     const body = page.getByRole('article').getByText(message.text, { exact: true });

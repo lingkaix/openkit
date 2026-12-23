@@ -14,7 +14,7 @@ import {
   ProductSseEventEnvelopeSchema,
 } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 const shotsDir =
   process.env.OPENKIT_E2E_SHOTS_DIR ?? join(tmpdir(), 'openkit-e2e-shots', 'timeline-window');
@@ -164,13 +164,11 @@ function runEntry(input: {
  */
 test('pages the timeline window and keeps a scrolled reader still', async ({ page }, testInfo) => {
   test.setTimeout(240_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
-    const workspaceId = workspace.id;
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Window check',
@@ -181,7 +179,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
+      modelId: 'smart',
       input: 'Reply with one short sentence so the window check has a run.',
     });
     await expect
@@ -437,6 +435,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
     await armEarlierRequestSample(page);
     const prefix = `${stack.webUrl}/chat/${workspaceId}/${threadId}`;
 
+    await signInStandInOwner(stack, page);
     for (const viewport of [
       { name: 'desktop', width: 1280, height: 800 },
       { name: 'phone', width: 360, height: 740 },

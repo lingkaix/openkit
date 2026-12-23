@@ -8,7 +8,12 @@ import { type CoreClient, createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, isThreadId, isWorkspaceId } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
 import { tw8Fixture } from '../src/screens/chat/timeline/tw8-verify-fixture';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  ownerCookie,
+  signInStandInOwner,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 // RA3-SF3 / RUNANCHOR2-VERIFY: inherited HTML inertness must retain the same
 // pending run-placement intent as an inert attribute on the entry itself.
@@ -25,12 +30,12 @@ let workspaceId: string;
 test.describe('RA3 inert placement resumption', () => {
   test.setTimeout(180_000);
   test.beforeAll(async () => {
-    stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-    client = createCoreClient({ baseUrl: stack.coreUrl });
-    const workspace = (await client.operations['workspace.list']({})).items[0]?.workspace;
-    if (!workspace || !isWorkspaceId(workspace.id))
-      throw new Error('The isolated stack has no admitted Workspace identity.');
-    workspaceId = workspace.id;
+    stack = await startWorkerWebStack();
+    client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+    const demoWorkspaceId = stack.demo?.workspaceId;
+    if (!demoWorkspaceId || !isWorkspaceId(demoWorkspaceId))
+      throw new Error('The server stack created no Demo Workspace.');
+    workspaceId = demoWorkspaceId;
   });
   test.afterAll(async () => {
     await stack?.stop();
@@ -95,7 +100,7 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
     workspaceId,
     threadId,
     agentId: 'agent_codex_host',
-    modelId: 'reasoning',
+    modelId: 'smart',
     input: 'Reply with one short sentence.',
   });
   await expect
@@ -167,6 +172,7 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
   });
 
   await page.setViewportSize({ width: 1280, height: 800 });
+  await signInStandInOwner(stack, page);
   await page.goto(`${stack.webUrl}/chat/${workspaceId}/${threadId}`);
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText('RA3 latest run', { exact: true })).toBeVisible({ timeout: 30_000 });

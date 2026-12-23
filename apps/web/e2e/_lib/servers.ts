@@ -487,10 +487,12 @@ export async function signInStandInOwner(stack: IsolatedWebStack, page: Page): P
   const owner = stack.owner;
   if (!owner) throw new Error('The server stack created no owner session.');
   await page.goto(stack.webUrl);
+  const workspace = page.getByRole('main', { name: 'Workspace' });
+  if (await workspace.isVisible()) return;
   await page.getByRole('textbox', { name: 'Email' }).fill(owner.email);
   await page.getByLabel('Password').fill(owner.password);
   await page.getByRole('button', { name: 'Sign in' }).last().click();
-  await page.getByRole('main', { name: 'Workspace' }).waitFor();
+  await workspace.waitFor();
 }
 
 /** Browser actions use an owner session. Only the Node client has the delegated supply credential. */
