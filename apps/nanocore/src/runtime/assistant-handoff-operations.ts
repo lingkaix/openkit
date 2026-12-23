@@ -370,10 +370,7 @@ export const assistantHandoffOperations = defineOwnerStorageOperations('History'
       if (readTurnRow(tx, owner, taskTurnId)) return null;
       if (parentThreadId) visibleThread(tx, input, parentThreadId);
       const writer = writerOf(ctx, input);
-      createThread(
-        writer,
-        taskThread(owner, facts.text, undefined, parentThreadId, taskThreadId, now)
-      );
+      createThread(writer, taskThread(owner, facts.text, parentThreadId, taskThreadId, now));
       admitWorkerTurn(
         writer,
         visibleThread(tx, input, taskThreadId),

@@ -110,7 +110,12 @@ export function createConversationOperations(
     const { isRepeat, reply } = await assistant.check(message, required);
     return {
       isRepeat,
-      send: async (files) => answered(await reply(files), workspaceId, request.targetRef),
+      send: async (files) => {
+        const response = answered(await reply(files), workspaceId, request.targetRef);
+        // The work that the Assistant proposes has not started.
+        if (response.outcome === 'clarification-needed') context.observeSuccessStatus?.(202);
+        return response;
+      },
     };
   };
 
@@ -173,7 +178,8 @@ function requireTarget(
 
 /**
  * Tells the person what became of the message. Only an answer is a success, also when it asks the
- * person to confirm work, which has not started then. A Turn that ended without an answer is reported with its stored reason, on each repeat of the request too.
+ * person to confirm work, which has not started then. A Turn that ended without an answer is
+ * reported with its stored reason, on each repeat of the request too.
  */
 function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
   const item = assistantResultItem(turn);

@@ -7,7 +7,11 @@ import type { CoreServices } from '../composition/core-module.js';
 import { createHandoffTools } from '../internal-agents/handoff-tools.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { admitRequest } from '../operation-admission.js';
-import { OperationError, projectOperationError } from '../operation-error.js';
+import {
+  OperationError,
+  projectOperationError,
+  WORKSPACE_ACCESS_DENIED,
+} from '../operation-error.js';
 import { handoffIds } from '../runtime/assistant-handoff.js';
 import type { ConfirmedHandoff, HandoffOutcome } from '../runtime/assistant-handoff-operations.js';
 import {
@@ -78,7 +82,8 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
     const { targetWorkspaceId } = handoff;
     if (handoff.kind === 'goal') {
       const { intent } = handoff;
-      const goal = { workspaceId: targetWorkspaceId, intent, requestId };
+      const { goalRequestId } = handoffIds(requestId);
+      const goal = { workspaceId: targetWorkspaceId, intent, requestId: goalRequestId };
       await invoke('goal.create', goal, { kind: 'public', actor });
       return;
     }
@@ -98,14 +103,16 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
    * Whether the work of this request exists, by the evidence of its owner: the Goal with the
    * confirmed intent for this person, or the Task Turn of this handoff with the confirmed words.
    *
-   * @returns `gone` when the receiving Workspace cannot be read any more, `other` when something else
-   * holds the place of the work. An unknown failure is thrown.
+   * @returns `gone` when the receiving Workspace was deleted, `other` when something else holds the
+   * place of the work. Any other failure is thrown, also a Workspace that is frozen for a while: the
+   * work can exist there.
    */
   async function proofOf(
     { handoff, requestId }: ConfirmedHandoff,
     actor: Actor
   ): Promise<'ours' | 'absent' | 'other' | 'gone'> {
-    const receiving = { ...workspaceHistory(dataRoot, handoff.targetWorkspaceId, CORE_CALLER) };
+    const receiving = workspaceHistory(dataRoot, handoff.targetWorkspaceId, CORE_CALLER);
+    const ids = handoffIds(requestId);
     const known = <T>(read: () => Promise<T>) =>
       read().catch((error: unknown) => {
         if (error instanceof StoreRecordNotFoundError) return null;
@@ -115,12 +122,11 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
     try {
       await workspaceTarget(dataRoot, handoff.targetWorkspaceId, { access: 'read' });
     } catch (error) {
-      const refusal = projectOperationError(error);
-      if (refusal && refusal.status < 500) return 'gone';
+      if (projectOperationError(error)?.code === WORKSPACE_ACCESS_DENIED.code) return 'gone';
       throw error;
     }
     if (handoff.kind === 'goal') {
-      const { goalId, threadId } = createdGoalIds(requestId);
+      const { goalId, threadId } = createdGoalIds(ids.goalRequestId);
       if (!(await known(() => getThread(receiving, threadId)))) return 'absent';
       const view = await known(() => readGoalAsCore(handoff.targetWorkspaceId, threadId, goalId));
       const goal = view?.goal;
@@ -130,8 +136,7 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
         ? 'ours'
         : 'other';
     }
-    const { taskTurnId } = handoffIds(requestId);
-    const turn = await known(() => getTurn(receiving, taskTurnId));
+    const turn = await known(() => getTurn(receiving, ids.taskTurnId));
     if (!turn) return 'absent';
     const words = turn.items.find((item) => item.type === 'user-message');
     return turn.triggerActor.kind === 'user' &&
@@ -164,29 +169,31 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
     const { handoff, requestId } = work;
     const { targetWorkspaceId } = handoff;
     const actor = deciderOf(work);
-    const refused = (reason: string): HandoffOutcome => ({
-      kind: 'refused',
-      summary: `The confirmed work did not start. ${reason}`,
-    });
-    const GONE = 'Its Workspace cannot receive work any more.';
-    const OTHER = 'Other work holds its place, so it is not this work.';
-    const before = await proofOf(work, actor);
-    if (before === 'gone') return refused(GONE);
-    if (before === 'other') return refused(OTHER);
-    if (before === 'absent') {
+    let found = await proofOf(work, actor);
+    let refusal: ReturnType<typeof projectOperationError>;
+    if (found === 'absent') {
       try {
         await create(thread, work, actor);
       } catch (error) {
-        const refusal = projectOperationError(error);
+        refusal = projectOperationError(error);
         if (!refusal || (refusal.status >= 500 && !NOT_NOW.includes(refusal.code))) throw error;
-        // Another start of the same request can have won in the meantime.
-        if ((await proofOf(work, actor)) !== 'ours') return refused(refusal.message);
       }
-      const after = await proofOf(work, actor);
-      if (after !== 'ours') return refused(after === 'gone' ? GONE : OTHER);
+      // Another start of the same request can have won, so what exists decides and not the reply.
+      found = await proofOf(work, actor);
     }
-    const { taskThreadId, taskTurnId } = handoffIds(requestId);
-    const goal = createdGoalIds(requestId);
+    if (found !== 'ours') {
+      if (found === 'absent' && !refusal)
+        throw new Error('Confirmed work was accepted, and its owner does not have it.');
+      const summary = {
+        // The work can have started before the Workspace was deleted, so this says what holds now.
+        gone: 'The confirmed work does not run. The Workspace that it was for was deleted.',
+        other: 'The confirmed work did not start. Other work holds its place.',
+        absent: `The confirmed work did not start. ${refusal?.message}`,
+      }[found];
+      return { kind: 'refused', summary };
+    }
+    const { goalRequestId, taskThreadId, taskTurnId } = handoffIds(requestId);
+    const goal = createdGoalIds(goalRequestId);
     const receivingThreadId = handoff.kind === 'task' ? taskThreadId : goal.threadId;
     const place =
       targetWorkspaceId === thread.workspaceId

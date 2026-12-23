@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { handoffIds } from '../runtime/assistant-handoff.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -319,24 +320,80 @@ describe('a confirmed proposal', () => {
     expect(titled(await talking.items(), 'Handoff refused')).toHaveLength(1);
   });
 
-  it('does not take a Goal that the person made with the same request for the confirmed one', async () => {
+  /** The Goal that the conversation shows as the confirmed work. */
+  async function shownGoal({ call, items }: Talk) {
+    const [handoff, ...more] = titled(await items(), 'Goal Mode handoff') as {
+      causationId: string;
+      summary: string;
+    }[];
+    expect(more).toEqual([]);
+    const threadId = /th_[0-9a-f-]+/.exec(handoff?.summary ?? '')?.[0];
+    return ok(await call('goal.read', { threadId, goalId: handoff?.causationId })).goal;
+  }
+  /** Creates a Goal as the person does with a request ID of their own choice. */
+  const createGoal = async ({ call }: Talk, intent: string, requestId: string) =>
+    ok(await call('goal.create', { intent, requestId }, requestId)).goal;
+
+  it('starts beside another Goal that the person made with the ID of the question', async () => {
     const { core } = await openWorkers(seed);
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
-    const requestId = item.userInputRequestId;
-    const other = ok(
-      await talking.call('goal.create', { intent: 'Other work', requestId }, requestId)
-    );
+    const other = await createGoal(talking, 'Other work', item.userInputRequestId);
     ok(await talking.answer(item, CONFIRM));
-    await expect
-      .poll(async () => titled(await talking.items(), 'Handoff refused'), { timeout: 20_000 })
-      .toMatchObject([{ level: 'warning' }]);
+    const started = await shownGoal(talking);
+    expect(started.goalId).not.toBe(other.goalId);
+    expect(started.intent).toBe(INTENT);
+  });
+
+  it('never shows a Goal with another intent as the confirmed one, also in its place', async () => {
+    const { core } = await openWorkers(seed);
+    const talking = await talk(core);
+    propose([goal()]);
+    const item = await talking.ask();
+    const { goalRequestId } = handoffIds(item.userInputRequestId);
+    await createGoal(talking, 'Other work', goalRequestId);
+    ok(await talking.answer(item, CONFIRM));
+    expect(titled(await talking.items(), 'Handoff refused')).toMatchObject([{ level: 'warning' }]);
     expect(titled(await talking.items(), 'Goal Mode handoff')).toEqual([]);
-    const { goal: kept } = ok(
-      await talking.call('goal.read', { threadId: other.goal.threadId, goalId: other.goal.goalId })
-    );
-    expect(kept.intent).toBe('Other work');
+  });
+
+  it('shows the Goal that an earlier start created and did not record', async () => {
+    const { core } = await openWorkers(seed);
+    const talking = await talk(core);
+    propose([goal()]);
+    const item = await talking.ask();
+    // This is the command that a start gives; Core stopped before it could show the result.
+    const { goalRequestId } = handoffIds(item.userInputRequestId);
+    const first = await createGoal(talking, INTENT, goalRequestId);
+    const count = (await talking.threads()).length;
+    ok(await talking.answer(item, CONFIRM));
+    expect((await shownGoal(talking)).goalId).toBe(first.goalId);
+    expect(await talking.threads()).toHaveLength(count);
+  });
+
+  it('starts a Task in another Workspace, where its Turn names the Thread without a parent', async () => {
+    const { core } = await openWorkers(seed);
+    const { owner } = seed.team;
+    const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
+    const talking = await talk(core);
+    propose([task({ ...TASK, agentId: WORKER_AGENT, targetWorkspaceId: receiver })]);
+    ok(await talking.answer(await talking.ask(), CONFIRM));
+    await expect
+      .poll(async () => titled(await talking.items(), 'Task Mode handoff'), { timeout: 20_000 })
+      .toHaveLength(1);
+    const [handoff] = titled(await talking.items(), 'Task Mode handoff') as {
+      causationId: string;
+    }[];
+    const [thread, ...more] = await talking.threads(receiver);
+    expect(more).toEqual([]);
+    // Nothing in the receiving Workspace points at the private conversation.
+    expect(thread).toMatchObject({ threadSource: 'worker' });
+    expect(thread.parentThreadId ?? null).toBeNull();
+    const place = { workspaceId: receiver, threadId: thread.id, turnId: handoff?.causationId };
+    expect(ok(await core.call('turn.read', place, owner.session))).toMatchObject({
+      id: handoff?.causationId,
+    });
   });
 
   it('starts after Core stopped between the answer and the start', async () => {

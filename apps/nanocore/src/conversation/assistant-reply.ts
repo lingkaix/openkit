@@ -17,7 +17,7 @@ import {
 import { createAssistantTools } from '../internal-agents/assistant-tools.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
-import { createHistoryReadTool } from '../internal-agents/history-tool.js';
+import { createHistoryReader } from '../internal-agents/history-tool.js';
 import { createSkillReadTool } from '../internal-agents/skill-tool.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
@@ -121,13 +121,23 @@ export function createAssistantReplies(
     const { workspaceId } = history.owner;
     const { turn, signal } = run;
     const work = handoffs.toolsFor(actor, workspaceId);
-    const privateConversation = thread.visibility === 'private';
     const asPerson = (callSignal: AbortSignal) => ({
       kind: 'public' as const,
       actor,
       delivery: 'model' as const,
       signal: callSignal,
       queryContext: { threadId: thread.id, turnId: turn.id },
+    });
+    const reader = createHistoryReader({
+      turnId: turn.id,
+      outputThreadId: thread.id,
+      readAs: (use, callSignal) => {
+        const { policyOperation, mutating } = OPERATION_DEFINITIONS['thread.items'];
+        const access = { workspaceId, policyOperation, mutating };
+        return admitRequest(admission, actor, access, (caller) =>
+          use({ ...workspaceHistory(dataRoot, workspaceId, caller), signal: callSignal })
+        );
+      },
     });
     const outcome = await answerWithModel(services, gateway, run, {
       name: NAME,
@@ -146,22 +156,10 @@ export function createAssistantReplies(
         workspaceId,
         threadId: thread.id,
         turnId: turn.id,
-        privateConversation,
+        privateConversation: thread.visibility === 'private',
         // Each call is admitted again, and never counts as one that a person made.
         invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
-        history: createHistoryReadTool({
-          turnId: turn.id,
-          outputThreadId: thread.id,
-          // What the Assistant reads, everybody who reads this conversation may read.
-          audience: { userId: actor.userId, includesPrivate: privateConversation },
-          readAs: (use, callSignal) => {
-            const { policyOperation, mutating } = OPERATION_DEFINITIONS['thread.items'];
-            const access = { workspaceId, policyOperation, mutating };
-            return admitRequest(admission, actor, access, (caller) =>
-              use({ ...workspaceHistory(dataRoot, workspaceId, caller), signal: callSignal })
-            );
-          },
-        }),
+        history: reader.tool,
         handoff: work.tools,
         skill: createSkillReadTool({
           workspaceId,
@@ -175,7 +173,15 @@ export function createAssistantReplies(
       readAnswer: (messages) =>
         lastAnswerText(messages) ||
         (work.proposed() ? 'I propose this work. It starts when you confirm it.' : ''),
-      assertCurrent: async () => requireConversation(actor, await getThread(history, thread.id)),
+      assertCurrent: async () => {
+        await requireConversation(actor, await getThread(history, thread.id));
+        if (!(await reader.mayStillUse(signal)))
+          throw new OperationError(
+            'context_permission_denied',
+            'Earlier messages that the Assistant read may not be shown here any more.',
+            403
+          );
+      },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === 'context_permission_denied'
           ? refused(error.code, error.message)

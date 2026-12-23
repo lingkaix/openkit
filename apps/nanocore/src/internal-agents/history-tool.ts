@@ -5,15 +5,12 @@ import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
   historySearchOperations,
-  isForAudience,
   isMatchingMessage,
-  type MessageAudience,
   type MessagePage,
 } from '../runtime/history-message-search.js';
 import { readOpenSources } from '../runtime/source-lineage-read.js';
 import {
   connectHistory,
-  getThread,
   getTurnMetadata,
   loadItem,
   type WorkspaceHistoryScope,
@@ -77,13 +74,21 @@ export interface HistoryToolScope {
   readonly turnId: string;
   /** The conversation that receives the answer. Everybody who reads it may read what it shows. */
   readonly outputThreadId: string;
-  /** Who reads the answer of the run: in a private conversation its person alone. */
-  readonly audience: MessageAudience;
   /** Runs `use` with the history of this Workspace as the person may read it now. */
   readonly readAs: <T>(
     use: (history: WorkspaceHistoryScope) => Promise<T>,
     signal: AbortSignal
   ) => Promise<T>;
+}
+
+/** The Tool of one run, and whether what it showed may still be used. */
+export interface HistoryReader {
+  readonly tool: AgentTool;
+  /**
+   * Whether the person and the readers of the conversation may still see every Item that this run
+   * showed the model. Ask it before anything is published that the model wrote after it read.
+   */
+  readonly mayStillUse: (signal: AbortSignal) => Promise<boolean>;
 }
 
 /** One Item as the model reads it. Text that does not fit in the page goes on at `next`. */
@@ -120,37 +125,29 @@ const unavailable = () =>
     message: 'This history is not available to the person of this conversation now.',
   });
 
-const result = (items: readonly ShownItem[], next: string | null): AgentToolResult => ({
-  isError: false,
-  content: [{ type: 'text', text: JSON.stringify({ items, next }) }],
-});
-
 /**
  * The Tool `thread.history.read`: earlier messages of the conversations of this Workspace.
  *
  * It finds messages by their words, or reads the exact part of a Thread that a context summary
- * names. Each call admits the person again, and shows only Threads that the person may read now and
+ * names. Each call admits the person again, and shows only Items that the person may read now and
  * that the readers of this conversation may be shown. Pages are bounded; a cursor goes on.
  */
-export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
-  const { turnId, outputThreadId, audience, readAs } = scope;
+export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
+  const { turnId, outputThreadId, readAs } = scope;
+  /** Every Item whose text the model got in this run. */
+  const used = new Set<string>();
 
   /**
-   * The Threads of these Items whose text this answer may use: the person may read them, and so may
-   * everybody who reads the conversation (`readOpenSources`).
+   * Those of these Items that this answer may use: the person may read them, and so may everybody
+   * who reads the conversation (`readOpenSources`).
    */
-  async function openThreads(
+  async function openItems(
     history: WorkspaceHistoryScope,
-    items: readonly Item[]
+    itemIds: readonly string[]
   ): Promise<ReadonlySet<string>> {
-    const threadIds = [...new Set(items.map((item) => item.threadId))];
-    if (threadIds.length === 0) return new Set();
-    const open = await readOpenSources(history, outputThreadId, {
-      threadIds,
-      turnIds: [],
-      itemIds: [],
-    });
-    return new Set(open.threadIds);
+    if (itemIds.length === 0) return new Set();
+    const sources = { threadIds: [], turnIds: [], itemIds };
+    return new Set((await readOpenSources(history, outputThreadId, sources)).itemIds);
   }
   const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
 
@@ -182,7 +179,7 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
       const page: MessagePage = await client.read(
         target,
         historySearchOperations.ops.messages,
-        { ...request, query, after: next, limit: limit - found.length, audience },
+        { ...request, query, after: next, limit: limit - found.length },
         options
       );
       const matching: Item[] = [];
@@ -190,9 +187,12 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
         const item = await loadItem(history, entry);
         if (item.turnId !== turnId && isMatchingMessage(item, query)) matching.push(item);
       }
-      const open = await openThreads(history, matching);
+      const open = await openItems(
+        history,
+        matching.map(({ id }) => id)
+      );
       for (const item of matching) {
-        if (!open.has(item.threadId)) continue;
+        if (!open.has(item.id)) continue;
         const { part, next: rest } = takeBounded(textOf(item), 0, FOUND_BYTES);
         found.push(shown(item, part, rest !== null));
         sources.push(item);
@@ -204,7 +204,7 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
       history,
       await Promise.all([...turnIds].map((id) => getTurnMetadata(history, id)))
     );
-    return result(found, next === null ? null : encodeCursor({ after: next }));
+    return show(found, next === null ? null : encodeCursor({ after: next }));
   }
 
   async function range(
@@ -217,12 +217,13 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
     from: { index: number; offset: number },
     limit: number
   ): Promise<AgentToolResult> {
-    if (!isForAudience(await getThread(history, threadId), audience)) return unavailable();
     const turns = await readConversationTurns(history, threadId);
-    const all = internalContextItems(turns, turnId);
-    const open = await openThreads(history, all);
-    if (!open.has(threadId)) return unavailable();
-    const items = all.filter((item) => open.has(item.threadId));
+    const items = internalContextItems(turns, turnId);
+    const open = await openItems(
+      history,
+      items.map(({ id }) => id)
+    );
+    if (open.size === 0) return unavailable();
     const first = items.findIndex(({ id }) => id === firstItemId);
     const last = items.findIndex(({ id }) => id === lastItemId);
     if (first < 0 || last < first)
@@ -230,7 +231,7 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
         code: 'history_range_unavailable',
         message: 'The Thread has no such range of Items that can be shown.',
       });
-    const part = items.slice(first, last + 1);
+    const part = items.slice(first, last + 1).filter(({ id }) => open.has(id));
     const sources = new Set(part.map((item) => item.turnId));
     await passOnInfluence(
       history,
@@ -248,15 +249,24 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
       budget -= Buffer.byteLength(JSON.stringify(taken.part));
       if (taken.next !== null) {
         offset = taken.next;
-        return result(shownItems, encodeCursor({ index, offset }));
+        return show(shownItems, encodeCursor({ index, offset }));
       }
       index += 1;
       offset = 0;
     }
-    return result(shownItems, index < part.length ? encodeCursor({ index, offset }) : null);
+    return show(shownItems, index < part.length ? encodeCursor({ index, offset }) : null);
   }
 
-  return {
+  /** Remembers what a page shows, because the answer of the run can hold it from now on. */
+  const show = (items: readonly ShownItem[], next: string | null): AgentToolResult => {
+    for (const { itemId } of items) used.add(itemId);
+    return {
+      isError: false,
+      content: [{ type: 'text', text: JSON.stringify({ items, next }) }],
+    };
+  };
+
+  const tool: AgentTool = {
     name: 'thread.history.read',
     description:
       'Read earlier messages of the conversations in this Workspace that the person may read now. Give query to find messages with these words, or range to read the original Items of the part that a context summary covers, in order. A result with next has more: call again with the same input and cursor set to next.',
@@ -295,5 +305,12 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
           : failed({ code: 'tool_unavailable', message: 'The history gave no result.' });
       }
     },
+  };
+  return {
+    tool,
+    mayStillUse: async (signal) =>
+      used.size === 0 ||
+      (await readAs(async (history) => (await openItems(history, [...used])).size, signal)) ===
+        used.size,
   };
 }

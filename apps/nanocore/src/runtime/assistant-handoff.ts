@@ -32,6 +32,8 @@ export function handoffIds(requestId: string) {
     /** The Task that starts, and its first Worker Turn. */
     taskThreadId: deriveEntityId('th', ['assistant-handoff', requestId]),
     taskTurnId: deriveEntityId('tu', ['assistant-handoff', requestId]),
+    /** The command that creates the Goal. A person sees the request, but never gives this one. */
+    goalRequestId: uuidv5(JSON.stringify(['assistant-handoff-goal', requestId])),
     /** What the conversation shows about it. */
     outcomeTurnId: deriveEntityId('tu', ['assistant-handoff-outcome', requestId]),
     outcomeItemId: deriveEntityId('it', ['assistant-handoff-outcome', requestId]),
