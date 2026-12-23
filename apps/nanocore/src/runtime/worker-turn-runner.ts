@@ -3057,6 +3057,11 @@ export function createWorkerTurnRunner(deps: {
           timestamp: new Date().toISOString(),
         }).catch(() => {});
 
+        // Final pre-submission stop check right before crossing the Harness boundary (review2-n2-a98d26c4b B1).
+        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
+          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+        }
+
         // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
         // Mark dispatched and submitted BEFORE crossing the Harness boundary so a lost acknowledgement
         // or timeout never assumes the Worker did not write, and stop() knows turn.start was submitted (B1).
@@ -3312,20 +3317,24 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         ).catch(() => {});
+      } else if (error instanceof OperationError && error.code === 'turn_interrupted') {
+        finalOutcome = 'interrupted';
+        finalError = { code: 'turn_interrupted', message: error.message };
+        if (!participantJoined && backendSessionState !== 'launching') {
+          workspaceCleanupVerified = true;
+        }
       } else if (timedOutByBudget) {
         finalOutcome = 'failed';
         finalError = {
           code: 'worker_deadline_exceeded',
           message: 'Worker startup did not complete within its placement budget.',
         };
-        workspaceCleanupVerified = true;
+        if (!participantJoined && backendSessionState !== 'launching') {
+          workspaceCleanupVerified = true;
+        }
       } else if (error instanceof WorkerReleaseIncompatibleError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
-      } else if (error instanceof OperationError && error.code === 'turn_interrupted') {
-        finalOutcome = 'interrupted';
-        finalError = { code: 'turn_interrupted', message: error.message };
-        workspaceCleanupVerified = true;
       } else if (error instanceof OperationError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
@@ -3357,8 +3366,24 @@ export function createWorkerTurnRunner(deps: {
 
     // 15. Stop Sandbox on Host (ALWAYS requires exact_stop proof once sandbox.create was admitted!)
     //     and atomically commit J2 + S12 + V2 + Attempt close ONLY with verified stop & cleanup proof.
+    let preStartPreparedCollectFailed = false;
     if (!turnStartDispatched && !workspaceCleanupVerified) {
-      workspaceCleanupVerified = true;
+      if (participantJoined || backendSessionState === 'launching') {
+        // Stop arrived after participant join / launching state yet before turn.start was submitted (B1):
+        // collect & pin Files handoff cleanly on the untouched quiescent mount so complete-stop has proof!
+        const collectSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
+        const collected = await collectPublishAndPinWorkspace(
+          collectSignal,
+          Date.now() + stopWaitMs
+        );
+        if (collected.ok) {
+          workspaceCleanupVerified = true;
+        } else {
+          preStartPreparedCollectFailed = true;
+        }
+      } else {
+        workspaceCleanupVerified = true;
+      }
     }
     const stopRequestId = deriveNanoHostSandboxDeleteRequestId(identity, attemptId, incarnationId);
     // CR-PLACE-RELEASE-1222 §2.3: When no final_status arrived after turn.start was acknowledged,
@@ -3426,9 +3451,9 @@ export function createWorkerTurnRunner(deps: {
       }
     }
 
-    if (turnStartDispatched && !workspaceCleanupVerified) {
+    if ((turnStartDispatched || preStartPreparedCollectFailed) && !workspaceCleanupVerified) {
       cleanupNeedsReconcile = true;
-      if (!finalStatusAccepted && !noFinalQuiescedCleanly) {
+      if (!finalStatusAccepted && !noFinalQuiescedCleanly && !preStartPreparedCollectFailed) {
         // Silent/uncontrollable Worker or lost turn.start ack (A2/A3): immediately persist
         // begin-stop (S7 + J1) and withdraw host_desired_objects to want='absent', then drive
         // sandbox.delete promptly within stopWaitMs. DO NOT commit complete-stop (J2 + S12 + V2):
@@ -3831,26 +3856,29 @@ export function createWorkerTurnRunner(deps: {
       if (active) {
         active.interruptedByStop = true;
         closeInstructions(active);
-        active.armInterruptDeadline?.();
-        // Only send turn.interrupt once turn.start has crossed the Harness boundary; an earlier
-        // stop is honored before native submission without sending an illegal pre-start interrupt (B1).
-        if (active.turnStartSubmitted && !active.interruptSent) {
-          active.interruptSent = true;
-          // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
-          void broker
-            .sendHarnessCommand(
-              active.sandboxBindingRef,
-              'turn.interrupt',
-              {
-                launchId: active.launchId,
-                harnessHandleId: active.harnessHandleId,
-                leaseId: active.attemptId,
-                purpose: 'interrupt',
-                turnId: turn.turnId,
-              },
-              shutdown
-            )
-            .catch(() => {});
+        // Only arm the interrupt grace clock and send turn.interrupt once turn.start has crossed
+        // the Harness boundary; an earlier stop is honored cleanly right before submission without
+        // sending an illegal pre-start interrupt or racing a pre-launch grace timer (B1).
+        if (active.turnStartSubmitted) {
+          active.armInterruptDeadline?.();
+          if (!active.interruptSent) {
+            active.interruptSent = true;
+            // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
+            void broker
+              .sendHarnessCommand(
+                active.sandboxBindingRef,
+                'turn.interrupt',
+                {
+                  launchId: active.launchId,
+                  harnessHandleId: active.harnessHandleId,
+                  leaseId: active.attemptId,
+                  purpose: 'interrupt',
+                  turnId: turn.turnId,
+                },
+                shutdown
+              )
+              .catch(() => {});
+          }
         }
         return;
       }

@@ -13,7 +13,7 @@ import {
 } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type SandboxIntegrationClient,
   type WorkerAdapterResult,
@@ -26,12 +26,19 @@ import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  listOpenWorkerAttemptsOffMain,
+} from '../storage/execution-turn-storage-ops.js';
 import { serverStoragePath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { readAcceptedWorkerFinalStatusOffMain } from '../storage/worker-control-storage-ops.js';
+import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
@@ -1755,5 +1762,193 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     expect(finished.status, JSON.stringify(finished.error)).toBe('interrupted');
     expect(finished.error).toMatchObject({ code: 'turn_interrupted' });
     expect(await listOpenExecutionSandboxesOffMain(env.fixture.dataRoot)).toHaveLength(0);
+  });
+
+  it('reconciles a storage-committed final_status on live replay with original acceptedAt when return from storage is dropped (review2-n2-a98d26c4b A1)', async () => {
+    const env = setupRealShimEnvironment({
+      budgets: {
+        startupMs: 5_000,
+        executionMs: 3_000,
+        interruptGraceMs: 500,
+        stopWaitMs: 2_000,
+      },
+    });
+    const client = getCoreStorageClient(env.fixture.dataRoot);
+    const origWrite = client.write.bind(client) as (...call: unknown[]) => Promise<unknown>;
+    let droppedFirstFinalReturn = false;
+    let firstCommittedAcceptedAt: string | null = null;
+    let finalWriteCount = 0;
+    const writeSpy = vi.spyOn(client, 'write').mockImplementation(async (...call: unknown[]) => {
+      const op = (call[1] as { readonly op?: string } | undefined)?.op;
+      const input = call[2] as { readonly operation?: string } | undefined;
+      if (op === 'execution.worker-control.accept-record' && input?.operation === 'final_status') {
+        finalWriteCount += 1;
+        const committed = (await origWrite(...call)) as {
+          readonly value?: { readonly status?: string; readonly acceptedAt?: string };
+        };
+        if (!droppedFirstFinalReturn) {
+          droppedFirstFinalReturn = true;
+          firstCommittedAcceptedAt = committed.value?.acceptedAt ?? null;
+          // Simulate lost return between storage commit and broker handler (storage DID commit!).
+          throw new Error('injected_lost_storage_return_after_final_commit');
+        }
+        return committed;
+      }
+      return origWrite(...call);
+    });
+    stoppers.push(() => writeSpy.mockRestore());
+
+    const task = await env.admitTask('Drop storage return after first final_status commit.');
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+
+    const finished = await env.waitForTerminal(task.turnId);
+    writeSpy.mockRestore();
+    expect(droppedFirstFinalReturn).toBe(true);
+    expect(finalWriteCount).toBeGreaterThanOrEqual(2);
+    expect(firstCommittedAcceptedAt).not.toBeNull();
+    expect(env.pollErrors).toEqual([]);
+    expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
+    expect(await listOpenExecutionSandboxesOffMain(env.fixture.dataRoot)).toHaveLength(0);
+    const bindings = await listWorkerStorageBindingsOffMain(
+      env.fixture.dataRoot,
+      env.fixture.workspaceId
+    );
+    expect(bindings[0]?.state).toBe('idle');
+    // Verify original committed acceptedAt was preserved in nanohost.sqlite (not overwritten on replay).
+    const nh = new Database(serverStoragePath(env.fixture.dataRoot, 'nanohost'), {
+      readonly: true,
+    });
+    try {
+      const row = nh
+        .prepare(
+          `SELECT accepted_at AS acceptedAt FROM worker_control_records
+           WHERE turn_id = ? AND operation = 'final_status' AND record_key = 'final'`
+        )
+        .get(task.turnId) as { readonly acceptedAt: string } | undefined;
+      expect(row?.acceptedAt).toBe(firstCommittedAcceptedAt);
+    } finally {
+      nh.close();
+    }
+  });
+
+  it('rechecks stop right at native turn.start submission after checkpoint bind and bounds held turn.start replies from the stop request (review2-n2-a98d26c4b B1)', async () => {
+    // Part 1: Stop arrives RIGHT AFTER bindWorkerCheckpointOffMain (after participant join & History start,
+    // immediately before turn.start submission) -> Harness NEVER receives turn.start, Turn ends interrupted
+    // (turn_interrupted), and prepared Sandbox + Volume are cleanly released!
+    let sawTurnStart = false;
+    const envPreSubmit = setupRealShimEnvironment({
+      onBeforeHarnessHandle: async (operation) => {
+        if (operation === 'turn.start') {
+          sawTurnStart = true;
+        }
+      },
+    });
+    const taskPreSubmit = await envPreSubmit.admitTask('Stop immediately after checkpoint bind.');
+    const clientPre = getCoreStorageClient(envPreSubmit.fixture.dataRoot);
+    const origWritePre = clientPre.write.bind(clientPre) as (
+      ...call: unknown[]
+    ) => Promise<unknown>;
+    let injectedPreSubmitStop = false;
+    const bindSpy = vi.spyOn(clientPre, 'write').mockImplementation(async (...call: unknown[]) => {
+      const op = (call[1] as { readonly op?: string } | undefined)?.op;
+      const result = await origWritePre(...call);
+      if (op === 'execution.worker-checkpoint.bind' && !injectedPreSubmitStop) {
+        injectedPreSubmitStop = true;
+        await envPreSubmit.runner.turnExecution.stop(taskPreSubmit);
+      }
+      return result;
+    });
+    stoppers.push(() => bindSpy.mockRestore());
+
+    await envPreSubmit.runner.turnExecution.begin(taskPreSubmit, {
+      requestId: taskPreSubmit.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const preFinished = await envPreSubmit.waitForTerminal(taskPreSubmit.turnId);
+    bindSpy.mockRestore();
+    expect(injectedPreSubmitStop).toBe(true);
+    expect(sawTurnStart).toBe(false);
+    expect(envPreSubmit.pollErrors).toEqual([]);
+    expect(preFinished.status, JSON.stringify(preFinished.error)).toBe('interrupted');
+    expect(preFinished.error).toMatchObject({ code: 'turn_interrupted' });
+    expect(await listOpenExecutionSandboxesOffMain(envPreSubmit.fixture.dataRoot)).toHaveLength(0);
+    const preBindings = await listWorkerStorageBindingsOffMain(
+      envPreSubmit.fixture.dataRoot,
+      envPreSubmit.fixture.workspaceId
+    );
+    expect(preBindings[0]?.state).toBe('idle');
+    await envPreSubmit.stopEnv();
+
+    // Part 2: Hold the real Harness turn.start reply BEYOND interruptGraceMs (do NOT release early!).
+    // stop() MUST start the grace clock immediately at the request so the run aborts right at interruptGraceMs
+    // (well below startupMs=10s / executionMs=10s) and keeps the uncertain dispatch held (attempt=unknown,
+    // Sandbox=closing, Volume=attached).
+    let enteredTurnStartReply!: () => void;
+    const turnStartReplyWaiting = new Promise<void>((resolve) => {
+      enteredTurnStartReply = resolve;
+    });
+    let releaseTurnStartReply!: () => void;
+    const turnStartReplyHold = new Promise<void>((resolve) => {
+      releaseTurnStartReply = resolve;
+    });
+    const envHeldReply = setupRealShimEnvironment({
+      holdTurn: true,
+      ignoreInterrupt: true,
+      budgets: {
+        startupMs: 10_000,
+        executionMs: 10_000,
+        interruptGraceMs: 250,
+        stopWaitMs: 600,
+      },
+      onBeforeHarnessResult: async (operation) => {
+        if (operation === 'turn.start') {
+          enteredTurnStartReply();
+          await turnStartReplyHold;
+        }
+      },
+    });
+    stoppers.push(() => releaseTurnStartReply());
+    const heldTask = await envHeldReply.admitTask('Hold turn.start reply past interrupt grace.');
+    await envHeldReply.runner.turnExecution.begin(heldTask, {
+      requestId: heldTask.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await turnStartReplyWaiting;
+    const stopRequestedAt = Date.now();
+    await envHeldReply.runner.turnExecution.stop(heldTask);
+    // Keep turnStartReplyHold UNRELEASED while waiting for grace expiry!
+    const heldFinished = await envHeldReply.waitForTerminal(heldTask.turnId, 4_000);
+    const elapsedMs = Date.now() - stopRequestedAt;
+    releaseTurnStartReply();
+
+    expect(heldFinished.status, JSON.stringify(heldFinished.error)).toBe('interrupted');
+    expect(heldFinished.error).toMatchObject({ code: 'worker_deadline_exceeded' });
+    expect(elapsedMs).toBeLessThan(2_500);
+    // Uncertain dispatch MUST remain distinct from a proved stop: attempt unknown, Sandbox closing, Volume attached.
+    const openAttempts = await listOpenWorkerAttemptsOffMain(envHeldReply.fixture.dataRoot);
+    expect(
+      openAttempts.some((a) => a.turnId === heldTask.turnId && a.disposition === 'unknown')
+    ).toBe(true);
+    const heldSandboxes = await listOpenExecutionSandboxesOffMain(envHeldReply.fixture.dataRoot);
+    expect(heldSandboxes).toHaveLength(1);
+    expect(heldSandboxes[0]?.lifecycleState).toBe('closing');
+    const heldBindings = await listWorkerStorageBindingsOffMain(
+      envHeldReply.fixture.dataRoot,
+      envHeldReply.fixture.workspaceId
+    );
+    expect(heldBindings[0]?.state).toBe('attached');
+    await envHeldReply.stopEnv();
   });
 });

@@ -463,6 +463,7 @@ export function createWorkerHarnessBroker(deps: {
         readonly ok: true;
         readonly status: 'accepted' | 'replay';
         readonly nextExpectedSequence: number;
+        readonly acceptedAt?: string | undefined;
       }
     | { readonly ok: false; readonly response: Response }
   > {
@@ -486,6 +487,7 @@ export function createWorkerHarnessBroker(deps: {
         ok: true,
         status: result.status,
         nextExpectedSequence: result.nextExpectedSequence,
+        ...(result.acceptedAt ? { acceptedAt: result.acceptedAt } : {}),
       };
     }
     if (result.status === 'conflict') {
@@ -1155,7 +1157,16 @@ export function createWorkerHarnessBroker(deps: {
           },
         });
         if (!persisted.ok) return persisted.response;
-        if (auth.session && persisted.status === 'accepted') {
+        // Reconcile committed final-status onto the SAME still-live run on both initial acceptance
+        // and replay (e.g., when storage committed before the return to the broker was lost; A1),
+        // preserving the original stored acceptance timestamp and waking live waiters once.
+        // Replaced/fenced sessions authenticate as mode === 'replay-only' (session === null) and never wake a runner.
+        if (
+          auth.mode === 'live' &&
+          auth.session !== null &&
+          auth.session.finalStatus === null &&
+          (persisted.status === 'accepted' || persisted.status === 'replay')
+        ) {
           const finalStatus: BrokerWorkerFinalStatus = {
             sequence: envelope.sequence,
             status: finalParsed.data.status,
@@ -1163,7 +1174,7 @@ export function createWorkerHarnessBroker(deps: {
             evidenceManifestDigests: finalParsed.data.evidenceManifestDigests,
             ...(finalParsed.data.diagnostics ? { diagnostics: finalParsed.data.diagnostics } : {}),
             rawBody: finalParsed.data,
-            acceptedAt,
+            acceptedAt: persisted.acceptedAt ?? acceptedAt,
           };
           auth.session.finalStatus = finalStatus;
           auth.session.liveEventSequences.set(envelope.sequence, canonicalTerminal);

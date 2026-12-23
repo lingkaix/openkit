@@ -93,8 +93,14 @@ export type AcceptWorkerControlRecordResult =
       readonly answerKey: string;
       readonly status: 'accepted';
       readonly nextExpectedSequence: number;
+      readonly acceptedAt?: string | undefined;
     }
-  | { readonly answerKey: string; readonly status: 'replay'; readonly nextExpectedSequence: number }
+  | {
+      readonly answerKey: string;
+      readonly status: 'replay';
+      readonly nextExpectedSequence: number;
+      readonly acceptedAt?: string | undefined;
+    }
   | {
       readonly answerKey: string;
       readonly status: 'conflict';
@@ -406,6 +412,14 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
             existingFinalFp === input.fingerprint &&
             existingEventFp === terminalEvent.fingerprint
           ) {
+            const committedFinal = ctx.readTx.get<{ readonly acceptedAt: string }>(
+              `SELECT accepted_at AS acceptedAt
+               FROM worker_control_records
+               WHERE launch_id = ? AND package_snapshot_id = ?
+                 AND operation = 'final_status' AND record_key = 'final'`,
+              launchId,
+              packageSnapshotId
+            );
             return {
               answerKey: key,
               status: 'replay',
@@ -415,6 +429,7 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
                 packageSnapshotId,
                 'event_append'
               ),
+              ...(committedFinal?.acceptedAt ? { acceptedAt: committedFinal.acceptedAt } : {}),
             };
           }
           return { answerKey: key, status: 'conflict', code: 'sequence_conflict' };
@@ -508,6 +523,7 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
             packageSnapshotId,
             'event_append'
           ),
+          acceptedAt: input.acceptedAt,
         };
       }
 
