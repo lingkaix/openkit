@@ -51,6 +51,22 @@ function people(
   };
 }
 
+type People = ReturnType<typeof people>;
+
+function restore(backup: People, now: People | null) {
+  const store = controlStoreFor(backup.sqlite);
+  restoreWorkspaceRecords(membershipCopy, (change) => store.write(change), {
+    workspaceId: 'ws',
+    root: '/nowhere',
+    files: new Set(),
+    replaced: now?.tx ?? null,
+    ownerUserId: 'owner',
+    now: '2026-12-22T00:00:00.000Z',
+    restoredBy: { userId: 'administrator', requestId: 'request' },
+    interruptedTurnIds: [],
+  });
+}
+
 it('keeps the people and invitations that the Workspace has now, whatever the backup says', () => {
   // A-POL-26, A-POL-35
   const backup = people(
@@ -77,16 +93,7 @@ it('keeps the people and invitations that the Workspace has now, whatever the ba
       ['used-long-ago', 'accepted', 2],
     ]
   );
-  const store = controlStoreFor(backup.sqlite);
-  restoreWorkspaceRecords(membershipCopy, (change) => store.write(change), {
-    workspaceId: 'ws',
-    root: '/nowhere',
-    files: new Set(),
-    replaced: now.tx,
-    now: '2026-12-22T00:00:00.000Z',
-    restoredBy: { userId: 'owner', requestId: 'request' },
-    interruptedTurnIds: [],
-  });
+  restore(backup, now);
 
   expect(backup.members()).toEqual([
     { id: 'joined-since', status: 'active', revision: 1 },
@@ -99,5 +106,31 @@ it('keeps the people and invitations that the Workspace has now, whatever the ba
     { id: 'sent-since', status: 'pending', revision: 1 },
     { id: 'unknown-now', status: 'revoked', revision: 2 },
     { id: 'used-long-ago', status: 'accepted', revision: 2 },
+  ]);
+});
+
+it('gives access only to the owner when nobody can read who belongs to the Workspace now', () => {
+  // A-POL-26, A-POL-35
+  const backup = people(
+    [
+      ['owner', 'removed', 3],
+      ['member', 'active', 1],
+      ['removed', 'removed', 2],
+    ],
+    [
+      ['open', 'pending', 1],
+      ['used', 'accepted', 2],
+    ]
+  );
+  restore(backup, null);
+
+  expect(backup.members()).toEqual([
+    { id: 'member', status: 'removed', revision: 2 },
+    { id: 'owner', status: 'active', revision: 4 },
+    { id: 'removed', status: 'removed', revision: 2 },
+  ]);
+  expect(backup.invitations()).toEqual([
+    { id: 'open', status: 'revoked', revision: 2 },
+    { id: 'used', status: 'accepted', revision: 2 },
   ]);
 });

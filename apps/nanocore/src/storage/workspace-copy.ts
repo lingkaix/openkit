@@ -89,8 +89,10 @@ export function readPayload<T>(
 /** A restore that no reader can see yet. Its files and its database are private. */
 export interface WorkspaceRestore {
   readonly copy: WorkspaceCopy<StorageWriteTx>;
-  /** The database of the Workspace that the restore replaces. */
-  readonly replaced: StorageReadTx;
+  /** The database of the Workspace that the restore replaces, unless nobody can read it. */
+  readonly replaced: StorageReadTx | null;
+  /** Who owns the Workspace now. */
+  readonly ownerUserId: string;
   readonly now: string;
   /** The person who asked for the restore, and the request. */
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
@@ -148,35 +150,49 @@ export function leftOutOfCopies(all: readonly WorkspaceRecords[]): ReadonlySet<s
   return new Set(all.flatMap(({ leftOut = [] }) => leftOut));
 }
 
-/** Refuses a copy with a table or a file that no owner reads. Nobody could tell whether it is good. */
-export function requireOwners(all: readonly WorkspaceRecords[], copy: WorkspaceCopy): void {
-  const tables = new Set(all.flatMap((records) => records.tables));
-  const unknown = copy.tx
-    .all<{ readonly name: string }>(
-      `SELECT name FROM sqlite_master WHERE type = 'table'
-       AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__drizzle%'`
-    )
-    .find(({ name }) => !tables.has(name));
-  if (unknown) throw new UnreadableWorkspaceRecordsError(`table ${unknown.name}`, 'no owner');
-  for (const file of copy.files) {
-    if (ownersOf(all, file).length !== 1)
-      throw new UnreadableWorkspaceRecordsError(`file ${file}`, 'not exactly one owner');
-  }
-}
-
-/** Reads every record of a copy with the code of its owner. */
-export async function verifyWorkspaceCopy(
+/** The tables and files of a copy that no owner reads. Nobody could tell whether they are good. */
+export function withoutOwner(
   all: readonly WorkspaceRecords[],
   copy: WorkspaceCopy
-): Promise<void> {
-  requireOwners(all, copy);
+): UnreadableWorkspaceRecordsError[] {
+  const tables = new Set(all.flatMap((records) => records.tables));
+  return [
+    ...copy.tx
+      .all<{ readonly name: string }>(
+        `SELECT name FROM sqlite_master WHERE type = 'table'
+         AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__drizzle%'`
+      )
+      .filter(({ name }) => !tables.has(name))
+      .map(({ name }) => new UnreadableWorkspaceRecordsError(`table ${name}`, 'no owner')),
+    ...[...copy.files]
+      .filter((file) => ownersOf(all, file).length !== 1)
+      .map((file) => new UnreadableWorkspaceRecordsError(`file ${file}`, 'not exactly one owner')),
+  ];
+}
+
+/** Reads every record of a copy with the code of its owner, and names all that cannot be read. */
+export async function findUnreadableRecords(
+  all: readonly WorkspaceRecords[],
+  copy: WorkspaceCopy
+): Promise<UnreadableWorkspaceRecordsError[]> {
+  const unreadable = withoutOwner(all, copy);
   for (const { name, verify } of all) {
     try {
       await verify(copy);
     } catch (cause) {
-      throw new UnreadableWorkspaceRecordsError(name, cause);
+      unreadable.push(new UnreadableWorkspaceRecordsError(name, cause));
     }
   }
+  return unreadable;
+}
+
+/** Refuses a copy with records that cannot be read. */
+export async function verifyWorkspaceCopy(
+  all: readonly WorkspaceRecords[],
+  copy: WorkspaceCopy
+): Promise<void> {
+  const [first] = await findUnreadableRecords(all, copy);
+  if (first) throw first;
 }
 
 /** Lets every owner change its records in a private restore, each in a write of its own. */

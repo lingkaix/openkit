@@ -10,14 +10,16 @@ import {
 
 /**
  * Keeps the people that the Workspace has now. A backup never brings back a person who was removed
- * or an invitation that was used or taken back since. (A-POL-26, A-POL-35)
+ * or an invitation that was used or taken back since. When nobody can read who belongs to the
+ * Workspace now, only its owner stays. (A-POL-26, A-POL-35)
  */
-function keepCurrentPeople({ copy, replaced, now }: WorkspaceRestore): void {
+function keepCurrentPeople({ copy, replaced, ownerUserId, now }: WorkspaceRestore): void {
   const { workspaceId, tx } = copy;
-  const invitations = replaced.all<WorkspaceInvitationRowData>(
-    'SELECT * FROM workspace_invitations WHERE workspace_id = ?',
-    workspaceId
-  );
+  const invitations =
+    replaced?.all<WorkspaceInvitationRowData>(
+      'SELECT * FROM workspace_invitations WHERE workspace_id = ?',
+      workspaceId
+    ) ?? [];
   const current = JSON.stringify(invitations.map((row) => row.invitation_id));
   tx.run(
     `UPDATE workspace_invitations
@@ -29,7 +31,7 @@ function keepCurrentPeople({ copy, replaced, now }: WorkspaceRestore): void {
   );
   for (const row of invitations) upsert(tx, 'workspace_invitations', ['invitation_id'], row);
 
-  const members = replaced.all<WorkspaceMemberRowData>(
+  const members = replaced?.all<WorkspaceMemberRowData>(
     'SELECT * FROM workspace_members WHERE workspace_id = ?',
     workspaceId
   );
@@ -39,9 +41,19 @@ function keepCurrentPeople({ copy, replaced, now }: WorkspaceRestore): void {
      WHERE status = 'active' AND user_id NOT IN (SELECT value FROM json_each(?))`,
     now,
     now,
-    JSON.stringify(members.map((row) => row.user_id))
+    JSON.stringify(members?.map((row) => row.user_id) ?? [ownerUserId])
   );
-  for (const row of members) upsert(tx, 'workspace_members', ['workspace_id', 'user_id'], row);
+  for (const row of members ?? [])
+    upsert(tx, 'workspace_members', ['workspace_id', 'user_id'], row);
+  if (!members)
+    tx.run(
+      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision,
+         created_at, updated_at) VALUES (?, ?, 'active', ?, 1, ?, ?)
+       ON CONFLICT(workspace_id, user_id) DO UPDATE SET status = 'active', removed_at = NULL,
+         revision = revision + 1, updated_at = excluded.updated_at
+       WHERE status <> 'active'`,
+      ...[workspaceId, ownerUserId, now, now, now]
+    );
 }
 
 /** Writes a current row over the row of the backup. A revision never goes back. */

@@ -277,14 +277,14 @@
       "from": "Restoring",
       "to": "Archived",
       "trigger": "Overwrite-restore staging, verification, or sanitization failed or restore_deadline_at expired before W1 commit.",
-      "guard": "Workspace == Restoring and prior Archived predecessor gen_<n> remains intact on disk (active_db_generation == n).",
+      "guard": "Workspace == Restoring and prior Archived predecessor gen_<n> remains on disk as W7 found it (active_db_generation == n): readable, or proved damaged with a sealed copy of the damage.",
       "writer": "Core Instance Manager",
       "protocol": "L0",
       "effects": "Deployment DB commits Workspace = Archived retaining active_db_generation = n; discards unpublished gen_<n+1> staging files and releases staging Blob GC pin.",
       "premises": ["PM1", "PM2", "PM3", "PM9"],
       "exit": {
         "deadline": "restore_deadline_at (monotonic elapsed timer)",
-        "disposition": "W2 -> Archived preserving original Archived generation intact."
+        "disposition": "W2 -> Archived preserving original Archived generation unchanged."
       }
     },
     {
@@ -357,7 +357,7 @@
       "from": "Archived",
       "to": "Restoring",
       "trigger": "Authorized admin invokes overwrite-restore onto an Archived Workspace.",
-      "guard": "Workspace == Archived (R1) and read-only preflight of bundle plus predecessor gen_<n> succeeded.",
+      "guard": "Workspace == Archived (R1) and read-only preflight of bundle succeeded, and predecessor gen_<n> is readable, or proved damaged with an authorized person accepting that damage and a sealed copy keeping it as found.",
       "writer": "Core Instance Manager",
       "protocol": "L0",
       "effects": "Deployment DB commits Restoring(restore_deadline_at) staging into fresh gen_<n+1> under Blob GC pin while leaving predecessor gen_<n> untouched.",

@@ -600,9 +600,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceId: created.id,
         expectedRegistryRevision: archivedRev,
         requestId: randomUUID(),
-        sourceBackupId: w7BackupId,
+        backupId: w7BackupId,
+        acknowledgeLostSafety: true,
         sourceManifestDigest: w7Backup.capture!.manifestDigest,
         preservationBackupId: allocateEntityId('wsbak'),
+        preservationManifestDigest: w7Backup.capture!.manifestDigest,
       },
     });
     expect(w7.value.lifecycleState).toBe('restoring');
@@ -1532,9 +1534,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           workspaceId: delMarkedWs.id,
           expectedRegistryRevision: delMarkedRev,
           requestId: randomUUID(),
-          sourceBackupId: delMarkedBackupId,
+          backupId: delMarkedBackupId,
+          acknowledgeLostSafety: true,
           sourceManifestDigest: delMarkedBackup.capture!.manifestDigest,
           preservationBackupId: allocateEntityId('wsbak'),
+          preservationManifestDigest: delMarkedBackup.capture!.manifestDigest,
         },
       })
     ).rejects.toThrow(LifecycleGateError);

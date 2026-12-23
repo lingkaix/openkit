@@ -84,9 +84,12 @@ export type WorkspaceEdgeEvidence = {
       readonly unfinishedHosting: number;
       readonly databaseClosed: boolean;
     }
-  /** The selected file was opened read-only and is sound. */
+  /**
+   * The selected file was opened read-only and is sound. Or it is proved to be damaged, a person
+   * accepted that, and a sealed copy keeps the Workspace as it was found.
+   */
   | {
-      readonly kind: 'readable';
+      readonly kind: 'readable' | 'kept-as-found';
       readonly legalHoldsCheckedZero?: boolean | undefined;
       readonly sourceVerified?: boolean | undefined;
     }
@@ -365,14 +368,22 @@ const stagedFileMatchesReservationAndGeneration: EdgeGuard<'Workspace'> = ({
   return null;
 };
 
+/** Whether a restore can replace the selected database, or put it back. */
+const isReplaceable = (
+  evidence: Parameters<EdgeGuard<'Workspace'>>[0]['evidence'],
+  generation: number | null
+) =>
+  (evidence?.kind === 'readable' || evidence?.kind === 'kept-as-found') &&
+  evidence.generation === generation;
+
 const rollbackToPredecessor: EdgeGuard<'Workspace'> = ({ current, patch, evidence }) =>
   !isPositiveSafeInt(current.active_db_generation)
     ? 'an existing Archived predecessor generation'
     : patch.activeDbGeneration !== undefined
       ? 'preservation of the predecessor generation without selecting a new one'
-      : evidence?.kind === 'readable' && evidence.generation === current.active_db_generation
+      : isReplaceable(evidence, current.active_db_generation)
         ? null
-        : 'the predecessor database to be readable';
+        : 'the predecessor database to be readable, or kept as it was found';
 
 const abortWithoutPredecessor: EdgeGuard<'Workspace'> = ({ tx, current }) => {
   if (current.active_db_generation !== null) {
@@ -428,8 +439,8 @@ const canStartOverwriteRestore: EdgeGuard<'Workspace'> = ({ current, evidence })
     ? 'a selected database generation'
     : current.delete_after !== 0
       ? 'delete_after=0 before starting an overwrite-restore'
-      : evidence?.kind !== 'readable' || evidence.generation !== current.active_db_generation
-        ? 'the selected predecessor database to be readable'
+      : !isReplaceable(evidence, current.active_db_generation) || !('sourceVerified' in evidence!)
+        ? 'the selected predecessor database to be readable, or kept as it was found'
         : evidence.legalHoldsCheckedZero !== true
           ? 'verified absence of active legal holds before overwrite-restore'
           : evidence.sourceVerified === true

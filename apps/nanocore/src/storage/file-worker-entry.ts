@@ -151,6 +151,7 @@ import {
   estimateWorkspaceBackupSync,
   verifyWorkspaceBackup,
 } from './workspace-backup-files.js';
+import { findWorkspaceDamage, keepWorkspaceAsFound } from './workspace-damage.js';
 import {
   inspectWorkspaceDeletionPreparationsSync,
   reapDeletedWorkspaceRootSync,
@@ -2456,6 +2457,14 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'capture-workspace-backup': {
       return captureWorkspaceBackupAsync(request);
+    }
+
+    case 'find-workspace-damage': {
+      return findWorkspaceDamage(request);
+    }
+
+    case 'keep-workspace-as-found': {
+      return keepWorkspaceAsFound(request);
     }
 
     case 'verify-workspace-backup': {

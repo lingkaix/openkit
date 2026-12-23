@@ -184555,6 +184555,11 @@
           },
           "acknowledgeLostSafety": {
             "type": "boolean"
+          },
+          "acceptDamagedState": {
+            "description": "Accepts that the current Workspace is damaged and is kept only as it was found, which nobody can restore. Takes damageDigest from the details of a workspace_damaged refusal.",
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
           }
         },
         "required": [
@@ -191302,5 +191307,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:4067cd02121c88b22dcd149b5333ded4b6a84e40d1a9db0b8db0f2b52e923891"
+  "x-openkit-source-digest": "sha256:3f5779190b8e67bf221599787c326917d33faa43a767575326f575faf09e5f55"
 }

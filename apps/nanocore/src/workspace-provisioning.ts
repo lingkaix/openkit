@@ -486,7 +486,6 @@ export async function recoverRestoringWorkspaces(
             workspaceId: row.workspaceId,
             w7Revision,
             victim: 'candidate',
-            expectedGeneration: candidateGeneration,
           });
           invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
         } catch (error) {
@@ -574,7 +573,6 @@ export async function recoverRestoringWorkspaces(
             workspaceId: slot.workspaceId,
             w7Revision: slot.w7Revision,
             victim: 'predecessor',
-            expectedGeneration: lookup.w1.fromGeneration,
           });
         }
       } else if (lookup.w2) {
@@ -587,7 +585,6 @@ export async function recoverRestoringWorkspaces(
             workspaceId: slot.workspaceId,
             w7Revision: slot.w7Revision,
             victim: 'candidate',
-            expectedGeneration: lookup.w2.fromGeneration + 1,
           });
         }
       } else {

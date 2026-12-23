@@ -164,6 +164,17 @@ const WorkspaceDeletionBlockedErrorSchema = ApiErrorSchema.extend({
   details: z.object({ holdRecordIds: z.array(z.string().min(1)) }).strict(),
 }).strict();
 
+/** Failure returned when a restore would replace a damaged Workspace and nobody accepted that. */
+const WorkspaceDamagedErrorSchema = ApiErrorSchema.extend({
+  code: z.literal('workspace_damaged'),
+  details: z
+    .object({
+      damageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+      failedChecks: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+}).strict();
+
 /** Failure returned when another request already owns Workspace deletion. */
 const WorkspaceDeletionInProgressErrorSchema = ApiErrorSchema.extend({
   code: z.literal('workspace_deletion_in_progress'),
@@ -176,6 +187,7 @@ export const WorkspaceSharingErrorSchema = z.union([
   WorkspaceInvitationNotPendingErrorSchema,
   WorkspaceRevisionConflictErrorSchema,
   WorkspaceDeletionBlockedErrorSchema,
+  WorkspaceDamagedErrorSchema,
   WorkspaceDeletionInProgressErrorSchema,
 ]);
 

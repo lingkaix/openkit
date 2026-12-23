@@ -1696,6 +1696,7 @@ export function createWorkspaceOperations(
           backupId: value.backupId,
           requestId: value.requestId,
           acknowledgeLostSafety: value.acknowledgeLostSafety,
+          acceptDamagedState: value.acceptDamagedState,
           fileAdmission,
           reloadRecoveredWorkspace: (workspaceId, configFiles) => {
             runtimeConfig.reloadRecoveredWorkspaceFromFiles(

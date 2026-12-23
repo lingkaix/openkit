@@ -6,7 +6,7 @@ import { afterEach, expect, it } from 'vitest';
 import type { StorageReadTx } from './storage/control-store.js';
 import { ensureWorkspaceLayoutRoot } from './storage/fs-layout.js';
 import { applyNativeScopeMigrations } from './storage/migrate.js';
-import { ownersOf, requireOwners, WorkspaceCopy } from './storage/workspace-copy.js';
+import { ownersOf, WorkspaceCopy, withoutOwner } from './storage/workspace-copy.js';
 import { WORKSPACE_RECORDS } from './workspace-record-families.js';
 
 const cleanup: Array<() => void> = [];
@@ -29,7 +29,7 @@ const copy = (tx: StorageReadTx, files: readonly string[]) =>
 
 it('gives every table of a Workspace one owner that reads it from a copy', () => {
   const { sqlite, copyWith } = newWorkspaceDatabase();
-  expect(() => requireOwners(WORKSPACE_RECORDS, copyWith())).not.toThrow();
+  expect(withoutOwner(WORKSPACE_RECORDS, copyWith())).toEqual([]);
   const tables = WORKSPACE_RECORDS.flatMap((records) => records.tables);
   expect(new Set(tables).size).toBe(tables.length);
   const known = sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all();
@@ -63,7 +63,7 @@ it('gives every directory of a Workspace one owner, or leaves it out of every co
 it('refuses a copy with records that no owner reads', () => {
   const { sqlite, copyWith } = newWorkspaceDatabase();
   for (const file of ['new-feature/state.json', 'evidence/new.json', 'evidence/backend/new/1'])
-    expect(() => requireOwners(WORKSPACE_RECORDS, copyWith(file))).toThrow(file);
+    expect(String(withoutOwner(WORKSPACE_RECORDS, copyWith(file)))).toContain(file);
   sqlite.exec('CREATE TABLE new_feature (id TEXT PRIMARY KEY)');
-  expect(() => requireOwners(WORKSPACE_RECORDS, copyWith())).toThrow('new_feature');
+  expect(String(withoutOwner(WORKSPACE_RECORDS, copyWith()))).toContain('new_feature');
 });

@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { open, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -42,11 +43,12 @@ async function call(
   core: Core,
   operation: string,
   input: Readonly<Record<string, unknown>>,
-  caller?: Caller
+  caller?: Caller,
+  requestId?: string
 ): Promise<Reply> {
   const deadline = Date.now() + 30_000;
   for (;;) {
-    const reply = await core.call(operation, input, caller);
+    const reply = await core.call(operation, input, caller, requestId);
     if (!BUSY.includes(reply.body?.code) || Date.now() > deadline) return reply;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -314,12 +316,18 @@ describe('a Workspace backup', () => {
       backupId: captured.backupId.replace(/1$/, '3'),
       purpose: 'backup',
     };
+    // The same request again, as a client sends it when it got no answer.
+    const requestId = randomUUID();
     let core = await resume(false);
     // An interrupted backup leaves different files behind at different moments.
     for (let delay = 400; delay <= 3200; delay += 400) {
-      const reply = call(core, 'workspace.backup-capture', input, administrator.session).catch(
-        () => undefined
-      );
+      const reply = call(
+        core,
+        'workspace.backup-capture',
+        input,
+        administrator.session,
+        requestId
+      ).catch(() => undefined);
       await new Promise((resolve) => setTimeout(resolve, delay));
       await core.kill();
       await reply;
@@ -327,7 +335,7 @@ describe('a Workspace backup', () => {
     }
     expect(await readContent(core)).toEqual(original);
     const { disposition } = ok(
-      await call(core, 'workspace.backup-capture', input, administrator.session)
+      await call(core, 'workspace.backup-capture', input, administrator.session, requestId)
     );
     expect(disposition).toBe('sealed');
   });

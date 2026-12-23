@@ -95,6 +95,7 @@ export interface MeasuredTree {
     readonly bytes: number;
     readonly sha256: string;
   }[];
+  readonly directories: readonly { readonly path: string; readonly mode: number }[];
   readonly totalBytes: number;
 }
 
@@ -103,47 +104,19 @@ export const fileState = ({ ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
   `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
 
 /** Measures every file and directory of a tree that nobody writes to. */
-function _measureTree(
-  root: string,
-  /** The digest of a file that is still as it was measured before. */
-  unchanged: (path: string, state: string) => string | undefined = () => undefined
-): MeasuredTree {
-  const device = lstatSync(root).dev;
-  const files: MeasuredTree['files'][number][] = [];
-  const directories: { readonly path: string; readonly mode: number }[] = [];
-  const walk = (parent: string) => {
-    for (const name of readdirSync(join(root, parent)).sort(compareCodeUnits)) {
-      const path = parent ? `${parent}/${name}` : name;
-      const absolute = join(root, path);
-      const stat = lstatSync(absolute, { bigint: true });
-      const mode = Number(stat.mode & 0o777n);
-      if (Number(stat.dev) !== device)
-        throw new WorkerTaskError('recovery_required', `Another filesystem is mounted at ${path}.`);
-      if (stat.isDirectory()) {
-        directories.push({ path, mode });
-        walk(path);
-      } else if (stat.isFile()) {
-        const sha256 =
-          unchanged(path, fileState(stat)) ?? measureCanonicalFile(absolute).contentDigest;
-        files.push({ path, mode, bytes: Number(stat.size), sha256 });
-      } else {
-        throw new WorkerTaskError('recovery_required', `${path} is no file and no directory.`);
-      }
-    }
-  };
-  walk('');
-  return {
-    digest: `sha256:${sha256CanonicalJson({ files, directories })}`,
-    files,
-    totalBytes: files.reduce((total, file) => total + file.bytes, 0),
-  };
-}
-
-/** Measures every file and directory of a tree that nobody writes to. */
 export function measureTree(
   root: string,
-  /** The digest of a file that is still as it was measured before. */
-  unchanged: (path: string, state: string) => string | undefined = () => undefined
+  {
+    unchanged = () => undefined,
+    other = (path) => {
+      throw new WorkerTaskError('recovery_required', `${path} is no file and no directory.`);
+    },
+  }: {
+    /** The digest of a file that is still as it was measured before. */
+    readonly unchanged?: (path: string, state: string) => string | undefined;
+    /** Takes a link or a special file. Without it, the tree must have none. */
+    readonly other?: (path: string) => void;
+  } = {}
 ): MeasuredTree {
   const device = lstatSync(root).dev;
   const files: MeasuredTree['files'][number][] = [];
@@ -164,7 +137,7 @@ export function measureTree(
           unchanged(path, fileState(stat)) ?? measureCanonicalFile(absolute).contentDigest;
         files.push({ path, mode, bytes: Number(stat.size), sha256 });
       } else {
-        throw new WorkerTaskError('recovery_required', `${path} is no file and no directory.`);
+        other(path);
       }
     }
   };
@@ -172,6 +145,7 @@ export function measureTree(
   return {
     digest: `sha256:${sha256CanonicalJson({ files, directories })}`,
     files,
+    directories,
     totalBytes: files.reduce((total, file) => total + file.bytes, 0),
   };
 }

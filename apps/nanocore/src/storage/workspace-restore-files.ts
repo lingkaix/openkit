@@ -1,5 +1,5 @@
 import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import {
   assertCanonicalDirectory,
@@ -8,6 +8,7 @@ import {
   verifyPrivateFileCopy,
 } from '@openkit/storage';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
+import type { StorageReadTx } from './core-write-operation-table.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
   FileWorkerReverseWorkspaceRestoreResult,
@@ -30,7 +31,6 @@ import {
 import {
   finishRestoredWorkspaceGeneration,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
-  verifyPortableSqliteIntegrity,
   withReadOnlyTxInWorker,
 } from './migrate.js';
 import {
@@ -38,7 +38,6 @@ import {
   fileState,
   measureTree,
   removeVerifiedVictimTreeSync,
-  SQLITE_DIRTY_SIDECAR_SUFFIXES,
   syncInstalledFile,
   syncTreeBottomUpSync,
 } from './stored-trees.js';
@@ -61,6 +60,9 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   readonly w7Revision: number;
   readonly previousGeneration: number;
   readonly nextGeneration: number;
+  readonly ownerUserId: string;
+  /** Whether Core can read who belongs to the Workspace that the restore replaces. */
+  readonly peopleReadable: boolean;
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
   readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
   readonly maxAllowedBytes?: number | undefined;
@@ -151,24 +153,26 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   ensureWorkspaceLayoutRoot(stageDir);
 
   const interruptedTurnIds: string[] = [];
-  const replacedDatabase = workspaceGenerationPath(
-    workspaceLiveDir(input.dataRoot, input.workspaceId),
-    input.workspaceId,
-    input.previousGeneration
-  );
-  withReadOnlyTxInWorker(replacedDatabase, (replaced) =>
+  const restore = (replaced: StorageReadTx | null) =>
     finishRestoredWorkspaceGeneration(databasePath, (write) =>
       restoreWorkspaceRecords(WORKSPACE_RECORDS, write, {
         workspaceId: input.workspaceId,
         root: stageDir,
         files: new Set(copied.keys()),
         replaced,
+        ownerUserId: input.ownerUserId,
         now: new Date().toISOString(),
         restoredBy: input.restoredBy,
         interruptedTurnIds,
       })
-    )
-  );
+    );
+  if (input.peopleReadable) {
+    const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
+    withReadOnlyTxInWorker(
+      workspaceGenerationPath(liveDir, input.workspaceId, input.previousGeneration),
+      restore
+    );
+  } else restore(null);
 
   // The deepest directories come first, because a directory of the person can be read-only.
   for (const { path, mode } of [...directories].sort((a, b) => b.path.length - a.path.length))
@@ -176,9 +180,11 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   syncTreeBottomUpSync(stageDir);
   syncCanonicalDirectory(slotDir);
 
-  const staged = measureTree(stageDir, (path, state) => {
-    const file = copied.get(path);
-    return file?.state === state ? file.sha256 : undefined;
+  const staged = measureTree(stageDir, {
+    unchanged: (path, state) => {
+      const file = copied.get(path);
+      return file?.state === state ? file.sha256 : undefined;
+    },
   });
   return {
     stageDir,
@@ -241,13 +247,14 @@ export async function verifyPlacedWorkspaceRestore(input: {
 
   const live = lstatSync(liveDir, { bigint: true });
   const database = lstatSync(databasePath, { bigint: true });
+  // A damaged Workspace can have lost its database.
   const replaced = lstatSync(
     workspaceGenerationPath(
       workspaceRestorePredecessorDir(dataRoot, workspaceId, w7Revision),
       workspaceId,
       input.predecessorGeneration
     ),
-    { bigint: true }
+    { bigint: true, throwIfNoEntry: false }
   );
   return {
     placedInventoryDigest: placed.digest,
@@ -262,39 +269,20 @@ export async function verifyPlacedWorkspaceRestore(input: {
       dbDev: database.dev.toString(),
       dbIno: database.ino.toString(),
       dbSize: Number(database.size),
-      predecessorDbDev: replaced.dev.toString(),
-      predecessorDbIno: replaced.ino.toString(),
+      predecessorDbDev: replaced?.dev.toString() ?? null,
+      predecessorDbIno: replaced?.ino.toString() ?? null,
     },
   };
 }
 
-export function inspectWorkspaceRootGenerationSync(
-  dirPath: string,
-  workspaceId: string,
-  expectedGeneration: number,
-  expectedDev: number
-): 'absent' | 'intact' | 'other-or-invalid' {
-  const stat = lstatSync(dirPath, { throwIfNoEntry: false });
-  if (!stat) return 'absent';
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== expectedDev) {
-    throw new WorkerTaskError('recovery_required', `Workspace restore path is unsafe: ${dirPath}`);
-  }
-  assertCanonicalDirectory(dirPath);
-  const dbPath = workspaceGenerationPath(dirPath, workspaceId, expectedGeneration);
-  const dbStat = lstatSync(dbPath, { throwIfNoEntry: false });
-  if (!dbStat) return 'other-or-invalid';
-  if (!dbStat.isFile() || dbStat.isSymbolicLink() || dbStat.dev !== expectedDev) {
-    throw new WorkerTaskError(
-      'recovery_required',
-      `Workspace generation file is unsafe: ${dbPath}`
-    );
-  }
-  try {
-    verifyPortableSqliteIntegrity(dbPath, 'workspace');
-    return 'intact';
-  } catch {
-    return 'other-or-invalid';
-  }
+/** Whether something is at a place where the restore puts whole trees. It must be a directory. */
+function hasTree(path: string, device: number): boolean {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== device)
+    throw new WorkerTaskError('recovery_required', `Workspace restore path is unsafe: ${path}`);
+  assertCanonicalDirectory(path);
+  return true;
 }
 
 export function swapWorkspaceRestoreRootsSync(input: {
@@ -317,33 +305,14 @@ export function swapWorkspaceRestoreRootsSync(input: {
     input.workspaceId,
     input.w7Revision
   );
-  const wsDev = lstatSync(workspacesDir).dev;
-  const slotStat = lstatSync(slotDir, { throwIfNoEntry: false });
-  if (!slotStat || !slotStat.isDirectory() || slotStat.isSymbolicLink() || slotStat.dev !== wsDev) {
-    throw new WorkerTaskError(
-      'recovery_required',
-      'Workspace restore slot is missing or crosses a filesystem boundary.'
-    );
-  }
-  if (lstatSync(predecessorDir, { throwIfNoEntry: false })) {
+  const device = lstatSync(workspacesDir).dev;
+  if (!hasTree(slotDir, device) || !hasTree(stageDir, device) || !hasTree(liveDir, device))
+    throw new WorkerTaskError('recovery_required', 'A tree of the Workspace restore is missing.');
+  if (hasTree(predecessorDir, device))
     throw new WorkerTaskError(
       'recovery_required',
       'Workspace restore predecessor location is already occupied.'
     );
-  }
-  if (
-    inspectWorkspaceRootGenerationSync(
-      liveDir,
-      input.workspaceId,
-      input.previousGeneration,
-      wsDev
-    ) !== 'intact'
-  ) {
-    throw new WorkerTaskError(
-      'recovery_required',
-      'Live predecessor Workspace root failed integrity check before swap.'
-    );
-  }
   // Two whole-root atomic renames on the same filesystem, syncing both parents after EACH rename.
   renameSync(liveDir, predecessorDir);
   syncCanonicalDirectory(workspacesDir);
@@ -376,104 +345,44 @@ export function inspectAndReverseWorkspaceRestoreSync(input: {
     input.workspaceId,
     input.w7Revision
   );
-  const wsDev = lstatSync(workspacesDir).dev;
-  const slotStat = lstatSync(slotDir, { throwIfNoEntry: false });
-  if (slotStat) {
-    if (!slotStat.isDirectory() || slotStat.isSymbolicLink() || slotStat.dev !== wsDev) {
-      throw new WorkerTaskError('recovery_required', 'Workspace restore slot is unsafe.');
-    }
-    assertCanonicalDirectory(slotDir);
-  }
+  const device = lstatSync(workspacesDir).dev;
+  const hasSlot = hasTree(slotDir, device);
+  const hasLive = hasTree(liveDir, device);
+  const hasCandidateStage = hasTree(stageDir, device);
+  const candidateDatabase = workspaceGenerationPath(
+    liveDir,
+    input.workspaceId,
+    input.candidateGeneration
+  );
+  const candidateIsLive =
+    hasLive && lstatSync(candidateDatabase, { throwIfNoEntry: false }) !== undefined;
+  const move = (from: string, to: string) => {
+    renameSync(from, to);
+    syncCanonicalDirectory(workspacesDir);
+    syncCanonicalDirectory(slotDir);
+  };
 
-  const livePred = inspectWorkspaceRootGenerationSync(
-    liveDir,
-    input.workspaceId,
-    input.predecessorGeneration,
-    wsDev
-  );
-  const liveCand = inspectWorkspaceRootGenerationSync(
-    liveDir,
-    input.workspaceId,
-    input.candidateGeneration,
-    wsDev
-  );
-  const predAtP = inspectWorkspaceRootGenerationSync(
-    predecessorDir,
-    input.workspaceId,
-    input.predecessorGeneration,
-    wsDev
-  );
-  const stageStat = lstatSync(stageDir, { throwIfNoEntry: false });
-  if (
-    stageStat &&
-    (!stageStat.isDirectory() || stageStat.isSymbolicLink() || stageStat.dev !== wsDev)
-  ) {
+  // Only the swap fills the place of the predecessor, so without one nothing was moved. The place
+  // tells which tree it is, also when its database is damaged.
+  if (!hasTree(predecessorDir, device)) {
+    if (!hasLive || candidateIsLive)
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Contradictory Workspace restore layout for ${input.workspaceId} at W7 revision ${input.w7Revision}.`
+      );
+    syncCanonicalDirectory(workspacesDir);
+    if (hasSlot) syncCanonicalDirectory(slotDir);
+    return { outcome: 'predecessor-at-live', hasCandidateStage };
+  }
+  if (candidateIsLive && !hasCandidateStage) move(liveDir, stageDir);
+  else if (hasLive || !hasCandidateStage)
+    // Nobody can tell what belongs where. Everything stays for an inspection.
     throw new WorkerTaskError(
       'recovery_required',
-      'Workspace restore candidate directory is unsafe.'
+      `Contradictory Workspace restore layout for ${input.workspaceId} at W7 revision ${input.w7Revision}.`
     );
-  }
-  const hasS = stageStat !== undefined;
-
-  // Layout 1: L holds intact predecessor, P is absent (S absent or privately staged).
-  if (livePred === 'intact' && predAtP === 'absent') {
-    syncCanonicalDirectory(workspacesDir);
-    if (slotStat) syncCanonicalDirectory(slotDir);
-    return { outcome: 'predecessor-at-live', hasCandidateStage: hasS };
-  }
-
-  // Layout 2: P holds intact predecessor, L is absent, S holds candidate.
-  if (predAtP === 'intact' && livePred === 'absent' && liveCand === 'absent' && hasS) {
-    renameSync(predecessorDir, liveDir);
-    syncCanonicalDirectory(workspacesDir);
-    syncCanonicalDirectory(slotDir);
-    if (
-      inspectWorkspaceRootGenerationSync(
-        liveDir,
-        input.workspaceId,
-        input.predecessorGeneration,
-        wsDev
-      ) !== 'intact'
-    ) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Predecessor failed verification after moving P back to L.'
-      );
-    }
-    return { outcome: 'predecessor-at-live', hasCandidateStage: true };
-  }
-
-  // Layout 3: P holds intact predecessor, L holds candidate, S is absent.
-  if (predAtP === 'intact' && liveCand === 'intact' && !hasS) {
-    renameSync(liveDir, stageDir);
-    syncCanonicalDirectory(workspacesDir);
-    syncCanonicalDirectory(slotDir);
-
-    renameSync(predecessorDir, liveDir);
-    syncCanonicalDirectory(workspacesDir);
-    syncCanonicalDirectory(slotDir);
-
-    if (
-      inspectWorkspaceRootGenerationSync(
-        liveDir,
-        input.workspaceId,
-        input.predecessorGeneration,
-        wsDev
-      ) !== 'intact'
-    ) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Predecessor failed verification after restoring Layout 3.'
-      );
-    }
-    return { outcome: 'predecessor-at-live', hasCandidateStage: true };
-  }
-
-  // Any other combination is contradictory, missing, or damaged — hold all bytes for inspection.
-  throw new WorkerTaskError(
-    'recovery_required',
-    `Contradictory Workspace restore layout for ${input.workspaceId} at W7 revision ${input.w7Revision}.`
-  );
+  move(predecessorDir, liveDir);
+  return { outcome: 'predecessor-at-live', hasCandidateStage: true };
 }
 
 export function retireWorkspaceRestoreSlotSync(input: {
@@ -481,7 +390,6 @@ export function retireWorkspaceRestoreSlotSync(input: {
   readonly workspaceId: string;
   readonly w7Revision: number;
   readonly victim: 'predecessor' | 'candidate';
-  readonly expectedGeneration: number;
 }): void {
   const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
   const wsDev = lstatSync(workspacesDir).dev;
@@ -493,41 +401,8 @@ export function retireWorkspaceRestoreSlotSync(input: {
       ? workspaceRestorePredecessorDir(input.dataRoot, input.workspaceId, input.w7Revision)
       : workspaceRestoreCandidateDir(input.dataRoot, input.workspaceId, input.w7Revision);
 
-  const slotStat = lstatSync(slotDir, { throwIfNoEntry: false });
-  if (!slotStat) return;
-  if (!slotStat.isDirectory() || slotStat.isSymbolicLink() || slotStat.dev !== wsDev) {
-    throw new WorkerTaskError('recovery_required', 'Workspace restore slot is unsafe to retire.');
-  }
-  assertCanonicalDirectory(slotDir);
-
-  const victimStat = lstatSync(victimDir, { throwIfNoEntry: false });
-  if (victimStat) {
-    if (!victimStat.isDirectory() || victimStat.isSymbolicLink() || victimStat.dev !== wsDev) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'Restore victim directory is unsafe to retire.'
-      );
-    }
-    // If the db directory still exists inside the victim (not yet partially removed), confirm it does not hold another generation.
-    const victimDbDir = join(victimDir, 'db');
-    const victimDbDirStat = lstatSync(victimDbDir, { throwIfNoEntry: false });
-    if (victimDbDirStat && victimDbDirStat.isDirectory() && !victimDbDirStat.isSymbolicLink()) {
-      const expectedBase = relative(
-        victimDbDir,
-        workspaceGenerationPath(victimDir, input.workspaceId, input.expectedGeneration)
-      );
-      for (const entry of readdirSync(victimDbDir, { withFileTypes: true })) {
-        const matchesExpected =
-          entry.name === expectedBase ||
-          SQLITE_DIRTY_SIDECAR_SUFFIXES.some((suffix) => entry.name === `${expectedBase}${suffix}`);
-        if (!matchesExpected) {
-          throw new WorkerTaskError(
-            'recovery_required',
-            `Restore victim db directory contains unexpected generation file: ${entry.name}`
-          );
-        }
-      }
-    }
+  if (!hasTree(slotDir, wsDev)) return;
+  if (hasTree(victimDir, wsDev)) {
     removeVerifiedVictimTreeSync(victimDir, wsDev);
     syncCanonicalDirectory(slotDir);
   }

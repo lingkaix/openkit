@@ -291,6 +291,17 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'find-workspace-damage';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly sourceGeneration: number;
+    }
+  | ({
+      readonly id: number;
+      readonly kind: 'keep-workspace-as-found';
+    } & FileWorkerKeepAsFoundInput)
+  | {
+      readonly id: number;
       readonly kind: 'verify-workspace-backup';
       readonly dataRoot: string;
       readonly workspaceId: string;
@@ -308,6 +319,8 @@ export type FileWorkerRequest =
       readonly w7Revision: number;
       readonly previousGeneration: number;
       readonly nextGeneration: number;
+      readonly ownerUserId: string;
+      readonly peopleReadable: boolean;
       readonly restoredBy: { readonly userId: string; readonly requestId: string };
       readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
       readonly maxAllowedBytes?: number | undefined;
@@ -337,7 +350,6 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
       readonly w7Revision: number;
       readonly victim: 'predecessor' | 'candidate';
-      readonly expectedGeneration: number;
     }
   | {
       readonly id: number;
@@ -501,6 +513,31 @@ export interface FileWorkerWorkspaceBackupVerifyResult {
   readonly totalBytes: number;
 }
 
+/** What the check of a closed Workspace found, when it proves that something is damaged. */
+export interface FileWorkerWorkspaceDamage {
+  /** Stands for the state and its failed checks. Another state has another digest. */
+  readonly damageDigest: string;
+  /** What cannot be read, in words for a person. */
+  readonly failedChecks: readonly string[];
+  /** Whether Core can still read who belongs to the Workspace. */
+  readonly peopleReadable: boolean;
+  /** The room that a copy of the state needs. */
+  readonly keptBytes: number;
+}
+
+/** A damaged state that a person accepted, and the identity of the copy that keeps it. */
+export interface FileWorkerKeepAsFoundInput
+  extends Pick<FileWorkerWorkspaceDamage, 'damageDigest' | 'failedChecks'> {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly backupId: string;
+  readonly sourceGeneration: number;
+  readonly capturedRevision: number;
+  readonly purpose: 'preservation';
+  readonly request: ServerWorkspaceBackupRequestBinding;
+  readonly createdAt: string;
+}
+
 /** Result of off-Main whole-root candidate staging inside `workspaces/.restore/<ws>/<w7Rev>/candidate`. */
 export interface FileWorkerStageWorkspaceRestoreResult {
   readonly stageDir: string;
@@ -541,8 +578,8 @@ export interface FileWorkerRestorePlacementProof {
   readonly dbDev: string;
   readonly dbIno: string;
   readonly dbSize: number;
-  readonly predecessorDbDev: string;
-  readonly predecessorDbIno: string;
+  readonly predecessorDbDev: string | null;
+  readonly predecessorDbIno: string | null;
 }
 
 /** Result of off-Main final post-swap inventory and reference-closure proof before W1. */

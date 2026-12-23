@@ -70,6 +70,13 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
       ...localBackup,
       requestId: RequestIdSchema,
       acknowledgeLostSafety: z.boolean(),
+      acceptDamagedState: z
+        .string()
+        .regex(/^sha256:[a-f0-9]{64}$/)
+        .optional()
+        .describe(
+          'Accepts that the current Workspace is damaged and is kept only as it was found, which nobody can restore. Takes damageDigest from the details of a workspace_damaged refusal.'
+        ),
     }),
     outputSchema: WorkspaceSnapshotReportSchema,
   },

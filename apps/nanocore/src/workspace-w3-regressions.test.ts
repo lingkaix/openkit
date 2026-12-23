@@ -722,9 +722,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           workspaceId: heldWorkspaceId,
           expectedRegistryRevision: heldRev,
           requestId: randomUUID(),
-          sourceBackupId: backupId,
+          backupId: backupId,
+          acknowledgeLostSafety: true,
           sourceManifestDigest: heldBackup.capture!.manifestDigest,
           preservationBackupId: allocateEntityId('wsbak'),
+          preservationManifestDigest: heldBackup.capture!.manifestDigest,
         },
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked' });
@@ -1425,7 +1427,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     } finally {
       coreUnreceiptedDb.sqlite.close();
     }
-    // Exact retry detects the unreceipted seal -> recovery_required; changed backupId -> idempotency_key_conflict.
+    // The same request finds the backup that it sealed; changed input is a conflict.
     await expect(
       captureWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
@@ -1434,7 +1436,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         purpose: 'backup',
         requestId: req1,
       })
-    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    ).resolves.toMatchObject({ disposition: 'sealed', capture: { backupId: bak1 } });
     await expect(
       captureWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
@@ -1846,9 +1848,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           workspaceId: ws.id,
           expectedRegistryRevision: pre.record.registryRevision,
           requestId: reqId,
-          sourceBackupId: bakId,
+          backupId: bakId,
+          acknowledgeLostSafety: true,
           sourceManifestDigest: cap.capture!.manifestDigest,
           preservationBackupId: presId,
+          preservationManifestDigest: cap.capture!.manifestDigest,
         },
       });
       const w7Rev = w7.value.registryRevision;
@@ -1860,6 +1864,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         previousGeneration: 1,
         nextGeneration: 2,
         restoredBy: { userId: adminId, requestId: reqId },
+        ownerUserId: adminId,
+        peopleReadable: true,
         expectedPurposes: ['backup', 'preservation'],
       });
       return { workspaceId: ws.id, w7Rev, wsRoot, bakId, cap };

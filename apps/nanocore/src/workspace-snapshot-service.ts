@@ -21,7 +21,9 @@ import {
   fileWorkerCaptureWorkspaceBackup,
   fileWorkerCloseBackupDownloadStream,
   fileWorkerEstimateWorkspaceBackup,
+  fileWorkerFindWorkspaceDamage,
   fileWorkerInspectAndReverseWorkspaceRestore,
+  fileWorkerKeepWorkspaceAsFound,
   fileWorkerPrepareBackupDownloadStream,
   fileWorkerReadBackupDownloadChunk,
   fileWorkerReadWorkspaceConfigFiles,
@@ -45,6 +47,7 @@ import type {
 } from './storage/workspace-backup-bundle.js';
 import { coreTarget } from './storage/workspace-target.js';
 import {
+  type CoreWorkspaceRegistryRecord,
   readCoreWorkspaceRegistryOffMain,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
@@ -584,6 +587,94 @@ export async function downloadWorkspaceBackupOffMain(
 }
 
 /**
+ * Keeps the Workspace that a restore is about to replace. The copy of a sound Workspace is a
+ * backup like any other. A damaged one has no such copy: Core keeps it only as it was found, and
+ * only after a person accepted exactly that damage.
+ */
+async function keepReplacedWorkspace(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly replaced: CoreWorkspaceRegistryRecord;
+    readonly backupId: string;
+    readonly request: ServerWorkspaceBackupRequestBinding;
+    readonly acceptDamagedState: string | undefined;
+    readonly legalHoldsReadable: boolean;
+    readonly fileAdmission: FileStorageAdmission | undefined;
+    readonly withinFreeze: WorkspaceFreeze;
+    readonly signal: AbortSignal;
+  }
+): Promise<{ readonly manifestDigest: string; readonly peopleReadable: boolean }> {
+  const { replaced, backupId, request, signal } = input;
+  const { workspaceId } = replaced;
+  let captureError: unknown;
+  try {
+    const { capture } = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: input.caller,
+      workspaceId,
+      backupId,
+      purpose: 'preservation',
+      requestBinding: request,
+      fileAdmission: input.fileAdmission,
+      withinFreeze: input.withinFreeze,
+      signal,
+    });
+    if (capture) return { manifestDigest: capture.manifestDigest, peopleReadable: true };
+  } catch (error) {
+    captureError = error;
+  }
+
+  const place = { dataRoot, workspaceId, sourceGeneration: replaced.activeDbGeneration! };
+  const damage = await fileWorkerFindWorkspaceDamage(place, signal);
+  if (!damage) throw captureError;
+  const { damageDigest, failedChecks, peopleReadable } = damage;
+  if (input.acceptDamagedState !== damageDigest) {
+    throw new OperationError(
+      'workspace_damaged',
+      [
+        'This Workspace is damaged.',
+        'Core can replace it with the backup, and keeps the damaged state only as it was found: nobody can restore, open or download it.',
+        ...(peopleReadable ? [] : ['Its members cannot be read, so only its owner keeps access.']),
+        ...(input.legalHoldsReadable ? [] : ['Core cannot tell whether a legal hold protects it.']),
+        'To go on, repeat the restore and accept this damage.',
+      ].join(' '),
+      409,
+      { details: { damageDigest, failedChecks }, cause: captureError }
+    );
+  }
+  const reservation = await input.fileAdmission
+    ?.forPath(workspaceBackupParentDir(dataRoot, workspaceId))
+    .reserveAsync(
+      {
+        stagingBytes: 0n,
+        extractionBytes: 0n,
+        derivativeBytes: 0n,
+        publicationBytes: BigInt(damage.keptBytes),
+      },
+      { signal }
+    );
+  try {
+    const kept = await fileWorkerKeepWorkspaceAsFound(
+      {
+        ...place,
+        backupId,
+        capturedRevision: replaced.registryRevision,
+        purpose: 'preservation',
+        request,
+        createdAt: new Date().toISOString(),
+        damageDigest,
+        failedChecks,
+      },
+      signal
+    );
+    reservation?.recordWritten(kept.bytes);
+    return { manifestDigest: kept.manifestDigest, peopleReadable };
+  } finally {
+    reservation?.release();
+  }
+}
+
+/**
  * Restores an Archived Workspace into generation `n + 1` from its verified local backup
  * (`workspace.backup-restore`) using whole-root three-layout placement under
  * `workspaces/.restore/<id>/<W7-revision>/`, one uninterrupted `WorkspaceFreeze`, a fresh
@@ -598,6 +689,8 @@ export async function restoreWorkspaceBackupOffMain(
     readonly backupId: string;
     readonly requestId: string;
     readonly acknowledgeLostSafety: boolean;
+    /** The digest of the damage that a person accepts, when the replaced Workspace is damaged. */
+    readonly acceptDamagedState?: string | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly reloadRecoveredWorkspace?:
       | ((workspaceId: string, configFiles: RawWorkspaceConfigFiles) => void | Promise<void>)
@@ -629,6 +722,12 @@ export async function restoreWorkspaceBackupOffMain(
         );
       }
       const restoreCaller = input.caller;
+      const command = {
+        workspaceId: input.workspaceId,
+        backupId: input.backupId,
+        acknowledgeLostSafety: true,
+        ...(input.acceptDamagedState ? { acceptDamagedState: input.acceptDamagedState } : {}),
+      } as const;
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
 
@@ -638,12 +737,7 @@ export async function restoreWorkspaceBackupOffMain(
           workspaceStorageOperations.ops.restoreReceiptRead,
           {
             caller: restoreCaller,
-            query: {
-              workspaceId: input.workspaceId,
-              backupId: input.backupId,
-              requestId,
-              acknowledgeLostSafety: true,
-            },
+            query: { ...command, requestId },
           }
         );
         if (existingReceipt.status === 'conflict') {
@@ -703,7 +797,7 @@ export async function restoreWorkspaceBackupOffMain(
               preflight: { dataRoot, workspaceId: input.workspaceId },
             }
           );
-          if (preflight.holdRecordIds.length > 0) {
+          if (preflight.holdRecordIds?.length) {
             throw new OperationError(
               'workspace_deletion_blocked',
               'Workspace restore is blocked by active legal holds.',
@@ -724,11 +818,6 @@ export async function restoreWorkspaceBackupOffMain(
           );
 
           const preservationBackupId = allocateEntityId('wsbak');
-          const restoreInputHash = sha256CanonicalJson({
-            workspaceId: input.workspaceId,
-            backupId: input.backupId,
-            acknowledgeLostSafety: true,
-          });
           const restoreOriginalKey = workspaceRestoreW7OriginalKey(
             input.workspaceId,
             restoreCaller.userId,
@@ -766,7 +855,6 @@ export async function restoreWorkspaceBackupOffMain(
 
           const finishCommittedW1 = async (
             committedW7Rev: number,
-            committedPrevGen: number,
             currentRevision: number,
             interruptedTurnIds: readonly string[]
           ): Promise<WorkspaceSnapshotReport> => {
@@ -776,7 +864,6 @@ export async function restoreWorkspaceBackupOffMain(
               workspaceId: input.workspaceId,
               w7Revision: committedW7Rev,
               victim: 'predecessor',
-              expectedGeneration: committedPrevGen,
             }).catch(() => undefined);
             invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
             // Load restored Workspace config & catalog strictly off-Main (review2-n1-b3b95754f A1).
@@ -840,18 +927,34 @@ export async function restoreWorkspaceBackupOffMain(
               workspaceId: input.workspaceId,
               w7Revision: targetW7Rev,
               victim: 'candidate',
-              expectedGeneration: targetNextGen,
             }).catch(() => undefined);
             invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
           };
 
           let committedW1: {
             readonly committedW7Rev: number;
-            readonly committedPrevGen: number;
             readonly currentRevision: number;
             readonly interruptedTurnIds: readonly string[];
           };
           try {
+            // The replaced Workspace is kept before anything about it changes.
+            const { manifestDigest: preservationManifestDigest, peopleReadable } =
+              await keepReplacedWorkspace(dataRoot, {
+                caller: CORE_CALLER,
+                replaced: preflight.record,
+                backupId: preservationBackupId,
+                request: {
+                  command: 'workspace.backup-restore',
+                  requestId,
+                  actorId: restoreCaller.userId,
+                  inputHash: sha256CanonicalJson(command),
+                },
+                acceptDamagedState: input.acceptDamagedState,
+                legalHoldsReadable: preflight.holdRecordIds !== null,
+                fileAdmission: input.fileAdmission,
+                withinFreeze: freeze,
+                signal: budgetedSignal(),
+              });
             assertBudgetRemaining();
             // Transition W7: Archived -> Restoring (retaining predecessor generation n).
             // Inside try/catch so a lost W7 reply triggers ordered Core inspection + live reversal.
@@ -862,13 +965,13 @@ export async function restoreWorkspaceBackupOffMain(
               {
                 caller: restoreCaller,
                 start: {
+                  ...command,
                   dataRoot,
-                  workspaceId: input.workspaceId,
                   expectedRegistryRevision: preflight.record.registryRevision,
                   requestId,
-                  sourceBackupId: input.backupId,
                   sourceManifestDigest: verified.manifestDigest,
                   preservationBackupId,
+                  preservationManifestDigest,
                 },
               }
             );
@@ -883,31 +986,6 @@ export async function restoreWorkspaceBackupOffMain(
             }
             w7Revision = restoringRecord.registryRevision;
             const nextGeneration = previousGeneration + 1;
-
-            // Step A: Capture a fresh verified preservation backup of predecessor n BEFORE moving L.
-            const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
-              caller: CORE_CALLER,
-              workspaceId: input.workspaceId,
-              backupId: preservationBackupId,
-              purpose: 'preservation',
-              requestBinding: {
-                command: 'workspace.backup-restore',
-                requestId,
-                actorId: restoreCaller.userId,
-                inputHash: restoreInputHash,
-              },
-              fileAdmission: input.fileAdmission,
-              withinFreeze: freeze,
-              signal: budgetedSignal(),
-            });
-            const preservationManifestDigest = preservation.capture?.manifestDigest;
-            if (!preservationManifestDigest) {
-              throw new OperationError(
-                'recovery_required',
-                'Preservation backup did not return a verified manifest digest.',
-                500
-              );
-            }
 
             // The restore needs room for the backup and for the changes that its owners make.
             assertBudgetRemaining();
@@ -935,6 +1013,8 @@ export async function restoreWorkspaceBackupOffMain(
                   previousGeneration,
                   nextGeneration,
                   restoredBy: { userId: restoreCaller.userId, requestId },
+                  ownerUserId: preflight.record.ownerUserId,
+                  peopleReadable,
                   expectedPurposes: ['backup', 'preservation'],
                   ...(reservation ? { maxAllowedBytes: verified.totalBytes + changesReserve } : {}),
                 },
@@ -983,9 +1063,8 @@ export async function restoreWorkspaceBackupOffMain(
               {
                 caller: restoreCaller,
                 activate: {
+                  ...command,
                   dataRoot,
-                  workspaceId: input.workspaceId,
-                  backupId: input.backupId,
                   sourceManifestDigest: verified.manifestDigest,
                   preservationBackupId,
                   preservationManifestDigest,
@@ -993,7 +1072,6 @@ export async function restoreWorkspaceBackupOffMain(
                   placedInventoryDigest: placedProof.placedInventoryDigest,
                   placementProof: placedProof.placementProof,
                   deadlineMonotonicNs: restoreDeadlineMonoNs.toString(),
-                  acknowledgeLostSafety: true,
                   generation: nextGeneration,
                   expectedRegistryRevision: w7Revision,
                   requestId,
@@ -1003,7 +1081,6 @@ export async function restoreWorkspaceBackupOffMain(
             );
             committedW1 = {
               committedW7Rev: w7Revision,
-              committedPrevGen: previousGeneration,
               currentRevision: activated.value.registryRevision,
               interruptedTurnIds: staged.interruptedTurnIds,
             };
@@ -1031,7 +1108,6 @@ export async function restoreWorkspaceBackupOffMain(
                 committedW1 = {
                   committedW7Rev:
                     w7Revision ?? inspection.w7?.toRevision ?? inspection.w1.toRevision - 1,
-                  committedPrevGen: previousGeneration ?? inspection.w1.fromGeneration,
                   currentRevision: inspection.record?.registryRevision ?? inspection.w1.toRevision,
                   interruptedTurnIds: inspection.w1.interruptedTurnIds,
                 };
@@ -1060,7 +1136,6 @@ export async function restoreWorkspaceBackupOffMain(
           // once W1 is committed, run finishCommittedW1 ONCE and preserve recovery_required + scope fence on failure.
           return await finishCommittedW1(
             committedW1.committedW7Rev,
-            committedW1.committedPrevGen,
             committedW1.currentRevision,
             committedW1.interruptedTurnIds
           );

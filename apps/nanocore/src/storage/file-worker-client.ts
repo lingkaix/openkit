@@ -30,6 +30,7 @@ import type {
   FileWorkerErrorCode,
   FileWorkerGatewaySupplyObservation,
   FileWorkerInstallPackageFilesResult,
+  FileWorkerKeepAsFoundInput,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerReapDeletedWorkspaceRootResult,
   FileWorkerReply,
@@ -41,6 +42,7 @@ import type {
   FileWorkerVerifyPlacedRestoreResult,
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
+  FileWorkerWorkspaceDamage,
   FileWorkerWorkspaceDeletionPreparationsResult,
   FileWorkerWorkspaceExportEstimateResult,
   FileWorkerWorkspaceExportPublishResult,
@@ -108,6 +110,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-export' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-backup' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'capture-workspace-backup' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'find-workspace-damage' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'keep-workspace-as-found' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-backup' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'stage-workspace-restore-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'swap-workspace-restore-roots' }>, 'id'>
@@ -149,6 +153,7 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'publish-workspace-export' ||
     request.kind === 'remove-workspace-export' ||
     request.kind === 'capture-workspace-backup' ||
+    request.kind === 'keep-workspace-as-found' ||
     request.kind === 'stage-workspace-restore-tree' ||
     request.kind === 'swap-workspace-restore-roots' ||
     request.kind === 'inspect-and-reverse-workspace-restore' ||
@@ -868,6 +873,26 @@ export function fileWorkerCaptureWorkspaceBackup(
   );
 }
 
+/** Checks a closed Workspace. It fails when the check cannot finish. */
+export function fileWorkerFindWorkspaceDamage(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly sourceGeneration: number;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceDamage | null> {
+  return sharedFileWorker.call({ kind: 'find-workspace-damage', ...input }, signal);
+}
+
+/** Keeps a damaged Workspace as it was found, in a copy that nobody restores. */
+export function fileWorkerKeepWorkspaceAsFound(
+  input: FileWorkerKeepAsFoundInput,
+  signal?: AbortSignal
+): Promise<{ readonly manifestDigest: string; readonly bytes: number }> {
+  return sharedFileWorker.call({ kind: 'keep-workspace-as-found', ...input }, signal);
+}
+
 export function fileWorkerVerifyWorkspaceBackup(
   input: {
     readonly dataRoot: string;
@@ -893,6 +918,8 @@ export function fileWorkerStageWorkspaceRestoreTree(
     readonly w7Revision: number;
     readonly previousGeneration: number;
     readonly nextGeneration: number;
+    readonly ownerUserId: string;
+    readonly peopleReadable: boolean;
     readonly restoredBy: { readonly userId: string; readonly requestId: string };
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
     readonly maxAllowedBytes?: number | undefined;
@@ -943,7 +970,6 @@ export function fileWorkerRetireWorkspaceRestoreSlot(
     readonly workspaceId: string;
     readonly w7Revision: number;
     readonly victim: 'predecessor' | 'candidate';
-    readonly expectedGeneration: number;
   },
   signal?: AbortSignal
 ): Promise<void> {

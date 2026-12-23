@@ -8,6 +8,7 @@ import {
   readCanonicalTextFile,
 } from '@openkit/storage';
 import { z } from 'zod';
+import { resolveDataRootPath } from './fs-layout.js';
 import { LIGHT_APP_DB_BASENAME, PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from './migrate.js';
 import { assertWorkspaceArchiveFilePath } from './workspace-archive.js';
 
@@ -125,6 +126,27 @@ export const ServerWorkspaceBackupOmissionSchema = z
 export type ServerWorkspaceBackupOmission = z.infer<typeof ServerWorkspaceBackupOmissionSchema>;
 
 /**
+ * A state of a Workspace that Core could not read, kept as it was found before a restore replaced
+ * it. The whole tree is in one archive. Nobody can restore it, no operation reads it, and it ends
+ * with the Workspace.
+ */
+const KeptAsFoundSchema = z
+  .object({
+    /** Stands for the damaged state and its failed checks. The person who restored accepted it. */
+    damageDigest: digestSchema,
+    failedChecks: z.array(textSchema).min(1),
+    archive: z.object({ bytes: integerSchema, sha256: digestSchema }).passthrough(),
+  })
+  .passthrough();
+export type KeptAsFound = z.infer<typeof KeptAsFoundSchema>;
+
+/** The failed check that says that nobody can read the database of a kept state. */
+export const DATABASE_CHECK = 'database';
+
+/** The archive of a kept state inside its bundle. */
+export const KEPT_AS_FOUND_FILE = 'found.tar';
+
+/**
  * Closed core + open extension (`DA-2`) manifest schema for server-owned Workspace backups.
  * Unknown additive fields are tolerated without forwarding into core logic; unknown
  * `schemaVersion` or `purpose` fail closed.
@@ -144,6 +166,7 @@ export const ServerWorkspaceBackupManifestSchema = z
     inventory: inventorySchema,
     directories: z.array(ServerWorkspaceBackupDirectoryEntrySchema).max(MAX_ENTRIES),
     omissions: z.array(ServerWorkspaceBackupOmissionSchema).max(MAX_ENTRIES),
+    asFound: KeptAsFoundSchema.optional(),
   })
   .passthrough();
 export type ServerWorkspaceBackupManifest = z.infer<typeof ServerWorkspaceBackupManifestSchema>;
@@ -174,6 +197,15 @@ export interface VerifiedServerWorkspaceBackup {
   readonly totalBytes: number;
 }
 
+/** Directory of one backup. */
+export function workspaceBackupDir(
+  dataRoot: string,
+  workspaceId: string,
+  backupId: string
+): string {
+  return resolveDataRootPath(dataRoot, 'server', 'backups', 'workspaces', workspaceId, backupId);
+}
+
 /** Recognizes top-level live Light App databases (`light-apps/<appId>/data.sqlite`), never immutable snapshots. */
 export function isLiveLightAppBackupDbPath(relPath: string): boolean {
   const parts = relPath.split('/');
@@ -197,6 +229,8 @@ export function verifyServerWorkspaceBackupSealSync(input: {
   readonly expectedSourceGeneration?: number | undefined;
   readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
   readonly expectedManifestDigest?: string | undefined;
+  /** Only a reader that asks for no content accepts a damaged state that was kept as found. */
+  readonly mayBeAsFound?: boolean | undefined;
 }): {
   readonly bundleDir: string;
   readonly manifest: ServerWorkspaceBackupManifest;
@@ -251,6 +285,9 @@ export function verifyServerWorkspaceBackupSealSync(input: {
   ) {
     throw new Error('Workspace backup seal or identity mismatch.');
   }
+  if (manifest.asFound && !input.mayBeAsFound) {
+    throw new Error('This is a damaged state that was kept as it was found, and no backup.');
+  }
   if (input.expectedPurposes !== undefined && !input.expectedPurposes.includes(manifest.purpose)) {
     throw new Error(`Workspace backup purpose "${manifest.purpose}" is not permitted here.`);
   }
@@ -295,80 +332,10 @@ export function verifyServerWorkspaceBackupBundleSync(input: {
   readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
   readonly verifySqlite?: ((sqlitePath: string, scope: 'workspace' | 'app') => void) | undefined;
 }): VerifiedServerWorkspaceBackup {
-  const { bundleDir } = input;
-  const rootStat = lstatSync(bundleDir, { throwIfNoEntry: false });
-  if (!rootStat) {
-    throw new Error('Workspace backup bundle not found.');
-  }
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-    throw new Error('Workspace backup bundle root is not a canonical directory.');
-  }
-  assertCanonicalDirectory(bundleDir);
-  const rootDev = rootStat.dev;
-
-  const manifestPath = join(bundleDir, WORKSPACE_BACKUP_MANIFEST_FILE);
-  const sealPath = join(bundleDir, WORKSPACE_BACKUP_SEAL_FILE);
-  const manifestStat = lstatSync(manifestPath, { throwIfNoEntry: false });
-  const sealStat = lstatSync(sealPath, { throwIfNoEntry: false });
-  if (!manifestStat || !sealStat) {
-    throw new Error('Workspace backup bundle metadata is missing.');
-  }
-  if (
-    !manifestStat.isFile() ||
-    manifestStat.isSymbolicLink() ||
-    !sealStat.isFile() ||
-    sealStat.isSymbolicLink() ||
-    manifestStat.size > MAX_METADATA_BYTES ||
-    sealStat.size > MAX_METADATA_BYTES
-  ) {
-    throw new Error('Workspace backup bundle metadata is invalid.');
-  }
-
-  const manifestMeasured = measureCanonicalFile(manifestPath);
-  const sealMeasured = measureCanonicalFile(sealPath);
-  const rawManifestText = readCanonicalTextFile(manifestPath);
-  const rawSealText = readCanonicalTextFile(sealPath);
-  const rawManifest = JSON.parse(rawManifestText) as unknown;
-  const rawSeal = JSON.parse(rawSealText) as unknown;
-  const manifest = ServerWorkspaceBackupManifestSchema.parse(rawManifest);
-  const seal = ServerWorkspaceBackupSealSchema.parse(rawSeal);
-  validateInventory(manifest.inventory);
-
-  const manifestDigest = `sha256:${sha256CanonicalJson(rawManifest)}`;
-  if (
-    manifest.workspaceId !== input.expectedWorkspaceId ||
-    manifest.backupId !== input.expectedBackupId ||
-    manifest.sourceDeploymentId !== input.expectedDeploymentId ||
-    seal.workspaceId !== input.expectedWorkspaceId ||
-    seal.backupId !== input.expectedBackupId ||
-    seal.manifestDigest !== manifestDigest
-  ) {
-    throw new Error('Workspace backup seal or identity mismatch.');
-  }
-  if (input.expectedPurposes !== undefined && !input.expectedPurposes.includes(manifest.purpose)) {
-    throw new Error(`Workspace backup purpose "${manifest.purpose}" is not permitted here.`);
-  }
-  if (
-    input.expectedSourceGeneration !== undefined &&
-    manifest.sourceGeneration !== input.expectedSourceGeneration
-  ) {
-    throw new Error('Workspace backup source generation mismatch.');
-  }
-  if (input.expectedRequest !== undefined) {
-    if (input.expectedRequest === null) {
-      if (manifest.request !== null) {
-        throw new Error('Workspace backup request binding mismatch.');
-      }
-    } else if (
-      !manifest.request ||
-      manifest.request.command !== input.expectedRequest.command ||
-      manifest.request.requestId !== input.expectedRequest.requestId ||
-      manifest.request.actorId !== input.expectedRequest.actorId ||
-      manifest.request.inputHash !== input.expectedRequest.inputHash
-    ) {
-      throw new Error('Workspace backup request binding does not match this command.');
-    }
-  }
+  const { bundleDir, manifest, seal, manifestDigest } = verifyServerWorkspaceBackupSealSync(input);
+  const rootDev = lstatSync(bundleDir).dev;
+  const manifestMeasured = measureCanonicalFile(join(bundleDir, WORKSPACE_BACKUP_MANIFEST_FILE));
+  const sealMeasured = measureCanonicalFile(join(bundleDir, WORKSPACE_BACKUP_SEAL_FILE));
 
   // Validate declared directories: unique canonical paths, no collision with regular files.
   assertUnique(manifest.directories.map((dir) => dir.path));
