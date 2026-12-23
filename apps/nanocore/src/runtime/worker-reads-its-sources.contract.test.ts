@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
@@ -53,7 +53,7 @@ const sha = (bytes: Uint8Array | string) =>
   `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
 /** A valid PDF with exact cross references. A page `@scanned` holds only a picture, and no text. */
-function pdf(pages: readonly string[]): Buffer {
+function pdf(pages: readonly string[], mark?: string): Buffer {
   const objects: Buffer[] = [
     Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
     Buffer.from(
@@ -81,7 +81,14 @@ function pdf(pages: readonly string[]): Buffer {
       ])
     );
   }
-  const parts = [Buffer.from('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
+  const parts = [
+    Buffer.from(
+      mark === undefined
+        ? '%PDF-1.4\n%\xe2\xe3\xcf\xd3\n'
+        : `%PDF-1.4\n%${mark}\n%\xe2\xe3\xcf\xd3\n`,
+      'latin1'
+    ),
+  ];
   const offsets: number[] = [];
   let length = parts[0]!.length;
   for (const [i, object] of objects.entries()) {
@@ -587,7 +594,79 @@ describe('work_source_search', () => {
       note: expect.stringContaining('No hit there proves nothing'),
     });
   });
+
+  it('searches distinct PDFs with the same text at the same time', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const call: Call = async (operation, input, by = owner) =>
+      ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
+    const { id: threadId } = await call('thread.create', {
+      name: 'Copies',
+      visibility: 'workspace',
+    });
+    const artifactRefs = [];
+    for (let index = 0; index < 4; index += 1) {
+      artifactRefs.push(
+        await importArtifact(
+          core,
+          owner,
+          `Same text ${index + 1}`,
+          'application/pdf',
+          pdf(['Alpha walnut', 'Beta oak'], `copy ${index + 1}`)
+        )
+      );
+    }
+    const { turn } = await call('conversation.submit', {
+      threadId,
+      targetRef: 'new-task-worker',
+      input: 'Look at these.',
+      artifactRefs,
+    });
+    const worker = await workerTurn(host, {
+      workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.id,
+    });
+    const paths = artifactRefs.map(
+      ({ artifactId, artifactVersion }) => `sources/artifacts/${artifactId}/${artifactVersion}.txt`
+    );
+    const found = await Promise.all(
+      paths.map((path) => facts(worker, 'work_source_search', { path, query: 'walnut' }))
+    );
+    const digests = found.map(representationDigest);
+    expect(new Set(digests).size).toBe(1);
+    for (const one of found) {
+      expect(one).toMatchObject({
+        hits: [{ page: 1, text: expect.stringContaining('Alpha walnut') }],
+      });
+    }
+    const firstDigest = digests[0];
+    if (firstDigest === undefined) throw new Error('The search gave no representation digest.');
+    const textDigest = firstDigest.replace(/^sha256:/, '');
+    const textRoot = join(core.dataRoot, 'workspaces', workspaceId, 'indexes', 'work-source-text');
+    const names = artifactRefs.map(({ artifactId }) => {
+      const sourceKey = `artifact/workspace/${workspaceId}/${artifactId}`;
+      return createHash('sha256')
+        .update(JSON.stringify(['work-source', sourceKey, textDigest]))
+        .digest('hex');
+    });
+    expect(new Set(names).size).toBe(4);
+    for (const name of names) {
+      await expect(stat(join(textRoot, name))).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  });
 });
+
+function representationDigest(value: Record<string, unknown>): string {
+  const representation = value.representation;
+  if (typeof representation !== 'object' || representation === null) {
+    throw new Error('The search gave no representation.');
+  }
+  const digest = Reflect.get(representation, 'digest');
+  if (typeof digest !== 'string') throw new Error('The search gave no representation digest.');
+  return digest;
+}
 
 describe('a search pattern that is made to be slow', () => {
   it('ends its own call with a reason, and Core and the next call go on', async () => {

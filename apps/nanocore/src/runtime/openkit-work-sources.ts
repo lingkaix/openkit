@@ -649,7 +649,7 @@ interface Hit {
   readonly truncated?: true;
 }
 
-/** Searches of one text, one after another. Each publishes the file the next one reads. */
+/** Searches of one source text, one after another. The next one of that source owns the file. */
 const searches = new Map<string, Promise<unknown>>();
 
 const pageNumber = (place: string | null): number | null => {
@@ -687,6 +687,9 @@ async function searchText(
   const ownerRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
   const textRoot = join(ownerRoot, 'indexes', 'work-source-text');
   const partition = JSON.stringify(['work-source', original.sourceKey, textDigest]);
+  // The file is this source's, not every PDF that extracted the same text.
+  const textName = sha256Hex(partition);
+  const textPath = join(textRoot, textName);
   const document: RetrievalDocument = {
     key: { namespace: 'turn-source', id: original.sourceKey },
     revision: textDigest,
@@ -696,7 +699,7 @@ async function searchText(
     media_type: original.mediaType,
     content: {
       kind: 'representation',
-      path: `workspaces/${workspaceId}/indexes/work-source-text/${textDigest}`,
+      path: `workspaces/${workspaceId}/indexes/work-source-text/${textName}`,
       digest: textDigest,
       size: Buffer.byteLength(text),
       processor: derivative.representationId,
@@ -757,13 +760,16 @@ async function searchText(
             return await once();
           }
         };
-        // The Kernel opens this path at publish. O_EXCL needs the previous file gone first.
-        await fileWorkerRemoveDerivedTree(join(textRoot, textDigest));
+        // The Kernel opens this path at publish. The exclusive write needs it gone first.
+        // Both removals, and the removal after a failed write or search, are this path only.
+        // A failed final removal does not fail the answer. The next search of this source
+        // removes the file before it writes. It cannot remove another PDF's file.
+        await fileWorkerRemoveDerivedTree(textPath);
         try {
           await fileWorkerWriteDerivedText(
             {
               directory: textRoot,
-              name: textDigest,
+              name: textName,
               text,
               byteLength: Buffer.byteLength(text),
               contentDigest: textDigest,
@@ -775,7 +781,7 @@ async function searchText(
             signal: bounded,
           });
         } finally {
-          await fileWorkerRemoveDerivedTree(join(textRoot, textDigest)).catch(() => undefined);
+          await fileWorkerRemoveDerivedTree(textPath).catch(() => undefined);
         }
       });
     run = queued;
