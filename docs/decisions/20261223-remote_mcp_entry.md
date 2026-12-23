@@ -31,7 +31,7 @@ Each message is authenticated again, and each Tool call is an ordinary call with
 
 `openkit_call` takes `requestId` beside `input`. An operation that has `requestId` in its input can take it there, and two different ones are refused.
 
-The server Audit has one record for each Tool call and one for each message without a Tool call. A record that cannot be written never changes the answer: a call that was done stays done, and the agent reads that its record is not confirmed.
+The server Audit has one record for each Tool call and one for each message without a Tool call.
 
 ## Premises
 
