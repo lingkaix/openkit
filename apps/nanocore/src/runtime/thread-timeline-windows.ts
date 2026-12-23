@@ -37,6 +37,8 @@ export interface TimelineReader extends HistoryReader {
   readonly mayReadAudit: boolean;
   readonly itemsOnTheirWay: ItemsOnTheirWay;
   readonly shape: TimelineShape;
+  /** Items already decoded in this read. Unread counting and the run page ask for the same ones. */
+  readonly placedItems: Map<string, Item>;
 }
 
 /**
@@ -174,7 +176,11 @@ function requireBody({ tx, threadId }: TimelineReader, itemId: string): StoredIt
 
 /** Reads the current revision of an Item that a place names. */
 export function readPlacedItem(reader: TimelineReader, itemId: string): Item {
-  return decodeStoredItem(reader, requireBody(reader, itemId));
+  const held = reader.placedItems.get(itemId);
+  if (held) return held;
+  const item = decodeStoredItem(reader, requireBody(reader, itemId));
+  reader.placedItems.set(itemId, item);
+  return item;
 }
 
 /** One stored revision of a plan, at its own position. */

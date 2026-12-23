@@ -108,6 +108,7 @@ function openThread(
     mayReadAudit: facts.mayReadAudit,
     itemsOnTheirWay: facts.itemsOnTheirWay,
     shape,
+    placedItems: new Map(),
   };
 }
 
