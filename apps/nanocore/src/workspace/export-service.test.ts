@@ -1153,42 +1153,65 @@ describe('workspace export-service (off-Main)', () => {
     expect(okRes.status).toBe(200);
     await okRes.arrayBuffer();
 
-    // Stripping WORK_OBSERVATION_TRUNCATION_FEATURE from the manifest must fail verification.
-    const manifestPath = join(
-      fixture.dataRoot,
-      'server',
-      'exports',
-      'workspaces',
-      fixture.workspaceId,
-      exported.exportId,
-      WORKSPACE_EXPORT_MANIFEST_FILE
-    );
-    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+    // The manifest, the header of the Turn and the last observation of an earlier release must agree.
+    const exportDir = join(turnsPath, '..', '..');
+    const observationsPath = join(exportDir, 'records', 'turn-observations.jsonl');
+    const manifestPath = join(exportDir, WORKSPACE_EXPORT_MANIFEST_FILE);
+    const original = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
       requiredFeatures: string[];
+      contentInventory: Array<{ path: string; digest: string; bytes: number }>;
     };
-    writeFileSync(
-      manifestPath,
-      `${JSON.stringify(
-        {
-          ...parsed,
-          requiredFeatures: parsed.requiredFeatures.filter(
-            (feature) => feature !== WORK_OBSERVATION_TRUNCATION_FEATURE
-          ),
-        },
-        null,
-        2
-      )}\n`
-    );
-    await expect(
-      streamWorkspaceExportArchiveOffMain({
+    const turn = JSON.parse(header!);
+    const { observationTruncation: summary, ...silent } = turn;
+    const reap = (truncation?: object) => [
+      { id: 'reap', type: 'turn.reap', turnId, payload: { truncation } },
+    ];
+    /** Verifies an export that is complete and unchanged for its own digests, but says this. */
+    const verify = (turns: object[], observations: object[], isDeclared = true) => {
+      const contentInventory = original.contentInventory.map((entry) => {
+        const lines =
+          entry.path === 'records/turns.jsonl'
+            ? turns
+            : entry.path === 'records/turn-observations.jsonl'
+              ? observations
+              : null;
+        if (!lines) return entry;
+        const text = lines.map((line) => `${JSON.stringify(line)}\n`).join('');
+        writeFileSync(lines === turns ? turnsPath : observationsPath, text);
+        return { ...entry, bytes: Buffer.byteLength(text), digest: `sha256:${sha256Hex(text)}` };
+      });
+      const manifest = {
+        ...original,
+        contentInventory,
+        contentDigest: `sha256:${sha256Hex(JSON.stringify(contentInventory))}`,
+        requiredFeatures: original.requiredFeatures.filter(
+          (feature) => isDeclared || feature !== WORK_OBSERVATION_TRUNCATION_FEATURE
+        ),
+      };
+      writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+      return fileWorkerClient.fileWorkerVerifyWorkspaceExport({
         dataRoot: fixture.dataRoot,
         workspaceId: fixture.workspaceId,
         exportId: exported.exportId,
-        caller: adminCaller,
-      })
-    ).rejects.toSatisfy(
-      (error: unknown) => error instanceof OperationError && error.status === 503
-    );
+      });
+    };
+    for (const observations of [[], reap(summary)])
+      expect((await verify([turn], observations)).manifest.requiredFeatures).toContain(
+        WORK_OBSERVATION_TRUNCATION_FEATURE
+      );
+    const plain = { ...silent, requiredFeatures: ['openkit.work-observations.v1'] };
+    for (const contradiction of [
+      () => verify([turn], [], false),
+      () => verify([silent], []),
+      () => verify([plain], []),
+      () => verify([{ ...plain, observationTruncation: summary }], []),
+      () => verify([turn], reap()),
+      () => verify([turn], reap({ ...summary, reason: 'row-count' })),
+      () => verify([plain], reap(summary)),
+    ])
+      await expect(contradiction()).rejects.toThrow(
+        /disagree about openkit|contradicts itself about its omitted/
+      );
   });
 
   it('round2-A3 & A4: exports verified Worker package evidence without local bindings, fails closed on missing snapshot, and replays public x-openkit-request-id across restart with one handle and accounting pair', async () => {

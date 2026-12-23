@@ -602,10 +602,10 @@ export function verifyWorkspaceExportTreeSync(input: {
       );
     }
   }
-  if (!hasTruncationFeature && exportsTruncatedObservations(input.exportRoot, inventoryPaths)) {
+  if (hasTruncationFeature !== exportsTruncatedObservations(input.exportRoot, inventoryPaths)) {
     throw new WorkerTaskError(
       'recovery_required',
-      'Truncated work observations require openkit.work-observations.truncation.v1 feature declaration.'
+      'The export and its Turns disagree about openkit.work-observations.truncation.v1.'
     );
   }
   verifyExportedWorkerPackagesSync({
@@ -623,7 +623,7 @@ export function verifyWorkspaceExportTreeSync(input: {
   };
 }
 
-/** Whether a Turn of an export says that its record of observations is incomplete. */
+/** Whether a Turn of an export says that its record of observations is incomplete. Checks each Turn. */
 function exportsTruncatedObservations(
   exportRoot: string,
   inventoryPaths: ReadonlySet<string>
@@ -634,37 +634,37 @@ function exportsTruncatedObservations(
           .split('\n')
           .filter((line) => line.trim())
       : [];
-  let isTruncated = false;
+  const refuse = () => {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'A Turn contradicts itself about its omitted observations.'
+    );
+  };
+  const summaries = new Map<unknown, unknown>();
   for (const line of linesOf('records/turns.jsonl')) {
-    const { observationTruncation: summary, requiredFeatures } = JSON.parse(line) as {
+    const { id, observationTruncation, requiredFeatures } = JSON.parse(line) as {
+      readonly id?: unknown;
       readonly observationTruncation?: unknown;
       readonly requiredFeatures?: unknown;
     };
+    const summary = ObservationTruncationSchema.optional().safeParse(observationTruncation);
     const isDeclared =
       Array.isArray(requiredFeatures) &&
       requiredFeatures.includes(WORK_OBSERVATION_TRUNCATION_FEATURE);
-    if (
-      isDeclared !== (summary !== undefined) ||
-      !ObservationTruncationSchema.optional().safeParse(summary).success
-    ) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'A Turn contradicts itself about its omitted observations.'
-      );
-    }
-    isTruncated ||= isDeclared;
+    if (!summary.success || isDeclared !== (summary.data !== undefined)) refuse();
+    if (summary.data) summaries.set(id, summary.data);
   }
-  // Until 0.2.0-rc.4, the last observation of the Turn said it.
-  return (
-    isTruncated ||
-    linesOf('records/turn-observations.jsonl').some((line) => {
-      const row = JSON.parse(line) as {
-        readonly type?: unknown;
-        readonly payload?: { readonly truncation?: unknown };
-      };
-      return row.type === 'turn.reap' && row.payload?.truncation !== undefined;
-    })
-  );
+  // Until 0.2.0-rc.4, the last observation of a Turn repeated the summary.
+  for (const line of linesOf('records/turn-observations.jsonl')) {
+    const { type, turnId, payload } = JSON.parse(line) as {
+      readonly type?: unknown;
+      readonly turnId?: unknown;
+      readonly payload?: { readonly truncation?: unknown };
+    };
+    if (type === 'turn.reap' && !isDeepStrictEqual(payload?.truncation, summaries.get(turnId)))
+      refuse();
+  }
+  return summaries.size > 0;
 }
 
 function verifyExportedWorkerPackagesSync(input: {

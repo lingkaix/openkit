@@ -232,9 +232,12 @@ export function openObservationRecord(
       ...inlineContentBody(owner, ''),
       byteLength: PIECE_CHARACTERS,
     });
-    const pieces = chunkCount + Math.min(chunkCount, Math.floor(bytes / PIECE_BYTES));
+    // Nobody knows yet how large each part will be. This is the most rows that such parts can need: a
+    // part takes a second row when it is larger than one piece, and every other part has a byte.
+    const seconds = Math.min(chunkCount, Math.floor((bytes - chunkCount) / PIECE_BYTES));
+    const pieces = chunkCount === 0 ? 0 : chunkCount + seconds;
     return {
-      rows: chunkCount + 1,
+      rows: pieces + 1,
       metadata: pieces * piece + largest(endOf(observation, 'capture.published', content)),
       bodies: bytes,
     };

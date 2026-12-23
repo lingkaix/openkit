@@ -491,6 +491,19 @@ it('takes the room for all of the content when it is announced, or for none of i
     omittedCount: 1,
   });
 
+  // A part of the largest size takes two rows. Its announcement takes the room for both.
+  const large = announcing('large', ['x'.repeat(CONTENT_PART_BYTES)]);
+  for (const [before, intake] of [
+    [limit - 4, 'open'],
+    [limit - 3, 'full'],
+  ] as const) {
+    const turn = await runningTurn();
+    const small = Array.from({ length: before }, (_, n) => seen(`o${n}`));
+    expect(await recordTurnObservations(core, turn.id, [...small, large.observation])).toBe(intake);
+    expect(await recordObservationContent(core, turn.id, large.part(0))).toBe(intake);
+    expect(await rowsOf(turn.id)).toHaveLength(intake === 'open' ? limit : before);
+  }
+
   const other = await runningTurn();
   const huge = announcing('huge', ['x']);
   huge.observation.payload.content.bytes = TURN_OBSERVATION_LIMITS.bodies + 1;
