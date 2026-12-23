@@ -11,13 +11,13 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import * as fileWorkerClient from '../storage/file-worker-client.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import * as repositoryRef from './repository-ref.js';
-import { hasUnprovedWorkspaceSourcePolicy } from './repository-source.js';
-import { createWorkspaceRepositoryOperations } from './repository-supply.js';
+import * as repositoryRef from '../workspace/repository-ref.js';
+import { hasUnprovedWorkspaceSourcePolicy } from '../workspace/repository-source.js';
+import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import * as fileWorkerClient from './file-worker-client.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 
 const REPO_URL = 'https://github.com/openkit-example/demo-repo.git';
 const COMMIT_1 = '1'.repeat(40);

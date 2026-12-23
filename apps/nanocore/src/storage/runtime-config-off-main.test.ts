@@ -9,15 +9,18 @@ import { createAdministrationConfigurationTools } from '../administration/config
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createPolicyModule } from '../composition/policy.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  RuntimeConfigFileService,
+  RuntimeConfigFileServiceError,
+} from '../config/runtime-config-files.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
-import * as fileWorkerClient from '../storage/file-worker-client.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
-import { createRuntimeConfigManager } from './runtime-config.js';
-import { RuntimeConfigFileService, RuntimeConfigFileServiceError } from './runtime-config-files.js';
+import * as fileWorkerClient from './file-worker-client.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 const tempRoots: string[] = [];
 const fixtures: StorageFixture[] = [];
