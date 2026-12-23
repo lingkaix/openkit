@@ -325,20 +325,3 @@ export async function writeGatewayRouteLineage(
     entryIndex: input.entryIndex,
   });
 }
-
-function retiredSyncRead(name: string): never {
-  throw new OperationError(
-    'storage_unavailable',
-    `Synchronous Main capability ledger read (${name}) is retired; use the off-Main Gateway reader.`,
-    503
-  );
-}
-
-/** Retired sync helper: callers must use `listCapabilityCallsOffMain`. */
-export function listWorkspaceCapabilityCalls(
-  _workspaceDb: CapabilityLedgerOwner,
-  _workspaceId: string,
-  _selection?: 'unsettled'
-): CapabilityCallLedgerRecord[] {
-  retiredSyncRead('listWorkspaceCapabilityCalls');
-}

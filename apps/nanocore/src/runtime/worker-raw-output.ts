@@ -16,8 +16,6 @@ import {
   type WorkerRawOutputScope,
   WorkerRawOutputStateSchema,
 } from '../capability/gateway-storage.js';
-import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
-import { OperationError } from '../operation-error-core.js';
 
 export {
   assertWorkerRawOutputFinalStatusOffMain,
@@ -149,20 +147,4 @@ export function createWorkerRawOutputCoalescer(
       return wait();
     },
   };
-}
-
-function retiredSyncRawOutput(name: string): never {
-  throw new OperationError(
-    'storage_unavailable',
-    `Synchronous Main raw-output call (${name}) is retired; use the off-Main Gateway reader/writer.`,
-    503
-  );
-}
-
-/** Retired sync helper: callers must use `readWorkerRawOutputOffMain`. */
-export function readWorkerRawOutput(
-  _db: CapabilityLedgerOwner,
-  _scope: WorkerRawOutputScope
-): { rawOutputBytes: number; exhausted: boolean } {
-  retiredSyncRawOutput('readWorkerRawOutput');
 }

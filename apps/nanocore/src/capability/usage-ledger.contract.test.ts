@@ -7,7 +7,6 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
-import { readWorkerRawOutput } from '../runtime/worker-raw-output.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
@@ -33,7 +32,6 @@ import {
 } from './gateway-storage.js';
 import {
   finishCapabilityCall,
-  listWorkspaceCapabilityCalls,
   recordUsage,
   stampCapabilityCallSchemaSnapshot,
   startCapabilityCall,
@@ -900,17 +898,5 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
     } finally {
       await gateway.stop!();
     }
-  });
-
-  it('refuses retired synchronous Main ledger and raw-output readers without touching SQLite', () => {
-    const { owner, fixture } = setupFixture();
-    expect(() => listWorkspaceCapabilityCalls(owner, fixture.workspaceId)).toThrow(/retired/);
-    expect(() =>
-      readWorkerRawOutput(owner, {
-        workspaceId: fixture.workspaceId,
-        threadId: 'thr_1',
-        turnId: 'trn_1',
-      })
-    ).toThrow(/retired/);
   });
 });
