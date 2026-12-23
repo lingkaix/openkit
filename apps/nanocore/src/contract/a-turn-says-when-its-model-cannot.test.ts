@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores } from '../test-support/core-process.js';
+import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  CANCELLED,
   endOfTask,
+  eventually,
   openWorkers,
   seedWorkers,
   startTask,
@@ -86,4 +88,33 @@ it('the end of a Turn after the answer broke off keeps its ordinary reason', asy
   const end = await endOfTask(core, host, task, seed.team.owner);
   expect(end).toMatchObject({ status: 'failed' });
   expect(end.error?.code).not.toBe('unsupported_gateway_feature');
+}, 120_000);
+
+it('an accepted stop of the person stays interrupted when the last model call was unsupported', async () => {
+  provider.answer = () => ({ status: 400, message: PROVIDER_DETAIL });
+  const { core, host } = await openWorkers(seed);
+  let release!: () => void;
+  let inferred!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const inferenceDone = new Promise<void>((resolve) => (inferred = resolve));
+  host.worker = async (turn) => {
+    await turn.start();
+    await turn.infer('Do the work.').catch(() => undefined);
+    inferred();
+    await gate;
+    await turn.finish(CANCELLED);
+  };
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await workerTurn(host, task);
+  await inferenceDone;
+  ok(await core.call('turn.interrupt', { ...task }, seed.team.owner.session));
+  await eventually(
+    'the interrupt command',
+    async () => host.commands.some(({ operation }) => operation === 'turn.interrupt') || undefined,
+    host
+  );
+  release();
+  const end = await endOfTask(core, host, task, seed.team.owner);
+  expect(end).toMatchObject({ status: 'interrupted' });
+  expect(end.error?.code).toBe('turn_interrupted');
 }, 120_000);

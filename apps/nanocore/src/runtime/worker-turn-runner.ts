@@ -2897,7 +2897,11 @@ export function createWorkerTurnRunner(deps: {
         if (isCredentialWithdrawn()) {
           finalOutcome = 'interrupted';
           finalError = CREDENTIAL_WITHDRAWN;
-        } else if (unsupportedGatewayFeature) {
+        } else if (
+          unsupportedGatewayFeature &&
+          !activeRunRecord.interruptedByStop &&
+          !interruptRequested.has(turnId)
+        ) {
           finalOutcome = 'failed';
           finalError = UNSUPPORTED_GATEWAY_FEATURE;
         } else {
