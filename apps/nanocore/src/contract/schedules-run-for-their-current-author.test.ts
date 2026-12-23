@@ -23,6 +23,17 @@ afterAll(async () => {
 });
 
 describe('scheduled work', () => {
+  it('runs for an author who belongs to the Workspace and does not own it', async () => {
+    // A-POL-26
+    const { workspaceId, member } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const due = new Date(Date.now() + 4000).toISOString();
+    const { threadId } = await scheduleWork(core, workspaceId, member, due);
+    await expect.poll(() => host.turns.length, { timeout: 30_000 }).toBe(1);
+    expect(host.failure).toBeUndefined();
+    expect(host.turns.map(({ lineage }) => lineage.threadId)).toEqual([threadId]);
+  });
+
   it.each([
     [
       'was removed from the Workspace',

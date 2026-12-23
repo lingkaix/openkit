@@ -52,7 +52,6 @@ import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
-  withSchedulerLaunchAuthority,
 } from './worker-lineage-authorizer.js';
 
 const roots: string[] = [];
@@ -546,7 +545,7 @@ describe('Policy Tier 1 storage contracts', () => {
   });
 
   it('decides serving authorization from { dataRoot } snapshots only and throws typed 503 when absent', async () => {
-    const { dataRoot, coreDb, workspaceDb, workspaceId, ownerUserId, memberUserId } =
+    const { dataRoot, coreDb, workspaceId, ownerUserId, memberUserId } =
       setupCoreWithUserAndWorkspace('openkit-pol-contract-auth-');
     const ownerOnly = { dataRoot };
     const memberActor = { kind: 'session' as const, userId: memberUserId };
@@ -717,54 +716,6 @@ describe('Policy Tier 1 storage contracts', () => {
         )
       ).toBeNull();
     });
-
-    // Non-owner Workspace member scheduled Automations (credentialRef=null, serverAdminTokenId=null)
-    // must load the responsible user via extraUserIds so active members authorize and disabled/removed ones deny.
-    const scheduledUserAdmission: SchedulerAdmissionAuthorityRecord = {
-      workspaceId,
-      threadId: allocateEntityId('th'),
-      turnId: allocateEntityId('tu'),
-      triggerActor: { kind: 'user', id: memberUserId },
-      serverAdminTokenId: null,
-      credentialRef: null,
-    };
-    const scheduledAgentAdmission: SchedulerAdmissionAuthorityRecord = {
-      ...scheduledUserAdmission,
-      triggerActor: {
-        kind: 'agent',
-        id: 'agent-scheduler-test',
-        responsibleUserId: memberUserId,
-      },
-    };
-    expect(selectorForSchedulerAdmission(scheduledUserAdmission).extraUserIds).toEqual([
-      memberUserId,
-    ]);
-    expect(
-      await withSchedulerLaunchAuthority(ownerOnly, scheduledUserAdmission, (allowed) => allowed)
-    ).toBe(true);
-    expect(
-      await withSchedulerLaunchAuthority(ownerOnly, scheduledAgentAdmission, (allowed) => allowed)
-    ).toBe(true);
-
-    // Disabling the responsible non-owner user denies scheduled launch authority.
-    coreDb.sqlite.prepare(`UPDATE users SET status = 'disabled' WHERE id = ?`).run(memberUserId);
-    expect(
-      await withSchedulerLaunchAuthority(ownerOnly, scheduledUserAdmission, (allowed) => allowed)
-    ).toBe(false);
-    expect(
-      await withSchedulerLaunchAuthority(ownerOnly, scheduledAgentAdmission, (allowed) => allowed)
-    ).toBe(false);
-
-    // Re-enabling the user but removing Workspace membership also denies scheduled launch authority.
-    coreDb.sqlite.prepare(`UPDATE users SET status = 'active' WHERE id = ?`).run(memberUserId);
-    workspaceDb.sqlite
-      .prepare(
-        `UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE workspace_id = ? AND user_id = ?`
-      )
-      .run(nowIso, workspaceId, memberUserId);
-    expect(
-      await withSchedulerLaunchAuthority(ownerOnly, scheduledUserAdmission, (allowed) => allowed)
-    ).toBe(false);
   });
 
   it('enforces admitted Policy revision identically across owner shapes with zero Main SQLite reads and loads shadow evidence off Main', async () => {
