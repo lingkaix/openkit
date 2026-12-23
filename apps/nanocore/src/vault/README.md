@@ -24,6 +24,7 @@ Login quarantine is visible through the existing redacted Login inventory and Us
 - `vault-references.ts` also owns idempotent insert evidence, active equal-or-next material-version advancement, and atomic dependent-state revocation.
 - `vault-use-audited-backend.ts` owns audited material resolution across server and workspace scopes.
 - `recorded-vault-change.ts` is the one place that decides how a change of the Vault ended (`succeeded`, `failed` or `unknown`) and writes its one Audit event. The steps below it only return or throw. A record that is written in the same transaction as its change stays there: the narrowing of a grant and the changes of Server MCP secrets and grants. The rotation of a Server MCP secret uses both, under one Audit id, because its file step comes before that transaction.
+- `ended-credential-uses.ts` is the one step for a change that takes a credential, or its earlier material, out of use: it closes the open uses before anybody gets an answer, also when nobody knows whether the change is stored. A step that fails too stays visible beside the lost answer. Every Server MCP rotation, revocation and narrowing passes it through `changeCredential` in `server-mcp-vault-operations.ts`, which always closes the shared sessions, and so does the removal of a subscription account. A withdrawal in a Workspace goes through `withdraw`, which also stops the Workers.
 - `vault-admin-audit-events.ts` and `vault-operation-implementations.ts` own administrative audit projection and App API behavior.
 
 ## Runtime Lifecycle

@@ -9,6 +9,7 @@ import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   FileWorkerError,
   fileWorkerVault,
@@ -16,9 +17,12 @@ import {
 } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { revokeVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
+import { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
 
 vi.mock('../storage/file-worker-client.js', { spy: true });
+vi.mock('../vault/vault-storage.js', { spy: true });
 
 const CHECK_MS = 5 * 60_000;
 const PROVIDER = 'openai-codex';
@@ -40,6 +44,7 @@ interface ProviderCall {
 describe('the use of limit resets that expire soon', () => {
   let fixture: StorageFixture;
   let gateway: GatewayModule;
+  let vault: VaultUnlockState;
   let stopping: AbortController;
   let calls: ProviderCall[];
 
@@ -105,7 +110,7 @@ describe('the use of limit resets that expire soon', () => {
     });
     // Only the clock of the job stands still. All other waiting is real.
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
     await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
     gateway = createGatewayModule({
       dataRoot,
@@ -229,6 +234,53 @@ describe('the use of limit resets that expire soon', () => {
     );
     expect(rotations).toMatchObject([{ outcome: 'unknown', errorCode: 'recovery_required' }]);
   });
+
+  // The anchor is A-VLT-13 in docs/core/vault.md.
+  it.each(['file', 'record'] as const)(
+    'ends the open uses of a removed account before the answer, also when the answer of the %s is lost',
+    async (step) => {
+      const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
+      const ended: string[] = [];
+      const accounts = new ProviderSubscriptionAccountManager({
+        coreDb: { dataRoot: fixture.dataRoot },
+        vaultBackend: () => vault.backend(),
+        onReferenceRevoked: async (referenceId) => {
+          ended.push(referenceId);
+        },
+      });
+      if (step === 'file') {
+        const { fileWorkerVault: ask } = await vi.importActual<
+          typeof import('../storage/file-worker-client.js')
+        >('../storage/file-worker-client.js');
+        vi.mocked(fileWorkerVault).mockImplementation(async (request, secrets) => {
+          const answer = await ask(request, secrets);
+          if (request.kind !== 'revoke') return answer;
+          throw new FileWorkerError('recovery_required', 'The answer is lost.');
+        });
+      } else {
+        const real = await vi.importActual<typeof import('../vault/vault-storage.js')>(
+          '../vault/vault-storage.js'
+        );
+        vi.mocked(revokeVaultReferenceOffMain).mockImplementationOnce(async (...input) => {
+          await real.revokeVaultReferenceOffMain(...input);
+          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+        });
+      }
+      await expect(accounts.deleteAccount(pair)).rejects.toMatchObject({
+        code: 'recovery_required',
+      });
+      expect(ended).toHaveLength(1);
+      vi.mocked(fileWorkerVault).mockReset();
+      const revoked = (await vault.backend().listReferences()).filter((one) => one.revoked);
+      expect(revoked.map(({ referenceId }) => referenceId)).toEqual(ended);
+
+      // The same request completes the removal.
+      await accounts.deleteAccount(pair);
+      await expect(accounts.getPairHandle(pair)).rejects.toMatchObject({
+        code: 'provider_subscription_account_not_found',
+      });
+    }
+  );
 });
 
 /** Counts the uses of files by this thread. The workers with the files have their own `fs`. */

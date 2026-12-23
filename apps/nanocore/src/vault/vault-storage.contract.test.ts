@@ -267,12 +267,38 @@ type VaultChangeCase =
   | `server-mcp-${'secret-create' | 'secret-rotate' | 'secret-revoke' | 'grant-create' | 'grant-revoke' | 'grant-narrow'}`;
 
 /** Makes what the operation needs, and returns the operation. */
+/** The action that the Audit names for a change. */
+const auditActionOf = (operation: VaultChangeCase): string => {
+  const named: Partial<Record<VaultChangeCase, string>> = {
+    'secret-create': 'vault.workspace_create',
+    'secret-rotate': 'vault.workspace_rotate',
+    'secret-revoke': 'vault.workspace_revoke',
+    'grant-create': 'vault.workspace_grant',
+    'grant-revoke': 'vault.workspace_revoke-grant',
+    'grant-narrow': 'vault.workspace_narrow-grant',
+    'provider-api-key-set': 'vault.set_provider_api_key',
+    'provider-api-key-set again': 'vault.set_provider_api_key',
+    'reference-rebind': 'vault.rebind_workspace_reference',
+  };
+  return named[operation] ?? `vault.${operation}`;
+};
+
+/** Makes what the change needs. `target` is the reference whose material it can replace. */
 async function prepareChange(
   world: Awaited<ReturnType<typeof openVaultWorld>>,
   operation: VaultChangeCase
-): Promise<() => Promise<unknown>> {
-  const { dataRoot, asImported, workspaceId, ownerUserId, context, personal, vaultOps, mcpOps } =
-    world;
+): Promise<{ readonly change: () => Promise<unknown>; readonly target: string }> {
+  const {
+    dataRoot,
+    asImported,
+    workspaceId,
+    ownerUserId,
+    context,
+    personal,
+    vaultOps,
+    mcpOps,
+    unlockState,
+  } = world;
   const material = 'FAKE-second';
   if (operation.startsWith('server-mcp-')) {
     const requestId = randomUUID;
@@ -308,7 +334,7 @@ async function prepareChange(
           context
         ),
     };
-    return async () => changes[operation]!();
+    return { change: async () => changes[operation]!(), target: referenceId };
   }
 
   // An imported Workspace knows its secret and has no material for it.
@@ -330,7 +356,18 @@ async function prepareChange(
   const { grantId } = await vaultOps['vault.grant-create'](asked, context);
   const setKey = () =>
     vaultOps['vault.provider-api-key-set']({ providerId: 'openai', apiKey: material }, context);
-  if (operation === 'provider-api-key-set again') await setKey();
+  let target = referenceId;
+  if (operation === 'provider-api-key-set again') {
+    const isOlder = new Set(
+      unlockState
+        .backend()
+        .knownReferences()
+        .map((one) => one.referenceId)
+    );
+    await setKey();
+    const stored = await unlockState.backend().listReferences();
+    target = stored.find((one) => !isOlder.has(one.referenceId))!.referenceId;
+  }
 
   const login = allocateEntityId('vault');
   await createVaultReferenceOffMain(dataRoot, {
@@ -383,7 +420,7 @@ async function prepareChange(
     'login-quarantine': () => vaultOps['vault.login-quarantine']({ referenceId: login }, personal),
     'login-release': () => vaultOps['vault.login-release']({ referenceId: login }, personal),
   };
-  return async () => changes[operation]!();
+  return { change: async () => changes[operation]!(), target };
 }
 
 describe('Vault Tier 1 storage contracts', () => {
@@ -777,7 +814,7 @@ describe('Vault Tier 1 storage contracts', () => {
         { dataRoot },
         { mode: 'all', actor: localActor },
         async () => {
-          const change = await prepareChange(world, operation);
+          const { change, target } = await prepareChange(world, operation);
           const audits = async () => {
             const personal = existsSync(userDbPath(dataRoot, ownerUserId))
               ? await getCoreStorageClient(dataRoot).read(
@@ -794,7 +831,7 @@ describe('Vault Tier 1 storage contracts', () => {
             ];
           };
           const before = new Set((await audits()).map(({ id }) => id));
-          const secrets = (await unlockState.backend().listReferences()).length;
+          const secrets = await unlockState.backend().listReferences();
           const file = ['store', 'rotate', 'revoke'].find((kind) => kind === lost);
           if (file) await loseAnswerOf(file as 'store' | 'rotate' | 'revoke');
           else await loseRecordOf(lost as LostRecord);
@@ -815,12 +852,22 @@ describe('Vault Tier 1 storage contracts', () => {
             expect(String(failure)).toContain('Send the same request again');
 
           const added = (await audits()).filter(({ id }) => !before.has(id));
-          expect(added.map(({ outcome }) => outcome).sort()).toEqual([...recorded].sort());
+          const action = auditActionOf(operation);
+          expect(added.map((event) => `${event.action} ${event.outcome}`).sort()).toEqual(
+            recorded.map((outcome) => `${action} ${outcome}`).sort()
+          );
           // Nothing is undone on a guess, and no file step runs for a withdrawal that may not be stored.
           const stored = await unlockState.backend().listReferences();
           const isStored = /secret-create|key-set$|rebind/.test(operation);
-          expect(stored).toHaveLength(secrets + (isStored ? 1 : 0));
+          expect(stored).toHaveLength(secrets.length + (isStored ? 1 : 0));
           expect(stored.filter(({ revoked }) => revoked)).toHaveLength(lost === 'revoke' ? 1 : 0);
+          // The new material of a rotation stays, and no other secret changes.
+          const isRotation = /rotate|again/.test(operation);
+          for (const { referenceId, currentVersion } of secrets)
+            expect(
+              stored.find((one) => one.referenceId === referenceId)?.currentVersion,
+              referenceId === target ? 'the changed secret' : 'another secret'
+            ).toBe(currentVersion + (isRotation && referenceId === target ? 1 : 0));
         }
       );
     }

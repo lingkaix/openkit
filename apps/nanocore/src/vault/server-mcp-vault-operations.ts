@@ -17,6 +17,7 @@ import {
   vaultCredentialWriterOf,
 } from '../storage/vault-native-codecs.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
+import { endUsesAfter } from './ended-credential-uses.js';
 import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
 import {
   isCurrentServerMcpMaterial,
@@ -143,6 +144,33 @@ export function createServerMcpVaultOperationImplementations(
     }
     return value;
   };
+
+  /** Every change that takes a Server MCP credential out of use goes through here. */
+  const changeCredential = <T>(
+    store: () => Promise<T>,
+    {
+      files,
+      closeBindings,
+    }: {
+      readonly files?: () => Promise<unknown>;
+      readonly closeBindings?: () => Promise<void>;
+    } = {}
+  ): Promise<T> =>
+    endUsesAfter(
+      store,
+      async () => {
+        const ended = await Promise.allSettled([
+          closeBindings?.(),
+          dependencies.closeServerMcpSessions?.(),
+        ]);
+        const failures = ended.flatMap((step) =>
+          step.status === 'rejected' ? [step.reason as unknown] : []
+        );
+        if (failures.length > 0)
+          throw failures.length === 1 ? failures[0] : new AggregateError(failures);
+      },
+      files
+    );
 
   const requireReference = async (id: string) => {
     const value = await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, id);
@@ -275,41 +303,42 @@ export function createServerMcpVaultOperationImplementations(
           action: 'vault.server-mcp-secret-rotate',
           resource: `vault-reference:${input.referenceId}`,
         };
-        const updated = await recordVaultChange(
-          async () => {
-            const rotated = await vault.rotate({
-              referenceId: input.referenceId,
-              material: input.material,
-              expectedVersion: current.currentVersion,
-            });
-            return advanceVaultReferenceOffMain(dataRoot, {
-              owner: { ownerScope: 'server' },
-              referenceId: input.referenceId,
-              currentVersion: rotated.currentVersion,
-              expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
-              audit: prepareAuditEvent({
+        const rotate = () =>
+          recordVaultChange(
+            async () => {
+              const rotated = await vault.rotate({
+                referenceId: input.referenceId,
+                material: input.material,
+                expectedVersion: current.currentVersion,
+              });
+              return advanceVaultReferenceOffMain(dataRoot, {
+                owner: { ownerScope: 'server' },
+                referenceId: input.referenceId,
+                currentVersion: rotated.currentVersion,
+                expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
+                audit: prepareAuditEvent({
+                  ...event,
+                  outcome: 'succeeded',
+                  summary: 'Server MCP credential rotated.',
+                }),
+              });
+            },
+            // The transaction of the new version holds its record. The same id keeps it the only one.
+            async (outcome) => {
+              if (outcome === 'succeeded') return;
+              await recordServerAuditEvent(dataRoot, {
                 ...event,
-                outcome: 'succeeded',
-                summary: 'Server MCP credential rotated.',
-              }),
-            });
-          },
-          // The transaction of the new version holds its record. The same id keeps it the only one.
-          async (outcome) => {
-            if (outcome === 'succeeded') return;
-            await recordServerAuditEvent(dataRoot, {
-              ...event,
-              outcome,
-              errorCode: 'recovery_required',
-              summary:
-                outcome === 'unknown'
-                  ? 'Nobody knows whether this Server MCP credential was rotated.'
-                  : 'Server MCP credential rotation failed. Inspect this reference.',
-            });
-          },
-          { isUnrecorded: isVaultRefusal }
-        );
-        await dependencies.closeServerMcpSessions?.();
+                outcome,
+                errorCode: 'recovery_required',
+                summary:
+                  outcome === 'unknown'
+                    ? 'Nobody knows whether this Server MCP credential was rotated.'
+                    : 'Server MCP credential rotation failed. Inspect this reference.',
+              });
+            },
+            { isUnrecorded: isVaultRefusal }
+          );
+        const updated = await changeCredential(rotate);
         return projectReference(updated);
       } catch (error) {
         fail(error);
@@ -331,35 +360,27 @@ export function createServerMcpVaultOperationImplementations(
           summary: 'Server MCP credential revoked.',
         });
         // Metadata first fences future use even when backend revocation or session cleanup fails.
-        const result = await revokeVaultReferenceOffMain(dataRoot, {
-          owner: { ownerScope: 'server' },
-          referenceId: input.referenceId,
-          audit,
-        });
-        const failures: unknown[] = [];
-        try {
-          await backend().revoke({ referenceId: input.referenceId });
-        } catch (error) {
-          failures.push(error);
-        }
-        const closures = await Promise.allSettled([
-          closeRevokedCredentialBindings(
-            {
-              coreDb: coreOwner,
-              ...(dependencies.closeMcpCredentialGrants
-                ? { closeMcpCredentialGrants: dependencies.closeMcpCredentialGrants }
-                : {}),
-            },
-            { referenceId: input.referenceId, owner: { ownerScope: 'server' } }
-          ),
-          dependencies.closeServerMcpSessions?.(),
-        ]);
-        for (const closure of closures) {
-          if (closure.status === 'rejected') failures.push(closure.reason);
-        }
-        if (failures.length) {
-          throw failures.length === 1 ? failures[0] : new AggregateError(failures);
-        }
+        const result = await changeCredential(
+          () =>
+            revokeVaultReferenceOffMain(dataRoot, {
+              owner: { ownerScope: 'server' },
+              referenceId: input.referenceId,
+              audit,
+            }),
+          {
+            files: async () => backend().revoke({ referenceId: input.referenceId }),
+            closeBindings: () =>
+              closeRevokedCredentialBindings(
+                {
+                  coreDb: coreOwner,
+                  ...(dependencies.closeMcpCredentialGrants
+                    ? { closeMcpCredentialGrants: dependencies.closeMcpCredentialGrants }
+                    : {}),
+                },
+                { referenceId: input.referenceId, owner: { ownerScope: 'server' } }
+              ),
+          }
+        );
         return projectReference(result);
       } catch (error) {
         fail(error);
@@ -492,12 +513,13 @@ export function createServerMcpVaultOperationImplementations(
           vaultGrantId: existing.grantId,
           summary: 'Server MCP grant revoked.',
         });
-        const result = await revokeVaultGrantOffMain(dataRoot, {
-          owner: { ownerScope: 'server' },
-          grantId: input.grantId,
-          audit,
-        });
-        await dependencies.closeServerMcpSessions?.();
+        const result = await changeCredential(() =>
+          revokeVaultGrantOffMain(dataRoot, {
+            owner: { ownerScope: 'server' },
+            grantId: input.grantId,
+            audit,
+          })
+        );
         return await requireGrant(result.grantId);
       } catch (error) {
         fail(error);
@@ -522,18 +544,19 @@ export function createServerMcpVaultOperationImplementations(
           summary:
             'Server MCP grant narrowed through replacement. Explicit binding update is required.',
         });
-        const result = await narrowVaultGrantCommandOffMain(dataRoot, {
-          replacementGrantId,
-          caller,
-          actor: context.actorRef,
-          commandName: 'vault.server-mcp-grant-narrow',
-          requestId: input.requestId,
-          owner: { ownerScope: 'server' },
-          grantId: input.grantId,
-          constraints: input.constraints,
-          audit,
-        });
-        await dependencies.closeServerMcpSessions?.();
+        const result = await changeCredential(() =>
+          narrowVaultGrantCommandOffMain(dataRoot, {
+            replacementGrantId,
+            caller,
+            actor: context.actorRef,
+            commandName: 'vault.server-mcp-grant-narrow',
+            requestId: input.requestId,
+            owner: { ownerScope: 'server' },
+            grantId: input.grantId,
+            constraints: input.constraints,
+            audit,
+          })
+        );
         return {
           revokedGrant: await requireGrant(result.revokedGrant.grantId),
           grant: await requireGrant(result.grant.grantId),

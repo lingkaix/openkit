@@ -23,6 +23,7 @@ import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { FileWorkerError } from '../storage/file-worker-client.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
+import { endUsesAfter } from '../vault/ended-credential-uses.js';
 import { recordVaultChange } from '../vault/recorded-vault-change.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import {
@@ -1951,39 +1952,43 @@ export class ProviderSubscriptionAccountManager {
         );
       }
       const entry = inspection.kind === 'missing-material' ? undefined : inspection.entry;
-      if (entry && !entry.revoked) {
-        const tombstone = await this.currentBackend().revoke({
-          referenceId: entry.referenceId,
-        });
-        if (
-          !tombstone.revoked ||
-          tombstone.referenceId !== entry.referenceId ||
-          tombstone.backendKind !== entry.backendKind ||
-          tombstone.ownerScope !== entry.ownerScope ||
-          tombstone.workspaceId !== entry.workspaceId ||
-          tombstone.userId !== entry.userId ||
-          tombstone.currentVersion !== entry.currentVersion ||
-          !samePair(tombstone.providerSubscriptionAccount, pair)
-        ) {
-          throw persistenceError();
+      const revoke = async (): Promise<void> => {
+        if (entry && !entry.revoked) {
+          const tombstone = await this.currentBackend().revoke({
+            referenceId: entry.referenceId,
+          });
+          if (
+            !tombstone.revoked ||
+            tombstone.referenceId !== entry.referenceId ||
+            tombstone.backendKind !== entry.backendKind ||
+            tombstone.ownerScope !== entry.ownerScope ||
+            tombstone.workspaceId !== entry.workspaceId ||
+            tombstone.userId !== entry.userId ||
+            tombstone.currentVersion !== entry.currentVersion ||
+            !samePair(tombstone.providerSubscriptionAccount, pair)
+          ) {
+            throw persistenceError();
+          }
         }
-      }
-      if (coreReference) {
+        if (!coreReference) return;
         const { currentVersion, referenceId } = coreReference;
-        if (coreReference.status === 'active') {
-          coreReference = await revokeVaultReference(this.coreDb, { now: this.now, referenceId });
-        }
+        const revoked =
+          coreReference.status === 'active'
+            ? await revokeVaultReference(this.coreDb, { now: this.now, referenceId })
+            : coreReference;
         if (
-          coreReference.status !== 'revoked' ||
-          coreReference.currentVersion !== currentVersion ||
-          !isExactCoreReference(coreReference, referenceId)
+          revoked.status !== 'revoked' ||
+          revoked.currentVersion !== currentVersion ||
+          !isExactCoreReference(revoked, referenceId)
         ) {
           throw persistenceError();
         }
-
+      };
+      await endUsesAfter(revoke, async () => {
         // Unpublished material never had a provider runtime binding to invalidate.
-        if (inspection.kind !== 'unpublished') await this.onReferenceRevoked(referenceId);
-      }
+        if (coreReference && inspection.kind !== 'unpublished')
+          await this.onReferenceRevoked(coreReference.referenceId);
+      });
 
       const state = this.handles.get(pairKey(pair));
       if (state) state.observation = undefined;
