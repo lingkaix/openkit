@@ -36,14 +36,20 @@ export async function createThread(scope: HistoryScope, thread: Thread): Promise
     .value;
 }
 
-/** Changes facts of one visible Thread. */
+/**
+ * Changes facts of one visible Thread.
+ *
+ * @param replaces The name that the caller has read. When the Thread is closed or has another name by
+ *   now, nothing changes and the answer is the Thread as it is.
+ */
 export async function updateThread(
   scope: HistoryScope,
   threadId: string,
-  facts: PlainThreadFacts
+  facts: PlainThreadFacts,
+  replaces: string | null = null
 ): Promise<Thread> {
   const { client, target, request, options } = await writer(scope);
-  const input = { ...request, threadId, facts };
+  const input = { ...request, threadId, facts, replaces };
   return (await client.write(target, operations.threadUpdate, input, options)).value;
 }
 

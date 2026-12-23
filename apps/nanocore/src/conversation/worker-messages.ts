@@ -1,4 +1,5 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
+import type { NameNewThread } from '../llm/title-generation.js';
 import { OperationError } from '../operation-error.js';
 import {
   findWorkerMessage,
@@ -21,7 +22,7 @@ type Target = ConversationTargetCatalog['targets'][number];
  * It answers when the Worker Turn is stored and Execution has it, not when the work ends. The Turn
  * then shows the work. A repeat gets the same Turn and starts nothing.
  */
-export function createWorkerMessages(admission: TurnAdmission) {
+export function createWorkerMessages(admission: TurnAdmission, nameNewThread: NameNewThread) {
   return {
     /**
      * Checks one message. The same request with other content is refused.
@@ -82,6 +83,11 @@ export function createWorkerMessages(admission: TurnAdmission) {
           ? await giveToWorker(history, { ...sent, filesPath: files?.path }, facts)
           : earlier!;
         files?.stored();
+        if (facts && newTask)
+          nameNewThread({
+            ...{ workspaceId, threadId: work.threadId, words: input },
+            actor: message.actorRef,
+          });
         // A repeat hands over a Turn that the first request stored and could not hand over.
         if (facts || work.status === 'pending')
           await admission.begin({ workspaceId, threadId: work.threadId, turnId: work.id }, actor, {

@@ -7,6 +7,7 @@ import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
+import type { NameNewThread } from '../llm/title-generation.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { goalTaskOperations } from '../runtime/goal-task-operations.js';
@@ -40,6 +41,7 @@ export interface GoalTaskToolScope {
   /** Proves that this person may change the Workspace now. */
   readonly requireAuthority: () => Promise<StorageCaller>;
   readonly requestId: (name: string, occurrence: number) => string;
+  readonly nameNewThread: NameNewThread;
   /** Runs an operation as the Coordinator of this Goal. */
   readonly asCoordinator: <Id extends 'goal.read' | 'agent.list'>(
     id: Id,
@@ -77,7 +79,7 @@ const DispatchInputSchema = z.strictObject({
 export function createGoalTaskTools(
   services: Pick<CoreServices, 'admission' | 'dataRoot' | 'invoke'>,
   admission: TurnAdmission,
-  { goal, actor, requireAuthority, requestId, asCoordinator }: GoalTaskToolScope
+  { goal, actor, requireAuthority, requestId, asCoordinator, nameNewThread }: GoalTaskToolScope
 ): readonly AgentTool[] {
   const { dataRoot, invoke } = services;
   const { workspaceId, threadId, goalId, turnId } = goal;
@@ -154,22 +156,27 @@ export function createGoalTaskTools(
     });
     if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
     // A call whose answer was lost has given this Task already. It then only gets its Worker.
-    const task =
-      before ??
-      (
-        await client.write(
-          target,
-          goalTaskOperations.ops.dispatch,
-          {
-            ...input,
-            requestId: request,
-            contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId }).root,
-            name: asked.objective.slice(0, 100),
-            facts,
-          },
-          { signal }
-        )
-      ).value;
+    let task = before;
+    if (!task) {
+      const { value, replayed } = await client.write(
+        target,
+        goalTaskOperations.ops.dispatch,
+        {
+          ...input,
+          requestId: request,
+          contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId }).root,
+          name: asked.objective.slice(0, 100),
+          facts,
+        },
+        { signal }
+      );
+      task = value;
+      if (!replayed && !taskThreadId)
+        nameNewThread({
+          ...{ workspaceId, threadId: task.threadId, words: asked.objective },
+          actor: { kind: 'user', id: actor.userId },
+        });
+    }
     const { modelId, status, ...started } = task;
     if (status === 'pending')
       await admission.begin({ workspaceId, ...started }, actor, {

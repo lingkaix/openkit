@@ -167,6 +167,7 @@ export function createGoalCoordinator(
           goal,
           actor,
           requestId,
+          nameNewThread: gateway.nameNewThread,
           requireAuthority: () => requireAuthority(actor, workspaceId),
           asCoordinator: (id, end) => asCoordinator(id, {}, requestId(id, 0), end),
         }),

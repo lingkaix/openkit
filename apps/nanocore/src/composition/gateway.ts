@@ -30,6 +30,7 @@ import { PiAiGatewayClient } from '../llm/pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { createProviderSubscriptionOperationImplementations } from '../llm/provider-subscription-operation-implementations.js';
+import { createThreadNames, type NameNewThread } from '../llm/title-generation.js';
 import { createLocalAiOperationImplementations } from '../local-ai/operations.js';
 import { createLocalAiSupervisor } from '../local-ai/supervisor.js';
 import { OperationError } from '../operation-error.js';
@@ -92,6 +93,7 @@ export interface GatewayModule extends CoreModule {
   readonly providerCredentialConfigured: ProviderCredentialConfigured;
   readonly observeSupply: (snapshot?: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
+  readonly nameNewThread: NameNewThread;
   readonly closeMcpCredentialGrants: (grantIds: readonly string[]) => Promise<void>;
   readonly closeServerMcpSessions: (workspaceId?: string, serverId?: string) => Promise<void>;
   readonly hasServerConnectorVersion: (
@@ -377,6 +379,12 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     providerCredentialConfigured,
     observeSupply,
     resolveGatewayProvider,
+    nameNewThread: createThreadNames(services, {
+      dispatcher,
+      providerCredentialConfigured,
+      providerSubscriptionAccountManager,
+      resolveGatewayProvider,
+    }),
     closeMcpCredentialGrants,
     closeServerMcpSessions,
     hasServerConnectorVersion,

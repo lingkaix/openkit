@@ -1,19 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import type { GatewayConfig } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   type CapabilityLedgerOwner,
   finishCapabilityCall,
   startCapabilityCall,
 } from '../capability/usage-ledger.js';
-import type { OpenKitConfig } from '../config/openkit-config.js';
+import type { CoreServices } from '../composition/core-module.js';
+import type { GatewayModule } from '../composition/gateway.js';
 import { admitModelRequest } from '../context/model-request-admission.js';
 import { trackLocalTitleAbort } from '../local-ai/title-abort.js';
-import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
 import { getThread, workspaceHistory } from '../runtime/work-history.js';
 import { updateThread } from '../runtime/work-history-writes.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { dispatchLogicalModel } from './gateway-routes.js';
 import { recordInternalLlmGatewayUsage } from './gateway-usage.js';
@@ -23,10 +22,7 @@ import {
   type OpenAICompatibleChatCompletionResponse,
   OpenAICompatibleProviderError,
 } from './openai-compatible-client.js';
-import type {
-  LLMGatewayDispatchContext,
-  LLMGatewayProviderDispatcher,
-} from './provider-dispatcher.js';
+import type { LLMGatewayDispatchContext } from './provider-dispatcher.js';
 
 /** Prompt measured in bench.md section 3. */
 export const TITLE_SYSTEM_PROMPT = `Summarize the user's message into a short, natural title (3-6 words in English, or 6-14 characters in Chinese).
@@ -55,47 +51,17 @@ export const TITLE_INPUT_CODE_POINTS = 500;
 /** Sanitizer reject cap, in Unicode code points. */
 export const TITLE_MAX_CODE_POINTS = 80;
 
-/** Replaces createChatCompletion inside the one dispatch path. */
-export type TitleCompletion = (
-  provider: Parameters<LLMGatewayProviderDispatcher['createChatCompletion']>[0],
-  request: OpenAICompatibleChatCompletionRequest,
-  context: LLMGatewayDispatchContext
-) => Promise<OpenAICompatibleChatCompletionResponse>;
-
-/** Owners a fresh create uses to run one title call. */
-export interface TitleGenerationRuntime {
-  readonly dataRoot: string;
-  runtimeConfig(): {
-    openKitConfig?: Pick<OpenKitConfig, 'security'> | undefined;
-    gatewayConfig: GatewayConfig;
-    providerRegistry: Parameters<typeof resolveLogicalModel>[1];
-  };
-  dispatcher: Pick<LLMGatewayProviderDispatcher, 'createChatCompletion'>;
-  resolveGatewayProvider: RegistryGatewayProviderResolver;
-  providerSubscriptionAccountManager?: NonNullable<
-    Parameters<typeof dispatchLogicalModel>[0]['providerSubscriptionAccountManager']
-  >;
-  providerCredentialConfigured?: Parameters<typeof resolveLogicalModel>[4];
-}
-
-/** Facts captured when the thread was created. */
-export interface FreshThreadTitle {
-  readonly dataRoot?: string | undefined;
+/** A Thread that Core just opened for the words of a person or of a Coordinator. */
+export interface NewThread {
   readonly workspaceId: string;
   readonly threadId: string;
-  readonly initialName: string;
-  readonly sourceText: string;
+  readonly words: string;
+  /** Who is responsible for the work, and so for the use of the model. */
   readonly actor: ActorRef;
-  readonly runtime?: TitleGenerationRuntime;
-  readonly complete?: TitleCompletion;
 }
 
-let bound: TitleGenerationRuntime | undefined;
-
-/** Installs the process Gateway used by fresh creates. Tests pass a runtime directly. */
-export function bindTitleGeneration(runtime: TitleGenerationRuntime | undefined): void {
-  bound = runtime;
-}
+/** Asks for a better name of a new Thread. It returns at once. */
+export type NameNewThread = (thread: NewThread) => void;
 
 /** First 500 code points of the product input. */
 export function titleSource(text: string): string {
@@ -125,65 +91,63 @@ export function sanitizeTitle(raw: string): string | null {
 }
 
 /**
- * Starts one title call after a fresh create has committed.
- * No configured title model, and no bound runtime, does not call.
- * A definite native revision refusal permits one guarded re-read/write; other failures keep the current title.
- */
-export function scheduleThreadTitle(input: FreshThreadTitle): void {
-  const runtime = input.runtime ?? bound;
-  if (!runtime || runtime.runtimeConfig().openKitConfig?.security?.pauseAgentWork) return;
-  if (!runtime.runtimeConfig().gatewayConfig.titleLogicalModelId) return;
-  void generateThreadTitle({ ...input, runtime }).catch(() => undefined);
-}
-
-/**
- * Runs one title through admission, the shared dispatcher, and one terminal finish.
+ * Names the Threads that Core opens for a Task or a Goal, when the Gateway has a title model.
  *
- * @param input Fresh thread plus an optional completion hook that replaces createChatCompletion.
+ * Such a Thread starts with the first words of its text as name. It keeps that name when no model is
+ * chosen, when the call fails and when Core stops. A name that a person gave meanwhile always stays.
  */
-export async function generateThreadTitle(input: FreshThreadTitle): Promise<void> {
-  const runtime = input.runtime ?? bound;
-  if (!runtime) return;
-  const snapshot = runtime.runtimeConfig();
-  if (snapshot.openKitConfig?.security?.pauseAgentWork) return;
-  const logicalModelId = snapshot.gatewayConfig.titleLogicalModelId;
-  if (!logicalModelId) return;
-  const capped = titleSource(input.sourceText);
-  const messages = [
-    { role: 'system' as const, content: TITLE_SYSTEM_PROMPT },
-    { role: 'user' as const, content: `User: ${capped}\nTitle:` },
-  ];
-  const deadline = AbortSignal.timeout(TITLE_DEADLINE_MS);
-  const caller = new AbortController();
-  const signal = AbortSignal.any([deadline, caller.signal]);
-  const dataRoot = input.dataRoot ?? runtime.dataRoot;
-  const workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }> = {
-    scope: 'workspace',
-    dataRoot,
-    workspaceId: input.workspaceId,
-  };
-  let callId: string | undefined;
-  let finished = false;
-  let executionStarted = false;
-  const finish = async (status: 'succeeded' | 'failed' | 'timed-out' | 'aborted') => {
-    if (!callId || finished) return;
-    finished = true;
-    await finishCapabilityCall({ workspaceDb, callId, status });
-  };
-  try {
+export function createThreadNames(
+  services: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'shutdown'>,
+  gateway: Pick<
+    GatewayModule,
+    | 'dispatcher'
+    | 'providerCredentialConfigured'
+    | 'providerSubscriptionAccountManager'
+    | 'resolveGatewayProvider'
+  >
+): NameNewThread {
+  const { dataRoot, runtimeConfig } = services;
+  const isPaused = () => runtimeConfig.current().openKitConfig.security?.pauseAgentWork;
+
+  async function nameThread(input: NewThread, logicalModelId: string): Promise<void> {
+    const history = workspaceHistory(dataRoot, input.workspaceId, CORE_CALLER);
+    const { name } = await getThread(history, input.threadId);
+    const title = await generateTitle(input, logicalModelId);
+    if (title && name) await updateThread(history, input.threadId, { name: title }, name);
+  }
+
+  async function generateTitle(input: NewThread, logicalModelId: string): Promise<string | null> {
+    const { workspaceId, threadId, actor } = input;
+    const { gatewayConfig, providerRegistry } = runtimeConfig.current();
+    const { providerSubscriptionAccountManager } = gateway;
     const logicalModel = resolveLogicalModel(
-      snapshot.gatewayConfig,
-      snapshot.providerRegistry,
+      gatewayConfig,
+      providerRegistry,
       logicalModelId,
-      runtime.providerSubscriptionAccountManager,
-      runtime.providerCredentialConfigured
+      providerSubscriptionAccountManager,
+      gateway.providerCredentialConfigured
     );
-    if (!logicalModel) throw new Error('Title logical model is not available.');
+    if (!logicalModel) throw new Error('The title model is not available.');
+    const messages = [
+      { role: 'system' as const, content: TITLE_SYSTEM_PROMPT },
+      { role: 'user' as const, content: `User: ${titleSource(input.words)}\nTitle:` },
+    ];
+    const caller = new AbortController();
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(TITLE_DEADLINE_MS),
+      caller.signal,
+      services.shutdown,
+    ]);
+    const workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }> = {
+      scope: 'workspace',
+      dataRoot,
+      workspaceId,
+    };
     const call = await startCapabilityCall({
       workspaceDb,
-      workspaceId: input.workspaceId,
-      authorityActor: input.actor,
-      threadId: input.threadId,
+      workspaceId,
+      authorityActor: actor,
+      threadId,
       family: 'llm',
       operation: 'llm.title_generation',
       capabilityId: 'llm.chat_completions',
@@ -194,116 +158,85 @@ export async function generateThreadTitle(input: FreshThreadTitle): Promise<void
       requestId: randomUUID(),
       sourceIds: [],
     });
-    callId = call.id;
-    const response = await dispatchLogicalModel<OpenAICompatibleChatCompletionResponse>({
-      ledger: { workspaceDb, call },
-      logicalModel,
-      signal,
-      resolveGatewayProvider: (id, model, context) =>
-        runtime.resolveGatewayProvider(id, model, context, snapshot.providerRegistry),
-      ...(runtime.providerSubscriptionAccountManager
-        ? { providerSubscriptionAccountManager: runtime.providerSubscriptionAccountManager }
-        : {}),
-      attempt: async ({ provider, providerModel, subscriptionModels, execution }) => {
-        const request: OpenAICompatibleChatCompletionRequest = {
-          model: providerModel,
-          messages,
-          temperature: 0,
-          max_tokens: 32,
-        };
-        admitModelRequest({
-          payload: request,
-          contextWindowTokens: TITLE_CONTEXT_TOKENS,
-          outputReserveTokens: TITLE_OUTPUT_RESERVE,
-        });
-        const context: LLMGatewayDispatchContext = {
-          ...(subscriptionModels ? { models: subscriptionModels } : {}),
-          onUsage: async (usage) => {
-            await execution.addUsageRecordIds(
-              await recordInternalLlmGatewayUsage({
-                workspaceDb,
-                call,
-                logicalModelId,
-                providerId: provider.id,
-                providerModel,
-                usage,
-                succeeded: false,
-              })
-            );
-          },
-          transport: {
-            signal,
-            finalRequestAdmission: async () => {
-              if (!executionStarted)
-                assertAgentWorkNotPaused(
-                  runtime.runtimeConfig().openKitConfig?.security?.pauseAgentWork
-                );
-            },
-            onProviderHandoff: () => {
-              if (!executionStarted)
-                assertAgentWorkNotPaused(
-                  runtime.runtimeConfig().openKitConfig?.security?.pauseAgentWork
-                );
-              executionStarted = true;
-            },
-          },
-        };
-        const complete =
-          input.complete ??
-          ((nextProvider, nextRequest, nextContext) =>
-            runtime.dispatcher.createChatCompletion(nextProvider, nextRequest, nextContext));
-        const release = provider.baseUrl
-          ? trackLocalTitleAbort(provider.baseUrl, caller)
-          : () => undefined;
-        try {
-          if (!executionStarted)
-            assertAgentWorkNotPaused(
-              runtime.runtimeConfig().openKitConfig?.security?.pauseAgentWork
-            );
-          const response = await complete(provider, request, context);
-          executionStarted = true;
-          return response;
-        } finally {
-          release();
-        }
-      },
-    });
-    const content = response.choices[0]?.message.content ?? '';
-    const title = sanitizeTitle(typeof content === 'string' ? content : '');
-    if (title) {
-      const history = workspaceHistory(dataRoot, input.workspaceId, CORE_CALLER);
-      try {
-        const current = await getThread(history, input.threadId);
-        if (current.status === 'active' && current.name === input.initialName) {
-          await updateThread(history, input.threadId, { name: title });
-        }
-      } catch (error) {
-        if (
-          error instanceof ControlStoreWorkerError &&
-          error.code === 'precondition' &&
-          error.commit === 'not-committed'
-        ) {
-          try {
-            const current = await getThread(history, input.threadId);
-            if (current.status === 'active' && current.name === input.initialName) {
-              await updateThread(history, input.threadId, { name: title });
-            }
-          } catch {
-            try {
-              console.warn(
-                JSON.stringify({ event: 'thread.title.update-refused', threadId: input.threadId })
+    let executionStarted = false;
+    const assertMayStart = () => {
+      if (!executionStarted) assertAgentWorkNotPaused(isPaused());
+    };
+    try {
+      const response = await dispatchLogicalModel<OpenAICompatibleChatCompletionResponse>({
+        ledger: { workspaceDb, call },
+        logicalModel,
+        signal,
+        resolveGatewayProvider: (id, model, context) =>
+          gateway.resolveGatewayProvider(id, model, context, providerRegistry),
+        providerSubscriptionAccountManager,
+        attempt: async ({ provider, providerModel, subscriptionModels, execution }) => {
+          const request: OpenAICompatibleChatCompletionRequest = {
+            model: providerModel,
+            messages,
+            temperature: 0,
+            max_tokens: TITLE_OUTPUT_RESERVE,
+          };
+          admitModelRequest({
+            payload: request,
+            contextWindowTokens: TITLE_CONTEXT_TOKENS,
+            outputReserveTokens: TITLE_OUTPUT_RESERVE,
+          });
+          const context: LLMGatewayDispatchContext = {
+            ...(subscriptionModels ? { models: subscriptionModels } : {}),
+            onUsage: async (usage) => {
+              await execution.addUsageRecordIds(
+                await recordInternalLlmGatewayUsage({
+                  workspaceDb,
+                  call,
+                  logicalModelId,
+                  providerId: provider.id,
+                  providerModel,
+                  usage,
+                  succeeded: false,
+                })
               );
-            } catch {
-              // A diagnostic sink failure cannot fail the completed model call.
-            }
+            },
+            transport: {
+              signal,
+              finalRequestAdmission: async () => assertMayStart(),
+              onProviderHandoff: () => {
+                assertMayStart();
+                executionStarted = true;
+              },
+            },
+          };
+          const release = provider.baseUrl
+            ? trackLocalTitleAbort(provider.baseUrl, caller)
+            : () => undefined;
+          try {
+            assertMayStart();
+            return await gateway.dispatcher.createChatCompletion(provider, request, context);
+          } finally {
+            release();
           }
-        }
-      }
+        },
+      });
+      await finishCapabilityCall({ workspaceDb, callId: call.id, status: 'succeeded' });
+      const content = response.choices[0]?.message.content;
+      return typeof content === 'string' ? sanitizeTitle(content) : null;
+    } catch (error) {
+      await finishCapabilityCall({
+        workspaceDb,
+        callId: call.id,
+        status: titleFinishStatus(error, signal),
+      });
+      throw error;
     }
-    await finish('succeeded');
-  } catch (error) {
-    await finish(titleFinishStatus(error, signal)).catch(() => undefined);
   }
+
+  return (input) => {
+    const { titleLogicalModelId } = runtimeConfig.current().gatewayConfig;
+    if (!titleLogicalModelId || !input.words.trim() || isPaused()) return;
+    nameThread(input, titleLogicalModelId).catch((error: unknown) =>
+      logRedactedErrorCause('thread_title_failed', error)
+    );
+  };
 }
 
 function titleFinishStatus(

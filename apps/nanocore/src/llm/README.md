@@ -23,6 +23,8 @@ NanoCore pins pi-ai `0.99.2` and consumes the vendored models.dev `2026-10-01` s
 
 - Every five minutes the Gateway uses a limit reset that expires soon. One pass runs at a time, and an account that fails does not stop the pass. The Gateway ends only after a running pass, for at most 1.5 seconds; a reset that is cut there keeps an unknown outcome in the Audit.
 
+- `title-generation.ts` names the Threads that Core opens for Tasks and Goals when `titleLogicalModelId` is set. The caller does not wait for it, and it changes only the name that the Thread started with.
+
 - `provider-subscription-operation-implementations.ts` exposes the deployment-admin App API for both supported provider families, and every production Gateway path dispatches through `PiAiGatewayClient`.
 
 - Internal worker inference accepts only its distinct inference-family live token plus the narrow transport contract; the authenticated AEP owns logical-model admission, admitted context/output minimums, and durable lineage; current members below those known minimums are excluded before Provider attempts. Privileged request fields remain server-owned, and worker-control or sandbox-binding values cannot authenticate inference. After closed-vocabulary validation, Worker Responses retain their admitted top-level local tools; the Pi boundary selects native local-tool admission from the resolved upstream API and member capability. Cross-protocol mappings retain standard function definitions without wrapping or clearing them.

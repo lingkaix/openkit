@@ -77,6 +77,13 @@ interface HistoryWriteRequest extends HistoryRequest {
   readonly requestId: string | null;
 }
 
+interface UpdateThreadInput extends HistoryWriteRequest {
+  readonly threadId: string;
+  readonly facts: PlainThreadFacts;
+  /** The name that the facts replace. A Thread that has another name by now stays as it is. */
+  readonly replaces: string | null;
+}
+
 function refuse(code: 'invalid_request' | 'forbidden' | 'not_found', check: string): never {
   throw new StorageOperationRefusalError(code, {
     owner: 'History',
@@ -293,12 +300,13 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     ...shared,
     op: 'history.thread.update',
     validateInput: (payload: unknown) => {
-      const { facts } = payload as { readonly facts?: PlainThreadFacts };
+      const { facts, replaces } = payload as Partial<UpdateThreadInput>;
       onlyFields(facts, ['name', 'updatedAt']);
       return {
-        ...parseWriteRequest(payload, ['threadId', 'facts']),
+        ...parseWriteRequest(payload, ['threadId', 'facts', 'replaces']),
         threadId: text(payload, 'threadId'),
         facts: facts ?? {},
+        replaces: replaces == null ? null : text(payload, 'replaces'),
       };
     },
     authorize: authorizeHistoryCaller,
@@ -307,15 +315,13 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       requested: (_ctx: StorageReadContext, input: { readonly threadId: string }) => input.threadId,
       key: (thread: Thread) => thread.id,
     },
-    handler: (
-      ctx: StorageWriteContext,
-      input: HistoryWriteRequest & { readonly threadId: string; readonly facts: PlainThreadFacts }
-    ): Thread =>
-      updateThread(
-        writerOf(ctx, input),
-        requireVisibleThread(ctx, input, input.threadId),
-        input.facts
-      ),
+    handler: (ctx: StorageWriteContext, input: UpdateThreadInput): Thread => {
+      const row = requireVisibleThread(ctx, input, input.threadId);
+      const { name, status } = row.thread;
+      if (input.replaces !== null && (name !== input.replaces || status !== 'active'))
+        return row.thread;
+      return updateThread(writerOf(ctx, input), row, input.facts);
+    },
   },
   turnCreate: {
     ...shared,

@@ -142,10 +142,11 @@ export async function openGoal(
   let { core } = opened;
   const { workspaceId } = seed.team;
   host.worker = (turn) => turn.start();
+  const others = provider.answer;
   provider.answer = (request: ModelRequest) => {
     const record = coordinatorRecord(request);
     const own = record && scripts.get(record.goal.goalId);
-    return own ? own({ record, results: resultsOf(request) }) : { text: 'Understood.' };
+    return own ? own({ record, results: resultsOf(request) }) : others(request);
   };
   const as =
     ({ session }: Person) =>

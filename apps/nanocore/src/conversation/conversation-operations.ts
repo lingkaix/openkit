@@ -49,7 +49,7 @@ export function createConversationOperations(
 } {
   const { dataRoot, runtimeConfig } = services;
   const assistant = createAssistantReplies(services, gateway, turns, handoffs);
-  const workers = createWorkerMessages(admission);
+  const workers = createWorkerMessages(admission, gateway.nameNewThread);
 
   const historyOf = (workspaceId: string, { caller, signal }: AdmittedOperationContext) => ({
     ...workspaceHistory(dataRoot, workspaceId, caller),

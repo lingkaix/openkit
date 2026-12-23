@@ -32,7 +32,7 @@ export function createGoalsModule(
   };
   return {
     owner: 'Goals',
-    operations: createGoalOperationImplementations(services, coordinator),
+    operations: createGoalOperationImplementations(services, coordinator, gateway.nameNewThread),
     readers: coordinator.readers,
     commandIntentChecks: { [PLAN_APPROVAL]: approvable, [COMPLETION_ACCEPTANCE]: approvable },
     start: async () => {

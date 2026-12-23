@@ -1,6 +1,7 @@
 import type { GOAL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { CoreServices } from './composition/core-module.js';
 import type { GoalCoordinator } from './internal-agents/goal-coordinator.js';
+import type { NameNewThread } from './llm/title-generation.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -28,7 +29,8 @@ const COORDINATOR_WORK: readonly string[] = [
 /** Only the operation entry supplies who gives a command: a person, or a Turn of the Coordinator. */
 export function createGoalOperationImplementations(
   { dataRoot, invoke }: Pick<CoreServices, 'dataRoot' | 'invoke'>,
-  coordinator: GoalCoordinator
+  coordinator: GoalCoordinator,
+  nameNewThread: NameNewThread
 ) {
   async function command(context: AdmittedOperationContext, input: OmitAuthority<Change>) {
     const byCoordinator =
@@ -53,6 +55,11 @@ export function createGoalOperationImplementations(
     );
     const { goal } = result.value;
     if (goal) void coordinator.changed(goal.workspaceId, goal.threadId);
+    if (goal && !result.replayed && input.operation === 'goal.create')
+      nameNewThread({
+        ...{ workspaceId: goal.workspaceId, threadId: goal.threadId, words: goal.intent },
+        actor: context.actorRef,
+      });
     return result.value;
   }
   async function view(
