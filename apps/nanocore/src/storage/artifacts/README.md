@@ -9,7 +9,7 @@ This directory owns admission and exact-byte payload operations for arbitrary-fi
 `file-records.ts` resolves the path of one version, and never substitutes another version.
 
 
-Run `pnpm --filter @openkit/nanocore exec vitest run src/storage/artifacts --maxWorkers=1` through the backlog CPU slot helper. `file-contract.test.ts` verifies the integrated shared Artifact schema. `src/artifacts.test.ts` covers acceptance, replay, audience and delivery of versions.
+Run `pnpm --filter @openkit/nanocore exec vitest run src/storage/artifacts --maxWorkers=1` through the backlog CPU slot helper. `file-contract.test.ts` verifies the integrated shared Artifact schema. `src/storage/artifacts.test.ts` covers acceptance, replay, audience and delivery of versions.
 
 
 `worker-credential-scan.ts` defines the generic bounded digest-window seam. Core selects original credential proof and uses the existing supervised retrieval service to scan private staged originals with overlap. The sidecar receives generic window lengths, encodings, digests and bounds only. Exact literal comparison remains in the streaming Core stage. Complete range coverage and an asynchronous complete-original digest check precede publication; failed or limited comparison never grants admission.

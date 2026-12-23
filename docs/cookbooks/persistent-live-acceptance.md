@@ -71,13 +71,7 @@ Obtain separate authorization for the selected deployment, Provider quota, sourc
 
 If this authorization or these live inputs are absent, record `SKIPPED` with the specific missing prerequisite before starting. For example: `SKIPPED: no authorized deployment, live MCP source, test recipient, or Provider quota supplied.` A skip leaves live acceptance unverified. Once the attempt starts, record a failed or incomplete observation instead of converting a runtime error into a skip.
 
-Run the offline admission checks independently:
-
-```bash
-pnpm --filter @openkit/nanocore exec vitest run src/external-trigger-command-behavior.test.ts src/runtime/external-trigger-service.test.ts --reporter=tap-flat
-```
-
-These checks exercise real admission and retained state. They do not run a real poll Worker, read a live source, generate a draft, or execute an approved effect. In particular, an admitted pending case without an AgentSession or Items is not a completed workload.
+An admitted pending case without an AgentSession or Items is not a completed workload.
 
 ### Execute And Observe
 
