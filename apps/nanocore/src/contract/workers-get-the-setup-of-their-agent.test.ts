@@ -17,6 +17,7 @@ import {
   endOfTask,
   IMAGE_ENVIRONMENT,
   type OutsideHost,
+  openBeforeTheHost,
   openWorkers,
   readTask,
   seedWorkers,
@@ -317,6 +318,34 @@ describe('the Skills of a Worker', () => {
     const remove = { workspaceId, skillId: SKILL, expectedRevision };
     ok(await core.call('catalog.skill-remove', remove, operator));
     expect(await refusal(core, host)).toContain(SKILL);
+  });
+
+  it('are still in the setup of its Agent when work that waited for its Host starts', async () => {
+    seed.needHost();
+    const { core: earlierCore, host } = await openBeforeTheHost(
+      seed,
+      authored({ agent: usesSkill })
+    );
+    const { workspaceId, owner } = seed.team;
+    const { dataRoot } = earlierCore;
+    const thread = { workspaceId, name: 'Work', visibility: 'workspace' };
+    const { id: threadId } = ok(await earlierCore.call('thread.create', thread, owner.session));
+    const skillSelections = [{ skillId: SKILL, digest: later }];
+    const work = { workspaceId, threadId, input: 'Do the work.', agentId: WORKER_AGENT };
+    const { id: turnId } = ok(
+      await earlierCore.call('turn.start', { ...work, skillSelections }, owner.session)
+    );
+    await earlierCore.stop();
+    await edit(join(dataRoot, 'config', AGENT_FILE), (agent) => {
+      agent.skills = [];
+    });
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const task = { workspaceId, threadId, turnId };
+    const { status, error } = await endOfTask(core, host, task, owner);
+    expect(status).toBe('failed');
+    expect(error.message).toContain(SKILL);
+    expect(host.turns).toEqual([]);
   });
 });
 

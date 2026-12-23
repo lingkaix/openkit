@@ -105,6 +105,13 @@ export async function readWorkerSupply(
       ? await readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER, signal)
       : undefined
   );
+  const captureCoverage = await getTurnCaptureCoverage(history, turn.id);
+  if (!captureCoverage)
+    throw new OperationError(
+      'worker-capture-unknown',
+      'The record of this work does not tell what may be kept of it. Start the work again.',
+      409
+    );
   const { nativeLogMaxBytes } = config.openKitConfig.policy?.workDataCapture ?? {};
   return {
     environment,
@@ -123,11 +130,7 @@ export async function readWorkerSupply(
       may.useVault
     ),
     observability: {
-      // A Turn without a recorded setting is not observed.
-      captureCoverage: (await getTurnCaptureCoverage(history, turn.id)) ?? {
-        scope: 'server',
-        value: 'off',
-      },
+      captureCoverage,
       audit: { required: true, formats: { preferred: 'ocsf-json' } },
       evidence: {
         collectBackendLogs: true,

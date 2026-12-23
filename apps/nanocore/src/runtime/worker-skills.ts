@@ -47,6 +47,16 @@ export async function readWorkerSkills(
       `This Agent uses Skills, which the adapter ${manifest.runtime.adapter} cannot take.`,
       409
     );
+  // The setup of the Agent can lose a Skill between the choice of the person and the start.
+  const lost = turn.skillSelections?.find(
+    (choice) => !named.some(({ id }) => id === choice.skillId)
+  );
+  if (lost)
+    throw new OperationError(
+      'worker-skill-unavailable',
+      `This work asks for the Skill ${lost.skillId}, which the setup of its Agent no longer includes.`,
+      409
+    );
   const skills: SuppliedSkill[] = [];
   const files: WorkerSupplyFile[] = [];
   for (const { id, digest: setupDigest } of named) {
