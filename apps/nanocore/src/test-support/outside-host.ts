@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
+  canonicalNativeEnvironment,
   HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
   HarnessCommandBodySchemas,
   HarnessCommandEnvelopeReaderSchema,
@@ -56,8 +57,23 @@ export interface HostReply {
 export const COMPLETED = { status: 'completed', stopReason: 'completed' };
 export const CANCELLED = { status: 'cancelled', stopReason: 'aborted' };
 
+/** The Sandbox in which a Worker runs, as Core asked the Host to open it. */
+export interface WorkerPlace {
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  readonly spec: any;
+  /** The files that Core sent into the Sandbox, by their slot and path. */
+  readonly files: ReadonlyMap<string, Buffer>;
+  /** The command that opened the session of the Harness. */
+  // biome-ignore lint/suspicious/noExplicitAny: Each case reads the fields of its own command.
+  readonly session: any;
+}
+
 /** One Turn inside a Sandbox, as the Worker sees it. */
 export class WorkerTurn {
+  /** The package that tells the Worker what it is, what it has and what it may do. */
+  // biome-ignore lint/suspicious/noExplicitAny: The package schema of Core is the owner.
+  readonly package: any;
+  readonly place: WorkerPlace;
   readonly lineage: Json & { readonly threadId: string; readonly turnId: string };
   /** The complete input that the agent reads. */
   readonly input: string;
@@ -71,9 +87,12 @@ export class WorkerTurn {
     // biome-ignore lint/suspicious/noExplicitAny: The wire of Core is the owner of the command.
     start: any,
     packaged: Buffer,
+    place: WorkerPlace,
     post: (path: string, body: unknown, headers: Json) => Promise<HostReply>
   ) {
-    const { snapshotId, scope, extensions } = JSON.parse(packaged.toString('utf8'));
+    this.package = JSON.parse(packaged.toString('utf8'));
+    this.place = place;
+    const { snapshotId, scope, extensions } = this.package;
     this.lineage = {
       launchId: scope.launchId,
       packageSnapshotId: snapshotId,
@@ -146,11 +165,11 @@ export class WorkerTurn {
     );
   }
 
-  /** Asks the model one question through Core, as the agent inside the Sandbox does. */
-  infer(question: string): Promise<HostReply> {
+  /** Asks a model one question through Core, as the agent inside the Sandbox does. */
+  infer(question: string, model = 'smart'): Promise<HostReply> {
     return this.#post(
       '/inference/v1/chat/completions',
-      { model: 'smart', stream: true, messages: [{ role: 'user', content: question }] },
+      { model, stream: true, messages: [{ role: 'user', content: question }] },
       { authorization: `Bearer ${this.#credentials.inference}` }
     );
   }
@@ -528,6 +547,7 @@ export class OutsideHost {
     };
     this.#sandboxes.set(id, {
       sandboxId: spec.sandboxId,
+      spec,
       facts,
       files: new Map(),
     });
@@ -652,6 +672,7 @@ export class OutsideHost {
     const ordinary = answers[command.operation];
     if (!ordinary) throw new Error(`The stand-in Harness has no answer for ${command.operation}.`);
     // The Worker software refuses a command that does not fit its contract, and so does the stand-in; the case then stops with the reason.
+    if (command.operation === 'session.open') sandbox.session = command.body;
     const answer: HarnessAnswer = error
       ? { body: { reasonCode: 'unsupported' }, disposition: 'refused' }
       : ((await this.answer(command)) ?? { body: ordinary, disposition: 'succeeded' });
@@ -700,7 +721,8 @@ export class OutsideHost {
     const packaged = [...sandbox.files].filter(([name]) => name.startsWith('package-config/'));
     const bytes = packaged.find(([name]) => name.includes(String(start.launchId)))?.[1];
     if (!bytes) throw new Error('Core started a Turn before its package arrived.');
-    sandbox.turn = new WorkerTurn(start, bytes, (path, body, headers) =>
+    const { spec, files, session } = sandbox;
+    sandbox.turn = new WorkerTurn(start, bytes, { spec, files, session }, (path, body, headers) =>
       this.#post(path, body, headers as Record<string, string>)
     );
     return sandbox.turn;
@@ -709,9 +731,11 @@ export class OutsideHost {
 
 interface Sandbox {
   readonly sandboxId: string;
+  readonly spec: unknown;
   readonly facts: Json;
   readonly files: Map<string, Buffer>;
   bindings?: Readonly<Record<string, string>> | undefined;
+  session?: unknown;
   turn?: WorkerTurn;
   /** The result that Core did not take yet. */
   unsettled?:
@@ -729,10 +753,16 @@ const EMPTY_HEAD = {
   manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
 };
 
+/** The environment that the Worker image brings along. */
+export const IMAGE_ENVIRONMENT = { EDITOR: 'vi', LANG: 'C.UTF-8' };
+
 /** What the Host finds in the Worker image. */
 const INSPECTED = {
   releaseIdentity: RELEASE,
-  environmentDefaults: { defaultsDigest: sha256('{}'), values: {} },
+  environmentDefaults: {
+    defaultsDigest: sha256(canonicalNativeEnvironment(IMAGE_ENVIRONMENT)),
+    values: IMAGE_ENVIRONMENT,
+  },
   platform: { architecture: 'amd64', os: 'linux' },
   storageLayout: {
     family: 'openkit-worker',
@@ -837,20 +867,28 @@ export async function seedWorkers(provider: ModelProvider) {
 
 export type WorkerSeed = Awaited<ReturnType<typeof seedWorkers>>;
 
+/** Changes the authored configuration in a Data Root whose Core does not run yet. */
+export type Author = (dataRoot: string) => Promise<void>;
+
 /** Starts one more copy of a seeded deployment. Its Host exists and is not connected yet. */
 export async function openBeforeTheHost(
-  seed: WorkerSeed
+  seed: WorkerSeed,
+  author?: Author
 ): Promise<{ core: Core; host: OutsideHost }> {
   const dataRoot = await copyRoot(seed.team.dataRoot);
+  await author?.(dataRoot);
   const place = await configureHost(dataRoot, seed.place.slots);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   return { core, host: new OutsideHost(place, seed.host) };
 }
 
 /** Starts one more copy of a seeded deployment with its Host, so that a case can lose its Core or its Host. */
-export async function openWorkers(seed: WorkerSeed): Promise<{ core: Core; host: OutsideHost }> {
+export async function openWorkers(
+  seed: WorkerSeed,
+  author?: Author
+): Promise<{ core: Core; host: OutsideHost }> {
   seed.needHost();
-  const opened = await openBeforeTheHost(seed);
+  const opened = await openBeforeTheHost(seed, author);
   await opened.host.connect();
   return opened;
 }
