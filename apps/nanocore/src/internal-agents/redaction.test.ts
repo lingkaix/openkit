@@ -26,14 +26,46 @@ describe('a value that every reader of a Thread sees', () => {
       'as the output of a shell',
       `user=bob password=${secret}\nexport AWS_SECRET_ACCESS_KEY="${secret} x"`,
     ],
+    [
+      'as a setting in YAML',
+      `env:\n- name: DB_PASSWORD\n  value: ${secret}\n- name: MODE\n  value: x`,
+    ],
     ['as headers', `Host: a.b\nAuthorization: Basic ${secret}\nSet-Cookie: id=${secret}; Path=/`],
     ['as the name of a member', { [`token=${secret}`]: 1 }],
     ['as the password in an address', `https://bob:${secret}@a.b/c`],
+    ['as the last words of a text that its server cut', `{"password":"two ${secret}`],
     ['as escaped JSON inside a log', `sent {\\"password\\":\\"${secret}\\"} to a.b`],
   ])('shows no secret that its name tells of: %s', (_, value) => {
     const shown = JSON.stringify(redactInternalAgentValue(value));
     expect(shown).not.toContain(secret);
     expect(shown).toContain('[redacted]');
+  });
+
+  it.each([
+    ['one JSON text', (rows: object[]) => JSON.stringify(rows)],
+    [
+      'lines of JSON after words',
+      (rows: object[]) => `Found:\n${rows.map((row) => JSON.stringify(row)).join('\n')}`,
+    ],
+    [
+      'one long line of words',
+      (rows: object[]) => `Found: ${rows.map((row) => JSON.stringify(row)).join(' ')}`,
+    ],
+  ])('is read only as far as the caller shows it: %s', (_, textOf) => {
+    const row = {
+      id: 1,
+      note: 'words',
+      password: secret,
+      setting: { key: 'token', value: secret },
+    };
+    const [few, many] = [20, 5_000].map((count) => {
+      const text = textOf(Array.from({ length: count }, () => row));
+      return JSON.stringify(redactInternalAgentValue({ content: [{ type: 'text', text }] }, 2_000));
+    }) as [string, string];
+    expect(many.slice(0, 1_000)).toBe(few.slice(0, 1_000));
+    expect(many.length).toBeGreaterThan(2_000);
+    expect(many.length).toBeLessThan(6_000);
+    expect(many).not.toContain(secret);
   });
 
   it('shows no private key', () => {

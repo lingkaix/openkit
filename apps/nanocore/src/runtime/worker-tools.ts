@@ -100,6 +100,8 @@ const REQUEST_BYTES = 512 * 1024;
  * the Thread gets them, also a model, so a long result is there for the Worker alone.
  */
 const SHOWN_BYTES = 16 * 1024;
+/** How much of a call is made ready for that, so that no secret ends behind what is shown. */
+const READ_FOR_SHOWN = 2 * SHOWN_BYTES;
 
 /** Live objects of Execution that a Tool call needs. */
 export interface WorkerToolPorts {
@@ -419,16 +421,16 @@ export function createWorkerTools(
       const checked = <T>(value: T): T | null => {
         try {
           createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(value).join('\n')));
-          return redactInternalAgentValue(value) as T;
+          return redactInternalAgentValue(value, READ_FOR_SHOWN) as T;
         } catch {
           return null;
         }
       };
-      const asked = isRecord(input) ? checked(input) : null;
+      const asked = isRecord(input) && jsonBytes(input) <= SHOWN_BYTES ? checked(input) : null;
       const answer = status === 'succeeded' && !isWithheld ? checked(result) : null;
       return {
         arguments: asked && jsonBytes(asked) <= SHOWN_BYTES ? asked : null,
-        result: answer && beginningOf(resultText(answer)),
+        result: answer && beginningOf(resultText(answer), jsonBytes(result)),
         error: status === 'succeeded' ? null : redactInternalAgentText(String(result.message)),
       };
     };
@@ -958,11 +960,11 @@ async function callingWorker(
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /** A text as far as a Thread keeps it. It says when something is missing. */
-function beginningOf(text: string): string {
+function beginningOf(text: string, byteLength: number): string {
   const beginning = boundedJsonText(text, SHOWN_BYTES);
   return beginning === text
     ? text
-    : `${beginning}\n[The rest of this result is not kept. It has ${Buffer.byteLength(text)} bytes.]`;
+    : `${beginning}\n[The rest of this result is not kept. It has ${byteLength} bytes.]`;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
