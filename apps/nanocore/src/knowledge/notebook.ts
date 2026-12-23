@@ -1348,7 +1348,7 @@ export class KnowledgeNotebook {
       '--format=%H',
       revision,
       '--',
-      path,
+      `pages/${path}`,
     ]);
     const { entries: _entries, ...record } = await this.inspectRevisionAsync(introduced.trim());
     return record;

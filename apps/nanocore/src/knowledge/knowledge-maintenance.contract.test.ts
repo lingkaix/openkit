@@ -405,6 +405,9 @@ it('Knowledge Manager: publishes on the authority that the Workspace gave, excep
   expect(published).toMatchObject({ outcome: 'published' });
   expect((await pages()).notebookRevision).toBe(published.notebookRevision);
   expect(await read('bread')).toContain('twelve minutes');
+  // A page that the Agent wrote on that authority counts in a search like one of a person.
+  const { selected } = ok(await call('knowledge.retrieval', { query: 'dough' }));
+  expect(selected.map(({ reference }: Any) => reference.objectId)).toContain('bread');
   const [latest] = ok(await call('knowledge.notebook.history', {})).revisions;
   expect(latest).toMatchObject({
     revision: published.notebookRevision,
