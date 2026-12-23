@@ -515,15 +515,29 @@ it('publishes announced content once, when all of it came in order and is what w
   ]);
 });
 
+/** Gives a Turn this many more observations, as they would be stored. */
+function fillWith(turnId: string, count: number): void {
+  const { rows } = storedOf(turnId);
+  const insert = fixture.workspace.prepare(
+    'INSERT INTO control_work_observations (turn_id, sequence, id, schema_version, record_json) VALUES (?, ?, ?, 1, ?)'
+  );
+  fixture.workspace.transaction(() => {
+    for (let seq = rows + 1; seq <= rows + count; seq += 1) {
+      const record = { ...seen(`o${seq}`), v: 1, seq, turnId };
+      insert.run(turnId, seq, record.id, JSON.stringify(record));
+    }
+  })();
+}
+
 it('takes the room for all of the content when it is announced, or for none of it', async () => {
   const { id } = await runningTurn();
   const core = as(CORE_CALLER);
   // Two parts of a Worker take seven units: four rows, and a receipt for each thing that it sends.
   const { units } = TURN_OBSERVATION_LIMITS;
-  const many = Array.from({ length: units - 7 }, (_, n) => seen(`o${n}`));
+  fillWith(id, units - 7);
   const fits = announcing('fits', ['one', 'two']);
   const late = announcing('late', ['one', 'two']);
-  expect(await recordAll(core, id, [...many, fits.observation])).toBe('open');
+  expect(await recordAll(core, id, [fits.observation])).toBe('open');
   expect(await recordAll(core, id, [late.observation])).toBe('full');
   const changed = announcing('late', ['one', 'other']);
   await expect(recordAll(core, id, [changed.observation])).rejects.toMatchObject({
@@ -549,7 +563,7 @@ it('takes the room for all of the content when it is announced, or for none of i
   });
 
   const tight = await runningTurn();
-  expect(await recordAll(core, tight.id, [...many, seen('one more')])).toBe('open');
+  fillWith(tight.id, units - 6);
   expect(await recordAll(core, tight.id, [fits.observation])).toBe('full');
   expect(storedOf(tight.id).rows).toBe(units - 6);
 });
@@ -608,15 +622,12 @@ it('fits content to the last unit and byte, and gives back the room of what neve
   }
 
   // The parts that a Worker does not send take no room. Those that Core refuses still get receipts.
-  for (const [ends, unitsLeft] of [
-    ['by the Worker', units - 7],
-    ['by Core', units - 7],
-  ] as const) {
+  for (const endedBy of ['Worker', 'Core']) {
     const turn = await runningTurn();
     const native = announcing('native', ['one', 'two', 'three']);
     await recordAll(core, turn.id, [native.observation]);
     await recordObservationContent(core, turn.id, native.part(0));
-    if (ends === 'by Core')
+    if (endedBy === 'Core')
       await recordObservationContent(core, turn.id, native.part(1, { data: null }));
     else
       await recordAll(core, turn.id, [
@@ -628,8 +639,8 @@ it('fits content to the last unit and byte, and gives back the room of what neve
           },
         },
       ]);
-    const many = Array.from({ length: unitsLeft }, (_, n) => seen(`o${n}`));
-    expect(await recordAll(core, turn.id, many)).toBe('open');
+    fillWith(turn.id, units - 8);
+    expect(await recordAll(core, turn.id, [seen('the last')])).toBe('open');
     expect(await recordAll(core, turn.id, [seen('one more')])).toBe('full');
   }
 });
