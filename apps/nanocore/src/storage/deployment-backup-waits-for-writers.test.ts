@@ -15,11 +15,7 @@ it('A-STO-34: a deployment backup holds the whole change of a notebook that bega
     ...team,
     dataRoot: await copyRoot(team.dataRoot),
   }));
-  const operations = createDataRootAdminOperationImplementations(
-    dataRoot,
-    undefined,
-    async () => () => {}
-  );
+  const operations = createDataRootAdminOperationImplementations(dataRoot);
   const steps = ['first', 'second'];
   const places = [
     { scope: { kind: 'server' as const }, directory: 'server/knowledge' },

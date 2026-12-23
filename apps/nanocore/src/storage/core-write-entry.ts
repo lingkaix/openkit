@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -152,8 +153,12 @@ function assertTargetNotHeld(dataRoot: string, target: StorageDbTarget): void {
   assertScopeAdmitted(dataRoot, kind === 'user' ? 'user' : 'workspace', id);
 }
 
-/** Stands for all files outside the Workspaces, beside the ids of the Workspaces. */
-const SERVER_FILES = 'server';
+/** Counts the work of `asFileWriter`, beside the ids of the Workspaces. */
+const FILE_WRITERS = 'server';
+/** How long a copy of the whole deployment waits for work that began before it. Others wait meanwhile. */
+const FILE_WRITERS_END_MS = 10_000;
+/** The counted work that the current code is part of. It is over when that work ended. */
+const fileWriter = new AsyncLocalStorage<{ readonly client: object; isOver: boolean }>();
 
 /**
  * Single Main-thread client for the generic off-Main SQLite worker transport.
@@ -390,23 +395,34 @@ export class CoreStorageClient {
    * after it entered, never before; the worker compares it with Core at each use.
    */
   enterWorkspace(workspaceId: string): () => void {
-    if (this.pauses > 0 || this.insideOf(workspaceId).freezes > 0)
+    if ((this.pauses > 0 && !this.isInFileWriter()) || this.insideOf(workspaceId).freezes > 0)
       throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
     return this.enter(workspaceId);
   }
 
   /**
-   * Admits one writer of files that belong to the Server or to a person, and returns the function that
-   * ends its work. It waits while a copy of the whole deployment is made. Work inside a Workspace must
-   * not wait here, because the copy waits for that work.
+   * Runs work that changes files, together with all that the change still owes to a database, so that a
+   * copy of the whole deployment holds all of it or nothing. The work waits to begin while such a copy
+   * is made. Work that is part of counted work does not wait, because the copy waits for it.
    */
-  async enterServerFiles(): Promise<() => void> {
-    await this.waitUntil(
-      () => this.pauses === 0,
-      this.resolveSubmissionDeadline(undefined),
-      undefined
-    );
-    return this.enter(SERVER_FILES);
+  async asFileWriter<T>(fn: () => Promise<T>): Promise<T> {
+    const deadline = this.resolveSubmissionDeadline(undefined);
+    // The last look at the pauses and the entry are one step, so no copy can begin between them.
+    while (this.pauses > 0 && !this.isInFileWriter())
+      await this.waitUntil(() => this.pauses === 0, deadline, undefined);
+    const leave = this.enter(FILE_WRITERS);
+    const work = { client: this, isOver: false };
+    try {
+      return await fileWriter.run(work, fn);
+    } finally {
+      work.isOver = true;
+      leave();
+    }
+  }
+
+  private isInFileWriter(): boolean {
+    const work = fileWriter.getStore();
+    return work?.client === this && !work.isOver;
   }
 
   /**
@@ -415,7 +431,7 @@ export class CoreStorageClient {
    * `fn` may hold them. It refuses when the work does not end in time.
    */
   async withoutFileWriters<T>(fn: () => Promise<T>): Promise<T> {
-    const deadline = this.resolveSubmissionDeadline(undefined);
+    const deadline = this.resolveSubmissionDeadline(FILE_WRITERS_END_MS);
     this.pauses += 1;
     try {
       const isQuiet = () => [...this.inside.values()].every(({ entries }) => entries === 0);

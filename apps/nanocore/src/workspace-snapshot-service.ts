@@ -55,45 +55,15 @@ import {
 
 const STREAM_CHUNK_BYTES = 65_536;
 
-const dataRootPublisherGates = new Map<string, Promise<void>>();
-
-/**
- * Serializes Data Root hot backups against Workspace backup/restore/lifecycle publishers so
- * `backup.create` (RG-TA-10) observes a clean quiescent filesystem & database boundary.
- */
-export async function pauseDataRootWorkspacePublishers(dataRoot: string): Promise<() => void> {
-  const key = resolveDataRootPath(dataRoot);
-  const previous = dataRootPublisherGates.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chained = previous.then(() => current);
-  dataRootPublisherGates.set(key, chained);
-  await previous;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    release();
-    if (dataRootPublisherGates.get(key) === chained) {
-      dataRootPublisherGates.delete(key);
-    }
-  };
-}
-
-/** Runs one Workspace backup/restore publisher while participating in the Data Root pause gate. */
-export async function withWorkspacePublisherGate<T>(
+/** Runs one change of the backups, exports or lifecycle of a Workspace, one after the other. */
+export function withWorkspacePublisherGate<T>(
   dataRoot: string,
   workspaceId: string,
   fn: () => Promise<T>
 ): Promise<T> {
-  const releaseGlobal = await pauseDataRootWorkspacePublishers(dataRoot);
-  try {
-    return await withWorkspaceMembershipGate(dataRoot, workspaceId, fn);
-  } finally {
-    releaseGlobal();
-  }
+  return getCoreStorageClient(dataRoot).asFileWriter(() =>
+    withWorkspaceMembershipGate(dataRoot, workspaceId, fn)
+  );
 }
 
 export function requireAdministratorCaller(caller: StorageCaller): void {

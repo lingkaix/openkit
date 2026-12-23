@@ -8,12 +8,37 @@ import {
 } from '../operation-invocation.js';
 import type { FileBodyHandler } from '../operation-json-routes.js';
 import type { CommandIntentCheck } from '../pending-request-operations.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreModule, CoreServices, LiveFacts } from './core-module.js';
 import { createModules } from './modules.js';
 
 const UPDATE_COORDINATION_OPERATIONS: ReadonlySet<JsonOperationId> = new Set([
   'app-update.prepare',
   'app-update.start',
+]);
+
+/**
+ * Every other command counts as one writer of files from its admission to its answer. So a deployment
+ * backup, which waits for the writers, holds the whole command or nothing of it. These commands wait
+ * for a model, a build, another service or the other commands, so the backup does not wait for them.
+ * The owner of the files counts each change that is made inside them.
+ */
+const NOT_ONE_FILE_CHANGE: ReadonlySet<JsonOperationId> = new Set([
+  ...UPDATE_COORDINATION_OPERATIONS,
+  'backup.create',
+  'action.call',
+  'administration.conversation-submit',
+  'composer.transcribe',
+  'knowledge.context.prepare',
+  'knowledge.maintain',
+  'knowledge.retrieval',
+  'knowledge.server.maintain',
+  'knowledge.server.tell',
+  'knowledge.tell',
+  'memory.maintain',
+  'memory.tell',
+  'notification.send',
+  'workspace.repository-supply',
 ]);
 
 /** Tracks live mutating commands at Entry while excluding app-update coordination commands that poll preflight. */
@@ -69,6 +94,10 @@ export function composeCore(
   const commandIntentChecks: Record<string, CommandIntentCheck> = {};
   const mutatingCounter = createInFlightMutatingCommandCounter();
   const trackMutating = mutatingCounter.trackMutating;
+  const trackCommand: CoreComposition['trackMutating'] = (id, run) =>
+    trackMutating(id, () =>
+      NOT_ONE_FILE_CHANGE.has(id) ? run() : getCoreStorageClient(base.dataRoot).asFileWriter(run)
+    );
   let engine: EntryPort | undefined;
   const services: CoreServices = {
     ...base,
@@ -90,7 +119,9 @@ export function composeCore(
     join(fileBodies, module.fileBodies, module.owner);
     join(commandIntentChecks, module.commandIntentChecks, module.owner);
   }
-  engine = createOperationEngine(operations, admission, { trackMutating }) as EntryPort;
+  engine = createOperationEngine(operations, admission, {
+    trackMutating: trackCommand,
+  }) as EntryPort;
   return {
     services,
     modules,

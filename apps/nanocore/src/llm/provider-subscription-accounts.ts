@@ -33,6 +33,7 @@ import { createDirectoryExclusive, ensureCanonicalDirectory } from '@openkit/sto
 import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import {
@@ -2539,27 +2540,30 @@ export class ProviderSubscriptionAccountManager {
     operation: () => Promise<T>,
     audit?: ProviderSubscriptionAuditContext
   ): Promise<T> {
-    let result: T;
-    try {
-      result = await this.credentialAudit.run(
-        audit ?? this.credentialAudit.getStore() ?? {},
-        operation
-      );
-    } catch (error) {
-      const normalized = normalizeAccountError(error);
+    // A refresh changes the Vault outside of any command.
+    return getCoreStorageClient(this.coreDb.dataRoot).asFileWriter(async () => {
+      let result: T;
       try {
-        await this.recordLifecycleAudit(action, pair, 'failed', normalized.code, audit);
+        result = await this.credentialAudit.run(
+          audit ?? this.credentialAudit.getStore() ?? {},
+          operation
+        );
+      } catch (error) {
+        const normalized = normalizeAccountError(error);
+        try {
+          await this.recordLifecycleAudit(action, pair, 'failed', normalized.code, audit);
+        } catch {
+          throw persistenceError();
+        }
+        throw normalized;
+      }
+      try {
+        await this.recordLifecycleAudit(action, pair, 'succeeded', null, audit);
       } catch {
         throw persistenceError();
       }
-      throw normalized;
-    }
-    try {
-      await this.recordLifecycleAudit(action, pair, 'succeeded', null, audit);
-    } catch {
-      throw persistenceError();
-    }
-    return result;
+      return result;
+    });
   }
 
   /**

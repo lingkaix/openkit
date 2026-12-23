@@ -1,5 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -171,26 +172,67 @@ it('waits for a writer of files inside, and admits no new one', async () => {
 });
 
 it('A-STO-34: a copy of the deployment waits for every writer of files, and lets no new one begin', async () => {
-  const leaves = [client.enterWorkspace(fixture.workspaceId), await client.enterServerFiles()];
   const order: string[] = [];
+  let finish = () => {};
+  const mayFinish = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const leave = client.enterWorkspace(fixture.workspaceId);
+  const change = client.asFileWriter(async () => {
+    await mayFinish;
+    // Work that the copy waits for goes on: it enters a Workspace and starts work that outlasts it.
+    client.enterWorkspace(fixture.workspaceId)();
+    void client.asFileWriter(async () => {
+      await delay(50);
+      order.push('its last part ended');
+    });
+    order.push('change ended');
+  });
   const copy = client.withoutFileWriters(async () => {
     order.push('copied');
     await read(workspace());
   });
   expect(() => client.enterWorkspace(fixture.workspaceId)).toThrow('temporarily frozen');
-  const next = client.enterServerFiles().then((leave) => {
+  const next = client.asFileWriter(async () => {
     order.push('next change');
-    leave();
   });
   // The writers inside can still finish their work in the database.
   expect(await read(workspace())).toEqual([]);
-  for (const leave of leaves) {
-    order.push('change ended');
-    leave();
-  }
+  finish();
+  await change;
+  leave();
   await Promise.all([copy, next]);
-  expect(order).toEqual(['change ended', 'change ended', 'copied', 'next change']);
+  expect(order).toEqual(['change ended', 'its last part ended', 'copied', 'next change']);
   client.enterWorkspace(fixture.workspaceId)();
+});
+
+it('A-STO-34: a change that begins at the same moment as a copy ends before the copy or begins after it', async () => {
+  for (let ticks = 0; ticks < 8; ticks += 1) {
+    let writing = 0;
+    const change = client.asFileWriter(async () => {
+      writing += 1;
+      await delay(20);
+      writing -= 1;
+    });
+    for (let tick = 0; tick < ticks; tick += 1) await Promise.resolve();
+    const seen = await client.withoutFileWriters(async () => {
+      const before = writing;
+      await delay(5);
+      return [before, writing];
+    });
+    expect(seen, `${ticks}`).toEqual([0, 0]);
+    await change;
+  }
+  // Two copies that overlap: the waiting change must not begin between their ends.
+  let isCopied = false;
+  const first = client.withoutFileWriters(() => delay(20));
+  const waiting = client.asFileWriter(async () => isCopied);
+  const second = client.withoutFileWriters(async () => {
+    await delay(60);
+    isCopied = true;
+  });
+  await Promise.all([first, second]);
+  expect(await waiting).toBe(true);
 });
 
 it('lets nested work join only the freeze that is still held for the same Workspace', async () => {

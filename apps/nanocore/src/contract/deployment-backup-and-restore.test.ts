@@ -281,7 +281,35 @@ describe('a backup of the whole deployment', () => {
       const input = { workspaceId: place, query: marker, sourceScope: 'server' };
       accepted.push({ operation: 'knowledge.retrieval', input, reader, marker });
     });
-    const people = Promise.all([keepSecrets, upkeep, ...[owner, member, outsider].map(remember)]);
+    // A change of the configuration is a file, and Core keeps its Audit in a database.
+    const configure = work(async (turn) => {
+      const origin = `https://web-${turn}.example.invalid`;
+      const { session } = administrator;
+      const id = 'server.jsonc';
+      const { content, file: state } = ok(await core.call('runtime.file-read', { id }, session));
+      const server = { ...JSON.parse(content).server, cors: { origins: [origin] } };
+      const next = JSON.stringify({ ...JSON.parse(content), server });
+      const change = { id, kind: 'server', content: next, expectedRevision: state.revision };
+      ok(await core.call('runtime.file-update', change, session));
+    });
+    /** How many changes of the configuration the Audit of a deployment names. */
+    const recordedChanges = async (from: Core) => {
+      let count = 0;
+      for (let cursor: string | undefined; ; ) {
+        const input = { limit: 100, ...(cursor === undefined ? {} : { cursor }) };
+        const listed = ok(await call(from, 'audit.server-list', input));
+        const actions = listed.auditEvents.map(({ action }: { action: string }) => action);
+        count += actions.filter((action: string) => action === 'server.config.update').length;
+        if (!listed.nextCursor) return count;
+        cursor = listed.nextCursor;
+      }
+    };
+    const people = Promise.all([
+      keepSecrets,
+      upkeep,
+      configure,
+      ...[owner, member, outsider].map(remember),
+    ]);
     const backups: { backupId: string; before: typeof accepted }[] = [];
     try {
       for (let round = 0; round < 3; round += 1) {
@@ -304,6 +332,9 @@ describe('a backup of the whole deployment', () => {
         const reply = await core.call(operation, { ...input }, reader);
         expect(ok(reply) && reply.raw).toContain(marker);
       }
+      const { content } = ok(await call(core, 'runtime.file-read', { id: 'server.jsonc' }));
+      const last = /web-(\d+)\.example/.exec(content);
+      expect(await recordedChanges(core)).toBe(last ? Number(last[1]) + 1 : 0);
       await core.stop();
     }
   });

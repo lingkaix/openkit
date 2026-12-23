@@ -4,7 +4,6 @@ import { searchWorkspaceName } from '../workspace/workspace-search.js';
 import { recoverWorkspaceLifecyclesOffMain } from '../workspace-lifecycle-service.js';
 import { createWorkspaceOperations, registerWorkspaceRoutes } from '../workspace-operations.js';
 import { ensurePersonalWorkspace, recoverRestoringWorkspaces } from '../workspace-provisioning.js';
-import { pauseDataRootWorkspacePublishers } from '../workspace-snapshot-service.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Workspace: personal and shared Workspace lifecycle, projections, membership, sharing, and backups. */
@@ -34,11 +33,7 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
       registerWorkspaceRoutes(app, { admission, dataRoot });
     },
     operations: {
-      ...createDataRootAdminOperationImplementations(
-        dataRoot,
-        fileAdmission,
-        pauseDataRootWorkspacePublishers
-      ),
+      ...createDataRootAdminOperationImplementations(dataRoot, fileAdmission),
       ...createWorkspaceOperations({ dataRoot, runtimeConfig, fileAdmission }),
     },
   };

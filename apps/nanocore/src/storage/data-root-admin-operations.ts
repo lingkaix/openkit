@@ -61,9 +61,6 @@ type DataRootImplementations = {
   ) => OperationOutput<K> | Promise<OperationOutput<K>>;
 };
 
-/** Seals publisher admission, drains accepted work and returns the release for this Data Root. */
-export type PauseDataRootPublishers = (dataRoot: string) => Promise<(() => void) | null>;
-
 /** A Workspace whose databases Core cannot close, because one of them is damaged or in use. */
 class WorkspaceNotHeldError extends Error {
   constructor(workspaceId: string, cause: unknown) {
@@ -138,12 +135,10 @@ async function withDatabasesHeld<T>(
  *
  * @param dataRoot Admitted storage root, or null when unavailable.
  * @param fileAdmission Existing configured file capacity owner.
- * @param pausePublishers Complete hold for publishers outside the native SQL pool, when proved.
  */
 export function createDataRootAdminOperationImplementations(
   dataRoot: string | null,
-  fileAdmission?: FileStorageAdmission,
-  pausePublishers?: PauseDataRootPublishers
+  fileAdmission?: FileStorageAdmission
 ) {
   return {
     'storage.layout-report': async () => {
@@ -184,15 +179,6 @@ export function createDataRootAdminOperationImplementations(
         return failure('Data-root backup is unavailable.', 'data_root_backup_unavailable', 503);
       }
 
-      const resumePublishers = await pausePublishers?.(dataRoot);
-      if (!resumePublishers) {
-        return failure(
-          'Data-root writers could not join the backup pause.',
-          'data_root_backup_unavailable',
-          503
-        );
-      }
-
       const backupId = allocateEntityId('drb');
       const backupRoot = dataRootBackupRoot(dataRoot, backupId);
       const startedAt = new Date().toISOString();
@@ -222,8 +208,6 @@ export function createDataRootAdminOperationImplementations(
           400,
           error
         );
-      } finally {
-        resumePublishers();
       }
     },
 
