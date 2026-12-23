@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
@@ -67,9 +68,14 @@ it('Deleted discloses only the initiating person’s archive outcome', async () 
   const requestId = randomUUID();
   const input = { workspaceId, deleteAfter: true };
   const result = ok(await core.call('workspace.archive', input, owner.session, requestId));
-  // The person also learns which backup is left of the Workspace.
-  const remainingBackupIds = [expect.stringMatching(/^wsbak_/)];
-  expect(result).toEqual({ workspaceId, state: 'deleted', remainingBackupIds });
+  // The person also learns which backups are left. Core can have made one of its own meanwhile.
+  const backups = await readdir(join(dataRoot, 'server', 'backups', 'workspaces', workspaceId));
+  expect(backups).not.toEqual([]);
+  expect({ ...result, remainingBackupIds: result.remainingBackupIds.toSorted() }).toEqual({
+    workspaceId,
+    state: 'deleted',
+    remainingBackupIds: backups.toSorted(),
+  });
   expect(ok(await core.call('workspace.archive', input, owner.session, requestId))).toEqual(result);
   for (const actor of [administrator, member]) {
     const denied = await core.call('workspace.archive', input, actor.session, requestId);

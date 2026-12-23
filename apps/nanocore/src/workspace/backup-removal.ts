@@ -1,5 +1,5 @@
-import { WorkspaceBackupIdSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { WorkspaceBackupIdSchema } from '@openkit/protocol/retained';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { OperationError } from '../operation-error.js';
