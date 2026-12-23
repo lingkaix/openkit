@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -220,5 +221,35 @@ describe('evidence of a Worker transcript', () => {
       contentDigests: late.bundles[0].contentDigests,
       transcriptSummary: expect.stringContaining('events.jsonl: kept.'),
     });
+  });
+
+  it('completes the Turn when the directory of its evidence is a file, and says the files arrived and were not kept', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = async (turn) => {
+      await turn.start();
+      turn.say('The files arrive, and the place will not hold them.');
+      const packageSnapshotId = String(turn.lineage.packageSnapshotId);
+      const bundleId = `evb_${sha256Hex(`worker-transcript:${packageSnapshotId}`).slice(0, 24)}`;
+      const directory = join(
+        core.dataRoot,
+        'workspaces',
+        workspaceId,
+        'evidence',
+        'backend',
+        bundleId
+      );
+      mkdirSync(join(directory, '..'), { recursive: true });
+      writeFileSync(directory, 'not-a-directory');
+      accepted(await turn.finish());
+    };
+    const task = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    const { bundles, record } = await evidenceOf(core, task.turnId);
+    expect(bundles).toEqual([]);
+    expect(record.transcriptSummary).toContain('events.jsonl: arrived, not kept');
+    expect(record.transcriptSummary).toContain('items.jsonl: arrived, not kept');
+    await host.disconnect();
+    await core.stop();
   });
 });

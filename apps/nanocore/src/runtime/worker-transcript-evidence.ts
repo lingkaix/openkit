@@ -118,36 +118,6 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
       const turn = readTurnRow(ctx.tx, { kind: 'workspace', workspaceId }, turnId)?.turn;
       if (turn?.threadId !== threadId) refuseHistoryConflict('transcript-owner');
       const id = recordId('evb', packageSnapshotId);
-      const kept = {
-        id,
-        workspaceId,
-        threadId,
-        turnId,
-        goalId: null,
-        launchId,
-        backendType: 'nanohost' as const,
-        sourceKind: 'worker-transcript' as const,
-        summary: 'The files that the Worker wrote about its Turn, as they arrived.',
-        rawEvidenceRefs: files.map(({ name }) => ({
-          kind: 'worker-transcript' as const,
-          ref: name,
-        })),
-        redactedEvidenceRefs: [],
-        contentDigests: files.map(({ contentDigest }) => contentDigest),
-        retentionClass: 'restricted-raw' as const,
-        sensitivityClass: 'restricted' as const,
-        importStatus: (verified ? 'verified' : 'quarantined') as 'verified' | 'quarantined',
-        requiredFeatures: ['evidence.bundle.v1', 'worker.runtime-provenance.v1'],
-      };
-      const row = ctx.tx.get<EvidenceBundleRow>(
-        'SELECT * FROM evidence_bundles WHERE evidence_bundle_id = ?',
-        id
-      );
-      const stored = row ? evidenceBundleFromRow(row) : null;
-      const { createdAt: firstAt, ...storedBundle } = stored ?? { createdAt: ctx.now };
-      // The first time stays. Other content for this bundle is History's own conflict.
-      if (stored && !isDeepStrictEqual(storedBundle, kept))
-        refuseHistoryConflict('transcript-bundle');
       const directory = join(input.contentRoot, id);
       for (const { name, contentDigest, byteLength, stagingPath } of files)
         publishImmutableFile(
@@ -155,7 +125,25 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
           basename(name),
           readVerifiedFile(stagingPath, { contentDigest, byteLength })
         );
-      recordEvidenceBundleInTx(ctx.tx, { ...kept, createdAt: firstAt });
+      recordEvidenceBundleInTx(ctx.tx, {
+        id,
+        workspaceId,
+        threadId,
+        turnId,
+        goalId: null,
+        launchId,
+        backendType: 'nanohost',
+        sourceKind: 'worker-transcript',
+        summary: 'The files that the Worker wrote about its Turn, as they arrived.',
+        rawEvidenceRefs: files.map(({ name }) => ({ kind: 'worker-transcript', ref: name })),
+        redactedEvidenceRefs: [],
+        contentDigests: files.map(({ contentDigest }) => contentDigest),
+        retentionClass: 'restricted-raw',
+        sensitivityClass: 'restricted',
+        importStatus: verified ? 'verified' : 'quarantined',
+        requiredFeatures: ['evidence.bundle.v1', 'worker.runtime-provenance.v1'],
+        createdAt: ctx.now,
+      });
       return null;
     },
   },

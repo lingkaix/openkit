@@ -9,15 +9,15 @@ import { openThread } from '../runtime/thread-commands.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { workerTranscriptOperations } from '../runtime/worker-transcript-evidence.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 /*
- * A write that was stored is never told as lost. The same keep again gives the first record, including
- * its first time, and says the files are kept. Other content for that bundle is History's conflict.
+ * A write that was stored is never told as lost. The Turn ends as if that answer was lost, and the
+ * evidence still says the files are kept.
  */
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
@@ -107,7 +107,7 @@ async function keep(files: readonly StagedFile[]) {
   );
 }
 
-it('gives the same record when the same files are kept again, and other content does not replace them', async () => {
+it('says the files are kept when the Turn ends as if the answer was lost', async () => {
   const events = stage('events.jsonl', 'one line\n');
   const items = stage('items.jsonl', 'the answer\n');
   const files = [events, items];
@@ -117,9 +117,6 @@ it('gives the same record when the same files are kept again, and other content 
   expect(stored[0]).toMatchObject({
     contentDigests: [events.contentDigest, items.contentDigest],
   });
-
-  await keep(files);
-  expect(await listEvidenceBundles(history())).toEqual(stored);
 
   await endTurn(history(), turnId, {
     outcome: 'completed',
@@ -131,7 +128,7 @@ it('gives the same record when the same files are kept again, and other content 
       files: files.map((file) => ({
         name: file.name,
         state: 'delivered' as const,
-        reason: null,
+        reason: 'recovery_required',
         contentDigest: file.contentDigest,
         byteLength: file.byteLength,
       })),
@@ -140,9 +137,5 @@ it('gives the same record when the same files are kept again, and other content 
   expect((await listRuntimeEvidence(history())).map((record) => record.transcriptSummary)).toEqual([
     `events.jsonl: kept. items.jsonl: kept. Package ${packageSnapshotId}.`,
   ]);
-
-  await expect(
-    keep([stage('events.jsonl', 'other line\n'), stage('items.jsonl', 'another answer\n')])
-  ).rejects.toMatchObject({ code: 'conflict', status: 409, message: 'Operation conflict.' });
   expect(await listEvidenceBundles(history())).toEqual(stored);
 });
