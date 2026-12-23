@@ -21,15 +21,15 @@ import {
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
-import * as executionStorage from '../storage/execution-turn-storage-ops.js';
+import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
+import { createWorkerLogin, planWorkerLogin } from '../runtime/worker-login.js';
 import { createStorageFixture } from '../test-support/storage-fixture.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
-import { createWorkerHarnessBroker } from './worker-harness-broker.js';
-import { createWorkerLogin, planWorkerLogin } from './worker-login.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { deadlineFromTimeoutMs } from './core-write-time.js';
+import * as executionStorage from './execution-turn-storage-ops.js';
 
 const ACCESS = 'access-token-of-the-login-owner';
 const REFRESH = 'refresh-token-that-never-leaves-core';
@@ -42,7 +42,7 @@ const cleanups: (() => Promise<void> | void)[] = [];
 vi.mock('../vault/vault-storage.js', async (original) => ({
   ...(await original<typeof vaultStorage>()),
 }));
-vi.mock('../storage/execution-turn-storage-ops.js', async (original) => ({
+vi.mock('./execution-turn-storage-ops.js', async (original) => ({
   ...(await original<typeof executionStorage>()),
 }));
 

@@ -1,14 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { CoreServices } from '../composition/core-module.js';
-import { createGatewayModule } from '../composition/gateway.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread } from '../runtime/work-history-writes.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   assertWorkerRawOutputFinalStatusOffMain,
   checkWorkerRawOutputAdmissionOffMain,
@@ -29,14 +21,22 @@ import {
   WorkerRawOutputBudgetExceededError,
   WorkerRawOutputPendingError,
   writeCapabilityCallCacheOffMain,
-} from './gateway-storage.js';
+} from '../capability/gateway-storage.js';
 import {
   finishCapabilityCall,
   recordUsage,
   stampCapabilityCallSchemaSnapshot,
   startCapabilityCall,
   writeGatewayRouteLineage,
-} from './usage-ledger.js';
+} from '../capability/usage-ledger.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { createGatewayModule } from '../composition/gateway.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread } from '../runtime/work-history-writes.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger contracts', () => {
   const fixtures: StorageFixture[] = [];
