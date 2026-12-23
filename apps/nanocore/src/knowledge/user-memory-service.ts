@@ -24,7 +24,6 @@ import {
   UserIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { KnowledgeRetrievalResponseSchema } from '@openkit/protocol/retained';
 import { STORAGE_LIMITS } from '@openkit/storage';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
@@ -109,10 +108,10 @@ import {
 } from './source-pointers.js';
 import { verifyPublishedGitRevisionAsync } from './workspace-knowledge-service.js';
 
-/** Deterministic User Memory operations registered by this service (excludes model-backed ask/tell/maintain). */
+/** Deterministic User Memory operations registered by this service (the search and the work of the Knowledge Manager have their own files). */
 type CoreMemoryHandlers = Omit<
   FamilyImplementations<typeof MEMORY_OPERATION_DEFINITIONS>,
-  'memory.ask' | 'memory.tell' | 'memory.maintain'
+  'memory.ask' | 'memory.search' | 'memory.tell' | 'memory.maintain'
 >;
 
 const SUPPRESSION_REQUIRED_FEATURES = ['openkit.memory-suppression.v1'] as const;
@@ -253,7 +252,7 @@ function suppressionPayloadDigest(payload: z.infer<typeof SuppressionPayloadSche
   return sha256Digest(JSON.stringify(payload));
 }
 
-async function readMemorySuppressionsAsync(
+export async function readMemorySuppressionsAsync(
   notebookRoot: string,
   userId: string,
   signal?: AbortSignal
@@ -422,7 +421,7 @@ function memoryPageFacts(path: string, content: string) {
   };
 }
 
-function mapMemoryError(error: unknown): never {
+export function mapMemoryError(error: unknown): never {
   if (error instanceof OperationError) throw error;
   if (error instanceof PendingRequestCommandError || error instanceof IdempotencyKeyConflictError) {
     throw new OperationError(error.code, error.message, error.status, { cause: error });
@@ -476,7 +475,7 @@ function mapMemoryError(error: unknown): never {
   throw error;
 }
 
-function requireSelfUserId(context: AdmittedOperationContext): string {
+export function requireSelfUserId(context: AdmittedOperationContext): string {
   const actor = publicOperationActor(context);
   if (context.caller.kind !== 'user' || context.caller.userId !== actor.userId) {
     throw new OperationError('memory_access_denied', 'Memory access denied.', 403);
@@ -602,7 +601,7 @@ async function verifyCapturedUserSources(
   }
 }
 
-function decodeUserSourcePointers(input: {
+export function decodeUserSourcePointers(input: {
   readonly userId: string;
   readonly knowledgeBaseId: string;
   readonly scopeSchemaText: string;
@@ -956,7 +955,7 @@ async function initializeUserMemoryInsideGate(
  * Lazily initializes an empty User Memory scope on first query (`memory.list` / `memory.search` /
  * `memory.source.register`) when never initialized before; fails closed if prior evidence exists.
  */
-async function ensureInitializedUserMemoryAsync(
+export async function ensureInitializedUserMemoryAsync(
   dataRoot: string,
   userId: string,
   caller: StorageCaller,
@@ -972,7 +971,8 @@ async function ensureInitializedUserMemoryAsync(
   );
 }
 
-async function findPrivateAssistantTimelineAsync(
+/** The private conversation of a person with the Assistant in one Workspace, if there is one. */
+export async function findPrivateAssistantTimelineAsync(
   dataRoot: string,
   workspaceId: string,
   userId: string,
@@ -3187,149 +3187,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
             committed.value.review,
             selected.changes
           );
-        });
-      } catch (error) {
-        mapMemoryError(error);
-      }
-    },
-
-    'memory.search': async (input, context) => {
-      try {
-        const userId = requireSelfUserId(context);
-        // Verify Workspace read admission and resolve caller's private Assistant Timeline.
-        await workspaceTarget(dataRoot, input.workspaceId, {
-          access: 'read',
-          signal: context.signal,
-        });
-        const timeline = await findPrivateAssistantTimelineAsync(
-          dataRoot,
-          input.workspaceId,
-          userId,
-          context.caller,
-          context.signal
-        );
-        if (!timeline || timeline.status === 'archived') {
-          throw new OperationError(
-            'memory_access_denied',
-            'Memory needs a private Assistant Timeline.',
-            403
-          );
-        }
-        const loaded = await ensureInitializedUserMemoryAsync(
-          dataRoot,
-          userId,
-          context.caller,
-          'memory-query:first-use',
-          context.signal
-        );
-        const files = await loaded.notebook.readContentAsync(loaded.notebookRevision);
-        const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-        const pointers = decodeUserSourcePointers({
-          userId,
-          knowledgeBaseId: loaded.knowledgeBaseId,
-          scopeSchemaText: loaded.scopeSchemaText,
-          rawSources,
-        });
-        const suppressed = new Set(
-          (await readMemorySuppressionsAsync(loaded.memoryRoot, userId, context.signal)).map(
-            ({ payload }) => payload.pageId
-          )
-        );
-        const pageScopeId = `page/user/${userId}/${loaded.knowledgeBaseId}`;
-        const normalizedQuery = input.query.trim().toLowerCase();
-        const splitTokens = normalizedQuery
-          .split(/[^\p{L}\p{N}]+/u)
-          .filter((token) => token.length > 0);
-        const tokens =
-          splitTokens.length > 0
-            ? splitTokens
-            : normalizedQuery.length > 0
-              ? [normalizedQuery]
-              : [];
-        const pinnedIds = new Set(
-          input.pinnedReferences
-            .filter((ref) => ref.scopeId === pageScopeId)
-            .map((ref) => ref.objectId)
-        );
-        const candidates: Array<{
-          readonly reference: { readonly scopeId: string; readonly objectId: string };
-          readonly revision: string;
-          readonly contentDigest: string;
-          readonly score: number;
-          readonly sourceReferences: string[];
-        }> = [];
-        for (const [path, content] of Object.entries(files)) {
-          const pageId = path.slice(0, -3);
-          if (suppressed.has(pageId)) continue;
-          const facts = memoryPageFacts(path, content);
-          if (!facts) continue;
-          const parsed = parseOkfDocument({ path, content });
-          if (!parsed.ok) continue;
-          try {
-            admitUserPageSources({ [path]: content }, pointers);
-          } catch (error) {
-            if (error instanceof NotebookError && error.code === 'invalid_request') continue;
-            throw error;
-          }
-          const pageStatus = stringFrontmatterField(parsed.document, 'openkit_status') ?? 'active';
-          if (!input.states.includes(pageStatus as (typeof input.states)[number])) continue;
-          const pageType = stringFrontmatterField(parsed.document, 'type');
-          if (input.types && (!pageType || !input.types.includes(pageType))) continue;
-          if (input.appliesTo) {
-            const pageApplies = stringListFrontmatterField(parsed.document, 'applies_to') ?? [];
-            if (!input.appliesTo.some((item) => pageApplies.includes(item))) continue;
-          }
-          const haystack = `${facts.title ?? ''}\n${content}`.toLowerCase();
-          let score = pinnedIds.has(pageId) ? 10 : 0;
-          for (const token of tokens) {
-            if (haystack.includes(token)) score += 1;
-          }
-          if (score === 0 && !pinnedIds.has(pageId)) continue;
-          const sourceReferences = stringListFrontmatterField(parsed.document, 'source_refs') ?? [];
-          candidates.push({
-            reference: { scopeId: pageScopeId, objectId: pageId },
-            revision: loaded.notebookRevision,
-            contentDigest: facts.digest,
-            score,
-            sourceReferences: [...sourceReferences],
-          });
-        }
-        candidates.sort(
-          (a, b) =>
-            b.score - a.score || compareCodeUnits(a.reference.objectId, b.reference.objectId)
-        );
-        const selected = candidates.slice(0, input.limit);
-        return KnowledgeRetrievalResponseSchema.parse({
-          workspaceId: input.workspaceId,
-          queryContext: {
-            serverId: 'nanocore',
-            workspaceId: input.workspaceId,
-            actor: context.actorRef,
-            threadId: timeline.id,
-          },
-          sourceScope: pageScopeId,
-          notebookRevision: loaded.notebookRevision,
-          caller: context.delivery === 'model' ? 'assistant' : 'app-api',
-          requestDigest: `sha256:${sha256CanonicalJson({
-            workspaceId: input.workspaceId,
-            query: input.query,
-            limit: input.limit,
-            states: input.states,
-            pinnedReferences: input.pinnedReferences,
-            types: input.types ?? null,
-            appliesTo: input.appliesTo ?? null,
-          })}`,
-          retrievalParameters: {
-            limit: input.limit,
-            pinnedReferences: input.pinnedReferences,
-            states: input.states,
-            sourceScope: 'user',
-            ...(input.types ? { types: input.types } : {}),
-            ...(input.appliesTo ? { appliesTo: input.appliesTo } : {}),
-          },
-          createdAt: new Date().toISOString(),
-          selected,
-          excluded: [],
         });
       } catch (error) {
         mapMemoryError(error);

@@ -33,6 +33,7 @@ import { contextIsExternallyInfluenced } from '../security/context-influence.js'
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import {
   type NotebookPage,
   type NotebookPages,
@@ -160,7 +161,7 @@ const searches = new Map<string, Promise<unknown>>();
 
 /** Ranks the open pages for a query. */
 async function rank(
-  { scope: { dataRoot, owner, signal }, actor, work }: KnowledgeAsker,
+  { scope: { dataRoot, signal }, actor, work }: KnowledgeAsker,
   notebook: NotebookPages,
   query: string
 ): Promise<RetrievalResult> {
@@ -173,26 +174,26 @@ async function rank(
   }
   // Most notebooks are open to every member, who then share one index.
   const audience = everyPageIsOpen ? 'everyone' : [actor.kind, actor.id, work ? 'thread' : 'self'];
-  const partition = JSON.stringify([
-    'knowledge',
-    owner.workspaceId,
-    notebook.knowledgeBaseId,
-    audience,
-  ]);
+  const { ownerScope, ownerRoot, pageScopeId } = notebook;
+  const partition = JSON.stringify(['knowledge', pageScopeId, audience]);
   const view = { scope: partition, documents };
-  const service = await getRetrievalService(dataRoot, notebook.workspaceRoot);
-  const key = `${notebook.workspaceRoot}\n${partition}`;
+  const service = await getRetrievalService(dataRoot, ownerRoot);
+  const key = `${ownerRoot}\n${partition}`;
   const search = (searches.get(key) ?? Promise.resolve())
     .catch(() => undefined)
     .then(async () => {
-      // The index is stored with the Workspace, so it waits like every other writer of its files.
-      const leave = getCoreStorageClient(dataRoot).enterWorkspace(owner.workspaceId);
-      try {
+      const publishAndSearch = async () => {
         await service.publish(view, await service.inspect(partition, signal), signal);
-        return await service.search(
+        return service.search(
           { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
           signal
         );
+      };
+      if (ownerScope.kind !== 'workspace') return publishAndSearch();
+      // The index is stored with the Workspace, so it waits like every other writer of its files.
+      const leave = getCoreStorageClient(dataRoot).enterWorkspace(ownerScope.workspaceId);
+      try {
+        return await publishAndSearch();
       } finally {
         leave();
       }
@@ -287,9 +288,9 @@ export function assertPagesUnchanged(
 }
 
 /**
- * Selects pages of the Workspace notebook for a query, and records the selection for running work.
+ * Selects pages of a notebook for a query, and records the selection for running work.
  *
- * @param notebook The notebook that the caller works with already. Without it, the current one.
+ * @param notebook The notebook that the caller works with already. Without it, the current one of the Workspace.
  */
 export async function retrieveKnowledge(
   asker: KnowledgeAsker,
@@ -391,7 +392,7 @@ export async function retrieveKnowledge(
     limit,
     states,
     pinnedReferences: pins.map((id) => refer(id).reference),
-    sourceScope: 'workspace' as const,
+    sourceScope: pinned.ownerScope.kind,
     ...(request.types ? { types: inOrder(request.types) } : {}),
     ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
   };
@@ -451,12 +452,23 @@ export function createKnowledgeRetrievalOperations({
 }: {
   readonly dataRoot: string;
   readonly serverId: string;
-}): Pick<OperationImplementations, 'knowledge.retrieval' | 'knowledge.context.prepare'> {
+}): Pick<
+  OperationImplementations,
+  'knowledge.retrieval' | 'knowledge.context.prepare' | 'memory.search'
+> {
   return {
     'knowledge.retrieval': async ({ workspaceId, ...request }, context) =>
       retrieveKnowledge(knowledgeAsker(dataRoot, serverId, workspaceId, context), request).catch(
         mapRetrievalError
       ),
+    'memory.search': async ({ workspaceId, ...request }, context) => {
+      const memory = await admitMemoryUse(dataRoot, workspaceId, context);
+      return retrieveKnowledge(
+        knowledgeAsker(dataRoot, serverId, workspaceId, context),
+        request,
+        await readMemoryPages(memory)
+      ).catch(mapRetrievalError);
+    },
     'knowledge.context.prepare': async ({ workspaceId, query, limit }, context) => {
       const { caller, excluded, retrievalTraceRef, selected } = await retrieveKnowledge(
         knowledgeAsker(dataRoot, serverId, workspaceId, context),

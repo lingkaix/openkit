@@ -63,7 +63,8 @@ function notebookOf(count: number, text = 'The ferry leaves at nine.'): Notebook
     });
   }
   const notebook = {
-    workspaceRoot: workspaceRoot(),
+    ownerRoot: workspaceRoot(),
+    ownerScope: { kind: 'workspace', workspaceId },
     revision: 'a'.repeat(40),
     knowledgeBaseId,
     pageScopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`,

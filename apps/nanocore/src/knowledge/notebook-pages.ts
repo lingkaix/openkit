@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { formatReferenceUri } from '@openkit/protocol';
+import { formatReferenceUri, type KnowledgeOwnerScope } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type { KnowledgeRetrievalExclusion } from '@openkit/protocol/retained';
 import { readOpenSources, type WorkSources } from '../runtime/source-lineage-read.js';
@@ -28,7 +28,7 @@ import {
 } from './workspace-knowledge-service.js';
 
 /*
- * The pages of a Workspace notebook as one answer may use them.
+ * The pages of a notebook as one answer may use them.
  *
  * A page is open when everything that it cites is open, through every step: a page made from a
  * private conversation stays closed to everybody who may not read that conversation. What closes a
@@ -59,11 +59,18 @@ export interface NotebookPage {
   /** What the page cites, in one order and without repeats. */
   readonly sourceReferences: readonly string[];
   readonly isOpen: boolean;
+  /** Whether no model may read it. */
+  readonly isSensitive: boolean;
 }
 
 /** A notebook at the revision that was current when it was read. */
 export interface NotebookPages {
-  readonly workspaceRoot: string;
+  /** Where the owner of the notebook keeps its indexes. */
+  readonly ownerRoot: string;
+  /** Where the originals of its Sources are. */
+  readonly rawRoot: string;
+  /** Whose notebook it is. */
+  readonly ownerScope: KnowledgeOwnerScope;
   readonly notebook: KnowledgeNotebook;
   readonly revision: string;
   readonly knowledgeBaseId: string;
@@ -100,33 +107,41 @@ export interface NotebookPages {
 /** How many pages one step reads before other work gets its turn. */
 const PAGES_PER_STEP = 8;
 
-function readPage(id: string, content: string): Omit<NotebookPage, 'isOpen'> {
+/** Reads one page. What a person calls confidential in their own Memory is still for their own work. */
+function readPage(
+  id: string,
+  content: string,
+  owner: KnowledgeOwnerScope['kind']
+): Omit<NotebookPage, 'isOpen'> {
   const { document, ok } = parseOkfDocument({ path: `knowledge/pages/${id}.md`, content });
   const references = document && stringListFrontmatterField(document, 'source_refs');
+  const sensitivity = document && stringFrontmatterField(document, 'sensitivity');
   return {
     id,
     content,
     contentDigest: `sha256:${sha256Hex(content)}`,
     document: ok ? document : null,
-    sensitivity: document && stringFrontmatterField(document, 'sensitivity'),
+    sensitivity,
+    isSensitive:
+      sensitivity === 'restricted' || (owner !== 'user' && sensitivity === 'confidential'),
     sourceReferences: [...new Set(references ?? [])].sort((left, right) =>
       Buffer.compare(Buffer.from(left), Buffer.from(right))
     ),
   };
 }
 
-/** Whether a page is kept from every model. */
-export const isSensitive = ({ sensitivity }: Pick<NotebookPage, 'sensitivity'>): boolean =>
-  sensitivity === 'restricted' || sensitivity === 'confidential';
-
 /** A public address names nothing that this server keeps from anybody. */
 const isPublicAddress = (reference: string): boolean => /^https?:\/\//.test(reference);
 
 /** Whether the text of a page is open for everybody who may read its notebook, whatever else changes. */
-export function isOpenByItself(id: string, content: string): boolean {
-  const page = readPage(id, content);
+export function isOpenByItself(
+  id: string,
+  content: string,
+  owner: KnowledgeOwnerScope['kind']
+): boolean {
+  const page = readPage(id, content, owner);
   return (
-    page.document !== null && !isSensitive(page) && page.sourceReferences.every(isPublicAddress)
+    page.document !== null && !page.isSensitive && page.sourceReferences.every(isPublicAddress)
   );
 }
 
@@ -168,25 +183,38 @@ function workBehind(
 }
 
 /** Everything that one revision holds, before anybody's authority counts. */
-interface StoredNotebook {
-  readonly head: ControlKnowledgeHead;
-  readonly workspaceRoot: string;
-  readonly notebook: KnowledgeNotebook;
-  readonly scopeSchemaText: string;
-  readonly metadata: NotebookCommitMetadata;
+export interface StoredNotebook
+  extends Pick<
+    NotebookPages,
+    | 'ownerRoot'
+    | 'rawRoot'
+    | 'ownerScope'
+    | 'notebook'
+    | 'revision'
+    | 'knowledgeBaseId'
+    | 'pageScopeId'
+    | 'scopeSchemaText'
+    | 'metadata'
+    | 'navigationIds'
+  > {
   readonly read: readonly Omit<NotebookPage, 'isOpen'>[];
-  readonly navigationIds: readonly string[];
   readonly pointers: ReadonlyMap<string, SourcePointer>;
   readonly pointerTexts: Readonly<Record<string, string>>;
 }
 
-async function readStored(
-  { dataRoot, owner: { workspaceId }, signal }: WorkspaceHistoryScope,
-  head: ControlKnowledgeHead
+/** Reads the pages of one revision and what they cite, for any owner of a notebook. */
+export async function readStoredNotebook(
+  given: Omit<
+    StoredNotebook,
+    'metadata' | 'navigationIds' | 'read' | 'pointers' | 'pointerTexts' | 'pageScopeId'
+  >,
+  decode: (
+    texts: Readonly<Record<string, string>>
+  ) => ReadonlyMap<string, SourcePointer> | Promise<ReadonlyMap<string, SourcePointer>>,
+  signal: AbortSignal | undefined
 ): Promise<StoredNotebook> {
-  const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
-  const { notebook, scopeSchemaText } = await loadNotebookForHead(workspaceRoot, head, signal);
-  const { entries } = await notebook.inspectRevisionAsync(head.notebookCommit);
+  const { knowledgeBaseId, notebook, ownerScope, revision } = given;
+  const { entries } = await notebook.inspectRevisionAsync(revision);
   const allIds = Object.keys(entries).map((path) => path.slice(0, -'.md'.length));
   const isNavigation = (id: string) => ['index', 'log'].includes(basename(id));
   const pageIds = allIds.filter((id) => id === OVERVIEW_PAGE_ID || !isNavigation(id));
@@ -194,30 +222,33 @@ async function readStored(
     files,
     metadata,
     sources: pointerTexts = {},
-  } = await notebook.readRevisionWithSourcesAsync(head.notebookCommit, { pageIds, sources: true });
+  } = await notebook.readRevisionWithSourcesAsync(revision, { pageIds, sources: true });
   const read: Omit<NotebookPage, 'isOpen'>[] = [];
   for (const id of pageIds) {
-    read.push(readPage(id, files[`${id}.md`] as string));
+    read.push(readPage(id, files[`${id}.md`] as string, ownerScope.kind));
     if (read.length % PAGES_PER_STEP === 0) await yieldToMain();
   }
-  const pointers = await decodeWorkspaceSourcePointers(
-    workspaceId,
-    head,
-    scopeSchemaText,
-    pointerTexts
-  );
+  const pointers = await decode(pointerTexts);
   signal?.throwIfAborted();
   return {
-    head,
-    workspaceRoot,
-    notebook,
-    scopeSchemaText,
+    ...given,
+    pageScopeId: pageScopeOf(ownerScope, knowledgeBaseId),
     metadata,
     read,
     navigationIds: allIds.filter(isNavigation),
     pointers,
     pointerTexts,
   };
+}
+
+function pageScopeOf(owner: KnowledgeOwnerScope, knowledgeBaseId: string): string {
+  const key =
+    owner.kind === 'workspace'
+      ? `workspace/${owner.workspaceId}`
+      : owner.kind === 'user'
+        ? `user/${owner.userId}`
+        : 'server';
+  return `page/${key}/${knowledgeBaseId}`;
 }
 
 /**
@@ -237,7 +268,7 @@ export async function readNotebookPages(
 async function readCurrent(
   scope: WorkspaceHistoryScope,
   outputThreadId: string | null,
-  earlier: StoredNotebook | null
+  earlier: { readonly head: ControlKnowledgeHead; readonly stored: StoredNotebook } | null
 ): Promise<NotebookPages> {
   const { dataRoot, caller, owner, signal } = scope;
   const { workspaceId } = owner;
@@ -251,34 +282,58 @@ async function readCurrent(
       current.workspaceName,
       signal
     ));
-  const stored =
-    earlier && isDeepStrictEqual(earlier.head, head) ? earlier : await readStored(scope, head);
-  const { workspaceRoot, notebook, scopeSchemaText, metadata, read, pointers, pointerTexts } =
-    stored;
-  const revision = head.notebookCommit;
-  const open = await readOpenSources(scope, outputThreadId, workBehind(read, pointers.values()));
+  const ownerRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+  async function read(): Promise<StoredNotebook> {
+    const { notebook, scopeSchemaText } = await loadNotebookForHead(ownerRoot, head, signal);
+    return readStoredNotebook(
+      {
+        ownerRoot,
+        rawRoot: `${ownerRoot}/knowledge/raw`,
+        ownerScope: { kind: 'workspace', workspaceId },
+        notebook,
+        revision: head.notebookCommit,
+        knowledgeBaseId: head.knowledgeBaseId,
+        scopeSchemaText,
+      },
+      (texts) => decodeWorkspaceSourcePointers(workspaceId, head, scopeSchemaText, texts),
+      signal
+    );
+  }
+  const stored = earlier && isDeepStrictEqual(earlier.head, head) ? earlier.stored : await read();
+  const open = await readOpenSources(
+    scope,
+    outputThreadId,
+    workBehind(stored.read, stored.pointers.values())
+  );
+  const threadIds = new Set(open.threadIds);
+  const turnIds = new Set(open.turnIds);
+  const isOpenSource = ({ source: { originatingThreadId, originatingTurnId } }: SourcePointer) =>
+    (!originatingThreadId || threadIds.has(originatingThreadId)) &&
+    (!originatingTurnId || turnIds.has(originatingTurnId));
+  return openNotebook(stored, open, isOpenSource, () =>
+    readCurrent(scope, outputThreadId, { head, stored })
+  );
+}
+
+/** Decides which pages of a notebook are open, when this work and these Sources are. */
+export function openNotebook(
+  stored: StoredNotebook,
+  open: WorkSources,
+  isOpenSource: (pointer: SourcePointer) => boolean,
+  refresh: NotebookPages['refresh']
+): NotebookPages {
+  const { notebook, pageScopeId, scopeSchemaText, metadata, read, pointers, pointerTexts } = stored;
+  const { revision } = stored;
   const openWork = {
     threadIds: new Set(open.threadIds),
     turnIds: new Set(open.turnIds),
     itemIds: new Set(open.itemIds),
   };
-  const sources = new Map(
-    [...pointers].filter(
-      ([
-        ,
-        {
-          source: { originatingThreadId, originatingTurnId },
-        },
-      ]) =>
-        (!originatingThreadId || openWork.threadIds.has(originatingThreadId)) &&
-        (!originatingTurnId || openWork.turnIds.has(originatingTurnId))
-    )
-  );
+  const sources = new Map([...pointers].filter(([, pointer]) => isOpenSource(pointer)));
   const digestOf = (from: ReadonlyMap<string, SourcePointer>) =>
     new Map([...from].map(([id, { source }]) => [id, source.contentDigest]));
   const openDigests = digestOf(sources);
   const registeredSources = digestOf(pointers);
-  const pageScopeId = `page/workspace/${workspaceId}/${head.knowledgeBaseId}`;
 
   const byId = new Map(read.map((page) => [page.id, page]));
   const decided = new Map<string, boolean>();
@@ -303,7 +358,7 @@ async function readCurrent(
             target !== undefined &&
             (!cited.contentDigest || cited.contentDigest === target.contentDigest) &&
             target.sensitivity !== null &&
-            !isSensitive(target) &&
+            !target.isSensitive &&
             isOpen(target)
           );
         }
@@ -320,7 +375,7 @@ async function readCurrent(
     const citedBy = new Map<string, string[]>();
     const withheld = new Set<string>();
     for (const page of read) {
-      if (toModel && isSensitive(page)) withheld.add(page.id);
+      if (toModel && page.isSensitive) withheld.add(page.id);
       for (const reference of page.sourceReferences) {
         const work = workReference(reference);
         const { targetId } = resolveRegisteredKnowledgeSourceReference(reference, new Map());
@@ -361,7 +416,7 @@ async function readCurrent(
     states: readonly PageState[]
   ): Promise<PageExclusion | null> {
     const { document } = page;
-    if (isSensitive(page)) return { reason: 'sensitive_content', contentDigest: null };
+    if (page.isSensitive) return { reason: 'sensitive_content', contentDigest: null };
     const contentDigest = page.isOpen ? page.contentDigest : null;
     const lower = (
       eligibilityReason: NonNullable<PageExclusion['eligibilityReason']>
@@ -408,10 +463,12 @@ async function readCurrent(
   }
 
   return {
-    workspaceRoot,
+    ownerRoot: stored.ownerRoot,
+    rawRoot: stored.rawRoot,
+    ownerScope: stored.ownerScope,
     notebook,
     revision,
-    knowledgeBaseId: head.knowledgeBaseId,
+    knowledgeBaseId: stored.knowledgeBaseId,
     pageScopeId,
     metadata,
     pages: all,
@@ -423,6 +480,6 @@ async function readCurrent(
     withholdsSources: sources.size < pointers.size,
     withheldPages,
     exclusionOf,
-    refresh: () => readCurrent(scope, outputThreadId, stored),
+    refresh,
   };
 }

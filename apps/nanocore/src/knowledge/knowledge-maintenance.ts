@@ -58,7 +58,6 @@ import { NotebookError } from './notebook.js';
 import { notebookAuthoringGuidance } from './notebook-authoring-guidance.js';
 import {
   isOpenByItself,
-  isSensitive,
   type NotebookPage,
   type NotebookPages,
   readNotebookPages,
@@ -331,7 +330,7 @@ export function createKnowledgeMaintenanceOperations(
     const isShown = (path: string) => {
       const pageId = path.slice(0, -'.md'.length);
       const page = pageId === overview?.id ? overview : pages.get(pageId);
-      return page?.isOpen === true && !isSensitive(page);
+      return page?.isOpen === true && !page.isSensitive;
     };
     const gone = Object.keys(before)
       .filter((path) => !Object.hasOwn(now, path))
@@ -343,7 +342,7 @@ export function createKnowledgeMaintenanceOperations(
         .slice(0, LISTED_PAGES),
       // Nobody can tell any more who could read what a page that is gone was made from.
       deleted: gone.filter((path) =>
-        isOpenByItself(path.slice(0, -'.md'.length), files[path] as string)
+        isOpenByItself(path.slice(0, -'.md'.length), files[path] as string, 'workspace')
       ),
     };
   }
@@ -403,7 +402,7 @@ export function createKnowledgeMaintenanceOperations(
       if (told) reading.gaveSource(told.id, told.contentDigest);
 
       const open = [...notebook.pages.values()]
-        .filter((page) => page.isOpen && !isSensitive(page))
+        .filter((page) => page.isOpen && !page.isSensitive)
         .sort((left, right) => compareCodeUnits(left.id, right.id));
       const wanted = new Set(command === 'knowledge.maintain' ? input.pageIds : []);
       const listed = [

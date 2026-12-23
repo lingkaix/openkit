@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { type ActorRef, allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +9,6 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
-import { createThread } from '../runtime/work-history-writes.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   CoreStorageClient,
@@ -350,32 +348,6 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
         aliceCtx
       )
     ).rejects.toMatchObject({ code: 'memory_unavailable', status: 404 });
-
-    // Search works on the private Assistant Timeline and omits forgotten pages.
-    const extraPage = makeUserMemoryPage(aliceId, 'Workflow', 'Use deterministic builds.');
-    const created2 = await ops['memory.create'](
-      {
-        requestId: randomUUID(),
-        baseRevision: forgotten.notebookRevision,
-        pageId: 'workflow',
-        content: extraPage,
-        summary: 'Add workflow note',
-      },
-      aliceCtx
-    );
-    expect(created2.changedPageIds).toEqual(['workflow']);
-    const searched = await ops['memory.search'](
-      {
-        workspaceId: fixture.workspaceId,
-        query: 'deterministic builds',
-        limit: 5,
-        pinnedReferences: [],
-        states: ['active'],
-      },
-      aliceCtx
-    );
-    expect(searched.selected.map((hit) => hit.reference.objectId)).toEqual(['workflow']);
-    expect(searched.selected[0]?.contentDigest).toBe(sha256(extraPage));
   });
 
   it('refuses cross-user storage access even if caller does not match userId', async () => {
@@ -1013,96 +985,5 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       runtimeConfig: createRuntimeConfigManager({ dataRoot }),
     });
     await assertTruthWithoutReviewFile(reopenedOps);
-  });
-
-  it('A4 + A5: searches unpinned literal queries in both Latin and non-Latin scripts and keeps Main-loop latency within budget', async () => {
-    const aliceId = allocateEntityId('usr');
-    const fixture = createStorageFixture([aliceId]);
-    fixtures.push(fixture);
-    addUserDatabase(fixture, aliceId);
-    const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
-    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
-    const aliceCtx = makeUserContext(aliceId);
-
-    // Create private Assistant Timeline for memory.search.
-    await createThread(
-      {
-        dataRoot,
-        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-        caller: aliceCtx.caller,
-      },
-      {
-        id: allocateEntityId('th'),
-        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-        name: 'Private Timeline',
-        preview: 'Private Timeline',
-        entryPath: 'conversation',
-        visibility: 'private',
-        privateOwnerUserId: aliceId,
-        status: 'active',
-        createdAt: '2026-12-22T00:00:00.000Z',
-        updatedAt: '2026-12-22T00:00:00.000Z',
-      }
-    );
-
-    const samples: number[] = [];
-    const intervalMs = 5;
-    let lastTick = performance.now();
-    const timer = setInterval(() => {
-      const now = performance.now();
-      samples.push(Math.max(0, now - lastTick - intervalMs));
-      lastTick = now;
-    }, intervalMs);
-
-    try {
-      const bilingual = makeUserMemoryPage(
-        aliceId,
-        'Bilingual',
-        'Deploy checklist: wren checklist and 部署规范 notes.'
-      );
-      await ops['memory.create'](
-        {
-          requestId: randomUUID(),
-          baseRevision: null,
-          pageId: 'bilingual',
-          content: bilingual,
-          summary: 'Add bilingual memory page',
-        },
-        aliceCtx
-      );
-
-      const latinSearch = await ops['memory.search'](
-        {
-          workspaceId: fixture.workspaceId,
-          query: 'wren',
-          limit: 5,
-          pinnedReferences: [],
-          states: ['active'],
-        },
-        aliceCtx
-      );
-      expect(latinSearch.selected.map((hit) => hit.reference.objectId)).toEqual(['bilingual']);
-
-      const cjkSearch = await ops['memory.search'](
-        {
-          workspaceId: fixture.workspaceId,
-          query: '部署规范',
-          limit: 5,
-          pinnedReferences: [],
-          states: ['active'],
-        },
-        aliceCtx
-      );
-      expect(cjkSearch.selected.map((hit) => hit.reference.objectId)).toEqual(['bilingual']);
-    } finally {
-      clearInterval(timer);
-    }
-
-    const sorted = [...samples].sort((a, b) => a - b);
-    const p99 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] ?? 0;
-    const p999 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.999))] ?? 0;
-    expect(p99).toBeLessThanOrEqual(20);
-    expect(p999).toBeLessThanOrEqual(50);
   });
 });

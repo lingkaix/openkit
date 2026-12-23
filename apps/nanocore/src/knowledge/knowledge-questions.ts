@@ -16,7 +16,7 @@ import { OperationError } from '../operation-error.js';
 import { getRetrievalService } from '../retrieval-service.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import { knowledgeWorkOperations } from '../runtime/knowledge-work-operations.js';
-import { getTurnMetadata } from '../runtime/work-history.js';
+import { getTurnMetadata, type WorkspaceHistoryScope } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -40,6 +40,7 @@ import {
   pageTitle,
   receiveNotebookInfluence,
 } from './knowledge-retrieval.js';
+import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import { type NotebookPage, type NotebookPages, readNotebookPages } from './notebook-pages.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
 
@@ -65,11 +66,11 @@ const handIn = z.strictObject({
 /** Whether a page speaks about a question: two of its terms, or its only term in the title. */
 async function answersQuestion(
   dataRoot: string,
-  workspaceRoot: string,
+  ownerRoot: string,
   question: string,
   page: NotebookPage
 ): Promise<boolean> {
-  const service = await getRetrievalService(dataRoot, workspaceRoot);
+  const service = await getRetrievalService(dataRoot, ownerRoot);
   const { query_terms, title_terms, body_terms } = await service.analyze(
     question,
     pageTitle(page),
@@ -91,7 +92,7 @@ function openQuestion(
   question: string,
   maxPages: number
 ) {
-  const { pageScopeId, revision, sources, workspaceRoot } = notebook;
+  const { pageScopeId, revision, sources, ownerRoot } = notebook;
   const reading = openReading(asker, notebook, maxPages);
   let result: z.output<typeof handIn> | null = null;
   const finish = agentTool(
@@ -110,7 +111,7 @@ function openQuestion(
       for (const id of citationIds) {
         const page = reading.pageRead(id)?.page;
         if (!page) return guidance('Cite only pages that you have read, by their exact pageId.');
-        if (!(await answersQuestion(asker.scope.dataRoot, workspaceRoot, question, page)))
+        if (!(await answersQuestion(asker.scope.dataRoot, ownerRoot, question, page)))
           return guidance(
             'A cited page must contain two different terms of the question, or its only term in the title. Read better evidence, or hand in an answer without citations that states its uncertainty.'
           );
@@ -138,6 +139,18 @@ function openQuestion(
   };
 }
 
+/** The notebook that a question goes to. */
+interface QuestionNotebook {
+  /** How the Turn of the question is named. */
+  readonly name: string;
+  readonly read: (
+    scope: WorkspaceHistoryScope,
+    outputThreadId: string | null
+  ) => Promise<NotebookPages>;
+  /** Other notebooks that exist and that this answer cannot use. */
+  readonly unavailableSources: (signal: AbortSignal) => Promise<readonly string[]>;
+}
+
 /** An answer with the pages behind it. */
 interface Answered {
   readonly response: Answer;
@@ -150,10 +163,20 @@ export function createKnowledgeQuestionOperations(
   services: CoreServices,
   gateway: GatewayModule,
   turns: AssistantTurns
-): Pick<OperationImplementations, 'knowledge.ask' | 'knowledge.answer'> {
+): Pick<OperationImplementations, 'knowledge.ask' | 'knowledge.answer' | 'memory.ask'> {
   const { dataRoot, deploymentId, runtimeConfig } = services;
 
+  const workspaceNotebook: QuestionNotebook = {
+    name: 'Knowledge question',
+    read: readNotebookPages,
+    unavailableSources: async (signal) =>
+      (await fileWorkerExists(`${serverKnowledgeRoot(dataRoot)}/notebook`, signal))
+        ? ['server']
+        : [],
+  };
+
   async function ask(
+    asked: QuestionNotebook,
     workspaceId: string,
     question: string,
     maxPages: number,
@@ -177,7 +200,7 @@ export function createKnowledgeQuestionOperations(
         turnId,
         contentRoot: contentMount(dataRoot, owner).root,
         actor: actorRef,
-        name: 'Knowledge question',
+        name: asked.name,
         request: question,
         asking: direct.work,
         captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
@@ -195,15 +218,10 @@ export function createKnowledgeQuestionOperations(
         work: direct.work ?? { threadId, turnId },
         toModel: true,
       };
-      const notebook = await readNotebookPages(asker.scope, direct.work?.threadId ?? null);
+      const notebook = await asked.read(asker.scope, direct.work?.threadId ?? null);
       await receiveNotebookInfluence(asker.scope, turnId, notebook);
       const reading = openQuestion(asker, notebook, question, maxPages);
-      const unavailableSources = (await fileWorkerExists(
-        `${serverKnowledgeRoot(dataRoot)}/notebook`,
-        run.signal
-      ))
-        ? ['server']
-        : [];
+      const unavailableSources = await asked.unavailableSources(run.signal);
       const outcome = await answerWithModel(services, gateway, run, {
         name: KNOWLEDGE_MANAGER,
         actorRef,
@@ -287,9 +305,32 @@ export function createKnowledgeQuestionOperations(
 
   return {
     'knowledge.ask': async ({ workspaceId, question }, context) =>
-      (await ask(workspaceId, question, 10, context)).response,
+      (await ask(workspaceNotebook, workspaceId, question, 10, context)).response,
+    'memory.ask': async ({ workspaceId, question }, context) => {
+      const memory = await admitMemoryUse(dataRoot, workspaceId, context);
+      // Memory that cannot be read is told as that, before a Turn exists.
+      await readMemoryPages(memory);
+      const { response } = await ask(
+        {
+          name: 'Memory question',
+          read: ({ signal }) => readMemoryPages({ ...memory, signal }),
+          unavailableSources: async () => [],
+        },
+        workspaceId,
+        question,
+        10,
+        context
+      );
+      return response;
+    },
     'knowledge.answer': async ({ workspaceId, query, limit }, context) => {
-      const { response, notebook, pages } = await ask(workspaceId, query, limit ?? 10, context);
+      const { response, notebook, pages } = await ask(
+        workspaceNotebook,
+        workspaceId,
+        query,
+        limit ?? 10,
+        context
+      );
       const observedAt = new Date().toISOString();
       return {
         operationId: response.turnId,

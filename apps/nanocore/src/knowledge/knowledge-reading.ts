@@ -11,7 +11,7 @@ import {
   pageTitle,
   retrieveKnowledge,
 } from './knowledge-retrieval.js';
-import { isSensitive, type NotebookPage, type NotebookPages } from './notebook-pages.js';
+import type { NotebookPage, NotebookPages } from './notebook-pages.js';
 
 /*
  * What the model of the Knowledge Manager may read of a notebook: the pages and Sources that are open
@@ -96,7 +96,7 @@ interface PageRead {
 
 /** What one run has seen of a notebook, and the Tools with which its model sees more of it. */
 export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxPages: number) {
-  const { overview, pages, pageScopeId, revision, sources, workspaceRoot } = notebook;
+  const { overview, pages, pageScopeId, revision, rawRoot, sources } = notebook;
   const idOf = ({ id }: NotebookPage) => formatReferenceUri({ scopeId: pageScopeId, objectId: id });
   /** Pages that the model may read. It knows their titles already. */
   const offered = new Map<string, NotebookPage>();
@@ -114,13 +114,13 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
     return shownPart;
   }
 
-  const isOpenOverview = overview?.isOpen && !isSensitive(overview);
+  const isOpenOverview = overview?.isOpen && !overview.isSensitive;
   if (overview && isOpenOverview) offered.set(idOf(overview), overview);
 
   const tools: AgentTool[] = [
     agentTool(
       'knowledge.retrieval',
-      'Search the Workspace Knowledge. The optional types and appliesTo match exact values; leave them out for an unfiltered search. Copy a returned pageId for a read or a citation.',
+      'Search the notebook. The optional types and appliesTo match exact values; leave them out for an unfiltered search. Copy a returned pageId for a read or a citation.',
       search,
       async ({ limit, ...request }) => {
         if (request.types?.includes('*') || request.appliesTo?.includes('*'))
@@ -199,7 +199,7 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
         const { contentDigest } = pointer.source;
         const text = await fileWorkerReadVerifiedText(
           {
-            root: `${workspaceRoot}/knowledge/raw`,
+            root: rawRoot,
             relativePath: contentRef.locator.path,
             expectedByteLength: byteLength,
             expectedDigest: contentDigest,
