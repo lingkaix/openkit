@@ -72,18 +72,40 @@ const withSources =
     await writeFile(path, JSON.stringify({ schemaVersion: 1, sources }));
   };
 
-/** A person gives one more Task, in the same Thread when the case names one. */
-async function work(core: Core, host: OutsideHost, threadId?: string, more: object = {}) {
-  const { workspaceId, owner } = seed.team;
-  let task: WorkerTask;
-  if (threadId) {
-    const input = { workspaceId, threadId, input: 'Go on.', ...more };
-    const { turn } = ok(await core.call('task.start', input, owner.session));
-    task = { workspaceId, threadId, turnId: turn.id };
-  } else task = await startTask(core, workspaceId, owner);
-  const end = await endOfTask(core, host, task, owner);
+/** A person gives a Thread one more Task. A refusal shows what the Turns before it still hold. */
+async function goOn(core: Core, host: OutsideHost, threadId: string, more: object = {}) {
+  const { workspaceId, owner, administrator } = seed.team;
+  const input = { workspaceId, threadId, input: 'Go on.', ...more };
+  const reply = await core.call('task.start', input, owner.session);
+  if (reply.status > 299) {
+    const held = await core.call('administration.cleanup-read', {}, administrator.session);
+    const did = host.reported.slice(-12).join(', ');
+    const facts = JSON.stringify({ refused: reply.body, held: held.body });
+    expect.fail(`Core refused the Task: ${facts} The Host did: ${did}`);
+  }
+  return { workspaceId, threadId, turnId: ok(reply).turn.id } satisfies WorkerTask;
+}
+
+/** The end of a Task, and what its Worker got. */
+async function outcomeOf(core: Core, host: OutsideHost, task: WorkerTask) {
+  const end = await endOfTask(core, host, task, seed.team.owner);
   const turn = host.turns.find(({ lineage }) => lineage.turnId === task.turnId);
   return { threadId: task.threadId, end, turn: turn as WorkerTurn };
+}
+
+/** A person gives one more Task, in the same Thread when the case names one, and waits for its end. */
+async function work(core: Core, host: OutsideHost, threadId?: string, more: object = {}) {
+  const { workspaceId, owner } = seed.team;
+  const task = threadId
+    ? await goOn(core, host, threadId, more)
+    : await startTask(core, workspaceId, owner);
+  return outcomeOf(core, host, task);
+}
+
+/** A person stops a Task whose Worker did not start yet. */
+async function stopBeforeItsWorker(core: Core, host: OutsideHost, task: WorkerTask) {
+  ok(await core.call('turn.interrupt', { ...task }, seed.team.owner.session));
+  expect((await outcomeOf(core, host, task)).end.status).toBe('cancelled');
 }
 
 const directoryOf = ({ package: { extensions } }: WorkerTurn): string =>
@@ -249,21 +271,19 @@ describe('the storage of a Thread', () => {
   it('is free again after a Turn that ended while it waited for the Host', async () => {
     const { core, host } = await openWorkers(seed);
     const first = await work(core, host);
-    const { workspaceId, owner } = seed.team;
-    const inThread = { workspaceId, threadId: first.threadId };
 
     /** A person starts a Turn and stops it when the Host got the question that it leaves open. */
     const stopWhile = async (isWaiting: () => boolean) => {
-      const input = { ...inThread, input: 'Go on.' };
-      const { turn } = ok(await core.call('task.start', input, owner.session));
+      const task = await goOn(core, host, first.threadId);
       await expect.poll(isWaiting, { timeout: 20_000 }).toBe(true);
-      const task = { ...inThread, turnId: turn.id };
-      ok(await core.call('turn.interrupt', task, owner.session));
-      expect((await endOfTask(core, host, task, owner)).status).toBe('cancelled');
+      await stopBeforeItsWorker(core, host, task);
     };
     host.answersImages = false;
     await stopWhile(() => host.openImages > 0);
     host.answersImages = true;
+    host.answersStorage = false;
+    await stopWhile(() => host.openStorage === 1);
+    host.answersStorage = true;
     host.room = 'full';
     await stopWhile(() => host.waiting === 1);
 
@@ -277,6 +297,42 @@ describe('the storage of a Thread', () => {
     expect(end).toMatchObject({ status: 'completed', error: null });
     expect(storageOf(turn)).toBe(storageOf(first.turn));
     expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
+  });
+
+  it('is free again after a stopped Turn on a Host that has room for another Sandbox', async () => {
+    const { core, host } = await openWorkers(seed);
+    await host.disconnect();
+    host.capacity = 2;
+    await host.connect();
+    const first = await work(core, host);
+    host.answersStorage = false;
+    const stopped = await goOn(core, host, first.threadId);
+    await expect.poll(() => host.openStorage, { timeout: 20_000 }).toBe(1);
+    await stopBeforeItsWorker(core, host, stopped);
+    host.answersStorage = true;
+    const { end, turn } = await work(core, host, first.threadId);
+    expect(end).toMatchObject({ status: 'completed', error: null });
+    expect(storageOf(turn)).toBe(storageOf(first.turn));
+    expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
+  });
+
+  it('is free for the next Turn while the Host is away and a person stops the one before', async () => {
+    const { core, host } = await openWorkers(seed);
+    const first = await work(core, host);
+    await host.disconnect();
+    const stopped = await goOn(core, host, first.threadId);
+    // The Turn waits for the Host now, and no longer in the queue of Core.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await stopBeforeItsWorker(core, host, stopped);
+    const next = await goOn(core, host, first.threadId);
+    await host.connect();
+    const { end, turn } = await outcomeOf(core, host, next);
+    expect(end).toMatchObject({ status: 'completed', error: null });
+    expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
+    expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([
+      first.turn.lineage.turnId,
+      next.turnId,
+    ]);
   });
 
   it('keeps a directory that a later image does not name', async () => {

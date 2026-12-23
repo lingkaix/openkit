@@ -51,6 +51,7 @@ import {
   readEffectiveLaunchOffMain,
   type SandboxReleaseHandoffRecord,
   updateWorkerAttemptOffMain,
+  type WorkerTurnClaim,
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
 import {
@@ -205,7 +206,7 @@ const DEFAULT_COLLECT_MS = 300_000;
 /** The Host reads only its own records to say what it has of a storage. */
 const STORAGE_ANSWER_MS = 60_000;
 /** How long the next Turn of a Thread waits for the end of the one before it. */
-const THREAD_RELEASE_MS = 30_000;
+const THREAD_RELEASE_MS = 20_000;
 /** How long an instruction waits for a Worker that asks for its next command about once a second. */
 const STEER_SEND_MS = 20_000;
 /** How long the whole delivery may take. The Worker itself gives its Agent runtime eight seconds. */
@@ -285,7 +286,7 @@ interface QueuedWorkerJob {
   readonly turn: AdmittedTurn;
   readonly start: TurnStart;
   readonly workerInput: WorkerInput;
-  readonly claim: WorkerTurnClaimResult;
+  readonly claim: WorkerTurnClaim;
   readonly storedTurn: Turn;
   readonly automationQueueEntryId?: string | undefined;
 }
@@ -418,6 +419,14 @@ function nativeOutcome({ status }: BrokerWorkerFinalStatus): LifecycleOutcome {
 }
 
 /** Creates the off-Main Worker Turn execution runner and `TurnExecution` seam. */
+/** Refuses a Turn whose Thread still holds what an earlier Worker left. */
+const threadHeld = () =>
+  new OperationError(
+    'recovery_required',
+    'The Worker of an earlier Turn of this Thread did not end yet. Try again when it ended.',
+    409
+  );
+
 export function createWorkerTurnRunner(deps: {
   readonly dataRoot: string;
   readonly hosts: HostsCoreModule;
@@ -451,11 +460,13 @@ export function createWorkerTurnRunner(deps: {
   const queue: QueuedWorkerJob[] = [];
   /** Whether the job that left the queue last still waits for capacity on the Host. */
   let waitsForCapacity = false;
+  /** How many Turns wait until the one before them in their Thread gave everything back. */
+  let turnsBeforeClaim = 0;
   /** The launches that got a credential which was withdrawn while their Sandbox was still open. */
   const withdrawnLaunches = new Set<string>();
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
   const mustEndNow = (isCredentialWithdrawn: boolean) =>
-    waitsForCapacity || queue.length > 0 || isCredentialWithdrawn;
+    waitsForCapacity || queue.length > 0 || turnsBeforeClaim > 0 || isCredentialWithdrawn;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
   const reconcilingSandboxes = new Map<string, Promise<void>>();
@@ -466,14 +477,46 @@ export function createWorkerTurnRunner(deps: {
   let pumpPromise: Promise<void> | null = null;
   let wakeWaiter: (() => void) | null = null;
 
-  /** The work that still holds a Thread, by the Thread: the job of a Turn, or the stop of one. */
-  const holdsOfThread = new Map<string, Promise<unknown>>();
-  function holdThread<T>(threadId: string, work: Promise<T>): Promise<T> {
-    const all = Promise.allSettled([holdsOfThread.get(threadId), work]).then(() => {
-      if (holdsOfThread.get(threadId) === all) holdsOfThread.delete(threadId);
-    });
-    holdsOfThread.set(threadId, all);
+  /** The work that still holds a Thread: the job of a Turn, or the stop of one. */
+  const threadHolds = new Set<AdmittedTurn & { readonly end: Promise<unknown> }>();
+  function holdThread<T>(turn: AdmittedTurn, work: Promise<T>): Promise<T> {
+    const hold = { ...turn, end: Promise.allSettled([work]) };
+    threadHolds.add(hold);
+    void hold.end.then(() => threadHolds.delete(hold));
     return work;
+  }
+
+  /** Whether this Core already does the work of a Turn, or has it in the queue. */
+  const isInWork = (turnId: string) =>
+    [...threadHolds, ...queue.map(({ turn }) => turn)].some((turn) => turn.turnId === turnId);
+
+  /**
+   * Claims a Turn when the one before it in its Thread gave everything back. A Turn ends for its reader
+   * before that, and what is left then ends without a person: the job is still at it, or the next look at
+   * the unreleased Sandboxes. Nothing ends while the Host is away, so nobody waits for that.
+   */
+  async function claimFreeThread(
+    { threadId, turnId }: AdmittedTurn,
+    claim: () => Promise<WorkerTurnClaimResult>
+  ): Promise<WorkerTurnClaim> {
+    const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
+    turnsBeforeClaim += 1;
+    try {
+      for (;;) {
+        const before = [...threadHolds]
+          .filter((hold) => hold.threadId === threadId && hold.turnId !== turnId)
+          .map(({ end }) => end);
+        if (before.length > 0)
+          await Promise.race([Promise.all(before), delay(remainingTimeMs(deadline), shutdown)]);
+        const claimed = await claim();
+        if (claimed.status !== 'thread-held') return claimed;
+        if (!hosts.readCurrentReadiness() || remainingTimeMs(deadline) <= 0) throw threadHeld();
+        void triggerReconcileUnreleasedSandboxes();
+        await delay(SLOT_POLL_INTERVAL_MS, shutdown);
+      }
+    } finally {
+      turnsBeforeClaim -= 1;
+    }
   }
 
   /** The Sandbox of each job, from before it exists; recovery must not stop one that is still starting. */
@@ -1241,7 +1284,8 @@ export function createWorkerTurnRunner(deps: {
     return run;
   }
 
-  async function waitForAvailableHostSlot(): Promise<{
+  /** Waits until the Host has room for one more Sandbox. Fails when the signal ends the wait. */
+  async function waitForAvailableHostSlot(signal: AbortSignal): Promise<{
     readonly targetId: string;
     readonly deploymentId: string;
     readonly physicalEpoch: string;
@@ -1249,38 +1293,40 @@ export function createWorkerTurnRunner(deps: {
     readonly slotCount: number;
   }> {
     waitsForCapacity = true;
-    for (;;) {
-      if (shutdown.aborted) throw new Error('Core is shutting down.');
-      await hosts.objectExchange.waitForSessionReady(shutdown);
-      if (shutdown.aborted) throw new Error('Core is shutting down.');
-      const readiness = hosts.readCurrentReadiness();
-      if (!readiness) {
-        await delay(SLOT_POLL_INTERVAL_MS, shutdown);
-        continue;
+    try {
+      for (;;) {
+        await hosts.objectExchange.waitForSessionReady(signal);
+        signal.throwIfAborted();
+        const readiness = hosts.readCurrentReadiness();
+        if (!readiness) {
+          await delay(SLOT_POLL_INTERVAL_MS, signal);
+          continue;
+        }
+        const target = await readNanoHostRuntimeTargetOffMain(dataRoot, readiness.targetId, {
+          signal,
+        }).catch(() => null);
+        const slotCount = Math.max(1, target?.slotCount ?? 1);
+        const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
+        const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
+        if (onTarget.length < slotCount) {
+          return {
+            targetId: readiness.targetId,
+            deploymentId: readiness.deploymentId,
+            physicalEpoch: readiness.physicalEpoch,
+            receiptStoreId: readiness.receiptStoreId,
+            slotCount,
+          };
+        }
+        // Wake unified durable reconciler for any non-active occupied Sandbox (reconciles pre-launch,
+        // already-published, or quiescent collection-failed Sandboxes without bypassing Files proof).
+        const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
+        if (hasUnowned) {
+          void triggerReconcileUnreleasedSandboxes();
+        }
+        await delay(SLOT_POLL_INTERVAL_MS, signal);
       }
-      const target = await readNanoHostRuntimeTargetOffMain(dataRoot, readiness.targetId, {
-        signal: shutdown,
-      }).catch(() => null);
-      const slotCount = Math.max(1, target?.slotCount ?? 1);
-      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
-      const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
-      if (onTarget.length < slotCount) {
-        waitsForCapacity = false;
-        return {
-          targetId: readiness.targetId,
-          deploymentId: readiness.deploymentId,
-          physicalEpoch: readiness.physicalEpoch,
-          receiptStoreId: readiness.receiptStoreId,
-          slotCount,
-        };
-      }
-      // Wake unified durable reconciler for any non-active occupied Sandbox (reconciles pre-launch,
-      // already-published, or quiescent collection-failed Sandboxes without bypassing Files proof).
-      const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
-      if (hasUnowned) {
-        void triggerReconcileUnreleasedSandboxes();
-      }
-      await delay(SLOT_POLL_INTERVAL_MS, shutdown);
+    } finally {
+      waitsForCapacity = false;
     }
   }
 
@@ -1357,9 +1403,15 @@ export function createWorkerTurnRunner(deps: {
         classify
       );
 
-    async function closeIfTurnAlreadyEnded(): Promise<boolean> {
+    const isTurnClosed = async () => {
       const current = await getTurnMetadata(history, turnId).catch(() => null);
-      if (current && isTurnTerminalStatus(current.status)) {
+      return current !== null && isTurnTerminalStatus(current.status);
+    };
+    const hasTurnEnded = async () => interruptRequested.has(turnId) || (await isTurnClosed());
+
+    /** Ends a job that holds nothing yet, when its Turn has ended or was stopped. */
+    async function closeIfTurnAlreadyEnded(): Promise<boolean> {
+      if (await isTurnClosed()) {
         interruptRequested.delete(turnId);
         await updateWorkerAttemptOffMain(dataRoot, {
           kind: 'close',
@@ -1542,8 +1594,14 @@ export function createWorkerTurnRunner(deps: {
     }
 
     // 3. Wait for an available Host slot (never launches a second Worker while the slot is occupied).
-    const slot = await waitForAvailableHostSlot();
-    if (shutdown.aborted) return;
+    const untilStopped = AbortSignal.any([shutdown, placementController.signal]);
+    let slot: Awaited<ReturnType<typeof waitForAvailableHostSlot>>;
+    try {
+      slot = await waitForAvailableHostSlot(untilStopped);
+    } catch (error) {
+      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+      throw error;
+    }
 
     // 3a. Recheck durable Turn status right after obtaining a slot (never open Sandbox for cancelled Turn).
     if (await closeIfTurnAlreadyEnded()) {
@@ -1586,7 +1644,7 @@ export function createWorkerTurnRunner(deps: {
           'image.inspect',
           { imageDigest }
         ).requestId,
-        signal: AbortSignal.any([shutdown, placementController.signal]),
+        signal: untilStopped,
       });
     } catch (error) {
       if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
@@ -1907,7 +1965,7 @@ export function createWorkerTurnRunner(deps: {
                 inspectWorkerStorageForReuse(stored, runtimeEffects.inspectStorage, {
                   requestId: attemptId,
                   authorize: () => !shutdown.aborted,
-                  signal: AbortSignal.any([shutdown, AbortSignal.timeout(STORAGE_ANSWER_MS)]),
+                  signal: AbortSignal.any([untilStopped, AbortSignal.timeout(STORAGE_ANSWER_MS)]),
                 }),
             }
           )
@@ -1917,6 +1975,7 @@ export function createWorkerTurnRunner(deps: {
           );
     } catch (error) {
       if (shutdown.aborted) return;
+      if (await closeIfTurnAlreadyEnded()) return;
       logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
@@ -2030,11 +2089,10 @@ export function createWorkerTurnRunner(deps: {
     };
 
     try {
-      // Recheck durable Turn cancellation immediately before the first Host Sandbox effect.
-      if (await closeIfTurnAlreadyEnded()) {
-        finalOutcome = 'interrupted';
-        return;
-      }
+      // Recheck durable Turn cancellation immediately before the first Host Sandbox effect. From here on
+      // the job holds a reservation, so a stop takes the way of every other end, which gives it back.
+      if (await hasTurnEnded())
+        throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
 
       // Durably record backend materialization BEFORE any Host Sandbox effect (A1: never swallow).
       await mutateWorkerBackendSessionOffMain(dataRoot, {
@@ -3208,7 +3266,7 @@ export function createWorkerTurnRunner(deps: {
       }
       try {
         await holdThread(
-          next.turn.threadId,
+          next.turn,
           withTurnDispatchTelemetry(next.turn.turnId, () => executeJob(next))
         );
       } catch (error) {
@@ -3221,6 +3279,8 @@ export function createWorkerTurnRunner(deps: {
       } finally {
         interruptRequested.delete(next.turn.turnId);
         endRun(next.turn.turnId);
+        // A job can end without knowing that its reservation was stored. The next look gives that back.
+        scheduleReconcileRetry();
       }
     }
   }
@@ -3247,34 +3307,35 @@ export function createWorkerTurnRunner(deps: {
       if (!input) {
         throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
-      // A Turn that was stopped before its Worker started has ended, and gives its Sandbox back after that.
-      await Promise.race([holdsOfThread.get(turn.threadId), delay(THREAD_RELEASE_MS, shutdown)]);
-      const claim = await claimWorkerTurnOffMain(
-        dataRoot,
-        {
-          backendId: 'openshell',
-          requestId: start.requestId,
-          workspaceId: turn.workspaceId,
-          threadId: turn.threadId,
-          turnId: turn.turnId,
-          inputId: input.itemId,
-          inputDigest: sha256HexText(input.text),
-          triggerActor: storedTurn.triggerActor,
-          requestedAgentId: storedTurn.agentId ?? 'agent_codex_host',
-          profileRef: storedTurn.agentProfileId ?? null,
-          modelId: start.modelId,
-          reasoningEffort: storedTurn.reasoningEffort ?? null,
-          workerStorageChoice: start.storageChoice,
-          workspaceRoots: await admitWorkerSource(
-            runtimeConfig.current(),
-            storedTurn.agentId ?? null,
-            history,
-            turn
-          ),
-          credentialRef: start.credential,
-          serverAdminTokenId: start.serverAdminTokenId,
-        },
-        shutdown
+      const workspaceRoots = await admitWorkerSource(
+        runtimeConfig.current(),
+        storedTurn.agentId ?? null,
+        history,
+        turn
+      );
+      const claim = await claimFreeThread(turn, () =>
+        claimWorkerTurnOffMain(
+          dataRoot,
+          {
+            backendId: 'openshell',
+            requestId: start.requestId,
+            workspaceId: turn.workspaceId,
+            threadId: turn.threadId,
+            turnId: turn.turnId,
+            inputId: input.itemId,
+            inputDigest: sha256HexText(input.text),
+            triggerActor: storedTurn.triggerActor,
+            requestedAgentId: storedTurn.agentId ?? 'agent_codex_host',
+            profileRef: storedTurn.agentProfileId ?? null,
+            modelId: start.modelId,
+            reasoningEffort: storedTurn.reasoningEffort ?? null,
+            workerStorageChoice: start.storageChoice,
+            workspaceRoots,
+            credentialRef: start.credential,
+            serverAdminTokenId: start.serverAdminTokenId,
+          },
+          shutdown
+        )
       );
       if (claim.status === 'already-owned') {
         // Exact repeat / lost reply for a Turn already claimed: if still queued (open + not_accepted)
@@ -3282,8 +3343,7 @@ export function createWorkerTurnRunner(deps: {
         if (
           claim.phase === 'open' &&
           claim.disposition === 'not_accepted' &&
-          !activeRuns.has(turn.turnId) &&
-          !queue.some((item) => item.turn.turnId === turn.turnId)
+          !isInWork(turn.turnId)
         ) {
           queue.push({
             turn,
@@ -3306,7 +3366,7 @@ export function createWorkerTurnRunner(deps: {
       notifyPump();
     },
 
-    stop: (turn) => holdThread(turn.threadId, stopTurn(turn)),
+    stop: (turn) => holdThread(turn, stopTurn(turn)),
   };
 
   async function stopTurn(turn: AdmittedTurn): Promise<void> {
@@ -3381,9 +3441,7 @@ export function createWorkerTurnRunner(deps: {
   }): Promise<void> {
     if (!automationStore) return;
     const { workspaceId, threadId, turnId, queueEntryId } = input;
-    if (activeRuns.has(turnId) || queue.some((item) => item.turn.turnId === turnId)) {
-      return;
-    }
+    if (isInWork(turnId)) return;
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     const storedTurn = await getTurn(history, turnId);
     if (storedTurn.threadId !== threadId || isTurnTerminalStatus(storedTurn.status)) {
@@ -3463,15 +3521,11 @@ export function createWorkerTurnRunner(deps: {
       },
       shutdown
     );
+    if (claim.status === 'thread-held') throw threadHeld();
     if (claim.status === 'already-owned') {
       // Across restart before the Host connects, reattach the exact proved unsubmitted attempt
       // (open + not_accepted) once; preserve exclusion for any accepted, unknown, or closing attempt (9f9083994 A1).
-      if (
-        claim.phase !== 'open' ||
-        claim.disposition !== 'not_accepted' ||
-        activeRuns.has(turnId) ||
-        queue.some((item) => item.turn.turnId === turnId)
-      ) {
+      if (claim.phase !== 'open' || claim.disposition !== 'not_accepted' || isInWork(turnId)) {
         return;
       }
     }
@@ -3729,7 +3783,7 @@ export function createWorkerTurnRunner(deps: {
               const parsedStorageChoice = attempt.workerStorageChoiceJson
                 ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
                 : null;
-              const claim: WorkerTurnClaimResult = {
+              const claim: WorkerTurnClaim = {
                 status: 'claimed',
                 queueEntryId: attempt.queueEntryId,
                 attemptId: attempt.attemptId,

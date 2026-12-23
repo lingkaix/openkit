@@ -697,14 +697,14 @@ type AbsenceProofVerdict =
 /**
  * Whether what the Host reported so far leaves open that this Sandbox only waited in its queue. The
  * process of the Host that kept it there is the one that can say so. It gives up a Sandbox that waited
- * too long as failed.
+ * too long as failed, with nothing left behind.
  */
 function mayHaveOnlyWaited({ kind, contactLevel, lastStatus }: DesiredObjectRecordState): boolean {
   if (contactLevel < 2) return true;
   if (kind !== 'sandbox' || lastStatus === null) return false;
   return (
     lastStatus.phase === 'queued' ||
-    (lastStatus.phase === 'failed' && lastStatus.cause !== 'contradictory_final')
+    (lastStatus.phase === 'failed' && lastStatus.residue === 'none')
   );
 }
 

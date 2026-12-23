@@ -406,6 +406,10 @@ export class OutsideHost {
   answersImages = true;
   /** The image questions that this Host left without an answer. */
   openImages = 0;
+  /** Whether the Host answers what Core asks about a storage. */
+  answersStorage = true;
+  /** How many Sandboxes this Host says it can run at a time. */
+  capacity: 1 | 2 = 1;
   /** What the Worker software in the image says it can do. */
   report: Json = LIVE_REPORT;
   /** Whether the native conversation of a Worker exists as soon as its Turn started, and not only later. */
@@ -434,6 +438,7 @@ export class OutsideHost {
   readonly #answered = new Set<string>();
   /** The Sandboxes that this process of the Host never began to make. */
   readonly #waiting = new Set<string>();
+  readonly #unanswered = new Set<string>();
   /** Whether this process of the Host took the image into its own store, which starts empty. */
   #hasImage = false;
   #client: ClientHttp2Session | undefined;
@@ -492,6 +497,7 @@ export class OutsideHost {
       receiptStoreId: this.#receiptStoreId,
       predecessorFenced: true,
       ready: true,
+      slotCount: this.capacity,
       freshEmpty: live.length === 0,
       hostSequence: this.#readiness,
       liveSandboxes: live,
@@ -556,6 +562,10 @@ export class OutsideHost {
         if (kind === 'sandbox' && (await this.#waits(object))) continue;
         if (kind === 'image' && object.want === 'run' && !this.answersImages) {
           this.openImages += 1;
+          continue;
+        }
+        if (kind === 'storage' && object.want === 'run' && !this.answersStorage) {
+          this.#unanswered.add(object.id);
           continue;
         }
         const key = `${object.id}\u0000${object.want}\u0000${this.#sandboxes.has(object.id)}`;
@@ -658,6 +668,11 @@ export class OutsideHost {
       if (result) await done(result);
       else await this.#fail(object);
     } else await done(this.#storage(object.spec));
+  }
+
+  /** How many questions about a storage this Host left without an answer. */
+  get openStorage(): number {
+    return this.#unanswered.size;
   }
 
   /** How many Sandboxes wait for room now. */

@@ -337,7 +337,7 @@ const ClaimTurnInputSchema = z.strictObject({
 type ClaimTurnInput = z.output<typeof ClaimTurnInputSchema>;
 
 /** Durable claim result for one admitted Worker Turn. */
-export interface WorkerTurnClaimResult {
+export interface WorkerTurnClaim {
   readonly status: 'claimed' | 'already-owned';
   readonly queueEntryId: string;
   readonly attemptId: string;
@@ -348,6 +348,9 @@ export interface WorkerTurnClaimResult {
   /** The source that the Turn was accepted with, as stored. */
   readonly workspaceRootsJson: string;
 }
+
+/** The claim, or that an earlier attempt in the Thread did not give everything back yet. */
+export type WorkerTurnClaimResult = WorkerTurnClaim | { readonly status: 'thread-held' };
 
 const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -1281,7 +1284,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             input.threadId
           );
           if (conflictingLive !== undefined) {
-            refuseExecution('recovery_required', 'turn-claim-live-attempt', 'execute');
+            return { status: 'thread-held' };
           }
           ctx.tx.run(
             `UPDATE scheduler_admission_entries
@@ -1330,7 +1333,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         input.threadId
       );
       if (conflictingLiveAttempt !== undefined) {
-        refuseExecution('recovery_required', 'turn-claim-live-attempt', 'execute');
+        return { status: 'thread-held' };
       }
 
       const workspaceRootsJson = JSON.stringify(input.workspaceRoots);

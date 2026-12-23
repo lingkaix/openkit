@@ -955,6 +955,48 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(0);
   });
 
+  it.each(['given', 'lost'])(
+    'gives a reservation back when the Turn is stopped while it is made (its answer is %s)',
+    async (answer) => {
+      const h = createFaultHarness();
+      harnesses.push(h);
+      const storage = getCoreStorageClient(h.fixture.dataRoot);
+      const start = async (task: Awaited<ReturnType<typeof h.admitTask>>) => {
+        const { requestId } = task;
+        const choices = { modelId: 'smart', storageChoice: null, credential: null };
+        await h.runner.turnExecution.begin(task, {
+          ...{ requestId, ...choices, serverAdminTokenId: null },
+        });
+      };
+      const stopped = await h.admitTask('Write something.');
+      let reservations = 0;
+      const restore = onWrite(storage, async (op, run) => {
+        const written = await run();
+        if (op !== 'execution.volume.mutate' || reservations > 0) return written;
+        reservations += 1;
+        expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
+        void h.runner.turnExecution.stop(stopped);
+        if (answer === 'lost')
+          throw new OperationError('recovery_required', 'The storage worker ended.', 409);
+        return written;
+      });
+      await start(stopped);
+      const { status } = await h.waitForTurnTerminal(stopped.turnId);
+      expect(status).toBe(answer === 'given' ? 'interrupted' : 'cancelled');
+      expect(reservations).toBe(1);
+      restore();
+      await waitFor(
+        async () => (await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).length === 0,
+        'the end of the reservation'
+      );
+      expect(h.state.createCalls).toBe(0);
+
+      const next = await h.admitTask('Go on.', stopped.threadId);
+      await start(next);
+      expect(await h.waitForTurnTerminal(next.turnId)).toMatchObject(COMPLETED);
+    }
+  );
+
   it('publishes workspace.collect candidate archive bytes through Files owner and preserves material on publication failure (A2)', async () => {
     const h = createFaultHarness({
       startupMs: 15_000,

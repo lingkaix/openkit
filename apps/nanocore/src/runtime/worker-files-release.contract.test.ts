@@ -473,6 +473,24 @@ it('gives the capacity of a Sandbox to a waiting Turn of another Thread when its
   expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
 }, 120_000);
 
+it('starts the next Task of the same Thread when the files of the one before cannot be collected, and brings them with its Worker', async () => {
+  const { core, host, task, begin } = await taskWithFiles();
+  const { workspaceId, owner } = seed.team;
+  failsToSend(host);
+  begin();
+  await endOfTask(core, host, task, owner);
+  expect(await heldSandboxes(core)).toHaveLength(1);
+
+  host.worker = async (turn) => {
+    host.collected = () => undefined;
+    await completeTurn(turn);
+  };
+  const next = await startTask(core, workspaceId, owner, task.threadId);
+  expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+  await released(core);
+  expect(storedFiles(core)).toEqual([{ candidate: ARCHIVE }]);
+}, 120_000);
+
 it('asks the Host for the files only once more when Core starts again after the time for them', async () => {
   const { core, host, task, begin } = await taskWithFiles();
   failsToSend(host);

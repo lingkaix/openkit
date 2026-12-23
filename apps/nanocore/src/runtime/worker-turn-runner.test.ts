@@ -565,9 +565,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const first = await claimWorkerTurnOffMain(core.dataRoot, claimInput);
     expect(first.status).toBe('claimed');
     const second = await claimWorkerTurnOffMain(core.dataRoot, claimInput);
-    expect(second.status).toBe('already-owned');
-    expect(second.attemptId).toBe(first.attemptId);
-    expect(second.launchId).toBe(first.launchId);
+    expect(second).toEqual({ ...first, status: 'already-owned' });
 
     await host.disconnect();
     await core.stop();

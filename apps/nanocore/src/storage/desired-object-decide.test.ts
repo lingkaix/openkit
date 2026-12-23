@@ -1760,16 +1760,17 @@ describe('sandbox stop, epoch fence and keyed inspection', () => {
   });
 
   it.each([
-    ['queued', undefined, true],
-    ['failed', 'deadline_exceeded_before_start', true],
-    ['failed', 'contradictory_final', false],
-    ['attempting', undefined, false],
-    ['running', undefined, false],
+    ['queued', undefined, 'none', true],
+    ['failed', 'deadline_exceeded_before_start', 'none', true],
+    ['failed', 'create failed', 'present', false],
+    ['failed', 'contradictory_final', 'unknown', false],
+    ['attempting', undefined, 'none', false],
+    ['running', undefined, 'none', false],
   ] as const)(
-    'believes that a Sandbox which was %s (%s) never started: %s',
-    (phase, cause, isBelieved) => {
+    'believes that a Sandbox which was %s (%s, left behind: %s) never started: %s',
+    (phase, cause, residue, isBelieved) => {
       const lastStatus = {
-        ...modelStatus('sandbox', phase, 'none'),
+        ...modelStatus('sandbox', phase, residue),
         ...(cause ? { cause } : {}),
       } as HostObjectStatus;
       const outcome =
