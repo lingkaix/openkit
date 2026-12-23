@@ -986,7 +986,10 @@ export function fileWorkerListWorkspaceBackups(
   return sharedFileWorker.call({ kind: 'list-workspace-backups', ...input }, signal);
 }
 
-/** Removes one backup of a Workspace. It answers only after no name leads to its bytes. */
+/**
+ * Removes one backup of a Workspace, or what an earlier removal left of it. It answers only after no
+ * name leads to its bytes. Only `workspace/backup-removal.ts` decides that a backup may go.
+ */
 export function fileWorkerRemoveWorkspaceBackup(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;

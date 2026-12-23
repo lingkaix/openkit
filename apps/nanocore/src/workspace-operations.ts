@@ -78,6 +78,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { removeWorkspaceBackup } from './workspace/backup-removal.js';
 import {
   exportWorkspaceOffMain,
   streamWorkspaceExportArchiveOffMain,
@@ -1670,6 +1671,24 @@ export function createWorkspaceOperations(
           caller: userCaller(actor, context),
           workspaceId: value.workspaceId,
           backupId: value.backupId,
+          signal: context.signal,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.backup-remove': async (value, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await removeWorkspaceBackup(dataRoot, {
+          caller: userCaller(actor, context),
+          workspaceId: value.workspaceId,
+          backupId: value.backupId,
+          confirmation: value.confirmation,
+          requestId: lifecycleRequestId(context),
+          recheck: context.recheckAdmission,
           signal: context.signal,
         });
       } catch (error) {

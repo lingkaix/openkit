@@ -368,6 +368,7 @@
     "workspace.backup-capture": "release-coupled",
     "workspace.backup-verify": "release-coupled",
     "workspace.backup-restore": "release-coupled",
+    "workspace.backup-remove": "release-coupled",
     "workspace.recovery-inspect": "release-coupled",
     "workspace.recovery-finish": "release-coupled",
     "workspace.recovery-abandon": "release-coupled",
@@ -19763,6 +19764,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/workspace.backup-restore.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/workspace.backup-remove": {
+      "post": {
+        "operationId": "workspace.backup-remove",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "workspace"
+        ],
+        "summary": "Remove one backup of a Workspace for good, also the last one of a deleted Workspace. Nothing brings it back.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/workspace.backup-remove.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Remove one backup of a Workspace for good, also the last one of a deleted Workspace. Nothing brings it back.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/workspace.backup-remove.output"
                 }
               }
             }
@@ -42473,6 +42524,14 @@
           },
           "deletionPending": {
             "type": "boolean"
+          },
+          "remainingBackupIds": {
+            "description": "The backups that are left of the deleted Workspace, the newest first. Each stays until an administrator removes it. Absent when Core could not list them.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^wsbak_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            }
           }
         },
         "required": [
@@ -53774,6 +53833,14 @@
                       "deleted",
                       "cleaned"
                     ]
+                  },
+                  "remainingBackupIds": {
+                    "description": "The backups that are left of the deleted Workspace, the newest first. Each stays until an administrator removes it. Absent when Core could not list them.",
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^wsbak_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
                   }
                 },
                 "required": [
@@ -110656,6 +110723,11 @@
                   "minimum": 0,
                   "maximum": 9007199254740991
                 },
+                "intentRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
                 "admittedAt": {
                   "type": [
                     "string",
@@ -111509,6 +111581,11 @@
                   "maxLength": 160
                 },
                 "cardRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "intentRevision": {
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 9007199254740991
@@ -112367,6 +112444,11 @@
                   "maxLength": 160
                 },
                 "cardRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "intentRevision": {
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 9007199254740991
@@ -113240,6 +113322,11 @@
                   "minimum": 0,
                   "maximum": 9007199254740991
                 },
+                "intentRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
                 "admittedAt": {
                   "type": [
                     "string",
@@ -114099,6 +114186,11 @@
                   "maxLength": 160
                 },
                 "cardRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "intentRevision": {
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 9007199254740991
@@ -115478,6 +115570,11 @@
                   "minimum": 0,
                   "maximum": 9007199254740991
                 },
+                "intentRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
                 "admittedAt": {
                   "type": [
                     "string",
@@ -116337,6 +116434,11 @@
                   "minimum": 0,
                   "maximum": 9007199254740991
                 },
+                "intentRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
                 "admittedAt": {
                   "type": [
                     "string",
@@ -117190,6 +117292,11 @@
                   "maxLength": 160
                 },
                 "cardRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "intentRevision": {
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 9007199254740991
@@ -118127,6 +118234,11 @@
                   "minimum": 0,
                   "maximum": 9007199254740991
                 },
+                "intentRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
                 "admittedAt": {
                   "type": [
                     "string",
@@ -118967,6 +119079,11 @@
                   "maxLength": 160
                 },
                 "cardRevision": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "intentRevision": {
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 9007199254740991
@@ -185266,6 +185383,59 @@
         ],
         "additionalProperties": false
       },
+      "workspace.backup-remove.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "backupId": {
+            "type": "string",
+            "pattern": "^wsbak_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "confirmation": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exactly permanently-remove-workspace-backup:<backupId>."
+          }
+        },
+        "required": [
+          "workspaceId",
+          "backupId",
+          "confirmation"
+        ],
+        "additionalProperties": false
+      },
+      "workspace.backup-remove.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "backupId": {
+            "type": "string",
+            "pattern": "^wsbak_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "disposition": {
+            "type": "string",
+            "enum": [
+              "removed",
+              "unknown"
+            ],
+            "description": "removed: Core proved that no file of the backup is left. unknown: Core could not prove it. The backup cannot be used any more; send the same request again, or start Core again first."
+          }
+        },
+        "required": [
+          "workspaceId",
+          "backupId",
+          "disposition"
+        ],
+        "additionalProperties": false
+      },
       "workspace.recovery-inspect.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -189511,6 +189681,14 @@
                       "deleted",
                       "cleaned"
                     ]
+                  },
+                  "remainingBackupIds": {
+                    "description": "The backups that are left of the deleted Workspace, the newest first. Each stays until an administrator removes it. Absent when Core could not list them.",
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^wsbak_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
                   }
                 },
                 "required": [
@@ -191259,5 +191437,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:0845a72a6e88a47a106f659aadc66e37ba446490138f7cdba39526c25410fc28"
+  "x-openkit-source-digest": "sha256:8cd44deb276e0569336e948c34dbac50daf1cf96e5a1ffcc7e20e9cb6c10c124"
 }

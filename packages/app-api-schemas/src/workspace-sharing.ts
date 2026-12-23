@@ -26,6 +26,14 @@ export const WorkspaceReadResponseSchema = WorkspaceAccessRelationSchema.safeExt
   deletionPending: z.boolean().optional(),
 });
 
+/** The backups that outlive a deleted Workspace. */
+export const RemainingBackupIdsSchema = z
+  .array(WorkspaceBackupIdSchema)
+  .optional()
+  .describe(
+    'The backups that are left of the deleted Workspace, the newest first. Each stays until an administrator removes it. Absent when Core could not list them.'
+  );
+
 /** Safe progress projection for one Workspace deletion request. */
 const WorkspaceDeletionStateBaseSchema = z.object({
   workspaceId: WorkspaceIdSchema,
@@ -48,6 +56,7 @@ export const WorkspaceDeletionStateSchema = z.discriminatedUnion('status', [
   WorkspaceDeletionStateBaseSchema.extend({
     status: z.literal('deleted'),
     phase: z.enum(['deleted', 'cleaned']),
+    remainingBackupIds: RemainingBackupIdsSchema,
   }).strict(),
 ]);
 

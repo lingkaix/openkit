@@ -1547,6 +1547,10 @@
       "state": "active",
       "digest": "sha256:4fb7a6c27066e8eda160fb1be366927a3f6a828d899f175a606b9e36ab917689"
     },
+    "workspace.backup-remove": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "workspace.backup-restore": {
       "stability": "release-coupled",
       "state": "active"
@@ -1567,7 +1571,7 @@
     "workspace.delete": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:457951b176d9c24d36f917146bc54ed48f7f518f56d1dfac3888ca2d08058614"
+      "digest": "sha256:388d26cd5ec682d3130594071055cd9f8020dbce4cfc44402049719c1fb6e159"
     },
     "workspace.deleted-recover": {
       "stability": "settled",

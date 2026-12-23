@@ -22,6 +22,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { remainingBackupIds } from './workspace/backup-removal.js';
 import { settleInterruptedWorkspaceExports } from './workspace/export-service.js';
 import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
 import {
@@ -283,6 +284,7 @@ export async function archiveWorkspaceOffMain(
   readonly workspaceId: string;
   readonly deletionPending?: boolean;
   readonly state: 'active' | 'archiving' | 'archived' | 'deleted';
+  readonly remainingBackupIds?: string[];
 }> {
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
@@ -292,6 +294,9 @@ export async function archiveWorkspaceOffMain(
           workspaceId: input.workspaceId,
           state: reg.record.lifecycleState,
           ...(reg.record.deleteAfter ? { deletionPending: true } : {}),
+          ...(reg.record.lifecycleState === 'deleted'
+            ? await remainingBackupIds(dataRoot, input.workspaceId)
+            : {}),
         };
       if (reg.record.lifecycleState !== 'active' && reg.record.lifecycleState !== 'archiving') {
         throw new OperationError(
@@ -341,6 +346,9 @@ export async function archiveWorkspaceOffMain(
         workspaceId: input.workspaceId,
         state: currentRecord.lifecycleState,
         ...(currentRecord.deleteAfter ? { deletionPending: true } : {}),
+        ...(currentRecord.lifecycleState === 'deleted'
+          ? await remainingBackupIds(dataRoot, input.workspaceId)
+          : {}),
       };
     } catch (error) {
       throwWorkspaceError(error);
@@ -479,6 +487,7 @@ export async function deleteWorkspaceOffMain(
   readonly recoveryBackupId: string;
   readonly closureId: string;
   readonly retainedStaging: false;
+  readonly remainingBackupIds?: string[];
 }> {
   if (
     input.confirmation !==
@@ -549,6 +558,7 @@ async function deleteUnderGate(
   readonly recoveryBackupId: string;
   readonly closureId: string;
   readonly retainedStaging: false;
+  readonly remainingBackupIds?: string[];
 }> {
   try {
     const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -616,6 +626,7 @@ async function deleteUnderGate(
           recoveryBackupId: attempt.committed.recoveryBackupId,
           closureId: attempt.committed.closureId,
           retainedStaging: false,
+          ...(await remainingBackupIds(dataRoot, input.workspaceId)),
         };
       }
     }
@@ -911,6 +922,7 @@ async function deleteUnderGate(
       recoveryBackupId: outcome.recoveryBackupId,
       closureId: outcome.closureId,
       retainedStaging: false,
+      ...(await remainingBackupIds(dataRoot, input.workspaceId)),
     };
   } catch (error) {
     throwWorkspaceError(error);
