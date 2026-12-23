@@ -261,7 +261,9 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
         requiredFeatures: [],
       },
       providerRegistry,
-      workspaceConfigs: [{ workspaceId: fixture.workspaceId, config: { workspace: {} } }],
+      workspaceConfigs: [
+        { workspaceId: fixture.workspaceId, config: { workspace: { agents: [] } } },
+      ],
       workspaceDataSourceCatalogs: [],
       userConfigs: [],
     }),

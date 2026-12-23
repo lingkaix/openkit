@@ -166,7 +166,7 @@ function makeRuntimeConfigAndGateway(workspaceId: string) {
           vendor: 'openrouter',
         },
       ]),
-      workspaceConfigs: [{ workspaceId, config: { workspace: {} } }],
+      workspaceConfigs: [{ workspaceId, config: { workspace: { agents: [] } } }],
       workspaceDataSourceCatalogs: [],
       userConfigs: [],
     }),
