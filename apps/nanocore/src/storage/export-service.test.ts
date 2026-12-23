@@ -20,21 +20,6 @@ import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import { recordObservationContent, recordTurnObservation } from '../runtime/turn-observations.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
-import { CONTENT_BODY_LIMITS } from '../storage/content-body.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
-import { openCoreDb } from '../storage/db.js';
-import * as fileWorkerClient from '../storage/file-worker-client.js';
-import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from '../storage/fs-layout.js';
-import { applyScopedMigrations } from '../storage/migrate.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
-import { WORKSPACE_EXPORT_MANIFEST_FILE } from '../storage/workspace-archive.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { disposeCores, ok, type startCore } from '../test-support/core-process.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
@@ -45,12 +30,24 @@ import {
   seedWorkers,
   startTask,
 } from '../test-support/outside-host.js';
-import { createWorkspaceOffMain } from '../workspace-provisioning.js';
 import {
   exportWorkspaceOffMain,
   settleInterruptedWorkspaceExports,
   streamWorkspaceExportArchiveOffMain,
-} from './export-service.js';
+} from '../workspace/export-service.js';
+import { createWorkspaceOffMain } from '../workspace-provisioning.js';
+import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { CONTENT_BODY_LIMITS } from './content-body.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import * as fileWorkerClient from './file-worker-client.js';
+import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import { applyScopedMigrations } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
+import { WORKSPACE_EXPORT_MANIFEST_FILE } from './workspace-archive.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const NOW = '2026-12-22T00:00:00.000Z';
 const roots: string[] = [];
