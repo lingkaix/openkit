@@ -741,6 +741,8 @@ export function validateKnowledgePageCandidate(input: {
   path: string;
   /** Exact UTF-8 candidate bytes. */
   content: string;
+  /** The same page when it was parsed before, so a later check does not parse it again. */
+  document?: OkfDocument;
   /** Current scope schema text, or the default schema when absent. */
   scopeSchemaText?: string;
   /** The same schema when it was read before, for a caller that checks many pages. */
@@ -756,7 +758,9 @@ export function validateKnowledgePageCandidate(input: {
   /** Exact page scope supplied by current owner admission, including its retained Knowledge Base. */
   pageScopeId?: string;
 }): KnowledgeProfileValidationReport {
-  const parsed = parseOkfDocument({ path: input.path, content: input.content });
+  const parsed = input.document
+    ? { ok: true as const, document: input.document, errors: [] as [] }
+    : parseOkfDocument({ path: input.path, content: input.content });
 
   if (!parsed.ok) {
     return buildReport('invalid', parsed.errors);

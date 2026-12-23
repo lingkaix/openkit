@@ -143,6 +143,7 @@ export async function projectWorkspaceKnowledgeIndexes({
       resolvedReferences,
       path,
       content,
+      ...(document ? { document } : {}),
       ...(scopeSchema ? { scopeSchema } : {}),
       registeredSources,
       knowledgeIds,

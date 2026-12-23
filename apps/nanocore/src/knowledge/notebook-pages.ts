@@ -420,6 +420,7 @@ export function openNotebook(
     const { conformance, errors } = validateKnowledgePageCandidate({
       path: `knowledge/pages/${page.id}.md`,
       content: page.content,
+      document,
       pageScopeId,
       scopeSchemaText,
       registeredSources,
