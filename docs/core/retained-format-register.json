@@ -718,7 +718,7 @@
       "class": "additive canonical Server Knowledge publication pointer and append-only Proposal/Review control state",
       "versionMarkerOrIdentity": "J(core) `0003_server_knowledge`; `schema_version = 1`; `record_json` schemaVersion 1 with `requiredFeatures`; `proposal_digest` is the SHA-256 of the stored `record_json` text; ordered `reviews_json` entries that name that digest",
       "readerBoundary": "C/storage-operations/server-knowledge.ts reads the head and the Proposals, compares each stored digest and refuses an unknown required feature; the head moves only in the transaction that keeps its admission Audit. C/knowledge/server-knowledge-service.ts reads the exact commit of the head and compares the digest of the schema file. `refs/heads/published` is a projection.",
-      "fixtureSources": "C/knowledge/server-knowledge.contract.test.ts",
+      "fixtureSources": "C/storage/server-knowledge.contract.test.ts",
       "gapOrLimit": "A notebook that an earlier release published gets its head from the published ref, and only when an admission Audit names that revision as candidate and none names it as base; otherwise `recovery_required`. Proposals of an earlier release that no person had decided have no row here and are asked for again."
     }
   ]

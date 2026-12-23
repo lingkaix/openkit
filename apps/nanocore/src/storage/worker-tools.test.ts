@@ -2,8 +2,6 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -27,6 +25,8 @@ import {
   SUBMIT,
   useTool as use,
 } from '../test-support/worker-tools.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { workspaceTarget } from './workspace-target.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

@@ -7,10 +7,6 @@ import { createGate } from '../runtime/gate.js';
 import { openThread } from '../runtime/thread-commands.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn } from '../runtime/work-history-writes.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { coreDbPath } from '../storage/fs-layout.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   disposeCores,
   ok,
@@ -19,6 +15,10 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { DiscordSender } from '../test-support/discord-sender.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 afterAll(disposeCores);
 
