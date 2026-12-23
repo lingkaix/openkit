@@ -268,7 +268,8 @@ export interface WorkerFiles {
 
 /**
  * @param collectMs How long Core tries to collect the files of one Worker after the Worker was done. A Core
- * that starts later than that, or almost that late, still takes a tenth of it for a last try.
+ * that starts later than that, or almost that late, still asks the Host one last time. That request gets a
+ * tenth of this time.
  */
 export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFiles {
   /** The files without a record, by attempt. */
@@ -277,6 +278,8 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
     {
       /** Null while the Host was away since Core started, because nobody can use its capacity then. */
       bound: AbsoluteMonotonicDeadline | null;
+      /** How many requests this process may still send to the Host inside the bound. */
+      requestsLeft: number;
       /** Why the files are not collected, once that is decided. */
       cause: UnavailableFilesCause;
       loggedProblem: string | null;
@@ -285,6 +288,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
   const openFiles = (attemptId: string) => {
     const known = open.get(attemptId) ?? {
       bound: null,
+      requestsLeft: Number.POSITIVE_INFINITY,
       cause: 'sandbox_ended_before_collection',
       loggedProblem: null,
     };
@@ -293,7 +297,11 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
   };
   const boundSince = (workerDoneAt: string | null | undefined) => {
     const elapsedMs = workerDoneAt ? Math.max(0, Date.now() - Date.parse(workerDoneAt)) : 0;
-    return deadlineFromTimeoutMs(Math.max(collectMs - elapsedMs, collectMs / 10));
+    const leftMs = collectMs - elapsedMs;
+    const lastTryMs = collectMs / 10;
+    return leftMs > lastTryMs
+      ? { bound: deadlineFromTimeoutMs(leftMs), requestsLeft: Number.POSITIVE_INFINITY }
+      : { bound: deadlineFromTimeoutMs(lastTryMs), requestsLeft: 1 };
   };
   const confirm = async (
     worker: CollectedWorker,
@@ -308,7 +316,8 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
     async settle(worker, { askHost, workerDoneAt, isCapacityNeeded, ...options }) {
       const { signal } = options;
       const files = openFiles(worker.attemptId);
-      if (!askHost || askHost.exchange) files.bound ??= boundSince(workerDoneAt);
+      if (!files.bound && (!askHost || askHost.exchange))
+        Object.assign(files, boundSince(workerDoneAt));
       const { workspaceId, storageRef, workSlot } = worker;
       const place = { workspaceId, storageRef, workSlot, worker };
       const state = await readSandboxCaptureStateOffMain(dataRoot, place, signal);
@@ -321,6 +330,9 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       try {
         const result = await collect(dataRoot, worker, state, {
           ...{ askHost, bound: files.bound, signal },
+          onRequest: () => {
+            files.requestsLeft -= 1;
+          },
         });
         if (result) {
           const record = await confirm(worker, options);
@@ -350,7 +362,8 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
         files.loggedProblem = problem.message;
       }
       const isBoundOver =
-        files.bound !== null && (remainingTimeMs(files.bound) <= 0 || isCapacityNeeded());
+        files.bound !== null &&
+        (remainingTimeMs(files.bound) <= 0 || files.requestsLeft <= 0 || isCapacityNeeded());
       if (!isFinal && !isBoundOver) {
         const message = `${problem.message} The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.`;
         return { record: null, problem: { ...problem, message }, canCollectLater: true };
@@ -399,17 +412,18 @@ async function collect(
   options: {
     readonly askHost: AskHost | null;
     readonly bound: AbsoluteMonotonicDeadline | null;
+    readonly onRequest: () => void;
     readonly signal: AbortSignal;
   }
 ): Promise<HostResult | null> {
-  const { askHost, bound, signal } = options;
+  const { askHost, bound, onRequest, signal } = options;
   const { collectionId, request } = capture!;
   let result = settledResult(request.transfer);
   if (!result) {
     if (!askHost) return null;
     if (!askHost.exchange || !bound) throw new FilesNotTakenError('host_sent_nothing');
     result = await requestFiles(worker, request, {
-      ...{ collectionId, cursor, bound, signal, exchange: askHost.exchange },
+      ...{ collectionId, cursor, bound, onRequest, signal, exchange: askHost.exchange },
       checkValues: () => askHost.checkValues(uncollected),
     });
   }
@@ -433,10 +447,12 @@ async function requestFiles(
     readonly exchange: NanoHostObjectExchange;
     readonly checkValues: () => Promise<WorkerCheckValues | null>;
     readonly bound: AbsoluteMonotonicDeadline;
+    /** Runs right before the request goes out. A pass that has to wait first sends none. */
+    readonly onRequest: () => void;
     readonly signal: AbortSignal;
   }
 ): Promise<HostResult> {
-  const { collectionId, cursor, exchange, bound, signal } = options;
+  const { collectionId, cursor, exchange, bound, onRequest, signal } = options;
   if (notBefore && Date.parse(notBefore) > Date.now())
     throw new FilesNotTakenError('host_sent_nothing');
   const checkValues = await options.checkValues().catch((cause: unknown) => {
@@ -452,6 +468,7 @@ async function requestFiles(
     | undefined;
   const acceptedBase = original?.acceptedBase ?? cursor?.acceptedBase;
   const previousHead = original?.lastCaptured ?? cursor?.head;
+  onRequest();
   try {
     return await executeTurnTransferObject(exchange, 'workspace.collect', {
       identity: { backendSessionId: sandboxRuntimeId, packageSnapshotId },

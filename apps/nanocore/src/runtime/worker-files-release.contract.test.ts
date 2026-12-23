@@ -473,25 +473,31 @@ it('gives the capacity of a Sandbox to a waiting Turn of another Thread when its
   expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
 }, 120_000);
 
-it('counts the time for a collection from the end of the Worker, also after Core started again', async () => {
+it('asks the Host for the files only once more when Core starts again after the time for them', async () => {
   const { core, host, task, begin } = await taskWithFiles();
   failsToSend(host);
   begin();
   await endOfTask(core, host, task, seed.team.owner);
   await core.kill();
   await host.disconnect();
-  // The Worker ended four minutes and fifty seconds earlier than it did.
+  // The Worker ended six minutes earlier than it did, and Core repeats a collection for five.
   const places = new Database(nanohostTarget(core.dataRoot).dbPath);
   const { changes } = places
     .prepare(`UPDATE worker_control_records SET accepted_at = ? WHERE operation = 'final_status'`)
-    .run(new Date(Date.now() - 290_000).toISOString());
+    .run(new Date(Date.now() - 360_000).toISOString());
   places.close();
   expect(changes).toBe(1);
   const again = await restart(core);
   expect(fileRecords(again)).toEqual([]);
-  // Without the time of the end, Core would repeat for five more minutes.
+  let requests = 0;
+  host.collected = (mode) => {
+    if (mode !== 'capture') return undefined;
+    requests += 1;
+    return { outcome: 'effect_failed' };
+  };
   await host.connect();
   await released(again);
+  expect(requests).toBe(1);
   expect(fileRecords(again)).toEqual([
     { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
   ]);
