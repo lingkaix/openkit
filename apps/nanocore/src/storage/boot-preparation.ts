@@ -161,27 +161,30 @@ function knownUsers(core: CoreDb): string[] {
   return core.sqlite.prepare('SELECT id FROM users ORDER BY id').pluck().all() as string[];
 }
 
-/** Active Workspaces with a selected database. An archived one is read as it was stored. */
+/** Active Workspaces in use with a selected database. An archived one is read as it was stored. */
 function registeredWorkspaces(core: CoreDb): Array<{ readonly workspaceId: string }> {
   return core.sqlite
     .prepare(
       `SELECT workspace_id AS workspaceId FROM workspace_registry
-       WHERE lifecycle_state = 'active' AND active_db_generation IS NOT NULL
+       WHERE lifecycle_state = 'active' AND status <> 'retired'
+         AND active_db_generation IS NOT NULL
        ORDER BY workspace_id`
     )
     .all() as Array<{ workspaceId: string }>;
 }
 
-/** Holds a deleted Workspace that still has files, and a registered one whose database is gone. */
+/** Holds a deleted or retired Workspace, and a registered one whose database is gone. */
 function holdUnusableWorkspaces(core: CoreDb): void {
   const { dataRoot } = core;
-  const deleted = new Set(
+  const closed = new Set(
     core.sqlite
-      .prepare("SELECT workspace_id FROM workspace_registry WHERE lifecycle_state = 'deleted'")
+      .prepare(
+        "SELECT workspace_id FROM workspace_registry WHERE lifecycle_state = 'deleted' OR status = 'retired'"
+      )
       .pluck()
       .all() as string[]
   );
-  for (const workspaceId of deleted)
+  for (const workspaceId of closed)
     refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'retired' });
   for (const { workspaceId } of registeredWorkspaces(core))
     if (!hasContent(workspaceDbPath(dataRoot, workspaceId)))

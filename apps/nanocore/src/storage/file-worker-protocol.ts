@@ -343,6 +343,7 @@ export type FileWorkerRequest =
       readonly w7Revision: number;
       readonly predecessorGeneration: number;
       readonly candidateGeneration: number;
+      readonly inspectOnly?: boolean | undefined;
     }
   | {
       readonly id: number;
@@ -543,9 +544,9 @@ export interface FileWorkerSwapWorkspaceRestoreResult {
   readonly predecessorDir: string;
 }
 
-/** Result of deterministic three-layout restore reversal before W2. */
+/** Result of deterministic three-layout restore reversal before W2. An inspection moves nothing. */
 export interface FileWorkerReverseWorkspaceRestoreResult {
-  readonly outcome: 'predecessor-at-live';
+  readonly outcome: 'predecessor-at-live' | 'reversible';
   readonly hasCandidateStage: boolean;
 }
 

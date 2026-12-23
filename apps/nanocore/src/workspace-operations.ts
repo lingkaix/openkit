@@ -68,7 +68,11 @@ import {
   withTrackedFileWork,
 } from './storage/file-worker-client.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
-import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
+import {
+  CORE_CALLER,
+  type StorageCaller,
+  type UserStorageCaller,
+} from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
@@ -94,6 +98,14 @@ import {
   throwWorkspaceError,
   transferWorkspaceOwnershipOffMain,
 } from './workspace-provisioning.js';
+import {
+  abandonWorkspaceRecovery,
+  finishWorkspaceRecovery,
+  inspectWorkspaceRecovery,
+  refuseDeletedWorkspaceRecovery,
+  retireQuarantinedWorkspace,
+} from './workspace-recovery-service.js';
+import type { ReloadRestoredWorkspace } from './workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
   downloadWorkspaceBackupOffMain,
@@ -251,8 +263,6 @@ function inviterCanManage(dataRoot: string, invitation: WorkspaceInvitation): bo
   );
 }
 
-type UserStorageCaller = Extract<StorageCaller, { readonly kind: 'user' }>;
-
 function makeUserCaller(
   owner: { readonly dataRoot: string },
   actor: Actor,
@@ -377,6 +387,10 @@ export function createWorkspaceOperations(
 
   const userCaller = (actor: Actor, context: AdmittedOperationContext): UserStorageCaller =>
     makeUserCaller(owner, actor, context);
+
+  const reloadRecoveredWorkspace: ReloadRestoredWorkspace = (workspaceId, configFiles) => {
+    runtimeConfig.reloadRecoveredWorkspaceFromFiles(workspaceId, configFiles, () => undefined);
+  };
 
   const lifecycleRequestId = (context: AdmittedOperationContext) => {
     const result = RequestIdSchema.safeParse(context.publicRequestId);
@@ -1698,14 +1712,88 @@ export function createWorkspaceOperations(
           acknowledgeLostSafety: value.acknowledgeLostSafety,
           acceptDamagedState: value.acceptDamagedState,
           fileAdmission,
-          reloadRecoveredWorkspace: (workspaceId, configFiles) => {
-            runtimeConfig.reloadRecoveredWorkspaceFromFiles(
-              workspaceId,
-              configFiles,
-              () => undefined
-            );
-          },
+          reloadRecoveredWorkspace,
           signal: context.signal,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.recovery-inspect': async (value, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await inspectWorkspaceRecovery(dataRoot, {
+          caller: userCaller(actor, context),
+          workspaceId: value.workspaceId,
+          selection: value.selection,
+          signal: context.signal,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.recovery-finish': async (value, context) => {
+      try {
+        if (value.moveTarget || value.targetW1Receipt)
+          throw new OperationError(
+            'invalid_request',
+            'This version of Core does not move Workspaces between deployments. Finish a restore without moveTarget and targetW1Receipt.',
+            400
+          );
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await finishWorkspaceRecovery(dataRoot, {
+          caller: userCaller(actor, context),
+          workspaceId: value.workspaceId,
+          selection: value.selection,
+          fileAdmission,
+          reloadRecoveredWorkspace,
+          signal: context.signal,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.recovery-abandon': async (value, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await abandonWorkspaceRecovery(dataRoot, {
+          caller: userCaller(actor, context),
+          workspaceId: value.workspaceId,
+          selection: value.selection,
+          requestId: lifecycleRequestId(context),
+          signal: context.signal,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.retire-quarantined': async (value, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await retireQuarantinedWorkspace(dataRoot, {
+          caller: userCaller(actor, context),
+          request: value,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.deleted-recover': async (value, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await refuseDeletedWorkspaceRecovery(dataRoot, {
+          caller: userCaller(actor, context),
+          workspaceId: value.workspaceId,
         });
       } catch (error) {
         throwWorkspaceError(error);

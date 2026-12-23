@@ -23,7 +23,6 @@ import { deliverWaitingOutcomes } from './runtime/gate-delivery.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
-  fileWorkerInspectAndReverseWorkspaceRestore,
   fileWorkerListWorkspaceRestoreSlots,
   fileWorkerRetireWorkspaceRestoreSlot,
 } from './storage/file-worker-client.js';
@@ -38,6 +37,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { reverseRestore } from './workspace-restore-steps.js';
 
 const DEFAULT_PERSONAL_WORKSPACE_NAME = 'Personal';
 
@@ -462,32 +462,13 @@ export async function recoverRestoringWorkspaces(
   if (listed.kind === 'restoring-list') {
     for (const row of listed.records) {
       if (row.activeDbGeneration !== null) {
-        const w7Revision = row.registryRevision;
-        const predecessorGeneration = row.activeDbGeneration;
-        const candidateGeneration = predecessorGeneration + 1;
         try {
-          await fileWorkerInspectAndReverseWorkspaceRestore({
-            dataRoot,
-            workspaceId: row.workspaceId,
-            w7Revision,
-            predecessorGeneration,
-            candidateGeneration,
-          });
-          await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
+          await reverseRestore(dataRoot, {
             caller: CORE_CALLER,
-            abort: {
-              dataRoot,
-              workspaceId: row.workspaceId,
-              expectedRegistryRevision: w7Revision,
-            },
-          });
-          await fileWorkerRetireWorkspaceRestoreSlot({
-            dataRoot,
             workspaceId: row.workspaceId,
-            w7Revision,
-            victim: 'candidate',
+            w7Revision: row.registryRevision,
+            predecessorGeneration: row.activeDbGeneration,
           });
-          invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
         } catch (error) {
           // Contradictory, missing, or unreadable layout: keep ALL remaining bytes intact and
           // quarantine ONLY this Workspace so sibling scopes still boot.

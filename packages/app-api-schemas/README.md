@@ -337,9 +337,9 @@ Plugin import responses include component `diagnostics` with package keys and fi
 
 Plugin import accepts optional `pluginId` and `memberIds` to name explicit scoped catalog targets while retaining original package names. The existing native owner checks collisions and preserves prior member mappings; these inputs grant no permission or publisher trust.
 
-Same-deployment Workspace backup restore now joins the composed operation table. Its existing selectors, safety acknowledgement and report are unchanged; selected recovery finish/abandon use the original capture or target owner; MOVE activation remains separate.
+Workspace backup restore belongs to the composed operation table. The MOVE operations are defined, and no Core composes them.
 
-Workspace recovery inspection uses the existing path-free report and capture/admission selectors. Its complete composition reads current administrator-authorized facts. Selected finish and abandonment now reuse their original lifecycle owners; MOVE activation remains separate.
+`workspace.recovery-inspect`, `workspace.recovery-finish` and `workspace.recovery-abandon` select one restore by its request (`admission`) or its backup (`capture`). They return the path-free snapshot report with an optional `reason`, which tells why the Workspace is closed and what the next action does. A finish refuses `moveTarget` and `targetW1Receipt`, because Core moves no Workspace between deployments.
 
 Workspace MCP management exposes `catalog.mcp-stage-version` and `catalog.mcp-remove` alongside create, select and binding. Select requires nullable `expectedCurrentDigest` from the observed entry; stage preserves current selection and removal retains history.
 
@@ -353,7 +353,7 @@ Authorized Workspace summaries are closed projections. Obsolete access-tier fiel
 
 Knowledge Manager answer citations require exact page revision/contentDigest, authorized pinned-read observedAt, and structured sourceCitations with existing ownerScope/sourceId/contentDigest. Observation time describes the read, not Notebook publication; unresolved proof strings supply no exact Source citation.
 
-`workspace.deleted-recover` returns the existing `WorkspaceSnapshotReport` directly: original identity and admission selection, successful registry revision, and truthful restored or finishable-pending disposition. Its input remains the original recovery and deletion request ids. Deletion progress names `recoveryBackupId`; no import-shaped result, private capture inventory or filesystem path is exposed. Native lifecycle owners retain exact lineage, safety and current authority.
+`workspace.deleted-recover` keeps its definition, and this version of Core refuses it with `deleted_workspace_final`, because Deleted is a final state. Deletion progress names `recoveryBackupId`; no private capture inventory or filesystem path is exposed.
 
 Workspace credential grant inputs admit the explicit high-risk `runtime-file` injection choice alongside existing Gateway-only and runtime-environment choices. Worker-visible grant requests cannot target a Gateway capability, and Server shared-MCP requests remain Gateway-only. These are exact terms on the existing grant operations and Pending Request flow; the schema supplies no secret material, mount source or independent delivery authority.
 

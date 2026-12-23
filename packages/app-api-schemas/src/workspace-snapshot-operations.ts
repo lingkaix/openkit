@@ -16,6 +16,15 @@ const ownedRecovery = {
   selection: WorkspaceSnapshotSelectionSchema,
 };
 
+/** What a person learns about one restore. Only these operations tell why it stopped. */
+const WorkspaceRecoveryReportSchema = WorkspaceSnapshotReportSchema.extend({
+  reason: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Why the Workspace is closed, and what the next action does. Absent when it is not.'),
+});
+
 const administration = {
   returnsOneTimeSecret: false,
   successStatus: 200,
@@ -26,8 +35,8 @@ const administration = {
 } as const;
 
 /**
- * Closed online snapshot contracts; capture, verify, download, restore and recovery inspection are composed.
- * Remaining verbs stay uncomposed until their complete scoped recovery implementation.
+ * Closed online snapshot contracts. Capture, verify, download, restore and the recovery of a stopped
+ * restore are composed. The MOVE verbs stay uncomposed until their complete implementation.
  * Server admission supplies current administrator authority; the lifecycle owner performs try-freeze.
  */
 export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
@@ -115,9 +124,10 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
     ...administration,
     binding: 'json',
     mutating: false,
-    description: 'Inspect an exact operational capture or target-admission owner.',
+    description:
+      'Show whether the restore of a Workspace that a request or a backup started is done, undone or stopped, and why.',
     inputSchema: z.strictObject(ownedRecovery),
-    outputSchema: WorkspaceSnapshotReportSchema,
+    outputSchema: WorkspaceRecoveryReportSchema,
   },
   'workspace.recovery-finish': {
     stability: 'release-coupled',
@@ -125,13 +135,13 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
     binding: 'json',
     mutating: true,
     description:
-      'Explicitly finish the selected owned recovery under current proofs and authority.',
+      'Finish a stopped restore of a Workspace from the same verified backup, or let Core use a restored Workspace again.',
     inputSchema: z.strictObject({
       ...ownedRecovery,
       moveTarget: WorkspaceMoveTargetSchema.optional(),
       targetW1Receipt: WorkspaceMoveW1ReceiptSchema.optional(),
     }),
-    outputSchema: WorkspaceSnapshotReportSchema,
+    outputSchema: WorkspaceRecoveryReportSchema,
   },
   'workspace.recovery-abandon': {
     stability: 'release-coupled',
@@ -139,9 +149,9 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
     binding: 'json',
     mutating: true,
     description:
-      'Close the selected recovery publication right before retiring its owned candidate.',
+      'Abandon a stopped restore, so that the Workspace is Archived again as it was before the restore.',
     inputSchema: z.strictObject(ownedRecovery),
-    outputSchema: WorkspaceSnapshotReportSchema,
+    outputSchema: WorkspaceRecoveryReportSchema,
   },
   'workspace.move-reactivate': {
     stability: 'release-coupled',
@@ -162,5 +172,7 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
 
 /** Path-free capture and recovery observations; no physical cleanup or external-effect inference. */
 export type WorkspaceSnapshotReport = z.infer<typeof WorkspaceSnapshotReportSchema>;
+/** The report of `workspace.recovery-inspect`, `-finish` and `-abandon`. */
+export type WorkspaceRecoveryReport = z.infer<typeof WorkspaceRecoveryReportSchema>;
 /** Existing operational owner selected for inspect, finish or abandon. */
 export type WorkspaceSnapshotSelection = z.infer<typeof WorkspaceSnapshotSelectionSchema>;

@@ -388,6 +388,16 @@ async function resolveWorkspace(
   }
 }
 
+/**
+ * Whether the authority over the server alone decides the call, although it names a Workspace.
+ *
+ * Core then reads no member of that Workspace. An administrator needs these operations exactly when
+ * its database cannot be read.
+ */
+const isDecidedByServer = (id: OperationId | null, { scope, target }: OperationDefinition) =>
+  scope.kind === 'server' &&
+  (target.kind === 'deployment' || id === 'workspace.retire-quarantined');
+
 /** Selects the smallest set of authority facts that decides the call. */
 function selectAuthority(
   owner: OperationAdmissionOwner,
@@ -426,6 +436,7 @@ function selectAuthority(
       definition.scope.childOwner === 'turn') ||
     definition.target.kind === 'invitation' ||
     (!workspaceId && id?.startsWith('workspace.') === true);
+  if (isDecidedByServer(id, definition)) return { mode: 'none', ...selection };
   if (everyWorkspace) return { mode: 'all', ...selection };
   const parsed = WorkspaceIdSchema.safeParse(workspaceId);
   return parsed.success

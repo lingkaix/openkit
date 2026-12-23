@@ -25,6 +25,9 @@ export type StorageCaller =
       readonly closed?: ClosedThreads | undefined;
     };
 
+/** A person who acts for themself. */
+export type UserStorageCaller = Extract<StorageCaller, { readonly kind: 'user' }>;
+
 /** Threads that a resource Policy closes, although their visibility alone would show them. */
 export interface ClosedThreads {
   /** Threads that are closed to this call. */

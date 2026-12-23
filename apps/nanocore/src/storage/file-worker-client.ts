@@ -957,6 +957,7 @@ export function fileWorkerInspectAndReverseWorkspaceRestore(
     readonly w7Revision: number;
     readonly predecessorGeneration: number;
     readonly candidateGeneration: number;
+    readonly inspectOnly?: boolean | undefined;
   },
   signal?: AbortSignal
 ): Promise<FileWorkerReverseWorkspaceRestoreResult> {

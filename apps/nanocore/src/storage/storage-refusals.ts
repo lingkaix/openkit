@@ -124,6 +124,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Workspace state does not permit this operation.',
   },
+  workspace_not_quarantined: {
+    status: 409,
+    message:
+      'Core can only retire a Workspace that is in use and that it holds because a check of its data failed.',
+  },
   workspace_deletion_blocked: { status: 409, message: 'Workspace deletion is blocked.' },
   workspace_owner_transfer_required: {
     status: 409,

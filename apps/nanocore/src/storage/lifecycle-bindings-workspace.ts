@@ -104,6 +104,8 @@ export type WorkspaceEdgeEvidence = {
 
 export interface WorkspaceFactPatch {
   readonly ownerUserId?: string | undefined;
+  /** Sets an Active Workspace aside for good. Its data stays, and nothing changes this row again. */
+  readonly retired?: true | undefined;
   readonly updatedAt: string;
 }
 
@@ -479,6 +481,17 @@ const canCancelBlockedDrain: EdgeGuard<'Workspace'> = ({ current, evidence }) =>
     ? null
     : 'a human cancellation, a readable selected database and unproved physical cleanup';
 
+function requireNotRetired(row: StoredWorkspaceRow, edgeId?: LifecycleEdgeId): void {
+  if (row.status === 'retired')
+    throw new LifecycleGateError(
+      'Workspace',
+      'Workspace',
+      'terminal_state_immutable',
+      'This Workspace was retired. Its data is kept, and nothing can change it.',
+      edgeId
+    );
+}
+
 export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
   object: 'Workspace',
   table: 'workspace_registry',
@@ -574,6 +587,7 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
         edgeId
       );
     }
+    requireNotRetired(current, edgeId);
     const targetState = nextState as WorkspaceLifecycleState;
     const nextColumn = COLUMN_FROM_STATE[targetState];
     if (!nextColumn) {
@@ -754,6 +768,15 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
         'Deleted Workspace is terminal and cannot accept fact updates.'
       );
     }
+    requireNotRetired(current);
+    if (patch.retired && currentState !== 'Active') {
+      throw new LifecycleGateError(
+        'Workspace',
+        'Workspace',
+        'state_mismatch',
+        'Only an Active Workspace can be retired.'
+      );
+    }
     const nextOwner =
       patch.ownerUserId !== undefined
         ? requireNonEmptyId(patch.ownerUserId, 'Workspace', 'Workspace', 'ownerUserId')
@@ -763,12 +786,20 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
       permits: [{ table: 'workspace_registry', action: 'UPDATE' }],
       sql: `UPDATE OR ABORT workspace_registry
             SET owner_user_id = ?,
+                status = ?,
                 revision = revision + 1,
                 updated_at = ?
             WHERE workspace_id = ?
               AND lifecycle_state = ?
               AND revision = ?`,
-      params: [nextOwner, updatedAt, key.workspaceId, current.lifecycle_state, current.revision],
+      params: [
+        nextOwner,
+        patch.retired ? 'retired' : current.status,
+        updatedAt,
+        key.workspaceId,
+        current.lifecycle_state,
+        current.revision,
+      ],
     };
   },
   verifyAfterFact: (readTx, key, before, currentState, patch) => {
@@ -780,7 +811,7 @@ export const WORKSPACE_BINDING: DeclarativeLifecycleBinding<'Workspace'> = {
       after.revision !== before.revision + 1 ||
       after.owner_user_id !== expectedOwner ||
       after.lifecycle_state !== before.lifecycle_state ||
-      after.status !== before.status ||
+      after.status !== (patch.retired ? 'retired' : before.status) ||
       after.active_db_generation !== before.active_db_generation ||
       after.delete_after !== before.delete_after
     ) {

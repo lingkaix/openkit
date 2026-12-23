@@ -26,12 +26,14 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
+  RetireQuarantinedWorkspaceRequestSchema,
   WorkspaceBackupIdSchema,
   type WorkspaceInvitation,
   WorkspaceInvitationSchema,
   type WorkspaceMember,
   WorkspaceMemberSchema,
   type WorkspaceRegistryStatus,
+  WorkspaceSnapshotSelectionSchema,
 } from '@openkit/protocol/retained';
 import { readCanonicalTextFile, writeCanonicalFileAtomic } from '@openkit/storage';
 import { z } from 'zod';
@@ -159,6 +161,7 @@ import {
   CORE_CALLER,
   parseStorageCaller,
   type StorageCaller,
+  type UserStorageCaller,
 } from '../storage/storage-caller.js';
 import { sealWorkspaceVaultInTx } from '../storage/vault-derived-native.js';
 import type { ObservationTruncation } from '../storage/work-observation-collection.js';
@@ -1208,8 +1211,6 @@ function upsertActiveMember(
   }
 }
 
-type UserStorageCaller = Extract<StorageCaller, { readonly kind: 'user' }>;
-
 function requireUserCaller(caller: StorageCaller, check: string): UserStorageCaller {
   if (caller.kind !== 'user') {
     throw refusal(WORKSPACE_ACCESS_DENIED.code, check, 'validate');
@@ -1424,6 +1425,20 @@ const WorkspaceRestoreOriginalLookupSchema = z.strictObject({
   w7Revision: z.number().int().positive().optional(),
   restoreOriginalKey: z.string().min(1).optional(),
   actorUserId: UserIdSchema.optional(),
+  /** Finds the last restore that a person asked for with this request, or from this backup. */
+  selection: WorkspaceSnapshotSelectionSchema.optional(),
+});
+
+/** What a stopped restore needs to go on, as its start recorded it. */
+const WorkspaceRestoreRequestSchema = z.strictObject({
+  requestId: RequestIdSchema,
+  requestedBy: UserIdSchema,
+  /** The digest of the command, which shows that the fields here are the ones it had. */
+  inputHash: z.string().min(1),
+  sourceManifestDigest: SealedBackupDigestSchema,
+  acceptDamagedState: SealedBackupDigestSchema.optional(),
+  /** The kept state of the replaced Workspace, or null when its seal cannot be read. */
+  preservationManifestDigest: SealedBackupDigestSchema.nullable(),
 });
 
 const WorkspaceRestoreStartCommitSchema = z.strictObject({
@@ -1463,7 +1478,15 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   generation: z.number().int().positive(),
   expectedRegistryRevision: z.number().int().positive(),
   requestId: RequestIdSchema,
+  /** Who asked for the restore, when another person finishes it. */
+  requestedBy: UserIdSchema.optional(),
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
+});
+
+const WorkspaceRetirePayloadSchema = z.strictObject({
+  request: RetireQuarantinedWorkspaceRequestSchema,
+  /** The failed check for which this process holds the Workspace. */
+  failedCheck: z.enum(['layout', 'database', 'records', 'recovery']).nullable(),
 });
 
 const PersonalWorkspaceReservePayloadSchema = z.strictObject({
@@ -1505,6 +1528,8 @@ const WorkspaceLifecycleAbortPayloadSchema = z.strictObject({
   dataRoot: z.string().min(1).optional(),
   workspaceId: WorkspaceIdSchema,
   expectedRegistryRevision: z.number().int().positive(),
+  /** The request of the person who abandons a stopped restore. Core itself has none. */
+  requestId: RequestIdSchema.optional(),
 });
 
 const WorkspaceOwnershipTransferPayloadSchema = z.strictObject({
@@ -1604,6 +1629,18 @@ const CoreWorkspaceRegistryRecordSchema = z.strictObject({
   deleteAfter: z.boolean(),
   registryRevision: z.number().int().positive(),
 });
+
+type WorkspaceRetireInput = {
+  readonly caller: UserStorageCaller;
+} & z.output<typeof WorkspaceRetirePayloadSchema>;
+
+function authorizeAdministrator(ctx: StorageReadContext, caller: UserStorageCaller) {
+  if (!caller.isDeploymentAdministrator)
+    return { allowed: false as const, refusal: 'deployment_admin_required' as const };
+  return isCanonicalUserActiveInTx(ctx.tx, caller.userId)
+    ? { allowed: true as const, grant: { caller } }
+    : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+}
 
 function createOwnershipTransferSpec<TOp extends string>(
   op: TOp,
@@ -5258,10 +5295,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       return { caller, abort: parsed.data };
     },
     bindSubject: () => 'core',
-    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+    authorize: (ctx, input: { readonly caller: StorageCaller }) =>
       input.caller.kind === 'core'
         ? { allowed: true as const, grant: { caller: input.caller } }
-        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+        : authorizeAdministrator(ctx, input.caller),
     effects: (
       ctx,
       input: { readonly abort: z.infer<typeof WorkspaceLifecycleAbortPayloadSchema> }
@@ -5298,9 +5335,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     receipt: { mode: 'none' },
     handler: (
       ctx,
-      input: { readonly abort: z.infer<typeof WorkspaceLifecycleAbortPayloadSchema> }
+      input: {
+        readonly caller: StorageCaller;
+        readonly abort: z.infer<typeof WorkspaceLifecycleAbortPayloadSchema>;
+      }
     ): void => {
-      const { abort } = input;
+      const { abort, caller } = input;
       const dataRoot = requireWorkerDataRoot(
         ctx.dataRoot ?? abort.dataRoot,
         'workspace-abort-root'
@@ -5316,6 +5356,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       // Derive unpublished candidate strictly from stored active_db_generation so W2 never touches predecessor (A1).
       const candidateGeneration = (row.active_db_generation ?? 0) + 1;
       const edgeId = row.active_db_generation === null ? 'W3' : 'W2';
+      if (caller.kind === 'user' && (edgeId !== 'W2' || !abort.requestId)) {
+        throw refusal('workspace_lifecycle_conflict', 'workspace-abort-by-person', 'execute');
+      }
       let evidence: WorkspaceEdgeEvidence | undefined;
       let restoreOriginalKey: string | null = null;
       if (edgeId === 'W2') {
@@ -5359,6 +5402,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         expectedVersion: abort.expectedRegistryRevision,
         originalKey: `workspace-${edgeId.toLowerCase()}:${abort.workspaceId}:gen${candidateGeneration}:rev${abort.expectedRegistryRevision}`,
         ...(evidence ? { evidence } : {}),
+        ...(abort.requestId ? { requestId: abort.requestId } : {}),
         committedAt: ctx.now,
         intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
           object: 'Workspace',
@@ -5366,8 +5410,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           edgeId,
           nextState: edgeId === 'W3' ? 'Deleted' : 'Archived',
           command: edgeId === 'W3' ? 'workspace.create-abort' : 'workspace.restore-abort',
-          requestId: null,
-          actor: { kind: 'core', id: 'core' },
+          requestId: abort.requestId ?? null,
+          actor:
+            caller.kind === 'user'
+              ? { kind: 'user', id: caller.userId }
+              : { kind: 'core', id: 'core' },
           inputHash: null,
           fromGeneration: before.active_db_generation,
           toGeneration: after.active_db_generation,
@@ -5381,8 +5428,121 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           authorized: true,
           patch: { updatedAt: ctx.now },
         }),
+        audit: (tx) => {
+          if (caller.kind !== 'user' || !abort.requestId) return;
+          appendAuditEvent(
+            tx,
+            prepareAuditEvent({
+              workspaceId: abort.workspaceId,
+              action: 'workspace.recovery-abandon',
+              category: 'command',
+              actor: { kind: 'user', id: caller.userId },
+              requestId: abort.requestId,
+              outcome: 'succeeded',
+              resource: `workspace:${abort.workspaceId}`,
+              resourceRevision: row.revision + 1,
+              severity: 'info',
+              summary: 'Stopped Workspace restore abandoned. The Workspace is as it was before it.',
+            })
+          );
+        },
       });
       // File retirement happens ONLY after W2/W3 commits, never inside the Core transaction (gaps-ws-restore-1222.md).
+    },
+  },
+
+  /** Sets a Workspace aside for good that Core cannot trust. Every file and hold stays. (A-STO-100) */
+  retireQuarantined: {
+    kind: 'write',
+    op: 'workspace.recovery.retire-quarantined',
+    families: ['core'],
+    lifecycleObjects: ['Workspace'],
+    validateInput: (payload: unknown) => {
+      const caller = requireUserCaller(
+        parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+        'workspace-retire-caller'
+      );
+      const { caller: _caller, ...retire } = (payload ?? {}) as { caller?: unknown };
+      const parsed = WorkspaceRetirePayloadSchema.safeParse(retire);
+      if (!parsed.success) throw refusal('invalid_request', 'workspace-retire', 'validate');
+      return { caller, ...parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx, input: { readonly caller: UserStorageCaller }) =>
+      authorizeAdministrator(ctx, input.caller),
+    effects: (_ctx, { request }: WorkspaceRetireInput): readonly LifecycleEffect[] => [
+      {
+        object: 'Workspace',
+        subjectKey: { workspaceId: request.workspaceId },
+        endsIn: ['Active'],
+        expectedVersion: request.expectedRegistryRevision,
+      },
+    ],
+    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    answer: {
+      requested: (_ctx, { request }: WorkspaceRetireInput) => request.workspaceId,
+      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
+      project: (tx, { request }: WorkspaceRetireInput) => {
+        const row = readRegistryRow(tx, request.workspaceId);
+        if (row?.status !== 'retired')
+          throw refusal('recovery_required', 'workspace-retire-project', 'project');
+        return projectRegistryRow(row);
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.retire-quarantined',
+      keyFromInput: ({ caller, request }: WorkspaceRetireInput) => ({
+        requestId: request.requestId,
+        scope: { workspaceId: request.workspaceId, actorId: caller.userId },
+        semanticInput: {
+          expectedRegistryRevision: request.expectedRegistryRevision,
+          confirmation: request.confirmation,
+        },
+        responseKind: 'workspace_registry',
+        responseId: request.workspaceId,
+      }),
+      authorizeReplay: (ctx, input: { readonly caller: UserStorageCaller }) =>
+        authorizeAdministrator(ctx, input.caller),
+      checkPriorEffectOnMiss: (_tx, _input, expired: StoredIdempotencyReceipt | null) =>
+        onlyReceiptTells(expired),
+    },
+    handler: (ctx, { caller, request, failedCheck }: WorkspaceRetireInput): void => {
+      const { workspaceId, expectedRegistryRevision, requestId } = request;
+      const row = readRegistryRow(ctx.tx, workspaceId);
+      if (!row) throw refusal('not_found', 'workspace-retire-missing', 'execute');
+      if (row.revision !== expectedRegistryRevision)
+        throw refusal('revision_conflict', 'workspace-retire-revision', 'execute');
+      if (row.lifecycle_state !== 'active' || row.status !== 'active' || !failedCheck)
+        throw refusal('workspace_not_quarantined', 'workspace-retire-state', 'execute');
+      runObjectFactWrite(ctx.tx, {
+        kind: 'fact',
+        object: 'Workspace',
+        ownerModule: 'Workspace',
+        subjectKey: { workspaceId },
+        expectedVersion: expectedRegistryRevision,
+        originalKey: `workspace.retire-quarantined:${workspaceId}:${caller.userId}:${requestId}`,
+        requestId,
+        committedAt: ctx.now,
+        decide: () => ({ authorized: true, patch: { retired: true as const, updatedAt: ctx.now } }),
+        audit: (tx) => {
+          appendAuditEvent(
+            tx,
+            prepareAuditEvent({
+              workspaceId,
+              action: 'workspace.retire-quarantined',
+              category: 'command',
+              actor: { kind: 'user', id: caller.userId },
+              requestId,
+              outcome: 'succeeded',
+              resource: `workspace:${workspaceId}`,
+              resourceRevision: row.revision + 1,
+              severity: 'warning',
+              summary: `Quarantined Workspace retired after its ${failedCheck} check failed. All data is kept.`,
+            })
+          );
+        },
+      });
     },
   },
 
@@ -5959,8 +6119,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               toRevision: z.number().int().positive(),
               sourceBackupId: z.string().nullable(),
               preservationBackupId: z.string().nullable(),
+              request: WorkspaceRestoreRequestSchema.nullable(),
             })
             .nullable(),
+          /** The request of the restore that is stopped now. */
+          stoppedRequestId: RequestIdSchema.nullable(),
+          /** Whether the Workspace had no later restore. */
+          isLatest: z.boolean(),
           w1: z
             .strictObject({
               originalKey: z.string(),
@@ -5985,7 +6150,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly query: z.infer<typeof WorkspaceRestoreOriginalLookupSchema>;
       }
     ) => {
-      const { workspaceId, w7Revision, restoreOriginalKey } = input.query;
+      const { workspaceId, w7Revision, restoreOriginalKey, selection } = input.query;
       const row = readRegistryRow(ctx.tx, workspaceId);
       const parseIntent = (raw: string): Record<string, unknown> => {
         try {
@@ -5994,17 +6159,29 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           return {};
         }
       };
-      const w7Row = restoreOriginalKey
+      const w7Row = selection
         ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
             `SELECT original_key, intent_json
              FROM lifecycle_original_commits
-             WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key = ?
+             WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key LIKE ?
+               AND json_extract(intent_json, ?) = ?
+             ORDER BY json_extract(intent_json, '$.toRevision') DESC
              LIMIT 1`,
-            restoreOriginalKey
+            `workspace-w7:${workspaceId}:%`,
+            selection.kind === 'admission' ? '$.requestId' : '$.sourceBackupId',
+            selection.kind === 'admission' ? selection.requestId : selection.backupId
           )
-        : w7Revision !== undefined
+        : restoreOriginalKey
           ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
               `SELECT original_key, intent_json
+             FROM lifecycle_original_commits
+             WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key = ?
+             LIMIT 1`,
+              restoreOriginalKey
+            )
+          : w7Revision !== undefined
+            ? ctx.tx.get<{ readonly original_key: string; readonly intent_json: string }>(
+                `SELECT original_key, intent_json
                FROM lifecycle_original_commits
                WHERE object_name = 'Workspace'
                  AND edge_id = 'W7'
@@ -6012,10 +6189,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                  AND json_extract(intent_json, '$.toRevision') = ?
                ORDER BY committed_at DESC
                LIMIT 1`,
-              `workspace-w7:${workspaceId}:%`,
-              w7Revision
-            )
-          : undefined;
+                `workspace-w7:${workspaceId}:%`,
+                w7Revision
+              )
+            : undefined;
       const w7Intent = w7Row ? parseIntent(w7Row.intent_json) : null;
       const resolvedW7Key = restoreOriginalKey ?? w7Row?.original_key;
       const resolvedW7Rev =
@@ -6067,8 +6244,59 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           : undefined;
       const w2Intent = w2Row ? parseIntent(w2Row.intent_json) : null;
 
+      const latest = ctx.tx.get<{
+        readonly revision: number | null;
+        readonly requestId: string | null;
+      }>(
+        `SELECT json_extract(intent_json, '$.toRevision') AS revision,
+                json_extract(intent_json, '$.requestId') AS requestId
+         FROM lifecycle_original_commits
+         WHERE object_name = 'Workspace' AND edge_id = 'W7' AND original_key LIKE ?
+         ORDER BY revision DESC
+         LIMIT 1`,
+        `workspace-w7:${workspaceId}:%`
+      );
+      const readRequest = () => {
+        const actor = w7Intent?.actor as { readonly id?: unknown } | undefined;
+        let preservationManifestDigest: string | null = null;
+        try {
+          preservationManifestDigest = verifyServerWorkspaceBackupSealSync({
+            bundleDir: workspaceBackupDir(
+              requireWorkerDataRoot(ctx.dataRoot, 'workspace-restore-original-root'),
+              workspaceId,
+              String(w7Intent?.preservationBackupId)
+            ),
+            expectedWorkspaceId: workspaceId,
+            expectedBackupId: String(w7Intent?.preservationBackupId),
+            expectedDeploymentId: readDataRootLayoutMarker(
+              requireWorkerDataRoot(ctx.dataRoot, 'workspace-restore-original-root')
+            ).deploymentId,
+            expectedPurposes: ['preservation'],
+            mayBeAsFound: true,
+          }).manifestDigest;
+        } catch (error) {
+          console.warn('The kept state of a replaced Workspace cannot be read.', error);
+        }
+        const request = WorkspaceRestoreRequestSchema.safeParse({
+          requestId: w7Intent?.requestId,
+          requestedBy: actor?.id,
+          inputHash: w7Intent?.inputHash,
+          sourceManifestDigest: w7Intent?.sourceManifestDigest,
+          ...(w7Intent?.acceptDamagedState
+            ? { acceptDamagedState: w7Intent.acceptDamagedState }
+            : {}),
+          preservationManifestDigest,
+        });
+        return request.success ? request.data : null;
+      };
+
       return {
         record: row ? projectRegistryRow(row) : null,
+        stoppedRequestId:
+          row?.lifecycle_state === 'restoring' && latest?.revision === row.revision
+            ? latest.requestId
+            : null,
+        isLatest: latest?.revision === resolvedW7Rev,
         w7:
           w7Row &&
           typeof w7Intent?.fromGeneration === 'number' &&
@@ -6083,6 +6311,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   typeof w7Intent.preservationBackupId === 'string'
                     ? w7Intent.preservationBackupId
                     : null,
+                request: selection ? readRequest() : null,
               }
             : null,
         w1:
@@ -6580,6 +6809,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           sourceBackupId: start.backupId,
           sourceManifestDigest: verifiedSource.manifestDigest,
           preservationBackupId: start.preservationBackupId,
+          ...(start.acceptDamagedState ? { acceptDamagedState: start.acceptDamagedState } : {}),
         }),
         decide: () => ({
           authorized: true,
@@ -6669,7 +6899,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         requestId: input.activate.requestId,
         scope: {
           workspaceId: input.activate.workspaceId,
-          actorId: input.caller.userId,
+          actorId: input.activate.requestedBy ?? input.caller.userId,
         },
         semanticInput: workspaceRestoreCommand(input.activate),
         responseKind: 'workspace_registry',
@@ -6708,7 +6938,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
            LIMIT 1`,
           input.activate.requestId,
           `workspace-w1-restore:${input.activate.workspaceId}:%`,
-          input.caller.userId
+          input.activate.requestedBy ?? input.caller.userId
         );
         if (prior) {
           throw refusal('recovery_required', 'workspace-restore-prior', 'receipt');
@@ -6725,7 +6955,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
     ): void => {
       const { activate, caller } = input;
-      const actorUserId = caller.userId;
+      // The restore stays the one that its requester asked for, also when another person finishes it.
+      const actorUserId = activate.requestedBy ?? caller.userId;
+      const isFinish = activate.requestedBy !== undefined;
       const dataRoot = requireWorkerDataRoot(
         ctx.dataRoot ?? activate.dataRoot,
         'workspace-restore-activate-root'
@@ -6956,6 +7188,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           command: 'workspace.backup-restore',
           requestId: activate.requestId,
           actor: { kind: 'user', id: actorUserId },
+          ...(isFinish ? { finishedBy: { kind: 'user', id: caller.userId } } : {}),
           inputHash: restoreInputHash,
           fromGeneration: before.active_db_generation,
           toGeneration: after.active_db_generation,
@@ -6977,9 +7210,12 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             tx,
             prepareAuditEvent({
               workspaceId: activate.workspaceId,
-              action: 'workspace.backup-restore',
+              action: isFinish ? 'workspace.recovery-finish' : 'workspace.backup-restore',
               category: 'command',
-              actor: { kind: 'user', id: actorUserId },
+              actor: { kind: 'user', id: caller.userId },
+              ...(actorUserId === caller.userId
+                ? {}
+                : { subject: { kind: 'user', id: actorUserId } as ActorRef }),
               requestId: activate.requestId,
               outcome: 'succeeded',
               resource: `workspace:${activate.workspaceId}`,

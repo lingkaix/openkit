@@ -19674,7 +19674,7 @@
         "tags": [
           "workspace"
         ],
-        "summary": "Inspect an exact operational capture or target-admission owner.",
+        "summary": "Show whether the restore of a Workspace that a request or a backup started is done, undone or stopped, and why.",
         "security": [
           {
             "bearerAuth": []
@@ -19695,7 +19695,7 @@
         },
         "responses": {
           "200": {
-            "description": "Inspect an exact operational capture or target-admission owner.",
+            "description": "Show whether the restore of a Workspace that a request or a backup started is done, undone or stopped, and why.",
             "content": {
               "application/json": {
                 "schema": {
@@ -19724,7 +19724,7 @@
         "tags": [
           "workspace"
         ],
-        "summary": "Explicitly finish the selected owned recovery under current proofs and authority.",
+        "summary": "Finish a stopped restore of a Workspace from the same verified backup, or let Core use a restored Workspace again.",
         "security": [
           {
             "bearerAuth": []
@@ -19745,7 +19745,7 @@
         },
         "responses": {
           "200": {
-            "description": "Explicitly finish the selected owned recovery under current proofs and authority.",
+            "description": "Finish a stopped restore of a Workspace from the same verified backup, or let Core use a restored Workspace again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -19774,7 +19774,7 @@
         "tags": [
           "workspace"
         ],
-        "summary": "Close the selected recovery publication right before retiring its owned candidate.",
+        "summary": "Abandon a stopped restore, so that the Workspace is Archived again as it was before the restore.",
         "security": [
           {
             "bearerAuth": []
@@ -19795,7 +19795,7 @@
         },
         "responses": {
           "200": {
-            "description": "Close the selected recovery publication right before retiring its owned candidate.",
+            "description": "Abandon a stopped restore, so that the Workspace is Archived again as it was before the restore.",
             "content": {
               "application/json": {
                 "schema": {
@@ -185445,6 +185445,11 @@
               "abandon",
               "reactivate"
             ]
+          },
+          "reason": {
+            "description": "Why the Workspace is closed, and what the next action does. Absent when it is not.",
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -185980,6 +185985,11 @@
               "abandon",
               "reactivate"
             ]
+          },
+          "reason": {
+            "description": "Why the Workspace is closed, and what the next action does. Absent when it is not.",
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -186452,6 +186462,11 @@
               "abandon",
               "reactivate"
             ]
+          },
+          "reason": {
+            "description": "Why the Workspace is closed, and what the next action does. Absent when it is not.",
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -191307,5 +191322,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:3f5779190b8e67bf221599787c326917d33faa43a767575326f575faf09e5f55"
+  "x-openkit-source-digest": "sha256:56fb27407782a9d6cc1fe33574a1e462c219a6ea9c0d497b81c31741a43e2eb2"
 }

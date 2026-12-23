@@ -325,12 +325,17 @@ export function swapWorkspaceRestoreRootsSync(input: {
   return { liveDir, predecessorDir };
 }
 
+/**
+ * Puts back the Workspace that a stopped restore was about to replace. With `inspectOnly` it moves
+ * nothing, and only tells whether it could.
+ */
 export function inspectAndReverseWorkspaceRestoreSync(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly w7Revision: number;
   readonly predecessorGeneration: number;
   readonly candidateGeneration: number;
+  readonly inspectOnly?: boolean | undefined;
 }): FileWorkerReverseWorkspaceRestoreResult {
   const workspacesDir = resolveDataRootPath(input.dataRoot, 'workspaces');
   const slotDir = workspaceRestoreSlotDir(input.dataRoot, input.workspaceId, input.w7Revision);
@@ -370,17 +375,20 @@ export function inspectAndReverseWorkspaceRestoreSync(input: {
         'recovery_required',
         `Contradictory Workspace restore layout for ${input.workspaceId} at W7 revision ${input.w7Revision}.`
       );
+    if (input.inspectOnly) return { outcome: 'reversible', hasCandidateStage };
     syncCanonicalDirectory(workspacesDir);
     if (hasSlot) syncCanonicalDirectory(slotDir);
     return { outcome: 'predecessor-at-live', hasCandidateStage };
   }
-  if (candidateIsLive && !hasCandidateStage) move(liveDir, stageDir);
-  else if (hasLive || !hasCandidateStage)
+  const candidateMoves = candidateIsLive && !hasCandidateStage;
+  if (!candidateMoves && (hasLive || !hasCandidateStage))
     // Nobody can tell what belongs where. Everything stays for an inspection.
     throw new WorkerTaskError(
       'recovery_required',
       `Contradictory Workspace restore layout for ${input.workspaceId} at W7 revision ${input.w7Revision}.`
     );
+  if (input.inspectOnly) return { outcome: 'reversible', hasCandidateStage: true };
+  if (candidateMoves) move(liveDir, stageDir);
   move(predecessorDir, liveDir);
   return { outcome: 'predecessor-at-live', hasCandidateStage: true };
 }
