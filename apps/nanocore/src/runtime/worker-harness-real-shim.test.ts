@@ -867,6 +867,7 @@ function setupRealShimEnvironment(options?: {
     },
     shutdown: shutdown.signal,
   });
+  runner.start();
 
   const stopEnv = async () => {
     shutdown.abort();

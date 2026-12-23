@@ -766,6 +766,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets, slotCount = 1): FaultHa
     budgets,
     shutdown: shutdown.signal,
   });
+  runner.start();
 
   const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
   const userHistory = workspaceHistory(fixture.dataRoot, fixture.workspaceId, {
