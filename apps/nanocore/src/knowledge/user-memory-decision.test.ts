@@ -1125,6 +1125,72 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       ).rejects.toMatchObject({ code: 'recovery_required' });
     }
 
+    // 4b-advanced. After an unrelated direct memory.create advances the head past the accepted Proposal,
+    //              intact control reads cand cleanly, while removing ONLY the single knowledge.proposal.decide
+    //              Audit row for that acceptance STILL refuses memory.read(cand), subsequent writes,
+    //              and replay with recovery_required (review2-n1-c3c28a922 A1, knowledge.md:193).
+    {
+      const { userId, dataRoot, ops, ctx, drafted, decideInput } = await seedAccepted();
+      const other = await ops['memory.create'](
+        {
+          requestId: randomUUID(),
+          baseRevision: drafted.candidateRevision,
+          pageId: 'other',
+          content: makeUserMemoryPage(userId, 'Other', 'Unrelated later page.'),
+          summary: 'Add unrelated page after acceptance',
+        },
+        ctx
+      );
+      expect(other.outcome).toBe('published');
+      // Intact control across client restart: both cand and other remain readable.
+      await shutdownAllCoreStorageClients();
+      expect((await ops['memory.read']({ pageId: 'cand' }, ctx)).page?.content).toContain(
+        'Candidate text.'
+      );
+      expect((await ops['memory.read']({ pageId: 'other' }, ctx)).page?.content).toContain(
+        'Unrelated later page.'
+      );
+
+      // Remove ONLY the single knowledge.proposal.decide Audit row for the accepted Proposal.
+      await shutdownAllCoreStorageClients();
+      const db = new Database(userDbPath(dataRoot, userId));
+      try {
+        const deleted = db
+          .prepare(
+            `DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.proposal.decide'`
+          )
+          .run(decideInput.requestId);
+        expect(deleted.changes).toBe(1);
+      } finally {
+        db.close();
+      }
+
+      await expect(ops['memory.read']({ pageId: 'cand' }, ctx)).rejects.toMatchObject({
+        code: 'recovery_required',
+      });
+      await expect(ops['memory.list']({}, ctx)).rejects.toMatchObject({
+        code: 'recovery_required',
+      });
+      await expect(
+        ops['memory.update'](
+          {
+            requestId: randomUUID(),
+            baseRevision: other.notebookRevision,
+            pageId: 'other',
+            content: makeUserMemoryPage(userId, 'Other', 'Further edit after audit loss.'),
+            summary: 'Further edit',
+          },
+          ctx
+        )
+      ).rejects.toMatchObject({ code: 'recovery_required' });
+      await expect(ops['memory.proposal.decide'](decideInput, ctx)).rejects.toMatchObject({
+        code: 'recovery_required',
+      });
+      await expect(
+        ops['memory.proposal.decide']({ ...decideInput, decision: 'rejected' }, ctx)
+      ).rejects.toMatchObject({ code: 'recovery_required' });
+    }
+
     // 4c. Removing required knowledge.notebook.admit Audit -> memory.read, repeat, changed input, new ID all refuse recovery_required.
     {
       const { userId, dataRoot, ops, ctx, decideInput } = await seedAccepted();

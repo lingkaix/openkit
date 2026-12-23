@@ -859,6 +859,9 @@ async function loadExistingUserMemoryAsync(
     repositoryPath: repoPath,
     selectedRevision: notebookRevision,
   });
+  for (const acceptedRevision of evidence.acceptedProposalRevisions) {
+    await assertRevisionInHeadAncestryAsync(notebook, acceptedRevision);
+  }
   const rawSources = await notebook.readSourcePointersAsync(notebookRevision);
   await verifyCapturedUserSources(evidence, rawSources);
   return { memoryRoot, notebook, knowledgeBaseId, scopeSchemaText, notebookRevision, evidence };

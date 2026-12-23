@@ -331,7 +331,28 @@ describe('User Memory decisions over public HTTP operations and persisted record
     expect(contrary.status).toBe(409);
     expect(contrary.body.code).toBe('conflict');
 
-    // Remove ONLY the knowledge.proposal.decide Audit across restart -> memory.read and decide MUST refuse recovery_required.
+    // Advance head with an unrelated direct memory.create and confirm intact control serves cand after restart.
+    const other = ok(
+      await core.call(
+        'memory.create',
+        {
+          baseRevision: validProposal.candidateRevision,
+          pageId: 'other',
+          content: page('Other', 'Unrelated page.', scope),
+          summary: 'Add unrelated page',
+        },
+        team.owner.session
+      )
+    );
+    expect(other.outcome).toBe('published');
+    await core.kill();
+    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    expect(
+      ok(await core.call('memory.read', { pageId: 'cand' }, team.owner.session)).page?.content
+    ).toContain('Accepted memory.');
+
+    // Remove ONLY the knowledge.proposal.decide Audit across restart -> even with head advanced to 'other',
+    // memory.read(cand) and decide MUST refuse recovery_required (knowledge.md:193).
     await core.kill();
     const dbPath = join(team.dataRoot, 'users', userId, 'db', 'user.sqlite');
     let savedAuditRow: Record<string, unknown>;
@@ -344,9 +365,12 @@ describe('User Memory decisions over public HTTP operations and persisted record
           )
           .get(decideRequestId) as Record<string, unknown>;
         expect(savedAuditRow).toBeTruthy();
-        db.prepare(
-          `DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.proposal.decide'`
-        ).run(decideRequestId);
+        const deleted = db
+          .prepare(
+            `DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.proposal.decide'`
+          )
+          .run(decideRequestId);
+        expect(deleted.changes).toBe(1);
       } finally {
         db.close();
       }

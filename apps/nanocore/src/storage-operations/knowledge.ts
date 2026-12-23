@@ -2523,6 +2523,7 @@ export interface UserMemoryEvidenceReadOutput {
   readonly initialized: boolean;
   readonly head: ControlUserMemoryHead | null;
   readonly headRevision: string | null;
+  readonly acceptedProposalRevisions: readonly string[];
   readonly captures: readonly (string | null)[];
   readonly priorSourceAdmission: string | null;
   readonly proposalState: ControlUserMemoryProposalState | null;
@@ -2832,35 +2833,97 @@ function readUserMemoryHeadInTx(
       stage,
     });
   }
+  const acceptedProposalIds = new Set<string>();
   if (admission.authority.kind === 'proposal') {
-    const verifiedProposal = verifyUserProposalEvidenceInTx(
-      tx,
-      userId,
-      admission.authority.proposalId,
-      stage
-    );
-    if (!verifiedProposal) {
+    acceptedProposalIds.add(admission.authority.proposalId);
+  }
+  const proposalRows = tx.all<{
+    readonly user_id: string;
+    readonly proposal_id: string;
+    readonly reviews_json: string;
+  }>(
+    `SELECT user_id, proposal_id, reviews_json
+     FROM user_memory_proposals`
+  );
+  for (const proposalRow of proposalRows) {
+    if (proposalRow.user_id !== userId) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: 'user-head-foreign-proposal',
+        stage,
+      });
+    }
+    let parsedReviews: unknown;
+    try {
+      parsedReviews = JSON.parse(proposalRow.reviews_json);
+    } catch (error: unknown) {
+      throw new StorageOperationRefusalError(
+        'recovery_required',
+        { owner: 'Knowledge', check: 'user-head-proposal-reviews-json', stage },
+        { cause: error }
+      );
+    }
+    if (!Array.isArray(parsedReviews)) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: 'user-head-proposal-reviews-array',
+        stage,
+      });
+    }
+    if (
+      parsedReviews.some(
+        (entry) =>
+          typeof entry === 'object' &&
+          entry !== null &&
+          (entry as { readonly decision?: unknown }).decision === 'accepted'
+      )
+    ) {
+      acceptedProposalIds.add(proposalRow.proposal_id);
+    }
+  }
+  const proposalAdmitIds = tx.all<{ readonly proposal_id: string | null }>(
+    `SELECT DISTINCT json_extract(notebook_admission_json, '$.authority.proposalId') AS proposal_id
+     FROM audit_events
+     WHERE workspace_id IS NULL
+       AND action = 'knowledge.notebook.admit'
+       AND outcome = 'succeeded'
+       AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'`
+  );
+  for (const admitProposal of proposalAdmitIds) {
+    if (!admitProposal.proposal_id) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Knowledge',
+        check: 'user-head-proposal-admit-id-missing',
+        stage,
+      });
+    }
+    acceptedProposalIds.add(admitProposal.proposal_id);
+  }
+  for (const proposalId of acceptedProposalIds) {
+    const verifiedProposal = verifyUserProposalEvidenceInTx(tx, userId, proposalId, stage);
+    if (!verifiedProposal || !verifiedProposal.acceptedAdmission) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Knowledge',
         check: 'user-head-proposal-missing',
         stage,
       });
     }
-    const accepted = verifiedProposal.reviews.find(
-      (entry) => entry.decision === 'accepted' && entry.requestId === admitRow.request_id
-    );
-    if (
-      !accepted ||
-      verifiedProposal.proposal.candidateRevision !== row.notebook_commit ||
-      accepted.decidedAt !== row.updated_at ||
-      !verifiedProposal.acceptedAdmission ||
-      !isDeepStrictEqual(verifiedProposal.acceptedAdmission, admission)
-    ) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-head-proposal-mismatch',
-        stage,
-      });
+    if (admission.authority.kind === 'proposal' && proposalId === admission.authority.proposalId) {
+      const accepted = verifiedProposal.reviews.find(
+        (entry) => entry.decision === 'accepted' && entry.requestId === admitRow.request_id
+      );
+      if (
+        !accepted ||
+        verifiedProposal.proposal.candidateRevision !== row.notebook_commit ||
+        accepted.decidedAt !== row.updated_at ||
+        !isDeepStrictEqual(verifiedProposal.acceptedAdmission, admission)
+      ) {
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Knowledge',
+          check: 'user-head-proposal-mismatch',
+          stage,
+        });
+      }
     }
   }
   return {
@@ -3713,10 +3776,23 @@ export const userMemoryStorageOperations = defineOwnerStorageOperations('Knowled
       const verifiedProposal = input.proposalId
         ? verifyUserProposalEvidenceInTx(ctx.tx, input.userId, input.proposalId, 'read')
         : null;
+      const acceptedProposalRevisions = head
+        ? ctx.tx
+            .all<{ readonly candidate_revision: string }>(
+              `SELECT DISTINCT json_extract(notebook_admission_json, '$.candidateRevision') AS candidate_revision
+               FROM audit_events
+               WHERE workspace_id IS NULL
+                 AND action = 'knowledge.notebook.admit'
+                 AND outcome = 'succeeded'
+                 AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'`
+            )
+            .map((entry) => entry.candidate_revision)
+        : [];
       return {
         initialized: head !== null,
         head,
         headRevision: head?.notebookCommit ?? null,
+        acceptedProposalRevisions,
         captures: captureRows.map((row) => row.resource),
         priorSourceAdmission: priorSourceRow?.notebook_admission_json ?? null,
         proposalState: verifiedProposal
