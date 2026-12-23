@@ -61,37 +61,6 @@ describe('local speech supervisor', () => {
     expect(speech(supervisor).phase).toBe('ffmpeg_missing');
   });
 
-  it('publishes a loopback fixture without a download and drops it on disable', async () => {
-    let fetched = false;
-    const supervisor = create({
-      lookupFfmpeg: () => false,
-      fetchImpl: async () => {
-        fetched = true;
-        return new Response('ok');
-      },
-    });
-    supervisor.attachLoopbackFixture({
-      backendId: 'sherpa-onnx-asr',
-      baseUrl: 'http://127.0.0.1:9/v1',
-      modelId: LOCAL_SPEECH_MODEL_ID,
-    });
-    expect(supervisor.supply('sherpa-onnx-asr', LOCAL_SPEECH_MODEL_ID)).toEqual({
-      available: true,
-      reason: null,
-      baseUrl: 'http://127.0.0.1:9/v1',
-    });
-    expect(speech(supervisor).phase).toBe('ready');
-    await supervisor.enable({ backendId: 'sherpa-onnx-asr', acceptLicense: true });
-    expect(fetched).toBe(false);
-    await supervisor.disable({ backendId: 'sherpa-onnx-asr' });
-    expect(supervisor.supply('sherpa-onnx-asr', LOCAL_SPEECH_MODEL_ID)).toEqual({
-      available: false,
-      reason: 'local_backend_disabled',
-      baseUrl: null,
-    });
-    expect(speech(supervisor).phase).toBe('ffmpeg_missing');
-  });
-
   it('reaches ready from an injected worker, then stops restarting after three exits', async () => {
     const children: FakeWorker[] = [];
     const supervisor = create({

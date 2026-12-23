@@ -27,14 +27,10 @@ import {
 } from './profiles.js';
 import { type LocalAiState, localAiRoot, readLocalAiState, writeLocalAiState } from './store.js';
 import {
-  forgetLoopbackFixture,
-  type LocalAiLoopbackFixture,
   type LocalBackendId,
   type LocalSupply,
   registerLocalSpeechAbort,
   registerLocalSupplyProbe,
-  rememberLoopbackFixture,
-  takePendingLoopbackFixtures,
 } from './supply.js';
 import { abortLocalTitleCalls } from './title-abort.js';
 
@@ -84,7 +80,6 @@ interface BackendRuntime {
   baseUrl: string | null;
   child: SpeechWorkerProcess | null;
   exits: number[];
-  fixture: LocalAiLoopbackFixture | null;
   generation: number;
   suppressRestart: boolean;
 }
@@ -124,7 +119,6 @@ export class LocalAiSupervisor {
     const state = readLocalAiState(options.dataRoot);
     for (const backendId of BACKENDS)
       this.backends.set(backendId, runtimeFromState(state, backendId));
-    for (const fixture of takePendingLoopbackFixtures()) this.applyFixture(fixture);
     registerLocalSupplyProbe((backendId, providerModel) => this.supply(backendId, providerModel));
     registerLocalSpeechAbort((baseUrl, signal) => this.bindSpeechAbort(baseUrl, signal));
     active = this;
@@ -143,9 +137,6 @@ export class LocalAiSupervisor {
     const runtime = this.backends.get(backendId);
     if (!runtime || backendId === 'apple-native') {
       return { available: false, reason: 'local_backend_disabled', baseUrl: null };
-    }
-    if (runtime.fixture && runtime.fixture.modelId === providerModel && runtime.baseUrl) {
-      return { available: true, reason: null, baseUrl: runtime.baseUrl };
     }
     if (!runtime.enabled)
       return { available: false, reason: 'local_backend_disabled', baseUrl: null };
@@ -170,12 +161,6 @@ export class LocalAiSupervisor {
       };
     }
     return { available: false, reason: 'local_backend_unhealthy', baseUrl: null };
-  }
-
-  /** Publishes a loopback endpoint without a download or a child. */
-  public attachLoopbackFixture(input: LocalAiLoopbackFixture): void {
-    rememberLoopbackFixture(input);
-    this.applyFixture(input);
   }
 
   /** Accepts the license and starts speech or llama. The Apple backend is not started in this phase. */
@@ -245,17 +230,6 @@ export class LocalAiSupervisor {
     });
   }
 
-  private applyFixture(input: LocalAiLoopbackFixture): void {
-    const runtime = this.backends.get(input.backendId);
-    if (!runtime) return;
-    runtime.fixture = input;
-    runtime.enabled = true;
-    runtime.baseUrl = input.baseUrl;
-    runtime.selectedModelId = input.modelId;
-    runtime.phase = 'ready';
-    runtime.message = undefined;
-  }
-
   /** Restarts each enabled backend on its own. One backend's early return does not skip the other. */
   private async restoreEnabled(): Promise<void> {
     if (this.closed) return;
@@ -268,7 +242,7 @@ export class LocalAiSupervisor {
   private async restoreSpeech(): Promise<void> {
     if (this.closed) return;
     const runtime = this.backends.get('sherpa-onnx-asr');
-    if (!runtime?.enabled || runtime.fixture) return;
+    if (!runtime?.enabled) return;
     if (!this.lookupFfmpeg()) {
       runtime.phase = 'ffmpeg_missing';
       runtime.message = 'ffmpeg is not on PATH.';
@@ -284,8 +258,7 @@ export class LocalAiSupervisor {
     this.ensureHealthTimer();
     try {
       await this.downloadMissing(runtime, artifacts, generation, 'sherpa-onnx-asr');
-      if (this.closed || runtime.generation !== generation || !runtime.enabled || runtime.fixture)
-        return;
+      if (this.closed || runtime.generation !== generation || !runtime.enabled) return;
       await this.startSpeech(runtime, generation);
     } catch (error) {
       if (runtime.generation !== generation) return;
@@ -318,7 +291,7 @@ export class LocalAiSupervisor {
         409
       );
     }
-    if (!runtime.fixture && !this.lookupFfmpeg()) {
+    if (!this.lookupFfmpeg()) {
       runtime.phase = 'ffmpeg_missing';
       runtime.message = 'ffmpeg is not on PATH.';
       throw new OperationError('ffmpeg_missing', 'ffmpeg is not on PATH.', 409);
@@ -330,7 +303,7 @@ export class LocalAiSupervisor {
       runtime.threads === threads &&
       runtime.phase === 'ready' &&
       runtime.baseUrl !== null &&
-      (runtime.fixture !== null || runtime.child !== null)
+      runtime.child !== null
     ) {
       return this.status();
     }
@@ -346,11 +319,6 @@ export class LocalAiSupervisor {
     const generation = runtime.generation;
     this.persist();
     this.ensureHealthTimer();
-    if (runtime.fixture) {
-      runtime.baseUrl = runtime.fixture.baseUrl;
-      runtime.phase = 'ready';
-      return this.status();
-    }
     const artifacts = speechArtifacts();
     if (artifacts.length === 0) {
       runtime.phase = 'error';
@@ -397,7 +365,7 @@ export class LocalAiSupervisor {
       runtime.threads === threads &&
       runtime.phase === 'ready' &&
       runtime.baseUrl !== null &&
-      (runtime.fixture !== null || runtime.child !== null)
+      runtime.child !== null
     ) {
       return this.status();
     }
@@ -413,11 +381,6 @@ export class LocalAiSupervisor {
     const generation = runtime.generation;
     this.persist();
     this.ensureHealthTimer();
-    if (runtime.fixture) {
-      runtime.baseUrl = runtime.fixture.baseUrl;
-      runtime.phase = 'ready';
-      return this.status();
-    }
     const artifacts = llmArtifacts(modelId);
     if (artifacts.length === 0) {
       runtime.phase = 'error';
@@ -451,11 +414,9 @@ export class LocalAiSupervisor {
     const runtime = this.runtime(input.backendId);
     runtime.enabled = false;
     runtime.generation += 1;
-    runtime.fixture = null;
     runtime.baseUrl = null;
     runtime.phase = 'disabled';
     runtime.message = undefined;
-    forgetLoopbackFixture(input.backendId);
     await killChild(runtime);
     if (input.deleteModels && input.backendId === 'sherpa-onnx-asr') {
       const root = localAiRoot(this.dataRoot);
@@ -624,7 +585,7 @@ export class LocalAiSupervisor {
 
   private async restoreLlama(): Promise<void> {
     const runtime = this.backends.get('llama-cpp');
-    if (!runtime?.enabled || runtime.fixture) return;
+    if (!runtime?.enabled) return;
     const modelId = runtime.selectedModelId ?? LOCAL_LLM_DEFAULT_MODEL_ID;
     const artifacts = llmArtifacts(modelId);
     if (artifacts.length === 0) {
@@ -636,8 +597,7 @@ export class LocalAiSupervisor {
     this.ensureHealthTimer();
     try {
       await this.downloadMissing(runtime, artifacts, generation, 'llama-cpp');
-      if (this.closed || runtime.generation !== generation || !runtime.enabled || runtime.fixture)
-        return;
+      if (this.closed || runtime.generation !== generation || !runtime.enabled) return;
       await this.startLlama(runtime, generation);
     } catch (error) {
       if (runtime.generation !== generation) return;
@@ -742,19 +702,6 @@ export class LocalAiSupervisor {
   private async checkLlamaHealth(): Promise<void> {
     const runtime = this.backends.get('llama-cpp');
     if (!runtime?.enabled) return;
-    if (runtime.fixture && (runtime.phase === 'ready' || runtime.phase === 'degraded')) {
-      const healthy = await this.probe(runtime.fixture.baseUrl);
-      if (healthy) {
-        runtime.baseUrl = runtime.fixture.baseUrl;
-        runtime.phase = 'ready';
-        runtime.message = undefined;
-      } else {
-        runtime.baseUrl = null;
-        runtime.phase = 'degraded';
-        runtime.message = 'Loopback LLM endpoint failed health.';
-      }
-      return;
-    }
     if (runtime.phase !== 'ready' || !runtime.baseUrl) return;
     const generation = runtime.generation;
     const healthy = await this.probe(runtime.baseUrl);
@@ -763,11 +710,6 @@ export class LocalAiSupervisor {
     runtime.baseUrl = null;
     runtime.phase = 'starting';
     await killChild(runtime);
-    if (runtime.fixture) {
-      runtime.phase = 'degraded';
-      runtime.message = 'Loopback LLM endpoint failed health.';
-      return;
-    }
     runtime.exits.push(this.now());
     if (runtime.exits.filter((stamp) => this.now() - stamp < 60_000).length >= 3) {
       runtime.phase = 'degraded';
@@ -787,19 +729,6 @@ export class LocalAiSupervisor {
     await this.checkLlamaHealth();
     const runtime = this.backends.get('sherpa-onnx-asr');
     if (!runtime?.enabled) return;
-    if (runtime.fixture && (runtime.phase === 'ready' || runtime.phase === 'degraded')) {
-      const healthy = await this.probe(runtime.fixture.baseUrl);
-      if (healthy) {
-        runtime.baseUrl = runtime.fixture.baseUrl;
-        runtime.phase = 'ready';
-        runtime.message = undefined;
-      } else {
-        runtime.baseUrl = null;
-        runtime.phase = 'degraded';
-        runtime.message = 'Loopback speech endpoint failed health.';
-      }
-      return;
-    }
     if (runtime.phase !== 'ready' || !runtime.baseUrl) return;
     const generation = runtime.generation;
     const healthy = await this.probe(runtime.baseUrl);
@@ -808,11 +737,6 @@ export class LocalAiSupervisor {
     runtime.baseUrl = null;
     runtime.phase = 'starting';
     await killChild(runtime);
-    if (runtime.fixture) {
-      runtime.phase = 'degraded';
-      runtime.message = 'Loopback speech endpoint failed health.';
-      return;
-    }
     runtime.exits.push(this.now());
     if (runtime.exits.filter((stamp) => this.now() - stamp < 60_000).length >= 3) {
       runtime.phase = 'degraded';
@@ -842,7 +766,7 @@ export class LocalAiSupervisor {
 
   private bindSpeechAbort(baseUrl: string, signal: AbortSignal): () => void {
     const runtime = this.backends.get('sherpa-onnx-asr');
-    if (!runtime?.baseUrl || runtime.baseUrl !== baseUrl || runtime.fixture) {
+    if (!runtime?.baseUrl || runtime.baseUrl !== baseUrl) {
       return () => undefined;
     }
     const generation = runtime.generation;
@@ -861,7 +785,6 @@ export class LocalAiSupervisor {
           !bound ||
           !runtime.enabled ||
           runtime.generation !== generation ||
-          runtime.fixture ||
           runtime.child !== null
         ) {
           return;
@@ -909,7 +832,6 @@ export class LocalAiSupervisor {
     let phase = runtime.phase;
     if (
       backendId === 'sherpa-onnx-asr' &&
-      !runtime.fixture &&
       !this.lookupFfmpeg() &&
       (phase === 'disabled' || phase === 'not_downloaded')
     ) {
@@ -971,7 +893,6 @@ function runtimeFromState(state: LocalAiState, backendId: LocalBackendId): Backe
     baseUrl: null,
     child: null,
     exits: [],
-    fixture: null,
     generation: 0,
     suppressRestart: false,
   };

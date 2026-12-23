@@ -13,19 +13,11 @@ export interface LocalSupply {
   readonly baseUrl: string | null;
 }
 
-/** Points one backend at an already-listening loopback server. No download and no child. */
-export interface LocalAiLoopbackFixture {
-  readonly backendId: LocalBackendId;
-  readonly baseUrl: string;
-  readonly modelId: string;
-}
-
 type SupplyProbe = (backendId: LocalBackendId, providerModel: string) => LocalSupply;
 type AbortBinder = (baseUrl: string, signal: AbortSignal) => () => void;
 
 let supplyProbe: SupplyProbe | undefined;
 let abortBinder: AbortBinder | undefined;
-const pendingFixtures = new Map<LocalBackendId, LocalAiLoopbackFixture>();
 
 /** The active supervisor publishes route supply through this probe. */
 export function registerLocalSupplyProbe(probe: SupplyProbe | undefined): void {
@@ -51,19 +43,4 @@ export function probeLocalSupply(backendId: LocalBackendId, providerModel: strin
 /** Binds one in-flight speech fetch to the published speech child. The disposer removes that binding. */
 export function bindLocalSpeechAbort(baseUrl: string, signal: AbortSignal): () => void {
   return abortBinder?.(baseUrl, signal) ?? (() => undefined);
-}
-
-/** Remembers a fixture until a supervisor exists, then the supervisor applies it. */
-export function takePendingLoopbackFixtures(): readonly LocalAiLoopbackFixture[] {
-  return [...pendingFixtures.values()];
-}
-
-/** Stores a fixture for the current or next supervisor. */
-export function rememberLoopbackFixture(input: LocalAiLoopbackFixture): void {
-  pendingFixtures.set(input.backendId, input);
-}
-
-/** Drops a remembered fixture after disable. */
-export function forgetLoopbackFixture(backendId: LocalBackendId): void {
-  pendingFixtures.delete(backendId);
 }
