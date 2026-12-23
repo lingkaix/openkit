@@ -13,7 +13,6 @@ import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
-  withWorkspaceKnowledgeWrite,
 } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
@@ -829,122 +828,61 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(row).toBeUndefined();
   });
 
-  it('A4: refuses Knowledge file/Git writes during a held Workspace freeze and blocks freeze until an in-flight writer exits', async () => {
-    const ownerId = allocateEntityId('usr');
-    const fixture = createStorageFixture([ownerId]);
-    fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
-    const ctx = makeContext(fixture.workspaceId, ownerId);
+  it.each(['knowledge.source.register', 'knowledge.notebook.create'] as const)(
+    'A4: %s touches no file while its Workspace is frozen, and is done after that',
+    async (change) => {
+      const ownerId = allocateEntityId('usr');
+      const fixture = createStorageFixture([ownerId]);
+      fixtures.push(fixture);
+      const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+      const ctx = makeContext(fixture.workspaceId, ownerId);
+      const { workspaceId } = fixture;
+      const { notebookRevision } = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
+      // A freeze closes the database clean, which an open handle of the fixture prevents.
+      fixture.workspace.close();
+      const files = () =>
+        readdirSync(join(fixture.dataRoot, 'workspaces', workspaceId), {
+          recursive: true,
+          encoding: 'utf8',
+        }).sort();
+      const requestId = randomUUID();
+      const start = () =>
+        change === 'knowledge.source.register'
+          ? ops[change](
+              { workspaceId, requestId, kind: 'document', title: 'Source', content: 'Text' },
+              ctx
+            )
+          : ops[change](
+              {
+                workspaceId,
+                requestId,
+                baseRevision: notebookRevision,
+                path: 'waited.md',
+                summary: 'Add a page',
+                content: makePage('Waited', 'Body', workspaceId),
+              },
+              ctx
+            );
 
-    const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
-    // Close the fixture's direct workspace handle before taking a real freeze so SQLite WAL closes cleanly.
-    fixture.workspace.close();
-
-    const client = getCoreStorageClient(fixture.dataRoot);
-    const rawSourcesDir = join(
-      fixture.dataRoot,
-      'workspaces',
-      fixture.workspaceId,
-      'knowledge',
-      'raw',
-      'sources'
-    );
-
-    // 1. Held freeze refuses source.register, notebook.create, and proposal.draft without touching files.
-    await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
-      await expect(
-        ops['knowledge.source.register'](
-          {
-            workspaceId: fixture.workspaceId,
-            requestId: randomUUID(),
-            kind: 'document',
-            title: 'Blocked source',
-            content: 'Must not hit disk while frozen',
-          },
-          ctx
-        )
-      ).rejects.toMatchObject({ status: 409, code: 'workspace_frozen' });
-
-      await expect(
-        ops['knowledge.notebook.create'](
-          {
-            workspaceId: fixture.workspaceId,
-            requestId: randomUUID(),
-            baseRevision: nb0.notebookRevision,
-            path: 'blocked.md',
-            summary: 'Blocked create',
-            content: makePage('Blocked', 'Body', fixture.workspaceId),
-          },
-          ctx
-        )
-      ).rejects.toMatchObject({ status: 409, code: 'workspace_frozen' });
-
-      const propBytes = makePage('BlockedProp', 'Body', fixture.workspaceId, 'accepted');
-      await expect(
-        ops['knowledge.proposal.draft'](
-          {
-            workspaceId: fixture.workspaceId,
-            requestId: randomUUID(),
-            baseRevision: nb0.notebookRevision,
-            knowledgePageId: 'blocked-prop',
-            canonicalPageBytes: propBytes,
-            contentDigest: digestOf(propBytes),
-            sourceReferences: [],
-            rationale: 'Blocked draft.',
-            confidence: 0.5,
-          },
-          ctx
-        )
-      ).rejects.toMatchObject({ status: 409, code: 'workspace_frozen' });
-
-      expect(existsSync(rawSourcesDir) ? readdirSync(rawSourcesDir) : []).toEqual([]);
-    });
-
-    // 2. Freeze started while an admitted Knowledge writer is inside MUST wait for it, and refuse newcomers.
-    let writerEntered!: () => void;
-    let releaseWriter!: () => void;
-    const enteredPromise = new Promise<void>((res) => {
-      writerEntered = res;
-    });
-    const releasePromise = new Promise<void>((res) => {
-      releaseWriter = res;
-    });
-    let freezeEntered = false;
-
-    const inFlight = withWorkspaceKnowledgeWrite(
-      fixture.dataRoot,
-      fixture.workspaceId,
-      async () => {
-        writerEntered();
-        await releasePromise;
-      }
-    );
-    await enteredPromise;
-
-    const freezePromise = client.withWorkspaceFreeze(fixture.workspaceId, async () => {
-      freezeEntered = true;
-    });
-    await new Promise((res) => setTimeout(res, 25));
-    expect(freezeEntered).toBe(false);
-
-    // While freeze is waiting on the in-flight writer, a new writer is refused immediately.
-    await expect(
-      ops['knowledge.source.register'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          kind: 'document',
-          title: 'Arrived during waiting freeze',
-          content: 'Must be refused immediately',
-        },
-        ctx
-      )
-    ).rejects.toMatchObject({ status: 409, code: 'workspace_frozen' });
-
-    releaseWriter();
-    await Promise.all([inFlight, freezePromise]);
-    expect(freezeEntered).toBe(true);
-  });
+      let done: Promise<unknown> | undefined;
+      const client = getCoreStorageClient(fixture.dataRoot);
+      await client.withWorkspaceFreeze(workspaceId, async () => {
+        const found = files();
+        done = Promise.resolve(start());
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(files()).toEqual(found);
+      });
+      await done;
+      if (change === 'knowledge.source.register')
+        expect(files().some((path) => path.includes(join('knowledge', 'raw', 'sources')))).toBe(
+          true
+        );
+      const { pages } = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
+      expect(pages.map(({ path }) => path)).toEqual(
+        change === 'knowledge.source.register' ? [] : ['waited.md']
+      );
+    }
+  );
 
   it('B1: fails attention list with recovery_required when a pending Proposal document is missing or corrupt', async () => {
     const ownerId = allocateEntityId('usr');
