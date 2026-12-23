@@ -33,7 +33,6 @@ Engineering Doctrine D-P5, D-P6, D-P13 and D-P15. Core anchors A-FLT-30, A-FLT-5
 - The Turn is free because it has ended: its Workspace takes no more output for it. Core reads how it ended before the decision, and an ended Turn does not change.
 - The Thread and the session are free because the attempt is `closing`: Core admits a call of a Worker only for an attempt that is open, and an attempt never opens again.
 - The Audit event `scheduler.scoped-abandonment` commits with the end of the attempt. It keeps each scope with its missing handoffs and the fact that ended its writer, the end of the Turn, the state and the cause of the attempt, what was known of the Worker session, and each Sandbox and Volume that stays held with its state. A later change of those rows does not change it.
-- The event answers a repeat alone, because the live rows go on. So it answers only when it is whole and agrees with itself: the digest of the request with its actor, revision and scopes, and the remaining scopes with what was held. Otherwise the repeat gets `recovery_required`.
 - The storage owner checks in the transaction of the decision, and before it answers a repeat, that the person administers the deployment at that moment. The admission of the request does not stand in for it.
 
 ## Premises
