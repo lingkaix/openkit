@@ -112,6 +112,7 @@ export interface ResidentImageEnvironmentRow {
   readonly cleanupState: string;
   readonly harnessState: string;
   readonly sandboxState: string | null;
+  readonly sandboxCleanupState: string | null;
   readonly targetReady: number | null;
   readonly physicalEpoch: string | null;
   readonly originEpoch: string | null;
@@ -1416,6 +1417,7 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
                  b.cleanup_state AS cleanupState,
                  h.lifecycle_state AS harnessState,
                  s.lifecycle_state AS sandboxState,
+                 s.cleanup_state AS sandboxCleanupState,
                  t.ready AS targetReady,
                  t.physical_epoch AS physicalEpoch,
                  s.origin_physical_epoch AS originEpoch,

@@ -162,6 +162,15 @@ export function createAgentNativeEnvironmentService(input: {
         record.agentId !== manifest.id
       )
         continue;
+      // An ended Worker whose cleanup is proved is not a live binding. The handle stays for the next conversation.
+      // harness_residency drops a disposed participant, so that end shows as a missing participant.
+      if (
+        (row.participantState === null || row.participantState === 'disposed') &&
+        row.cleanupState === 'clean' &&
+        row.sandboxState === 'stopped' &&
+        row.sandboxCleanupState === 'clean'
+      )
+        continue;
       const state =
         row.participantState !== 'claimed' ||
         row.cleanupState !== 'clean' ||

@@ -5,6 +5,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  endOfTask,
+  eventually,
   IMAGE_ENVIRONMENT,
   openWorkers,
   readTask,
@@ -110,6 +112,15 @@ describe('the environment of an Agent', () => {
 
     turn.say('Held the Turn.');
     await turn.finish();
+    await endOfTask(core, host, task, administrator);
+    await eventually(
+      'the ended Worker leaves the environment list',
+      async () => {
+        const listed = ok(await read());
+        return listed.applied.length === 0 ? listed : undefined;
+      },
+      host
+    );
   });
 
   it('refuses a protected name and a credential in plain text, and names the reason', async () => {
