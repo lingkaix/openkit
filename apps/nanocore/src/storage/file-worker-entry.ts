@@ -16,7 +16,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { parentPort } from 'node:worker_threads';
 import {
@@ -99,12 +99,14 @@ import { atomicWrite, syncInstalledFile } from './stored-trees.js';
 import {
   WORKSPACE_BACKUP_MANIFEST_FILE,
   WORKSPACE_BACKUP_SEAL_FILE,
+  workspaceBackupDir,
 } from './workspace-backup-bundle.js';
 import {
   captureWorkspaceBackupAsync,
   estimateWorkspaceBackupSync,
   verifyWorkspaceBackup,
 } from './workspace-backup-files.js';
+import { backupsOf, listWorkspaceBackups, removeBundle } from './workspace-backup-shelf.js';
 import {
   findWorkspaceDamage,
   keepWorkspaceAsFound,
@@ -1290,6 +1292,20 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'capture-workspace-backup': {
       return captureWorkspaceBackupAsync(request);
+    }
+
+    case 'list-workspace-backups': {
+      return listWorkspaceBackups(request);
+    }
+
+    case 'remove-workspace-backup': {
+      const { dataRoot, workspaceId, backupId } = request;
+      const bundle = `${workspaceBackupDir(dataRoot, workspaceId, backupId)}${sep}`;
+      for (const { files } of activeBackupDownloadStreams.values())
+        if (files.some(({ fullPath }) => fullPath.startsWith(bundle)))
+          throw new WorkerTaskError('conflict', `Somebody is downloading the backup ${backupId}.`);
+      removeBundle(backupsOf(dataRoot, workspaceId), backupId);
+      return null;
     }
 
     case 'capture-data-root': {

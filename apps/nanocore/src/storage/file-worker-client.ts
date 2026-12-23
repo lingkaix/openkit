@@ -62,6 +62,7 @@ import type {
   ServerWorkspaceBackupPurpose,
   ServerWorkspaceBackupRequestBinding,
 } from './workspace-backup-bundle.js';
+import type { listWorkspaceBackups } from './workspace-backup-shelf.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {
@@ -117,6 +118,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'list-staged-workspace-exports' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-backup' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'capture-workspace-backup' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-backups' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-backup' }>, 'id'>
   | ({ readonly kind: 'capture-data-root' } & CaptureDataRootInput)
   | ({ readonly kind: 'seal-data-root-backup' } & SealDataRootBackupInput)
   | { readonly kind: 'verify-data-root-backup'; readonly backupRoot: string }
@@ -171,6 +174,7 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'open-workspace-export' ||
     request.kind === 'remove-staged-workspace-export' ||
     request.kind === 'capture-workspace-backup' ||
+    request.kind === 'remove-workspace-backup' ||
     request.kind === 'capture-data-root' ||
     request.kind === 'seal-data-root-backup' ||
     request.kind === 'keep-workspace-as-found' ||
@@ -867,6 +871,7 @@ export function fileWorkerCaptureWorkspaceBackup(
     readonly omittedVolumes?: readonly string[] | undefined;
     readonly createdAt: string;
     readonly maxAllowedBytes?: number | undefined;
+    readonly unlessLike?: string | undefined;
   },
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceBackupVerifyResult> {
@@ -874,6 +879,23 @@ export function fileWorkerCaptureWorkspaceBackup(
     { kind: 'capture-workspace-backup', ...input },
     signal
   );
+}
+
+/** Lists the backups of a Workspace from their sealed manifests, the newest first. */
+export function fileWorkerListWorkspaceBackups(
+  input: { readonly dataRoot: string; readonly workspaceId: string },
+  signal?: AbortSignal
+): Promise<ReturnType<typeof listWorkspaceBackups>> {
+  return sharedFileWorker.call({ kind: 'list-workspace-backups', ...input }, signal);
+}
+
+/** Removes one backup of a Workspace. It answers only after no name leads to its bytes. */
+export function fileWorkerRemoveWorkspaceBackup(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly backupId: string;
+}): Promise<void> {
+  return sharedFileWorker.call({ kind: 'remove-workspace-backup', ...input });
 }
 
 /** Copies the whole Data Root, or brings an earlier copy of it up to date. */

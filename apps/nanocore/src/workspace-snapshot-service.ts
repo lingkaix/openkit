@@ -13,6 +13,7 @@ import {
   FileAdmissionError,
   type FileStorageAdmission,
 } from './storage/artifacts/file-admission.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, type WorkspaceFreeze } from './storage/core-write-entry.js';
 import {
   FileWorkerError,
@@ -129,6 +130,9 @@ export function mapBackupWorkerError(error: unknown): never {
     if (error.code === 'invalid_request') {
       throw new OperationError('invalid_request', error.message, 400, { cause: error });
     }
+    if (error.code === 'unchanged') {
+      throw new OperationError('workspace_backup_unchanged', error.message, 409, { cause: error });
+    }
     if (error.code === 'conflict') {
       throw new OperationError('conflict', error.message, 409, { cause: error });
     }
@@ -142,6 +146,13 @@ export function mapBackupWorkerError(error: unknown): never {
     }
     throw new OperationError('recovery_required', error.message, 409, { cause: error });
   }
+  if (error instanceof ControlStoreWorkerError && error.code === 'integrity')
+    throw new OperationError(
+      'recovery_required',
+      'Core cannot read the database of this Workspace, so there is no backup of it.',
+      409,
+      { cause: error }
+    );
   throwWorkspaceError(error);
 }
 
@@ -237,6 +248,8 @@ export async function captureWorkspaceBackupOffMain(
     readonly purpose: ServerWorkspaceBackupPurpose;
     readonly requestId?: string | undefined;
     readonly requestBinding?: ServerWorkspaceBackupRequestBinding | null | undefined;
+    /** A backup that makes this one needless when the Workspace is still as it holds it. */
+    readonly unlessLike?: string | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly withinFreeze?: WorkspaceFreeze | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -375,6 +388,7 @@ export async function captureWorkspaceBackupOffMain(
                 knowledgeBaseIds: preflight.knowledgeBaseIds,
                 omittedVolumes: preflight.omittedVolumes,
                 createdAt: new Date().toISOString(),
+                unlessLike: input.unlessLike,
                 ...(reservation ? { maxAllowedBytes: estimate.totalPublicationBytes } : {}),
               },
               input.signal

@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { lstatSync, readdirSync, renameSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { syncCanonicalDirectory } from '@openkit/storage';
 import {
@@ -20,7 +19,7 @@ import {
   workspaceLiveDir,
 } from './fs-layout.js';
 import { isProvenSqliteSidecarPath, withReadOnlySqliteInWorker } from './migrate.js';
-import { ensureDirectoriesTrackingCreated, measureTree, removeTree } from './stored-trees.js';
+import { measureTree, removeTree } from './stored-trees.js';
 import {
   isLiveLightAppBackupDbPath,
   KEPT_AS_FOUND_FILE,
@@ -29,6 +28,7 @@ import {
   workspaceBackupDir,
 } from './workspace-backup-bundle.js';
 import { LEFT_OUT_OF_COPIES, verifyReadableBackup } from './workspace-backup-files.js';
+import { type BundleShelf, backupsOf, bundlesOn, removeBundle } from './workspace-backup-shelf.js';
 import { ownersOf } from './workspace-copy.js';
 
 /** Seals the records that outlive a Workspace, from its closed database and what Core knows. */
@@ -46,42 +46,10 @@ export function sealWorkspaceDeletionClosure({
   );
 }
 
-/** Where the bundles of one kind and one Workspace are published. */
-interface BundleShelf {
-  readonly base: string;
-  readonly below: readonly string[];
-}
-
-const backupsOf = (dataRoot: string, workspaceId: string): BundleShelf => ({
-  base: join(dataRoot, 'server', 'backups'),
-  below: ['workspaces', workspaceId],
-});
-
 const closuresOf = (dataRoot: string, workspaceId: string): BundleShelf => ({
   base: join(dataRoot, 'server', 'exports', 'workspace-closures'),
   below: [workspaceId],
 });
-
-/** The published bundles of a shelf. Core keeps what it still works on under a dot. */
-function bundlesOn({ base, below }: BundleShelf): string[] {
-  const shelf = join(base, ...below);
-  if (!lstatSync(shelf, { throwIfNoEntry: false })) return [];
-  return readdirSync(shelf).filter((name) => !name.startsWith('.'));
-}
-
-/**
- * Removes a published bundle. The first step takes it away from everybody who looks for one. After
- * a crash, only a private directory is left, which Core removes when it starts.
- */
-function removeBundle({ base, below }: BundleShelf, name: string): void {
-  ensureDirectoriesTrackingCreated(base, ['.staging', ...below]);
-  const staging = join(base, '.staging', ...below);
-  const removed = join(staging, `removed-${randomUUID()}`);
-  renameSync(join(base, ...below, name), removed);
-  syncCanonicalDirectory(staging);
-  syncCanonicalDirectory(join(base, ...below));
-  removeTree(removed);
-}
 
 /** Finds the bundles that a check accepts. One that nobody can read is not Core's to remove. */
 function bundlesThat(shelf: BundleShelf, accept: (name: string) => boolean): string[] {

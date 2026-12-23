@@ -7695,7 +7695,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
     ) => {
       if (input.caller.kind === 'core') {
-        if (input.preflight.purpose === 'preservation' || input.preflight.purpose === 'final') {
+        // Core moves no Workspace on its own. It makes daily backups and the copies of its own steps.
+        if (input.preflight.purpose !== 'move') {
           return { allowed: true as const, grant: { caller: input.caller } };
         }
         return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
@@ -7816,6 +7817,43 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         knowledgeBaseIds,
         omittedVolumes,
       };
+    },
+  },
+
+  /** Records a backup that Core made without a request. It is recorded once, also after a crash. */
+  backupRecordDaily: {
+    kind: 'write',
+    op: 'workspace.backup-daily.record',
+    families: ['core'],
+    validateInput: (payload: unknown) => DailyWorkspaceBackupSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: (_ctx, { caller }: { readonly caller: StorageCaller }) =>
+      caller.kind === 'core'
+        ? { allowed: true as const, grant: null }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, input: z.output<typeof DailyWorkspaceBackupSchema>) => {
+      const event = prepareAuditEvent({
+        workspaceId: input.workspaceId,
+        action: 'workspace.backup-capture',
+        category: 'system',
+        actor: { kind: 'system', id: 'daily-backup', responsibleUserId: null },
+        outcome: 'succeeded',
+        resource: `workspace-backup:${input.backupId}`,
+        resourceRevision: input.capturedRevision,
+        summary: `Daily Workspace backup ${input.backupId} sealed (${input.manifestDigest}).`,
+      });
+      const recorded = ctx.tx.get(
+        `SELECT 1 FROM audit_events
+         WHERE workspace_id = ? AND action = ? AND resource = ? AND outcome = 'succeeded'`,
+        input.workspaceId,
+        event.action,
+        event.resource
+      );
+      if (!recorded) appendAuditEvent(ctx.tx, event);
+      return null;
     },
   },
 
@@ -8003,6 +8041,14 @@ const WorkspaceBackupCaptureLookupSchema = z.strictObject({
   backupId: WorkspaceBackupIdSchema,
   purpose: z.enum(['backup', 'move']),
   requestId: RequestIdSchema,
+});
+
+const DailyWorkspaceBackupSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  workspaceId: WorkspaceIdSchema,
+  backupId: WorkspaceBackupIdSchema,
+  manifestDigest: z.string().min(1),
+  capturedRevision: z.number().int().positive(),
 });
 
 const WorkspaceBackupCaptureReceiptSchema = WorkspaceBackupCaptureLookupSchema.extend({

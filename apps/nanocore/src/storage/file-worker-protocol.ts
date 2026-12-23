@@ -293,6 +293,20 @@ export type FileWorkerRequest =
       readonly omittedVolumes?: readonly string[] | undefined;
       readonly createdAt: string;
       readonly maxAllowedBytes?: number | undefined;
+      readonly unlessLike?: string | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'list-workspace-backups';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'remove-workspace-backup';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly backupId: string;
     }
   | ({ readonly id: number; readonly kind: 'capture-data-root' } & CaptureDataRootInput)
   | ({ readonly id: number; readonly kind: 'seal-data-root-backup' } & SealDataRootBackupInput)
@@ -685,6 +699,7 @@ export type FileWorkerErrorCode =
   | 'idempotency_key_conflict'
   | 'recovery_required'
   | 'storage_capacity_unavailable'
+  | 'unchanged'
   | 'io_error';
 
 export type FileWorkerReply =
