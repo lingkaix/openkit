@@ -70,7 +70,6 @@ const TEXT = [
   'aGVsbG8=',
   `${'A'.repeat(59)}=`,
   `${'A'.repeat(86)}==`,
-  `sandbox-release-refusal:${DIGEST}`,
   `kp_${'0'.repeat(64)}`,
   `wsl_${'0'.repeat(32)}`,
 ];

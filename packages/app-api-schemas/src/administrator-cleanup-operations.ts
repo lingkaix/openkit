@@ -3,8 +3,6 @@ import { z } from 'zod';
 import { AdministratorCleanupReadResponseSchema } from './administrator-cleanup.js';
 import type { OperationDefinition } from './operation-contract.js';
 
-const sandboxHoldRef = z.string().regex(/^sandbox-release-refusal:sha256:[a-f0-9]{64}$/u);
-
 /**
  * Explicit scoped abandonment. `administration.cleanup-read` shows the revision and the complete
  * scopes of each attempt that can be abandoned; the request repeats exactly what it showed.
@@ -71,41 +69,5 @@ export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = {
     target: { kind: 'server', family: 'administration' },
     policyOperation: 'deployment.recover',
     mutating: true,
-  },
-  'administration.sandbox-hold-read': {
-    stability: 'release-coupled',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    description: 'Read exact Sandbox release-mismatch holds and their corrective action.',
-    inputSchema: z.object({ cursor: sandboxHoldRef.optional() }).strict(),
-    outputSchema: z.object({
-      holds: z
-        .array(
-          z.object({
-            sandboxRuntimeId: z.string().min(1).max(512),
-            holdRef: sandboxHoldRef,
-            revision: z.number().int().positive().safe(),
-            reason: z.literal('worker_release_incompatible'),
-            repairable: z.boolean(),
-            repairBlockedReason: z
-              .enum(['original-refusal-missing', 'original-refusal-conflicting'])
-              .nullable(),
-            correctiveAction: z.enum([
-              'activate-compatible-worker-image-and-repair',
-              'await-exact-release',
-              'inspect-original-refusal-order',
-            ]),
-          })
-        )
-        .max(100),
-      incomplete: z.boolean(),
-      nextCursor: sandboxHoldRef.nullable(),
-    }),
-    credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
-    target: { kind: 'server' },
-    policyOperation: 'audit.read',
-    mutating: false,
   },
 } as const satisfies Record<string, OperationDefinition>;

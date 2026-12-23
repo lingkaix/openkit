@@ -66,7 +66,7 @@
     },
     "administration.sandbox-hold-read": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "administration.server-mcp-create": {
       "stability": "settled",

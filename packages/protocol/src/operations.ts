@@ -5231,19 +5231,6 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'administration',
     },
   },
-  'administration.sandbox-hold-read': {
-    binding: 'json',
-    scope: {
-      kind: 'server',
-    },
-    mutating: false,
-    policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'independent',
-      owner: 'administration',
-    },
-  },
   'app-update.preflight': {
     binding: 'json',
     scope: {
