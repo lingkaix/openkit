@@ -3,8 +3,11 @@ import {
   type ActorRef,
   ActorRefSchema,
   allocateEntityId,
+  canonicalJsonText,
+  deriveEntityId,
   NanoHostPhysicalEpochSchema,
   ReasoningEffortSchema,
+  readRetainedV1,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -12,9 +15,17 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { carriesOutcomes } from '../runtime/worker-outcomes.js';
+import {
+  readWorkspaceCollection,
+  readWorkspaceSnapshotCursor,
+  type WorkspaceCollectionIdentity,
+  type WorkspaceCollectionOutcome,
+  type WorkspaceSnapshotCursor,
+} from '../runtime/workspace-snapshot-chain.js';
 import {
   parseSchedulerWorkerStorageChoice,
   SchedulerCredentialRefSchema,
@@ -55,6 +66,151 @@ import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.
 
 const sha256Schema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const storeIdSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const SANDBOX_RELEASE_HANDOFF_KEY_PREFIX = 'execution.sandbox_release_handoff:';
+
+function sandboxReleaseHandoffKey(
+  sandboxRuntimeId: string,
+  attemptId: string,
+  packageSnapshotId: string
+): string {
+  return `${SANDBOX_RELEASE_HANDOFF_KEY_PREFIX}${sandboxRuntimeId}:${attemptId}:${packageSnapshotId}`;
+}
+
+/** Deterministic Files capture collection id bound to the immutable original execution occupation. */
+export function deriveExecutionCaptureCollectionId(input: {
+  readonly workspaceId: string;
+  readonly sandboxRuntimeId: string;
+  readonly attemptId: string;
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+  readonly storageRef: string;
+  readonly attachmentGeneration: number;
+  readonly workSlot: string;
+}): string {
+  const hex = sha256CanonicalJson({
+    kind: 'execution-capture-v1',
+    workspaceId: input.workspaceId,
+    sandboxRuntimeId: input.sandboxRuntimeId,
+    attemptId: input.attemptId,
+    launchId: input.launchId,
+    packageSnapshotId: input.packageSnapshotId,
+    storageRef: input.storageRef,
+    attachmentGeneration: input.attachmentGeneration,
+    workSlot: input.workSlot,
+  });
+  return `col_${hex.slice(0, 8)}-${hex.slice(8, 12)}-7${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+const SandboxReleaseHandoffRecordSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  sandboxRuntimeId: z.string().min(1),
+  sandboxBindingRef: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  dbGeneration: z.number().int().positive(),
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  attemptId: z.string().min(1),
+  launchId: z.string().min(1),
+  packageSnapshotId: z.string().min(1),
+  storageRef: z.string().min(1),
+  scopeDigest: sha256Schema,
+  attachmentGeneration: z.number().int().positive(),
+  workSlot: z.string().min(1),
+  collectionId: z.string().min(1),
+  outcome: z.enum(['candidate', 'empty', 'no_new_head']),
+  unstable: z.boolean(),
+  collectionDigest: sha256Schema,
+  candidateSha256: sha256Schema.nullable(),
+  candidateByteLength: z.number().int().positive().nullable(),
+  verifiedAt: z.string().min(1),
+});
+/** Durable Core handoff record proving Files committed one original member's Workspace collection. */
+export type SandboxReleaseHandoffRecord = z.output<typeof SandboxReleaseHandoffRecordSchema>;
+
+const RecordSandboxReleaseHandoffInputSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  sandboxRuntimeId: z.string().min(1),
+  sandboxBindingRef: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  expectedDbGeneration: z.number().int().positive().optional(),
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  attemptId: z.string().min(1),
+  launchId: z.string().min(1),
+  packageSnapshotId: z.string().min(1),
+  storageRef: z.string().min(1),
+  scopeDigest: sha256Schema,
+  attachmentGeneration: z.number().int().positive(),
+  workSlot: z.string().min(1),
+  collectionId: z.string().min(1),
+});
+type RecordSandboxReleaseHandoffInput = z.output<typeof RecordSandboxReleaseHandoffInputSchema>;
+
+const ReadSandboxCaptureStateInputSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  workspaceId: WorkspaceIdSchema,
+  storageRef: z.string().min(1),
+  workSlot: z.string().min(1),
+  collectionIdentity: z
+    .strictObject({
+      workspaceId: WorkspaceIdSchema,
+      storageRef: z.string().min(1),
+      scopeDigest: sha256Schema,
+      workSlot: z.string().min(1),
+      attachmentGeneration: z.number().int().positive(),
+      sandboxId: z.string().min(1),
+      collectionId: z.string().min(1),
+      launchId: z.string().min(1),
+      threadId: ThreadIdSchema,
+      turnId: TurnIdSchema,
+      packageSnapshotId: z.string().min(1),
+    })
+    .optional(),
+});
+type ReadSandboxCaptureStateInput = z.output<typeof ReadSandboxCaptureStateInputSchema>;
+
+/** Workspace snapshot cursor and optional exact original collection receipt readback. */
+export interface SandboxCaptureStateResult {
+  readonly cursor: WorkspaceSnapshotCursor | null;
+  readonly collection: {
+    readonly identity: WorkspaceCollectionIdentity;
+    readonly result: WorkspaceCollectionOutcome['result'];
+    readonly hasCandidate: boolean;
+  } | null;
+}
+
+/** Member/package lineage belonging to one open or stopped Execution Sandbox. */
+export interface OpenExecutionSandboxMember {
+  readonly workspaceId: string;
+  readonly dbGeneration: number;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly attemptId: string;
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+  readonly storageRef: string | null;
+  readonly attachmentGeneration: number | null;
+  readonly workSlotRef: string | null;
+  readonly participantState: 'claimed' | 'closing' | 'disposed' | null;
+  readonly backendState: string | null;
+  readonly workspaceHandoffState: string | null;
+  readonly attemptPhase: 'open' | 'closing' | 'closed' | null;
+  readonly attemptDisposition: 'not_accepted' | 'accepted' | 'unknown' | null;
+  readonly requiresCollection: boolean;
+}
+
+/** Post-Stopped Sandbox tail item whose backend session or scheduler attempt still needs settlement. */
+export interface UnsettledStoppedSandboxItem {
+  readonly sandboxRuntimeId: string;
+  readonly sandboxBindingRef: string;
+  readonly attemptId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly backendState: string;
+  readonly attemptPhase: 'open' | 'closing' | 'closed' | null;
+  readonly hasCoverage: boolean;
+}
 
 function refuseExecution(
   code: ApprovedStorageRefusalCode,
@@ -245,26 +401,28 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
+    kind: z.literal('mark-lost'),
+    sandboxRuntimeId: z.string().min(1),
+    reason: z.enum(['stop-expired', 'host-loss']),
+  }),
+  z.strictObject({
+    caller: z.unknown().transform(parseStorageCaller),
     kind: z.literal('complete-stop'),
     sandboxRuntimeId: z.string().min(1),
     physicalEpoch: NanoHostPhysicalEpochSchema,
     receiptStoreId: storeIdSchema,
-    workspaceCleanupVerified: z.literal(true),
-    workspaceCleanupProof: z
-      .discriminatedUnion('kind', [
-        z.strictObject({ kind: z.literal('no-participant-launched') }),
-        z.strictObject({
-          kind: z.literal('collection-committed'),
-          collectionId: z.string().min(1),
-          storageRef: z.string().min(1),
-          workSlot: z.string().min(1),
-        }),
-      ])
-      .optional(),
     stopProof: z.discriminatedUnion('kind', [
       z.strictObject({
         kind: z.literal('exact-stop'),
         stopRequestId: z.string().min(1),
+      }),
+      z.strictObject({
+        kind: z.literal('epoch-replacement'),
+        successorPhysicalEpoch: NanoHostPhysicalEpochSchema,
+        highestCarriedGeneration: z.number().int().positive(),
+      }),
+      z.strictObject({
+        kind: z.literal('host-fenced'),
       }),
       z.strictObject({
         kind: z.literal('never-admitted'),
@@ -284,6 +442,7 @@ export interface OpenExecutionSandboxSummary {
   readonly imageDigest: string;
   readonly lifecycleState: string;
   readonly stopRequestId: string | null;
+  readonly stopDeadlineAt: string | null;
   readonly storageRef: string | null;
   readonly storageState: string | null;
   readonly storageRevision: number | null;
@@ -303,6 +462,12 @@ export interface OpenExecutionSandboxSummary {
   readonly activeParticipantCount: number;
   readonly attemptPhase: 'open' | 'closing' | 'closed' | null;
   readonly attemptDisposition: 'not_accepted' | 'accepted' | 'unknown' | null;
+  readonly desiredWant: 'run' | 'absent' | 'forget' | null;
+  readonly desiredExactStopProved: boolean;
+  readonly desiredNeverContacted: boolean;
+  readonly acceptedFinalStatusPresent: boolean;
+  readonly members: readonly OpenExecutionSandboxMember[];
+  readonly handoffCoveredKeys: readonly string[];
 }
 
 const ListUnfinishedWorkerTurnsInputSchema = z.strictObject({
@@ -329,46 +494,148 @@ interface SandboxRow {
   readonly sandboxBindingRef: string;
   readonly createRequestId: string | null;
   readonly stopRequestId: string | null;
+  readonly stopDeadlineAt: string | null;
   readonly lifecycleState: string;
   readonly membershipRevision: number;
 }
 
-function verifyDesiredSandboxExactStopProofInTx(
-  tx: StorageReadTx,
-  sandbox: SandboxRow,
-  input: Extract<SandboxLifecycleInput, { readonly kind: 'complete-stop' }>
-): void {
-  const desired = tx.get<{
-    readonly want: string;
+interface DesiredSandboxInspection {
+  readonly want: 'run' | 'absent' | 'forget' | null;
+  readonly everContacted: number | null;
+  readonly originEpochId: string | null;
+  readonly specJson: string | null;
+  readonly lastStatusJson: string | null;
+  readonly settlementMetaJson: string | null;
+  readonly exactStopProved: boolean;
+  readonly neverContacted: boolean;
+}
+
+function matchesExactStopProofPayload(
+  proof: unknown,
+  originPhysicalEpoch: string,
+  observingPhysicalEpoch: string,
+  sandboxRuntimeId: string
+): boolean {
+  if (!proof || typeof proof !== 'object') return false;
+  const p = proof as Record<string, unknown>;
+  return (
+    p.kind === 'exact_stop' &&
+    p.originPhysicalEpoch === originPhysicalEpoch &&
+    p.observingPhysicalEpoch === observingPhysicalEpoch &&
+    p.incarnationId === sandboxRuntimeId &&
+    p.sandboxId === sandboxRuntimeId
+  );
+}
+
+function inspectDesiredSandboxInTx(
+  coreTx: StorageReadTx,
+  runtimeTargetId: string,
+  sandboxRuntimeId: string,
+  originPhysicalEpoch: string,
+  observingPhysicalEpoch: string
+): DesiredSandboxInspection {
+  const desired = coreTx.get<{
+    readonly want: 'run' | 'absent' | 'forget';
+    readonly everContacted: number;
     readonly originEpochId: string | null;
     readonly specJson: string;
     readonly lastStatusJson: string | null;
     readonly settlementMetaJson: string | null;
   }>(
     `SELECT want,
+            ever_contacted AS everContacted,
             origin_epoch_id AS originEpochId,
             spec_json AS specJson,
             last_status_json AS lastStatusJson,
             settlement_meta_json AS settlementMetaJson
      FROM host_desired_objects
      WHERE target_id = ? AND object_id = ? AND kind = 'sandbox'`,
-    sandbox.runtimeTargetId,
-    sandbox.sandboxRuntimeId
+    runtimeTargetId,
+    sandboxRuntimeId
   );
-  if (input.stopProof.kind === 'never-admitted') {
-    if (desired !== undefined || sandbox.lifecycleState !== 'allocating') {
-      refuseExecution(
-        'worker_storage_fenced',
-        'sandbox-complete-stop-admitted-requires-proof',
-        'execute'
-      );
-    }
-    return;
+  if (!desired) {
+    return {
+      want: null,
+      everContacted: null,
+      originEpochId: null,
+      specJson: null,
+      lastStatusJson: null,
+      settlementMetaJson: null,
+      exactStopProved: false,
+      neverContacted: true,
+    };
   }
+  let exactStopProved = false;
+  if (desired.lastStatusJson) {
+    try {
+      const status = JSON.parse(desired.lastStatusJson) as {
+        readonly phase?: unknown;
+        readonly proof?: unknown;
+      };
+      if (
+        status.phase === 'absent' &&
+        matchesExactStopProofPayload(
+          status.proof,
+          originPhysicalEpoch,
+          observingPhysicalEpoch,
+          sandboxRuntimeId
+        )
+      ) {
+        exactStopProved = true;
+      }
+    } catch {
+      // Fall through to check retainedExactStopProof.
+    }
+  }
+  if (!exactStopProved && desired.settlementMetaJson) {
+    try {
+      const meta = JSON.parse(desired.settlementMetaJson) as {
+        readonly retainedExactStopProof?: unknown;
+      };
+      if (
+        matchesExactStopProofPayload(
+          meta.retainedExactStopProof,
+          originPhysicalEpoch,
+          observingPhysicalEpoch,
+          sandboxRuntimeId
+        )
+      ) {
+        exactStopProved = true;
+      }
+    } catch {
+      // Remain unproved.
+    }
+  }
+  return {
+    want: desired.want,
+    everContacted: desired.everContacted,
+    originEpochId: desired.originEpochId,
+    specJson: desired.specJson,
+    lastStatusJson: desired.lastStatusJson,
+    settlementMetaJson: desired.settlementMetaJson,
+    exactStopProved,
+    neverContacted: desired.want === 'forget' && desired.everContacted === 0,
+  };
+}
+
+function verifyDesiredSandboxExactStopProofInTx(
+  coreTx: StorageReadTx,
+  sandbox: SandboxRow,
+  stopRequestId: string,
+  observingPhysicalEpoch: string
+): void {
+  const desired = inspectDesiredSandboxInTx(
+    coreTx,
+    sandbox.runtimeTargetId,
+    sandbox.sandboxRuntimeId,
+    sandbox.originPhysicalEpoch,
+    observingPhysicalEpoch
+  );
   if (
-    !desired ||
+    desired.want === null ||
     (desired.want !== 'absent' && desired.want !== 'forget') ||
-    desired.originEpochId !== sandbox.originPhysicalEpoch
+    desired.originEpochId !== sandbox.originPhysicalEpoch ||
+    desired.specJson === null
   ) {
     refuseExecution(
       'worker_storage_fenced',
@@ -376,60 +643,18 @@ function verifyDesiredSandboxExactStopProofInTx(
       'execute'
     );
   }
-  if (sandbox.stopRequestId !== null && sandbox.stopRequestId !== input.stopProof.stopRequestId) {
+  if (sandbox.stopRequestId !== null && sandbox.stopRequestId !== stopRequestId) {
     refuseExecution('worker_storage_fenced', 'sandbox-complete-stop-request-mismatch', 'execute');
   }
   try {
     const spec = JSON.parse(desired.specJson) as { readonly deleteRequestId?: unknown };
-    if (
-      typeof spec.deleteRequestId === 'string' &&
-      spec.deleteRequestId !== input.stopProof.stopRequestId
-    ) {
+    if (typeof spec.deleteRequestId === 'string' && spec.deleteRequestId !== stopRequestId) {
       refuseExecution('worker_storage_fenced', 'sandbox-complete-stop-spec-mismatch', 'execute');
     }
   } catch {
     refuseExecution('worker_storage_fenced', 'sandbox-complete-stop-spec-invalid', 'execute');
   }
-
-  const matchesExactStopProof = (proof: unknown): boolean => {
-    if (!proof || typeof proof !== 'object') return false;
-    const p = proof as Record<string, unknown>;
-    return (
-      p.kind === 'exact_stop' &&
-      p.originPhysicalEpoch === sandbox.originPhysicalEpoch &&
-      p.observingPhysicalEpoch === input.physicalEpoch &&
-      p.incarnationId === sandbox.sandboxRuntimeId &&
-      p.sandboxId === sandbox.sandboxRuntimeId
-    );
-  };
-
-  let proved = false;
-  if (desired.lastStatusJson) {
-    try {
-      const status = JSON.parse(desired.lastStatusJson) as {
-        readonly phase?: unknown;
-        readonly proof?: unknown;
-      };
-      if (status.phase === 'absent' && matchesExactStopProof(status.proof)) {
-        proved = true;
-      }
-    } catch {
-      // Fall through to check retainedExactStopProof.
-    }
-  }
-  if (!proved && desired.settlementMetaJson) {
-    try {
-      const meta = JSON.parse(desired.settlementMetaJson) as {
-        readonly retainedExactStopProof?: unknown;
-      };
-      if (matchesExactStopProof(meta.retainedExactStopProof)) {
-        proved = true;
-      }
-    } catch {
-      // Remain unproved.
-    }
-  }
-  if (!proved) {
+  if (!desired.exactStopProved) {
     refuseExecution(
       'worker_storage_fenced',
       'sandbox-complete-stop-no-exact-stop-proof',
@@ -444,15 +669,35 @@ interface ParticipantRow {
   readonly sandboxId: string;
   readonly sandboxIncarnation: string;
   readonly participantId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly attemptId: string;
+  readonly originalLaunchRef: string;
+  readonly storageRef: string | null;
+  readonly attachmentGeneration: number | null;
+  readonly workSlotRef: string | null;
   readonly state: 'claimed' | 'closing' | 'disposed';
   readonly harnessSequence: number;
 }
 
+interface BackendSessionMemberRow {
+  readonly attemptId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+  readonly state: string;
+  readonly workspaceHandoffState: string;
+}
+
 interface VolumeAttachmentRow {
   readonly storageRef: string;
+  readonly scopeDigest: string;
   readonly revision: number;
   readonly attachmentGeneration: number;
   readonly state: string;
+  readonly hostStoreId: string | null;
   readonly currentWorkSlotRef: string | null;
   readonly currentSandboxBindingRef: string | null;
 }
@@ -466,6 +711,7 @@ function readSandboxRow(tx: StorageReadTx, sandboxRuntimeId: string): SandboxRow
               sandbox_binding_ref AS sandboxBindingRef,
               create_request_id AS createRequestId,
               stop_request_id AS stopRequestId,
+              stop_deadline_at AS stopDeadlineAt,
               lifecycle_state AS lifecycleState,
               membership_revision AS membershipRevision
        FROM sandbox_runtime_records
@@ -475,7 +721,7 @@ function readSandboxRow(tx: StorageReadTx, sandboxRuntimeId: string): SandboxRow
   );
 }
 
-function readOpenParticipantsForSandbox(
+function readAllParticipantsForSandbox(
   tx: StorageReadTx,
   sandboxRuntimeId: string
 ): readonly ParticipantRow[] {
@@ -485,13 +731,88 @@ function readOpenParticipantsForSandbox(
             sandbox_id AS sandboxId,
             sandbox_incarnation AS sandboxIncarnation,
             participant_id AS participantId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            attempt_id AS attemptId,
+            original_launch_ref AS originalLaunchRef,
+            storage_ref AS storageRef,
+            attachment_generation AS attachmentGeneration,
+            work_slot_ref AS workSlotRef,
             state,
             harness_sequence AS harnessSequence
      FROM sandbox_participants
-     WHERE sandbox_incarnation = ? AND state <> 'disposed'
+     WHERE sandbox_incarnation = ?
      ORDER BY participant_id ASC`,
     sandboxRuntimeId
   );
+}
+
+function readOpenParticipantsForSandbox(
+  tx: StorageReadTx,
+  sandboxRuntimeId: string
+): readonly ParticipantRow[] {
+  return readAllParticipantsForSandbox(tx, sandboxRuntimeId).filter(
+    (row) => row.state !== 'disposed'
+  );
+}
+
+function readBackendSessionsForSandbox(
+  tx: StorageReadTx,
+  sandboxBindingRef: string
+): readonly BackendSessionMemberRow[] {
+  return tx.all<BackendSessionMemberRow>(
+    `SELECT attempt_id AS attemptId,
+            workspace_id AS workspaceId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            launch_id AS launchId,
+            package_snapshot_id AS packageSnapshotId,
+            state,
+            workspace_handoff_state AS workspaceHandoffState
+     FROM worker_backend_sessions
+     WHERE sandbox_binding_ref = ?
+     ORDER BY created_at ASC, attempt_id ASC`,
+    sandboxBindingRef
+  );
+}
+
+function readCoreReleaseHandoffsForSandbox(
+  coreTx: StorageReadTx,
+  sandboxRuntimeId: string
+): ReadonlyMap<string, SandboxReleaseHandoffRecord> {
+  const prefix = `${SANDBOX_RELEASE_HANDOFF_KEY_PREFIX}${sandboxRuntimeId}:`;
+  const rows = coreTx.all<{
+    readonly key: string;
+    readonly value: string;
+    readonly schemaVersion: unknown;
+  }>(
+    `SELECT key, value, schema_version AS schemaVersion
+     FROM server_settings
+     WHERE key LIKE ?
+     ORDER BY key ASC`,
+    `${prefix}%`
+  );
+  const byMemberKey = new Map<string, SandboxReleaseHandoffRecord>();
+  for (const row of rows) {
+    let parsed: SandboxReleaseHandoffRecord;
+    try {
+      parsed = readRetainedV1(row, () =>
+        SandboxReleaseHandoffRecordSchema.parse(JSON.parse(row.value))
+      );
+    } catch {
+      refuseExecution('recovery_required', 'sandbox-release-handoff-corrupt', 'load');
+    }
+    const expectedKey = sandboxReleaseHandoffKey(
+      parsed.sandboxRuntimeId,
+      parsed.attemptId,
+      parsed.packageSnapshotId
+    );
+    if (row.key !== expectedKey || parsed.sandboxRuntimeId !== sandboxRuntimeId) {
+      refuseExecution('recovery_required', 'sandbox-release-handoff-key-mismatch', 'load');
+    }
+    byMemberKey.set(`${parsed.attemptId}:${parsed.packageSnapshotId}`, parsed);
+  }
+  return byMemberKey;
 }
 
 function participantSubjectKey(row: ParticipantRow): SandboxParticipantSubjectKey {
@@ -511,9 +832,11 @@ function readAttachedVolumeForSandbox(
   return (
     tx.get<VolumeAttachmentRow>(
       `SELECT storage_ref AS storageRef,
+              scope_digest AS scopeDigest,
               revision,
               attachment_generation AS attachmentGeneration,
               state,
+              host_store_id AS hostStoreId,
               current_work_slot_ref AS currentWorkSlotRef,
               current_sandbox_binding_ref AS currentSandboxBindingRef
        FROM worker_storage_bindings
@@ -891,9 +1214,18 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
       const current = ctx.readTx.get<{
         readonly queueEntryId: string;
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly launchId: string | null;
         readonly phase: string;
       }>(
-        `SELECT queue_entry_id AS queueEntryId, phase
+        `SELECT queue_entry_id AS queueEntryId,
+                workspace_id AS workspaceId,
+                thread_id AS threadId,
+                turn_id AS turnId,
+                launch_id AS launchId,
+                phase
          FROM scheduler_execution_attempts
          WHERE attempt_id = ?`,
         input.attemptId
@@ -943,6 +1275,33 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           input.terminalCause ?? null,
           input.attemptId
         );
+        const closeAuditId = deriveEntityId(
+          'aud',
+          canonicalJsonText({ kind: 'execution-attempt-closed', attemptId: input.attemptId })
+        );
+        if (
+          ctx.readTx.get(
+            `SELECT 1 FROM audit_events WHERE audit_event_id = ? LIMIT 1`,
+            closeAuditId
+          ) === undefined
+        ) {
+          appendAuditEvent(
+            ctx.tx,
+            prepareAuditEvent({
+              auditEventId: closeAuditId,
+              workspaceId: current.workspaceId,
+              threadId: current.threadId,
+              turnId: current.turnId,
+              launchId: current.launchId,
+              category: 'system',
+              action: 'execution.attempt.closed',
+              resource: input.attemptId,
+              outcome: 'succeeded',
+              summary: `Closed execution attempt ${input.attemptId} (${input.terminalCause ?? 'completed'}).`,
+              now: new Date(ctx.now),
+            })
+          );
+        }
       }
       if (input.admissionStatus) {
         ctx.tx.run(
@@ -1081,6 +1440,244 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     },
   },
 
+  readCaptureState: {
+    kind: 'read',
+    op: 'execution.sandbox.read-capture-state',
+    families: ['core'],
+    readsOwnerOf: (input: ReadSandboxCaptureStateInput) => ({
+      scope: 'workspace' as const,
+      workspaceId: input.workspaceId,
+    }),
+    validateInput: (payload: unknown): ReadSandboxCaptureStateInput =>
+      parseInput(
+        ReadSandboxCaptureStateInputSchema,
+        payload,
+        'execution.sandbox.read-capture-state'
+      ),
+    bindSubject: () => 'core',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown): SandboxCaptureStateResult =>
+      value as SandboxCaptureStateResult,
+    handler: (ctx, input: ReadSandboxCaptureStateInput): SandboxCaptureStateResult => {
+      if (!ctx.ownerTx) {
+        refuseExecution('recovery_required', 'sandbox-capture-state-workspace-unreadable', 'load');
+      }
+      let cursor: WorkspaceSnapshotCursor | null;
+      try {
+        cursor = readWorkspaceSnapshotCursor(ctx.ownerTx, {
+          workspaceId: input.workspaceId,
+          storageRef: input.storageRef,
+          workSlot: input.workSlot,
+        });
+      } catch {
+        refuseExecution('recovery_required', 'sandbox-capture-state-cursor-invalid', 'load');
+      }
+      if (!input.collectionIdentity) {
+        return { cursor, collection: null };
+      }
+      let receipt: WorkspaceCollectionOutcome | null;
+      try {
+        receipt = readWorkspaceCollection(ctx.ownerTx, input.collectionIdentity);
+      } catch {
+        refuseExecution('recovery_required', 'sandbox-capture-state-collection-invalid', 'load');
+      }
+      return {
+        cursor,
+        collection: receipt
+          ? {
+              identity: receipt.identity,
+              result: receipt.result,
+              hasCandidate: receipt.candidate !== null,
+            }
+          : null,
+      };
+    },
+  },
+
+  recordReleaseHandoff: {
+    kind: 'write',
+    op: 'execution.sandbox.record-release-handoff',
+    families: ['core'],
+    readsOwnerOf: (input: RecordSandboxReleaseHandoffInput) => ({
+      scope: 'workspace' as const,
+      workspaceId: input.workspaceId,
+    }),
+    validateInput: (payload: unknown): RecordSandboxReleaseHandoffInput =>
+      parseInput(
+        RecordSandboxReleaseHandoffInputSchema,
+        payload,
+        'execution.sandbox.record-release-handoff'
+      ),
+    bindSubject: () => 'core',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown): SandboxReleaseHandoffRecord =>
+      SandboxReleaseHandoffRecordSchema.parse(value),
+    answer: {
+      requested: (_ctx, input: RecordSandboxReleaseHandoffInput) =>
+        `${input.sandboxRuntimeId}:${input.attemptId}:${input.packageSnapshotId}`,
+      key: (value: SandboxReleaseHandoffRecord) =>
+        `${value.sandboxRuntimeId}:${value.attemptId}:${value.packageSnapshotId}`,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, input: RecordSandboxReleaseHandoffInput): SandboxReleaseHandoffRecord => {
+      if (!ctx.ownerTx) {
+        refuseExecution('recovery_required', 'sandbox-release-workspace-unreadable', 'load');
+      }
+      const dbGeneration = readWorkspaceDbGeneration(ctx.readTx, input.workspaceId);
+      if (input.expectedDbGeneration !== undefined && input.expectedDbGeneration !== dbGeneration) {
+        refuseExecution(
+          'recovery_required',
+          'sandbox-release-workspace-generation-mismatch',
+          'execute'
+        );
+      }
+      const attempt = ctx.readTx.get<{
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly launchId: string | null;
+        readonly inputRef: string | null;
+      }>(
+        `SELECT workspace_id AS workspaceId,
+                thread_id AS threadId,
+                turn_id AS turnId,
+                launch_id AS launchId,
+                input_ref AS inputRef
+         FROM scheduler_execution_attempts
+         WHERE attempt_id = ?`,
+        input.attemptId
+      );
+      if (
+        !attempt ||
+        attempt.workspaceId !== input.workspaceId ||
+        attempt.threadId !== input.threadId ||
+        attempt.turnId !== input.turnId ||
+        attempt.launchId !== input.launchId ||
+        attempt.inputRef !== input.packageSnapshotId
+      ) {
+        refuseExecution('recovery_required', 'sandbox-release-attempt-lineage-mismatch', 'execute');
+      }
+      const turnExists = ctx.ownerTx.get(
+        `SELECT 1 FROM control_turns WHERE id = ? AND thread_id = ? LIMIT 1`,
+        input.turnId,
+        input.threadId
+      );
+      if (turnExists === undefined) {
+        refuseExecution('recovery_required', 'sandbox-release-turn-missing', 'execute');
+      }
+      const collectionIdentity: WorkspaceCollectionIdentity = {
+        workspaceId: input.workspaceId,
+        storageRef: input.storageRef,
+        scopeDigest: input.scopeDigest,
+        workSlot: input.workSlot,
+        attachmentGeneration: input.attachmentGeneration,
+        sandboxId: input.sandboxRuntimeId,
+        collectionId: input.collectionId,
+        launchId: input.launchId,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        packageSnapshotId: input.packageSnapshotId,
+      };
+      let receipt: WorkspaceCollectionOutcome | null;
+      try {
+        receipt = readWorkspaceCollection(ctx.ownerTx, collectionIdentity);
+      } catch {
+        refuseExecution('recovery_required', 'sandbox-release-collection-corrupt', 'execute');
+      }
+      if (!receipt) {
+        refuseExecution('recovery_required', 'sandbox-release-collection-unproved', 'execute');
+      }
+      const collectionDigest = `sha256:${sha256CanonicalJson({
+        identity: receipt.identity,
+        result: receipt.result,
+      })}`;
+      const candidateSha256 = receipt.result.outcome === 'candidate' ? receipt.result.sha256 : null;
+      const candidateByteLength =
+        receipt.result.outcome === 'candidate' ? receipt.result.byteLength : null;
+      const record: SandboxReleaseHandoffRecord = SandboxReleaseHandoffRecordSchema.parse({
+        schemaVersion: 1,
+        sandboxRuntimeId: input.sandboxRuntimeId,
+        sandboxBindingRef: input.sandboxBindingRef,
+        workspaceId: input.workspaceId,
+        dbGeneration,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        attemptId: input.attemptId,
+        launchId: input.launchId,
+        packageSnapshotId: input.packageSnapshotId,
+        storageRef: input.storageRef,
+        scopeDigest: input.scopeDigest,
+        attachmentGeneration: input.attachmentGeneration,
+        workSlot: input.workSlot,
+        collectionId: input.collectionId,
+        outcome: receipt.result.outcome,
+        unstable: Boolean(receipt.result.unstable),
+        collectionDigest,
+        candidateSha256,
+        candidateByteLength,
+        verifiedAt: ctx.now,
+      });
+      const key = sandboxReleaseHandoffKey(
+        input.sandboxRuntimeId,
+        input.attemptId,
+        input.packageSnapshotId
+      );
+      const existing = ctx.readTx.get<{
+        readonly value: string;
+        readonly schemaVersion: unknown;
+      }>(`SELECT value, schema_version AS schemaVersion FROM server_settings WHERE key = ?`, key);
+      if (existing) {
+        let parsedExisting: SandboxReleaseHandoffRecord;
+        try {
+          parsedExisting = readRetainedV1(existing, () =>
+            SandboxReleaseHandoffRecordSchema.parse(JSON.parse(existing.value))
+          );
+        } catch {
+          refuseExecution('recovery_required', 'sandbox-release-handoff-corrupt', 'execute');
+        }
+        const { verifiedAt: _oldAt, ...oldFacts } = parsedExisting;
+        const { verifiedAt: _newAt, ...newFacts } = record;
+        if (canonicalJsonText(oldFacts) !== canonicalJsonText(newFacts)) {
+          refuseExecution('recovery_required', 'sandbox-release-handoff-conflict', 'execute');
+        }
+        return parsedExisting;
+      }
+      ctx.tx.run(
+        `INSERT INTO server_settings (key, value, updated_at, schema_version)
+         VALUES (?, ?, ?, 1)`,
+        key,
+        canonicalJsonText(record),
+        ctx.now
+      );
+      const auditId = deriveEntityId(
+        'aud',
+        canonicalJsonText({ kind: 'sandbox-release-handoff', key })
+      );
+      if (
+        ctx.readTx.get(`SELECT 1 FROM audit_events WHERE audit_event_id = ? LIMIT 1`, auditId) ===
+        undefined
+      ) {
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            auditEventId: auditId,
+            workspaceId: input.workspaceId,
+            threadId: input.threadId,
+            turnId: input.turnId,
+            launchId: input.launchId,
+            category: 'system',
+            action: 'execution.sandbox.release_handoff_verified',
+            resource: input.sandboxRuntimeId,
+            outcome: 'succeeded',
+            summary: `Verified committed Files collection ${input.collectionId} (${record.outcome}) for Sandbox ${input.sandboxRuntimeId}.`,
+            now: new Date(ctx.now),
+          })
+        );
+      }
+      return record;
+    },
+  },
+
   sandboxLifecycle: {
     kind: 'write',
     op: 'execution.sandbox.lifecycle',
@@ -1136,12 +1733,22 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         ];
       }
       if (input.kind === 'begin-stop') {
-        if (sandbox.lifecycleState === 'stopped' || sandbox.lifecycleState === 'closing') {
+        if (
+          sandbox.lifecycleState === 'stopped' ||
+          sandbox.lifecycleState === 'closing' ||
+          sandbox.lifecycleState === 'lost'
+        ) {
           return [
             {
               object: 'Sandbox',
               subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
-              endsIn: [sandbox.lifecycleState === 'stopped' ? 'Stopped' : 'Stopping'],
+              endsIn: [
+                sandbox.lifecycleState === 'stopped'
+                  ? 'Stopped'
+                  : sandbox.lifecycleState === 'lost'
+                    ? 'Lost'
+                    : 'Stopping',
+              ],
               optional: true,
             },
           ];
@@ -1157,7 +1764,33 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         effects.push({
           object: 'Sandbox',
           subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
-          endsIn: ['Stopping'],
+          endsIn: ['Stopping', 'Lost'],
+        });
+        return effects;
+      }
+      if (input.kind === 'mark-lost') {
+        if (sandbox.lifecycleState === 'stopped' || sandbox.lifecycleState === 'lost') {
+          return [
+            {
+              object: 'Sandbox',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              endsIn: [sandbox.lifecycleState === 'stopped' ? 'Stopped' : 'Lost'],
+              optional: true,
+            },
+          ];
+        }
+        const participants = readOpenParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId);
+        const effects: LifecycleEffect[] = participants
+          .filter((p) => p.state === 'claimed')
+          .map((p) => ({
+            object: 'SandboxParticipant',
+            subjectKey: participantSubjectKey(p),
+            endsIn: ['Closing'],
+          }));
+        effects.push({
+          object: 'Sandbox',
+          subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+          endsIn: ['Lost'],
         });
         return effects;
       }
@@ -1185,11 +1818,19 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       });
       const volume = readAttachedVolumeForSandbox(ctx.tx, sandbox.sandboxBindingRef);
       if (volume && volume.state === 'attached') {
-        effects.push({
-          object: 'Volume',
-          subjectKey: { storageRef: volume.storageRef },
-          endsIn: ['Ready'],
-        });
+        if (input.stopProof.kind === 'host-fenced') {
+          effects.push({
+            object: 'Volume',
+            subjectKey: { storageRef: volume.storageRef },
+            endsIn: ['Lost'],
+          });
+        } else if (volume.hostStoreId === input.receiptStoreId) {
+          effects.push({
+            object: 'Volume',
+            subjectKey: { storageRef: volume.storageRef },
+            endsIn: ['Ready'],
+          });
+        }
       }
       return effects;
     },
@@ -1345,7 +1986,13 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
 
       if (input.kind === 'begin-stop') {
-        if (sandbox.lifecycleState === 'stopped' || sandbox.lifecycleState === 'closing') return;
+        if (
+          sandbox.lifecycleState === 'stopped' ||
+          sandbox.lifecycleState === 'closing' ||
+          sandbox.lifecycleState === 'lost'
+        ) {
+          return;
+        }
         const participants = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
         for (const participant of participants) {
           if (participant.state !== 'claimed') continue;
@@ -1369,6 +2016,46 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             }),
           });
         }
+        const hostRow = ctx.readTx.get<{
+          readonly lifecycleState: string;
+          readonly physicalEpoch: string | null;
+        }>(
+          `SELECT lifecycle_state AS lifecycleState, physical_epoch AS physicalEpoch
+           FROM nanohost_runtime_targets
+           WHERE target_id = ?`,
+          sandbox.runtimeTargetId
+        );
+        const hostOfflineOrFenced =
+          hostRow?.lifecycleState === 'Unreachable' || hostRow?.lifecycleState === 'Fenced';
+        const effectiveDeadline = sandbox.stopDeadlineAt ?? input.stopDeadlineAt;
+        if (hostOfflineOrFenced) {
+          const lostEdge =
+            sandbox.lifecycleState === 'allocating' ? 'S3' : participants.length > 0 ? 'S9' : 'S8';
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: lostEdge,
+            subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+            expectedVersion: sandbox.membershipRevision,
+            originalKey: `sbx-${lostEdge.toLowerCase()}:${input.sandboxRuntimeId}:${input.stopRequestId}`,
+            evidence: {
+              kind: 'sandbox-host-loss',
+              targetId: sandbox.runtimeTargetId,
+              physicalEpoch: sandbox.originPhysicalEpoch,
+            },
+            committedAt: ctx.now,
+            decide: () => ({
+              authorized: true,
+              patch: {
+                stopRequestId: sandbox.stopRequestId ?? input.stopRequestId,
+                stopDeadlineAt: effectiveDeadline,
+                wholeRetirementPinned: 1 as const,
+                updatedAt: ctx.now,
+              },
+            }),
+          });
+          return;
+        }
         const edgeId =
           sandbox.lifecycleState === 'allocating' ? 'S2' : participants.length > 0 ? 'S7' : 'S6';
         runLifecycleTransition(ctx.tx, {
@@ -1391,8 +2078,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           decide: () => ({
             authorized: true,
             patch: {
-              stopRequestId: input.stopRequestId,
-              stopDeadlineAt: input.stopDeadlineAt,
+              stopRequestId: sandbox.stopRequestId ?? input.stopRequestId,
+              stopDeadlineAt: effectiveDeadline,
               ...(edgeId === 'S7' ? { wholeRetirementPinned: 1 as const } : {}),
               updatedAt: ctx.now,
             },
@@ -1401,77 +2088,391 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         return;
       }
 
-      // complete-stop: verify authentic physical stop proof in host_desired_objects + workspaceCleanupVerified
-      // before atomically committing J2 (any open participants) -> S12/S13 (Sandbox Stopped) -> V2 (Volume Ready).
-      if (sandbox.lifecycleState === 'stopped') return;
-      const host = onlineHostSubject(ctx.readTx, sandbox.runtimeTargetId);
-      if (
-        !host ||
-        host.physicalEpoch !== input.physicalEpoch ||
-        host.receiptStoreId !== input.receiptStoreId
-      ) {
-        refuseExecution('worker_storage_fenced', 'sandbox-complete-stop-host', 'execute');
+      if (input.kind === 'mark-lost') {
+        if (sandbox.lifecycleState === 'stopped' || sandbox.lifecycleState === 'lost') return;
+        const participants = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
+        for (const participant of participants) {
+          if (participant.state !== 'claimed') continue;
+          runLifecycleTransition(ctx.tx, {
+            object: 'SandboxParticipant',
+            ownerModule: 'Execution',
+            edgeId: 'J1',
+            subjectKey: participantSubjectKey(participant),
+            expectedVersion: participant.harnessSequence,
+            originalKey: `sp-j1-lost:${input.sandboxRuntimeId}:${participant.participantId}`,
+            evidence: {
+              kind: 'participant-close',
+              sandboxIncarnation: input.sandboxRuntimeId,
+              participantId: participant.participantId,
+              closeRef: `lost:${input.sandboxRuntimeId}`,
+            },
+            committedAt: ctx.now,
+            decide: () => ({
+              authorized: true,
+              patch: { turnOccupied: false, harnessSequence: participant.harnessSequence + 1 },
+            }),
+          });
+        }
+        const edgeId =
+          sandbox.lifecycleState === 'closing'
+            ? 'S10'
+            : sandbox.lifecycleState === 'allocating'
+              ? 'S3'
+              : participants.length > 0
+                ? 'S9'
+                : 'S8';
+        runLifecycleTransition(ctx.tx, {
+          object: 'Sandbox',
+          ownerModule: 'Execution',
+          edgeId,
+          subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+          expectedVersion: sandbox.membershipRevision,
+          originalKey: `sbx-${edgeId.toLowerCase()}:${input.sandboxRuntimeId}:${input.reason}`,
+          evidence:
+            edgeId === 'S10' && input.reason === 'stop-expired'
+              ? {
+                  kind: 'sandbox-stop-expired',
+                  sandboxRuntimeId: input.sandboxRuntimeId,
+                }
+              : {
+                  kind: 'sandbox-host-loss',
+                  targetId: sandbox.runtimeTargetId,
+                  physicalEpoch: sandbox.originPhysicalEpoch,
+                },
+          committedAt: ctx.now,
+          decide: () => ({
+            authorized: true,
+            patch: {
+              wholeRetirementPinned: 1 as const,
+              updatedAt: ctx.now,
+            },
+          }),
+        });
+        return;
       }
-      const participants = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
-      if (input.stopProof.kind === 'never-admitted' && participants.length > 0) {
-        refuseExecution(
-          'worker_storage_fenced',
-          'sandbox-complete-stop-has-participants',
-          'execute'
+
+      // complete-stop: CR-PLACE-RELEASE-1222 release-by-proof.
+      // Receives ONLY original keys (zero caller-supplied cleanup booleans). Replays cleanly from
+      // immutable original coverage when already Stopped without touching any successor occupant.
+      if (sandbox.lifecycleState === 'stopped') {
+        const originalCoverage = ctx.readTx.get<{
+          readonly recordJson: string;
+          readonly schemaVersion: unknown;
+        }>(
+          `SELECT record_json AS recordJson, schema_version AS schemaVersion
+           FROM worker_retirement_coverage
+           WHERE physical_key = ? AND member_key = 'original'`,
+          input.sandboxRuntimeId
         );
+        if (originalCoverage) {
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = readRetainedV1(
+              originalCoverage,
+              () => JSON.parse(originalCoverage.recordJson) as Record<string, unknown>
+            );
+          } catch {
+            refuseExecution('recovery_required', 'sandbox-complete-stop-coverage-corrupt', 'load');
+          }
+          if (
+            parsed.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
+            parsed.sandboxBindingRef !== sandbox.sandboxBindingRef ||
+            parsed.originPhysicalEpoch !== sandbox.originPhysicalEpoch ||
+            (input.stopProof.kind === 'exact-stop' &&
+              typeof parsed.stopRequestId === 'string' &&
+              parsed.stopRequestId !== input.stopProof.stopRequestId)
+          ) {
+            refuseExecution(
+              'worker_storage_fenced',
+              'sandbox-complete-stop-replay-conflict',
+              'execute'
+            );
+          }
+          return;
+        }
+        const priorCommit = ctx.readTx.get<{ readonly present: number }>(
+          `SELECT 1 AS present
+           FROM lifecycle_original_commits
+           WHERE object_name = 'Sandbox'
+             AND committed_state = 'Stopped'
+             AND (original_key LIKE ? OR original_key LIKE ?)
+           LIMIT 1`,
+          `sbx-s12:${input.sandboxRuntimeId}:%`,
+          `sbx-s13:${input.sandboxRuntimeId}:%`
+        );
+        if (priorCommit?.present === 1) return;
+        refuseExecution('recovery_required', 'sandbox-complete-stop-missing-coverage', 'load');
       }
       if (!ctx.coreTx) {
         refuseExecution('recovery_required', 'sandbox-complete-stop-core-view', 'load');
       }
-      // Physical stop and Workspace data return are separate facts (A-STO-44, S12/S13/V2):
-      // once a participant joined or an attempt was accepted/unknown, never release the Sandbox
-      // or attached Volume without explicit committed Workspace collection proof.
-      const totalParticipants =
-        ctx.readTx.get<{ readonly count: number }>(
-          `SELECT COUNT(*) AS count
-           FROM sandbox_participants
-           WHERE sandbox_incarnation = ?`,
-          input.sandboxRuntimeId
-        )?.count ?? 0;
-      const backendRow = ctx.readTx.get<{ readonly attemptId: string }>(
-        `SELECT attempt_id AS attemptId
-         FROM worker_backend_sessions
-         WHERE sandbox_binding_ref = ?
-         LIMIT 1`,
-        sandbox.sandboxBindingRef
-      );
-      const attemptRow = backendRow
-        ? ctx.coreTx.get<{ readonly disposition: string }>(
-            `SELECT disposition
-             FROM scheduler_execution_attempts
-             WHERE attempt_id = ?`,
-            backendRow.attemptId
-          )
-        : undefined;
-      const workerMayHaveRun =
-        totalParticipants > 0 ||
-        attemptRow?.disposition === 'accepted' ||
-        attemptRow?.disposition === 'unknown';
+
+      // 1. Reconstruct the FULL frozen member + historical package set (open AND disposed participants
+      //    plus every backend session whose attempt was accepted/unknown or completed handoff).
+      const allParticipants = readAllParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
+      const openParticipants = allParticipants.filter((p) => p.state !== 'disposed');
+      const allBackends = readBackendSessionsForSandbox(ctx.readTx, sandbox.sandboxBindingRef);
+      const backendByAttempt = new Map(allBackends.map((b) => [b.attemptId, b]));
+      const backendByLaunch = new Map(allBackends.map((b) => [b.launchId, b]));
       const attachedVolume = readAttachedVolumeForSandbox(ctx.readTx, sandbox.sandboxBindingRef);
-      if (workerMayHaveRun) {
-        const proof = input.workspaceCleanupProof;
-        if (
-          !proof ||
-          proof.kind !== 'collection-committed' ||
-          (attachedVolume &&
-            (proof.storageRef !== attachedVolume.storageRef ||
-              (attachedVolume.currentWorkSlotRef !== null &&
-                proof.workSlot !== attachedVolume.currentWorkSlotRef)))
-        ) {
+
+      interface RequiredCleanupMember {
+        readonly memberKey: string;
+        readonly workspaceId: string;
+        readonly dbGeneration: number;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly attemptId: string;
+        readonly launchId: string;
+        readonly packageSnapshotId: string;
+        readonly storageRef: string | null;
+        readonly attachmentGeneration: number | null;
+        readonly workSlot: string | null;
+      }
+      const requiredMembers = new Map<string, RequiredCleanupMember>();
+      for (const participant of allParticipants) {
+        const backend =
+          backendByAttempt.get(participant.attemptId) ??
+          backendByLaunch.get(participant.originalLaunchRef);
+        if (!backend) {
           refuseExecution(
             'recovery_required',
-            'sandbox-complete-stop-workspace-collection-unproved',
+            'sandbox-complete-stop-missing-backend-lineage',
             'execute'
           );
         }
+        if (
+          attachedVolume &&
+          ((participant.storageRef !== null &&
+            participant.storageRef !== attachedVolume.storageRef) ||
+            (participant.attachmentGeneration !== null &&
+              participant.attachmentGeneration !== attachedVolume.attachmentGeneration) ||
+            (participant.workSlotRef !== null &&
+              attachedVolume.currentWorkSlotRef !== null &&
+              participant.workSlotRef !== attachedVolume.currentWorkSlotRef))
+        ) {
+          refuseExecution(
+            'recovery_required',
+            'sandbox-complete-stop-volume-generation-mismatch',
+            'execute'
+          );
+        }
+        const memberKey = `${participant.attemptId}:${backend.packageSnapshotId}`;
+        requiredMembers.set(memberKey, {
+          memberKey,
+          workspaceId: participant.workspaceId,
+          dbGeneration: participant.dbGeneration,
+          threadId: participant.threadId,
+          turnId: participant.turnId,
+          attemptId: participant.attemptId,
+          launchId: participant.originalLaunchRef,
+          packageSnapshotId: backend.packageSnapshotId,
+          storageRef: participant.storageRef ?? attachedVolume?.storageRef ?? null,
+          attachmentGeneration:
+            participant.attachmentGeneration ?? attachedVolume?.attachmentGeneration ?? null,
+          workSlot: participant.workSlotRef ?? attachedVolume?.currentWorkSlotRef ?? null,
+        });
       }
-      verifyDesiredSandboxExactStopProofInTx(ctx.coreTx, sandbox, input);
-      for (const participant of participants) {
+      for (const backend of allBackends) {
+        const attempt = ctx.coreTx.get<{ readonly disposition: string }>(
+          `SELECT disposition FROM scheduler_execution_attempts WHERE attempt_id = ?`,
+          backend.attemptId
+        );
+        const mayHaveRun =
+          attempt?.disposition === 'accepted' ||
+          attempt?.disposition === 'unknown' ||
+          backend.state === 'launching';
+        if (!mayHaveRun) continue;
+        const memberKey = `${backend.attemptId}:${backend.packageSnapshotId}`;
+        if (!requiredMembers.has(memberKey)) {
+          const activeGen = readWorkspaceDbGeneration(ctx.coreTx, backend.workspaceId);
+          requiredMembers.set(memberKey, {
+            memberKey,
+            workspaceId: backend.workspaceId,
+            dbGeneration: activeGen,
+            threadId: backend.threadId,
+            turnId: backend.turnId,
+            attemptId: backend.attemptId,
+            launchId: backend.launchId,
+            packageSnapshotId: backend.packageSnapshotId,
+            storageRef: attachedVolume?.storageRef ?? null,
+            attachmentGeneration: attachedVolume?.attachmentGeneration ?? null,
+            workSlot: attachedVolume?.currentWorkSlotRef ?? null,
+          });
+        }
+      }
+
+      // 2. Verify EVERY required member/package against its Core-verified Files handoff record.
+      const verifiedHandoffs: SandboxReleaseHandoffRecord[] = [];
+      if (requiredMembers.size > 0) {
+        if (input.stopProof.kind === 'never-admitted') {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-complete-stop-has-participants',
+            'execute'
+          );
+        }
+        const handoffsByKey = readCoreReleaseHandoffsForSandbox(ctx.coreTx, input.sandboxRuntimeId);
+        for (const [memberKey, member] of requiredMembers) {
+          const handoff = handoffsByKey.get(memberKey);
+          if (!handoff) {
+            refuseExecution(
+              'recovery_required',
+              'sandbox-complete-stop-workspace-collection-unproved',
+              'execute'
+            );
+          }
+          const currentWorkspaceGen = readWorkspaceDbGeneration(ctx.coreTx, member.workspaceId);
+          const expectedStorageRef = attachedVolume?.storageRef ?? member.storageRef;
+          const expectedAttachmentGen =
+            attachedVolume?.attachmentGeneration ?? member.attachmentGeneration;
+          const expectedWorkSlot = attachedVolume?.currentWorkSlotRef ?? member.workSlot;
+          if (
+            handoff.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
+            handoff.sandboxBindingRef !== sandbox.sandboxBindingRef ||
+            handoff.workspaceId !== member.workspaceId ||
+            handoff.dbGeneration !== member.dbGeneration ||
+            handoff.dbGeneration !== currentWorkspaceGen ||
+            handoff.threadId !== member.threadId ||
+            handoff.turnId !== member.turnId ||
+            handoff.attemptId !== member.attemptId ||
+            handoff.launchId !== member.launchId ||
+            handoff.packageSnapshotId !== member.packageSnapshotId ||
+            !expectedStorageRef ||
+            handoff.storageRef !== expectedStorageRef ||
+            !expectedAttachmentGen ||
+            handoff.attachmentGeneration !== expectedAttachmentGen ||
+            !expectedWorkSlot ||
+            handoff.workSlot !== expectedWorkSlot ||
+            (attachedVolume !== null && handoff.scopeDigest !== attachedVolume.scopeDigest)
+          ) {
+            refuseExecution(
+              'recovery_required',
+              'sandbox-complete-stop-handoff-mismatch',
+              'execute'
+            );
+          }
+          verifiedHandoffs.push(handoff);
+        }
+      }
+
+      // 3. Verify physical stop proof (exact-stop, qualified S13 replacement, host-fenced, or never-admitted).
+      let activeStopEpoch = input.physicalEpoch;
+      let stopProofRef: string;
+      if (input.stopProof.kind === 'exact-stop') {
+        const host = onlineHostSubject(ctx.readTx, sandbox.runtimeTargetId);
+        if (
+          !host ||
+          host.physicalEpoch !== sandbox.originPhysicalEpoch ||
+          host.physicalEpoch !== input.physicalEpoch ||
+          host.receiptStoreId !== input.receiptStoreId
+        ) {
+          refuseExecution('worker_storage_fenced', 'sandbox-complete-stop-host', 'execute');
+        }
+        verifyDesiredSandboxExactStopProofInTx(
+          ctx.coreTx,
+          sandbox,
+          input.stopProof.stopRequestId,
+          input.physicalEpoch
+        );
+        stopProofRef = input.stopProof.stopRequestId;
+      } else if (input.stopProof.kind === 'epoch-replacement') {
+        if (sandbox.lifecycleState !== 'lost') {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-complete-stop-replacement-requires-lost',
+            'execute'
+          );
+        }
+        const host = onlineHostSubject(ctx.readTx, sandbox.runtimeTargetId);
+        if (
+          !host ||
+          host.physicalEpoch !== input.stopProof.successorPhysicalEpoch ||
+          host.physicalEpoch === sandbox.originPhysicalEpoch ||
+          host.receiptStoreId !== input.receiptStoreId
+        ) {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-complete-stop-replacement-host',
+            'execute'
+          );
+        }
+        const epochRow = ctx.readTx.get<{ readonly closedUpToGeneration: number }>(
+          `SELECT closed_up_to_generation AS closedUpToGeneration
+           FROM nanohost_physical_epochs
+           WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?`,
+          host.deploymentId,
+          sandbox.runtimeTargetId,
+          sandbox.originPhysicalEpoch
+        );
+        if (
+          !epochRow ||
+          epochRow.closedUpToGeneration < input.stopProof.highestCarriedGeneration ||
+          host.connectionGeneration <= epochRow.closedUpToGeneration
+        ) {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-complete-stop-replacement-watermark',
+            'execute'
+          );
+        }
+        activeStopEpoch = host.physicalEpoch;
+        stopProofRef = `epoch-replacement:${host.physicalEpoch}:${input.stopProof.highestCarriedGeneration}`;
+      } else if (input.stopProof.kind === 'host-fenced') {
+        if (sandbox.lifecycleState !== 'lost') {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-complete-stop-fence-requires-lost',
+            'execute'
+          );
+        }
+        const hostRow = ctx.readTx.get<{ readonly lifecycleState: string }>(
+          `SELECT lifecycle_state AS lifecycleState
+           FROM nanohost_runtime_targets
+           WHERE target_id = ?`,
+          sandbox.runtimeTargetId
+        );
+        if (hostRow?.lifecycleState !== 'Fenced') {
+          refuseExecution('worker_storage_fenced', 'sandbox-complete-stop-not-fenced', 'execute');
+        }
+        stopProofRef = `host-fenced:${sandbox.runtimeTargetId}`;
+      } else {
+        // never-admitted: zero participants/runs AND desired object absent or Mark-0 never contacted.
+        if (allParticipants.length > 0 || requiredMembers.size > 0) {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-complete-stop-has-participants',
+            'execute'
+          );
+        }
+        const host = onlineHostSubject(ctx.readTx, sandbox.runtimeTargetId);
+        if (
+          !host ||
+          host.physicalEpoch !== sandbox.originPhysicalEpoch ||
+          host.physicalEpoch !== input.physicalEpoch ||
+          host.receiptStoreId !== input.receiptStoreId
+        ) {
+          refuseExecution('worker_storage_fenced', 'sandbox-complete-stop-host', 'execute');
+        }
+        const desired = inspectDesiredSandboxInTx(
+          ctx.coreTx,
+          sandbox.runtimeTargetId,
+          sandbox.sandboxRuntimeId,
+          sandbox.originPhysicalEpoch,
+          input.physicalEpoch
+        );
+        if (!desired.neverContacted) {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-complete-stop-admitted-requires-proof',
+            'execute'
+          );
+        }
+        stopProofRef = `never-admitted:${sandbox.sandboxRuntimeId}`;
+      }
+
+      // 4. Commit remaining J1/J2 + immutable original retirement coverage + S12/S13 + V2/V3 atomically.
+      for (const participant of openParticipants) {
         let seq = participant.harnessSequence;
         if (participant.state === 'claimed') {
           runLifecycleTransition(ctx.tx, {
@@ -1485,7 +2486,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               kind: 'participant-close',
               sandboxIncarnation: input.sandboxRuntimeId,
               participantId: participant.participantId,
-              closeRef: `stop:${input.sandboxRuntimeId}`,
+              closeRef: stopProofRef,
             },
             committedAt: ctx.now,
             decide: () => ({
@@ -1506,12 +2507,28 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             kind: 'participant-dispose',
             sandboxIncarnation: input.sandboxRuntimeId,
             participantId: participant.participantId,
-            workspaceCleanupVerified: input.workspaceCleanupVerified,
-            proof: {
-              kind: 'member-stopped',
-              physicalEpoch: input.physicalEpoch,
-              receiptStoreId: input.receiptStoreId,
-            },
+            workspaceCleanupVerified: true,
+            proof:
+              sandbox.lifecycleState === 'lost'
+                ? input.stopProof.kind === 'host-fenced'
+                  ? { kind: 'whole-cover', hostFenced: true }
+                  : input.stopProof.kind === 'epoch-replacement'
+                    ? {
+                        kind: 'whole-cover',
+                        physicalEpoch: input.stopProof.successorPhysicalEpoch,
+                        receiptStoreId: input.receiptStoreId,
+                        highestCarriedGeneration: input.stopProof.highestCarriedGeneration,
+                      }
+                    : {
+                        kind: 'whole-cover',
+                        physicalEpoch: input.physicalEpoch,
+                        receiptStoreId: input.receiptStoreId,
+                      }
+                : {
+                    kind: 'member-stopped',
+                    physicalEpoch: input.physicalEpoch,
+                    receiptStoreId: input.receiptStoreId,
+                  },
           },
           committedAt: ctx.now,
           decide: () => ({
@@ -1520,6 +2537,61 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           }),
         });
       }
+
+      const retirementRef = `sbx-release:${sandbox.sandboxRuntimeId}`;
+      const memberSummary = verifiedHandoffs.map((h) => ({
+        attemptId: h.attemptId,
+        packageSnapshotId: h.packageSnapshotId,
+        workspaceId: h.workspaceId,
+        dbGeneration: h.dbGeneration,
+        threadId: h.threadId,
+        turnId: h.turnId,
+        launchId: h.launchId,
+        collectionId: h.collectionId,
+        collectionDigest: h.collectionDigest,
+        storageRef: h.storageRef,
+        attachmentGeneration: h.attachmentGeneration,
+        workSlot: h.workSlot,
+      }));
+      const coveragePayload = {
+        schemaVersion: 1,
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        sandboxBindingRef: sandbox.sandboxBindingRef,
+        originPhysicalEpoch: sandbox.originPhysicalEpoch,
+        observingPhysicalEpoch: activeStopEpoch,
+        receiptStoreId: input.receiptStoreId,
+        stopProofKind: input.stopProof.kind,
+        stopRequestId:
+          input.stopProof.kind === 'exact-stop'
+            ? input.stopProof.stopRequestId
+            : sandbox.stopRequestId,
+        storageRef: attachedVolume?.storageRef ?? null,
+        attachmentGeneration: attachedVolume?.attachmentGeneration ?? null,
+        workSlot: attachedVolume?.currentWorkSlotRef ?? null,
+        memberCount: memberSummary.length,
+        coverageDigest: `sha256:${sha256CanonicalJson(memberSummary)}`,
+        committedAt: ctx.now,
+      };
+      ctx.tx.run(
+        `INSERT OR ABORT INTO worker_retirement_coverage (
+           retirement_ref, member_key, physical_key, record_json, schema_version
+         ) VALUES (?, 'original', ?, ?, 1)`,
+        retirementRef,
+        sandbox.sandboxRuntimeId,
+        canonicalJsonText(coveragePayload)
+      );
+      for (const member of memberSummary) {
+        ctx.tx.run(
+          `INSERT OR ABORT INTO worker_retirement_coverage (
+             retirement_ref, member_key, physical_key, record_json, schema_version
+           ) VALUES (?, ?, ?, ?, 1)`,
+          retirementRef,
+          `member:${member.attemptId}:${member.packageSnapshotId}`,
+          sandbox.sandboxRuntimeId,
+          canonicalJsonText(member)
+        );
+      }
+
       const currentSandbox = readSandboxRow(ctx.readTx, input.sandboxRuntimeId)!;
       if (currentSandbox.lifecycleState === 'lost') {
         runLifecycleTransition(ctx.tx, {
@@ -1528,16 +2600,26 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           edgeId: 'S13',
           subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
           expectedVersion: currentSandbox.membershipRevision,
-          originalKey: `sbx-s13:${input.sandboxRuntimeId}:${input.physicalEpoch}`,
+          originalKey: `sbx-s13:${input.sandboxRuntimeId}:${activeStopEpoch}`,
           evidence: {
             kind: 'sandbox-lost-stopped',
             sandboxRuntimeId: input.sandboxRuntimeId,
-            workspaceCleanupVerified: input.workspaceCleanupVerified,
-            proof: {
-              kind: 'same-epoch-exact',
-              physicalEpoch: input.physicalEpoch,
-              receiptStoreId: input.receiptStoreId,
-            },
+            workspaceCleanupVerified: true,
+            proof:
+              input.stopProof.kind === 'host-fenced'
+                ? { kind: 'host-fenced' }
+                : input.stopProof.kind === 'epoch-replacement'
+                  ? {
+                      kind: 'qualified-replacement',
+                      successorPhysicalEpoch: input.stopProof.successorPhysicalEpoch,
+                      receiptStoreId: input.receiptStoreId,
+                      highestCarriedGeneration: input.stopProof.highestCarriedGeneration,
+                    }
+                  : {
+                      kind: 'same-epoch-exact',
+                      physicalEpoch: input.physicalEpoch,
+                      receiptStoreId: input.receiptStoreId,
+                    },
           },
           committedAt: ctx.now,
           decide: () => ({
@@ -1552,13 +2634,13 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           edgeId: 'S12',
           subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
           expectedVersion: currentSandbox.membershipRevision,
-          originalKey: `sbx-s12:${input.sandboxRuntimeId}:${input.physicalEpoch}`,
+          originalKey: `sbx-s12:${input.sandboxRuntimeId}:${activeStopEpoch}`,
           evidence: {
             kind: 'sandbox-stopped',
             sandboxRuntimeId: input.sandboxRuntimeId,
             physicalEpoch: input.physicalEpoch,
             receiptStoreId: input.receiptStoreId,
-            workspaceCleanupVerified: input.workspaceCleanupVerified,
+            workspaceCleanupVerified: true,
           },
           committedAt: ctx.now,
           decide: () => ({
@@ -1569,32 +2651,60 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
       const volume = readAttachedVolumeForSandbox(ctx.readTx, currentSandbox.sandboxBindingRef);
       if (volume && volume.state === 'attached') {
-        runLifecycleTransition(ctx.tx, {
-          object: 'Volume',
-          ownerModule: 'Execution',
-          edgeId: 'V2',
-          subjectKey: { storageRef: volume.storageRef },
-          expectedVersion: volume.revision,
-          originalKey: `vol-v2:${volume.storageRef}:${volume.revision}:${volume.attachmentGeneration}`,
-          evidence: {
-            kind: 'volume-detach',
-            storageRef: volume.storageRef,
-            physicalEpoch: input.physicalEpoch,
-            receiptStoreId: input.receiptStoreId,
-            attachmentGeneration: volume.attachmentGeneration,
-            sandboxBindingRef: currentSandbox.sandboxBindingRef,
-          },
-          committedAt: ctx.now,
-          decide: () => ({
-            authorized: true,
-            patch: {
-              writerHold: 0,
-              currentWorkSlotRef: null,
-              currentSandboxBindingRef: null,
-              updatedAt: ctx.now,
+        if (input.stopProof.kind === 'host-fenced') {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Volume',
+            ownerModule: 'Execution',
+            edgeId: 'V3',
+            subjectKey: { storageRef: volume.storageRef },
+            expectedVersion: volume.revision,
+            originalKey: `vol-v3-fence:${volume.storageRef}:${volume.revision}:${volume.attachmentGeneration}`,
+            evidence: {
+              kind: 'volume-attached-loss',
+              cause: 'host-fenced',
+              storageRef: volume.storageRef,
+              attachmentGeneration: volume.attachmentGeneration,
+              sandboxBindingRef: currentSandbox.sandboxBindingRef,
             },
-          }),
-        });
+            committedAt: ctx.now,
+            decide: () => ({
+              authorized: true,
+              patch: {
+                writerHold: 0,
+                currentSandboxBindingRef: null,
+                deleteLossReason: 'host_fenced',
+                updatedAt: ctx.now,
+              },
+            }),
+          });
+        } else if (volume.hostStoreId === input.receiptStoreId) {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Volume',
+            ownerModule: 'Execution',
+            edgeId: 'V2',
+            subjectKey: { storageRef: volume.storageRef },
+            expectedVersion: volume.revision,
+            originalKey: `vol-v2:${volume.storageRef}:${volume.revision}:${volume.attachmentGeneration}`,
+            evidence: {
+              kind: 'volume-detach',
+              storageRef: volume.storageRef,
+              physicalEpoch: activeStopEpoch,
+              receiptStoreId: input.receiptStoreId,
+              attachmentGeneration: volume.attachmentGeneration,
+              sandboxBindingRef: currentSandbox.sandboxBindingRef,
+            },
+            committedAt: ctx.now,
+            decide: () => ({
+              authorized: true,
+              patch: {
+                writerHold: 0,
+                currentWorkSlotRef: null,
+                currentSandboxBindingRef: null,
+                updatedAt: ctx.now,
+              },
+            }),
+          });
+        }
       }
     },
   },
@@ -1616,9 +2726,26 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     handler: (ctx): readonly OpenExecutionSandboxSummary[] => {
       // Without this view no NanoHost store was ever created, so no Sandbox exists.
       if (!ctx.ownerTx) return [];
-      const rows = ctx.ownerTx.all<
-        Omit<OpenExecutionSandboxSummary, 'attemptPhase' | 'attemptDisposition'>
-      >(
+      const ownerTx = ctx.ownerTx;
+      const rows = ownerTx.all<{
+        readonly sandboxRuntimeId: string;
+        readonly runtimeTargetId: string;
+        readonly originPhysicalEpoch: string;
+        readonly sandboxBindingRef: string;
+        readonly sandboxIntegrationBindingRef: string;
+        readonly imageDigest: string;
+        readonly lifecycleState: string;
+        readonly stopRequestId: string | null;
+        readonly stopDeadlineAt: string | null;
+        readonly storageRef: string | null;
+        readonly storageState: string | null;
+        readonly storageRevision: number | null;
+        readonly attachmentGeneration: number | null;
+        readonly workSlotRef: string | null;
+        readonly scopeDigest: string | null;
+        readonly participantCount: number;
+        readonly activeParticipantCount: number;
+      }>(
         `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
                 s.runtime_target_id AS runtimeTargetId,
                 s.origin_physical_epoch AS originPhysicalEpoch,
@@ -1627,6 +2754,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 s.image_digest AS imageDigest,
                 s.lifecycle_state AS lifecycleState,
                 s.stop_request_id AS stopRequestId,
+                s.stop_deadline_at AS stopDeadlineAt,
                 v.storage_ref AS storageRef,
                 v.state AS storageState,
                 v.revision AS storageRevision,
@@ -1637,15 +2765,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                    WHERE p.sandbox_incarnation = s.sandbox_runtime_id LIMIT 1)
                 ) AS workSlotRef,
                 v.scope_digest AS scopeDigest,
-                b.attempt_id AS attemptId,
-                b.backend_session_id AS backendSessionId,
-                b.package_snapshot_id AS packageSnapshotId,
-                b.state AS backendState,
-                b.workspace_handoff_state AS workspaceHandoffState,
-                b.turn_id AS turnId,
-                b.workspace_id AS workspaceId,
-                b.thread_id AS threadId,
-                b.launch_id AS launchId,
                 (SELECT COUNT(*) FROM sandbox_participants p
                  WHERE p.sandbox_incarnation = s.sandbox_runtime_id) AS participantCount,
                 (SELECT COUNT(*) FROM sandbox_participants p
@@ -1653,28 +2772,203 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                    AND p.state <> 'disposed') AS activeParticipantCount
          FROM sandbox_runtime_records s
          LEFT JOIN worker_storage_bindings v ON v.current_sandbox_binding_ref = s.sandbox_binding_ref
-         LEFT JOIN worker_backend_sessions b ON b.sandbox_binding_ref = s.sandbox_binding_ref
          WHERE s.lifecycle_state <> 'stopped'
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
       );
       return rows.map((row) => {
-        const attempt = row.attemptId
-          ? ctx.tx.get<{
-              readonly phase: 'open' | 'closing' | 'closed';
-              readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
-            }>(
-              `SELECT phase, disposition
-               FROM scheduler_execution_attempts
-               WHERE attempt_id = ?`,
-              row.attemptId
-            )
-          : undefined;
+        const allParticipants = readAllParticipantsForSandbox(ownerTx, row.sandboxRuntimeId);
+        const allBackends = readBackendSessionsForSandbox(ownerTx, row.sandboxBindingRef);
+        const latestBackend = allBackends.at(-1) ?? null;
+        const participantByAttempt = new Map(allParticipants.map((p) => [p.attemptId, p]));
+        const backendByAttempt = new Map(allBackends.map((b) => [b.attemptId, b]));
+        const memberMap = new Map<string, OpenExecutionSandboxMember>();
+
+        const readAttempt = (attemptId: string) =>
+          ctx.tx.get<{
+            readonly phase: 'open' | 'closing' | 'closed';
+            readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
+          }>(
+            `SELECT phase, disposition
+             FROM scheduler_execution_attempts
+             WHERE attempt_id = ?`,
+            attemptId
+          );
+
+        for (const p of allParticipants) {
+          const b = backendByAttempt.get(p.attemptId);
+          const attempt = readAttempt(p.attemptId);
+          const pkgId = b?.packageSnapshotId ?? '';
+          const key = `${p.attemptId}:${pkgId}`;
+          memberMap.set(key, {
+            workspaceId: p.workspaceId,
+            dbGeneration: p.dbGeneration,
+            threadId: p.threadId,
+            turnId: p.turnId,
+            attemptId: p.attemptId,
+            launchId: p.originalLaunchRef,
+            packageSnapshotId: pkgId,
+            storageRef: p.storageRef ?? row.storageRef,
+            attachmentGeneration: p.attachmentGeneration ?? row.attachmentGeneration,
+            workSlotRef: p.workSlotRef ?? row.workSlotRef,
+            participantState: p.state,
+            backendState: b?.state ?? null,
+            workspaceHandoffState: b?.workspaceHandoffState ?? null,
+            attemptPhase: attempt?.phase ?? null,
+            attemptDisposition: attempt?.disposition ?? null,
+            requiresCollection: true,
+          });
+        }
+        for (const b of allBackends) {
+          const key = `${b.attemptId}:${b.packageSnapshotId}`;
+          if (memberMap.has(key)) continue;
+          const p = participantByAttempt.get(b.attemptId);
+          const attempt = readAttempt(b.attemptId);
+          const reg = ctx.tx.get<{ readonly generation: number }>(
+            `SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id = ?`,
+            b.workspaceId
+          );
+          const requiresCollection =
+            p !== undefined ||
+            attempt?.disposition === 'accepted' ||
+            attempt?.disposition === 'unknown' ||
+            b.state === 'launching';
+          memberMap.set(key, {
+            workspaceId: b.workspaceId,
+            dbGeneration: p?.dbGeneration ?? reg?.generation ?? 1,
+            threadId: b.threadId,
+            turnId: b.turnId,
+            attemptId: b.attemptId,
+            launchId: b.launchId,
+            packageSnapshotId: b.packageSnapshotId,
+            storageRef: p?.storageRef ?? row.storageRef,
+            attachmentGeneration: p?.attachmentGeneration ?? row.attachmentGeneration,
+            workSlotRef: p?.workSlotRef ?? row.workSlotRef,
+            participantState: p?.state ?? null,
+            backendState: b.state,
+            workspaceHandoffState: b.workspaceHandoffState,
+            attemptPhase: attempt?.phase ?? null,
+            attemptDisposition: attempt?.disposition ?? null,
+            requiresCollection,
+          });
+        }
+
+        const latestAttempt = latestBackend ? readAttempt(latestBackend.attemptId) : undefined;
+        const desired = inspectDesiredSandboxInTx(
+          ctx.tx,
+          row.runtimeTargetId,
+          row.sandboxRuntimeId,
+          row.originPhysicalEpoch,
+          row.originPhysicalEpoch
+        );
+        const acceptedFinalStatusPresent =
+          latestBackend !== null &&
+          ownerTx.get(
+            `SELECT 1 FROM worker_control_records
+             WHERE launch_id = ? AND package_snapshot_id = ? AND operation = 'final_status'
+             LIMIT 1`,
+            latestBackend.launchId,
+            latestBackend.packageSnapshotId
+          ) !== undefined;
+        let handoffCoveredKeys: string[] = [];
+        try {
+          handoffCoveredKeys = [
+            ...readCoreReleaseHandoffsForSandbox(ctx.tx, row.sandboxRuntimeId).keys(),
+          ];
+        } catch {
+          handoffCoveredKeys = [];
+        }
         return {
           ...row,
-          attemptPhase: attempt?.phase ?? null,
-          attemptDisposition: attempt?.disposition ?? null,
+          attemptId: latestBackend?.attemptId ?? null,
+          backendSessionId: latestBackend ? row.sandboxRuntimeId : null,
+          packageSnapshotId: latestBackend?.packageSnapshotId ?? null,
+          backendState: latestBackend?.state ?? null,
+          workspaceHandoffState: latestBackend?.workspaceHandoffState ?? null,
+          turnId: latestBackend?.turnId ?? allParticipants[0]?.turnId ?? null,
+          workspaceId: latestBackend?.workspaceId ?? allParticipants[0]?.workspaceId ?? null,
+          threadId: latestBackend?.threadId ?? allParticipants[0]?.threadId ?? null,
+          launchId: latestBackend?.launchId ?? allParticipants[0]?.originalLaunchRef ?? null,
+          attemptPhase: latestAttempt?.phase ?? null,
+          attemptDisposition: latestAttempt?.disposition ?? null,
+          desiredWant: desired.want,
+          desiredExactStopProved: desired.exactStopProved,
+          desiredNeverContacted: desired.neverContacted,
+          acceptedFinalStatusPresent,
+          members: [...memberMap.values()],
+          handoffCoveredKeys,
         };
       });
+    },
+  },
+
+  listUnsettledStoppedSandboxes: {
+    kind: 'read',
+    op: 'execution.sandbox.list-unsettled-stopped',
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
+    validateInput: (payload: unknown): { readonly caller: StorageCaller } =>
+      parseInput(
+        z.strictObject({ caller: z.unknown().transform(parseStorageCaller) }),
+        payload,
+        'execution.sandbox.list-unsettled-stopped'
+      ),
+    bindSubject: () => 'core',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as readonly UnsettledStoppedSandboxItem[],
+    handler: (ctx): readonly UnsettledStoppedSandboxItem[] => {
+      if (!ctx.ownerTx) return [];
+      const ownerTx = ctx.ownerTx;
+      const rows = ownerTx.all<{
+        readonly sandboxRuntimeId: string;
+        readonly sandboxBindingRef: string;
+        readonly attemptId: string;
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly backendState: string;
+        readonly hasCoverage: number;
+      }>(
+        `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
+                s.sandbox_binding_ref AS sandboxBindingRef,
+                b.attempt_id AS attemptId,
+                b.workspace_id AS workspaceId,
+                b.thread_id AS threadId,
+                b.turn_id AS turnId,
+                b.state AS backendState,
+                EXISTS (
+                  SELECT 1 FROM worker_retirement_coverage c
+                  WHERE c.physical_key = s.sandbox_runtime_id AND c.member_key = 'original'
+                ) AS hasCoverage
+         FROM sandbox_runtime_records s
+         JOIN worker_backend_sessions b ON b.sandbox_binding_ref = s.sandbox_binding_ref
+         WHERE s.lifecycle_state = 'stopped'
+         ORDER BY s.updated_at ASC, b.attempt_id ASC`
+      );
+      const items: UnsettledStoppedSandboxItem[] = [];
+      for (const row of rows) {
+        const attempt = ctx.tx.get<{ readonly phase: 'open' | 'closing' | 'closed' }>(
+          `SELECT phase FROM scheduler_execution_attempts WHERE attempt_id = ?`,
+          row.attemptId
+        );
+        const attemptPhase = attempt?.phase ?? null;
+        if (
+          row.backendState !== 'cleaned' ||
+          (attemptPhase !== null && attemptPhase !== 'closed')
+        ) {
+          items.push({
+            sandboxRuntimeId: row.sandboxRuntimeId,
+            sandboxBindingRef: row.sandboxBindingRef,
+            attemptId: row.attemptId,
+            workspaceId: row.workspaceId,
+            threadId: row.threadId,
+            turnId: row.turnId,
+            backendState: row.backendState,
+            attemptPhase,
+            hasCoverage: row.hasCoverage === 1,
+          });
+        }
+      }
+      return items;
     },
   },
 
@@ -1872,6 +3166,35 @@ export async function findWorkerAdmissionForInferenceOffMain(
   );
 }
 
+/** Reads Workspace snapshot cursor and optional committed collection receipt via `readsOwnerOf`. */
+export async function readSandboxCaptureStateOffMain(
+  dataRoot: string,
+  input: Omit<ReadSandboxCaptureStateInput, 'caller'>,
+  signal?: AbortSignal
+): Promise<SandboxCaptureStateResult> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.readCaptureState,
+    { ...input, caller: CORE_CALLER },
+    { signal }
+  );
+}
+
+/** Verifies one member's committed Files collection receipt in Workspace DB and pins the Core release handoff. */
+export async function recordSandboxReleaseHandoffOffMain(
+  dataRoot: string,
+  input: Omit<RecordSandboxReleaseHandoffInput, 'caller'>,
+  signal?: AbortSignal
+): Promise<SandboxReleaseHandoffRecord> {
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    ops.recordReleaseHandoff,
+    { ...input, caller: CORE_CALLER },
+    { signal }
+  );
+  return value;
+}
+
 /** Drives coupled Sandbox, SandboxParticipant, and Volume lifecycle transitions in `nanohost.sqlite`. */
 export async function mutateExecutionSandboxLifecycleOffMain(
   dataRoot: string,
@@ -1879,6 +3202,7 @@ export async function mutateExecutionSandboxLifecycleOffMain(
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'sandbox-ready' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'join-participant' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'begin-stop' }>, 'caller'>
+    | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'mark-lost' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'complete-stop' }>, 'caller'>,
   signal?: AbortSignal
 ): Promise<{ readonly sandboxRuntimeId: string; readonly lifecycleState: string }> {
@@ -1900,6 +3224,21 @@ export async function listOpenExecutionSandboxesOffMain(
     getCoreStorageClient(dataRoot).read(
       coreTarget(dataRoot),
       ops.listOpenSandboxes,
+      { caller: CORE_CALLER },
+      { signal }
+    )
+  );
+}
+
+/** Lists post-Stopped Sandbox tail items whose backend session or scheduler attempt still needs settlement. */
+export async function listUnsettledStoppedSandboxesOffMain(
+  dataRoot: string,
+  signal?: AbortSignal
+): Promise<readonly UnsettledStoppedSandboxItem[]> {
+  return withNanoHostStore(() =>
+    getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
+      ops.listUnsettledStoppedSandboxes,
       { caller: CORE_CALLER },
       { signal }
     )

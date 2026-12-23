@@ -4800,7 +4800,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         sandboxRuntimeId,
         physicalEpoch,
         receiptStoreId,
-        workspaceCleanupVerified: true,
         stopProof: { kind: 'never-admitted' },
       })
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
@@ -4820,7 +4819,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         sandboxRuntimeId,
         physicalEpoch,
         receiptStoreId,
-        workspaceCleanupVerified: true,
         stopProof: { kind: 'exact-stop', stopRequestId },
       })
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
@@ -4862,7 +4860,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       sandboxRuntimeId,
       physicalEpoch,
       receiptStoreId,
-      workspaceCleanupVerified: true,
       stopProof: { kind: 'exact-stop', stopRequestId },
     });
     expect(stopped.lifecycleState).toBe('stopped');

@@ -586,6 +586,7 @@ function setupRealShimEnvironment(options?: {
       readonly spec: {
         readonly incarnationId: string;
         readonly sandboxId: string;
+        readonly attemptId: string;
         readonly createRequestId: string;
         readonly sandboxBindingRef: string;
         readonly sandboxIntegrationBindingRef: string;
@@ -599,21 +600,56 @@ function setupRealShimEnvironment(options?: {
       };
     }) => {
       const { spec } = req;
+      const meta = {
+        originalExecutionRef: null,
+        attemptId: spec.attemptId,
+        createRequestId: spec.createRequestId,
+        stopMode: null,
+        idleDeleteReceiptRequired: false,
+        bridgeCloseObligationRegistered: false,
+        deleteObligationRegistered: false,
+        retainedExactStopProof: null,
+        runSentRevision: 1,
+        absentSentRevision: null,
+        forgetSentRevision: null,
+        refusedEvidence: [],
+      };
+      fixture.core
+        .prepare(
+          `INSERT INTO host_desired_revisions (
+             target_id, revision, last_sync_epoch, last_sync_generation, last_sync_seq,
+             last_sync_digest, last_sent_revision, updated_at, schema_version
+           ) VALUES (?, 1, ?, 1, 1, ?, 1, ?, 1)
+           ON CONFLICT(target_id) DO UPDATE SET
+             revision = MAX(revision, 1),
+             last_sent_revision = MAX(COALESCE(last_sent_revision, 0), 1),
+             updated_at = excluded.updated_at`
+        )
+        .run(targetId, physicalEpoch, '0'.repeat(64), now);
       fixture.core
         .prepare(
           `INSERT OR REPLACE INTO host_desired_objects (
              target_id, object_id, kind, want, spec_json, spec_digest,
-             desired_revision, ever_contacted, origin_epoch_id, last_status_json,
+             desired_revision, ever_contacted, origin_epoch_id, settlement_meta_json,
+             last_observed_epoch, last_observed_seq, last_status_json,
              created_at, updated_at, schema_version
-           ) VALUES (?, ?, 'sandbox', 'run', ?, ?, 1, 1, ?, ?, ?, ?, 1)`
+           ) VALUES (?, ?, 'sandbox', 'run', ?, ?, 1, 2, ?, ?, ?, 1, ?, ?, ?, 1)`
         )
         .run(
           targetId,
           spec.incarnationId,
           JSON.stringify(spec),
-          `sha256:${'a'.repeat(64)}`,
+          sha256CanonicalJson(spec),
           physicalEpoch,
-          JSON.stringify({ id: spec.incarnationId, kind: 'sandbox', phase: 'running' }),
+          JSON.stringify(meta),
+          physicalEpoch,
+          JSON.stringify({
+            id: spec.incarnationId,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: {},
+          }),
           now,
           now
         );
@@ -648,17 +684,46 @@ function setupRealShimEnvironment(options?: {
         observingPhysicalEpoch: physicalEpoch,
         writerObservation: {},
       };
+      const currentRow = fixture.core
+        .prepare(
+          `SELECT desired_revision AS desiredRevision, settlement_meta_json AS settlementMetaJson
+           FROM host_desired_objects
+           WHERE target_id = ? AND object_id = ?`
+        )
+        .get(targetId, req.incarnationId) as
+        | { readonly desiredRevision: number; readonly settlementMetaJson: string | null }
+        | undefined;
+      const rev = Math.max(2, currentRow?.desiredRevision ?? 2);
+      const parsedMeta = currentRow?.settlementMetaJson
+        ? (JSON.parse(currentRow.settlementMetaJson) as Record<string, unknown>)
+        : {};
+      const stopNow = new Date().toISOString();
+      fixture.core
+        .prepare(
+          `UPDATE host_desired_revisions
+           SET revision = MAX(revision, ?),
+               last_sent_revision = MAX(COALESCE(last_sent_revision, 0), ?),
+               last_sync_seq = COALESCE(last_sync_seq, 1) + 1,
+               updated_at = ?
+           WHERE target_id = ?`
+        )
+        .run(rev, rev, stopNow, targetId);
       fixture.core
         .prepare(
           `UPDATE host_desired_objects
            SET want = 'absent',
+               desired_revision = ?,
+               settlement_meta_json = ?,
+               last_observed_seq = COALESCE(last_observed_seq, 1) + 1,
                last_status_json = ?,
                updated_at = ?
            WHERE target_id = ? AND object_id = ?`
         )
         .run(
+          rev,
+          JSON.stringify({ ...parsedMeta, absentSentRevision: rev, retainedExactStopProof: proof }),
           JSON.stringify({ id: req.incarnationId, kind: 'sandbox', phase: 'absent', proof }),
-          new Date().toISOString(),
+          stopNow,
           targetId,
           req.incarnationId
         );

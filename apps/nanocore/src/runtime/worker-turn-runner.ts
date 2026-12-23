@@ -38,19 +38,32 @@ import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorize
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
+  cancelMonotonicTimer,
+  deadlineFromTimeoutMs,
+  remainingTimeMs,
+  scheduleMonotonicTimer,
+} from '../storage/core-write-time.js';
+import {
   claimWorkerTurnOffMain,
+  deriveExecutionCaptureCollectionId,
   isBusyRefusalAttemptRow,
   listOpenExecutionSandboxesOffMain,
   listOpenWorkerAttemptsOffMain,
   listUnfinishedWorkerTurnsOffMain,
+  listUnsettledStoppedSandboxesOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   type OpenExecutionSandboxSummary,
   readEffectiveLaunchOffMain,
+  readSandboxCaptureStateOffMain,
+  recordSandboxReleaseHandoffOffMain,
   updateWorkerAttemptOffMain,
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
 import { fileWorkerReadVerifiedBytes } from '../storage/file-worker-client.js';
-import { readWorkerImageEnvironmentOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
+import {
+  readWorkerImageEnvironmentOffMain,
+  withdrawClosedSandboxDesiredObjectsOffMain,
+} from '../storage/nanohost-desired-objects-storage-ops.js';
 import {
   findSchedulerAdmissionForOccurrenceOffMain,
   findSchedulerAdmissionForStartOffMain,
@@ -138,6 +151,7 @@ function createDeferred<T>(): {
 
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
+const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
 const WORKSPACE_CANDIDATE_MAX_BYTES = 256 * 1024 * 1024;
@@ -194,9 +208,23 @@ async function readVerifiedStagedCandidate(
 
 function sandboxRequiresWorkspaceCollection(sandbox: OpenExecutionSandboxSummary): boolean {
   return (
+    sandbox.members.some((member) => member.requiresCollection) ||
     sandbox.participantCount > 0 ||
     sandbox.attemptDisposition === 'accepted' ||
     sandbox.attemptDisposition === 'unknown'
+  );
+}
+
+function isQuiescentCollectionHoldSandbox(
+  sandbox: OpenExecutionSandboxSummary,
+  unfinishedTurnIds?: ReadonlySet<string>
+): boolean {
+  return (
+    sandbox.lifecycleState === 'open' &&
+    sandbox.attemptPhase === 'closing' &&
+    sandbox.attemptDisposition === 'accepted' &&
+    sandbox.acceptedFinalStatusPresent &&
+    (sandbox.turnId === null || !unfinishedTurnIds?.has(sandbox.turnId))
   );
 }
 
@@ -817,10 +845,127 @@ export function createWorkerTurnRunner(deps: {
   const queue: QueuedWorkerJob[] = [];
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
-  const cleaningSandboxes = new Set<string>();
+  const reconcilingSandboxes = new Map<string, Promise<void>>();
+  let reconcileAllInFlight: Promise<void> | null = null;
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+  let reconcileRetryDelayMs = RECONCILE_RETRY_MS;
   let pumping = false;
   let pumpPromise: Promise<void> | null = null;
   let wakeWaiter: (() => void) | null = null;
+
+  function isSandboxOwnedByActiveRun(sandboxRuntimeId: string): boolean {
+    for (const run of activeRuns.values()) {
+      if (run.sandboxRuntimeId === sandboxRuntimeId) return true;
+    }
+    return false;
+  }
+
+  function scheduleReconcileRetry(delayMs?: number): void {
+    if (shutdown.aborted || reconcileTimer !== undefined) return;
+    const waitMs = delayMs ?? reconcileRetryDelayMs;
+    reconcileRetryDelayMs = Math.min(500, Math.round(waitMs * 2));
+    reconcileTimer = scheduleMonotonicTimer(() => {
+      reconcileTimer = undefined;
+      if (shutdown.aborted) return;
+      void triggerReconcileUnreleasedSandboxes();
+    }, waitMs);
+  }
+
+  function clearReconcileRetry(): void {
+    cancelMonotonicTimer(reconcileTimer);
+    reconcileTimer = undefined;
+    reconcileRetryDelayMs = RECONCILE_RETRY_MS;
+  }
+
+  async function advanceBackendSessionToCleaned(
+    attemptId: string,
+    initialState: string | null
+  ): Promise<void> {
+    let state = initialState;
+    if (state === 'materializing' || state === 'materialized' || state === 'launching') {
+      await mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'transition',
+        attemptId,
+        fromState: state,
+        toState: 'cleanup-pending',
+      });
+      state = 'cleanup-pending';
+    } else if (state === 'cleanup-failed') {
+      await mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'transition',
+        attemptId,
+        fromState: 'cleanup-failed',
+        toState: 'cleanup-pending',
+      });
+      state = 'cleanup-pending';
+    }
+    if (state === 'cleanup-pending') {
+      await mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'transition',
+        attemptId,
+        fromState: 'cleanup-pending',
+        toState: 'physical-cleaned',
+      });
+      state = 'physical-cleaned';
+    }
+    if (state === 'physical-cleaned') {
+      await mutateWorkerBackendSessionOffMain(dataRoot, {
+        kind: 'transition',
+        attemptId,
+        fromState: 'physical-cleaned',
+        toState: 'cleaned',
+      });
+    }
+  }
+
+  async function settlePostStoppedTailItems(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
+    let items: Awaited<ReturnType<typeof listUnsettledStoppedSandboxesOffMain>>;
+    try {
+      items = await listUnsettledStoppedSandboxesOffMain(dataRoot, signal);
+    } catch (error) {
+      if (!signal.aborted) {
+        logRedactedErrorCause('worker_stopped_tail_scan_failed', error);
+      }
+      return true;
+    }
+    let hasPending = false;
+    let settledAny = false;
+    for (const item of items) {
+      if (signal.aborted) return hasPending;
+      if (isSandboxOwnedByActiveRun(item.sandboxRuntimeId)) {
+        hasPending = true;
+        continue;
+      }
+      try {
+        if (item.backendState !== 'cleaned') {
+          await advanceBackendSessionToCleaned(item.attemptId, item.backendState);
+        }
+        if (item.attemptPhase !== null && item.attemptPhase !== 'closed') {
+          await updateWorkerAttemptOffMain(
+            dataRoot,
+            {
+              kind: 'close',
+              attemptId: item.attemptId,
+              terminalCause: 'sandbox_release_settled',
+            },
+            signal
+          );
+        }
+        settledAny = true;
+      } catch (error) {
+        hasPending = true;
+        if (!signal.aborted) {
+          logRedactedErrorCause('worker_stopped_tail_settle_failed', error, {
+            sandboxRuntimeId: item.sandboxRuntimeId,
+            attemptId: item.attemptId,
+          });
+        }
+      }
+    }
+    if (settledAny) notifyPump();
+    return hasPending;
+  }
 
   function notifyPump(): void {
     wakeWaiter?.();
@@ -969,109 +1114,625 @@ export function createWorkerTurnRunner(deps: {
     }
   }
 
-  async function stopLingeringSandbox(sandbox: OpenExecutionSandboxSummary): Promise<void> {
-    // Physical stop and Workspace data return are separate facts: never auto-delete or release
-    // a Sandbox whose Worker may have written Workspace files without verified collection proof.
-    if (sandboxRequiresWorkspaceCollection(sandbox)) return;
-    if (cleaningSandboxes.has(sandbox.sandboxRuntimeId)) return;
-    cleaningSandboxes.add(sandbox.sandboxRuntimeId);
-    try {
-      for (;;) {
-        if (shutdown.aborted) return;
-        await hosts.objectExchange.waitForSessionReady(shutdown);
-        if (shutdown.aborted) return;
-        const readiness = hosts.readCurrentReadiness();
-        if (!readiness || readiness.targetId !== sandbox.runtimeTargetId) {
-          await delay(SLOT_POLL_INTERVAL_MS, shutdown);
-          continue;
-        }
-        const backendSessionId = sandbox.backendSessionId ?? sandbox.sandboxRuntimeId;
-        const packageSnapshotId = sandbox.packageSnapshotId ?? sandbox.sandboxRuntimeId;
-        const attemptId = sandbox.attemptId ?? sandbox.sandboxRuntimeId;
-        const stopRequestId =
-          sandbox.stopRequestId ??
-          deriveNanoHostSandboxDeleteRequestId(
-            { backendSessionId, packageSnapshotId },
-            attemptId,
-            sandbox.sandboxRuntimeId
+  async function reconcileOneSandboxInner(
+    sandboxRuntimeId: string,
+    options: {
+      readonly explicit: boolean;
+      readonly allowScan: boolean;
+      readonly acceptedBase?: { readonly tree: string; readonly manifest: string } | undefined;
+      readonly previousHead?: { readonly tree: string; readonly manifest: string } | undefined;
+      readonly signal: AbortSignal;
+    }
+  ): Promise<{
+    readonly settled: boolean;
+    readonly stillOpen: boolean;
+    readonly collection: {
+      readonly collectionId: string;
+      readonly outcome: 'candidate' | 'no_new_head' | 'empty';
+    } | null;
+  }> {
+    const { explicit, allowScan, signal } = options;
+    if (isSandboxOwnedByActiveRun(sandboxRuntimeId)) {
+      if (explicit) {
+        throw new OperationError(
+          'sandbox_in_use',
+          'Cannot collect or release a Sandbox that is actively executing a Turn.',
+          409
+        );
+      }
+      return { settled: false, stillOpen: true, collection: null };
+    }
+    const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
+    const sandbox = openSandboxes.find((row) => row.sandboxRuntimeId === sandboxRuntimeId);
+    if (!sandbox) {
+      if (explicit) {
+        throw new OperationError('not_found', 'Held Sandbox was not found.', 404);
+      }
+      return { settled: true, stillOpen: false, collection: null };
+    }
+
+    const requiredMembers = sandbox.members.filter((m) => m.requiresCollection);
+    const workerMayHaveRun = sandboxRequiresWorkspaceCollection(sandbox);
+    const coveredKeys = new Set(sandbox.handoffCoveredKeys);
+    let lastCollection: {
+      readonly collectionId: string;
+      readonly outcome: 'candidate' | 'no_new_head' | 'empty';
+    } | null = null;
+
+    // 1. Verify or recover committed Files collection receipts by deterministic original key BEFORE any scan.
+    if (workerMayHaveRun) {
+      const membersToCheck =
+        requiredMembers.length > 0
+          ? requiredMembers
+          : sandbox.workspaceId &&
+              sandbox.threadId &&
+              sandbox.turnId &&
+              sandbox.attemptId &&
+              sandbox.launchId &&
+              sandbox.packageSnapshotId
+            ? [
+                {
+                  workspaceId: sandbox.workspaceId,
+                  dbGeneration: 1,
+                  threadId: sandbox.threadId,
+                  turnId: sandbox.turnId,
+                  attemptId: sandbox.attemptId,
+                  launchId: sandbox.launchId,
+                  packageSnapshotId: sandbox.packageSnapshotId,
+                  storageRef: sandbox.storageRef,
+                  attachmentGeneration: sandbox.attachmentGeneration,
+                  workSlotRef: sandbox.workSlotRef,
+                  participantState: null,
+                  backendState: sandbox.backendState,
+                  workspaceHandoffState: sandbox.workspaceHandoffState,
+                  attemptPhase: sandbox.attemptPhase,
+                  attemptDisposition: sandbox.attemptDisposition,
+                  requiresCollection: true,
+                },
+              ]
+            : [];
+
+      if (membersToCheck.length === 0) {
+        if (explicit) {
+          throw new OperationError(
+            'recovery_required',
+            'Held Sandbox is missing required collection lineage.',
+            409
           );
-        if (sandbox.lifecycleState !== 'closing' && sandbox.lifecycleState !== 'lost') {
-          await mutateExecutionSandboxLifecycleOffMain(
-            dataRoot,
-            {
-              kind: 'begin-stop',
-              sandboxRuntimeId: sandbox.sandboxRuntimeId,
-              stopRequestId,
-              stopDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
-            },
-            shutdown
-          ).catch(() => {});
         }
-        let deleteResult: Record<string, unknown>;
-        try {
-          deleteResult = await executeTurnSandboxObject(
-            hosts.objectExchange,
-            NANOHOST_SANDBOX_DELETE_OPERATION,
-            {
-              identity: { backendSessionId, packageSnapshotId },
-              attemptId,
-              originPhysicalEpoch: sandbox.originPhysicalEpoch,
-              requestId: stopRequestId,
-              carriage: { sandboxId: sandbox.sandboxRuntimeId },
-              signal: shutdown,
-            }
-          );
-        } catch (error) {
-          if (shutdown.aborted) return;
-          logRedactedErrorCause('worker_lingering_sandbox_delete_retry', error, {
-            sandboxRuntimeId: sandbox.sandboxRuntimeId,
-          });
-          await delay(500, shutdown);
-          continue;
-        }
-        const postReadiness = hosts.readCurrentReadiness();
+      }
+
+      for (const member of membersToCheck) {
+        const storageRef = member.storageRef ?? sandbox.storageRef;
+        const attachmentGeneration = member.attachmentGeneration ?? sandbox.attachmentGeneration;
+        const workSlot = member.workSlotRef ?? sandbox.workSlotRef;
+        const scopeDigest = sandbox.scopeDigest;
         if (
-          !postReadiness ||
-          postReadiness.physicalEpoch !== sandbox.originPhysicalEpoch ||
-          !isVerifiedExactSandboxStop(
+          !storageRef ||
+          !attachmentGeneration ||
+          !workSlot ||
+          !scopeDigest ||
+          !member.packageSnapshotId
+        ) {
+          if (explicit) {
+            throw new OperationError(
+              'recovery_required',
+              'Held Sandbox is missing required collection lineage.',
+              409
+            );
+          }
+          continue;
+        }
+        const collectionId = deriveExecutionCaptureCollectionId({
+          workspaceId: member.workspaceId,
+          sandboxRuntimeId: sandbox.sandboxRuntimeId,
+          attemptId: member.attemptId,
+          launchId: member.launchId,
+          packageSnapshotId: member.packageSnapshotId,
+          storageRef,
+          attachmentGeneration,
+          workSlot,
+        });
+        const memberKey = `${member.attemptId}:${member.packageSnapshotId}`;
+        const captureIdentity = {
+          workspaceId: member.workspaceId,
+          storageRef,
+          scopeDigest,
+          workSlot,
+          attachmentGeneration,
+          sandboxId: sandbox.sandboxRuntimeId,
+          collectionId,
+          launchId: member.launchId,
+          threadId: member.threadId,
+          turnId: member.turnId,
+          packageSnapshotId: member.packageSnapshotId,
+        };
+
+        // Always readback committed Files receipt first (skips rescan after restart/failed release!).
+        let handoffVerified = coveredKeys.has(memberKey);
+        const captureState = await readSandboxCaptureStateOffMain(
+          dataRoot,
+          {
+            workspaceId: member.workspaceId,
+            storageRef,
+            workSlot,
+            collectionIdentity: captureIdentity,
+          },
+          signal
+        );
+        const existingOutcome = captureState.collection?.result.outcome;
+        if (
+          existingOutcome === 'candidate' ||
+          existingOutcome === 'no_new_head' ||
+          existingOutcome === 'empty'
+        ) {
+          if (!handoffVerified) {
+            const handoff = await recordSandboxReleaseHandoffOffMain(
+              dataRoot,
+              {
+                sandboxRuntimeId: sandbox.sandboxRuntimeId,
+                sandboxBindingRef: sandbox.sandboxBindingRef,
+                workspaceId: member.workspaceId,
+                expectedDbGeneration: member.dbGeneration,
+                threadId: member.threadId,
+                turnId: member.turnId,
+                attemptId: member.attemptId,
+                launchId: member.launchId,
+                packageSnapshotId: member.packageSnapshotId,
+                storageRef,
+                scopeDigest,
+                attachmentGeneration,
+                workSlot,
+                collectionId,
+              },
+              signal
+            );
+            coveredKeys.add(memberKey);
+            handoffVerified = true;
+            lastCollection = { collectionId, outcome: handoff.outcome };
+          } else {
+            lastCollection = { collectionId, outcome: existingOutcome };
+          }
+        }
+
+        if (handoffVerified) continue;
+
+        const canScanThisSandbox =
+          allowScan && (explicit || isQuiescentCollectionHoldSandbox(sandbox));
+        if (!canScanThisSandbox) {
+          if (explicit) {
+            throw new OperationError(
+              'recovery_required',
+              'Files collection has not been committed for this held Sandbox.',
+              409
+            );
+          }
+          continue;
+        }
+
+        const readiness = hosts.readCurrentReadiness();
+        if (
+          !readiness ||
+          readiness.targetId !== sandbox.runtimeTargetId ||
+          readiness.physicalEpoch !== sandbox.originPhysicalEpoch
+        ) {
+          if (explicit) {
+            throw new OperationError(
+              'recovery_required',
+              'Host is not online on the held Sandbox origin physical Epoch.',
+              409
+            );
+          }
+          return { settled: false, stillOpen: true, collection: null };
+        }
+
+        const acceptedBase = options.acceptedBase ?? captureState.cursor?.acceptedBase;
+        const previousHead = options.previousHead ?? captureState.cursor?.head;
+
+        const identity = {
+          backendSessionId: sandbox.backendSessionId ?? sandbox.sandboxRuntimeId,
+          packageSnapshotId: member.packageSnapshotId,
+        };
+        const captureDeadlineAt = Date.now() + executionBudgetMs;
+        const captureResult = await executeTurnTransferObject(
+          hosts.objectExchange,
+          'workspace.collect',
+          {
+            identity,
+            attemptId: member.attemptId,
+            requestId: createNanoHostEffectRequest(
+              identity,
+              member.attemptId,
+              'workspace.collect',
+              {
+                mode: 'capture',
+                collectionId,
+              }
+            ).requestId,
+            carriage: {
+              sandboxId: sandbox.sandboxRuntimeId,
+              mode: 'capture',
+              storageRef,
+              scopeDigest,
+              attachmentGeneration,
+              workSlot,
+              collectionId,
+              ...(acceptedBase ? { acceptedBase } : {}),
+              ...(previousHead ? { previousHead } : {}),
+            },
+            deliveryDeadlineUnixMs: captureDeadlineAt,
+            signal,
+          }
+        );
+        const outcome = captureResult.outcome;
+        const wsWriteTarget = await workspaceTarget(dataRoot, member.workspaceId, {
+          access: 'write',
+          signal,
+        });
+        if (outcome === 'candidate') {
+          const staged = await readVerifiedStagedCandidate(captureResult, signal);
+          const { stagingPath: _stagingPath, ...durable } = captureResult;
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
+          if (!parsedCapture.success || parsedCapture.data.outcome !== 'candidate') {
+            throw new OperationError(
+              'recovery_required',
+              'Recovered Workspace candidate observation is malformed.',
+              409
+            );
+          }
+          await getCoreStorageClient(dataRoot).write(
+            wsWriteTarget,
+            filesSyncStorageOperations.ops.capturePublish,
+            {
+              workspaceId: member.workspaceId,
+              caller: CORE_CALLER,
+              capture: {
+                action: 'accept',
+                identity: captureIdentity,
+                source: null,
+                result: parsedCapture.data,
+                idleAnchor: null,
+              },
+              candidateBytes: staged.bytes,
+            },
+            { signal }
+          );
+          await removePrivateTree(dirname(staged.path)).catch(() => {});
+        } else if (outcome === 'no_new_head' || outcome === 'empty') {
+          const { stagingPath: _stagingPath, ...durable } = captureResult;
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
+          if (!parsedCapture.success || parsedCapture.data.outcome !== outcome) {
+            throw new OperationError(
+              'recovery_required',
+              'Recovered Workspace capture observation is malformed.',
+              409
+            );
+          }
+          await getCoreStorageClient(dataRoot).write(
+            wsWriteTarget,
+            filesSyncStorageOperations.ops.capturePublish,
+            {
+              workspaceId: member.workspaceId,
+              caller: CORE_CALLER,
+              capture: {
+                action: 'accept',
+                identity: captureIdentity,
+                source: null,
+                result: parsedCapture.data,
+                idleAnchor: null,
+              },
+              candidateBytes: null,
+            },
+            { signal }
+          );
+        } else {
+          throw new OperationError(
+            'workspace_collection_failed',
+            `Held Sandbox Workspace collection did not succeed (outcome: ${String(outcome ?? 'unknown')}).`,
+            409
+          );
+        }
+
+        const handoff = await recordSandboxReleaseHandoffOffMain(
+          dataRoot,
+          {
+            sandboxRuntimeId: sandbox.sandboxRuntimeId,
+            sandboxBindingRef: sandbox.sandboxBindingRef,
+            workspaceId: member.workspaceId,
+            expectedDbGeneration: member.dbGeneration,
+            threadId: member.threadId,
+            turnId: member.turnId,
+            attemptId: member.attemptId,
+            launchId: member.launchId,
+            packageSnapshotId: member.packageSnapshotId,
+            storageRef,
+            scopeDigest,
+            attachmentGeneration,
+            workSlot,
+            collectionId,
+          },
+          signal
+        );
+        coveredKeys.add(memberKey);
+        lastCollection = { collectionId, outcome: handoff.outcome };
+      }
+    }
+
+    const allMembersCovered =
+      !workerMayHaveRun ||
+      (requiredMembers.length > 0 &&
+        requiredMembers.every((m) => coveredKeys.has(`${m.attemptId}:${m.packageSnapshotId}`)));
+
+    // Preserve a cleanly quiescent mounted Sandbox when collection is not yet committed!
+    if (!allMembersCovered && isQuiescentCollectionHoldSandbox(sandbox)) {
+      return { settled: false, stillOpen: true, collection: lastCollection };
+    }
+
+    // 2. Drive physical stop whenever collection is complete OR Sandbox is not a clean collection hold.
+    const backendSessionId = sandbox.backendSessionId ?? sandbox.sandboxRuntimeId;
+    const packageSnapshotId = sandbox.packageSnapshotId ?? sandbox.sandboxRuntimeId;
+    const attemptId = sandbox.attemptId ?? sandbox.sandboxRuntimeId;
+    const stopRequestId =
+      sandbox.stopRequestId ??
+      deriveNanoHostSandboxDeleteRequestId(
+        { backendSessionId, packageSnapshotId },
+        attemptId,
+        sandbox.sandboxRuntimeId
+      );
+    const stopDeadlineAt =
+      sandbox.stopDeadlineAt ?? new Date(Date.now() + stopWaitMs).toISOString();
+
+    if (sandbox.lifecycleState === 'allocating' || sandbox.lifecycleState === 'open') {
+      await mutateExecutionSandboxLifecycleOffMain(
+        dataRoot,
+        {
+          kind: 'begin-stop',
+          sandboxRuntimeId: sandbox.sandboxRuntimeId,
+          stopRequestId,
+          stopDeadlineAt,
+        },
+        signal
+      );
+    }
+    if (
+      sandbox.desiredWant === 'run' ||
+      sandbox.lifecycleState === 'allocating' ||
+      sandbox.lifecycleState === 'open'
+    ) {
+      await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, sandbox.runtimeTargetId, {
+        signal,
+      }).catch((error) => {
+        if (explicit) throw error;
+      });
+    }
+
+    let stopProof:
+      | { readonly kind: 'exact-stop'; readonly stopRequestId: string }
+      | { readonly kind: 'never-admitted' }
+      | null = null;
+    if (!workerMayHaveRun && sandbox.desiredNeverContacted) {
+      stopProof = { kind: 'never-admitted' };
+    } else if (sandbox.desiredExactStopProved) {
+      stopProof = { kind: 'exact-stop', stopRequestId };
+    } else {
+      const readiness = hosts.readCurrentReadiness();
+      if (
+        readiness &&
+        readiness.targetId === sandbox.runtimeTargetId &&
+        readiness.physicalEpoch === sandbox.originPhysicalEpoch
+      ) {
+        const stopSignal = AbortSignal.any([signal, AbortSignal.timeout(stopWaitMs)]);
+        const deleteResult = await executeTurnSandboxObject(
+          hosts.objectExchange,
+          NANOHOST_SANDBOX_DELETE_OPERATION,
+          {
+            identity: { backendSessionId, packageSnapshotId },
+            attemptId,
+            originPhysicalEpoch: sandbox.originPhysicalEpoch,
+            requestId: stopRequestId,
+            carriage: { sandboxId: sandbox.sandboxRuntimeId },
+            signal: stopSignal,
+          }
+        );
+        if (
+          isVerifiedExactSandboxStop(
             deleteResult,
             sandbox.originPhysicalEpoch,
             sandbox.sandboxRuntimeId
           )
         ) {
-          await delay(500, shutdown);
-          continue;
+          stopProof = { kind: 'exact-stop', stopRequestId };
+        } else if (explicit) {
+          throw new OperationError(
+            'recovery_required',
+            'Host did not return exact same-Epoch stop proof for held Sandbox release.',
+            409
+          );
         }
+      } else if (
+        sandbox.lifecycleState === 'closing' &&
+        sandbox.stopDeadlineAt !== null &&
+        Date.now() >= Date.parse(sandbox.stopDeadlineAt)
+      ) {
         await mutateExecutionSandboxLifecycleOffMain(
           dataRoot,
           {
-            kind: 'complete-stop',
+            kind: 'mark-lost',
             sandboxRuntimeId: sandbox.sandboxRuntimeId,
-            physicalEpoch: postReadiness.physicalEpoch,
-            receiptStoreId: postReadiness.receiptStoreId,
-            workspaceCleanupVerified: true,
-            workspaceCleanupProof: { kind: 'no-participant-launched' },
-            stopProof: { kind: 'exact-stop', stopRequestId },
+            reason: 'stop-expired',
           },
-          shutdown
-        );
-        if (sandbox.attemptId) {
-          await updateWorkerAttemptOffMain(
-            dataRoot,
-            {
-              kind: 'close',
-              attemptId: sandbox.attemptId,
-              terminalCause: 'boot_recovery_stopped',
-            },
-            shutdown
-          ).catch(() => {});
-        }
-        notifyPump();
-        return;
+          signal
+        ).catch(() => {});
       }
-    } finally {
-      cleaningSandboxes.delete(sandbox.sandboxRuntimeId);
     }
+
+    // 3. Commit final release (J2 + coverage + S12/S13 + V2/V3) ONLY when BOTH stop AND Files proof exist!
+    if (!allMembersCovered || !stopProof) {
+      if (explicit) {
+        throw new OperationError(
+          'recovery_required',
+          'Held Sandbox lacks both verified Files collection and physical stop proof for release.',
+          409
+        );
+      }
+      return { settled: false, stillOpen: true, collection: lastCollection };
+    }
+
+    const postReadiness = hosts.readCurrentReadiness();
+    if (
+      !postReadiness ||
+      postReadiness.targetId !== sandbox.runtimeTargetId ||
+      postReadiness.physicalEpoch !== sandbox.originPhysicalEpoch
+    ) {
+      if (explicit) {
+        throw new OperationError(
+          'recovery_required',
+          'Host is not online on the origin physical Epoch to commit Sandbox release.',
+          409
+        );
+      }
+      return { settled: false, stillOpen: true, collection: lastCollection };
+    }
+
+    await mutateExecutionSandboxLifecycleOffMain(
+      dataRoot,
+      {
+        kind: 'complete-stop',
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        physicalEpoch: postReadiness.physicalEpoch,
+        receiptStoreId: postReadiness.receiptStoreId,
+        stopProof,
+      },
+      signal
+    );
+
+    // 4. Settle backend session(s) and close scheduler attempt(s) — NEVER swallow errors before returning success (B1).
+    const settledAttempts = new Set<string>();
+    for (const member of sandbox.members) {
+      if (settledAttempts.has(member.attemptId)) continue;
+      settledAttempts.add(member.attemptId);
+      if (member.backendState !== null && member.backendState !== 'cleaned') {
+        await advanceBackendSessionToCleaned(member.attemptId, member.backendState);
+      }
+      if (member.attemptPhase !== null && member.attemptPhase !== 'closed') {
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          {
+            kind: 'close',
+            attemptId: member.attemptId,
+            terminalCause: explicit
+              ? 'workspace_collection_recovered'
+              : 'sandbox_release_recovered',
+          },
+          signal
+        );
+      }
+    }
+    if (sandbox.attemptId && !settledAttempts.has(sandbox.attemptId)) {
+      if (sandbox.backendState !== null && sandbox.backendState !== 'cleaned') {
+        await advanceBackendSessionToCleaned(sandbox.attemptId, sandbox.backendState);
+      }
+      if (sandbox.attemptPhase !== null && sandbox.attemptPhase !== 'closed') {
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          {
+            kind: 'close',
+            attemptId: sandbox.attemptId,
+            terminalCause: explicit
+              ? 'workspace_collection_recovered'
+              : 'sandbox_release_recovered',
+          },
+          signal
+        );
+      }
+    }
+    notifyPump();
+    return { settled: true, stillOpen: false, collection: lastCollection };
+  }
+
+  async function reconcileOneSandbox(
+    sandboxRuntimeId: string,
+    options: {
+      readonly explicit: boolean;
+      readonly allowScan: boolean;
+      readonly acceptedBase?: { readonly tree: string; readonly manifest: string } | undefined;
+      readonly previousHead?: { readonly tree: string; readonly manifest: string } | undefined;
+      readonly signal: AbortSignal;
+    }
+  ): Promise<{
+    readonly settled: boolean;
+    readonly stillOpen: boolean;
+    readonly collection: {
+      readonly collectionId: string;
+      readonly outcome: 'candidate' | 'no_new_head' | 'empty';
+    } | null;
+  }> {
+    const prior = reconcilingSandboxes.get(sandboxRuntimeId);
+    if (prior) {
+      await prior.catch(() => {});
+    }
+    if (options.signal.aborted) {
+      return { settled: false, stillOpen: true, collection: null };
+    }
+    let releaseLock!: () => void;
+    const lock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    reconcilingSandboxes.set(sandboxRuntimeId, lock);
+    try {
+      return await reconcileOneSandboxInner(sandboxRuntimeId, options);
+    } finally {
+      if (reconcilingSandboxes.get(sandboxRuntimeId) === lock) {
+        reconcilingSandboxes.delete(sandboxRuntimeId);
+      }
+      releaseLock();
+    }
+  }
+
+  async function triggerReconcileUnreleasedSandboxes(): Promise<void> {
+    if (shutdown.aborted) return;
+    if (reconcileAllInFlight) return reconcileAllInFlight;
+    const run = (async () => {
+      let hasPending = false;
+      try {
+        const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
+        for (const sandbox of openSandboxes) {
+          if (shutdown.aborted) return;
+          if (isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId)) continue;
+          try {
+            const res = await reconcileOneSandbox(sandbox.sandboxRuntimeId, {
+              explicit: false,
+              allowScan: true,
+              signal: shutdown,
+            });
+            if (res.stillOpen) hasPending = true;
+          } catch (error) {
+            hasPending = true;
+            if (!shutdown.aborted) {
+              logRedactedErrorCause('worker_sandbox_reconcile_retry', error, {
+                sandboxRuntimeId: sandbox.sandboxRuntimeId,
+              });
+            }
+          }
+        }
+        const tailPending = await settlePostStoppedTailItems(shutdown);
+        if (tailPending) hasPending = true;
+      } catch (error) {
+        hasPending = true;
+        if (!shutdown.aborted) {
+          logRedactedErrorCause('worker_sandbox_reconcile_scan_failed', error);
+        }
+      }
+      if (hasPending && !shutdown.aborted) {
+        scheduleReconcileRetry();
+      } else {
+        reconcileRetryDelayMs = RECONCILE_RETRY_MS;
+      }
+    })().finally(() => {
+      reconcileAllInFlight = null;
+    });
+    reconcileAllInFlight = run;
+    return run;
   }
 
   async function waitForAvailableHostSlot(): Promise<{
@@ -1105,15 +1766,11 @@ export function createWorkerTurnRunner(deps: {
           slotCount,
         };
       }
-      // Kick cleanup ONLY for pre-launch lingering Sandboxes that have no outstanding Worker data.
-      for (const lingering of onTarget) {
-        if (sandboxRequiresWorkspaceCollection(lingering)) continue;
-        const tracked = [...activeRuns.values()].some(
-          (run) => run.sandboxRuntimeId === lingering.sandboxRuntimeId
-        );
-        if (!tracked && !cleaningSandboxes.has(lingering.sandboxRuntimeId)) {
-          void stopLingeringSandbox(lingering).catch(() => {});
-        }
+      // Wake unified durable reconciler for any non-active occupied Sandbox (reconciles pre-launch,
+      // already-published, or quiescent collection-failed Sandboxes without bypassing Files proof).
+      const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
+      if (hasUnowned) {
+        void triggerReconcileUnreleasedSandboxes();
       }
       await delay(SLOT_POLL_INTERVAL_MS, shutdown);
     }
@@ -1714,15 +2371,15 @@ export function createWorkerTurnRunner(deps: {
     let sessionOpened = false;
     let participantJoined = false;
     let turnStartDispatched = false;
+    let turnStartAcknowledged = false;
     let finalStatusAccepted = false;
     let workspaceCleanupVerified = false;
-    let committedCollectionProof: {
-      readonly kind: 'collection-committed';
-      readonly collectionId: string;
-      readonly storageRef: string;
-      readonly workSlot: string;
-    } | null = null;
     let timedOutByBudget = false;
+    let cleanupNeedsReconcile = false;
+    let runWaitController: AbortController | null = null;
+    let onShutdownRun: (() => void) | null = null;
+    let runTimer: ReturnType<typeof setTimeout> | undefined;
+    let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     let finalOutcome: 'completed' | 'failed' | 'interrupted' = 'failed';
     let finalError: { readonly code: string; readonly message: string } | null = null;
     let finalItems: readonly Item[] = [];
@@ -1734,6 +2391,204 @@ export function createWorkerTurnRunner(deps: {
     };
     let activeRunRecord: ActiveWorkerRun | null = null;
     const runDone = createDeferred<void>();
+    let workSlot: string | null = null;
+    let baselineIdentity: {
+      readonly workspaceId: string;
+      readonly storageRef: string;
+      readonly scopeDigest: string;
+      readonly workSlot: string;
+      readonly attachmentGeneration: number;
+      readonly sandboxId: string;
+      readonly collectionId: string;
+      readonly launchId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly packageSnapshotId: string;
+    } | null = null;
+    let wsWriteTarget: Awaited<ReturnType<typeof workspaceTarget>> | null = null;
+    let baselineHead: { readonly tree: string; readonly manifest: string } | null = null;
+    let cursorAcceptedBase: { readonly tree: string; readonly manifest: string } | null = null;
+
+    const collectPublishAndPinWorkspace = async (
+      collectSignal: AbortSignal,
+      deliveryDeadlineUnixMs: number
+    ): Promise<
+      | { readonly ok: true }
+      | {
+          readonly ok: false;
+          readonly failure: { readonly code: string; readonly message: string };
+        }
+    > => {
+      if (!baselineIdentity || !wsWriteTarget || !workSlot) {
+        return {
+          ok: false,
+          failure: {
+            code: 'workspace_collection_failed',
+            message: 'Workspace collection baseline was not initialized.',
+          },
+        };
+      }
+      try {
+        if (collectSignal.aborted) {
+          return {
+            ok: false,
+            failure: {
+              code: 'workspace_collection_failed',
+              message: 'Workspace collection exceeded the Turn budget.',
+            },
+          };
+        }
+        const captureCollectionId = deriveExecutionCaptureCollectionId({
+          workspaceId,
+          sandboxRuntimeId: incarnationId,
+          attemptId,
+          launchId,
+          packageSnapshotId,
+          storageRef: binding.storageRef,
+          attachmentGeneration: binding.attachmentGeneration,
+          workSlot,
+        });
+        const captureIdentity = {
+          ...baselineIdentity,
+          collectionId: captureCollectionId,
+        };
+        const captureResult = await executeTurnTransferObject(
+          hosts.objectExchange,
+          'workspace.collect',
+          {
+            identity,
+            attemptId,
+            requestId: createNanoHostEffectRequest(identity, attemptId, 'workspace.collect', {
+              mode: 'capture',
+              collectionId: captureCollectionId,
+            }).requestId,
+            carriage: {
+              sandboxId: incarnationId,
+              mode: 'capture',
+              storageRef: binding.storageRef,
+              scopeDigest: binding.scopeDigest,
+              attachmentGeneration: binding.attachmentGeneration,
+              workSlot,
+              collectionId: captureCollectionId,
+              ...(cursorAcceptedBase ? { acceptedBase: cursorAcceptedBase } : {}),
+              ...(baselineHead ? { previousHead: baselineHead } : {}),
+            },
+            deliveryDeadlineUnixMs,
+            signal: collectSignal,
+          }
+        );
+        const outcome = captureResult.outcome;
+        if (outcome === 'candidate') {
+          // Verify staged candidate bytes off-Main before publishing; keep staged archive intact on failure (A4).
+          const staged = await readVerifiedStagedCandidate(captureResult, collectSignal);
+          const { stagingPath: _stagingPath, ...durable } = captureResult;
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
+          if (!parsedCapture.success || parsedCapture.data.outcome !== 'candidate') {
+            throw new Error('Workspace candidate capture observation is malformed.');
+          }
+          await getCoreStorageClient(dataRoot).write(
+            wsWriteTarget,
+            filesSyncStorageOperations.ops.capturePublish,
+            {
+              workspaceId,
+              caller: CORE_CALLER,
+              capture: {
+                action: 'accept',
+                identity: captureIdentity,
+                source: null,
+                result: parsedCapture.data,
+                idleAnchor: null,
+              },
+              candidateBytes: staged.bytes,
+            },
+            { signal: collectSignal }
+          );
+          await recordSandboxReleaseHandoffOffMain(
+            dataRoot,
+            {
+              sandboxRuntimeId: incarnationId,
+              sandboxBindingRef,
+              workspaceId,
+              threadId,
+              turnId,
+              attemptId,
+              launchId,
+              packageSnapshotId,
+              storageRef: binding.storageRef,
+              scopeDigest: binding.scopeDigest,
+              attachmentGeneration: binding.attachmentGeneration,
+              workSlot,
+              collectionId: captureCollectionId,
+            },
+            collectSignal
+          );
+          await removePrivateTree(dirname(staged.path)).catch(() => {});
+          return { ok: true };
+        }
+        if (outcome === 'no_new_head' || outcome === 'empty') {
+          const { stagingPath: _stagingPath, ...durable } = captureResult;
+          const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
+          if (!parsedCapture.success || parsedCapture.data.outcome !== outcome) {
+            throw new Error('Workspace capture observation is malformed.');
+          }
+          await getCoreStorageClient(dataRoot).write(
+            wsWriteTarget,
+            filesSyncStorageOperations.ops.capturePublish,
+            {
+              workspaceId,
+              caller: CORE_CALLER,
+              capture: {
+                action: 'accept',
+                identity: captureIdentity,
+                source: null,
+                result: parsedCapture.data,
+                idleAnchor: null,
+              },
+              candidateBytes: null,
+            },
+            { signal: collectSignal }
+          );
+          await recordSandboxReleaseHandoffOffMain(
+            dataRoot,
+            {
+              sandboxRuntimeId: incarnationId,
+              sandboxBindingRef,
+              workspaceId,
+              threadId,
+              turnId,
+              attemptId,
+              launchId,
+              packageSnapshotId,
+              storageRef: binding.storageRef,
+              scopeDigest: binding.scopeDigest,
+              attachmentGeneration: binding.attachmentGeneration,
+              workSlot,
+              collectionId: captureCollectionId,
+            },
+            collectSignal
+          );
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          failure: {
+            code: 'workspace_collection_failed',
+            message: `Workspace file changes could not be collected from the Sandbox (outcome: ${String(outcome ?? 'unknown')}).`,
+          },
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          failure: {
+            code: timedOutByBudget ? 'workspace_collection_failed' : 'workspace_publication_failed',
+            message: errorMessageOf(
+              error,
+              'Workspace file changes could not be published to the Workspace owner.'
+            ),
+          },
+        };
+      }
+    };
 
     try {
       // Recheck durable Turn cancellation immediately before the first Host Sandbox effect.
@@ -1782,24 +2637,9 @@ export function createWorkerTurnRunner(deps: {
         placementController.abort();
       }, startupBudgetMs);
 
-      let workSlot: string;
-      let baselineIdentity: {
-        readonly workspaceId: string;
-        readonly storageRef: string;
-        readonly scopeDigest: string;
-        readonly workSlot: string;
-        readonly attachmentGeneration: number;
-        readonly sandboxId: string;
-        readonly collectionId: string;
-        readonly launchId: string;
-        readonly threadId: string;
-        readonly turnId: string;
-        readonly packageSnapshotId: string;
-      };
-      let wsWriteTarget: Awaited<ReturnType<typeof workspaceTarget>>;
-      let baselineHead: { readonly tree: string; readonly manifest: string } | null;
       let runSecrets: readonly string[];
       let executionDeadlineAt: number;
+      let executionDeadline: ReturnType<typeof deadlineFromTimeoutMs>;
       try {
         // 6. Open Sandbox on Host and verify initialized storage outcomeDigest.
         const storageCarriage = {
@@ -2008,6 +2848,19 @@ export function createWorkerTurnRunner(deps: {
             },
             { signal: shutdown }
           );
+          cursorAcceptedBase = baselineHead;
+        } else {
+          const existingCaptureState = await readSandboxCaptureStateOffMain(
+            dataRoot,
+            { workspaceId, storageRef: binding.storageRef, workSlot },
+            shutdown
+          ).catch(() => null);
+          if (existingCaptureState?.cursor) {
+            cursorAcceptedBase = existingCaptureState.cursor.acceptedBase;
+            baselineHead = existingCaptureState.cursor.head;
+          } else {
+            cursorAcceptedBase = baselineHead;
+          }
         }
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
@@ -2091,9 +2944,26 @@ export function createWorkerTurnRunner(deps: {
           throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
         }
 
-        // Single execution + collection deadline computed once for route binding, attempt, turn.start, wait, export, and capture.
+        // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
+        // Bounds turn.start reply wait, final-status wait, transcript export, keepTranscript, workspace.collect, and capturePublish.
+        executionDeadline = deadlineFromTimeoutMs(executionBudgetMs);
         executionDeadlineAt = Date.now() + executionBudgetMs;
         const deadline = new Date(executionDeadlineAt).toISOString();
+        runWaitController = new AbortController();
+        onShutdownRun = () => runWaitController?.abort();
+        shutdown.addEventListener('abort', onShutdownRun, { once: true });
+        runTimer = scheduleMonotonicTimer(() => {
+          timedOutByBudget = true;
+          runWaitController?.abort();
+        }, executionBudgetMs);
+        const armInterruptDeadline = () => {
+          if (interruptTimer !== undefined) return;
+          interruptTimer = scheduleMonotonicTimer(() => {
+            timedOutByBudget = true;
+            runWaitController?.abort();
+          }, interruptGraceMs);
+        };
+        activeRunRecord.armInterruptDeadline = armInterruptDeadline;
 
         // 11. Require confirmed durable handoff, route-token hash binding, and launching state
         //     BEFORE joining participant or sending turn.start (A2 durable control auth across restart).
@@ -2190,8 +3060,13 @@ export function createWorkerTurnRunner(deps: {
         // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
         // Mark dispatched and submitted BEFORE crossing the Harness boundary so a lost acknowledgement
         // or timeout never assumes the Worker did not write, and stop() knows turn.start was submitted (B1).
+        // Bound the turn.start reply wait by the EARLIEST of placement, execution, interrupt grace, and shutdown (A3).
         turnStartDispatched = true;
         activeRunRecord.turnStartSubmitted = true;
+        const startWaitSignal = AbortSignal.any([
+          placementController.signal,
+          runWaitController.signal,
+        ]);
         const turnStartResult = await broker.sendHarnessCommand(
           sandboxBindingRef,
           'turn.start',
@@ -2212,7 +3087,7 @@ export function createWorkerTurnRunner(deps: {
             capabilityToken: registration.workerCapabilityToken,
             inferenceToken: registration.workerInferenceToken,
           },
-          placementController.signal
+          startWaitSignal
         );
         if (turnStartResult.disposition !== 'succeeded') {
           throw new OperationError(
@@ -2222,36 +3097,19 @@ export function createWorkerTurnRunner(deps: {
           );
         }
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
+        turnStartAcknowledged = true;
       } finally {
         clearTimeout(placementTimer);
         shutdown.removeEventListener('abort', onShutdownPlacement);
       }
 
-      // 13. Carry ONE remaining execution allowance across final-status wait, transcript export, and capture (A3).
-      const runWaitController = new AbortController();
-      const onShutdownRun = () => runWaitController.abort();
-      shutdown.addEventListener('abort', onShutdownRun, { once: true });
-      const remainingExecutionMs = Math.max(1, executionDeadlineAt - Date.now());
-      const runTimer = setTimeout(() => {
-        timedOutByBudget = true;
-        runWaitController.abort();
-      }, remainingExecutionMs);
-      let interruptTimer: ReturnType<typeof setTimeout> | null = null;
-      const armInterruptDeadline = () => {
-        if (interruptTimer !== null) return;
-        interruptTimer = setTimeout(() => {
-          timedOutByBudget = true;
-          runWaitController.abort();
-        }, interruptGraceMs);
-      };
-      activeRunRecord.armInterruptDeadline = armInterruptDeadline;
-
+      // 13. Carry the SAME remaining execution allowance across final-status wait, transcript export, and capture (A3).
       // If turn.interrupt arrived right during launch or during the turn.start reply wait,
       // ALWAYS arm the interrupt grace deadline (even if stop() already sent turn.interrupt),
       // and send turn.interrupt if not yet sent (B1).
       if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
         activeRunRecord.interruptedByStop = true;
-        armInterruptDeadline();
+        activeRunRecord.armInterruptDeadline?.();
         if (!activeRunRecord.interruptSent) {
           activeRunRecord.interruptSent = true;
           void broker
@@ -2283,10 +3141,8 @@ export function createWorkerTurnRunner(deps: {
           finalStatusAccepted = true;
         } finally {
           closeInstructions(activeRunRecord);
-          if (interruptTimer !== null) {
-            clearTimeout(interruptTimer);
-            interruptTimer = null;
-          }
+          cancelMonotonicTimer(interruptTimer);
+          interruptTimer = undefined;
         }
         const liveEvents = broker.readLiveEventFingerprints(packageSnapshotId);
 
@@ -2317,7 +3173,7 @@ export function createWorkerTurnRunner(deps: {
               presence,
               finalStatusAccepted: true,
               deliveryDeadlineUnixMs: executionDeadlineAt,
-              signal: runWaitController.signal,
+              signal: runWaitController!.signal,
             })
           );
         const events = await collect('events.jsonl', 'required');
@@ -2346,133 +3202,36 @@ export function createWorkerTurnRunner(deps: {
           { workspaceId, threadId, turnId },
           { ...transcriptIdentity, problem: transcriptProblem },
           [events, items],
-          shutdown
+          runWaitController.signal
         );
 
-        // Collect Workspace changes AND durably publish candidate archives to the Files owner (A2/A3/A4).
-        try {
-          if (runWaitController.signal.aborted) {
-            throw new OperationError(
-              'workspace_collection_failed',
-              'Workspace collection exceeded the Turn execution budget.',
-              409
-            );
-          }
-          const captureCollectionId = allocateEntityId('col');
-          const captureIdentity = {
-            ...baselineIdentity,
-            collectionId: captureCollectionId,
+        // Collect Workspace changes AND durably publish candidate archives to the Files owner under a
+        // deterministic original collectionId, then pin the Core release handoff (CR-PLACE-RELEASE-1222).
+        if (runWaitController.signal.aborted || remainingTimeMs(executionDeadline) <= 0) {
+          collectionFailure = {
+            code: 'workspace_collection_failed',
+            message: 'Workspace collection exceeded the Turn execution budget.',
           };
-          const captureResult = await executeTurnTransferObject(
-            hosts.objectExchange,
-            'workspace.collect',
-            {
-              identity,
-              attemptId,
-              requestId: createNanoHostEffectRequest(identity, attemptId, 'workspace.collect', {
-                mode: 'capture',
-                collectionId: captureCollectionId,
-              }).requestId,
-              carriage: {
-                sandboxId: incarnationId,
-                mode: 'capture',
-                storageRef: binding.storageRef,
-                scopeDigest: binding.scopeDigest,
-                attachmentGeneration: binding.attachmentGeneration,
-                workSlot,
-                collectionId: captureCollectionId,
-                ...(baselineHead ? { acceptedBase: baselineHead, previousHead: baselineHead } : {}),
-              },
-              deliveryDeadlineUnixMs: executionDeadlineAt,
-              signal: runWaitController.signal,
-            }
+        } else {
+          const collected = await collectPublishAndPinWorkspace(
+            runWaitController.signal,
+            executionDeadlineAt
           );
-          const outcome = captureResult.outcome;
-          if (outcome === 'candidate') {
-            // Verify staged candidate bytes off-Main before publishing; keep staged archive intact on failure (A4).
-            const staged = await readVerifiedStagedCandidate(
-              captureResult,
-              runWaitController.signal
-            );
-            const { stagingPath: _stagingPath, ...durable } = captureResult;
-            const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
-            if (!parsedCapture.success || parsedCapture.data.outcome !== 'candidate') {
-              throw new Error('Workspace candidate capture observation is malformed.');
-            }
-            await getCoreStorageClient(dataRoot).write(
-              wsWriteTarget,
-              filesSyncStorageOperations.ops.capturePublish,
-              {
-                workspaceId,
-                caller: CORE_CALLER,
-                capture: {
-                  action: 'accept',
-                  identity: captureIdentity,
-                  source: null,
-                  result: parsedCapture.data,
-                  idleAnchor: null,
-                },
-                candidateBytes: staged.bytes,
-              },
-              { signal: shutdown }
-            );
-            committedCollectionProof = {
-              kind: 'collection-committed',
-              collectionId: captureCollectionId,
-              storageRef: binding.storageRef,
-              workSlot,
-            };
-            workspaceCleanupVerified = true;
-            await removePrivateTree(dirname(staged.path)).catch(() => {});
-          } else if (outcome === 'no_new_head' || outcome === 'empty') {
-            const { stagingPath: _stagingPath, ...durable } = captureResult;
-            const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
-            if (!parsedCapture.success || parsedCapture.data.outcome !== outcome) {
-              throw new Error('Workspace capture observation is malformed.');
-            }
-            await getCoreStorageClient(dataRoot).write(
-              wsWriteTarget,
-              filesSyncStorageOperations.ops.capturePublish,
-              {
-                workspaceId,
-                caller: CORE_CALLER,
-                capture: {
-                  action: 'accept',
-                  identity: captureIdentity,
-                  source: null,
-                  result: parsedCapture.data,
-                  idleAnchor: null,
-                },
-                candidateBytes: null,
-              },
-              { signal: shutdown }
-            );
-            committedCollectionProof = {
-              kind: 'collection-committed',
-              collectionId: captureCollectionId,
-              storageRef: binding.storageRef,
-              workSlot,
-            };
+          if (collected.ok) {
             workspaceCleanupVerified = true;
           } else {
-            collectionFailure = {
-              code: 'workspace_collection_failed',
-              message: `Workspace file changes could not be collected from the Sandbox (outcome: ${String(outcome ?? 'unknown')}).`,
-            };
+            collectionFailure = collected.failure;
           }
-        } catch (error) {
-          collectionFailure = {
-            code: timedOutByBudget ? 'workspace_collection_failed' : 'workspace_publication_failed',
-            message: errorMessageOf(
-              error,
-              'Workspace file changes could not be published to the Workspace owner.'
-            ),
-          };
         }
       } finally {
-        clearTimeout(runTimer);
-        if (interruptTimer !== null) clearTimeout(interruptTimer);
-        shutdown.removeEventListener('abort', onShutdownRun);
+        cancelMonotonicTimer(runTimer);
+        runTimer = undefined;
+        cancelMonotonicTimer(interruptTimer);
+        interruptTimer = undefined;
+        if (onShutdownRun) {
+          shutdown.removeEventListener('abort', onShutdownRun);
+          onShutdownRun = null;
+        }
       }
 
       // Close Harness session (bounded best-effort before Sandbox stop).
@@ -2578,6 +3337,14 @@ export function createWorkerTurnRunner(deps: {
         };
       }
     } finally {
+      cancelMonotonicTimer(runTimer);
+      runTimer = undefined;
+      cancelMonotonicTimer(interruptTimer);
+      interruptTimer = undefined;
+      if (onShutdownRun) {
+        shutdown.removeEventListener('abort', onShutdownRun);
+        onShutdownRun = null;
+      }
       broker.unregisterWorkerSession(packageSnapshotId);
     }
 
@@ -2594,46 +3361,79 @@ export function createWorkerTurnRunner(deps: {
       workspaceCleanupVerified = true;
     }
     const stopRequestId = deriveNanoHostSandboxDeleteRequestId(identity, attemptId, incarnationId);
+    // CR-PLACE-RELEASE-1222 §2.3: When no final_status arrived after turn.start was acknowledged,
+    // first ask Harness to quiesce (turn.interrupt + session.close). If Harness proves childState='absent'
+    // and privateState='absent' while the Sandbox mount is still intact, perform read-only workspace.collect
+    // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to whole stop.
+    let noFinalQuiescedCleanly = false;
+    if (turnStartDispatched && !workspaceCleanupVerified && !finalStatusAccepted) {
+      const bestEffortStopMs = Math.min(120, Math.max(30, Math.floor(stopWaitMs / 3)));
+      let interruptProvedStopped = Boolean(activeRunRecord?.interruptSent);
+      let harnessResponsive = true;
+      if (activeRunRecord && !activeRunRecord.interruptSent) {
+        activeRunRecord.interruptSent = true;
+        const interruptSignal = AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortStopMs)]);
+        const interruptRes = await broker
+          .sendHarnessCommand(
+            sandboxBindingRef,
+            'turn.interrupt',
+            {
+              launchId,
+              harnessHandleId,
+              leaseId: attemptId,
+              purpose: 'interrupt',
+              turnId,
+            },
+            interruptSignal
+          )
+          .catch(() => {
+            harnessResponsive = false;
+            return null;
+          });
+        interruptProvedStopped =
+          interruptRes?.disposition === 'succeeded' && interruptRes.body.childState === 'absent';
+      }
+      if (sessionOpened && harnessResponsive) {
+        const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortStopMs)]);
+        const closeRes = await broker
+          .sendHarnessCommand(
+            sandboxBindingRef,
+            'session.close',
+            { launchId, harnessHandleId },
+            closeTimeout
+          )
+          .catch(() => null);
+        if (
+          turnStartAcknowledged &&
+          interruptProvedStopped &&
+          closeRes?.disposition === 'succeeded' &&
+          closeRes.body.childState === 'absent' &&
+          closeRes.body.privateState === 'absent'
+        ) {
+          sessionOpened = false;
+          noFinalQuiescedCleanly = true;
+        }
+      }
+      if (noFinalQuiescedCleanly) {
+        const collectSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
+        const collected = await collectPublishAndPinWorkspace(
+          collectSignal,
+          Date.now() + stopWaitMs
+        );
+        if (collected.ok) {
+          workspaceCleanupVerified = true;
+        }
+      }
+    }
+
     if (turnStartDispatched && !workspaceCleanupVerified) {
-      if (!finalStatusAccepted) {
-        // Silent Worker / lost turn.start ack (A2): stop the physical process separately from
-        // relinquishing Workspace data. Commit begin-stop (S7 + J1) and send sandbox.delete, but
-        // DO NOT commit complete-stop (J2 + S12 + V2): Sandbox and Volume stay held until verified collection.
+      cleanupNeedsReconcile = true;
+      if (!finalStatusAccepted && !noFinalQuiescedCleanly) {
+        // Silent/uncontrollable Worker or lost turn.start ack (A2/A3): immediately persist
+        // begin-stop (S7 + J1) and withdraw host_desired_objects to want='absent', then drive
+        // sandbox.delete promptly within stopWaitMs. DO NOT commit complete-stop (J2 + S12 + V2):
+        // Sandbox and Volume stay held until verified Files collection.
         try {
-          const bestEffortStopMs = Math.min(SESSION_CLOSE_TIMEOUT_MS, stopWaitMs);
-          if (activeRunRecord && !activeRunRecord.interruptSent) {
-            activeRunRecord.interruptSent = true;
-            const interruptSignal = AbortSignal.any([
-              shutdown,
-              AbortSignal.timeout(bestEffortStopMs),
-            ]);
-            await broker
-              .sendHarnessCommand(
-                sandboxBindingRef,
-                'turn.interrupt',
-                {
-                  launchId,
-                  harnessHandleId,
-                  leaseId: attemptId,
-                  purpose: 'interrupt',
-                  turnId,
-                },
-                interruptSignal
-              )
-              .catch(() => {});
-          }
-          if (sessionOpened) {
-            const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortStopMs)]);
-            await broker
-              .sendHarnessCommand(
-                sandboxBindingRef,
-                'session.close',
-                { launchId, harnessHandleId },
-                closeTimeout
-              )
-              .catch(() => {});
-            sessionOpened = false;
-          }
           await mutateExecutionSandboxLifecycleOffMain(
             dataRoot,
             {
@@ -2644,6 +3444,9 @@ export function createWorkerTurnRunner(deps: {
             },
             shutdown
           ).catch(() => {});
+          await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, slot.targetId, {
+            signal: shutdown,
+          }).catch(() => {});
           if (
             backendSessionState === 'materializing' ||
             backendSessionState === 'materialized' ||
@@ -2705,8 +3508,8 @@ export function createWorkerTurnRunner(deps: {
           broker.unregisterHarness(sandboxBindingRef);
         }
       } else {
-        // Collection or publication failed after Worker ended cleanly (A1): preserve live Sandbox,
-        // Volume attachment, and staged material on disk; hold attempt closing.
+        // Collection or publication failed while Sandbox is safely quiesced (A1): preserve live
+        // Sandbox, Volume attachment, and staged material on disk; hold attempt closing for recovery.
         await updateWorkerAttemptOffMain(
           dataRoot,
           {
@@ -2745,6 +3548,9 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         );
+        await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, slot.targetId, {
+          signal: shutdown,
+        }).catch(() => {});
         if (
           backendSessionState === 'materializing' ||
           backendSessionState === 'materialized' ||
@@ -2794,8 +3600,6 @@ export function createWorkerTurnRunner(deps: {
             sandboxRuntimeId: incarnationId,
             physicalEpoch: stopEpoch,
             receiptStoreId: stopStoreId,
-            workspaceCleanupVerified: true,
-            workspaceCleanupProof: committedCollectionProof ?? { kind: 'no-participant-launched' },
             stopProof: sandboxCreateAdmitted
               ? { kind: 'exact-stop', stopRequestId }
               : { kind: 'never-admitted' },
@@ -2828,6 +3632,7 @@ export function createWorkerTurnRunner(deps: {
           shutdown
         );
       } catch (error) {
+        cleanupNeedsReconcile = true;
         if (backendSessionState === 'cleanup-pending') {
           await mutateWorkerBackendSessionOffMain(dataRoot, {
             kind: 'transition',
@@ -2868,6 +3673,10 @@ export function createWorkerTurnRunner(deps: {
       closeInstructions(activeRunRecord);
       await Promise.race([activeRunRecord.steer?.settled, delay(STEER_SETTLE_MS, shutdown)]);
     }
+    // Release active-run ownership BEFORE publishing terminal Turn status so callers observing the
+    // terminal Turn can immediately reconcile or inspect any held Sandbox without a race window.
+    interruptRequested.delete(turnId);
+    activeRuns.delete(turnId);
     if (!shutdown.aborted) {
       const completedAt = new Date().toISOString();
       // The files of a Worker that ran and was stopped are gone. Its evidence says so.
@@ -2890,8 +3699,9 @@ export function createWorkerTurnRunner(deps: {
       });
     }
 
-    interruptRequested.delete(turnId);
-    activeRuns.delete(turnId);
+    if (cleanupNeedsReconcile && !shutdown.aborted) {
+      scheduleReconcileRetry();
+    }
     runDone.resolve();
   }
 
@@ -3270,259 +4080,21 @@ export function createWorkerTurnRunner(deps: {
 
     async collectAndReleaseHeldSandbox(sandboxRuntimeId, options) {
       const signal = options?.signal ?? shutdown;
-      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
-      const sandbox = openSandboxes.find((row) => row.sandboxRuntimeId === sandboxRuntimeId);
-      if (!sandbox) {
-        throw new OperationError('not_found', 'Held Sandbox was not found.', 404);
-      }
-      if (
-        !sandbox.workspaceId ||
-        !sandbox.threadId ||
-        !sandbox.turnId ||
-        !sandbox.launchId ||
-        !sandbox.packageSnapshotId ||
-        !sandbox.storageRef ||
-        !sandbox.scopeDigest ||
-        !sandbox.attachmentGeneration ||
-        !sandbox.workSlotRef ||
-        !sandbox.attemptId
-      ) {
-        throw new OperationError(
-          'recovery_required',
-          'Held Sandbox is missing required collection lineage.',
-          409
-        );
-      }
-      const readiness = hosts.readCurrentReadiness();
-      if (
-        !readiness ||
-        readiness.targetId !== sandbox.runtimeTargetId ||
-        readiness.physicalEpoch !== sandbox.originPhysicalEpoch
-      ) {
-        throw new OperationError(
-          'recovery_required',
-          'Host is not online on the held Sandbox origin physical Epoch.',
-          409
-        );
-      }
-      const identity = {
-        backendSessionId: sandbox.backendSessionId ?? sandbox.sandboxRuntimeId,
-        packageSnapshotId: sandbox.packageSnapshotId,
-      };
-      const collectionId = allocateEntityId('col');
-      const captureIdentity = {
-        workspaceId: sandbox.workspaceId,
-        storageRef: sandbox.storageRef,
-        scopeDigest: sandbox.scopeDigest,
-        workSlot: sandbox.workSlotRef,
-        attachmentGeneration: sandbox.attachmentGeneration,
-        sandboxId: sandbox.sandboxRuntimeId,
-        collectionId,
-        launchId: sandbox.launchId,
-        threadId: sandbox.threadId,
-        turnId: sandbox.turnId,
-        packageSnapshotId: sandbox.packageSnapshotId,
-      };
-      const captureDeadlineAt = Date.now() + executionBudgetMs;
-      const captureResult = await executeTurnTransferObject(
-        hosts.objectExchange,
-        'workspace.collect',
-        {
-          identity,
-          attemptId: sandbox.attemptId,
-          requestId: createNanoHostEffectRequest(identity, sandbox.attemptId, 'workspace.collect', {
-            mode: 'capture',
-            collectionId,
-          }).requestId,
-          carriage: {
-            sandboxId: sandbox.sandboxRuntimeId,
-            mode: 'capture',
-            storageRef: sandbox.storageRef,
-            scopeDigest: sandbox.scopeDigest,
-            attachmentGeneration: sandbox.attachmentGeneration,
-            workSlot: sandbox.workSlotRef,
-            collectionId,
-            ...(options?.acceptedBase ? { acceptedBase: options.acceptedBase } : {}),
-            ...(options?.previousHead ? { previousHead: options.previousHead } : {}),
-          },
-          deliveryDeadlineUnixMs: captureDeadlineAt,
-          signal,
-        }
-      );
-      const outcome = captureResult.outcome;
-      const wsWriteTarget = await workspaceTarget(dataRoot, sandbox.workspaceId, {
-        access: 'write',
+      const result = await reconcileOneSandbox(sandboxRuntimeId, {
+        explicit: true,
+        allowScan: true,
+        acceptedBase: options?.acceptedBase,
+        previousHead: options?.previousHead,
         signal,
       });
-      if (outcome === 'candidate') {
-        const staged = await readVerifiedStagedCandidate(captureResult, signal);
-        const { stagingPath: _stagingPath, ...durable } = captureResult;
-        const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
-        if (!parsedCapture.success || parsedCapture.data.outcome !== 'candidate') {
-          throw new OperationError(
-            'recovery_required',
-            'Recovered Workspace candidate observation is malformed.',
-            409
-          );
-        }
-        await getCoreStorageClient(dataRoot).write(
-          wsWriteTarget,
-          filesSyncStorageOperations.ops.capturePublish,
-          {
-            workspaceId: sandbox.workspaceId,
-            caller: CORE_CALLER,
-            capture: {
-              action: 'accept',
-              identity: captureIdentity,
-              source: null,
-              result: parsedCapture.data,
-              idleAnchor: null,
-            },
-            candidateBytes: staged.bytes,
-          },
-          { signal }
-        );
-        await removePrivateTree(dirname(staged.path)).catch(() => {});
-      } else if (outcome === 'no_new_head' || outcome === 'empty') {
-        const { stagingPath: _stagingPath, ...durable } = captureResult;
-        const parsedCapture = WorkspaceCaptureObservationSchema.safeParse(durable);
-        if (!parsedCapture.success || parsedCapture.data.outcome !== outcome) {
-          throw new OperationError(
-            'recovery_required',
-            'Recovered Workspace capture observation is malformed.',
-            409
-          );
-        }
-        await getCoreStorageClient(dataRoot).write(
-          wsWriteTarget,
-          filesSyncStorageOperations.ops.capturePublish,
-          {
-            workspaceId: sandbox.workspaceId,
-            caller: CORE_CALLER,
-            capture: {
-              action: 'accept',
-              identity: captureIdentity,
-              source: null,
-              result: parsedCapture.data,
-              idleAnchor: null,
-            },
-            candidateBytes: null,
-          },
-          { signal }
-        );
-      } else {
-        throw new OperationError(
-          'workspace_collection_failed',
-          `Held Sandbox Workspace collection did not succeed (outcome: ${String(outcome ?? 'unknown')}).`,
-          409
-        );
-      }
-
-      // Collection is now durably committed in Workspace storage: physically stop and release Sandbox + Volume.
-      const stopRequestId =
-        sandbox.stopRequestId ??
-        deriveNanoHostSandboxDeleteRequestId(identity, sandbox.attemptId, sandbox.sandboxRuntimeId);
-      if (sandbox.lifecycleState !== 'closing' && sandbox.lifecycleState !== 'lost') {
-        await mutateExecutionSandboxLifecycleOffMain(
-          dataRoot,
-          {
-            kind: 'begin-stop',
-            sandboxRuntimeId: sandbox.sandboxRuntimeId,
-            stopRequestId,
-            stopDeadlineAt: new Date(Date.now() + stopWaitMs).toISOString(),
-          },
-          signal
-        );
-      }
-      const stopSignal = AbortSignal.any([signal, AbortSignal.timeout(stopWaitMs)]);
-      const deleteResult = await executeTurnSandboxObject(
-        hosts.objectExchange,
-        NANOHOST_SANDBOX_DELETE_OPERATION,
-        {
-          identity,
-          attemptId: sandbox.attemptId,
-          originPhysicalEpoch: sandbox.originPhysicalEpoch,
-          requestId: stopRequestId,
-          carriage: { sandboxId: sandbox.sandboxRuntimeId },
-          signal: stopSignal,
-        }
-      );
-      const postReadiness = hosts.readCurrentReadiness();
-      if (
-        !postReadiness ||
-        postReadiness.physicalEpoch !== sandbox.originPhysicalEpoch ||
-        !isVerifiedExactSandboxStop(
-          deleteResult,
-          sandbox.originPhysicalEpoch,
-          sandbox.sandboxRuntimeId
-        )
-      ) {
+      if (!result.collection) {
         throw new OperationError(
           'recovery_required',
-          'Host did not return exact same-Epoch stop proof for held Sandbox release.',
+          'Held Sandbox collection did not produce a verified Files receipt.',
           409
         );
       }
-      await mutateExecutionSandboxLifecycleOffMain(
-        dataRoot,
-        {
-          kind: 'complete-stop',
-          sandboxRuntimeId: sandbox.sandboxRuntimeId,
-          physicalEpoch: postReadiness.physicalEpoch,
-          receiptStoreId: postReadiness.receiptStoreId,
-          workspaceCleanupVerified: true,
-          workspaceCleanupProof: {
-            kind: 'collection-committed',
-            collectionId,
-            storageRef: sandbox.storageRef,
-            workSlot: sandbox.workSlotRef,
-          },
-          stopProof: { kind: 'exact-stop', stopRequestId },
-        },
-        signal
-      );
-      let currentBackendState = sandbox.backendState;
-      if (
-        currentBackendState === 'materializing' ||
-        currentBackendState === 'materialized' ||
-        currentBackendState === 'launching'
-      ) {
-        await mutateWorkerBackendSessionOffMain(dataRoot, {
-          kind: 'transition',
-          attemptId: sandbox.attemptId,
-          fromState: currentBackendState,
-          toState: 'cleanup-pending',
-        }).catch(() => {});
-        currentBackendState = 'cleanup-pending';
-      }
-      if (currentBackendState === 'cleanup-pending') {
-        await mutateWorkerBackendSessionOffMain(dataRoot, {
-          kind: 'transition',
-          attemptId: sandbox.attemptId,
-          fromState: 'cleanup-pending',
-          toState: 'physical-cleaned',
-        }).catch(() => {});
-        currentBackendState = 'physical-cleaned';
-      }
-      if (currentBackendState === 'physical-cleaned') {
-        await mutateWorkerBackendSessionOffMain(dataRoot, {
-          kind: 'transition',
-          attemptId: sandbox.attemptId,
-          fromState: 'physical-cleaned',
-          toState: 'cleaned',
-        }).catch(() => {});
-      }
-      await updateWorkerAttemptOffMain(
-        dataRoot,
-        {
-          kind: 'close',
-          attemptId: sandbox.attemptId,
-          terminalCause: 'workspace_collection_recovered',
-        },
-        signal
-      ).catch(() => {});
-      notifyPump();
-      return { collectionId, outcome };
+      return result.collection;
     },
 
     async recover() {
@@ -3541,11 +4113,13 @@ export function createWorkerTurnRunner(deps: {
       const sandboxTurnIds = new Set(
         openSandboxes.map((s) => s.turnId).filter((id): id is string => id !== null)
       );
+      const unfinishedTurnIds = new Set<string>();
 
       for (const target of targets) {
         const workspaceId = target.dbKey.slice('workspace:'.length);
         const unfinished = await listUnfinishedWorkerTurnsOffMain(dataRoot, workspaceId, shutdown);
         for (const row of unfinished) {
+          unfinishedTurnIds.add(row.turnId);
           const attempt = attemptByTurnId.get(row.turnId);
           const launched =
             row.status !== 'Queued' ||
@@ -3690,28 +4264,73 @@ export function createWorkerTurnRunner(deps: {
           }
         }
       }
+
+      // CR-PLACE-RELEASE-1222 (A1): Before serving the first /objects/exchange or any JOIN/bind,
+      // lock EVERY busy/allocating Sandbox to whole-stop (begin-stop: S2/S6/S7 or S3/S8/S9) and
+      // advance its standing host_desired_objects row from 'run' to 'absent' (or Mark-0 'forget').
+      // Preserve cleanly quiescent mounted collection-hold Sandboxes so source bytes stay readable.
+      const postTurnSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
+      for (const sandbox of postTurnSandboxes) {
+        if (isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId)) continue;
+        if (isQuiescentCollectionHoldSandbox(sandbox, unfinishedTurnIds)) continue;
+        if (sandbox.attemptId && sandbox.attemptPhase === 'open') {
+          await updateWorkerAttemptOffMain(
+            dataRoot,
+            {
+              kind: 'closing',
+              attemptId: sandbox.attemptId,
+              disposition: 'unknown',
+              terminalCause: 'core_restarted_during_execution',
+            },
+            shutdown
+          ).catch(() => {});
+        }
+        if (sandbox.lifecycleState === 'allocating' || sandbox.lifecycleState === 'open') {
+          const backendSessionId = sandbox.backendSessionId ?? sandbox.sandboxRuntimeId;
+          const packageSnapshotId = sandbox.packageSnapshotId ?? sandbox.sandboxRuntimeId;
+          const attemptId = sandbox.attemptId ?? sandbox.sandboxRuntimeId;
+          const stopRequestId =
+            sandbox.stopRequestId ??
+            deriveNanoHostSandboxDeleteRequestId(
+              { backendSessionId, packageSnapshotId },
+              attemptId,
+              sandbox.sandboxRuntimeId
+            );
+          const stopDeadlineAt =
+            sandbox.stopDeadlineAt ?? new Date(Date.now() + stopWaitMs).toISOString();
+          await mutateExecutionSandboxLifecycleOffMain(
+            dataRoot,
+            {
+              kind: 'begin-stop',
+              sandboxRuntimeId: sandbox.sandboxRuntimeId,
+              stopRequestId,
+              stopDeadlineAt,
+            },
+            shutdown
+          );
+        }
+      }
+      await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, undefined, {
+        signal: shutdown,
+      });
+      await settlePostStoppedTailItems(shutdown);
     },
 
     start() {
       if (queue.length > 0) notifyPump();
-      // Background cleanup ONLY for pre-launch lingering Sandboxes with no outstanding Worker data.
-      void listOpenExecutionSandboxesOffMain(dataRoot, shutdown)
-        .then((openSandboxes) => {
-          for (const sandbox of openSandboxes) {
-            if (!sandboxRequiresWorkspaceCollection(sandbox)) {
-              void stopLingeringSandbox(sandbox).catch(() => {});
-            }
-          }
-        })
-        .catch(() => {});
+      void triggerReconcileUnreleasedSandboxes();
     },
 
     async stop() {
+      clearReconcileRetry();
       wakeWaiter?.();
       wakeWaiter = null;
       for (const run of activeRuns.values()) {
         broker.unregisterWorkerSession(run.snapshotId);
         broker.unregisterHarness(run.sandboxBindingRef);
+      }
+      if (reconcileAllInFlight) {
+        await Promise.race([reconcileAllInFlight, delay(2_000)]);
       }
       if (pumpPromise) {
         await Promise.race([pumpPromise, delay(2_000)]);

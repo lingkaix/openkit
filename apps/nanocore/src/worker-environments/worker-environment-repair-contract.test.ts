@@ -361,7 +361,6 @@ async function seedMaterializedIdleVolume(input: {
     sandboxRuntimeId,
     physicalEpoch: input.physicalEpoch,
     receiptStoreId: input.receiptStoreId,
-    workspaceCleanupVerified: true,
     stopProof: { kind: 'exact-stop', stopRequestId },
   });
   const idle = await readWorkerStorageBindingOffMain(input.dataRoot, storageRef);

@@ -346,6 +346,12 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
           if (cmd.operation === 'turn.start' && state.dropTurnStartReply) {
             return;
           }
+          if (
+            (state.silentAfterStart || state.silentOnInterrupt) &&
+            (cmd.operation === 'turn.interrupt' || cmd.operation === 'session.close')
+          ) {
+            return;
+          }
           const resultBody =
             cmd.operation === 'session.open'
               ? {
@@ -453,6 +459,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
       readonly spec: {
         readonly incarnationId: string;
         readonly sandboxId: string;
+        readonly attemptId: string;
         readonly createRequestId: string;
         readonly deleteRequestId: string;
         readonly sandboxBindingRef: string;
@@ -468,22 +475,66 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
     }) => {
       state.createCalls += 1;
       const { spec } = req;
-      const phase = state.unknownCreateNext ? 'unknown' : 'running';
+      const status = state.unknownCreateNext
+        ? {
+            id: spec.incarnationId,
+            kind: 'sandbox',
+            phase: 'unknown',
+            attempt: 1,
+            what: 'sandbox_create',
+            inspection: 'pending',
+          }
+        : {
+            id: spec.incarnationId,
+            kind: 'sandbox',
+            phase: 'running',
+            attempt: 1,
+            facts: {},
+          };
+      const meta = {
+        originalExecutionRef: null,
+        attemptId: spec.attemptId,
+        createRequestId: spec.createRequestId,
+        stopMode: null,
+        idleDeleteReceiptRequired: false,
+        bridgeCloseObligationRegistered: false,
+        deleteObligationRegistered: false,
+        retainedExactStopProof: null,
+        runSentRevision: 1,
+        absentSentRevision: null,
+        forgetSentRevision: null,
+        refusedEvidence: [],
+      };
+      fixture.core
+        .prepare(
+          `INSERT INTO host_desired_revisions (
+             target_id, revision, last_sync_epoch, last_sync_generation, last_sync_seq,
+             last_sync_digest, last_sent_revision, updated_at, schema_version
+           ) VALUES (?, 1, ?, 1, 1, ?, 1, ?, 1)
+           ON CONFLICT(target_id) DO UPDATE SET
+             revision = MAX(revision, 1),
+             last_sent_revision = MAX(COALESCE(last_sent_revision, 0), 1),
+             updated_at = excluded.updated_at`
+        )
+        .run(targetId, physicalEpoch, '0'.repeat(64), now);
       fixture.core
         .prepare(
           `INSERT OR REPLACE INTO host_desired_objects (
              target_id, object_id, kind, want, spec_json, spec_digest,
-             desired_revision, ever_contacted, origin_epoch_id, last_status_json,
+             desired_revision, ever_contacted, origin_epoch_id, settlement_meta_json,
+             last_observed_epoch, last_observed_seq, last_status_json,
              created_at, updated_at, schema_version
-           ) VALUES (?, ?, 'sandbox', 'run', ?, ?, 1, 1, ?, ?, ?, ?, 1)`
+           ) VALUES (?, ?, 'sandbox', 'run', ?, ?, 1, 2, ?, ?, ?, 1, ?, ?, ?, 1)`
         )
         .run(
           targetId,
           spec.incarnationId,
           JSON.stringify(spec),
-          `sha256:${'a'.repeat(64)}`,
+          sha256CanonicalJson(spec),
           physicalEpoch,
-          JSON.stringify({ id: spec.incarnationId, kind: 'sandbox', phase }),
+          JSON.stringify(meta),
+          physicalEpoch,
+          JSON.stringify(status),
           now,
           now
         );
@@ -539,17 +590,51 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
         observingPhysicalEpoch: physicalEpoch,
         writerObservation: {},
       };
+      const currentRow = fixture.core
+        .prepare(
+          `SELECT desired_revision AS desiredRevision, settlement_meta_json AS settlementMetaJson
+           FROM host_desired_objects
+           WHERE target_id = ? AND object_id = ?`
+        )
+        .get(targetId, req.incarnationId) as
+        | { readonly desiredRevision: number; readonly settlementMetaJson: string | null }
+        | undefined;
+      const rev = Math.max(2, currentRow?.desiredRevision ?? 2);
+      const parsedMeta = currentRow?.settlementMetaJson
+        ? (JSON.parse(currentRow.settlementMetaJson) as Record<string, unknown>)
+        : {};
+      const nextMeta = {
+        ...parsedMeta,
+        absentSentRevision: rev,
+        retainedExactStopProof: proof,
+      };
+      const stopNow = new Date().toISOString();
+      fixture.core
+        .prepare(
+          `UPDATE host_desired_revisions
+           SET revision = MAX(revision, ?),
+               last_sent_revision = MAX(COALESCE(last_sent_revision, 0), ?),
+               last_sync_seq = COALESCE(last_sync_seq, 1) + 1,
+               updated_at = ?
+           WHERE target_id = ?`
+        )
+        .run(rev, rev, stopNow, targetId);
       fixture.core
         .prepare(
           `UPDATE host_desired_objects
            SET want = 'absent',
+               desired_revision = ?,
+               settlement_meta_json = ?,
+               last_observed_seq = COALESCE(last_observed_seq, 1) + 1,
                last_status_json = ?,
                updated_at = ?
            WHERE target_id = ? AND object_id = ?`
         )
         .run(
+          rev,
+          JSON.stringify(nextMeta),
           JSON.stringify({ id: req.incarnationId, kind: 'sandbox', phase: 'absent', proof }),
-          new Date().toISOString(),
+          stopNow,
           targetId,
           req.incarnationId
         );
@@ -1176,15 +1261,13 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(h.state.deleteCalls).toBe(0);
     expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
 
-    // Storage complete-stop MUST refuse release without collection-committed proof when a participant joined.
+    // Storage complete-stop MUST refuse release without Core-verified Files handoff when a participant joined.
     await expect(
       mutateExecutionSandboxLifecycleOffMain(h.fixture.dataRoot, {
         kind: 'complete-stop',
         sandboxRuntimeId: heldId,
         physicalEpoch: h.physicalEpoch,
         receiptStoreId: h.receiptStoreId,
-        workspaceCleanupVerified: true,
-        workspaceCleanupProof: { kind: 'no-participant-launched' },
         stopProof: { kind: 'exact-stop', stopRequestId: 'req_unproved_stop' },
       })
     ).rejects.toMatchObject({ code: 'recovery_required' });

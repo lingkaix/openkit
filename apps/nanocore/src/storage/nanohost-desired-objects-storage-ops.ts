@@ -25,6 +25,7 @@ import {
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadTx,
+  type StorageWriteTx,
 } from './core-write-operation-table.js';
 import type { DesiredAuthoritativeReadyContext } from './desired-object-decide.js';
 import {
@@ -74,6 +75,11 @@ const ReconcileOutboxPayloadSchema = z.strictObject({
   objectId: z.string().min(1),
   handoffKind: z.enum(['image-prepared', 'sandbox-runtime', 'storage-binding']),
   pinnedReady: PinnedReadySchema.optional(),
+});
+
+const WithdrawClosedSandboxesPayloadSchema = z.strictObject({
+  targetId: z.string().min(1).optional(),
+  observedAt: z.string().min(1).optional(),
 });
 
 const RecordImageSettlementPayloadSchema = z.strictObject({
@@ -529,11 +535,17 @@ function createOffMainObligationHooks(
             readonly originPhysicalEpoch: string;
             readonly createRequestId: string | null;
             readonly sandboxBindingRef: string;
+            readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
+            readonly wholeRetirementPinned: number;
           }>(
             `SELECT runtime_target_id AS runtimeTargetId,
                     origin_physical_epoch AS originPhysicalEpoch,
                     create_request_id AS createRequestId,
-                    sandbox_binding_ref AS sandboxBindingRef
+                    sandbox_binding_ref AS sandboxBindingRef,
+                    lifecycle_state AS lifecycleState,
+                    stop_request_id AS stopRequestId,
+                    whole_retirement_pinned AS wholeRetirementPinned
              FROM sandbox_runtime_records
              WHERE sandbox_runtime_id = ?`,
             spec.incarnationId
@@ -543,11 +555,15 @@ function createOffMainObligationHooks(
             sandbox.runtimeTargetId !== query.targetId ||
             sandbox.originPhysicalEpoch !== spec.originPhysicalEpoch ||
             sandbox.createRequestId !== spec.createRequestId ||
-            sandbox.sandboxBindingRef !== spec.sandboxBindingRef
+            sandbox.sandboxBindingRef !== spec.sandboxBindingRef ||
+            (!query.desiredRowExists &&
+              (sandbox.lifecycleState !== 'allocating' ||
+                sandbox.stopRequestId !== null ||
+                sandbox.wholeRetirementPinned !== 0))
           ) {
             throw new NanoHostDesiredObjectsRefusal(
               'nanohost_object_protocol_fault',
-              `Sandbox allocation ${spec.incarnationId} does not match its reserved NanoHost Sandbox record.`
+              `Sandbox allocation ${spec.incarnationId} does not match its open reserved NanoHost Sandbox record.`
             );
           }
           return {
@@ -650,6 +666,91 @@ function verifyCommittedCoreImageHandoffInTx(
     proj.originalExecutionRef === null &&
     proj.acquisitionDecisionDigest === null
   );
+}
+
+function withdrawClosedSandboxesInCoreTx(
+  tx: StorageWriteTx,
+  readTx: StorageReadTx,
+  ownerTx: StorageReadTx | undefined,
+  hooks: HostDesiredSyncObligationHooks,
+  targetId: string | undefined,
+  observedAt: string
+): readonly { readonly targetId: string; readonly objectId: string; readonly revision: number }[] {
+  const candidates = targetId
+    ? readTx.all<{ readonly targetId: string; readonly objectId: string }>(
+        `SELECT target_id AS targetId, object_id AS objectId
+         FROM host_desired_objects
+         WHERE target_id = ? AND kind = 'sandbox' AND want = 'run'
+         ORDER BY target_id ASC, object_id ASC`,
+        targetId
+      )
+    : readTx.all<{ readonly targetId: string; readonly objectId: string }>(
+        `SELECT target_id AS targetId, object_id AS objectId
+         FROM host_desired_objects
+         WHERE kind = 'sandbox' AND want = 'run'
+         ORDER BY target_id ASC, object_id ASC`
+      );
+  if (candidates.length === 0) return [];
+  if (!ownerTx) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Hosts',
+      check: 'hosts.desired-objects.withdraw-closed-sandboxes-nanohost-unavailable',
+      stage: 'load',
+    });
+  }
+  const withdrawn: {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly revision: number;
+  }[] = [];
+  for (const row of candidates) {
+    const sandbox = ownerTx.get<{
+      readonly lifecycleState: string;
+      readonly stopRequestId: string | null;
+      readonly wholeRetirementPinned: number;
+    }>(
+      `SELECT lifecycle_state AS lifecycleState,
+              stop_request_id AS stopRequestId,
+              whole_retirement_pinned AS wholeRetirementPinned
+       FROM sandbox_runtime_records
+       WHERE sandbox_runtime_id = ?`,
+      row.objectId
+    );
+    const shouldWithdraw =
+      sandbox !== undefined &&
+      (sandbox.lifecycleState === 'closing' ||
+        sandbox.lifecycleState === 'lost' ||
+        sandbox.lifecycleState === 'stopped' ||
+        sandbox.stopRequestId !== null ||
+        sandbox.wholeRetirementPinned !== 0);
+    if (!shouldWithdraw) continue;
+    const reply = applyNanoHostDesiredObjectsMutation(
+      tx,
+      readTx,
+      {
+        kind: 'advance-want',
+        targetId: row.targetId,
+        objectId: row.objectId,
+        want: 'absent',
+        settlementMetaPatch: {
+          stopMode: 'live',
+          deleteObligationRegistered: true,
+        },
+        advanceRequestId: `withdraw-closed:${row.targetId}:${row.objectId}`,
+      },
+      hooks,
+      null,
+      observedAt
+    );
+    if (reply.kind === 'advance-want') {
+      withdrawn.push({
+        targetId: row.targetId,
+        objectId: row.objectId,
+        revision: reply.revision,
+      });
+    }
+  }
+  return withdrawn;
 }
 
 /** Sealed Hosts operations for `host_desired_*` on `core.sqlite` and `worker_image_settlements` on `nanohost.sqlite`. */
@@ -833,6 +934,19 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
         const hooks = createOffMainObligationHooks(ctx.readTx, ctx.ownerTx, input.pinnedReady);
         if (input.mutation.kind === 'apply-sync') {
           const { targetId, inventory } = input.mutation;
+          const observedAt = input.observedAt ?? ctx.now;
+          // CR-PLACE-RELEASE-1222: Derive outbound Host Sandbox instructions strictly from
+          // durable Sandbox records before serving the first or any subsequent /objects/exchange.
+          // If a cross-DB crash or fault left a closing/lost/stopped Sandbox at want='run',
+          // advance it to want='absent' (or Mark-0 forget) atomically here so stale 'run' never leaves Core.
+          withdrawClosedSandboxesInCoreTx(
+            ctx.tx,
+            ctx.readTx,
+            ctx.ownerTx,
+            hooks,
+            targetId,
+            observedAt
+          );
           const lastSync = readNanoHostLastSync(ctx.readTx, targetId);
           const inventoryDigest = sha256CanonicalJson(inventory);
           if (
@@ -928,6 +1042,57 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
         );
       } catch (error) {
         mapDesiredObjectsRefusal(error, 'hosts.desired-objects.mutate');
+      }
+    },
+  },
+
+  withdrawClosedSandboxes: {
+    kind: 'write',
+    op: 'hosts.desired-objects.withdraw-closed-sandboxes',
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
+    validateInput: (payload: unknown) => {
+      const parsed = WithdrawClosedSandboxesPayloadSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.withdraw-closed-sandboxes',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as readonly {
+        readonly targetId: string;
+        readonly objectId: string;
+        readonly revision: number;
+      }[],
+    answer: {
+      requested: (_ctx, input: z.infer<typeof WithdrawClosedSandboxesPayloadSchema>) =>
+        input.targetId ?? 'all',
+      key: (_value: unknown, input: z.infer<typeof WithdrawClosedSandboxesPayloadSchema>) =>
+        input.targetId ?? 'all',
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx, input: z.infer<typeof WithdrawClosedSandboxesPayloadSchema>) => {
+      try {
+        const hooks = createOffMainObligationHooks(ctx.readTx, ctx.ownerTx, null);
+        return withdrawClosedSandboxesInCoreTx(
+          ctx.tx,
+          ctx.readTx,
+          ctx.ownerTx,
+          hooks,
+          input.targetId,
+          input.observedAt ?? ctx.now
+        );
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.withdraw-closed-sandboxes');
       }
     },
   },
@@ -1361,6 +1526,34 @@ export async function mutateNanoHostDesiredObjectsOffMain(
       mutation: input.mutation,
       pinnedReady: input.pinnedReady,
       ...(input.observedAt ? { observedAt: input.observedAt } : {}),
+    },
+    options
+  );
+  return value;
+}
+
+/** Advances any durable Sandbox desired objects whose NanoHost Sandbox record is closing, lost, or stopped from `run` to `absent` (or Mark-0 `forget`). */
+export async function withdrawClosedSandboxDesiredObjectsOffMain(
+  dataRoot: string,
+  targetId?: string,
+  options?: {
+    readonly observedAt?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
+  }
+): Promise<
+  readonly {
+    readonly targetId: string;
+    readonly objectId: string;
+    readonly revision: number;
+  }[]
+> {
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.withdrawClosedSandboxes,
+    {
+      ...(targetId ? { targetId } : {}),
+      ...(options?.observedAt ? { observedAt: options.observedAt } : {}),
     },
     options
   );
