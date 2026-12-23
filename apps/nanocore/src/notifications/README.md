@@ -8,4 +8,4 @@ Core startup records each interrupted claim as `delivery-unknown` before scannin
 
 A claim commits before transport contact. The [Discord transport](../channels/discord-rest.ts) checks current access and the binding again before sending an App link. A proved no-send failure permits an explicit retry with that exact attempt ID. An unknown result never permits an automatic retry.
 
-Run `pnpm --filter @openkit/nanocore exec vitest run src/channels/discord-storage.test.ts src/channels/discord-pending.test.ts src/channels/discord-rest.test.ts`. The tests use isolated databases, signed requests to a local Core and a fake transport.
+Run `pnpm --filter @openkit/nanocore exec vitest run src/storage/discord-storage.test.ts src/channels/discord-pending.test.ts src/channels/discord-rest.test.ts`. The tests use isolated databases, signed requests to a local Core and a fake transport.
