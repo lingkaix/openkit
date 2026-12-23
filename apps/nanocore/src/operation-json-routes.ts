@@ -131,8 +131,8 @@ function readRequestId(
   );
 }
 
-/** Takes the request identity of a mutation from its header, and refuses a different one in the body. */
-function bindRequestId(
+/** Gives a mutation the identity of its request, and refuses a different one in the input. */
+export function bindRequestId(
   id: JsonOperationId,
   definition: OperationDefinition,
   body: unknown,
@@ -153,7 +153,7 @@ function bindRequestId(
   )
     throw new OperationError(
       'bound_input_conflict',
-      'Request identity conflicts with its header.',
+      'The input names another requestId than the request.',
       403
     );
   return 'requestId' in definition.inputSchema.shape ? { ...args, requestId } : args;

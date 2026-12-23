@@ -1,5 +1,6 @@
 import type { CoreMode } from '../config/mode.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
+import type { Actor } from './identity.js';
 import {
   isCanonicalUserActiveOffMain,
   resolveSessionDeploymentAdminTokenIdOffMain,
@@ -18,11 +19,14 @@ export function createRequestAuthentication(input: {
   /** The one person of a local deployment. */
   readonly localUserId?: string | undefined;
   readonly betterAuth?: BetterAuthServer | undefined;
+  /** Records that `/mcp` refused a valid Token because of its kind. */
+  readonly deniedMcp?: ((actor: Actor) => Promise<void>) | undefined;
 }): ReturnType<typeof createAuthMiddleware> {
-  const { dataRoot, mode, localUserId, betterAuth } = input;
+  const { dataRoot, mode, localUserId, betterAuth, deniedMcp } = input;
   return createAuthMiddleware(mode, betterAuth, {
     dataRoot,
     ...(localUserId === undefined ? {} : { localUserId }),
+    ...(deniedMcp ? { deniedMcp } : {}),
     canonicalUserActive: (userId) => isCanonicalUserActiveOffMain(dataRoot, userId),
     sessionDeploymentAdmin: (userId) =>
       resolveSessionDeploymentAdminTokenIdOffMain(dataRoot, userId),

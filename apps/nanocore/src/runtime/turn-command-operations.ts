@@ -166,7 +166,9 @@ export function admitWorkerTurn(
   turn: Pick<Turn, 'id' | 'triggerActor'> & {
     readonly triggerSource: NonNullable<Turn['triggerSource']>;
   },
-  facts: WorkerTurnFacts
+  facts: WorkerTurnFacts,
+  /** Where the message came in. */
+  ingress: 'api' | 'remote-mcp' = 'api'
 ): void {
   const { owner, now } = writer;
   const threadId = thread.thread.id;
@@ -205,7 +207,7 @@ export function admitWorkerTurn(
       threadId,
       turnId: turn.id,
       type: 'user-message',
-      ingress: 'api',
+      ingress,
       status: 'completed',
       actor: turn.triggerActor,
       text: facts.text,
@@ -338,7 +340,8 @@ function startCommand(command: StartCommand) {
               ? { kind: 'handoff', summary: 'Task Worker handoff.' }
               : { kind: 'user-input', summary: 'Direct Worker input.' },
         },
-        input.facts
+        input.facts,
+        input.ingress
       );
       audit(ctx, input, command, input.threadId, 'Turn accepted.', id);
     },

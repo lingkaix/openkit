@@ -1616,7 +1616,7 @@ export async function draftUserMemoryProposalAsync(input: {
         externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
           loaded.notebook,
           baseRevision,
-          producer
+          { actorRef: producer }
         ),
       },
     });
@@ -1950,7 +1950,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
         loaded.notebook,
         baseRevision,
-        producer
+        { actorRef: producer, ingress: context.ingress }
       ),
     };
     const candidateRevision = await loaded.notebook.prepareAsync({
@@ -2798,7 +2798,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
               loaded.notebook,
               loaded.notebookRevision,
-              producer
+              { actorRef: producer, ingress: context.ingress }
             ),
           };
           const candidateRevision = await loaded.notebook.prepareSourcePointersAsync({

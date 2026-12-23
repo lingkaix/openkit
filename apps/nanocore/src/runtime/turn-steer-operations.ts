@@ -301,7 +301,7 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
         threadId,
         turnId,
         type: 'user-message',
-        ingress: 'api',
+        ingress: input.ingress ?? 'api',
         status: 'in_progress',
         actor,
         text: input.text,

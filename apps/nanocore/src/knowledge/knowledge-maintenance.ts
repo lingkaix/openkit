@@ -667,6 +667,7 @@ export function createNotebookMaintenance(
         name: home.threadName,
         request: instructionsOf(home, task),
         asking: isAskedHere ? asking : null,
+        ingress: context.ingress,
         ...(asking && !isAskedHere
           ? {
               askingElsewhere: {

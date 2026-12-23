@@ -10,6 +10,7 @@ import type { CoreComposition } from './composition/compose.js';
 import type { CoreApp } from './composition/core-module.js';
 import { createAppOpenApiDocument } from './openapi.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
+import { recordRemoteMcpRequest } from './remote-mcp-audit.js';
 import { createHttpTelemetryMiddleware } from './telemetry.js';
 
 const CONTENT_SECURITY_POLICY = "script-src 'self'; object-src 'none'; base-uri 'self'";
@@ -63,7 +64,13 @@ export function createApp(input: {
   });
   for (const module of modules) module.selfAuthenticatedRoutes?.(app, browserOrigin);
 
-  const authenticate = createRequestAuthentication({ dataRoot, mode, localUserId, betterAuth });
+  const authenticate = createRequestAuthentication({
+    dataRoot,
+    mode,
+    localUserId,
+    betterAuth,
+    deniedMcp: (actor) => recordRemoteMcpRequest(services.admission, actor, { outcome: 'denied' }),
+  });
   app.use('/mcp', async (c, next) => {
     await next();
     c.res.headers.set('Cache-Control', 'no-store');

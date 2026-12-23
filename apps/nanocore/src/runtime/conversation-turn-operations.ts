@@ -292,7 +292,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         threadId,
         turnId,
         type: 'user-message',
-        ingress: 'api',
+        ingress: input.ingress ?? 'api',
         status: 'completed',
         actor,
         text: input.text,

@@ -37,6 +37,7 @@ export interface AssistantMessage {
   readonly actor: Actor;
   readonly actorRef: ActorRef;
   readonly authentication: ConversationMessage['authentication'];
+  readonly ingress?: ConversationMessage['ingress'];
 }
 
 /** The Personal Assistant: it answers in the private conversation, or in a shared one that exists. */
@@ -131,6 +132,7 @@ export function createAssistantReplies(
     actorRef,
     authentication,
     history,
+    ingress,
     request,
     thread,
   }: AssistantMessage): ConversationMessage {
@@ -139,6 +141,7 @@ export function createAssistantReplies(
       userId: actor.userId,
       actor: actorRef,
       authentication,
+      ingress,
       requestId: request.requestId,
       entryPath: 'conversation',
       threadId: thread.id,

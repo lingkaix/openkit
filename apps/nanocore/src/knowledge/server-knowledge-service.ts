@@ -350,11 +350,9 @@ export async function keepServerSource(
         authority,
         changeRequest: { requestId, inputDigest },
         sourceReferences: [],
-        externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
-          notebook,
-          baseRevision,
-          producer
-        ),
+        externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(notebook, baseRevision, {
+          actorRef: producer,
+        }),
       },
     });
     const admission = {
@@ -403,11 +401,9 @@ async function prepareEdit(
       producer,
       authority,
       sourceReferences: [...sourceReferences],
-      externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
-        notebook,
-        baseRevision,
-        producer
-      ),
+      externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(notebook, baseRevision, {
+        actorRef: producer,
+      }),
     },
   });
   return { changes, sourceReferences: [...sourceReferences], inputDigest, candidateRevision };

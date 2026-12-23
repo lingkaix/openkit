@@ -471,7 +471,7 @@ function createPublicGateFixture(
         if (Object.hasOwn(rawBody, 'requestId') && rawBody.requestId !== headerRequestId) {
           throw new OperationError(
             'bound_input_conflict',
-            'Request identity conflicts with its header.',
+            'The input names another requestId than the request.',
             403
           );
         }

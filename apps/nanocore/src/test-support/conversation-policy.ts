@@ -32,6 +32,32 @@ export function arrangeConversationPolicy(
   );
 }
 
+/** Turns one group of entries off for the whole server, as an administrator does. */
+export function arrangeSwitchedOff(
+  dataRoot: string,
+  administratorId: string,
+  group: string
+): Promise<void> {
+  const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
+  return arrangePolicy(dataRoot, administratorId, [
+    {
+      id: `route-group-switch.${group}`,
+      effect: 'prohibit',
+      scope: {
+        subjects: [personOf(administratorId)],
+        actions: ['workspace.configure'],
+        resources: [
+          {
+            kind: 'container',
+            container: { owner: server.owner, kind: 'route-group-switch', id: group },
+          },
+        ],
+      },
+      lifetime: { anchor: server },
+    },
+  ]);
+}
+
 /** Restricts one Tool for the work of one person in one Workspace. */
 export function arrangeToolRestriction(
   dataRoot: string,

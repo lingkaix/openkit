@@ -394,21 +394,26 @@ export async function readHeadOffMain(
 
 /**
  * Resolves carried external influence (`docs/core/knowledge.md:181`) from the exact parent
- * revision(s) and writing actor. Absent or unknown ancestry counts as influenced.
+ * revision(s) and who writes. Absent or unknown ancestry counts as influenced, and so does what an
+ * outside agent of a person sends (`A-PRT-46`).
  */
 export async function resolveInheritedNotebookInfluenceAsync(
   notebook: KnowledgeNotebook,
   baseRevision: string,
-  producer: ActorRef,
+  writer: {
+    readonly actorRef: ActorRef;
+    readonly ingress?: AdmittedOperationContext['ingress'] | undefined;
+  },
   extraParentRevisions: readonly string[] = []
 ): Promise<boolean> {
+  if (writer.ingress === 'remote-mcp') return true;
   for (const revision of [baseRevision, ...extraParentRevisions]) {
     const inspected = await notebook.inspectRevisionAsync(revision);
     if (inspected.metadata.externallyInfluenced !== false) {
       return true;
     }
   }
-  return producer.kind !== 'user';
+  return writer.actorRef.kind !== 'user';
 }
 
 /** Verifies that a published Git revision exists on published ancestry and matches expected metadata. */
@@ -940,7 +945,7 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
       loaded.notebook,
       baseRevision,
-      actor,
+      context,
       input.extraInfluenceRevisions
     );
     const metadata: NotebookCommitMetadata = {
@@ -1103,7 +1108,7 @@ export async function proposeMaintainedNotebook(
         externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
           loaded.notebook,
           baseRevision,
-          actor
+          context
         ),
       },
     });
@@ -1412,7 +1417,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
             loaded.notebook,
             loaded.head.notebookCommit,
-            actor
+            context
           );
           const candidateRevision = await loaded.notebook.prepareSourcePointersAsync({
             baseRevision: loaded.head.notebookCommit,
@@ -2238,7 +2243,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
             loaded.notebook,
             input.baseRevision,
-            actor
+            context
           );
           const candidateRevision = await loaded.notebook.prepareAsync({
             baseRevision: input.baseRevision,
@@ -2886,7 +2891,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
             loaded.notebook,
             input.baseRevision,
-            actor,
+            context,
             [proposal.candidateRevision, proposal.baseRevision]
           );
           const candidateRevision = await loaded.notebook.prepareAsync({

@@ -36,6 +36,8 @@ export interface ThreadCommandRequest extends HistoryRequest {
   readonly requestId: string;
   readonly actor: ActorRef;
   readonly authentication: AuditEvent['authentication'] | null;
+  /** Set when an outside agent sent the command. The Item that holds its words keeps this. */
+  readonly ingress?: 'remote-mcp' | undefined;
 }
 
 /** Opens a shared Thread, or the one continuing private conversation of a person. */
@@ -90,7 +92,7 @@ export function text(payload: unknown, field: string): string {
 export function parseCommand(payload: unknown): ThreadCommandRequest {
   const { owner, caller } = parseHistoryRequest(payload);
   if (owner.kind !== 'workspace') return refuse('invalid_request', 'owner');
-  const { actor, authentication } = payload as Partial<ThreadCommandRequest>;
+  const { actor, authentication, ingress } = payload as Partial<ThreadCommandRequest>;
   const parsedActor = ActorRefSchema.safeParse(actor);
   if (!parsedActor.success) return refuse('invalid_request', 'actor');
   assertActorIsCaller(parsedActor.data, caller);
@@ -104,6 +106,7 @@ export function parseCommand(payload: unknown): ThreadCommandRequest {
     requestId: requestId.data,
     actor: parsedActor.data,
     authentication: authentication ?? null,
+    ...(ingress === 'remote-mcp' ? { ingress } : {}),
   };
 }
 

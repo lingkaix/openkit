@@ -203,6 +203,7 @@ export function createKnowledgeQuestionOperations(
         name: asked.name,
         request: question,
         asking: direct.work,
+        ingress: context.ingress,
         captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
       },
       { signal }

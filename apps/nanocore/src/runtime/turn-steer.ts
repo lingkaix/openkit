@@ -71,6 +71,7 @@ export function createTurnSteering(
       requestId,
       actor: context.actorRef,
       authentication: context.authentication ?? null,
+      ingress: context.ingress,
       threadId,
       turnId,
       text,

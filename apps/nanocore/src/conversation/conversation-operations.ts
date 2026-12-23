@@ -105,6 +105,7 @@ export function createConversationOperations(
         actor,
         actorRef: context.actorRef,
         authentication: context.authentication ?? null,
+        ingress: context.ingress,
       };
       // A repeat gets the first result, also when the same message would be refused by now.
       if (!(await assistant.isRepeat(message))) {

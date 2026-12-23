@@ -3,15 +3,17 @@ import { type AttentionSource, createAttentionOperations } from '../attention.js
 import { createAuditOperations } from '../audit-operations.js';
 import { createCallerOperationImplementations } from '../caller-operation-implementations.js';
 import { readOwnedWorkspace } from '../caller-workspace.js';
+import { registerRemoteMcpRoutes } from '../remote-mcp-routes.js';
 import { registerServiceRoutes } from '../service-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-/** Entry: health, service metadata, who the caller is, and what waits for a person. */
+/** Entry: health, service metadata, the entry for outside agents, who the caller is, and what waits for a person. */
 export function createEntryModule(
-  { dataRoot, mode }: CoreServices,
+  services: CoreServices,
   attention: readonly AttentionSource[],
   search: readonly SearchSource[]
 ): CoreModule {
+  const { dataRoot, mode } = services;
   return {
     owner: 'Entry',
     operations: {
@@ -22,6 +24,9 @@ export function createEntryModule(
         readOwnedWorkspace(dataRoot, workspaceId, context)
       ),
     },
-    routes: (app) => registerServiceRoutes({ app, mode }),
+    routes: (app) => {
+      registerServiceRoutes({ app, mode });
+      registerRemoteMcpRoutes(app, services);
+    },
   };
 }

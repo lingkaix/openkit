@@ -50,6 +50,8 @@ interface KnowledgeWorkRequest extends HistoryRequest {
   /** The running work that asks, or null when a person asks directly. */
   readonly asking: { readonly threadId: string; readonly turnId?: string | undefined } | null;
   readonly captureCoverage: z.output<typeof StoredCaptureCoverageV1Schema>;
+  /** Set when an outside agent asks: its words count as influenced. */
+  readonly ingress?: 'remote-mcp' | undefined;
 }
 
 /** One question. The ids are new for each request. */
@@ -160,6 +162,7 @@ const requestOf = z.looseObject({
   request: z.string().min(1),
   asking: z.object({ threadId: ThreadIdSchema, turnId: TurnIdSchema.optional() }).nullable(),
   captureCoverage: StoredCaptureCoverageV1Schema,
+  ingress: z.literal('remote-mcp').optional(),
 });
 const inputOf = requestOf.extend({ threadId: ThreadIdSchema, turnId: TurnIdSchema });
 const maintenanceOf = requestOf.extend({
@@ -190,7 +193,8 @@ function inherited(
       ? { visibility: 'workspace' }
       : { visibility: 'private', privateOwnerUserId: caller.userId }),
     // What is not known about the asking Turn counts as influenced.
-    externallyInfluenced: turn !== undefined && turn.externallyInfluenced !== false,
+    externallyInfluenced:
+      input.ingress === 'remote-mcp' || (turn !== undefined && turn.externallyInfluenced !== false),
   };
 }
 

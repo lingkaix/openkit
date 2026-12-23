@@ -1,0 +1,304 @@
+import { type CallToolResult, Server } from '@modelcontextprotocol/server';
+import {
+  NON_API_EXPOSURE_DEFINITIONS,
+  type OperationInput,
+  type OperationOutput,
+} from '@openkit/app-api-schemas';
+import { RequestIdSchema } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { z } from 'zod';
+import { asOperationError } from './api-errors.js';
+import type { Actor } from './auth/identity.js';
+import type { CoreApp, CoreServices } from './composition/core-module.js';
+import { serveStatelessMcp } from './mcp-stateless-http.js';
+import type { OperationInvocationContext } from './operation-contract.js';
+import {
+  OperationError,
+  projectOperationError,
+  WORKSPACE_ACCESS_DENIED,
+} from './operation-error.js';
+import { bindRequestId } from './operation-json-routes.js';
+import { PolicyInterception } from './policy/interception.js';
+import { type RemoteMcpRequestRecord, recordRemoteMcpRequest } from './remote-mcp-audit.js';
+import { REMOTE_MCP_GUIDE, REMOTE_MCP_INSTRUCTIONS } from './remote-mcp-guide.js';
+import {
+  callInput,
+  describeInput,
+  describeOperation,
+  guideInput,
+  knownOperation,
+  nativeOperation,
+  type OfferedOperation,
+  REMOTE_MCP_TOOLS,
+  rank,
+  readInput,
+  requireEffect,
+  requireFallback,
+  requireOffered,
+  searchInput,
+  searchOperations,
+} from './remote-mcp-tools.js';
+
+/** How many Workspaces one search for Skills reads at the same time. */
+const CATALOGS_AT_ONCE = 4;
+
+const asText = (value: unknown) => ({ type: 'text' as const, text: JSON.stringify(value) });
+
+/**
+ * Registers `/mcp`, where a person connects an agent of their own with a Token.
+ *
+ * Authentication verified the Token of this request before. The entry keeps no session: each message
+ * is a request of its own, and each Tool call is an ordinary call of that person, which the same
+ * admission decides again. The answers go to a model, so Core refuses what only a person may decide.
+ */
+export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): void {
+  const { admission, invoke, readiness, releaseIdentity, runtimeConfig } = services;
+
+  const exposure = () => ({
+    coreDb: admission,
+    policy: runtimeConfig.current().openKitConfig.policy?.mediation,
+    exposure: NON_API_EXPOSURE_DEFINITIONS['ALL /mcp'].exposure,
+  });
+  const requireExposure = (isAvailable: boolean) => {
+    if (!isAvailable)
+      throw new OperationError('route_group_unavailable', 'MCP resource is unavailable.', 403);
+  };
+
+  app.post('/mcp', async (c) => {
+    const actor = c.get('actor');
+    const record = (facts: RemoteMcpRequestRecord) =>
+      recordRemoteMcpRequest(admission, actor, facts);
+    try {
+      requireExposure(await PolicyInterception.isExposureAvailableOffMain(exposure()));
+    } catch (error) {
+      const refusal = projectOperationError(error);
+      await record({
+        outcome: refusal?.status === 403 ? 'denied' : 'failed',
+        errorCode: refusal?.code,
+      });
+      return asOperationError(error, refusal, actor);
+    }
+
+    let calls = 0;
+    const server = new Server(
+      { name: 'openkit', version: releaseIdentity.releaseTag ?? 'unreleased' },
+      { capabilities: { tools: {} }, instructions: REMOTE_MCP_INSTRUCTIONS }
+    );
+    server.setRequestHandler('tools/list', () => ({ tools: REMOTE_MCP_TOOLS }));
+    server.setRequestHandler('tools/call', async ({ params }) => {
+      calls += 1;
+      return await answerCall(params, actor, c.req.raw.signal, record);
+    });
+    const response = await serveStatelessMcp(c.req.raw, undefined, () => server);
+    if (calls === 0) await record({ outcome: response.ok ? 'succeeded' : 'failed' });
+    return response;
+  });
+
+  // There is no session, so there is no stream to open and nothing to end.
+  app.all('/mcp', (c) => {
+    c.header('Allow', 'POST');
+    return c.json({ error: { code: 'method_not_allowed', message: 'Send a POST request.' } }, 405);
+  });
+
+  /** Runs one Tool call and records it. A refusal is a Tool result, so that the agent can read it. */
+  async function answerCall(
+    {
+      name,
+      arguments: args = {},
+    }: { name: string; arguments?: Record<string, unknown> | undefined },
+    actor: Actor,
+    signal: AbortSignal,
+    record: (facts: RemoteMcpRequestRecord) => Promise<void>
+  ): Promise<CallToolResult> {
+    /** Only an id of the catalog and a UUID go to the Audit, never what the agent wrote. */
+    const target: { operationId?: string; requestId?: string } = {};
+    const entry = {
+      kind: 'public',
+      actor,
+      delivery: 'model',
+      ingress: 'remote-mcp',
+      signal,
+      // It runs with the authority facts of the call, so a switch that turns off counts at once.
+      recheckEntry: () => requireExposure(PolicyInterception.isExposureAvailable(exposure())),
+    } as const satisfies OperationInvocationContext;
+
+    const run = async (
+      { id, definition }: OfferedOperation,
+      input: Record<string, unknown>,
+      named?: string
+    ) => {
+      // What identifies the request can stand beside the input or, where the operation has it, in it.
+      const requestId = named ?? RequestIdSchema.safeParse(input.requestId).data;
+      if (requestId) target.requestId = requestId;
+      if (definition.mutating && !readiness().acceptingProductWork)
+        throw new OperationError(
+          'product_work_unavailable',
+          'NanoCore is not accepting product work during the current boot readiness state.',
+          503
+        );
+      const bound = requestId ? bindRequestId(id, definition, input, requestId) : input;
+      return await invoke(id, bound as OperationInput<typeof id>, {
+        ...entry,
+        ...(requestId ? { publicRequestId: requestId } : {}),
+      });
+    };
+
+    const use = (id: string): OfferedOperation => {
+      const operation = knownOperation(id);
+      target.operationId = operation.id;
+      requireOffered(operation);
+      return operation;
+    };
+
+    const answer = async (): Promise<CallToolResult['content']> => {
+      switch (name) {
+        case 'openkit_search': {
+          const wanted = searchInput.parse(args);
+          return [
+            asText(
+              wanted.kind === 'skill'
+                ? await searchSkills(wanted, entry)
+                : searchOperations(wanted.query)
+            ),
+          ];
+        }
+        case 'openkit_guide':
+          guideInput.parse(args);
+          return [{ type: 'text', text: REMOTE_MCP_GUIDE }];
+        case 'openkit_describe': {
+          const operation = knownOperation(describeInput.parse(args).operation);
+          requireOffered(operation);
+          requireFallback(operation);
+          return [asText(describeOperation(operation))];
+        }
+        case 'openkit_read': {
+          const { operation: id, input } = readInput.parse(args);
+          const operation = use(id);
+          requireFallback(operation);
+          requireEffect(operation, false);
+          return [asText(await run(operation, input))];
+        }
+        case 'openkit_call': {
+          const { operation: id, input, requestId } = callInput.parse(args);
+          const operation = use(id);
+          requireFallback(operation);
+          requireEffect(operation, true);
+          return [asText(await run(operation, input, requestId))];
+        }
+        default: {
+          const id = nativeOperation(name);
+          if (!id) throw new OperationError('unsupported_operation', 'Unknown Tool.', 400);
+          const result = await run(use(id), args);
+          return id === 'catalog.skill-content-read' && args.path === 'SKILL.md'
+            ? await readableSkill(args, result as SkillContent, entry)
+            : [asText(result)];
+        }
+      }
+    };
+
+    try {
+      const content = await answer();
+      await record({ ...target, outcome: 'succeeded' });
+      return { content };
+    } catch (error) {
+      const refusal = refusalOf(error);
+      const outcome = refusal.status === 401 || refusal.status === 403 ? 'denied' : 'failed';
+      // The call has ended already. A lost record is an operator's concern, and is logged as one.
+      await record({ ...target, outcome, errorCode: refusal.code }).catch((lost: unknown) =>
+        logRedactedErrorCause('remote_mcp_audit_lost', lost)
+      );
+      return { isError: true, content: [asText(refusal)] };
+    }
+  }
+
+  type SkillContent = OperationOutput<'catalog.skill-content-read'>;
+  type ModelEntry = Extract<OperationInvocationContext, { kind: 'public' }>;
+
+  /** Adds to the exact bytes of a Skill document its text and the names of its other files. */
+  async function readableSkill(
+    { workspaceId, skillId, digest }: Record<string, unknown>,
+    document: SkillContent,
+    entry: ModelEntry
+  ): Promise<CallToolResult['content']> {
+    const { version } = await invoke(
+      'catalog.skill-version-read',
+      { workspaceId, skillId, digest } as OperationInput<'catalog.skill-version-read'>,
+      entry
+    );
+    if (version.contentState !== 'retained')
+      throw new OperationError(
+        'resource_unavailable',
+        'The content of this Skill version is not available.',
+        503
+      );
+    return [
+      asText(document),
+      { type: 'text', text: Buffer.from(document.contentBase64, 'base64').toString('utf8') },
+      asText({ inventory: version.inventory.filter(({ kind }) => kind === 'file') }),
+    ];
+  }
+
+  /** Finds Skills by what their Workspaces list. Each Workspace is read as an ordinary call. */
+  async function searchSkills(
+    { query, workspaceId }: z.output<typeof searchInput>,
+    entry: ModelEntry
+  ) {
+    const workspaceIds = workspaceId
+      ? [workspaceId]
+      : (await invoke('workspace.list', {}, entry)).items.map(({ workspace }) => workspace.id);
+    const skillsOf = async (id: string) => {
+      const { skills } = await invoke('catalog.read', { workspaceId: id }, entry).catch(
+        (error: unknown) => {
+          // The access to one of all Workspaces can end during the search. It then has no Skill here.
+          if (
+            !workspaceId &&
+            error instanceof OperationError &&
+            error.code === WORKSPACE_ACCESS_DENIED.code
+          )
+            return { skills: [] };
+          throw error;
+        }
+      );
+      return skills.flatMap((skill) => {
+        const digest = skill.pinDigest ?? skill.currentDigest;
+        const isReadable = skill.versions.some(
+          (version) => version.digest === digest && version.contentState === 'retained'
+        );
+        if (skill.availability !== 'available' || !digest || !isReadable) return [];
+        const { id: skillId, displayName: name, description, pinDigest } = skill;
+        return [
+          {
+            id: skillId,
+            text: `${name} ${description ?? ''}`,
+            row: { workspaceId: id, skillId, name, description, digest, pinDigest },
+          },
+        ];
+      });
+    };
+    const found: Awaited<ReturnType<typeof skillsOf>> = [];
+    for (let from = 0; from < workspaceIds.length; from += CATALOGS_AT_ONCE) {
+      const batch = workspaceIds.slice(from, from + CATALOGS_AT_ONCE);
+      found.push(...(await Promise.all(batch.map(skillsOf))).flat());
+    }
+    return rank(query, found);
+  }
+}
+
+/** What the agent reads about a failure. An unexpected one tells nothing about its cause. */
+function refusalOf(error: unknown) {
+  const refusal = projectOperationError(error);
+  if (refusal) return refusal;
+  if (error instanceof z.ZodError)
+    return {
+      code: 'invalid_request',
+      message: 'Invalid Tool input.',
+      status: 400,
+      details: { issues: error.issues.map(({ path, message }) => ({ path, message })) },
+    };
+  logRedactedErrorCause('remote_mcp_call_failed', error);
+  return {
+    code: 'operation_failed',
+    message: 'Operation failed. Inspect the owner outcome before retrying.',
+    status: 500,
+  };
+}

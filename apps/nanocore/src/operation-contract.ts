@@ -25,6 +25,11 @@ export interface OperationRequestFacts {
   readonly publicRequestId?: string;
   readonly signal?: AbortSignal;
   readonly delivery?: 'human' | 'model';
+  /**
+   * Set only by the remote MCP entry: an outside agent wrote this input, so what it brings can carry
+   * words that the person did not write. It gives and takes no authority.
+   */
+  readonly ingress?: 'remote-mcp';
   readonly observeSuccessStatus?: (status: 200 | 201 | 202 | 204) => void;
 }
 /** Trusted entry context, constructed by authentication or Worker supply assembly. */
