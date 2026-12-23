@@ -3,19 +3,19 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { TURN_OBSERVATION_LIMITS } from './turn-observation-account.js';
-import { CONTENT_PART_BYTES, OBSERVATION_ROW_BYTES } from './turn-observation-records.js';
+import { TURN_OBSERVATION_LIMITS } from '../runtime/turn-observation-account.js';
+import { CONTENT_PART_BYTES, OBSERVATION_ROW_BYTES } from '../runtime/turn-observation-records.js';
 import {
   listTurnObservations,
   type ObservationIntake,
   recordObservationContent,
   recordTurnObservation,
-} from './turn-observations.js';
-import { workspaceHistory } from './work-history.js';
-import { createThread, createTurn, endTurn } from './work-history-writes.js';
+} from '../runtime/turn-observations.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 const OWNER = {

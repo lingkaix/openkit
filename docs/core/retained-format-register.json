@@ -80,7 +80,7 @@
       "class": "retained evidence",
       "versionMarkerOrIdentity": "SQL schema_version 1; row v=1; openkit.work-observations.v1 Turn feature; J(scope)",
       "readerBoundary": "C/runtime/turn-observation-records.ts reads the row; the Turn row holds observationCutoff (first omitted input, its digest, last kept sequence, public summary) exactly when its requiredFeatures name openkit.work-observations.truncation.v1, and a Turn with only one of them is recovery_required. One record is at most 65,536 bytes. The nullable column content holds the bytes of one part of announced content; its record (type capture.content) names their place, length and SHA-256, place and length as decimal text of 8 and 5 digits, and a row where they disagree is recovery_required. A gap removes the bytes and keeps the record. A reader gets the bytes and their digest only when the row `<observation>/content/end` has the type capture.published. C/runtime/turn-observation-account.ts counts the rows again for each writer that does not know them; no total is stored. The same schema checks the row version and the closed set of observers (nanocore, llm-gateway, worker-shim, nanohost), and ignores additive fields",
-      "fixtureSources": "C/runtime/turn-observations.test.ts; C/storage/export-service.test.ts",
+      "fixtureSources": "C/storage/turn-observations.test.ts; C/storage/export-service.test.ts",
       "gapOrLimit": "Historical core/gateway/sidecar observer aliases refuse. Capture profile is not a whole-record format version. The rows of announced content first had numbers for place and length; that shape was on the development branch for hours on 2026-12-23 and in no release, so it gets no reader and such a deployment is reset (A-EVO-18). The shared dispatch owner emits `config.model` before adapter conversion, independently of content capture. The Workspace Worker closeout transaction retains at most one version 1 `worker.collection-lost` observation per Turn with the missing operations. No release-pair qualification is claimed."
     },
     {
@@ -360,7 +360,7 @@
       "class": "canonical execution state",
       "versionMarkerOrIdentity": "J(core) `0004_attempt_input_obligations`, column input_obligations_json; version 1 inside the JSON, also checked by SQL; each input is identified by its Item and by the SHA-256 of the exact bytes for the Worker",
       "readerBoundary": "C/runtime/turn-steer-obligation-operations.ts reads inputs, in the order in which they were sent. Each one names the Item, the request, the Turn, the digest, the command, the Harness instance and the sequence, and its evidence: null while nothing is proved, consumed when the Worker reported that its native work processes these bytes, or not-delivered with who decided it and why. Null in the column means that no instruction was sent. A record that does not parse is recovery_required. Members that it does not know are kept.",
-      "fixtureSources": "C/runtime/turn-steer-obligations.test.ts",
+      "fixtureSources": "C/storage/turn-steer-obligations.test.ts",
       "gapOrLimit": "An instruction that was sent before this column existed has no obligation. No operation settles an open one by a decision of a person yet; the abandonment of the attempt names it and leaves it open."
     },
     {

@@ -6,7 +6,7 @@ import { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { deriveEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { readArtifactFolder } from './artifact-folders.js';
+import { readArtifactFolder } from '../artifact-folders.js';
 import {
   commitArtifactVersion,
   importArtifact,
@@ -17,12 +17,12 @@ import {
   openArtifactContent,
   readArtifact,
   withUploadedFile,
-} from './artifacts.js';
-import { openThread } from './runtime/thread-commands.js';
-import { listThreadItems, workspaceHistory } from './runtime/work-history.js';
-import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
-import { artifactFilePayloadPath } from './storage/artifacts/file-records.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+} from '../artifacts.js';
+import { openThread } from '../runtime/thread-commands.js';
+import { listThreadItems, workspaceHistory } from '../runtime/work-history.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { artifactFilePayloadPath } from './artifacts/file-records.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
@@ -321,7 +321,7 @@ it('presents an imported file in an idle Thread once per request', async () => {
 it('lists the files of an archive after it is unpacked, and never without the original', async () => {
   const { archives } = JSON.parse(
     readFileSync(
-      new URL('../../../tests/fixtures/large-context/cases.json', import.meta.url),
+      new URL('../../../../tests/fixtures/large-context/cases.json', import.meta.url),
       'utf8'
     )
   ) as { archives: { id: string; base64: string }[] };

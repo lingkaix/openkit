@@ -2,11 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import { submissionIdOf, withSubmissionMark } from '../runtime/submission-mark.js';
+import {
+  readOpenInstructions,
+  type SentInstruction,
+} from '../runtime/turn-steer-obligation-operations.js';
+import { concludeInstruction, holdInstruction } from '../runtime/turn-steer-obligations.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { submissionIdOf, withSubmissionMark } from './submission-mark.js';
-import { readOpenInstructions, type SentInstruction } from './turn-steer-obligation-operations.js';
-import { concludeInstruction, holdInstruction } from './turn-steer-obligations.js';
+import type { StorageReadTx } from './core-write-operation-table.js';
 
 /*
  * What an attempt still owes an instruction, through its owner interface. The anchors are A-FLT-75 and
