@@ -666,6 +666,34 @@ function admitUserPageSources(
   };
 }
 
+/**
+ * Whether one of these pages cites a Source version of something that the person forgot. The original
+ * stays registered, so that it is registered does not say that a new page may come from it.
+ */
+async function citesForgottenSource(
+  memoryRoot: string,
+  userId: string,
+  pages: Readonly<Record<string, string>>,
+  pointers: ReadonlyMap<string, SourcePointer>,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const forgotten = new Set(
+    (await readMemorySuppressionsAsync(memoryRoot, userId, signal)).flatMap(
+      ({ payload }) => payload.sourceFingerprints
+    )
+  );
+  return (
+    forgotten.size > 0 &&
+    admitUserPageSources(pages, pointers).sourceFingerprints.some((source) => forgotten.has(source))
+  );
+}
+
+/** The files of these paths that a candidate has. */
+const filesAt = (files: Readonly<Record<string, string>>, paths: readonly string[]) =>
+  Object.fromEntries(
+    paths.flatMap((path) => (files[path] === undefined ? [] : [[path, files[path]]]))
+  );
+
 async function readManagedUserSourceBytesAsync(
   dataRoot: string,
   userId: string,
@@ -1391,6 +1419,10 @@ async function validateUserProposalCandidateAsync(input: {
     }
   }
   const { registeredSources } = admitUserPageSources(candidateFiles, pointers);
+  const changedPages = filesAt(candidateFiles, changedPaths);
+  if (await citesForgottenSource(loaded.memoryRoot, userId, changedPages, pointers, signal)) {
+    throw new NotebookError('invalid_request', undefined, ['source_not_available']);
+  }
   const ownerScope = { kind: 'user' as const, userId };
   const pageScopeId = `page/user/${userId}/${loaded.knowledgeBaseId}`;
   const validation = validateNotebookCandidate({
@@ -1889,6 +1921,20 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     }
 
     const { registeredSources } = admitUserPageSources(candidateFiles, pointers);
+    const changedPages = filesAt(candidateFiles, changedPaths);
+    // A person may write anew what they once forgot. The Knowledge Manager may not.
+    if (
+      delegation &&
+      (await citesForgottenSource(
+        loaded.memoryRoot,
+        userId,
+        changedPages,
+        pointers,
+        context.signal
+      ))
+    ) {
+      throw new NotebookError('invalid_request', undefined, ['source_not_available']);
+    }
     const pageScopeId = `page/user/${userId}/${loaded.knowledgeBaseId}`;
     const validation = validateNotebookCandidate({
       ownerScope,
@@ -2212,6 +2258,32 @@ export function createUserMemoryOperationImplementations(dependencies: {
       baseFiles: verified.baseFiles,
       candidateFiles: verified.candidateFiles,
     };
+  }
+
+  /**
+   * Refuses to show a Proposal that comes from something that the person forgot: its pages cite that
+   * Source, or it waits since a time when the forgotten page was there to be read. Such a Proposal
+   * can no longer be accepted, and the person can still reject it.
+   */
+  async function assertProposalNotForgottenAsync(
+    selected: Awaited<ReturnType<typeof readStoredUserProposalAsync>>,
+    userId: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const { baseFiles, candidateFiles, loaded, paths, proposal, status } = selected;
+    const { knowledgeBaseId, memoryRoot, notebook, scopeSchemaText } = loaded;
+    if (status === 'pending' || status === 'deferred')
+      await assertPagesNotSuppressedAsync(memoryRoot, userId, Object.keys(baseFiles), signal);
+    const rawSources = await notebook.readSourcePointersAsync(proposal.candidateRevision);
+    const pointers = decodeUserSourcePointers({
+      userId,
+      knowledgeBaseId,
+      scopeSchemaText,
+      rawSources,
+    });
+    const pages = filesAt(candidateFiles, paths);
+    if (await citesForgottenSource(memoryRoot, userId, pages, pointers, signal))
+      throw new MemoryPageUnavailableError();
   }
 
   return {
@@ -3033,6 +3105,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
           input.proposalId,
           context.signal
         );
+        await assertProposalNotForgottenAsync(selected, userId, context.signal);
         return projectUserProposalPreview(
           {
             proposalId: selected.proposal.proposalId,

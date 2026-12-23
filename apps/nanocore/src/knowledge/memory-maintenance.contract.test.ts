@@ -191,6 +191,64 @@ it('A-POL-59: a run gets neither the name nor the text of a page that the person
   expect(JSON.stringify(provider.requests)).not.toMatch(/lighthouse|7431/i);
 });
 
+it('A-POL-59: what comes from something that the person forgot is not shown, not kept and not published', async () => {
+  const { source } = ok(
+    await self('memory.source.register', {
+      kind: 'document',
+      title: 'Lake',
+      content: 'The lake is 31 metres deep.',
+    })
+  );
+  const reference = `source:${source.id}@${source.contentDigest}`;
+  const { notebookRevision: baseRevision } = await memory();
+  const scope = { kind: 'user', userId: team.owner.userId } as const;
+  const content = page('Lake', 'It is 31 metres deep.', scope, [reference]);
+  ok(await self('memory.create', { baseRevision, pageId: 'lake', summary: 'Remember', content }));
+
+  // Two Proposals wait under other names. One cites the Source, and one only repeats what it read.
+  const waiting: string[] = [];
+  for (const [id, sources] of [
+    ['water', [reference]],
+    ['depth', []],
+  ] as const) {
+    play(
+      () =>
+        edit({ path: `${id}.md`, content: page(id, 'The lake: 31 metres.', scope, [...sources]) }),
+      () => finish('What was read.')
+    );
+    const { proposalId } = ok(await call('memory.maintain', { instruction: 'Sort it.' }));
+    const shown = await self('memory.proposal.read', { proposalId, path: `${id}.md` });
+    expect(JSON.stringify(ok(shown))).toContain('31 metres');
+    waiting.push(proposalId);
+  }
+  await forget('lake');
+  for (const [index, proposalId] of waiting.entries())
+    for (const path of [undefined, `${['water', 'depth'][index]}.md`]) {
+      const answer = await self('memory.proposal.read', { proposalId, ...(path ? { path } : {}) });
+      expect(answer.status).toBeGreaterThanOrEqual(400);
+      expect(JSON.stringify(answer.body)).not.toContain('31 metres');
+    }
+
+  // A later run names the Source that it may not read, in either form of a reference.
+  for (const cited of [`source:${source.id}`, reference]) {
+    const refused: Any[] = [];
+    play(
+      () => edit({ path: 'pond.md', content: page('Pond', 'It is deep.', scope, [cited]) }),
+      () => finish('The pond.'),
+      (result) => {
+        refused.push(result);
+        return edit({ path: 'pond.md', content: page('Pond', 'It is blue.', scope) });
+      },
+      () => finish('The pond.')
+    );
+    const input = { instruction: 'Write about the pond.', sourceIds: [source.id] };
+    const result = ok(await call('memory.maintain', input));
+    expect(JSON.stringify(refused)).toContain('source_not_available');
+    // The same run can still hand in a page that does not come from it.
+    expect(result).toMatchObject({ outcome: 'review-required' });
+  }
+});
+
 it('Personal Memory: publishes on the authority that the person gave, and an edit of times alone is no change', async () => {
   await core.stop();
   const path = join(team.dataRoot, 'users', team.owner.userId, 'config', 'user.jsonc');
@@ -234,6 +292,28 @@ it('Personal Memory: publishes on the authority that the person gave, and an edi
   expect(after).toContain('My favourite tea is oolong.');
   expect(after.match(created)![0]).toBe(before.match(created)![0]);
   expect(after.match(updated)![0] > before.match(updated)![0]).toBe(true);
+
+  // The authority does not reach what the person forgot.
+  const forgotten = ok(
+    await self('memory.source.register', { kind: 'document', title: 'Sea', content: 'Salt.' })
+  ).source;
+  const reference = `source:${forgotten.id}@${forgotten.contentDigest}`;
+  const sea = page('Sea', 'It is salty.', { kind: 'user', userId: team.owner.userId }, [reference]);
+  const { notebookRevision: baseRevision } = await memory();
+  ok(await self('memory.create', { baseRevision, pageId: 'sea', summary: 'Sea', content: sea }));
+  await forget('sea');
+  let refusal: Any;
+  play(
+    () => edit({ path: 'ocean.md', content: sea }),
+    () => finish('The ocean.'),
+    (told) => {
+      refusal = told;
+      return { text: 'I cannot.' };
+    },
+    () => ({ text: 'I cannot.' })
+  );
+  expect(ok(await call('memory.maintain', { instruction: 'Go on.' })).outcome).toBe('failed');
+  expect(JSON.stringify(refusal)).toContain('source_not_available');
 
   // A page that the person protected still waits for them.
   play(
