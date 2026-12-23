@@ -141,36 +141,19 @@ export function readVaultReferenceId(secretRef: string): string | null {
   return isEntityId('vault', referenceId) ? referenceId : null;
 }
 
-/** Both activation and revocation need the exact server key, not just an active reference. */
-async function matchesServerProviderKeyAsync(
-  coreDb: VaultDataRootOwner,
+/** Whether Core knows this reference as an active server key in this backend. */
+async function isServerProviderKey(
+  { dataRoot }: VaultDataRootOwner,
   backend: VaultBackend,
   referenceId: string
 ): Promise<boolean> {
-  const reference = await getVaultReferenceOffMain(
-    coreDb.dataRoot,
-    { ownerScope: 'server' },
-    referenceId
-  );
-  const inventory = backend
-    .listReferences({ ownerScope: 'server' })
-    .find((entry) => entry.referenceId === referenceId);
-  return Boolean(
-    reference &&
-      reference.ownerScope === 'server' &&
-      reference.workspaceId === null &&
-      reference.userId === null &&
-      reference.status === 'active' &&
-      reference.secretKind === 'provider-api-key' &&
-      inventory &&
-      !inventory.revoked &&
-      inventory.currentVersion === reference.currentVersion &&
-      inventory.backendKind === reference.backendKind &&
-      reference.backendKind === backend.kind &&
-      inventory.workspaceId === undefined &&
-      inventory.userId === undefined &&
-      inventory.providerSubscriptionAccount === undefined &&
-      reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
+  const reference = await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, referenceId);
+  return (
+    reference?.ownerScope === 'server' &&
+    reference.status === 'active' &&
+    reference.secretKind === 'provider-api-key' &&
+    reference.backendKind === backend.kind &&
+    reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
   );
 }
 
@@ -200,10 +183,10 @@ export async function revokeVaultProviderCredential(
       'Vault backend is not available.'
     );
   try {
-    if (!(await matchesServerProviderKeyAsync(input.coreDb, backend, referenceId))) {
+    if (!(await isServerProviderKey(input.coreDb, backend, referenceId))) {
       throw new Error('Vault storage requires inspection.');
     }
-    backend.revoke({ referenceId });
+    backend.revoke({ referenceId, owner: { ownerScope: 'server' } });
     await revokeVaultReference(input.coreDb, { referenceId });
   } catch (cause) {
     throw new VaultBackendError(

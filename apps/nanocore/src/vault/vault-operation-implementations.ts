@@ -1170,10 +1170,10 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault reference not found.', 'vault_reference_not_found', 404);
       if (reference.status !== 'active')
         return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
-      /** Preserve exact backend ownership checks; revocation runs them after its Core fence. */
+      /** A use needs the exact version that Core knows. A revocation needs only the owner. */
       const validateInventory = () => {
         const inventory = backend
-          .listReferences({ ownerScope: 'workspace', workspaceId })
+          .listReferences({ ownerScope: 'workspace', workspaceId, referenceId })
           .find((entry) => entry.referenceId === referenceId);
         if (
           !inventory ||
@@ -1195,8 +1195,7 @@ export function createVaultOperationImplementations(dependencies: {
         const result = await publicMutation('reference-revoke', { referenceId }, c, reference);
         let backendFailure: { error: unknown } | undefined;
         try {
-          validateInventory();
-          backend.revoke({ referenceId });
+          backend.revoke({ referenceId, owner: { ownerScope: 'workspace', workspaceId } });
         } catch (error) {
           backendFailure = { error };
         }
@@ -1440,7 +1439,7 @@ export function createVaultOperationImplementations(dependencies: {
 
         let reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
         const inventory = backend
-          .listReferences({ ownerScope: 'server' })
+          .listReferences({ ownerScope: 'server', referenceId })
           .find((candidate) => candidate.referenceId === referenceId);
 
         if (Boolean(reference) !== Boolean(inventory)) {

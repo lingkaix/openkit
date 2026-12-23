@@ -185,8 +185,8 @@ const isTemporary = (name: string) =>
   ENTRY_TEMP_FILE_PATTERN.test(name) || STATE_TEMP_FILE_PATTERN.test(name);
 
 /**
- * Removes the material that no state names: the rest of a write or of a revocation that Core could
- * not finish. A complete version without any state stays, because the state can be what is lost.
+ * Removes the unfinished files of writes that Core could not finish, and what a revocation left. A
+ * complete version that disagrees with the state stays: only a person knows which one is right.
  */
 function removeInterruptedWrites(storeDir: string): void {
   const entriesDir = join(storeDir, 'entries');
@@ -194,12 +194,10 @@ function removeInterruptedWrites(storeDir: string): void {
   for (const referenceId of readdirSync(entriesDir)) {
     try {
       const dir = assertReferenceDirectory(storeDir, referenceId);
-      const state = readReferenceState(storeDir, referenceId);
-      const stored = state?.revoked ? 0 : (state?.currentVersion ?? Number.POSITIVE_INFINITY);
-      for (const name of readdirSync(dir)) {
-        const version = parseCanonicalPositiveInteger(ENTRY_FILE_PATTERN.exec(name)?.[1] ?? '');
-        if (isTemporary(name) || (version ?? 0) > stored) rmSync(join(dir, name));
-      }
+      const isRevoked = readReferenceState(storeDir, referenceId)?.revoked ?? false;
+      for (const name of readdirSync(dir))
+        if (isTemporary(name) || (isRevoked && ENTRY_FILE_PATTERN.test(name)))
+          rmSync(join(dir, name));
       if (readdirSync(dir).length === 0) rmdirSync(dir);
     } catch {
       // Whoever uses this reference learns what is wrong with it.
@@ -504,7 +502,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
       mergeExpirations(knownExpirations, entry.associatedData.versionExpirations);
       currentVersion = Math.max(currentVersion, version);
     }
-    if (!metadata) {
+    if (!metadata || (input.owner && !matchesFilter(metadata, input.owner))) {
       throw unavailable('Encrypted-file vault material attribution is unavailable.');
     }
 
@@ -580,11 +578,8 @@ class EncryptedFileVaultBackend implements VaultBackend {
         throw error;
       }
     };
-    const rows =
-      input.referenceId === undefined
-        ? this.referenceIds().flatMap(readListed)
-        : [read(input.referenceId)];
-    return rows.filter((entry) => matchesFilter(entry, input));
+    const asked = input.referenceId === undefined ? this.referenceIds() : [input.referenceId];
+    return asked.flatMap(readListed).filter((entry) => matchesFilter(entry, input));
   }
 
   /**
@@ -610,8 +605,9 @@ class EncryptedFileVaultBackend implements VaultBackend {
   }
 
   /**
-   * Loads and authenticates one strict ordinary-operation snapshot. The state tells which material
-   * is stored. What an interrupted write left beside it is not, and closes nothing.
+   * Loads and authenticates one strict ordinary-operation snapshot. An unfinished file beside it
+   * closes nothing. A complete version that the state does not name closes this reference, until a
+   * person revokes it: the write that made it has an unknown outcome.
    *
    * @param referenceId Stable reference id.
    * @returns Validated state and authenticated present entries.
@@ -633,12 +629,13 @@ class EncryptedFileVaultBackend implements VaultBackend {
       throw unavailable('Encrypted-file vault reference state is missing.');
     }
     if (state.revoked) return { entries: new Map(), state };
-    const versions = present.filter((version) => version <= state.currentVersion);
-    if (state.versionCount !== state.currentVersion || !versions.includes(state.currentVersion)) {
+    if (present.some((version) => version > state.currentVersion))
+      throw unavailable('Encrypted-file vault material contradicts its state.');
+    if (state.versionCount !== state.currentVersion || !present.includes(state.currentVersion)) {
       throw unavailable('Encrypted-file vault current material is missing.');
     }
 
-    const versionSet = new Set(versions);
+    const versionSet = new Set(present);
     for (const [versionText, expiresAt] of Object.entries(state.versionExpirations)) {
       const version = Number(versionText);
       if (!versionSet.has(version) && Date.parse(this.now()) <= Date.parse(expiresAt)) {
@@ -647,7 +644,7 @@ class EncryptedFileVaultBackend implements VaultBackend {
     }
 
     const entries = new Map<number, EncryptedFileVaultEntry>();
-    for (const version of versions) {
+    for (const version of present) {
       const entry = this.authenticateEntry(referenceId, version);
       if (!sameMetadata(state.metadata, entry.metadata)) {
         throw unavailable('Encrypted-file vault entry metadata contradicts state.');
@@ -985,10 +982,7 @@ function metadataFields(metadata: VaultEntryMetadata): VaultEntryMetadata {
  * @param input Optional exact reference and owner filters.
  * @returns True when every supplied filter matches.
  */
-function matchesFilter(
-  entry: VaultReferenceInventoryEntry,
-  input: VaultListReferencesInput
-): boolean {
+function matchesFilter(entry: VaultEntryMetadata, input: VaultListReferencesInput): boolean {
   return (
     (!input.ownerScope || entry.ownerScope === input.ownerScope) &&
     (!input.workspaceId || entry.workspaceId === input.workspaceId) &&

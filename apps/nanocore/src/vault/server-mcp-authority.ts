@@ -27,7 +27,7 @@ export function isCurrentServerMcpMaterial(
   )
     return false;
   const inventory = backend
-    .listReferences({ ownerScope: 'server' })
+    .listReferences({ ownerScope: 'server', referenceId: reference.referenceId })
     .find((item) => item.referenceId === reference.referenceId);
   return (
     inventory !== undefined &&

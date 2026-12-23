@@ -110,6 +110,8 @@ export interface VaultRotateInput {
 export interface VaultRevokeInput {
   /** Stable vault reference id. */
   readonly referenceId: string;
+  /** Whose material this must be. Material of anyone else stays. */
+  readonly owner?: Pick<VaultListReferencesInput, 'ownerScope' | 'workspaceId'>;
 }
 
 /** Input used to list non-secret reference metadata. */

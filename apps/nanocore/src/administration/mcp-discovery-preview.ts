@@ -225,7 +225,11 @@ export async function previewMcpDiscovery(
           );
         }
         const inventory = backend
-          .listReferences({ ownerScope: scope.kind, ...(workspaceId ? { workspaceId } : {}) })
+          .listReferences({
+            ownerScope: scope.kind,
+            referenceId: reference.referenceId,
+            ...(workspaceId ? { workspaceId } : {}),
+          })
           .find((candidate) => candidate.referenceId === reference.referenceId);
         if (
           !inventory ||
