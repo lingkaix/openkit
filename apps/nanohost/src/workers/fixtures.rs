@@ -55,8 +55,9 @@ pub(crate) fn execute_collect(
 pub(crate) async fn session_registry(
     delay: std::time::Duration,
     entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 ) -> (String, impl Drop, impl Drop) {
-    super::image_acquisition::RegistryAcquisition::session_registry(delay, entered).await
+    super::image_acquisition::RegistryAcquisition::session_registry(delay, entered, release).await
 }
 
 /// Test-only helper for external boundary tests constructing `SandboxWorkerDeps` from a fixture

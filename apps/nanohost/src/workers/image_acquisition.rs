@@ -522,10 +522,16 @@ impl RegistryAcquisition {
                 .reference
                 .digest()
                 .ok_or(AcquisitionError::InvalidRegistryReference)?;
-            let (raw_manifest, delay) = fixture_manifest(digest)?;
+            let (raw_manifest, delay, release) = fixture_manifest(digest)?;
             if !delay.is_zero() {
                 deadline
                     .sleep_bounded(delay)
+                    .await
+                    .map_err(|_| AcquisitionError::Backend)?;
+            }
+            if let Some(release) = release {
+                let _ = deadline
+                    .run_cancellable(release)
                     .await
                     .map_err(|_| AcquisitionError::Backend)?;
             }
@@ -3622,7 +3628,17 @@ struct RegistryFixture {
     blob_downloads: u64,
     manifest_fetches: BTreeMap<String, u64>,
     manifest_gate: Option<(Duration, tokio::sync::oneshot::Sender<()>)>,
+    /// The first manifest stays back until this sender is used or dropped.
+    manifest_release: Option<tokio::sync::oneshot::Receiver<()>>,
 }
+
+/// The bytes of one manifest, their delay, and the release that they wait for.
+#[cfg(test)]
+type FixtureManifest = (
+    Vec<u8>,
+    Duration,
+    Option<tokio::sync::oneshot::Receiver<()>>,
+);
 
 #[cfg(test)]
 #[allow(clippy::disallowed_types)]
@@ -3640,6 +3656,7 @@ fn install_registry_fixture(
         blob_downloads: 0,
         manifest_fetches: BTreeMap::new(),
         manifest_gate: None,
+        manifest_release: None,
     });
 }
 
@@ -3680,7 +3697,7 @@ fn fixture_active() -> bool {
 }
 
 #[cfg(test)]
-fn fixture_manifest(digest: &str) -> Result<(Vec<u8>, Duration), AcquisitionError> {
+fn fixture_manifest(digest: &str) -> Result<FixtureManifest, AcquisitionError> {
     let mut fixture_lock = REGISTRY_FIXTURE.lock().expect("registry fixture lock");
     let fixture = fixture_lock
         .as_mut()
@@ -3701,7 +3718,7 @@ fn fixture_manifest(digest: &str) -> Result<(Vec<u8>, Duration), AcquisitionErro
             entered.send(()).expect("manifest observer");
             delay
         });
-    Ok((bytes, delay))
+    Ok((bytes, delay, fixture.manifest_release.take()))
 }
 
 #[cfg(test)]
@@ -5598,6 +5615,7 @@ mod tests {
     pub async fn session_registry(
         delay: Duration,
         entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
     ) -> (String, impl Drop, impl Drop) {
         let lock = REGISTRY_TEST_LOCK.lock().await;
         let (os, architecture) = host_oci_platform().unwrap();
@@ -5610,7 +5628,9 @@ mod tests {
             ]),
         );
         let mut fixture = super::REGISTRY_FIXTURE.lock().unwrap();
-        fixture.as_mut().unwrap().manifest_gate = Some((delay, entered));
+        let fixture = fixture.as_mut().unwrap();
+        fixture.manifest_gate = Some((delay, entered));
+        fixture.manifest_release = Some(release);
         (image.selected_digest, lock, clear_fixture_on_drop())
     }
 

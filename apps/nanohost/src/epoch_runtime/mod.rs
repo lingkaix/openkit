@@ -68,8 +68,7 @@ pub(crate) use openshell_client::{
 };
 #[cfg(test)]
 pub(crate) use openshell_client::{
-    LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapCompletion, WorkerBootstrapMonitor,
-    WorkerBootstrapRequest, observed_release_identity,
+    LifecycleEffectKind, LifecycleEffectRequest, WorkerBootstrapRequest, observed_release_identity,
 };
 
 #[cfg(test)]

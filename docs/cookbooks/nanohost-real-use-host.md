@@ -1,6 +1,6 @@
 # NanoHost Real-Use Host
 
-Use this workflow before a real NanoHost acceptance attempt on the configured lowercase `a1` SSH target. It prepares only the admitted Node projection, observes the checksum-verified bundled capability profile, observes existing NanoHost readiness, and cleans the attempt. It does not create a sandbox, run a worker Turn, or perform Unit E or Unit F work.
+Use this workflow before a real NanoHost acceptance attempt on the configured lowercase `a1` SSH target. It prepares only the admitted Node projection, observes the checksum-verified bundled capability profile, observes existing NanoHost readiness, and cleans the attempt. It does not create a sandbox, run a worker Turn, or cause the faults under [Check Recovery From Host Faults](#check-recovery-from-host-faults).
 
 The schema-version-2 profile requires executable regular non-symlink `/usr/bin/slirp4netns` and a usable resolver, without pinning a package version or digest. Provisioning does not install or upgrade that OS package; a missing executable or unmet capability blocks assertion and installation. Unavailable inspection fails closed as `cannot-check`. Ordinary bring-up remains prohibited until the manifest passes and a dedicated controlled NanoHost noninterference gate proves that start and stop leave the system Docker bridge, canonical nftables structure, business-container attachments, and build egress unchanged.
 
@@ -45,6 +45,25 @@ OPENKIT_HOST_NANOCORE_URL="https://nanocore.example.invalid" \
 OPENKIT_HOST_SERVER_ADMIN_TOKEN="$ATTEMPT_SERVER_ADMIN_TOKEN" \
 pnpm host:teardown a1
 ```
+
+## Check Recovery From Host Faults
+
+The Host tests check each rule of the recovery on its own. Only a real host shows that systemd, the kernel and Docker give the same result together. No committed runner does this; an authorized operator causes one fault at a time and keeps what they saw. An App restart during a Task has its own Story, [Finish work that is interrupted by a restart or an update](../../tests/stories/accounted-outcome-during-restart-or-update.story.md).
+
+Before each fault, record the running containers, the networks and the firewall rules of the system Docker, and wait for a ready runtime target. Read the target with `POST /api/app/operations/nanohost.runtime-target` and the running service with `/usr/lib/openkit/nanohost inspect`.
+
+| Fault | When | What must be true afterward |
+|---|---|---|
+| Kill the main process of `openkit-nanohost.service` with `SIGKILL` | A Sandbox Create has started and has no result | systemd ends every process of `openkit-nanohost.slice`. The service starts a new Runtime Epoch. |
+| Restart the machine | A Task runs | The service starts only as its unit setting says. After the start there is a new Runtime Epoch, and the retained images are checked again before use. |
+| Kill one process of the Epoch, for example its Docker daemon or Gateway | A Sandbox runs | The Host ends the whole Epoch and does not restart that one process. |
+
+After each fault, all of these must also hold:
+
+- No process, mount, network namespace or live root directory of the old Epoch is left.
+- The Turn that was running has no invented success. Core reports it as interrupted, failed or unknown.
+- The runtime target becomes ready again with a higher connection generation, and a new Task completes.
+- The containers, networks and firewall rules of the system Docker are the same as before, except for what the restart of the machine itself renews.
 
 ## Retained Result
 

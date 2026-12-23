@@ -1,12 +1,14 @@
 //! Host boundary tests and their shared fixtures.
 
+mod core_connection_loss_tests;
+mod core_identity_tests;
 #[path = "../credential_carrier_acceptance_tests.rs"]
 pub(crate) mod credential_carrier_acceptance_tests;
+mod credential_slot_custody_tests;
 #[path = "../environment_provider_tests.rs"]
 pub(crate) mod environment_provider_tests;
 #[path = "../epoch_rebuild_tests.rs"]
 pub(crate) mod epoch_rebuild_tests;
-mod credential_slot_custody_tests;
 mod epoch_scenario_tests;
 #[path = "../filesystem_capacity_tests.rs"]
 pub(crate) mod filesystem_capacity_tests;

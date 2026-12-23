@@ -182,7 +182,6 @@ where
     }
 }
 
-
 // --- run_in_child (from host_u3_cases_a_tests.rs) ---
 pub(crate) fn run_in_child() -> bool {
     const MARKER: &str = "NANOHOST_U3_TEST";
@@ -216,7 +215,6 @@ pub(crate) fn run_in_child() -> bool {
     assert!(status.success() && output.contains("1 passed"), "{output}");
     true
 }
-
 
 // --- Dispatch, Observation, sandbox (from release_recut_tests.rs) ---
 #[derive(Debug, Clone, PartialEq)]
@@ -267,7 +265,6 @@ pub(crate) enum Observation {
     Tick,
 }
 
-
 pub(crate) fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
     let first = id == ORIGINAL;
     HostDesiredObject {
@@ -294,9 +291,8 @@ pub(crate) fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
     }
 }
 
-
 // --- CorePeer, Seen, Reply, exchange, status, sandbox_object (from create_receipt_witness_tests.rs) ---
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Seen {
     /// Zero-based physical connection index.
     pub(crate) connection: usize,
@@ -563,13 +559,26 @@ pub(crate) fn exchange(seen: &Seen, revision: u64, objects: &[Value]) -> Reply {
     }))
 }
 
+/// Core answers the first poll on each connection, and has no work for the next one.
+///
+/// The Host needs one answered poll before it reports that the Worker runs.
+pub(crate) fn idle_poll_answer(seen: &Seen, earlier: &[Seen]) -> Reply {
+    let answered = earlier
+        .iter()
+        .any(|request| request.connection == seen.connection && request.path == seen.path);
+    if answered {
+        Reply::Pending
+    } else {
+        Reply::Status(204)
+    }
+}
+
 pub(crate) fn status<'a>(seen: &'a Seen, id: &str) -> Option<&'a Value> {
     seen.body["objects"]
         .as_array()?
         .iter()
         .find(|entry| entry["id"] == id)
 }
-
 
 // --- SessionControlLoop fixture helpers (from create_receipt_witness_tests.rs) ---
 pub(crate) fn test_session(host: &EpochCoordinator, store: ReceiptStore) -> SessionControlLoop {
@@ -704,10 +713,7 @@ pub(crate) fn collection_facts(native_id: String) -> SandboxFacts {
 
 // Publish only the fixture's already admitted writer, never a production Create result.
 pub(crate) fn resident(session: &mut SessionControlLoop, native_id: String) {
-    let (grant, _) = admit(
-        session,
-        sandbox(INCARNATION, HostObjectWant::Run),
-    );
+    let (grant, _) = admit(session, sandbox(INCARNATION, HostObjectWant::Run));
     join_fixture_create(
         session,
         grant.key,
@@ -1009,7 +1015,6 @@ pub(crate) async fn completion(session: &mut SessionControlLoop) -> Observation 
     event
 }
 
-
 // --- slow_pull_sibling fixture helpers (from s6_incarnation_witness_tests.rs) ---
 pub(super) fn create_command_for(
     coordinator: &EpochCoordinator,
@@ -1038,10 +1043,7 @@ pub(super) fn create_command_for(
     let obj = input.as_object_mut().unwrap();
     obj.remove("requestId");
     if coordinator.has_s0_docker() {
-        obj.insert(
-            "imageDigest".into(),
-            json!("openkit-worker-test-image"),
-        );
+        obj.insert("imageDigest".into(), json!("openkit-worker-test-image"));
     }
     obj.insert("credentialBindings".into(), json!([]));
     obj.insert("incarnationId".into(), json!(incarnation_id));
@@ -1111,23 +1113,31 @@ pub(super) fn close_bridge_command_for(create_cmd: &Value) -> Value {
 pub(super) struct GatewayFaultConfig {
     /// Return a foreign native ID while proving readiness for this original.
     pub(super) foreign_ready: Option<String>,
-    /// If true, `ForwardTcp` sends the first authenticated shim `/worker-control/harness/poll` over nested H2.
-    pub(super) drive_initial_shim_poll: bool,
-    initial_poll_body: Option<bytes::Bytes>,
+    /// `ForwardTcp` runs a Worker that polls Core with this body over nested H2, without end.
+    worker_poll: Option<bytes::Bytes>,
 }
 
 type GatewayCallRecord = (String, String, HashMap<String, String>);
 type LiveSandboxRecord = (String, HashMap<String, String>);
 
 /// Stock OpenShell gRPC protocol peer supporting Create/Get/List/Delete/Exec/SSH/ForwardTcp.
-pub(super) struct StockGatewayPeer {
+pub(crate) struct StockGatewayPeer {
     pub(super) task: tokio::task::JoinHandle<()>,
-    pub(super) calls: Arc<Mutex<Vec<GatewayCallRecord>>>,
+    calls: Arc<Mutex<Vec<GatewayCallRecord>>>,
     pub(super) revoked_tokens: Arc<Mutex<Vec<String>>>,
-    pub(super) initial_shim_poll_status: Arc<Mutex<Option<u16>>>,
+    /// How many polls of the Worker got a successful answer from Core.
+    pub(crate) answered_polls: Arc<AtomicU64>,
 
     pub(super) exec_stream_alive: Arc<AtomicBool>,
-    pub(super) forward_stream_closed: Arc<AtomicBool>,
+    pub(crate) forward_stream_closed: Arc<AtomicBool>,
+}
+
+impl StockGatewayPeer {
+    /// How often the Host called one method of the Gateway.
+    pub(crate) fn calls_of(&self, method: &str) -> usize {
+        let calls = self.calls.lock().unwrap();
+        calls.iter().filter(|(name, ..)| name == method).count()
+    }
 }
 
 impl Drop for StockGatewayPeer {
@@ -1251,14 +1261,14 @@ pub(super) async fn start_stock_gateway_peer(
     let addr = listener.local_addr().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let revoked_tokens = Arc::new(Mutex::new(Vec::new()));
-    let initial_shim_poll_status = Arc::new(Mutex::new(None));
+    let answered_polls = Arc::new(AtomicU64::new(0));
     let faults = Arc::new(Mutex::new(faults));
     let exec_stream_alive = Arc::new(AtomicBool::new(false));
     let forward_stream_closed = Arc::new(AtomicBool::new(false));
 
     let calls_ref = Arc::clone(&calls);
     let revoked_ref = Arc::clone(&revoked_tokens);
-    let poll_status_ref = Arc::clone(&initial_shim_poll_status);
+    let answered_ref = Arc::clone(&answered_polls);
     let faults_ref = Arc::clone(&faults);
     let exec_alive_ref = Arc::clone(&exec_stream_alive);
     let fwd_closed_ref = Arc::clone(&forward_stream_closed);
@@ -1272,7 +1282,7 @@ pub(super) async fn start_stock_gateway_peer(
         while let Ok((socket, _)) = listener.accept().await {
             let calls_conn = Arc::clone(&calls_ref);
             let revoked_conn = Arc::clone(&revoked_ref);
-            let poll_conn = Arc::clone(&poll_status_ref);
+            let answered_conn = Arc::clone(&answered_ref);
             let faults_conn = Arc::clone(&faults_ref);
             let exec_alive_conn = Arc::clone(&exec_alive_ref);
             let fwd_closed_conn = Arc::clone(&fwd_closed_ref);
@@ -1291,7 +1301,7 @@ pub(super) async fn start_stock_gateway_peer(
                     let method = req.uri().path().rsplit('/').next().unwrap_or("").to_owned();
                     let calls_req = Arc::clone(&calls_conn);
                     let revoked_req = Arc::clone(&revoked_conn);
-                    let poll_req = Arc::clone(&poll_conn);
+                    let answered_req = Arc::clone(&answered_conn);
                     let faults_req = Arc::clone(&faults_conn);
                     let exec_alive_req = Arc::clone(&exec_alive_conn);
                     let fwd_closed_req = Arc::clone(&fwd_closed_conn);
@@ -1342,13 +1352,7 @@ pub(super) async fn start_stock_gateway_peer(
                                 .lock()
                                 .unwrap()
                                 .push((method, String::new(), HashMap::new()));
-                            let (drive_poll, poll_body) = {
-                                let config = faults_req.lock().unwrap();
-                                (
-                                    config.drive_initial_shim_poll,
-                                    config.initial_poll_body.clone(),
-                                )
-                            };
+                            let worker_poll = faults_req.lock().unwrap().worker_poll.clone();
                             let mut body = req.into_body();
                             let Ok(mut stream) = respond.send_response(
                                 http::Response::builder()
@@ -1394,8 +1398,8 @@ pub(super) async fn start_stock_gateway_peer(
                                     }
                                 }
                             });
-                            // Drive nested H2 client sending the first authenticated shim poll.
-                            let shim_task = if drive_poll {
+                            // The Worker polls over nested H2, also after a poll without an answer.
+                            let shim_task = if let Some(payload) = worker_poll {
                                 Some(tokio::spawn(async move {
                                     let (mut send_req, conn) =
                                         match h2::client::handshake(shim_side).await {
@@ -1408,28 +1412,24 @@ pub(super) async fn start_stock_gateway_peer(
                                     let driver = tokio::spawn(async move {
                                         let _ = conn.await;
                                     });
-                                    let request = http::Request::builder()
-                                        .method(http::Method::POST)
-                                        .uri("http://sandbox-integration:80/worker-control/harness/poll")
-                                        .header("content-type", "application/json")
-                                        .body(())
-                                        .unwrap();
-                                    let payload = poll_body.unwrap_or_else(|| {
-                                        bytes::Bytes::from_static(br#"{"schemaVersion":2}"#)
-                                    });
-                                    if let Ok((resp_fut, mut send_stream)) =
-                                        send_req.send_request(request, false)
-                                    {
-                                        send_stream.reserve_capacity(payload.len());
-                                        let _ = std::future::poll_fn(|cx| {
-                                            send_stream.poll_capacity(cx)
-                                        })
-                                        .await;
-                                        let _ = send_stream.send_data(payload, true);
-                                        if let Ok(resp) = resp_fut.await {
-                                            *poll_req.lock().unwrap() =
-                                                Some(resp.status().as_u16());
+                                    while !driver.is_finished() {
+                                        let request = http::Request::builder()
+                                            .method(http::Method::POST)
+                                            .uri("http://sandbox-integration:80/worker-control/harness/poll")
+                                            .header("content-type", "application/json")
+                                            .body(())
+                                            .unwrap();
+                                        if let Ok((response, mut send_stream)) =
+                                            send_req.send_request(request, false)
+                                        {
+                                            let _ = send_stream.send_data(payload.clone(), true);
+                                            if let Ok(response) = response.await
+                                                && response.status().is_success()
+                                            {
+                                                answered_req.fetch_add(1, Ordering::SeqCst);
+                                            }
                                         }
+                                        tokio::time::sleep(Duration::from_millis(20)).await;
                                     }
                                     // Keep nested H2 bridge open until NanoHost closes ForwardTcp on bridge.close.
                                     let _ = driver.await;
@@ -1610,7 +1610,7 @@ pub(super) async fn start_stock_gateway_peer(
             task,
             calls,
             revoked_tokens,
-            initial_shim_poll_status,
+            answered_polls,
             exec_stream_alive,
             forward_stream_closed,
         },
@@ -1643,8 +1643,7 @@ fn standing(create: Value, epoch: &str) -> Value {
         "sandbox-binding-w2-1",
     );
     let close = close_bridge_command_for(&create);
-    let mut object =
-        sandbox_object(create, epoch);
+    let mut object = sandbox_object(create, epoch);
     let spec = &mut object["spec"];
     spec["bridgeOpenRequestId"] = open["requestId"].clone();
     spec["bridgeCloseRequestId"] = close["requestId"].clone();
@@ -1653,24 +1652,23 @@ fn standing(create: Value, epoch: &str) -> Value {
     object
 }
 
-/// Share the standing Sandbox and scripted Gateway with the native H1 session witness.
-pub(crate) async fn slow_pull_sibling(
+/// Prepares one Sandbox with a Worker that polls Core, and the Gateway that runs it.
+///
+/// Returns the object that Core wants, the ID of a Create that never ran, and the Gateway.
+pub(crate) async fn sandbox_with_polling_worker(
     coordinator: &mut EpochCoordinator,
     root: &std::path::Path,
-) -> (Value, String, impl Drop + use<>) {
+) -> (Value, String, StockGatewayPeer) {
     coordinator.fixture_storage_layout = Some(stored_layout());
     test_store(&root.join("volumes"))
         .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-one")))
         .unwrap();
+    let poll = json!({
+        "schemaVersion": 2,
+        "releaseIdentity": {"sourceCommit": "a".repeat(40), "releaseTag": null}
+    });
     let (sdk, gateway) = start_stock_gateway_peer(GatewayFaultConfig {
-        drive_initial_shim_poll: true,
-        initial_poll_body: Some(bytes::Bytes::from(
-            json!({
-                "schemaVersion": 2,
-                "releaseIdentity": {"sourceCommit": "a".repeat(40), "releaseTag": null}
-            })
-            .to_string(),
-        )),
+        worker_poll: Some(poll.to_string().into()),
         ..Default::default()
     })
     .await;
@@ -1685,4 +1683,3 @@ pub(crate) async fn slow_pull_sibling(
         gateway,
     )
 }
-

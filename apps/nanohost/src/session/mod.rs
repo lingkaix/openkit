@@ -9,7 +9,7 @@ mod nanocore_session;
 
 #[cfg(test)]
 pub(crate) use nanocore_session::{
-    AsyncRustlsClientStream, CredentialPresentationOutcome, PolledEffectCommand, VerifiedSessionIo,
+    AsyncRustlsClientStream, CredentialPresentationOutcome, PolledEffectCommand,
     build_verified_tls_client_config, connect_verified_session_transport, format_h2_driver_close,
     format_tls_processing_failure, prepare_verified_session_transport,
 };

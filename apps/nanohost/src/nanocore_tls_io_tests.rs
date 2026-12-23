@@ -1,113 +1,20 @@
-//! Verified TLS must preserve encrypted input across arbitrary socket-read boundaries.
+//! Verified TLS works over a socket that takes and gives only a few bytes at a time.
 
 use std::collections::VecDeque;
 use std::io::{self, Cursor, Read, Write};
-use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConnection, Connection, ServerConfig, ServerConnection};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, Connection, ServerConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::session::{AsyncRustlsClientStream, TlsTrustMaterial, build_verified_tls_client_config};
+use crate::boundary_tests::test_support::certificates::{Certificates, first_plaintext};
+use crate::session::{AsyncRustlsClientStream, build_verified_tls_client_config};
 
 const FOLLOWUP_REQUEST: &[u8] = b"fixture second request\n";
 const FOLLOWUP_RESPONSE: &[u8] = b"fixture second response\n";
-
-/// Own attempt-local CA and leaf material; no fixture reaches a host or installed service.
-struct Certificates(PathBuf);
-
-impl Certificates {
-    fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "nanohost-tls-io-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).expect("private TLS fixture directory");
-        let fixture = Self(root);
-        std::fs::write(fixture.0.join("leaf.ext"), b"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:fixture.local\n").unwrap();
-        fixture.openssl(&[
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=Fixture CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
-            "-keyout",
-            "ca.key",
-            "-out",
-            "ca.pem",
-        ]);
-        fixture.openssl(&[
-            "req",
-            "-new",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-subj",
-            "/CN=fixture.local",
-            "-keyout",
-            "leaf.key",
-            "-out",
-            "leaf.csr",
-        ]);
-        fixture.openssl(&[
-            "x509",
-            "-req",
-            "-in",
-            "leaf.csr",
-            "-CA",
-            "ca.pem",
-            "-CAkey",
-            "ca.key",
-            "-CAcreateserial",
-            "-days",
-            "1",
-            "-extfile",
-            "leaf.ext",
-            "-out",
-            "leaf.pem",
-        ]);
-        fixture
-    }
-
-    fn openssl(&self, arguments: &[&str]) {
-        assert!(
-            Command::new("openssl")
-                .args(arguments)
-                .current_dir(&self.0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .expect("OpenSSL fixture process")
-                .success(),
-            "OpenSSL fixture certificate generation"
-        );
-    }
-}
-
-impl Drop for Certificates {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Transfer every encrypted byte during fixture setup through the real rustls interfaces.
 fn transfer(from: &mut Connection, to: &mut Connection) {
@@ -125,20 +32,8 @@ fn transfer(from: &mut Connection, to: &mut Connection) {
 
 /// Complete normal CA and hostname verification before testing application-record input.
 fn verified_pair(certificates: &Certificates) -> (ClientConnection, ServerConnection) {
-    let client_config = build_verified_tls_client_config(&TlsTrustMaterial::ConfiguredRef {
-        reference: certificates.0.join("ca.pem").to_str().unwrap().to_owned(),
-    })
-    .expect("exclusive fixture CA trust");
-    let cert = CertificateDer::from_pem_file(certificates.0.join("leaf.pem")).unwrap();
-    let key = PrivateKeyDer::from_pem_file(certificates.0.join("leaf.key")).unwrap();
-    let mut server_config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
-    server_config.alpn_protocols = vec![b"h2".to_vec()];
+    let client_config = build_verified_tls_client_config(&certificates.trust())
+        .expect("exclusive fixture CA trust");
     let mut client = Connection::Client(
         ClientConnection::new(
             client_config,
@@ -146,7 +41,7 @@ fn verified_pair(certificates: &Certificates) -> (ClientConnection, ServerConnec
         )
         .unwrap(),
     );
-    let mut server = Connection::Server(ServerConnection::new(Arc::new(server_config)).unwrap());
+    let mut server = Connection::Server(certificates.server());
     for _ in 0..16 {
         transfer(&mut client, &mut server);
         transfer(&mut server, &mut client);
@@ -320,4 +215,34 @@ async fn tls_io_coalesced_records_preserve_large_payload_and_next_exchange() {
 #[tokio::test]
 async fn tls_io_fragmented_records_preserve_large_payload_and_next_exchange() {
     assert_record_continuity(&[1, 7, 127, 1021]).await;
+}
+
+/// The socket takes at most seven bytes before it asks the client to wait.
+#[tokio::test]
+async fn tls_handshake_completes_over_partial_writes() {
+    let certificates = Certificates::new();
+    let (client_io, mut server_io) = tokio::io::duplex(7);
+    let config = build_verified_tls_client_config(&certificates.trust()).unwrap();
+    let mut client = AsyncRustlsClientStream {
+        socket: client_io,
+        connection: ClientConnection::new(config, ServerName::try_from("localhost").unwrap())
+            .unwrap(),
+        pending_tls: Vec::new(),
+        pending_tls_offset: 0,
+    };
+    let mut server = certificates.server();
+    let request = async {
+        std::future::poll_fn(|cx| client.poll_handshake(cx))
+            .await
+            .expect("verified handshake");
+        assert!(!client.connection.is_handshaking());
+        client.write_all(FOLLOWUP_REQUEST).await.unwrap();
+        client.flush().await.unwrap();
+    };
+    let (received, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(first_plaintext(&mut server_io, &mut server), request)
+    })
+    .await
+    .expect("a partial write must not stop the handshake");
+    assert_eq!(received.unwrap(), FOLLOWUP_REQUEST);
 }
