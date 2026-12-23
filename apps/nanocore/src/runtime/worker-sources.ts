@@ -1,0 +1,147 @@
+import { isDeepStrictEqual } from 'node:util';
+import {
+  type AgentEnvironmentPackage,
+  requireCredentialFreeHttpsGitLocator,
+  resolveWorkspaceDataSourceReference,
+  type WorkspaceDataSource,
+} from '@openkit/config-schema';
+import type { Thread } from '@openkit/protocol';
+import type { AgentManifest } from '../agents/manifest.js';
+import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { OperationError } from '../operation-error.js';
+import {
+  hasUnprovedWorkspaceSourcePolicy,
+  requireWorkspaceRepositoryLocator,
+  WORKSPACE_REPOSITORY_SOURCE,
+  workspaceRepositorySource,
+} from '../workspace/repository-source.js';
+import { getThread, type HistoryScope } from './work-history.js';
+import type { WorkspaceSnapshotCursor } from './workspace-snapshot-chain.js';
+
+/*
+ * The repository that a Worker works on.
+ *
+ * It is the one that its Agent names, or else the one that is attached to the Workspace. The Worker
+ * checks out exactly one commit from a public address into its own directory. Core refuses everything
+ * that the Worker cannot do, with the reason; it never starts a Worker that lacks a named source.
+ */
+
+/** One repository as the package tells it to the Worker. The directory of the Worker is its target. */
+export type WorkerSource = Omit<
+  AgentEnvironmentPackage['workspace']['inputs'][number],
+  'target'
+> & {
+  readonly source: { readonly url: string; readonly commit: string };
+};
+
+const REMOVE_THE_ATTACHMENT =
+  'An operator can remove the attached repository entry in Settings → Configuration and reload configuration. Then start a new Task.';
+const CHANGE_THE_SOURCE =
+  'Ask an operator to correct this source in Settings → Configuration, or to remove it from the Agent. Then start a new Task.';
+
+function blocked(reason: string, exit: string, cause?: unknown): never {
+  throw new OperationError('workspace_data_source_blocked', `${reason} ${exit}`, 409, { cause });
+}
+
+/** Reads the Thread and every Thread above it, because a Policy for one of them also applies here. */
+async function threadScopes(scope: HistoryScope, threadId: string): Promise<readonly string[]> {
+  const scopes: string[] = [];
+  let next: Thread['parentThreadId'] = threadId;
+  while (next && !scopes.includes(next)) {
+    scopes.push(next);
+    next = (await getThread(scope, next)).parentThreadId;
+  }
+  return scopes;
+}
+
+type Selection = { readonly inputId: string; readonly sourceRef: string } | null;
+
+/** The one source that the Agent names, or null when it names none. */
+function authoredSelection(agent: AgentManifest): Selection {
+  const inputs = agent.workspace?.inputs ?? [];
+  const [input] = inputs;
+  if (!input) return null;
+  const { id, sourceRef, access, ...constraints } = input;
+  if (inputs.length > 1) blocked('A Worker works on one source at a time.', CHANGE_THE_SOURCE);
+  if (!id || !sourceRef || Object.keys(constraints).length > 0)
+    blocked('This source input has a constraint that a Worker cannot keep.', CHANGE_THE_SOURCE);
+  if (access !== 'read-write')
+    blocked('A Worker can only check out a source that it may change.', CHANGE_THE_SOURCE);
+  return { inputId: id, sourceRef };
+}
+
+/** Reads from the current configuration which repository this Worker works on, or null for none. */
+export async function readWorkerSource(
+  config: Pick<
+    RuntimeConfigSnapshot,
+    'openKitConfig' | 'workspaceConfigs' | 'workspaceDataSourceCatalogs'
+  >,
+  agent: AgentManifest,
+  history: HistoryScope,
+  { workspaceId, threadId }: { readonly workspaceId: string; readonly threadId: string }
+): Promise<WorkerSource | null> {
+  const catalog = config.workspaceDataSourceCatalogs.find(
+    (entry) => entry.workspaceId === workspaceId
+  )?.catalog;
+  const authored = authoredSelection(agent);
+  const attached: WorkspaceDataSource | undefined = authored
+    ? undefined
+    : workspaceRepositorySource(catalog);
+  const sourceRef = authored?.sourceRef ?? attached?.id;
+  if (!sourceRef) return null;
+  const exit = attached ? REMOVE_THE_ATTACHMENT : CHANGE_THE_SOURCE;
+  if (!catalog) blocked('This Workspace has no readable list of sources.', exit);
+
+  const scopes = await threadScopes(history, threadId);
+  const thread = { threadId, resolveThreadScopes: () => scopes };
+  const workspace = config.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId);
+  for (const policy of [
+    config.openKitConfig.policy?.mediation,
+    workspace?.config.workspace.policy?.mediation,
+  ])
+    if (hasUnprovedWorkspaceSourcePolicy(policy, workspaceId, thread))
+      blocked('Core cannot prove that the current Policy permits this source.', exit);
+
+  try {
+    if (attached) requireWorkspaceRepositoryLocator(attached);
+    const resolved = resolveWorkspaceDataSourceReference({
+      catalog,
+      sourceRef,
+      access: 'read-write',
+      slotKind: 'worktree',
+    });
+    if (resolved.sourceKind !== 'git' || resolved.vaultGrantRef)
+      throw new Error('A Worker can only check out a public Git repository.');
+    const { url, commit } = requireCredentialFreeHttpsGitLocator(resolved.locator);
+    const { sourceId, catalogEntryDigest, sensitivity } = resolved;
+    return {
+      id:
+        authored?.inputId ??
+        `${WORKSPACE_REPOSITORY_SOURCE}-${catalogEntryDigest.slice('sha256:'.length)}`,
+      kind: 'directory',
+      access: 'read-write',
+      materialization: { strategy: 'git' },
+      source: { kind: 'git', sourceId, sourceRef, catalogEntryDigest, sensitivity, url, commit },
+    };
+  } catch (cause) {
+    blocked(cause instanceof Error ? cause.message : 'This source is unavailable.', exit, cause);
+  }
+}
+
+/** Requires that a directory which already has files began with the repository that is asked for now. */
+export function assertSourceFitsFiles(
+  source: WorkerSource | null,
+  cursor: WorkspaceSnapshotCursor | null
+): void {
+  if (source && cursor && cursor.acceptedCommit === null)
+    blocked(
+      'This Thread began its files without this repository, and Core does not mix the two.',
+      'Start a new Task to work on the repository.'
+    );
+}
+
+/** Requires that the configuration still names the source that the package carries. */
+export function assertSameSource(planned: WorkerSource | null, current: WorkerSource | null): void {
+  if (!isDeepStrictEqual(planned, current))
+    blocked('The source of this Task changed while the Worker started.', 'Start the Task again.');
+}

@@ -46,6 +46,13 @@ import type { WorkerStorageLayout } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner, type WorkerTurnBudgets } from './worker-turn-runner.js';
 import { readWorkspaceCollection } from './workspace-snapshot-chain.js';
 
+/** The native conversation that every Worker of this file reports from its start. */
+const CONVERSATION = 'c'.repeat(64);
+const conversationReport = (digest: string | undefined) => ({
+  nativeHandleDigest: digest ?? null,
+  nativeHandleState: digest ? 'ready' : 'pending',
+});
+
 function readStoredCollectionResult(
   workspaceDb: Database.Database,
   collectionId: string
@@ -255,6 +262,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
       },
       providerRegistry,
       workspaceConfigs: [],
+      workspaceDataSourceCatalogs: [],
       userConfigs: [],
     }),
   } as unknown as RuntimeConfigManager;
@@ -355,13 +363,14 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
           const resultBody =
             cmd.operation === 'session.open'
               ? {
-                  nativeHandleDigest: null,
-                  nativeHandleState: 'pending',
+                  ...conversationReport(
+                    (cmd.body.resume as { digest: string } | undefined)?.digest
+                  ),
                   maxActiveTurns: 1,
                   state: 'open',
                 }
               : cmd.operation === 'turn.start'
-                ? { nativeHandleDigest: null, nativeHandleState: 'pending', state: 'started' }
+                ? { ...conversationReport(CONVERSATION), state: 'started' }
                 : cmd.operation === 'turn.interrupt'
                   ? { childState: 'absent', state: 'interrupted' }
                   : { childState: 'absent', privateState: 'absent', state: 'closed' };

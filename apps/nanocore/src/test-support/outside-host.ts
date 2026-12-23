@@ -366,6 +366,8 @@ export class OutsideHost {
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
   /** What the Worker software in the image says it can do. */
   report: Json = LIVE_REPORT;
+  /** Whether the native conversation of a Worker exists as soon as its Turn started, and not only later. */
+  conversesAtStart = true;
   /** Whether the Host proves the end of a Sandbox that Core no longer wants. */
   stops = true;
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
@@ -376,6 +378,7 @@ export class OutsideHost {
   readonly #receiptStoreId: string;
   readonly #inventory = new Map<string, HostObjectStatus>();
   readonly #sandboxes = new Map<string, Sandbox>();
+  readonly #volumes = new Map<string, Volume>();
   readonly #answered = new Set<string>();
   #client: ClientHttp2Session | undefined;
   #generation = 0;
@@ -397,6 +400,11 @@ export class OutsideHost {
       this.#sandboxes.set(id, {
         ...sandbox,
         files: new Map(sandbox.files),
+      });
+    for (const [storageRef, { worktrees, conversations }] of like.#volumes)
+      this.#volumes.set(storageRef, {
+        worktrees: new Map(worktrees),
+        conversations: new Map(conversations),
       });
   }
 
@@ -570,6 +578,9 @@ export class OutsideHost {
         storage: { ...spec.storage, targets },
       })}`,
     };
+    const { storageRef } = spec.storage;
+    if (!this.#volumes.has(storageRef))
+      this.#volumes.set(storageRef, { worktrees: new Map(), conversations: new Map() });
     this.#sandboxes.set(id, {
       sandboxId: spec.sandboxId,
       spec,
@@ -632,13 +643,7 @@ export class OutsideHost {
         reference: `sandbox://${spec.sandboxId}/${spec.slot}/${spec.relativePath}`,
       };
     }
-    if (spec.operation === 'collect')
-      return (
-        this.collected(spec.mode) ??
-        (spec.mode === 'baseline'
-          ? { outcome: 'baseline', head: EMPTY_HEAD }
-          : { outcome: 'no_new_head', unstable: false })
-      );
+    if (spec.operation === 'collect') return this.#collect(sandbox, spec);
     const bytes = sandbox?.turn ? await this.exported(spec.relativePath, sandbox.turn) : null;
     if (!bytes) return { state: 'absent' };
     const digest = sha256(bytes);
@@ -654,6 +659,67 @@ export class OutsideHost {
     });
     if (status !== 204) throw new Error(`Core refused ${spec.relativePath}: ${status}`);
     return { byteLength: bytes.byteLength, sha256: digest, state: 'exported' };
+  }
+
+  /** The Host reads only the directory that the session of the Worker made in this volume. */
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  #collect(sandbox: Sandbox | undefined, spec: any): Json {
+    const worktree =
+      sandbox?.spec.storage.storageRef === spec.storageRef
+        ? this.#volumes.get(spec.storageRef)?.worktrees.get(`/workspace/worktrees/${spec.workSlot}`)
+        : undefined;
+    if (!worktree) return { outcome: 'effect_failed' };
+    return (
+      this.collected(spec.mode) ??
+      (spec.mode === 'baseline'
+        ? { outcome: 'baseline', head: worktree.checkout ? REPOSITORY_HEAD : EMPTY_HEAD }
+        : { outcome: 'no_new_head', unstable: false })
+    );
+  }
+
+  /** Opens a session as the Worker software does: first its directories, then its conversation. */
+  // biome-ignore lint/suspicious/noExplicitAny: The wire of Core is the owner of the command.
+  #openSession(sandbox: Sandbox, body: any): HarnessAnswer {
+    const refused = (reasonCode: string) =>
+      ({ body: { reasonCode }, disposition: 'refused' }) as const;
+    const packaged = packageOf(sandbox, body.launchId);
+    const volume = this.#volumes.get(sandbox.spec.storage.storageRef);
+    if (!packaged || !volume) return refused('dependency_failed');
+    const { digest, locator } = body.resume ?? {};
+    if (body.resume && !volume.conversations.has(locator)) return refused('missing');
+    if (body.resume && volume.conversations.get(locator) !== digest) return refused('conflict');
+    const { workspace, extensions } = JSON.parse(packaged.toString('utf8'));
+    let workspaceGitBaseline: Json | undefined;
+    for (const slot of extensions.openkit.sessionWorkspace.layout.slots) {
+      if (slot.kind !== 'worktree') continue;
+      const input = workspace.inputs.find(({ target }: Json) => target === slot.path);
+      const checkout = input ? `${input.source.url}` : null;
+      const known = volume.worktrees.get(slot.path);
+      if (known && checkout && known.checkout !== checkout) return refused('dependency_failed');
+      if (known) continue;
+      volume.worktrees.set(slot.path, { checkout });
+      if (checkout)
+        workspaceGitBaseline = { commit: input.source.commit, tree: REPOSITORY_HEAD.tree };
+    }
+    if (digest) volume.conversations.set(body.launchId, digest);
+    return {
+      body: {
+        ...(workspaceGitBaseline ? { workspaceGitBaseline } : {}),
+        ...conversationOf(volume, body.launchId),
+        maxActiveTurns: body.maxActiveTurns ?? HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
+        state: 'open',
+      },
+      disposition: 'succeeded',
+    };
+  }
+
+  /** A new conversation exists from the first Turn on. An instruction can still find it unwritten. */
+  #startConversation(sandbox: Sandbox, launchId: string): Json {
+    const volume = this.#volumes.get(sandbox.spec.storage.storageRef)!;
+    const before = conversationOf(volume, launchId);
+    if (!volume.conversations.has(launchId))
+      volume.conversations.set(launchId, hex(`conversation of ${launchId}`));
+    return this.conversesAtStart ? conversationOf(volume, launchId) : before;
   }
 
   async #harness(sandbox: Sandbox): Promise<void> {
@@ -676,23 +742,24 @@ export class OutsideHost {
     const command = HarnessCommandEnvelopeReaderSchema.parse(JSON.parse(poll.text));
     this.commands.push(command);
     const { error } = HarnessCommandBodySchemas[command.operation].safeParse(command.body);
-    const native = { nativeHandleDigest: null, nativeHandleState: 'pending' };
-    const answers: Record<string, Json> = {
-      'session.open': {
-        ...native,
-        maxActiveTurns: command.body.maxActiveTurns ?? HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
-        state: 'open',
-      },
-      'session.inspect': { ...native, childState: 'absent', cleanupState: 'clean', state: 'open' },
-      'session.close': { childState: 'absent', privateState: 'absent', state: 'closed' },
-      'turn.start': { ...native, state: 'started' },
-      'turn.steer': {
-        state: 'accepted',
-        turnId: command.body.turnId,
-        inputItemId: command.body.inputItemId,
-        inputDigest: command.body.inputDigest,
-      },
-      'turn.interrupt': { childState: 'absent', state: 'interrupted' },
+    const { turnId, inputItemId, inputDigest } = command.body;
+    const launchId = String(command.body.launchId);
+    const succeeded = (body: Json) => ({ body, disposition: 'succeeded' }) as const;
+    const answers: Record<string, () => HarnessAnswer> = {
+      'session.open': () => this.#openSession(sandbox, command.body),
+      'session.inspect': () =>
+        succeeded({
+          ...conversationOf(this.#volumes.get(sandbox.spec.storage.storageRef), launchId),
+          childState: 'absent',
+          cleanupState: 'clean',
+          state: 'open',
+        }),
+      'session.close': () =>
+        succeeded({ childState: 'absent', privateState: 'absent', state: 'closed' }),
+      'turn.start': () =>
+        succeeded({ ...this.#startConversation(sandbox, launchId), state: 'started' }),
+      'turn.steer': () => succeeded({ state: 'accepted', turnId, inputItemId, inputDigest }),
+      'turn.interrupt': () => succeeded({ childState: 'absent', state: 'interrupted' }),
     };
     const ordinary = answers[command.operation];
     if (!ordinary) throw new Error(`The stand-in Harness has no answer for ${command.operation}.`);
@@ -700,7 +767,7 @@ export class OutsideHost {
     if (command.operation === 'session.open') sandbox.session = command.body;
     const answer: HarnessAnswer = error
       ? { body: { reasonCode: 'unsupported' }, disposition: 'refused' }
-      : ((await this.answer(command)) ?? { body: ordinary, disposition: 'succeeded' });
+      : ((await this.answer(command)) ?? ordinary());
     if (error)
       this.failure ??= new Error(`A Worker refuses this ${command.operation}: ${error.message}`);
     if (!isHarnessResultBodyValid(command.operation, answer))
@@ -743,8 +810,7 @@ export class OutsideHost {
   }
 
   #newTurn(sandbox: Sandbox, start: Json): WorkerTurn {
-    const packaged = [...sandbox.files].filter(([name]) => name.startsWith('package-config/'));
-    const bytes = packaged.find(([name]) => name.includes(String(start.launchId)))?.[1];
+    const bytes = packageOf(sandbox, String(start.launchId));
     if (!bytes) throw new Error('Core started a Turn before its package arrived.');
     const { spec, files, session } = sandbox;
     sandbox.turn = new WorkerTurn(start, bytes, { spec, files, session }, (path, body, headers) =>
@@ -754,9 +820,29 @@ export class OutsideHost {
   }
 }
 
+/** What stays on the Host when a Sandbox ends. */
+interface Volume {
+  /** The working directories by their path, each with the address of the repository checked out in it. */
+  readonly worktrees: Map<string, { readonly checkout: string | null }>;
+  /** The digest that proves each native conversation, by the launch that kept it. */
+  readonly conversations: Map<string, string>;
+}
+
+function conversationOf(volume: Volume | undefined, launchId: string): Json {
+  const nativeHandleDigest = volume?.conversations.get(launchId) ?? null;
+  return { nativeHandleDigest, nativeHandleState: nativeHandleDigest ? 'ready' : 'pending' };
+}
+
+function packageOf({ files }: Sandbox, launchId: string): Buffer | undefined {
+  return [...files].find(
+    ([name]) => name.startsWith('package-config/') && name.includes(launchId)
+  )?.[1];
+}
+
 interface Sandbox {
   readonly sandboxId: string;
-  readonly spec: unknown;
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  readonly spec: any;
   readonly facts: Json;
   readonly files: Map<string, Buffer>;
   bindings?: Readonly<Record<string, string>> | undefined;
@@ -777,6 +863,9 @@ const EMPTY_HEAD = {
   tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
   manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
 };
+
+/** The Git identities of the files of every repository that a Worker checks out here. */
+const REPOSITORY_HEAD = { tree: 'c'.repeat(40), manifest: 'd'.repeat(40) };
 
 /** The environment that the Worker image brings along. */
 export const IMAGE_ENVIRONMENT = { EDITOR: 'vi', LANG: 'C.UTF-8' };

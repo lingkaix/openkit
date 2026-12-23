@@ -14,6 +14,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import {
+  HarnessSuccessBodySchemas,
   WorkerTranscriptEventRecordSchema,
   WorkerTranscriptItemRecordSchema,
   workerSessionInputPaths,
@@ -67,10 +68,6 @@ import {
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { mutateWorkerBackendSessionOffMain } from '../storage/worker-backend-session-storage-ops.js';
-import {
-  listWorkerStorageBindingsOffMain,
-  readWorkerStorageBindingsByRefsOffMain,
-} from '../storage/worker-storage-binding-storage-ops.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
@@ -107,6 +104,7 @@ import { endTurn, startWorkerTurn } from './work-history-writes.js';
 import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
+import { acceptFirstFiles } from './worker-first-files.js';
 import {
   type ArrivedHarnessResult,
   type BrokerWorkerFinalStatus,
@@ -115,6 +113,12 @@ import {
 } from './worker-harness-broker.js';
 import { planWorkerLogin, type WorkerLoginPorts } from './worker-login.js';
 import { buildWorkerEnvironmentPackage } from './worker-package.js';
+import {
+  assertSameSource,
+  assertSourceFitsFiles,
+  readWorkerSource,
+  type WorkerSource,
+} from './worker-sources.js';
 import {
   type WorkerStorageBinding,
   type WorkerStorageLayout,
@@ -133,6 +137,11 @@ import {
   uncollectedTranscript,
 } from './worker-transcript-collection.js';
 import type { WorkerTranscriptCheck } from './worker-transcript-evidence.js';
+import {
+  recordConversation,
+  selectWorkerPlace,
+  type WorkerWorkPlace,
+} from './worker-work-place.js';
 import { WorkspaceCaptureObservationSchema } from './workspace-snapshot-chain.js';
 
 function createDeferred<T>(): {
@@ -226,22 +235,6 @@ function isQuiescentCollectionHoldSandbox(
     sandbox.acceptedFinalStatusPresent &&
     (sandbox.turnId === null || !unfinishedTurnIds?.has(sandbox.turnId))
   );
-}
-
-function parseSnapshotPair(
-  value: unknown
-): { readonly tree: string; readonly manifest: string } | null {
-  if (!value || typeof value !== 'object') return null;
-  const record = value as Record<string, unknown>;
-  if (
-    typeof record.tree === 'string' &&
-    /^[0-9a-f]{40}$/.test(record.tree) &&
-    typeof record.manifest === 'string' &&
-    /^[0-9a-f]{40}$/.test(record.manifest)
-  ) {
-    return { tree: record.tree, manifest: record.manifest };
-  }
-  return null;
 }
 
 function isVerifiedExactSandboxStop(
@@ -1935,6 +1928,57 @@ export function createWorkerTurnRunner(deps: {
     const providerInstanceId = 'openkit-gateway';
     const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
     const workingDirectory = storageLayout.workingDirectory;
+    const contributorUserId = responsibleUserId ?? 'usr_system';
+
+    // 4a. Decide what the Worker works on: its storage and directory, the conversation that it opens
+    //     again, and the repository in it.
+    const readSource = () =>
+      readWorkerSource(runtimeConfig.current(), agent, history, { workspaceId, threadId });
+    let place: WorkerWorkPlace;
+    let source: WorkerSource | null;
+    try {
+      source = await readSource();
+      place = await selectWorkerPlace(
+        dataRoot,
+        {
+          workspaceId,
+          threadId,
+          responsibleUserId: contributorUserId,
+          software: {
+            agentId: agent.id,
+            adapterId: adapterKind,
+            runtimeFamily: agent.runtime.kind,
+          },
+          // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
+          choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
+          host: {
+            runtimeTargetId: slot.targetId,
+            layoutDigest: workerStorageLayoutDigest(storageLayout),
+            receiptStoreId: slot.receiptStoreId,
+          },
+        },
+        shutdown
+      );
+      assertSourceFitsFiles(source, place.cursor);
+    } catch (error) {
+      if (shutdown.aborted) return;
+      logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
+      await updateWorkerAttemptOffMain(dataRoot, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'work_place_refused',
+      }).catch(() => {});
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
+          message: errorMessageOf(error, 'The storage of this Thread could not be read.'),
+        },
+        requestId: start.requestId,
+      });
+      return;
+    }
 
     const now = new Date().toISOString();
     let environmentPackage: AgentEnvironmentPackage;
@@ -1951,6 +1995,8 @@ export function createWorkerTurnRunner(deps: {
         providerInstanceId,
         adapterKind,
         workingDirectory,
+        workSlotRef: place.workSlotRef,
+        source,
         teamServers: await readTeamToolSupply(
           dataRoot,
           workspaceId,
@@ -2038,7 +2084,6 @@ export function createWorkerTurnRunner(deps: {
       timestamp: now,
     }).catch(() => {});
 
-    const contributorUserId = responsibleUserId ?? 'usr_system';
     const sandboxAllocation = {
       sandboxRuntimeId: incarnationId,
       sandboxBindingRef,
@@ -2063,99 +2108,26 @@ export function createWorkerTurnRunner(deps: {
 
     let binding: WorkerStorageBinding;
     try {
-      const chosenStorage = start.storageChoice?.kind === 'selected' ? start.storageChoice : null;
-      if (chosenStorage) {
-        const existingList = await readWorkerStorageBindingsByRefsOffMain(dataRoot, [
-          chosenStorage.storageRef,
-        ]);
-        const existing = existingList[0] ?? null;
-        if (!existing || existing.workspaceId !== workspaceId || existing.state !== 'idle') {
-          throw new OperationError(
-            'worker_storage_unavailable',
-            'Requested Worker storage is unavailable.',
-            409
-          );
-        }
-        binding = await reserveWorkerStorageAttachment(
-          { dataRoot },
-          {
-            storageRef: existing.storageRef,
-            expectedRevision: chosenStorage.expectedRevision,
-            runtimeTargetId: slot.targetId,
-            workspaceId,
-            layout: storageLayout,
-            responsibleUserId: contributorUserId,
-            threadId,
-            purpose: chosenStorage.purpose,
-            ...(chosenStorage.adjudicatedThreadIds
-              ? { adjudicatedThreadIds: chosenStorage.adjudicatedThreadIds }
-              : {}),
-            ...(chosenStorage.reuseWorkSlotRef
-              ? { reuseWorkSlotRef: chosenStorage.reuseWorkSlotRef }
-              : {}),
-            launchId,
-            sandboxBindingRef,
-            authorizeContributors: authorizeAllContributors,
-            sandboxAllocation,
-            inspectedClean: true,
-          }
-        );
-      } else {
-        // Reuse an idle Volume for this Workspace + Target + Layout if present (unless kind === 'fresh').
-        let reusable: WorkerStorageBinding | null = null;
-        if (start.storageChoice?.kind !== 'fresh') {
-          const allWorkspaceBindings = await listWorkerStorageBindingsOffMain(
-            dataRoot,
-            workspaceId
-          ).catch(() => []);
-          const wantedLayoutDigest = workerStorageLayoutDigest(storageLayout);
-          reusable =
-            allWorkspaceBindings.find(
-              (b) =>
-                b.state === 'idle' &&
-                b.runtimeTargetId === slot.targetId &&
-                b.layoutDigest === wantedLayoutDigest &&
-                (!b.hostStoreId || b.hostStoreId === slot.receiptStoreId)
-            ) ?? null;
-        }
-        if (reusable) {
-          binding = await reserveWorkerStorageAttachment(
+      const reservation = {
+        runtimeTargetId: slot.targetId,
+        workspaceId,
+        layout: storageLayout,
+        responsibleUserId: contributorUserId,
+        threadId,
+        launchId,
+        sandboxBindingRef,
+        authorizeContributors: authorizeAllContributors,
+        sandboxAllocation,
+      };
+      binding = place.storage
+        ? await reserveWorkerStorageAttachment(
             { dataRoot },
-            {
-              storageRef: reusable.storageRef,
-              expectedRevision: reusable.revision,
-              runtimeTargetId: slot.targetId,
-              workspaceId,
-              layout: storageLayout,
-              responsibleUserId: contributorUserId,
-              threadId,
-              purpose: 'work',
-              launchId,
-              sandboxBindingRef,
-              authorizeContributors: authorizeAllContributors,
-              sandboxAllocation,
-              inspectedClean: true,
-            }
-          );
-        } else {
-          binding = await createAndReserveWorkerStorageAttachment(
+            { ...reservation, ...place.storage, inspectedClean: true }
+          )
+        : await createAndReserveWorkerStorageAttachment(
             { dataRoot },
-            {
-              deploymentId: slot.deploymentId,
-              runtimeTargetId: slot.targetId,
-              workspaceId,
-              layout: storageLayout,
-              responsibleUserId: contributorUserId,
-              threadId,
-              purpose: 'work',
-              launchId,
-              sandboxBindingRef,
-              authorizeContributors: authorizeAllContributors,
-              sandboxAllocation,
-            }
+            { ...reservation, deploymentId: slot.deploymentId, purpose: 'work' }
           );
-        }
-      }
     } catch (error) {
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
@@ -2224,6 +2196,14 @@ export function createWorkerTurnRunner(deps: {
     let wsWriteTarget: Awaited<ReturnType<typeof workspaceTarget>> | null = null;
     let baselineHead: { readonly tree: string; readonly manifest: string } | null = null;
     let cursorAcceptedBase: { readonly tree: string; readonly manifest: string } | null = null;
+
+    let isConversationKept = false;
+    /** Keeps the proof of the native conversation, once the Worker gave one. */
+    const keepConversation = async (digest: string | null) => {
+      if (digest === null || isConversationKept) return;
+      await recordConversation(dataRoot, { harnessHandleId, launchId, digest }, shutdown);
+      isConversationKept = true;
+    };
 
     const collectPublishAndPinWorkspace = async (
       collectSignal: AbortSignal,
@@ -2556,7 +2536,7 @@ export function createWorkerTurnRunner(deps: {
           signal: placementController.signal,
         });
 
-        // 8. Import Agent Environment Package JSON and collect Workspace baseline.
+        // 8. Import Agent Environment Package JSON.
         const sessionPaths = workerSessionInputPaths(launchId);
         const packageBytes = Buffer.from(JSON.stringify(environmentPackage), 'utf8');
         const importRequestId = createNanoHostEffectRequest(
@@ -2586,98 +2566,6 @@ export function createWorkerTurnRunner(deps: {
           deliveryDeadlineUnixMs: placementDeadlineAt,
           signal: placementController.signal,
         });
-
-        workSlot = binding.currentWorkSlotRef ?? 'slot_default';
-        const baselineCollectionId = allocateEntityId('col');
-        baselineIdentity = {
-          workspaceId,
-          storageRef: binding.storageRef,
-          scopeDigest: binding.scopeDigest,
-          workSlot,
-          attachmentGeneration: binding.attachmentGeneration,
-          sandboxId: incarnationId,
-          collectionId: baselineCollectionId,
-          launchId,
-          threadId,
-          turnId,
-          packageSnapshotId,
-        };
-        wsWriteTarget = await workspaceTarget(dataRoot, workspaceId, {
-          access: 'write',
-          signal: shutdown,
-        });
-        const isNewWorkSlot = !binding.contributors.some(
-          (contributor) =>
-            contributor.workSlotRef === workSlot &&
-            contributor.attachmentGeneration < binding.attachmentGeneration
-        );
-        if (isNewWorkSlot) {
-          await getCoreStorageClient(dataRoot).write(
-            wsWriteTarget,
-            filesSyncStorageOperations.ops.baselinePublish,
-            {
-              workspaceId,
-              caller: CORE_CALLER,
-              baseline: { action: 'initialize', identity: baselineIdentity },
-            },
-            { signal: shutdown }
-          );
-        }
-        const baselineResult = await executeTurnTransferObject(
-          hosts.objectExchange,
-          'workspace.collect',
-          {
-            identity,
-            attemptId,
-            requestId: createNanoHostEffectRequest(identity, attemptId, 'workspace.collect', {
-              mode: 'baseline',
-              collectionId: baselineCollectionId,
-            }).requestId,
-            carriage: {
-              sandboxId: incarnationId,
-              mode: 'baseline',
-              storageRef: binding.storageRef,
-              scopeDigest: binding.scopeDigest,
-              attachmentGeneration: binding.attachmentGeneration,
-              workSlot,
-              collectionId: baselineCollectionId,
-            },
-            deliveryDeadlineUnixMs: placementDeadlineAt,
-            signal: placementController.signal,
-          }
-        );
-        baselineHead = parseSnapshotPair(baselineResult.head);
-        if (baselineResult.outcome === 'baseline' && baselineHead && isNewWorkSlot) {
-          await getCoreStorageClient(dataRoot).write(
-            wsWriteTarget,
-            filesSyncStorageOperations.ops.baselinePublish,
-            {
-              workspaceId,
-              caller: CORE_CALLER,
-              baseline: {
-                action: 'accept',
-                identity: baselineIdentity,
-                head: baselineHead,
-                expectedTree: baselineHead.tree,
-                acceptedCommit: null,
-              },
-            },
-            { signal: shutdown }
-          );
-          cursorAcceptedBase = baselineHead;
-        } else {
-          const existingCaptureState = await readSandboxCaptureStateOffMain(
-            dataRoot,
-            { workspaceId, storageRef: binding.storageRef, workSlot },
-            shutdown
-          ).catch(() => null);
-          if (existingCaptureState?.cursor) {
-            cursorAcceptedBase = existingCaptureState.cursor.acceptedBase;
-            baselineHead = existingCaptureState.cursor.head;
-          } else {
-            cursorAcceptedBase = baselineHead;
-          }
-        }
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
         await planWorkerLogin(dataRoot, environmentPackage);
@@ -2728,7 +2616,9 @@ export function createWorkerTurnRunner(deps: {
           throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
         }
 
-        // 10. Open Harness session.
+        // 10. Open Harness session. It makes the directory of the Worker and checks out its repository,
+        //     so the configuration must still name that repository.
+        assertSameSource(source, await readSource());
         const openAllowanceMs = Math.max(1, placementDeadlineAt - Date.now());
         const sessionOpen = await broker.sendHarnessCommand(
           sandboxBindingRef,
@@ -2740,7 +2630,7 @@ export function createWorkerTurnRunner(deps: {
             maxActiveTurns: 1,
             bindingCompatibilityKey: sandboxAllocation.sandboxCompatibilityKey,
             effectiveSetupGeneration: 1,
-            resume: null,
+            resume: place.resume,
             threadId,
             workspaceId,
             capabilityLoopbackCredential,
@@ -2750,17 +2640,90 @@ export function createWorkerTurnRunner(deps: {
           placementController.signal
         );
         if (sessionOpen.disposition !== 'succeeded') {
+          throw place.resume
+            ? new OperationError(
+                'recovery_required',
+                'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
+                409
+              )
+            : new OperationError(
+                'harness_session_open_failed',
+                source
+                  ? 'The Worker could not check out its repository or open a session.'
+                  : 'Worker Harness refused to open a session.',
+                409
+              );
+        }
+        sessionOpened = true;
+        const opened = HarnessSuccessBodySchemas['session.open'].parse(sessionOpen.body);
+        if (place.resume && opened.nativeHandleDigest !== place.resume.digest) {
           throw new OperationError(
-            'harness_session_open_failed',
-            'Worker Harness refused to open a session.',
+            'recovery_required',
+            'The Worker did not prove that it opened the earlier conversation of this Thread. Start a new Task.',
             409
           );
         }
-        sessionOpened = true;
 
         // Recheck interrupt BEFORE durable handoff, participant join, or native turn.start (B1).
         if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
           throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+        }
+
+        // 10a. Know the files with which the directory begins, before the Worker can change any.
+        workSlot = place.workSlotRef;
+        const baselineCollectionId = allocateEntityId('col');
+        baselineIdentity = {
+          workspaceId,
+          storageRef: binding.storageRef,
+          scopeDigest: binding.scopeDigest,
+          workSlot,
+          attachmentGeneration: binding.attachmentGeneration,
+          sandboxId: incarnationId,
+          collectionId: baselineCollectionId,
+          launchId,
+          threadId,
+          turnId,
+          packageSnapshotId,
+        };
+        wsWriteTarget = await workspaceTarget(dataRoot, workspaceId, {
+          access: 'write',
+          signal: shutdown,
+        });
+        if (place.cursor) {
+          cursorAcceptedBase = place.cursor.acceptedBase;
+          baselineHead = place.cursor.head;
+        } else {
+          baselineHead = await acceptFirstFiles(
+            dataRoot,
+            wsWriteTarget,
+            {
+              identity: baselineIdentity,
+              commit: source?.source.commit ?? null,
+              checkedOut: opened.workspaceGitBaseline?.commit ?? null,
+              collect: () =>
+                executeTurnTransferObject(hosts.objectExchange, 'workspace.collect', {
+                  identity,
+                  attemptId,
+                  requestId: createNanoHostEffectRequest(identity, attemptId, 'workspace.collect', {
+                    mode: 'baseline',
+                    collectionId: baselineCollectionId,
+                  }).requestId,
+                  carriage: {
+                    sandboxId: incarnationId,
+                    mode: 'baseline',
+                    storageRef: binding.storageRef,
+                    scopeDigest: binding.scopeDigest,
+                    attachmentGeneration: binding.attachmentGeneration,
+                    workSlot: place.workSlotRef,
+                    collectionId: baselineCollectionId,
+                  },
+                  deliveryDeadlineUnixMs: placementDeadlineAt,
+                  signal: placementController.signal,
+                }),
+            },
+            placementController.signal
+          );
+          cursorAcceptedBase = baselineHead;
         }
 
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
@@ -2848,6 +2811,7 @@ export function createWorkerTurnRunner(deps: {
           shutdown
         );
         participantJoined = true;
+        await keepConversation(opened.nativeHandleDigest);
 
         await updateWorkerAttemptOffMain(
           dataRoot,
@@ -2939,6 +2903,10 @@ export function createWorkerTurnRunner(deps: {
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
         turnStartAcknowledged = true;
         activeRunRecord.isStarted = true;
+        // A failure here is repeated, and reported, when the Worker is done.
+        await keepConversation(
+          HarnessSuccessBodySchemas['turn.start'].parse(turnStartResult.body).nativeHandleDigest
+        ).catch((error) => logRedactedErrorCause('worker_conversation_unrecorded', error));
       } finally {
         clearTimeout(placementTimer);
         shutdown.removeEventListener('abort', onShutdownPlacement);
@@ -3075,8 +3043,33 @@ export function createWorkerTurnRunner(deps: {
         }
       }
 
-      // Close Harness session (bounded best-effort before Sandbox stop).
+      // Some Agents write their conversation only while they work, so the Harness proves it now.
       const bestEffortCloseMs = Math.min(SESSION_CLOSE_TIMEOUT_MS, stopWaitMs);
+      let conversationProblem: { readonly code: string; readonly message: string } | null = null;
+      if (!isConversationKept) {
+        try {
+          const inspected = await broker.sendHarnessCommand(
+            sandboxBindingRef,
+            'session.inspect',
+            { launchId, harnessHandleId },
+            AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortCloseMs)])
+          );
+          const { nativeHandleDigest, nativeHandleState } = HarnessSuccessBodySchemas[
+            'session.inspect'
+          ].parse(inspected.body);
+          if (nativeHandleState === 'unknown') throw new Error('The conversation is unknown.');
+          await keepConversation(nativeHandleDigest);
+        } catch (error) {
+          logRedactedErrorCause('worker_conversation_unrecorded', error, { turnId, launchId });
+          conversationProblem = {
+            code: 'worker_conversation_unrecorded',
+            message:
+              'The Worker ended its work, but Core could not keep its conversation. The next Task of this Thread starts a new one.',
+          };
+        }
+      }
+
+      // Close Harness session (bounded best-effort before Sandbox stop).
       const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortCloseMs)]);
       await broker
         .sendHarnessCommand(
@@ -3100,6 +3093,9 @@ export function createWorkerTurnRunner(deps: {
       } else if (collectionFailure) {
         finalOutcome = 'failed';
         finalError = collectionFailure;
+      } else if (conversationProblem) {
+        finalOutcome = 'failed';
+        finalError = conversationProblem;
       } else if (wasInterrupted) {
         finalOutcome = 'interrupted';
         finalError = {

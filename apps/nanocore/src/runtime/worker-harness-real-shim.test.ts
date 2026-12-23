@@ -362,6 +362,7 @@ function setupRealShimEnvironment(options?: {
       },
       providerRegistry,
       workspaceConfigs: [],
+      workspaceDataSourceCatalogs: [],
       userConfigs: [],
     }),
   } as unknown as RuntimeConfigManager;

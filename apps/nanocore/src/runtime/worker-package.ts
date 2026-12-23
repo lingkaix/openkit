@@ -7,6 +7,7 @@ import { workerSessionInputPaths, workerTurnCapturePaths } from '@openkit/worker
 import type { AgentManifest } from '../agents/manifest.js';
 import { createOpenkitGenerativeMcpSupply } from './openkit-generative-supply.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
+import type { WorkerSource } from './worker-sources.js';
 
 /** Builds the package that a Worker reads at the start of a Turn. */
 export function buildWorkerEnvironmentPackage(input: {
@@ -21,6 +22,10 @@ export function buildWorkerEnvironmentPackage(input: {
   readonly providerInstanceId: string;
   readonly adapterKind: string;
   readonly workingDirectory: string;
+  /** Names the directory of this Worker in its storage. The Host collects exactly this one. */
+  readonly workSlotRef: string;
+  /** The repository to check out there, or null for an empty directory. */
+  readonly source: WorkerSource | null;
   readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
   readonly now: string;
 }): AgentEnvironmentPackage {
@@ -36,6 +41,8 @@ export function buildWorkerEnvironmentPackage(input: {
     providerInstanceId,
     adapterKind,
     workingDirectory,
+    workSlotRef,
+    source,
     now,
     teamServers,
   } = input;
@@ -43,7 +50,7 @@ export function buildWorkerEnvironmentPackage(input: {
   const sessionPaths = workerSessionInputPaths(launchId);
   const capturePaths = workerTurnCapturePaths(turn.threadId, adapterKind, turn.id);
   const workspaceRoot = workingDirectory.replace(/\/+$/, '') || '/';
-  const worktreePath = `${workspaceRoot === '/' ? '' : workspaceRoot}/worktrees/${launchId}`;
+  const worktreePath = `${workspaceRoot === '/' ? '' : workspaceRoot}/worktrees/${workSlotRef}`;
   const binaries =
     agent.runtime.binaries && agent.runtime.binaries.length > 0
       ? agent.runtime.binaries
@@ -97,7 +104,7 @@ export function buildWorkerEnvironmentPackage(input: {
     },
     workspace: {
       root: workspaceRoot,
-      inputs: [],
+      inputs: source ? [{ ...source, target: worktreePath }] : [],
       generatedFiles: [],
       outputs: [
         {

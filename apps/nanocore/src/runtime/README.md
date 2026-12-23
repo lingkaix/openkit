@@ -630,6 +630,12 @@ Core can stop, or lose its Host, while a Worker runs. The Turn then ends as inte
 
 `stopped-work.contract.test.ts` proves both operations with a stand-in Host.
 
+## Where a Worker works
+
+`worker-work-place.ts` decides the storage, the directory and the conversation of a start. The next Task of a Thread with the same Agent opens the last conversation again, in exactly the storage and directory that hold it. Another Agent, or a new Thread, starts anew. When that storage is not free, or the person chose other storage, the start is refused with its reason, so a conversation is never replaced without notice. Core records the conversation after the Worker proves it, and only then can a later Task continue it.
+
+`worker-sources.ts` reads the one repository that the Worker works on: the source input of the Agent, or the repository attached to the Workspace. Policy and the source catalog decide first. A source that Core cannot deliver refuses the start and names what the person can change. `worker-first-files.ts` accepts the first files of an empty directory only after the Worker reports them: the pinned commit for a repository, or no files.
+
 ## Task Entry Index: Build A Core Recovery Fix
 
 Use this repository-controlled reading order; it adds no rule.

@@ -1,0 +1,77 @@
+import { OperationError } from '../operation-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import type { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  type FilesBaselinePublishInput,
+  filesSyncStorageOperations,
+} from '../storage-operations/files.js';
+import {
+  type WorkspaceSnapshotPair,
+  WorkspaceSnapshotPairSchema,
+} from './workspace-collect-wire.js';
+import type { WorkspaceCollectionIdentity } from './workspace-snapshot-chain.js';
+
+/** The Git identity of a directory without files. */
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+function unknownStart(reason: string): OperationError {
+  return new OperationError(
+    'recovery_required',
+    `${reason} Core did not start the Worker, because it could not tell its changes later. Start a new Task.`,
+    409
+  );
+}
+
+/**
+ * Accepts the files with which a new directory begins. Every later change is compared with them.
+ *
+ * The session of the Worker made the directory: with the checkout of one commit, or empty. Core takes
+ * nothing else as a beginning, so that no file that somebody else left there looks like accepted work.
+ */
+export async function acceptFirstFiles(
+  dataRoot: string,
+  target: Awaited<ReturnType<typeof workspaceTarget>>,
+  input: {
+    readonly identity: WorkspaceCollectionIdentity;
+    /** The commit that the package names, or null for an empty directory. */
+    readonly commit: string | null;
+    /** The commit that the Worker checked out now, or null when it checked out none. */
+    readonly checkedOut: string | null;
+    /** Lets the Host read the directory. */
+    readonly collect: () => Promise<Readonly<Record<string, unknown>>>;
+  },
+  signal: AbortSignal
+): Promise<WorkspaceSnapshotPair> {
+  const { identity, commit, checkedOut, collect } = input;
+  if (commit !== null && checkedOut === null)
+    throw unknownStart('The Worker did not report which commit of the repository it checked out.');
+  if (commit !== null && checkedOut !== commit)
+    throw unknownStart('The Worker checked out another commit of the repository.');
+  const publish = (baseline: FilesBaselinePublishInput) =>
+    getCoreStorageClient(dataRoot).write(
+      target,
+      filesSyncStorageOperations.ops.baselinePublish,
+      { workspaceId: identity.workspaceId, caller: CORE_CALLER, baseline },
+      { signal }
+    );
+  await publish({ action: 'initialize', identity });
+  const { outcome, head } = await collect();
+  const first = WorkspaceSnapshotPairSchema.safeParse(head);
+  if (outcome !== 'baseline' || !first.success)
+    throw new OperationError(
+      'workspace_collection_failed',
+      'The Host could not read the directory of the Worker, so the Worker did not start.',
+      409
+    );
+  if (commit === null && first.data.tree !== EMPTY_TREE)
+    throw unknownStart('The new directory of the Worker already had files.');
+  await publish({
+    action: 'accept',
+    identity,
+    head: first.data,
+    expectedTree: commit === null ? EMPTY_TREE : null,
+    acceptedCommit: commit,
+  });
+  return first.data;
+}

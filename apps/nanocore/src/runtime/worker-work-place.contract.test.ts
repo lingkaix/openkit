@@ -1,0 +1,268 @@
+// openkit-test-platform: posix
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  endOfTask,
+  type OutsideHost,
+  openWorkers,
+  seedWorkers,
+  startTask,
+  WORKER_AGENT,
+  type WorkerSeed,
+  type WorkerTask,
+  type WorkerTurn,
+} from '../test-support/outside-host.js';
+
+/*
+ * What a Worker works on: its directory, the repository of the Workspace, and the conversation that the
+ * Thread already had. The stand-in Host refuses a directory that no session made, as the real one does.
+ */
+
+const OTHER_AGENT = 'agent_other_worker';
+const REPOSITORY = 'https://github.com/example/widgets.git';
+const COMMIT = 'a'.repeat(40);
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  const agents = join(seed.team.dataRoot, 'config', 'agents');
+  const agent = JSON.parse(await readFile(join(agents, 'codex.agent.jsonc'), 'utf8'));
+  const other = { ...agent, id: OTHER_AGENT, displayName: 'Other Worker' };
+  await writeFile(join(agents, 'other.agent.jsonc'), JSON.stringify(other));
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+/** The repository that a person attached to the Workspace. */
+const attached = {
+  id: 'workspace-repository',
+  kind: 'git',
+  displayName: 'example/widgets',
+  locator: { url: REPOSITORY, commit: COMMIT },
+  access: 'read-write',
+  sensitivity: 'public',
+  allowedSlotKinds: ['worktree'],
+  status: 'active',
+  extensions: { 'openkit.workspace-repository': 1 },
+};
+
+/** Writes the sources of the Workspace, as an operator does. */
+const withSources =
+  (...sources: unknown[]) =>
+  async (dataRoot: string) => {
+    const { workspaceId } = seed.team;
+    const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'data-sources.jsonc');
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ schemaVersion: 1, sources }));
+  };
+
+/** A person gives one more Task, in the same Thread when the case names one. */
+async function work(core: Core, host: OutsideHost, threadId?: string, more: object = {}) {
+  const { workspaceId, owner } = seed.team;
+  let task: WorkerTask;
+  if (threadId) {
+    const input = { workspaceId, threadId, input: 'Go on.', ...more };
+    const { turn } = ok(await core.call('task.start', input, owner.session));
+    task = { workspaceId, threadId, turnId: turn.id };
+  } else task = await startTask(core, workspaceId, owner);
+  const end = await endOfTask(core, host, task, owner);
+  const turn = host.turns.find(({ lineage }) => lineage.turnId === task.turnId);
+  return { threadId: task.threadId, end, turn: turn as WorkerTurn };
+}
+
+const directoryOf = ({ package: { extensions } }: WorkerTurn): string =>
+  extensions.openkit.sessionWorkspace.layout.slots.find(
+    ({ kind }: { kind: string }) => kind === 'worktree'
+  ).path;
+const storageOf = ({ place }: WorkerTurn): string => place.spec.storage.storageRef;
+const resumeOf = ({ place }: WorkerTurn) => place.session.resume;
+
+describe('the directory of a Worker', () => {
+  it('is the one whose files Core collects', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { end, turn } = await work(core, host);
+    expect(end).toMatchObject({ status: 'completed', error: null });
+    expect(turn.package.runtime.command.workingDirectory).toBe(directoryOf(turn));
+  });
+
+  it('is empty at first, or the Worker does not start', async () => {
+    const { core, host } = await openWorkers(seed);
+    const head = { tree: 'e'.repeat(40), manifest: 'f'.repeat(40) };
+    host.collected = () => ({ outcome: 'baseline', head });
+    const { end } = await work(core, host);
+    expect(end).toMatchObject({ status: 'failed', error: { code: 'recovery_required' } });
+    expect(host.turns).toEqual([]);
+  });
+
+  it('is another one, in other storage, for another Thread', async () => {
+    const { core, host } = await openWorkers(seed);
+    const first = await work(core, host);
+    const second = await work(core, host);
+    expect(second.end.status).toBe('completed');
+    expect(storageOf(second.turn)).not.toBe(storageOf(first.turn));
+    expect(resumeOf(second.turn)).toBeNull();
+  });
+});
+
+describe('the conversation of a Thread', () => {
+  it.each([true, false])(
+    'goes on in the same directory with each later Task (known at the start: %s)',
+    async (conversesAtStart) => {
+      const { core, host } = await openWorkers(seed);
+      host.conversesAtStart = conversesAtStart;
+      const first = await work(core, host);
+      expect(resumeOf(first.turn)).toBeNull();
+      let before = first.turn;
+      for (const _ of [2, 3]) {
+        const { end, turn } = await work(core, host, first.threadId);
+        expect(end.status).toBe('completed');
+        expect(resumeOf(turn)).toMatchObject({ locator: before.lineage.launchId });
+        expect(storageOf(turn)).toBe(storageOf(first.turn));
+        expect(directoryOf(turn)).toBe(directoryOf(first.turn));
+        before = turn;
+      }
+    }
+  );
+
+  it('goes on after Core started again', async () => {
+    const { core, host } = await openWorkers(seed);
+    const first = await work(core, host);
+    await core.stop();
+    await host.disconnect();
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const { end, turn } = await work(next, host, first.threadId);
+    expect(end.status).toBe('completed');
+    expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
+  });
+
+  it('is never replaced by a new one when the Worker cannot open it', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { threadId } = await work(core, host);
+    host.answer = ({ operation, body }) =>
+      operation === 'session.open' && body.resume
+        ? { body: { reasonCode: 'missing' }, disposition: 'refused' }
+        : undefined;
+    const { end } = await work(core, host, threadId);
+    expect(end).toMatchObject({ status: 'failed', error: { code: 'recovery_required' } });
+    expect(host.turns).toHaveLength(1);
+
+    host.answer = () => undefined;
+    expect((await work(core, host, threadId)).end.status).toBe('completed');
+  });
+
+  it('cannot move to new storage', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { threadId } = await work(core, host);
+    const choice = { workerStorageChoice: { kind: 'fresh' } };
+    const { end } = await work(core, host, threadId, choice);
+    expect(end).toMatchObject({
+      status: 'failed',
+      error: { code: 'worker_storage_choice_conflict' },
+    });
+    expect(host.turns).toHaveLength(1);
+  });
+
+  it('starts anew with another Agent', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { threadId } = await work(core, host);
+    for (const agentId of [OTHER_AGENT, WORKER_AGENT]) {
+      const { end, turn } = await work(core, host, threadId, { agentId });
+      expect(end.status).toBe('completed');
+      expect(turn.package.agent.agentId).toBe(agentId);
+      expect(resumeOf(turn)).toBeNull();
+    }
+  });
+});
+
+describe('the repository of a Workspace', () => {
+  it('is checked out in the directory of the Worker at the attached commit', async () => {
+    const { core, host } = await openWorkers(seed, withSources(attached));
+    const first = await work(core, host);
+    expect(first.end.status).toBe('completed');
+    const { inputs } = first.turn.package.workspace;
+    expect(inputs).toEqual([
+      {
+        id: expect.stringMatching(/^workspace-repository-[0-9a-f]{64}$/),
+        kind: 'directory',
+        target: directoryOf(first.turn),
+        access: 'read-write',
+        materialization: { strategy: 'git' },
+        source: {
+          kind: 'git',
+          sourceId: attached.id,
+          sourceRef: attached.id,
+          catalogEntryDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+          sensitivity: 'public',
+          url: REPOSITORY,
+          commit: COMMIT,
+        },
+      },
+    ]);
+    // The later Task finds the same checkout, with what the Worker changed in it.
+    const second = await work(core, host, first.threadId);
+    expect(second.end.status).toBe('completed');
+    expect(second.turn.package.workspace.inputs).toEqual(inputs);
+  });
+
+  it('is not accepted at another commit', async () => {
+    const { core, host } = await openWorkers(seed, withSources(attached));
+    host.answer = ({ operation }) =>
+      operation === 'session.open'
+        ? {
+            body: {
+              nativeHandleDigest: null,
+              nativeHandleState: 'pending',
+              maxActiveTurns: 1,
+              state: 'open',
+              workspaceGitBaseline: { commit: 'b'.repeat(40), tree: 'c'.repeat(40) },
+            },
+            disposition: 'succeeded',
+          }
+        : undefined;
+    const { end } = await work(core, host);
+    expect(end).toMatchObject({ status: 'failed', error: { code: 'recovery_required' } });
+    expect(host.turns).toEqual([]);
+  });
+
+  it.each([
+    ['needs a credential', { vaultGrantRef: 'grant_00000000-0000-70f3-9fb5-882dd7cf73ef' }],
+    ['is not a public one', { sensitivity: 'internal' }],
+    ['is switched off', { status: 'disabled' }],
+  ])('stops the Task with its reason when it %s', async (_, change) => {
+    const { core, host } = await openWorkers(seed, withSources({ ...attached, ...change }));
+    const { end } = await work(core, host);
+    expect(end).toMatchObject({
+      status: 'failed',
+      error: {
+        code: 'workspace_data_source_blocked',
+        message: expect.stringContaining('Settings → Configuration'),
+      },
+    });
+    expect(host.commands).toEqual([]);
+  });
+
+  it('does not come into a Thread that began without it', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { threadId } = await work(core, host);
+    await core.stop();
+    await host.disconnect();
+    await withSources(attached)(core.dataRoot);
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const { end } = await work(next, host, threadId);
+    expect(end).toMatchObject({
+      status: 'failed',
+      error: { code: 'workspace_data_source_blocked' },
+    });
+    expect((await work(next, host)).end.status).toBe('completed');
+  });
+});

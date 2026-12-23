@@ -104,6 +104,13 @@ async function waitFor(
   throw new Error(`Timed out waiting for ${label}.`);
 }
 
+/** The native conversation that every Worker of this file reports from its start. */
+const CONVERSATION = 'c'.repeat(64);
+const conversationReport = (digest: string | undefined) => ({
+  nativeHandleDigest: digest ?? null,
+  nativeHandleState: digest ? 'ready' : 'pending',
+});
+
 function makeRuntimeConfigAndGateway() {
   const runtimeConfig = {
     current: () => ({
@@ -161,6 +168,7 @@ function makeRuntimeConfigAndGateway() {
         },
       ]),
       workspaceConfigs: [],
+      workspaceDataSourceCatalogs: [],
       userConfigs: [],
     }),
   } as unknown as RuntimeConfigManager;
@@ -451,15 +459,15 @@ function createCrHarness(budgets?: WorkerTurnBudgets): CrHarness {
             const body: Record<string, unknown> =
               cmd.operation === 'session.open'
                 ? {
-                    nativeHandleDigest: null,
-                    nativeHandleState: 'pending',
+                    ...conversationReport(
+                      (cmd.body.resume as { digest: string } | undefined)?.digest
+                    ),
                     maxActiveTurns: 1,
                     state: 'open',
                   }
                 : cmd.operation === 'turn.start'
                   ? {
-                      nativeHandleDigest: null,
-                      nativeHandleState: 'pending',
+                      ...conversationReport(CONVERSATION),
                       state: 'started',
                     }
                   : cmd.operation === 'turn.interrupt'
