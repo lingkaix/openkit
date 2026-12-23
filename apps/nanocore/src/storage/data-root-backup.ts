@@ -17,7 +17,7 @@ import {
   readLayoutDirectory,
   removePrivateTree,
   syncCanonicalDirectory,
-  syncCanonicalTree,
+  syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { writeFileAtomic } from './canonical-write-capacity.js';
@@ -89,7 +89,8 @@ export async function sealDataRootBackup({
     const message = `Core cannot read the database ${cause.path} of the copy.`;
     throw new WorkerTaskError('recovery_required', message, { cause });
   }
-  syncCanonicalTree(backupRoot);
+  // The thread also serves secrets, so it does other work between two files.
+  await syncCanonicalTreeAsync(backupRoot);
   const completedAt = new Date().toISOString();
   const manifest: DataRootBackupManifest = {
     schemaVersion: 1,
