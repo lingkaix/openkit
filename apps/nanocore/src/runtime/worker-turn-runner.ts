@@ -50,7 +50,6 @@ import {
   type OpenExecutionSandboxMember,
   type OpenExecutionSandboxSummary,
   readEffectiveLaunchOffMain,
-  type SandboxReleaseHandoffRecord,
   updateWorkerAttemptOffMain,
   type WorkerTurnClaim,
   type WorkerTurnClaimResult,
@@ -357,14 +356,6 @@ export interface WorkerTurnRunner {
    * The stop goes on after a failure.
    */
   stopWorkersOf(launchIds: readonly string[]): Promise<void>;
-  /** Recovers outstanding Workspace collection from a held Sandbox and releases it only after durable commit. */
-  collectAndReleaseHeldSandbox(
-    sandboxRuntimeId: string,
-    options?: { readonly signal?: AbortSignal | undefined }
-  ): Promise<{
-    readonly collectionId: string;
-    readonly outcome: SandboxReleaseHandoffRecord['outcome'];
-  }>;
   recover(): Promise<void>;
   start(): void;
   stop(): Promise<void>;
@@ -491,7 +482,6 @@ export function createWorkerTurnRunner(deps: {
     waitsForCapacity || queue.length > 0 || turnsBeforeClaim > 0 || isCredentialWithdrawn;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
-  const reconcilingSandboxes = new Map<string, Promise<void>>();
   let reconcileAllInFlight: Promise<void> | null = null;
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   let reconcileRetryDelayMs = RECONCILE_RETRY_MS;
@@ -939,8 +929,6 @@ export function createWorkerTurnRunner(deps: {
   /**
    * Gives a Sandbox back that ended. Each Worker that may have changed files has its record first, also
    * when its files were not collected.
-   *
-   * @returns The record of the last Worker, or null when none of them worked.
    */
   async function releaseSandbox(
     launchIds: readonly string[],
@@ -948,56 +936,33 @@ export function createWorkerTurnRunner(deps: {
     originPhysicalEpoch: string,
     stop: CompleteStop,
     signal: AbortSignal
-  ): Promise<SandboxReleaseHandoffRecord | null> {
+  ): Promise<void> {
     const { stopProof } = stop;
     const successorPhysicalEpoch =
       stopProof.kind === 'epoch-replacement' ? stopProof.successorPhysicalEpoch : null;
     const sandboxEnd = { originPhysicalEpoch, successorPhysicalEpoch };
-    let last: SandboxReleaseHandoffRecord | null = null;
     for (const { worker, expectedDbGeneration } of workers)
-      last = await workerFiles.recordAtEnd(worker, { sandboxEnd, expectedDbGeneration, signal });
+      await workerFiles.recordAtEnd(worker, { sandboxEnd, expectedDbGeneration, signal });
     await mutateExecutionSandboxLifecycleOffMain(
       dataRoot,
       { kind: 'complete-stop', ...stop },
       signal
     );
     for (const launchId of launchIds) withdrawnLaunches.delete(launchId);
-    return last;
   }
 
-  async function reconcileOneSandboxInner(
+  /**
+   * Brings one Sandbox without an active Turn closer to its release.
+   *
+   * @returns Whether the Sandbox is still claimed, so that a later pass has to go on.
+   */
+  async function reconcileOneSandbox(
     sandboxRuntimeId: string,
-    options: {
-      readonly explicit: boolean;
-      readonly signal: AbortSignal;
-    }
-  ): Promise<{
-    readonly settled: boolean;
-    readonly stillOpen: boolean;
-    readonly collection: {
-      readonly collectionId: string;
-      readonly outcome: SandboxReleaseHandoffRecord['outcome'];
-    } | null;
-  }> {
-    const { explicit, signal } = options;
-    if (isSandboxOwnedByActiveRun(sandboxRuntimeId)) {
-      if (explicit) {
-        throw new OperationError(
-          'sandbox_in_use',
-          'Cannot collect or release a Sandbox that is actively executing a Turn.',
-          409
-        );
-      }
-      return { settled: false, stillOpen: true, collection: null };
-    }
+    signal: AbortSignal
+  ): Promise<boolean> {
     const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
     const sandbox = openSandboxes.find((row) => row.sandboxRuntimeId === sandboxRuntimeId);
-    if (!sandbox) {
-      if (explicit) {
-        throw new OperationError('not_found', 'Held Sandbox was not found.', 404);
-      }
-      return { settled: true, stillOpen: false, collection: null };
-    }
+    if (!sandbox) return false;
 
     const isHostReady = () => {
       const readiness = hosts.readCurrentReadiness();
@@ -1009,7 +974,6 @@ export function createWorkerTurnRunner(deps: {
     const requiredMembers = sandbox.members.filter((m) => m.requiresCollection);
     const workerMayHaveRun = requiredMembers.length > 0;
     const isHeld = isHeldForItsFiles(sandbox);
-    let lastCollection: Pick<SandboxReleaseHandoffRecord, 'collectionId' | 'outcome'> | null = null;
     let problem: unknown = null;
     let waitsForFiles = false;
     const workers: WorkerWithFiles[] = [];
@@ -1039,7 +1003,6 @@ export function createWorkerTurnRunner(deps: {
           expectedDbGeneration,
           signal,
         });
-        lastCollection = settled.record ?? lastCollection;
         if (!settled.canCollectLater) continue;
         waitsForFiles = true;
         if (settled.problem)
@@ -1051,15 +1014,13 @@ export function createWorkerTurnRunner(deps: {
       }
     }
     /** Ends this pass with the Sandbox still claimed. */
-    const keepClaim = (reason: string) => {
+    const keepClaim = () => {
       if (problem) throw problem;
-      if (explicit) throw new OperationError('recovery_required', reason, 409);
-      return { settled: false, stillOpen: true, collection: lastCollection };
+      return true;
     };
 
     // The mount stays while the Host can still give the files inside their bound.
-    if (waitsForFiles && isHeld)
-      return keepClaim('The files of this held Sandbox are not collected yet.');
+    if (waitsForFiles && isHeld) return keepClaim();
 
     // 2. Drive the physical stop. The files of each Worker are settled or can only be recorded after it.
     const backendSessionId = sandbox.backendSessionId ?? sandbox.sandboxRuntimeId;
@@ -1092,11 +1053,10 @@ export function createWorkerTurnRunner(deps: {
       sandbox.lifecycleState === 'allocating' ||
       sandbox.lifecycleState === 'open'
     ) {
+      // The next exchange with the Host withdraws it as well.
       await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, sandbox.runtimeTargetId, {
         signal,
-      }).catch((error) => {
-        if (explicit) throw error;
-      });
+      }).catch(() => {});
     }
 
     // Another process of the Host took the place of the one that ran this Sandbox, which ended with it.
@@ -1158,28 +1118,26 @@ export function createWorkerTurnRunner(deps: {
     }
 
     // 3. Commit the final release (J2 + coverage + S12/S13 + V2/V3) only with the proof of the end.
-    if (waitsForFiles || !stopProof)
-      return keepClaim('Held Sandbox has no proof yet that it ended, or its files are still open.');
+    if (waitsForFiles || !stopProof) return keepClaim();
     const observer = hosts.readCurrentReadiness();
     const observingEpoch = isReplaced ? readiness.physicalEpoch : sandbox.originPhysicalEpoch;
     if (observer?.targetId !== sandbox.runtimeTargetId || observer.physicalEpoch !== observingEpoch)
-      return keepClaim('The Host that proves the end of the Sandbox is not online.');
+      return keepClaim();
 
-    lastCollection =
-      (await releaseSandbox(
-        launchesOf(sandbox),
-        workers,
-        sandbox.originPhysicalEpoch,
-        {
-          sandboxRuntimeId: sandbox.sandboxRuntimeId,
-          physicalEpoch: observer.physicalEpoch,
-          receiptStoreId: observer.receiptStoreId,
-          stopProof,
-        },
-        signal
-      )) ?? lastCollection;
+    await releaseSandbox(
+      launchesOf(sandbox),
+      workers,
+      sandbox.originPhysicalEpoch,
+      {
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        physicalEpoch: observer.physicalEpoch,
+        receiptStoreId: observer.receiptStoreId,
+        stopProof,
+      },
+      signal
+    );
 
-    // 4. Settle backend session(s) and close scheduler attempt(s) — NEVER swallow errors before returning success (B1).
+    // 4. Settle the backend sessions and close the attempts. A failure here must not look like success.
     const settledAttempts = new Set<string>();
     for (const member of sandbox.members) {
       if (settledAttempts.has(member.attemptId)) continue;
@@ -1193,9 +1151,7 @@ export function createWorkerTurnRunner(deps: {
           {
             kind: 'close',
             attemptId: member.attemptId,
-            terminalCause: explicit
-              ? 'workspace_collection_recovered'
-              : 'sandbox_release_recovered',
+            terminalCause: 'sandbox_release_recovered',
           },
           signal
         );
@@ -1211,9 +1167,7 @@ export function createWorkerTurnRunner(deps: {
           {
             kind: 'close',
             attemptId: sandbox.attemptId,
-            terminalCause: explicit
-              ? 'workspace_collection_recovered'
-              : 'sandbox_release_recovered',
+            terminalCause: 'sandbox_release_recovered',
           },
           signal
         );
@@ -1221,43 +1175,7 @@ export function createWorkerTurnRunner(deps: {
     }
     loggedProblems.delete(sandboxRuntimeId);
     notifyPump();
-    return { settled: true, stillOpen: false, collection: lastCollection };
-  }
-
-  async function reconcileOneSandbox(
-    sandboxRuntimeId: string,
-    options: {
-      readonly explicit: boolean;
-      readonly signal: AbortSignal;
-    }
-  ): Promise<{
-    readonly settled: boolean;
-    readonly stillOpen: boolean;
-    readonly collection: {
-      readonly collectionId: string;
-      readonly outcome: SandboxReleaseHandoffRecord['outcome'];
-    } | null;
-  }> {
-    const prior = reconcilingSandboxes.get(sandboxRuntimeId);
-    if (prior) {
-      await prior.catch(() => {});
-    }
-    if (options.signal.aborted) {
-      return { settled: false, stillOpen: true, collection: null };
-    }
-    let releaseLock!: () => void;
-    const lock = new Promise<void>((resolve) => {
-      releaseLock = resolve;
-    });
-    reconcilingSandboxes.set(sandboxRuntimeId, lock);
-    try {
-      return await reconcileOneSandboxInner(sandboxRuntimeId, options);
-    } finally {
-      if (reconcilingSandboxes.get(sandboxRuntimeId) === lock) {
-        reconcilingSandboxes.delete(sandboxRuntimeId);
-      }
-      releaseLock();
-    }
+    return false;
   }
 
   const loggedProblems = new Map<string, string>();
@@ -1273,11 +1191,7 @@ export function createWorkerTurnRunner(deps: {
           if (shutdown.aborted) return;
           if (isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId)) continue;
           try {
-            const res = await reconcileOneSandbox(sandbox.sandboxRuntimeId, {
-              explicit: false,
-              signal: shutdown,
-            });
-            if (res.stillOpen) hasPending = true;
+            if (await reconcileOneSandbox(sandbox.sandboxRuntimeId, shutdown)) hasPending = true;
           } catch (error) {
             hasPending = true;
             // A Sandbox can stay held for long; the log names each reason once.
@@ -2097,7 +2011,7 @@ export function createWorkerTurnRunner(deps: {
               code: 'workspace_publication_failed',
               message: errorMessageOf(error, 'The files of the Worker could not be stored.'),
             };
-        settledFiles = { record: null, problem, canCollectLater: true };
+        settledFiles = { problem, canCollectLater: true };
       }
       return settledFiles;
     };
@@ -3735,22 +3649,6 @@ export function createWorkerTurnRunner(deps: {
         // The Host transfer made this private directory for one file.
         remove: () => removePrivateTree(dirname(stagingPath)),
       };
-    },
-
-    async collectAndReleaseHeldSandbox(sandboxRuntimeId, options) {
-      const signal = options?.signal ?? shutdown;
-      const result = await reconcileOneSandbox(sandboxRuntimeId, {
-        explicit: true,
-        signal,
-      });
-      if (!result.collection) {
-        throw new OperationError(
-          'recovery_required',
-          'Held Sandbox collection did not produce a verified Files receipt.',
-          409
-        );
-      }
-      return result.collection;
     },
 
     async recover() {
