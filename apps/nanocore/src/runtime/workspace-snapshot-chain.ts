@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  canonicalJsonText,
+  deriveEntityId,
   LaunchIdSchema,
   readRetainedV1,
   SandboxIncarnationIdSchema,
@@ -14,8 +16,11 @@ import {
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { assertCanonicalDirectoryAsync, readCanonicalFileAsync } from '@openkit/storage';
 import { z } from 'zod';
+import { appendAuditEvent, type PreparedAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { OperationError } from '../operation-error-core.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 
@@ -143,6 +148,54 @@ export function readWorkspaceSnapshotCursor(
       }
     : null;
 }
+/**
+ * The Audit event that commits together with one receipt. Its ID follows from the key of the
+ * collection, and its summary names the digest of exactly what the receipt stores.
+ */
+function collectionAudit(
+  identity: WorkspaceCollectionIdentity,
+  stored: { readonly identityJson: string; readonly resultJson: string }
+): PreparedAuditEvent {
+  const { workspaceId, storageRef, workSlot, collectionId, threadId, turnId, launchId } = identity;
+  const result = JSON.parse(stored.resultJson);
+  const digest = sha256CanonicalJson({ identity: JSON.parse(stored.identityJson), result });
+  const key = { kind: 'workspace-collection', workspaceId, storageRef, workSlot, collectionId };
+  return prepareAuditEvent({
+    auditEventId: deriveEntityId('aud', canonicalJsonText(key)),
+    workspaceId,
+    threadId,
+    turnId,
+    launchId,
+    action: 'files.capture.published',
+    resource: collectionId,
+    outcome: 'succeeded',
+    summary: `Published the files of a Worker (${result.outcome}, sha256:${digest}).`,
+    now: new Date(result.collectedAt),
+  });
+}
+
+/** A receipt without the Audit event that committed with it, or with another one, proves nothing. */
+function requireCollectionAudit(tx: StorageReadTx, expected: PreparedAuditEvent): void {
+  const { id, action, resource, outcome, threadId, turnId, launchId, summary } = expected;
+  const row = tx.get(
+    `SELECT action, resource, outcome, thread_id AS threadId, turn_id AS turnId,
+            launch_id AS launchId, summary
+     FROM audit_events WHERE audit_event_id = ?`,
+    id
+  );
+  if (
+    !isDeepStrictEqual(
+      { ...(row as object) },
+      { action, resource, outcome, threadId, turnId, launchId, summary }
+    )
+  )
+    throw new OperationError(
+      'recovery_required',
+      'A receipt of collected files has no matching Audit event.',
+      409
+    );
+}
+
 /** Reads the exact committed collection identity for restart without another scan. */
 export function readWorkspaceCollection(
   tx: StorageReadTx,
@@ -195,6 +248,10 @@ export function readWorkspaceCollection(
         path: [],
       },
     ]);
+  requireCollectionAudit(
+    tx,
+    collectionAudit(stored, { identityJson: row.identity_json, resultJson: row.result_json })
+  );
   return {
     identity: stored,
     result,
@@ -294,7 +351,7 @@ export function acceptWorkspaceBaseline(
     identity.workSlot
   );
 }
-/** Commits one contiguous capture and its candidate in the enclosing worker write transaction. */
+/** Commits one contiguous capture, its candidate and its Audit event in the enclosing write transaction. */
 export function acceptWorkspaceCapture(
   tx: StorageWriteTx,
   identity: WorkspaceCollectionIdentity,
@@ -428,18 +485,21 @@ export function acceptWorkspaceCapture(
     isLink: changed || observation,
     credentialCheck: 'passed' as const,
   };
+  const identityJson = JSON.stringify(identity);
+  const resultJson = JSON.stringify(storedResult);
   tx.run(
     'INSERT INTO workspace_snapshot_collections (workspace_id, storage_ref, work_slot, collection_id, identity_json, result_json, candidate, is_link, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     identity.workspaceId,
     identity.storageRef,
     identity.workSlot,
     identity.collectionId,
-    JSON.stringify(identity),
-    JSON.stringify(storedResult),
+    identityJson,
+    resultJson,
     candidate,
     receipt.isLink ? 1 : 0,
     writeRetainedV1({}).schemaVersion
   );
+  appendAuditEvent(tx, collectionAudit(identity, { identityJson, resultJson }));
   if (changed)
     tx.run(
       'UPDATE workspace_snapshot_cursors SET head_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
