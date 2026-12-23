@@ -1053,7 +1053,9 @@ export class ControlStore {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
       if (performance.now() - started > this.budget.maxReadMs) {
-        throw new Error('Control database read exceeded its page budget.');
+        throw new ControlStoreBusyError({
+          cause: new Error('Control database read exceeded its page budget.'),
+        });
       }
       state.expired = true;
       this.sqlite.exec('COMMIT');

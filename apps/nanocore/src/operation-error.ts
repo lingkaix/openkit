@@ -8,7 +8,7 @@ export {
 
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
-import { ControlStoreNoSpaceError } from './storage/control-store-config.js';
+import { ControlStoreBusyError, ControlStoreNoSpaceError } from './storage/control-store-config.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { StorageOperationRefusalError } from './storage/core-write-operation-table.js';
 
@@ -32,6 +32,7 @@ export function projectOperationError(error: unknown) {
   if (error instanceof StorageOperationRefusalError)
     return { code: error.code, message: error.message, status: error.status };
   const storageBusy =
+    error instanceof ControlStoreBusyError ||
     (error instanceof ControlStoreWorkerError &&
       (error.code === 'busy' || error.code === 'unavailable' || error.commit === 'unknown')) ||
     (isSqliteError(error) && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code));
