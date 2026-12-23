@@ -119,6 +119,64 @@ describe('shared filesystem admission', () => {
     expect(() => accepted.recordWritten(1)).toThrow('Storage capacity');
   });
 
+  it('gives written bytes back for the next page, and two calls cannot hold more than the limit', () => {
+    let free = 100n;
+    const admission = new FileStorageAdmission(
+      '.',
+      () => 0n,
+      () => free
+    );
+    const one = {
+      stagingBytes: 60n,
+      extractionBytes: 0n,
+      derivativeBytes: 0n,
+      publicationBytes: 0n,
+    };
+    const call = admission.reserve(one);
+    expect(() => admission.reserve(one)).toThrow('Storage capacity');
+    call.recordWritten(40);
+    free -= 40n;
+    // The file is still there, so a second call cannot take the same room.
+    expect(() => admission.reserve(one)).toThrow('Storage capacity');
+    expect(() => call.returnWritten(41)).toThrow('Storage capacity');
+    // The file is gone. The same call funds the next page. The second call still cannot start.
+    free += 40n;
+    call.returnWritten(40);
+    call.recordWritten(40);
+    free -= 40n;
+    expect(() => admission.reserve(one)).toThrow('Storage capacity');
+    call.release();
+    expect(() => call.returnWritten(1)).toThrow('Storage capacity');
+    const next = admission.reserve(one);
+    next.release();
+  });
+
+  it('keeps an unreleased forecast when written bytes are not given back', () => {
+    let free = 100n;
+    const admission = new FileStorageAdmission(
+      '.',
+      () => 0n,
+      () => free
+    );
+    const call = admission.reserve({
+      stagingBytes: 80n,
+      extractionBytes: 0n,
+      derivativeBytes: 0n,
+      publicationBytes: 0n,
+    });
+    call.recordWritten(30);
+    free -= 30n;
+    expect(() =>
+      admission.reserve({
+        stagingBytes: 60n,
+        extractionBytes: 0n,
+        derivativeBytes: 0n,
+        publicationBytes: 0n,
+      })
+    ).toThrow('Storage capacity');
+    call.release();
+  });
+
   it('does not invent free capacity after sampling failure', () => {
     const admission = new FileStorageAdmission(
       '.',

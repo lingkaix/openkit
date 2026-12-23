@@ -107,8 +107,22 @@ export interface NotebookPages {
     page: NotebookPage,
     states: readonly PageState[]
   ) => Promise<PageExclusion | null>;
+  /**
+   * The text of one page at one commit. The bytes come from that commit. The page must still exist
+   * on the current head, be open, not be marked sensitive, and what this text cites must still be
+   * readable. A page that was deleted or closed since is refused.
+   */
+  readonly readPageAtCommit: (pageId: string, revision: string) => Promise<NotebookPage>;
   /** Reads the same for this moment. Only what changed since is read again. */
   readonly refresh: () => Promise<NotebookPages>;
+}
+
+/** A selected page cannot be given. The message is the plain reason. */
+export class NotebookPageRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NotebookPageRefused';
+  }
 }
 
 export { readNotebookPage } from './notebook-page-read.js';
@@ -342,6 +356,29 @@ export function openNotebook(
     decided.set(page.id, answer);
     return answer;
   }
+  /** Whether what this text cites can still be read from the current head. */
+  function citationsStayReadable(page: Omit<NotebookPage, 'isOpen'>): boolean {
+    const { document } = page;
+    if (document === null || stringListFrontmatterField(document, 'source_refs') === null)
+      return false;
+    return page.sourceReferences.every((reference) => {
+      const work = workReference(reference);
+      if (work) return openWork[work.kind].has(work.id);
+      if (reference.startsWith('source:'))
+        return resolveRegisteredKnowledgeSourceReference(reference, openDigests).resolved;
+      const cited = parseKnowledgePageSourceReference(reference, pageScopeId);
+      if (cited) {
+        const target = byId.get(cited.reference.objectId);
+        return (
+          target !== undefined &&
+          target.sensitivity !== null &&
+          !target.isSensitive &&
+          isOpen(target)
+        );
+      }
+      return isPublicAddress(reference);
+    });
+  }
   const all = new Map(read.map((page) => [page.id, { ...page, isOpen: isOpen(page) }]));
   const overview = all.get(OVERVIEW_PAGE_ID) ?? null;
   all.delete(OVERVIEW_PAGE_ID);
@@ -438,6 +475,29 @@ export function openNotebook(
       : null;
   }
 
+  /** The bytes of one commit, admitted only while the current head still allows that page. */
+  async function readPageAtCommit(pageId: string, revision: string): Promise<NotebookPage> {
+    const current = pageId === OVERVIEW_PAGE_ID ? overview : (all.get(pageId) ?? null);
+    if (!current) throw new NotebookPageRefused('this page was deleted');
+    if (current.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
+    if (!current.isOpen) throw new NotebookPageRefused('this page is closed');
+    let content = current.content;
+    if (revision !== stored.revision) {
+      const past = await notebook.readRevisionWithSourcesAsync(revision, {
+        pageIds: [pageId],
+        sources: false,
+      });
+      const file = past.files[`${pageId}.md`];
+      if (file === undefined) throw new NotebookPageRefused('not the selected page');
+      content = file;
+    }
+    const selected = readNotebookPage(pageId, content, stored.ownerScope.kind);
+    if (selected.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
+    if (!citationsStayReadable(selected))
+      throw new NotebookPageRefused('what this page cites is not readable now');
+    return { ...selected, isOpen: true };
+  }
+
   return {
     ownerRoot: stored.ownerRoot,
     rawRoot: stored.rawRoot,
@@ -456,6 +516,7 @@ export function openNotebook(
     withholdsSources: sources.size < pointers.size,
     withheldPages,
     exclusionOf,
+    readPageAtCommit,
     refresh,
   };
 }

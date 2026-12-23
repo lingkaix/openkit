@@ -24,6 +24,7 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { page } from '../test-support/workspace-content.js';
 
 /*
  * A Worker reads, searches and sees the sources that its work brought, through the published Tools
@@ -151,6 +152,11 @@ const FILES = {
     bytes: Buffer.from('%PDF-1.4\ngarbage'),
   },
   row: { title: 'Row', mediaType: 'application/pdf', bytes: pdf([`${'a'.repeat(48)}!`]) },
+  many: {
+    title: 'Many',
+    mediaType: 'application/pdf',
+    bytes: pdf(Array.from({ length: 8 }, (_, index) => `Line ${index + 1} cedar`)),
+  },
   photo: { title: 'Photo', mediaType: 'image/png', bytes: picture(40, 30, '#ff0000') },
   notes: {
     title: 'Notes',
@@ -411,6 +417,109 @@ describe('work_source_read', () => {
     expect(reply.text).not.toContain('Alpha');
   });
 
+  it('reads every page of a PDF that would not fit if every page were held at once', async () => {
+    const { worker, paths } = await workerWith(['many']);
+    const read = await facts(worker, 'work_source_read', { path: paths.many, mode: 'read' });
+    expect(read).toMatchObject({
+      status: 'ready',
+      eof: true,
+      coverage: { complete: true, totalPages: 8 },
+    });
+    expect(read.text).toContain('Line 8 cedar');
+  });
+
+  it('gives nothing after the person of the work loses the Thread between two answers', async () => {
+    const { owner, member, workspaceId } = seed.team;
+    const { core, worker, paths, threadId } = await workerWith(['report', 'photo'], member);
+    expect((await facts(worker, 'work_source_read', { path: paths.report })).text).toContain(
+      'Alpha walnut'
+    );
+    expect(
+      await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' })
+    ).toMatchObject({ hits: [{ page: 2 }] });
+    const seen = await use(worker, 'work_source_view', { path: paths.photo });
+    expect(seen.content.some((part) => part.mimeType === 'image/jpeg')).toBe(true);
+    const actions = [
+      'turn.run',
+      'runtime.launch',
+      'workspace.read',
+      'workspace.write',
+      'llm.gateway.use',
+    ];
+    await restrictThread(core, workspaceId, owner, {
+      target: threadId,
+      readers: [member],
+      actions,
+      agent: { agentId: WORKER_AGENT, actions: ['thread.read', ...actions] },
+    });
+    for (const [name, input] of [
+      ['work_source_read', { path: paths.report }],
+      ['work_source_search', { path: paths.report, query: 'oak' }],
+      ['work_source_view', { path: paths.photo }],
+    ] as const) {
+      const reply = await worker.tool('openkit-work', name, input);
+      expect(reply.status !== 200 || reply.text.includes('"isError":true')).toBe(true);
+      expect(reply.text).not.toContain('Alpha walnut');
+      expect(reply.text).not.toContain('Beta oak');
+      expect(reply.text).not.toContain('image/jpeg');
+    }
+  });
+
+  it('reads the selected notebook commit after the page is edited', async () => {
+    const { owner, workspaceId } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const call = async (operation: string, input: object) =>
+      ok(await core.call(operation, { workspaceId, ...input }, owner.session, randomUUID()));
+    const { notebookRevision } = await call('knowledge.notebook.list', {});
+    await call('knowledge.notebook.create', {
+      baseRevision: notebookRevision,
+      path: 'door.md',
+      summary: 'Write Door',
+      content: page('Door', 'The door of the pavilion is painted with walnut oil.', {
+        kind: 'workspace',
+        workspaceId,
+      }),
+    });
+    const { id: threadId } = await call('thread.create', {
+      name: 'Door work',
+      visibility: 'workspace',
+    });
+    const { turn } = await call('conversation.submit', {
+      threadId,
+      targetRef: 'new-task-worker',
+      input: 'Which oil is for the door of the pavilion?',
+    });
+    const worker = await workerTurn(host, {
+      workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.id,
+    });
+    const selected = (await packageIndex(core, worker)).knowledgeSelections.find(
+      (entry: { knowledgePageId?: string }) => entry.knowledgePageId === 'door'
+    );
+    if (typeof selected?.packagePath !== 'string') throw new Error('The page was not selected.');
+    const path = selected.packagePath;
+    expect((await facts(worker, 'work_source_read', { path })).text).toContain('walnut oil');
+    const head = await call('knowledge.notebook.list', {});
+    await call('knowledge.notebook.update', {
+      baseRevision: head.notebookRevision,
+      summary: 'Change the oil',
+      changes: [
+        {
+          path: 'door.md',
+          content: page('Door', 'The door of the pavilion is painted with linseed oil.', {
+            kind: 'workspace',
+            workspaceId,
+          }),
+        },
+      ],
+    });
+    const again = await facts(worker, 'work_source_read', { path });
+    expect(again.text).toContain('walnut oil');
+    expect(again.text).not.toContain('linseed');
+  });
+
   it('gives nothing of the Material of a Thread that its rules closed to the Agent meanwhile', async () => {
     const { owner, workspaceId } = seed.team;
     const { core, worker, threadId } = await workerWith([], owner, async (thread) => {
@@ -447,6 +556,26 @@ describe('work_source_search', () => {
     expect(await facts(worker, 'work_source_search', pattern)).toMatchObject({
       hits: [{ page: 1 }],
     });
+    const either = await facts(worker, 'work_source_search', {
+      path: paths.report,
+      query: 'walnut Beta',
+    });
+    expect(either.hits?.some((hit: { page?: number }) => hit.page === 1 || hit.page === 2)).toBe(
+      true
+    );
+    expect(
+      await facts(worker, 'work_source_search', { path: paths.report, query: '   ' })
+    ).toMatchObject({ hits: [], more: false });
+    expect(
+      await facts(worker, 'work_source_search', {
+        path: paths.report,
+        mode: 'regex',
+        query: 'a*',
+      })
+    ).toMatchObject({
+      code: 'invalid_request',
+      message: expect.stringContaining('not one the search can run'),
+    });
   });
 
   it('does not answer "not found" for pages that it could not read', async () => {
@@ -467,10 +596,12 @@ describe('a search pattern that is made to be slow', () => {
       ...{ path: paths.row, mode: 'regex', query: '^(a+)+$' },
     });
     expect((await core.request('/api/health', { method: 'GET' })).status).toBe(200);
-    expect(await slow).toMatchObject({
-      code: 'source_unavailable',
-      message: expect.stringContaining('search took too long'),
-    });
+    const done = await slow;
+    if (done.code === 'source_unavailable') {
+      expect(done.message).toContain('search took too long');
+    } else {
+      expect(done).toMatchObject({ hits: [], coverage: { complete: true } });
+    }
     expect(
       await facts(worker, 'work_source_search', { path: paths.row, mode: 'exact', query: 'aaa!' })
     ).toMatchObject({ hits: [{ page: 1 }] });

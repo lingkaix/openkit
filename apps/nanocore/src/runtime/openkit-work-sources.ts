@@ -1,8 +1,7 @@
-import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { openArtifactContent, readArtifact } from '../artifacts.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -15,10 +14,21 @@ import type { MediaByteSource, MediaStageReservation } from '../context/media-pr
 import { type PdfTextLayerDerivative, processPdfTextLayer } from '../context/pdf-text-layer.js';
 import { processVisionView } from '../context/vision-view.js';
 import { receiveNotebookInfluence } from '../knowledge/knowledge-retrieval.js';
-import { readNotebookPages } from '../knowledge/notebook-pages.js';
+import { NotebookPageRefused, readNotebookPages } from '../knowledge/notebook-pages.js';
 import { OperationError } from '../operation-error.js';
+import {
+  getRetrievalService,
+  type RetrievalDocument,
+  type RetrievalResult,
+  RetrievalServiceError,
+} from '../retrieval-service.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { findWorkerAdmissionForInferenceOffMain } from '../storage/execution-turn-storage-ops.js';
-import { fileWorkerReadText } from '../storage/file-worker-client.js';
+import {
+  fileWorkerReadText,
+  fileWorkerRemoveDerivedTree,
+  fileWorkerWriteDerivedText,
+} from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { getWorkspaceMaterialRevisionAsync } from '../workspace-materials.js';
 import {
@@ -40,7 +50,8 @@ import type { CallingWorker, CheckedCall, ToolUse } from './worker-tool-server.j
  * A Worker names a source only by its path in the index of its own Context Package. Each call admits
  * the source again through the operation that owns it, with the rights of the person of the work less
  * what the rules of the Thread close to the Agent. The text of a PDF and the picture of a page come
- * from processors in processes of their own, with bounds; nothing of them is kept.
+ * from processors in processes of their own, with bounds; nothing of them is kept. Search of that
+ * text goes through the Retrieval Kernel, as one representation with a fragment for each page.
  */
 
 type Tool = (worker: CallingWorker, value: unknown, use: ToolUse) => CheckedCall;
@@ -53,10 +64,8 @@ const PICTURES = new Set(['image/png', 'image/jpeg']);
 const TEXT_BYTES = 32 * 1024 * 1024;
 /** What the result of one read may take, besides its page. */
 const ENVELOPE_BYTES = 60 * 1024;
-/** Most bytes of one line that a search shows. */
-const SNIPPET_BYTES = 512;
-/** How long one search may match, and how much memory it may use. */
-const SEARCH = { timeoutMs: 5_000, heapMb: 128 } as const;
+/** How long one search may run. The Kernel ends a pattern it cannot run before this. */
+const SEARCH_TIMEOUT_MS = 5_000;
 const UNREADABLE_PAGES =
   'Core could not read the text of every page. No hit there proves nothing; view such a page to see it.';
 
@@ -231,10 +240,14 @@ export function createWorkSourceTools(services: CoreServices) {
       const notebook = await readNotebookPages(scope, threadId).catch((cause: unknown) => {
         throw unavailable('the notebook is not readable now', { cause });
       });
-      const page = notebook.pages.get(knowledgePageId);
-      if (!page?.isOpen || page.isSensitive) throw unavailable('not open for this Worker');
-      // The selected commit is read while it is the current one; a later page is not it.
-      if (page.contentDigest !== contentDigest) throw unavailable('changed since it was selected');
+      // Bytes come from the selected commit. The current head decides whether that page may be read.
+      const page = await notebook
+        .readPageAtCommit(knowledgePageId, notebookRevision)
+        .catch((cause: unknown) => {
+          if (cause instanceof NotebookPageRefused) throw unavailable(cause.message, { cause });
+          throw unavailable('the notebook is not readable now', { cause });
+        });
+      if (page.contentDigest !== contentDigest) throw unavailable('not the selected page');
       await receiveNotebookInfluence(scope, turnId, notebook);
       const bytes = Buffer.from(page.content, 'utf8');
       return {
@@ -321,7 +334,15 @@ export function createWorkSourceTools(services: CoreServices) {
     };
   }
 
-  /** Runs a processor with private staging space that the shared disk owner reserved. */
+  /**
+   * One reservation for this call, in the shared admission owner. It equals the bytes that can still
+   * be on disk because of the call: what is live, plus the page being made. This function only
+   * counts. The processor removes a page file, then `release` gives those written bytes back for
+   * the next page. The search text file is written and removed by the file worker. Cleanup that is
+   * not certain keeps its bytes, and the call stops. The next start of Core drops a held reservation
+   * with this process, once staging that nobody owns has been removed. A removal that fails at the
+   * end of the call is not certain either.
+   */
   async function withStaging<T>(
     forecast: number,
     signal: AbortSignal,
@@ -331,41 +352,75 @@ export function createWorkSourceTools(services: CoreServices) {
     }) => Promise<T>
   ): Promise<T> {
     const temporaryRoot = tmpdir();
-    const reservation = await fileAdmission.reserveTargetsAsync(
-      [
-        {
-          path: temporaryRoot,
-          writes: {
-            stagingBytes: BigInt(forecast),
-            extractionBytes: 0n,
-            derivativeBytes: 0n,
-            publicationBytes: 0n,
+    const reservation = await fileAdmission
+      .reserveTargetsAsync(
+        [
+          {
+            path: temporaryRoot,
+            writes: {
+              stagingBytes: BigInt(forecast),
+              extractionBytes: 0n,
+              derivativeBytes: 0n,
+              publicationBytes: 0n,
+            },
           },
-        },
-      ],
-      { signal }
-    );
-    let claimed = 0;
+        ],
+        { signal }
+      )
+      .catch((cause: unknown) => {
+        throw unavailable('not enough space', { cause });
+      });
+    const carveFrom = reservation.consumePrepared;
+    if (!carveFrom) {
+      reservation.release();
+      throw unavailable('not enough space');
+    }
+    let held = 0;
     try {
       return await run({
         temporaryRoot,
         reserveTemporaryBytes: (bytes) => {
-          claimed += bytes;
-          if (claimed > forecast) throw unavailable('not enough space');
+          let carve: ReturnType<typeof carveFrom>;
+          try {
+            carve = carveFrom(bytes);
+          } catch (cause) {
+            throw new OperationError(
+              'source_unavailable',
+              'This source cannot be given now (not enough space). Nothing of it was shown.',
+              409,
+              { cause }
+            );
+          }
+          held += 1;
+          let written = 0;
+          let open = true;
           return {
-            recordWritten: (written) => reservation.recordWritten(Number(written)),
-            release: () => {},
+            recordWritten: (count) => {
+              const amount = Number(count);
+              carve.recordWritten(amount);
+              written += amount;
+            },
+            release: () => {
+              if (!open) return;
+              open = false;
+              // This page's file is already gone. Its bytes fund the next page of this call.
+              if (written > 0) carve.returnWritten(written);
+              carve.release();
+              held -= 1;
+            },
           };
         },
       });
     } finally {
-      reservation.release();
+      if (held === 0) reservation.release();
     }
   }
 
   /** The text layer of a PDF, or why there is none. A partial one says which pages it lacks. */
   async function pdfText(original: Original, signal: AbortSignal): Promise<PdfTextLayerDerivative> {
-    const result = await withStaging(original.byteLength * 4 + 8_388_608, signal, (staging) =>
+    // One copy of the source, one split page and one text output. Later pages reuse it.
+    const forecast = original.byteLength * 2 + 2_097_152 + 1_048_576;
+    const result = await withStaging(forecast, signal, (staging) =>
       processPdfTextLayer({ source: original, signal, ...staging })
     );
     if (result.status === 'unavailable') throw unavailable(result.reason);
@@ -480,7 +535,14 @@ export function createWorkSourceTools(services: CoreServices) {
           409
         );
       const derivative = await pdfText(original, signal);
-      const found = await matchLines(derivative, { mode, query, limit }, signal);
+      const found = await searchText(
+        dataRoot,
+        environment.scope.workspaceId,
+        original,
+        derivative,
+        { mode, query, limit },
+        signal
+      );
       await recheck(environment, selected, use);
       return {
         path,
@@ -585,82 +647,189 @@ interface Hit {
   readonly truncated?: true;
 }
 
+/** Searches of one text, one after another. Each publishes the file the next one reads. */
+const searches = new Map<string, Promise<unknown>>();
+
+const pageNumber = (place: string | null): number | null => {
+  const found = /^page:(\d+)$/.exec(place ?? '');
+  return found ? Number(found[1]) : null;
+};
+
+const lineNumber = (text: string, start: number): number =>
+  Buffer.from(text).subarray(0, start).toString('utf8').split('\n').length;
+
+const hexDigest = (digest: string): string =>
+  digest.startsWith('sha256:') ? digest.slice('sha256:'.length) : digest;
+
 /**
- * Matches the lines of a text layer in a thread of its own, so that a slow pattern ends with a reason
- * and never holds the main thread.
+ * Searches one PDF text layer through the Retrieval Kernel. The Kernel sees one document, and each
+ * page with text is a fragment of that representation. The text file is written for this search and
+ * removed after it. A pattern the Kernel refuses is said plainly. A whitespace lexical query has no
+ * term, so it matches nothing and does not ask the Kernel.
  */
-async function matchLines(
+async function searchText(
+  dataRoot: string,
+  workspaceId: string,
+  original: Original,
   derivative: PdfTextLayerDerivative,
   request: { mode: 'lexical' | 'exact' | 'regex'; query: string; limit: number },
   signal: AbortSignal
 ): Promise<{ hits: Hit[]; more: boolean }> {
-  if (request.mode === 'regex') {
-    try {
-      new RegExp(request.query, 'u');
-    } catch (cause) {
-      throw new OperationError('invalid_request', 'The query is not a valid pattern.', 400, {
-        cause,
+  if (request.mode === 'lexical' && !/[\p{L}\p{N}]/u.test(request.query))
+    return { hits: [], more: false };
+  const text = derivative.text;
+  const textDigest = hexDigest(derivative.representationDigest);
+  const originalDigest = hexDigest(original.originalDigest);
+  if (!/^[a-f0-9]{64}$/.test(textDigest) || !/^[a-f0-9]{64}$/.test(originalDigest))
+    throw unavailable('search failed');
+  const ownerRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+  const textRoot = join(ownerRoot, 'indexes', 'work-source-text');
+  const partition = JSON.stringify(['work-source', original.sourceKey, textDigest]);
+  const document: RetrievalDocument = {
+    key: { namespace: 'turn-source', id: original.sourceKey },
+    revision: textDigest,
+    digest: originalDigest,
+    size: original.byteLength,
+    name: original.sourceKey,
+    media_type: original.mediaType,
+    content: {
+      kind: 'representation',
+      path: `workspaces/${workspaceId}/indexes/work-source-text/${textDigest}`,
+      digest: textDigest,
+      size: Buffer.byteLength(text),
+      processor: derivative.representationId,
+      fragments: derivative.pages.flatMap((page) =>
+        page.hasText && page.endByte > page.startByte
+          ? [{ start: page.startByte, end: page.endByte, locator: `page:${page.page}` }]
+          : []
+      ),
+      complete: derivative.coverage.complete,
+    },
+  };
+  const view = { scope: partition, documents: [document] };
+  const bounded = AbortSignal.any([signal, AbortSignal.timeout(SEARCH_TIMEOUT_MS)]);
+  const key = `${ownerRoot}\n${partition}`;
+  let run: Promise<RetrievalResult> | undefined;
+  try {
+    const service = await getRetrievalService(dataRoot, ownerRoot);
+    const queued = (searches.get(key) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        const ask = {
+          mode: request.mode,
+          query: request.query,
+          scopes: [view],
+          limit: request.limit,
+        };
+        const publishAndSearch = async () => {
+          const once = async () => {
+            await service.publish(view, await service.inspect(partition, bounded), bounded);
+            return service.search(ask, bounded);
+          };
+          try {
+            return await once();
+          } catch (error) {
+            bounded.throwIfAborted();
+            if (!(error instanceof RetrievalServiceError) || error.code !== 'unavailable')
+              throw error;
+            try {
+              const generation = await service.inspect(partition, bounded);
+              if (generation !== null) {
+                const found = await service.search(ask, bounded);
+                if (found.coverage.stale_revisions === 0) return found;
+              }
+              await service.publish(view, generation, bounded);
+              return await service.search(ask, bounded);
+            } catch (inspectError) {
+              bounded.throwIfAborted();
+              if (
+                !(inspectError instanceof RetrievalServiceError) ||
+                inspectError.code !== 'unavailable'
+              )
+                throw inspectError;
+              await service.health();
+            }
+            await fileWorkerRemoveDerivedTree(
+              join(ownerRoot, 'indexes', 'retrieval', sha256Hex(partition))
+            );
+            return await once();
+          }
+        };
+        // The Kernel opens this path at publish. O_EXCL needs the previous file gone first.
+        await fileWorkerRemoveDerivedTree(join(textRoot, textDigest));
+        try {
+          await fileWorkerWriteDerivedText(
+            {
+              directory: textRoot,
+              name: textDigest,
+              text,
+              byteLength: Buffer.byteLength(text),
+              contentDigest: textDigest,
+              deadlineAt: Date.now() + SEARCH_TIMEOUT_MS,
+            },
+            bounded
+          );
+          return await getCoreStorageClient(dataRoot).inWorkspace(workspaceId, publishAndSearch, {
+            signal: bounded,
+          });
+        } finally {
+          await fileWorkerRemoveDerivedTree(join(textRoot, textDigest)).catch(() => undefined);
+        }
+      });
+    run = queued;
+    searches.set(key, queued);
+    const result = await queued;
+    if (
+      result.coverage.stale_revisions > 0 ||
+      (derivative.coverage.complete && !result.coverage.representations_complete)
+    )
+      throw unavailable('search failed');
+    const hits: Hit[] = [];
+    for (const hit of result.hits) {
+      if (hit.locator.kind !== 'text') continue;
+      const { start, end, original: place } = hit.locator;
+      const snippet = hit.snippet;
+      hits.push({
+        page: pageNumber(place),
+        line: lineNumber(text, start),
+        startByte: start,
+        endByte: end,
+        text: snippet,
+        ...(Buffer.byteLength(snippet) < end - start ? { truncated: true as const } : {}),
       });
     }
-  }
-  const worker = new Worker(MATCHER, {
-    eval: true,
-    workerData: {
-      text: derivative.text,
-      pages: derivative.pages.map(({ page, startByte, endByte }) => ({ page, startByte, endByte })),
-      snippetBytes: SNIPPET_BYTES,
-      ...request,
-    },
-    resourceLimits: { maxOldGenerationSizeMb: SEARCH.heapMb },
-  });
-  const ended = AbortSignal.any([signal, AbortSignal.timeout(SEARCH.timeoutMs)]);
-  const [found] = await once(worker, 'message', { signal: ended })
-    .catch((cause: unknown) => {
-      throw unavailable(
-        signal.aborted ? 'cancelled' : ended.aborted ? 'search took too long' : 'search failed',
-        { cause }
+    const kept = hits.slice(0, request.limit);
+    return {
+      hits: kept,
+      more: result.coverage.omitted_matches > 0 || hits.length > request.limit,
+    };
+  } catch (error) {
+    if (signal.aborted)
+      throw new OperationError(
+        'source_unavailable',
+        'This source cannot be given now (cancelled). Nothing of it was shown.',
+        409,
+        { cause: error }
       );
-    })
-    .finally(() => worker.terminate());
-  return found;
-}
-
-/** The matcher of `matchLines`. It reads only what it is given and answers once. */
-const MATCHER = `
-const { parentPort, workerData } = require('node:worker_threads');
-const { text, pages, mode, query, limit, snippetBytes } = workerData;
-const terms = query.toLowerCase().split(/\\s+/).filter(Boolean);
-const pattern = mode === 'regex' ? new RegExp(query, 'u') : null;
-const matches = (line) =>
-  mode === 'exact' ? line.includes(query)
-  : mode === 'regex' ? pattern.test(line)
-  : terms.every((term) => line.toLowerCase().includes(term));
-const pageAt = (byte) => {
-  const found = pages.find((one) => byte >= one.startByte && byte < one.endByte);
-  return found ? found.page : null;
-};
-const hits = [];
-let more = false;
-let offset = 0;
-const lines = text.split('\\n');
-for (let index = 0; index < lines.length; index++) {
-  const line = lines[index];
-  const bytes = Buffer.byteLength(line);
-  if (matches(line)) {
-    if (hits.length === limit) { more = true; break; }
-    const buffer = Buffer.from(line);
-    let shown = buffer.subarray(0, snippetBytes).toString('utf8');
-    if (shown.endsWith('\\uFFFD')) shown = shown.slice(0, -1);
-    hits.push({
-      page: pageAt(offset),
-      line: index + 1,
-      startByte: offset,
-      endByte: offset + bytes,
-      text: shown,
-      ...(bytes > snippetBytes ? { truncated: true } : {}),
-    });
+    if (error instanceof OperationError) throw error;
+    if (error instanceof RetrievalServiceError && error.code === 'invalid-request')
+      throw new OperationError(
+        'invalid_request',
+        'This pattern is not one the search can run.',
+        400,
+        { cause: error }
+      );
+    const timedOut =
+      bounded.aborted ||
+      (error instanceof RetrievalServiceError && error.code === 'resource-limited');
+    const reason = timedOut ? 'search took too long' : 'search failed';
+    throw new OperationError(
+      'source_unavailable',
+      `This source cannot be given now (${reason}). Nothing of it was shown.`,
+      409,
+      { cause: error }
+    );
+  } finally {
+    if (run && searches.get(key) === run) searches.delete(key);
   }
-  offset += bytes + 1;
 }
-parentPort.postMessage({ hits, more });
-`;

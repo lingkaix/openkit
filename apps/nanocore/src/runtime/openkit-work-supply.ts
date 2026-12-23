@@ -175,7 +175,7 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
   {
     name: 'work.source.read',
     description:
-      'Preview or read one selected source or Knowledge page from this Turn Context Package. Use its exact sourceFiles or knowledgeSelections packagePath as path. Current source access is checked for each call, and a Knowledge page that changed since it was selected is refused. Preview is at most 2048 UTF-8 bytes or 50 lines; read is at most 51200 bytes or 2000 lines, also bounded by the complete result envelope. Continue with mode read and the returned cursor. EOF describes the named representation only; PDF coverage may be incomplete. No host path or unselected source is accepted.',
+      'Preview or read one selected source or Knowledge page from this Turn Context Package. Use its exact sourceFiles or knowledgeSelections packagePath as path. Current source access is checked for each call. A Knowledge page is read at the selected commit while that page still exists, is open, is not marked sensitive, and what it cites is still readable. A page that was deleted or closed since is refused. Preview is at most 2048 UTF-8 bytes or 50 lines; read is at most 51200 bytes or 2000 lines, also bounded by the complete result envelope. Continue with mode read and the returned cursor. EOF describes the named representation only; PDF coverage may be incomplete. No host path or unselected source is accepted.',
     inputSchema: mcpInputSchema(WorkReadSourceArgsSchema),
   },
   {

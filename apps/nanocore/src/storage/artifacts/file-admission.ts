@@ -61,6 +61,11 @@ export interface FileStorageReservation {
   assertReceivingDevice?(path: string, openedDevice?: bigint): Promise<void>;
   /** Converts completed writes into occupied disk, so their bytes are not reserved twice. */
   recordWritten(byteLength: number): void;
+  /**
+   * Gives written bytes back to this reservation after their file is gone. Until that removal is
+   * confirmed, the bytes stay out of the reservation, because they can still be on disk.
+   */
+  returnWritten(byteLength: number): void;
   /** Releases once after publication or successful cleanup; repeated calls are harmless. */
   release(): void;
   /** Releases unused forecast capacity after a bounded capture establishes the actual future writes. Never increases the reservation. */
@@ -785,6 +790,7 @@ export class FileStorageAdmission {
   ): FileStorageReservation {
     let released = false;
     let allocatedPrepared = 0n;
+    let writtenOutstanding = 0n;
     const isReleased = () => released;
 
     const recordWritten = (byteLength: number): void => {
@@ -797,6 +803,21 @@ export class FileStorageAdmission {
       }
       claim.remainingBytes -= delta;
       claim.pool.reservedBytes -= delta;
+      writtenOutstanding += delta;
+    };
+
+    const returnWritten = (byteLength: number): void => {
+      if (!Number.isSafeInteger(byteLength) || byteLength < 0 || released) {
+        throw new FileAdmissionError('storage_capacity_unavailable');
+      }
+      const delta = BigInt(byteLength);
+      if (delta === 0n) return;
+      if (delta > writtenOutstanding) {
+        throw new FileAdmissionError('storage_capacity_unavailable');
+      }
+      writtenOutstanding -= delta;
+      claim.remainingBytes += delta;
+      claim.pool.reservedBytes += delta;
     };
 
     const assertReceivingDevice = async (path: string, openedDevice?: bigint): Promise<void> => {
@@ -820,6 +841,7 @@ export class FileStorageAdmission {
       assertAvailableAsync: () => this.#assertClaimAsync(claim, priority, isReleased),
       assertReceivingDevice,
       recordWritten,
+      returnWritten,
       reduceTo: (bytes) => {
         if (
           released ||
@@ -882,6 +904,15 @@ export class FileStorageAdmission {
             subRemaining -= delta;
             allocatedPrepared -= delta;
             recordWritten(written);
+          },
+          returnWritten: (written) => {
+            if (released || subReleased || !Number.isSafeInteger(written) || written < 0) {
+              throw new FileAdmissionError('storage_capacity_unavailable');
+            }
+            const delta = BigInt(written);
+            returnWritten(written);
+            subRemaining += delta;
+            allocatedPrepared += delta;
           },
           reduceTo: (bytes) => {
             if (
