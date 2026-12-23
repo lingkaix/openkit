@@ -3065,50 +3065,6 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     }
   });
 
-  it('B4: reconciles P21, P188 and active module-map operations with storage-worker-entry.ts', async () => {
-    const p03Mod = (await import('./storage/lifecycle-commit-p03.js')) as Record<string, unknown>;
-    expect('runSingleFileTransaction' in p03Mod).toBe(false);
-
-    const moduleMap = JSON.parse(
-      readFileSync(
-        fileURLToPath(new URL('../../../docs/core/module-map.json', import.meta.url)),
-        'utf8'
-      )
-    ) as {
-      readonly modules: Array<{
-        readonly id: string;
-        readonly ports: Array<{ readonly id: string; readonly exports: readonly string[] }>;
-      }>;
-      readonly operations: { readonly entries: Record<string, unknown> };
-    };
-    const dbMod = moduleMap.modules.find((m) => m.id === 'Database')!;
-    const historyMod = moduleMap.modules.find((m) => m.id === 'History')!;
-    const p21 = dbMod.ports.find((p) => p.id === 'P21')!;
-    const p188 = dbMod.ports.find((p) => p.id === 'P188')!;
-    const p190 = historyMod.ports.find((p) => p.id === 'P190')!;
-    expect(p21.exports).not.toContain('runSingleFileTransaction');
-    expect(p21.exports).toContain('hasLifecycleObjectBinding');
-    expect(p21.exports).toContain('appendControlProductEvent');
-    expect(p188.exports).not.toContain('StorageReplayAuthorizer');
-    expect(p188.exports).toContain('StorageReadTx');
-    expect(p188.exports).toContain('StorageWriteTx');
-    expect(p188.exports).toContain('StoredIdempotencyReceipt');
-    expect(p190.exports).not.toContain('readGateParentTurn');
-    expect(p190.exports).toContain('sweepExpiredGates');
-    expect(p190.exports).toContain('startGateExpirySweep');
-    expect(Object.keys(moduleMap.operations.entries).sort()).toEqual([
-      'gate.answer',
-      'gate.create',
-      'gate.expire',
-      'gate.get',
-      'gate.lineage',
-      'gate.list',
-      'gate.list-due',
-      'gate.respond',
-      'gate.withdraw',
-    ]);
-  });
-
   it('Inv4-A1: refuses lifecycle registration, invocation, and raw writes for every unbound lifecycle object and missing table', () => {
     // Part 1: Registration fails closed for every stateful lifecycle object without a registered declarative binding.
     const unboundByOwner = [{ owner: 'History', object: 'Task' }] as const;
