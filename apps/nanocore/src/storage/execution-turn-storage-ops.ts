@@ -112,11 +112,15 @@ export function deriveExecutionCaptureCollectionId(input: {
 }
 
 /**
- * The key of the one collection of the files of a Worker, and the ID of the Host transfer that carries
+ * The key of the one collection of the files of a Worker, and the ID of a Host transfer that carries
  * it. Both follow from the original occupation, so a restart finds the same ones.
+ *
+ * @param request Which request for the same files this is. Reading them changes nothing, so Core asks
+ * again when a request ended without an answer.
  */
 export function executionCaptureKey(
-  input: Parameters<typeof deriveExecutionCaptureCollectionId>[0]
+  input: Parameters<typeof deriveExecutionCaptureCollectionId>[0],
+  request = 1
 ): { readonly collectionId: string; readonly transferId: string } {
   const collectionId = deriveExecutionCaptureCollectionId(input);
   const { sandboxRuntimeId: backendSessionId, packageSnapshotId, attemptId } = input;
@@ -124,7 +128,7 @@ export function executionCaptureKey(
     { backendSessionId, packageSnapshotId },
     attemptId,
     'workspace.collect',
-    { mode: 'capture', collectionId }
+    { mode: 'capture', collectionId, ...(request > 1 ? { request } : {}) }
   );
   return { collectionId, transferId };
 }
@@ -190,6 +194,22 @@ const UnavailableFilesInputSchema = z.strictObject({
 });
 type UnavailableFilesInput = z.output<typeof UnavailableFilesInputSchema>;
 
+/** SHA-256 over the text of the credential for tools and of the one for models, in this order. */
+const LoopbackDigestsSchema = z
+  .tuple([z.string().regex(/^[0-9a-f]{64}$/), z.string().regex(/^[0-9a-f]{64}$/)])
+  .refine(([capability, inference]) => capability !== inference);
+export type LoopbackDigests = z.output<typeof LoopbackDigestsSchema>;
+const ReadLoopbackDigestsInputSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  attemptId: z.string().min(1),
+  packageSnapshotId: z.string().min(1),
+});
+type ReadLoopbackDigestsInput = z.output<typeof ReadLoopbackDigestsInputSchema>;
+const LoopbackDigestsInputSchema = ReadLoopbackDigestsInputSchema.extend({
+  digests: LoopbackDigestsSchema,
+});
+type LoopbackDigestsInput = z.output<typeof LoopbackDigestsInputSchema>;
+
 const ReadSandboxCaptureStateInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
   workspaceId: WorkspaceIdSchema,
@@ -204,11 +224,10 @@ export interface SandboxCaptureStateResult {
   readonly cursor: WorkspaceSnapshotCursor | null;
   readonly capture: {
     readonly collectionId: string;
-    readonly transferId: string;
     /** Whether the Workspace has the files, or the record that they are not available. */
     readonly isCommitted: boolean;
-    /** The original transfer. Core asks the Host for it only after it proved that the Worker is done. */
-    readonly transfer: StoredNanoHostDesiredObject | null;
+    /** Core asks the Host only after it proved that the Worker is done. */
+    readonly request: CaptureRequest;
   } | null;
 }
 
@@ -834,6 +853,43 @@ function hasFinalStatus(
   );
 }
 
+/** The longest exponent of the time between two requests, which is a little more than an hour. */
+const CAPTURE_WAIT_MAX_EXPONENT = 12;
+
+/** What the Host can answer for good. After any other report Core asks again. */
+const CAPTURE_ANSWERS: readonly unknown[] = ['candidate', 'empty', 'no_new_head', 'credential_hit'];
+
+function endedWithoutAnswer({ lastStatus }: StoredNanoHostDesiredObject): boolean {
+  if (lastStatus?.phase === 'succeeded')
+    return !CAPTURE_ANSWERS.includes(lastStatus.result.outcome);
+  return ['failed', 'unknown', 'absent'].includes(lastStatus?.phase ?? '');
+}
+
+/** The request to the Host for the files of one Worker that decides what comes next. */
+export interface CaptureRequest {
+  readonly transferId: string;
+  /** The request that is still open or that the Host answered, or null when Core makes the next one. */
+  readonly transfer: StoredNanoHostDesiredObject | null;
+  /** When Core may make the next request. The time between two requests doubles. */
+  readonly notBefore: string | null;
+}
+
+function readCaptureRequest(
+  coreTx: StorageReadTx,
+  worker: Parameters<typeof executionCaptureKey>[0] & { readonly runtimeTargetId: string }
+): CaptureRequest {
+  let notBefore: string | null = null;
+  for (let request = 1; ; request += 1) {
+    const { transferId } = executionCaptureKey(worker, request);
+    const transfer = readNanoHostDesiredObject(coreTx, worker.runtimeTargetId, transferId);
+    if (!transfer) return { transferId, transfer, notBefore };
+    if (!endedWithoutAnswer(transfer)) return { transferId, transfer, notBefore: null };
+    const endedAt = Date.parse(transfer.settledAt ?? transfer.updatedAt);
+    const waitMs = 2 ** Math.min(request - 1, CAPTURE_WAIT_MAX_EXPONENT) * 1_000;
+    notBefore = new Date(endedAt + waitMs).toISOString();
+  }
+}
+
 /** Whether Core ever asked the Host for the files that this Worker left. */
 function hasCaptureTransfer(
   coreTx: StorageReadTx,
@@ -896,6 +952,25 @@ function requireAttemptOf(
   ) {
     refuseExecution('recovery_required', 'sandbox-release-attempt-lineage-mismatch', 'execute');
   }
+}
+
+/** The digests that one attempt keeps for the Worker of this package, or null when it has none. */
+function readLoopbackDigestsRow(
+  coreTx: StorageReadTx,
+  attemptId: string,
+  packageSnapshotId: string
+): LoopbackDigests | null {
+  const attempt = coreTx.get<{ readonly inputRef: string | null; readonly stored: string | null }>(
+    `SELECT input_ref AS inputRef, loopback_digests_json AS stored
+     FROM scheduler_execution_attempts WHERE attempt_id = ?`,
+    attemptId
+  );
+  if (attempt?.inputRef !== packageSnapshotId)
+    refuseExecution('recovery_required', 'loopback-digests-attempt', 'load');
+  if (attempt.stored === null) return null;
+  const parsed = LoopbackDigestsSchema.safeParse(JSON.parse(attempt.stored));
+  if (!parsed.success) refuseExecution('recovery_required', 'loopback-digests-stored', 'load');
+  return parsed.data;
 }
 
 /** What the Workspace knows for good about the files of one Worker, or null while that is open. */
@@ -1625,16 +1700,60 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         if (!worker) return { cursor, capture: null };
         if (worker.workspaceId !== input.workspaceId)
           refuseExecution('invalid_request', 'sandbox-capture-state-worker', 'load');
-        const { collectionId, transferId } = executionCaptureKey(worker);
+        const { collectionId } = executionCaptureKey(worker);
         const collection = collectionOf(worker, collectionId);
         const isCommitted = readFilesOutcome(ctx.ownerTx, collection) !== null;
-        const transfer = readNanoHostDesiredObject(ctx.tx, worker.runtimeTargetId, transferId);
-        return { cursor, capture: { collectionId, transferId, isCommitted, transfer } };
+        const request = readCaptureRequest(ctx.tx, worker);
+        return { cursor, capture: { collectionId, isCommitted, request } };
       } catch (error) {
         if (error instanceof StorageOperationRefusalError) throw error;
         refuseExecution('recovery_required', 'sandbox-capture-state-invalid', 'load');
       }
     },
+  },
+
+  /**
+   * Keeps the digests of the two credentials with which a Worker reaches Core from its Sandbox, before
+   * the Worker gets them. They let Core find the credentials in its files also after a restart.
+   */
+  recordLoopbackDigests: {
+    kind: 'write',
+    op: 'execution.attempt.record-loopback-digests',
+    families: ['core'],
+    validateInput: (payload: unknown): LoopbackDigestsInput =>
+      parseInput(LoopbackDigestsInputSchema, payload, 'execution.attempt.record-loopback-digests'),
+    bindSubject: () => 'core',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as { readonly ok: true },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, { attemptId, packageSnapshotId, digests }: LoopbackDigestsInput) => {
+      if (readLoopbackDigestsRow(ctx.readTx, attemptId, packageSnapshotId))
+        refuseExecution('conflict', 'loopback-digests-known', 'execute');
+      ctx.tx.run(
+        'UPDATE scheduler_execution_attempts SET loopback_digests_json = ? WHERE attempt_id = ?',
+        JSON.stringify(digests),
+        attemptId
+      );
+      return { ok: true as const };
+    },
+  },
+
+  readLoopbackDigests: {
+    kind: 'read',
+    op: 'execution.attempt.read-loopback-digests',
+    families: ['core'],
+    validateInput: (payload: unknown): ReadLoopbackDigestsInput =>
+      parseInput(
+        ReadLoopbackDigestsInputSchema,
+        payload,
+        'execution.attempt.read-loopback-digests'
+      ),
+    bindSubject: () => 'core',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as LoopbackDigests | null,
+    handler: (ctx, { attemptId, packageSnapshotId }: ReadLoopbackDigestsInput) =>
+      readLoopbackDigestsRow(ctx.tx, attemptId, packageSnapshotId),
   },
 
   recordUnavailableFiles: {
@@ -3353,6 +3472,31 @@ export async function recordSandboxReleaseHandoffOffMain(
     { signal }
   );
   return value;
+}
+
+/** Keeps the digests of the credentials of one Worker before it gets them. */
+export async function recordLoopbackDigestsOffMain(
+  dataRoot: string,
+  input: Omit<LoopbackDigestsInput, 'caller'>
+): Promise<void> {
+  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), ops.recordLoopbackDigests, {
+    ...input,
+    caller: CORE_CALLER,
+  });
+}
+
+/** Reads them again, or null when the Worker of this attempt never got any. */
+export async function readLoopbackDigestsOffMain(
+  dataRoot: string,
+  input: Omit<ReadLoopbackDigestsInput, 'caller'>,
+  signal?: AbortSignal
+): Promise<LoopbackDigests | null> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.readLoopbackDigests,
+    { ...input, caller: CORE_CALLER },
+    { signal }
+  );
 }
 
 /** Records in the Workspace that nobody can collect the files of one interrupted Worker any more. */

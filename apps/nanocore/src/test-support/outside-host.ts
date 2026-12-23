@@ -17,6 +17,7 @@ import {
   isHarnessResultBodyValid,
   NANOHOST_OBJECT_BYTE_PATHS,
 } from '@openkit/worker-protocol';
+import { z } from 'zod';
 import {
   type Core,
   copyRoot,
@@ -353,8 +354,12 @@ export class OutsideHost {
     path,
     turn
   ) => turn.transcript(path);
-  /** What the Host reports about the files of the Worker, or the archive of changed files that it sends; `undefined` keeps the ordinary report, an unchanged empty directory. */
+  /** What the Host reports about the files of the Worker, or the archive of changed files that it sends; `undefined` keeps the ordinary report about what is in its directory. */
   collected: (mode: 'baseline' | 'capture') => Json | Buffer | undefined = () => undefined;
+  /** The credentials that Core told the Host to look for, in the order of its requests. */
+  readonly checks: CollectChecks[] = [];
+  /** What happens before the Host asks Core for these credentials; it cannot ask when this fails. */
+  beforeChecks: (mode: 'baseline' | 'capture') => Promise<void> = async () => {};
   /** The commands that Core gave to the Harness, in their order. */
   readonly commands: HarnessCommand[] = [];
   /** The commands whose result Core took, by their operation. */
@@ -403,16 +408,14 @@ export class OutsideHost {
       });
     for (const [storageRef, { worktrees, conversations }] of like.#volumes)
       this.#volumes.set(storageRef, {
-        worktrees: new Map(worktrees),
+        worktrees: new Map([...worktrees].map(([path, tree]) => [path, { ...tree }])),
         conversations: new Map(conversations),
       });
   }
 
   /** Connects to Core, reports ready and works until the case disconnects it. */
   async connect(): Promise<void> {
-    const client = connect(`http://127.0.0.1:${this.#place.port}`);
-    client.on('error', () => {});
-    await once(client, 'connect');
+    const client = await this.#reach();
     this.#client = client;
     const secret = (await readFile(join(this.#place.slots, 'A.token'), 'utf8')).trim();
     const admitted = await this.#post(
@@ -449,6 +452,23 @@ export class OutsideHost {
     this.#loop = this.#work().catch((error) => {
       if (!this.#stopped) this.failure = error;
     });
+  }
+
+  /** Core opens the port of its Host a moment after it answers people, so the Host tries again. */
+  async #reach(): Promise<ClientHttp2Session> {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const client = connect(`http://127.0.0.1:${this.#place.port}`);
+      client.on('error', () => {});
+      try {
+        await once(client, 'connect');
+        return client;
+      } catch (error) {
+        client.destroy();
+        if (Date.now() > deadline) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
   }
 
   /** Ends the connection, as a network fault or the end of the Host does. */
@@ -543,8 +563,21 @@ export class OutsideHost {
     } else if (object.kind === 'sandbox') {
       if (object.want === 'absent') await this.#remove(object.id, object.spec);
       else await this.#open(object.id, object.spec);
-    } else if (object.kind === 'transfer') await done(await this.#transfer(object.id, object.spec));
-    else throw new Error(`The stand-in Host has no answer for ${object.kind}.`);
+    } else if (object.kind === 'transfer') {
+      const result = await this.#transfer(object.id, object.spec);
+      if (result) await done(result);
+      else await this.#fail(object);
+    } else throw new Error(`The stand-in Host has no answer for ${object.kind}.`);
+  }
+
+  /** Reports for good that one request brought nothing, now or when the connection is there again. */
+  async #fail({ id, kind }: HostDesiredObject): Promise<void> {
+    const status = {
+      ...{ id, kind, phase: 'failed', attempt: 1 },
+      ...{ cause: 'transfer.collect checks rejected', residue: 'none' },
+    } as HostObjectStatus;
+    this.#inventory.set(id, status);
+    await this.#exchange(status);
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
@@ -626,7 +659,7 @@ export class OutsideHost {
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
-  async #transfer(id: string, spec: any): Promise<Json> {
+  async #transfer(id: string, spec: any): Promise<Json | undefined> {
     const sandbox = [...this.#sandboxes.values()].find(
       ({ sandboxId }) => sandboxId === spec.sandboxId
     );
@@ -662,22 +695,58 @@ export class OutsideHost {
     return { byteLength: bytes.byteLength, sha256: digest, state: 'exported' };
   }
 
+  /** The working directory at this path of the storage, when a session made it. */
+  #worktree(storageRef: string, workSlot: string): Worktree | undefined {
+    return this.#volumes.get(storageRef)?.worktrees.get(`/workspace/worktrees/${workSlot}`);
+  }
+
+  /** Leaves changed files in the directory of this Worker, and nowhere else. */
+  leave({ package: { extensions }, place }: WorkerTurn, changes: Buffer): void {
+    const { slots } = extensions.openkit.sessionWorkspace.layout;
+    const { path } = slots.find(({ kind }: Json) => kind === 'worktree');
+    const worktree = this.#volumes.get(place.spec.storage.storageRef)?.worktrees.get(path);
+    if (!worktree) throw new Error('This Worker has no directory.');
+    worktree.changes = changes;
+  }
+
   /** The Host reads only the directory that the session of the Worker made in this volume. */
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
-  async #collect(id: string, sandbox: Sandbox | undefined, spec: any): Promise<Json> {
+  async #collect(id: string, sandbox: Sandbox | undefined, spec: any): Promise<Json | undefined> {
+    const checks = await this.#collectChecks(id, spec);
+    if (!checks) return undefined;
     const worktree =
       sandbox?.spec.storage.storageRef === spec.storageRef
-        ? this.#volumes.get(spec.storageRef)?.worktrees.get(`/workspace/worktrees/${spec.workSlot}`)
+        ? this.#worktree(spec.storageRef, spec.workSlot)
         : undefined;
     if (!worktree) return { outcome: 'effect_failed' };
-    const report = this.collected(spec.mode);
-    if (Buffer.isBuffer(report)) return this.#sendChanges(id, spec, report);
+    const report = this.collected(spec.mode) ?? (spec.mode === 'capture' && worktree.changes);
+    if (Buffer.isBuffer(report))
+      return hasCredential(report, checks)
+        ? { outcome: 'credential_hit' }
+        : this.#sendChanges(id, spec, report);
     return (
-      report ??
+      report ||
       (spec.mode === 'baseline'
         ? { outcome: 'baseline', head: worktree.checkout ? REPOSITORY_HEAD : EMPTY_HEAD }
         : { outcome: 'no_new_head', unstable: false })
     );
+  }
+
+  /** Asks Core what to look for. The Host reads no directory without a complete answer. */
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  async #collectChecks(id: string, spec: any): Promise<CollectChecks | undefined> {
+    if (!spec.hasCredentialChecks) return undefined;
+    try {
+      await this.beforeChecks(spec.mode);
+      const { collectChecks } = NANOHOST_OBJECT_BYTE_PATHS;
+      const { status, text } = await this.#post(collectChecks, { objectId: id });
+      if (status !== 200) return undefined;
+      const checks = CollectChecksSchema.parse(JSON.parse(text));
+      this.checks.push(checks);
+      return checks;
+    } catch {
+      return undefined;
+    }
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
@@ -845,10 +914,39 @@ export class OutsideHost {
   }
 }
 
+/** What the Host accepts as the credentials to look for, as its command parser does. */
+const CollectChecksSchema = z.object({
+  runtimeEnv: z
+    .array(
+      z
+        .string()
+        .min(1)
+        .refine((value) => !value.includes('\0') && Buffer.byteLength(value) <= 65_536)
+    )
+    .max(128),
+  loopbackDigests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).length(2),
+});
+type CollectChecks = z.output<typeof CollectChecksSchema>;
+
+/** Looks for a secret by its value, and for a credential of Core by the digest of 43 characters. */
+function hasCredential(files: Buffer, { runtimeEnv, loopbackDigests }: CollectChecks): boolean {
+  if (runtimeEnv.some((value) => files.includes(value))) return true;
+  for (const [run] of files.toString('latin1').matchAll(/[A-Za-z0-9_-]{43,}/g))
+    for (let start = 0; start + 43 <= run.length; start += 1)
+      if (loopbackDigests.includes(hex(run.slice(start, start + 43)))) return true;
+  return false;
+}
+
+/** One working directory: the address of the repository in it, and the files that a Worker left. */
+interface Worktree {
+  readonly checkout: string | null;
+  changes?: Buffer;
+}
+
 /** What stays on the Host when a Sandbox ends. */
 interface Volume {
   /** The working directories by their path, each with the address of the repository checked out in it. */
-  readonly worktrees: Map<string, { readonly checkout: string | null }>;
+  readonly worktrees: Map<string, Worktree>;
   /** The digest that proves each native conversation, by the launch that kept it. */
   readonly conversations: Map<string, string>;
 }

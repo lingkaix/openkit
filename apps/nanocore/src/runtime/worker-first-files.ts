@@ -57,6 +57,12 @@ export async function acceptFirstFiles(
     );
   await publish({ action: 'initialize', identity });
   const { outcome, head } = await collect();
+  if (outcome === 'credential_hit')
+    throw new OperationError(
+      'workspace_collection_failed',
+      'The repository contains a secret that this Agent gets, so the Worker did not start. Remove the secret from the repository, or give the Agent another one.',
+      409
+    );
   const first = WorkspaceSnapshotPairSchema.safeParse(head);
   if (outcome !== 'baseline' || !first.success)
     throw new OperationError(

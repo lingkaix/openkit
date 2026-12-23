@@ -57,6 +57,7 @@ describe('storage layout report', () => {
         'core_0002_observation_content',
         'core_0003_server_knowledge',
         'core_0004_attempt_input_obligations',
+        'core_0005_attempt_loopback_digests',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
@@ -86,6 +87,7 @@ describe('storage layout report', () => {
         'core_0002_observation_content',
         'core_0003_server_knowledge',
         'core_0004_attempt_input_obligations',
+        'core_0005_attempt_loopback_digests',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([

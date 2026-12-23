@@ -288,6 +288,7 @@ const PlanListInputSchema = z
   .object({
     grantId: z.string().min(1).optional(),
     capabilityId: z.string().min(1).optional(),
+    packageSnapshotId: z.string().min(1).optional(),
     status: z.enum(['active', 'revoked', 'expired']).optional(),
   })
   .strict();
@@ -2419,6 +2420,10 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         where.push('capability_id = ?');
         params.push(payload.capabilityId);
       }
+      if (payload.packageSnapshotId) {
+        where.push('package_snapshot_id = ?');
+        params.push(payload.packageSnapshotId);
+      }
       if (payload.status) {
         where.push('status = ?');
         params.push(payload.status);
@@ -3856,6 +3861,7 @@ export async function listVaultInjectionPlansOffMain(
   filter?: {
     readonly grantId?: string;
     readonly capabilityId?: string;
+    readonly packageSnapshotId?: string;
     readonly status?: 'active' | 'revoked' | 'expired';
   }
 ): Promise<VaultInjectionPlanRecord[]> {

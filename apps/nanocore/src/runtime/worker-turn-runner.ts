@@ -100,6 +100,11 @@ import { concludeInstruction, holdInstruction } from './turn-steer-obligations.j
 import type { SteerResult } from './turn-steer-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn, startWorkerTurn } from './work-history-writes.js';
+import {
+  createWorkerCheckValueReader,
+  keepWorkerCheckValues,
+  type WorkerCheckValues,
+} from './worker-check-values.js';
 import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
@@ -314,6 +319,14 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+type SandboxMutation = Parameters<typeof mutateExecutionSandboxLifecycleOffMain>[1];
+
+/** One Worker whose files Core has a record of, in this generation of its Workspace. */
+interface SettledFiles {
+  readonly worker: CollectedWorker;
+  readonly expectedDbGeneration: number;
 }
 
 function isTurnTerminalStatus(status: Turn['status']): boolean {
@@ -898,6 +911,24 @@ export function createWorkerTurnRunner(deps: {
     }
   }
 
+  /**
+   * Gives a stopped Sandbox back. The stop can take long, so the record of every Worker is read again
+   * now: files that are no longer in their Workspace keep the claim.
+   */
+  async function releaseSandbox(
+    files: readonly SettledFiles[],
+    stop: Omit<Extract<SandboxMutation, { readonly kind: 'complete-stop' }>, 'kind'>,
+    signal: AbortSignal
+  ): Promise<void> {
+    for (const { worker, expectedDbGeneration } of files)
+      await confirmCollectedFiles(dataRoot, worker, { expectedDbGeneration, signal });
+    await mutateExecutionSandboxLifecycleOffMain(
+      dataRoot,
+      { kind: 'complete-stop', ...stop },
+      signal
+    );
+  }
+
   async function reconcileOneSandboxInner(
     sandboxRuntimeId: string,
     options: {
@@ -969,6 +1000,7 @@ export function createWorkerTurnRunner(deps: {
                   ? {
                       exchange: hosts.objectExchange,
                       deadlineUnixMs: Date.now() + executionBudgetMs,
+                      checkValues: () => readCheckValues(worker, signal),
                     }
                   : null,
               expectedDbGeneration,
@@ -1110,10 +1142,12 @@ export function createWorkerTurnRunner(deps: {
         'Host is not online on the origin physical Epoch to commit Sandbox release.'
       );
 
-    await mutateExecutionSandboxLifecycleOffMain(
-      dataRoot,
+    await releaseSandbox(
+      requiredMembers.flatMap((member) => {
+        const worker = collectedWorkerOf(sandbox, member);
+        return worker ? [{ worker, expectedDbGeneration: member.dbGeneration }] : [];
+      }),
       {
-        kind: 'complete-stop',
         sandboxRuntimeId: sandbox.sandboxRuntimeId,
         physicalEpoch: postReadiness.physicalEpoch,
         receiptStoreId: postReadiness.receiptStoreId,
@@ -1204,6 +1238,7 @@ export function createWorkerTurnRunner(deps: {
   }
 
   const loggedProblems = new Map<string, string>();
+  const readCheckValues = createWorkerCheckValueReader({ dataRoot, vault });
   async function triggerReconcileUnreleasedSandboxes(): Promise<void> {
     if (shutdown.aborted) return;
     if (reconcileAllInFlight) return reconcileAllInFlight;
@@ -1894,6 +1929,9 @@ export function createWorkerTurnRunner(deps: {
     let activeRunRecord: ActiveWorkerRun | null = null;
     const runDone = createDeferred<void>();
     let workSlot: string | null = null;
+    let checkValues: WorkerCheckValues | null = null;
+    /** The files of this Worker, once Core has the record of them. */
+    const files: SettledFiles[] = [];
     let isConversationKept = false;
     /** Keeps the proof of the native conversation, once the Worker gave one. */
     const keepConversation = async (digest: string | null) => {
@@ -1926,19 +1964,21 @@ export function createWorkerTurnRunner(deps: {
         );
       const { storageRef, scopeDigest, attachmentGeneration } = binding;
       try {
-        await collectWorkerFiles(
-          dataRoot,
-          {
-            ...{ sandboxRuntimeId: incarnationId, sandboxBindingRef },
-            ...{ runtimeTargetId: slot.targetId, workspaceId, threadId, turnId },
-            ...{ attemptId, launchId, packageSnapshotId },
-            ...{ storageRef, scopeDigest, attachmentGeneration, workSlot },
+        const worker = {
+          ...{ sandboxRuntimeId: incarnationId, sandboxBindingRef },
+          ...{ runtimeTargetId: slot.targetId, workspaceId, threadId, turnId },
+          ...{ attemptId, launchId, packageSnapshotId },
+          ...{ storageRef, scopeDigest, attachmentGeneration, workSlot },
+        };
+        const collected = await collectWorkerFiles(dataRoot, worker, {
+          askHost: {
+            exchange: hosts.objectExchange,
+            deadlineUnixMs: deliveryDeadlineUnixMs,
+            checkValues: async () => checkValues,
           },
-          {
-            askHost: { exchange: hosts.objectExchange, deadlineUnixMs: deliveryDeadlineUnixMs },
-            signal: collectSignal,
-          }
-        );
+          signal: collectSignal,
+        });
+        if (collected) files.push({ worker, expectedDbGeneration: collected.dbGeneration });
         return { ok: true };
       } catch (error) {
         const isUncollected =
@@ -2168,6 +2208,16 @@ export function createWorkerTurnRunner(deps: {
           ...Object.values(workerSecrets.environment),
         ];
 
+        checkValues = await keepWorkerCheckValues(
+          dataRoot,
+          { attemptId, packageSnapshotId },
+          {
+            capabilityLoopbackCredential,
+            inferenceLoopbackCredential,
+            environment: workerSecrets.environment,
+          }
+        );
+
         activeRunRecord = {
           turn,
           attemptId,
@@ -2301,6 +2351,7 @@ export function createWorkerTurnRunner(deps: {
                     attachmentGeneration: binding.attachmentGeneration,
                     workSlot: place.workSlotRef,
                     collectionId: baselineCollectionId,
+                    checkValues,
                   },
                   deliveryDeadlineUnixMs: placementDeadlineAt,
                   signal: placementController.signal,
@@ -3034,10 +3085,9 @@ export function createWorkerTurnRunner(deps: {
         const postReadiness = hosts.readCurrentReadiness();
         const stopEpoch = postReadiness?.physicalEpoch ?? slot.physicalEpoch;
         const stopStoreId = postReadiness?.receiptStoreId ?? slot.receiptStoreId;
-        await mutateExecutionSandboxLifecycleOffMain(
-          dataRoot,
+        await releaseSandbox(
+          files,
           {
-            kind: 'complete-stop',
             sandboxRuntimeId: incarnationId,
             physicalEpoch: stopEpoch,
             receiptStoreId: stopStoreId,

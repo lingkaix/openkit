@@ -47,6 +47,8 @@ export const schedulerExecutionAttempts = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** Instructions that went to the Worker of this attempt, and what ended each obligation. */
     inputObligationsJson: text('input_obligations_json'),
+    /** SHA-256 of the two credentials with which the Worker reaches Core from its Sandbox. */
+    loopbackDigestsJson: text('loopback_digests_json'),
   },
   (table) => [
     foreignKey({

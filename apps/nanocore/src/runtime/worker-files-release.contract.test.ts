@@ -106,7 +106,6 @@ async function taskWithFiles(
   work: WorkerScript = completeTurn
 ): Promise<{ core: Core; host: OutsideHost; task: WorkerTask; begin: () => void }> {
   const { core, host } = await openWorkers(seed);
-  host.collected = (mode) => (mode === 'capture' ? ARCHIVE : undefined);
   const { workspaceId, owner } = seed.team;
   let begin = () => {};
   const mayWork = new Promise<void>((resolve) => {
@@ -114,6 +113,7 @@ async function taskWithFiles(
   });
   host.worker = async (turn) => {
     await mayWork;
+    host.leave(turn, ARCHIVE);
     await work(turn);
   };
   const task = await startTask(core, workspaceId, owner);
@@ -125,15 +125,19 @@ async function taskWithFiles(
 async function filesWithoutStop() {
   const work = await taskWithFiles();
   const { core, host, begin } = work;
+  await stopWithoutProof(core, host, begin);
+  await core.kill();
+  await host.disconnect();
+  return work;
+}
+
+async function stopWithoutProof(core: Core, host: OutsideHost, begin: () => void) {
   host.stops = false;
   begin();
   await expect
     .poll(async () => (await heldSandboxes(core))[0]?.state, PATIENCE)
     .toMatchObject({ lifecycleState: 'closing' });
   expect(storedFiles(core)).toEqual([{ candidate: ARCHIVE }]);
-  await core.kill();
-  await host.disconnect();
-  return work;
 }
 
 it('stores the files that the Host already sent after the first write failed and Core restarted, without the Host', async () => {
@@ -210,8 +214,8 @@ it('records at the stored deadline that a ready Host did not prove the end of a 
   await released(again);
 }, 120_000);
 
-it('keeps the claim on a Sandbox while the proof of its files is missing from the Workspace', async () => {
-  const { core, host } = await filesWithoutStop();
+/** Takes the record of the stored files out of the Workspace, and gives the way to put it back. */
+function loseReceipt(core: Core): () => void {
   const receipt = inWorkspace(core, (db) => {
     const row = db
       .prepare('SELECT * FROM workspace_snapshot_collections WHERE candidate IS NOT NULL')
@@ -219,25 +223,46 @@ it('keeps the claim on a Sandbox while the proof of its files is missing from th
     db.prepare('DELETE FROM workspace_snapshot_collections WHERE candidate IS NOT NULL').run();
     return row as Record<string, unknown>;
   });
-  const again = await restart(core);
-  host.stops = true;
-  await host.connect();
-  await expect
-    .poll(async () => (await heldSandboxes(again))[0]?.state.physicalEpochRelation, PATIENCE)
-    .toBe('same');
-  // The proof of the stop arrives now; a release would follow it within one retry of Core.
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
-  expect(await heldSandboxes(again)).toHaveLength(1);
+  const columns = Object.keys(receipt);
+  return () =>
+    inWorkspace(core, (db) =>
+      db
+        .prepare(
+          `INSERT INTO workspace_snapshot_collections (${columns}) VALUES (${columns.map(() => '?')})`
+        )
+        .run(...Object.values(receipt))
+    );
+}
 
-  inWorkspace(core, (db) =>
-    db
-      .prepare(
-        `INSERT INTO workspace_snapshot_collections (${Object.keys(receipt)}) VALUES (${Object.keys(receipt).map(() => '?')})`
-      )
-      .run(...Object.values(receipt))
-  );
-  await released(again);
-}, 120_000);
+it.each([
+  ['while Core was away', true],
+  ['while Core waited for the end of the Sandbox', false],
+])(
+  'keeps the claim on a Sandbox when the proof of its files got lost %s',
+  async (_when, restarts) => {
+    const { core, host, begin } = await taskWithFiles();
+    await stopWithoutProof(core, host, begin);
+    let running = core;
+    if (restarts) {
+      await core.kill();
+      await host.disconnect();
+    }
+    const putBack = loseReceipt(core);
+    if (restarts) running = await restart(core);
+    host.stops = true;
+    if (restarts) await host.connect();
+    await expect
+      .poll(async () => (await heldSandboxes(running))[0]?.state.physicalEpochRelation, PATIENCE)
+      .toBe('same');
+    // The proof of the stop arrives now; a release would follow it within one retry of Core.
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    expect(await heldSandboxes(running)).toHaveLength(1);
+
+    putBack();
+    await released(running);
+  },
+  120_000
+);
 
 it('records that the files of a lost Worker were not collected, gives the Sandbox back, and collects them with the next Worker of the Thread', async () => {
   const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
@@ -266,6 +291,14 @@ it('records that the files of a lost Worker were not collected, gives the Sandbo
 
   const next = await startTask(again, workspaceId, owner, task.threadId);
   expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
+  // Only the first Worker changed files, and the next one worked in its directory.
+  const [lost, later] = host.turns.map(({ place, package: { extensions } }) => [
+    place.spec.storage.storageRef,
+    extensions.openkit.sessionWorkspace.layout.slots.find(
+      ({ kind }: { kind: string }) => kind === 'worktree'
+    ).path,
+  ]);
+  expect(later).toEqual(lost);
   expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
   expect(fileRecords(again)).toContainEqual({
     action: 'files.capture.published',

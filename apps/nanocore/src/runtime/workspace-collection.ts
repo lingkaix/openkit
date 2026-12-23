@@ -1,14 +1,20 @@
 import { basename, dirname } from 'node:path';
+import {
+  readOperatorCauseField,
+  registerOperatorCauseProjector,
+} from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import type { HostTransferObjectSpec } from '@openkit/worker-protocol';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
+  type CaptureRequest,
   type CollectedWorker,
   executionCaptureKey,
   readSandboxCaptureStateOffMain,
   recordSandboxReleaseHandoffOffMain,
   recordUnavailableFilesOffMain,
+  type SandboxCaptureStateResult,
   type SandboxReleaseHandoffRecord,
 } from '../storage/execution-turn-storage-ops.js';
 import { fileWorkerReadVerifiedBytes } from '../storage/file-worker-client.js';
@@ -21,6 +27,7 @@ import {
   projectTransferSucceededResult,
 } from './nanohost-object-exchange.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
+import type { WorkerCheckValues } from './worker-check-values.js';
 import { WorkspaceCaptureObservationSchema } from './workspace-snapshot-chain.js';
 
 /*
@@ -28,20 +35,54 @@ import { WorkspaceCaptureObservationSchema } from './workspace-snapshot-chain.js
  * Sandbox, and its key follows from that occupation. Core asks the Host only while the Worker is proved
  * to be done and the files are still mounted. What the Host sent stays with its transfer until Files
  * published it, so a failed write or a restart continues from there and needs no Host.
+ *
+ * Before the Host sends a file, it looks for every credential that the Worker got. Files with one of them
+ * are not taken, and neither are files that Core cannot check. The Sandbox stays held then, because its
+ * files are the only copy of the changes that Core knows of.
  */
 
 const CANDIDATE_MAX_BYTES = 256 * 1024 * 1024;
 
 type HostResult = Readonly<Record<string, unknown>>;
 
+/** How Core asks the Host for files. */
+interface AskHost {
+  readonly exchange: NanoHostObjectExchange;
+  readonly deadlineUnixMs: number;
+  /** The credentials that this Worker got, or null when they are gone for good. */
+  readonly checkValues: () => Promise<WorkerCheckValues | null>;
+}
+
+const HELD = 'Core did not take the changes, and the Sandbox of the Worker stays held.';
+const NOT_TAKEN = {
+  credential_in_files: `The files of the Worker contain one of its credentials. ${HELD}`,
+  check_values_gone: `Core no longer has a credential that the Worker had, for example because its secret was revoked or its grant ended, so it cannot look for it in the files of the Worker. ${HELD}`,
+  host_sent_nothing: 'The Host did not send the files of the Worker. Core asks it again.',
+} as const;
+
+/** Why Core does not have the files of a Worker yet. The operator reads the same reason in the log. */
+class FilesNotTakenError extends OperationError {
+  constructor(
+    readonly reason: keyof typeof NOT_TAKEN,
+    cause?: unknown
+  ) {
+    super('workspace_collection_failed', NOT_TAKEN[reason], 409, { cause });
+  }
+}
+registerOperatorCauseProjector(FilesNotTakenError, (error) => {
+  const reason = readOperatorCauseField(error, 'reason') as keyof typeof NOT_TAKEN;
+  return { class: 'FilesNotTakenError', code: reason, message: NOT_TAKEN[reason] };
+});
+
 function settledResult(transfer: StoredNanoHostDesiredObject | null): HostResult | null {
   const status = transfer?.lastStatus;
-  if (!transfer || status?.phase !== 'succeeded') return null;
-  return projectTransferSucceededResult(
-    transfer,
-    transfer.spec as HostTransferObjectSpec,
-    status.result
-  );
+  return transfer && status?.phase === 'succeeded'
+    ? projectTransferSucceededResult(
+        transfer,
+        transfer.spec as HostTransferObjectSpec,
+        status.result
+      )
+    : null;
 }
 
 async function readStagedCandidate(result: HostResult, signal: AbortSignal): Promise<Uint8Array> {
@@ -79,11 +120,7 @@ async function publish(
 ): Promise<void> {
   const { stagingPath: _staged, ...durable } = result;
   if (!['candidate', 'empty', 'no_new_head'].includes(String(result.outcome)))
-    throw new OperationError(
-      'workspace_collection_failed',
-      `The files of the Worker could not be collected from the Sandbox (outcome: ${String(result.outcome ?? 'unknown')}).`,
-      409
-    );
+    throw new FilesNotTakenError('host_sent_nothing');
   const observation = WorkspaceCaptureObservationSchema.safeParse(durable);
   if (!observation.success)
     throw new OperationError(
@@ -121,58 +158,36 @@ async function publish(
  * Brings the files of one Worker into its Workspace and records in Core that they are there. It
  * continues from what an earlier attempt left: the receipt, then the finished transfer, then the Host.
  *
- * @param askHost The Host and the end of its allowance, only when the Worker is proved to be done and
- * its files are still mounted. Without it, Core uses only what it already has.
+ * @param askHost How to ask the Host, only when the Worker is proved to be done and its files are still
+ * mounted. Without it, Core uses only what it already has.
  * @returns The record of the committed collection, or null when only the Host could give the files.
+ * @throws OperationError with `workspace_collection_failed` and the reason when the files are not taken.
  */
 export async function collectWorkerFiles(
   dataRoot: string,
   worker: CollectedWorker,
   options: {
-    readonly askHost: {
-      readonly exchange: NanoHostObjectExchange;
-      readonly deadlineUnixMs: number;
-    } | null;
+    readonly askHost: AskHost | null;
     readonly expectedDbGeneration?: number | undefined;
     readonly signal: AbortSignal;
   }
 ): Promise<SandboxReleaseHandoffRecord | null> {
   const { askHost, expectedDbGeneration, signal } = options;
   const { runtimeTargetId: _target, ...occupation } = worker;
-  const { workspaceId, storageRef, scopeDigest, workSlot, attachmentGeneration } = worker;
-  const { sandboxRuntimeId, packageSnapshotId, attemptId } = worker;
+  const { workspaceId, storageRef, workSlot } = worker;
   const { cursor, capture } = await readSandboxCaptureStateOffMain(
     dataRoot,
     { workspaceId, storageRef, workSlot, worker },
     signal
   );
   if (!capture) throw new Error('Core gave no state of the collection.');
-  const { collectionId, transferId, isCommitted, transfer } = capture;
-  let result = settledResult(transfer);
+  const { collectionId, isCommitted, request } = capture;
+  let result = settledResult(request.transfer);
   if (!isCommitted) {
-    if (!result && askHost) {
-      // A transfer that is still open keeps the baseline with which Core asked first.
-      const original = transfer?.spec as
-        | Extract<HostTransferObjectSpec, { readonly operation: 'collect' }>
-        | undefined;
-      const acceptedBase = original?.acceptedBase ?? cursor?.acceptedBase;
-      const previousHead = original?.lastCaptured ?? cursor?.head;
-      result = await executeTurnTransferObject(askHost.exchange, 'workspace.collect', {
-        identity: { backendSessionId: sandboxRuntimeId, packageSnapshotId },
-        attemptId,
-        requestId: transferId,
-        carriage: {
-          sandboxId: sandboxRuntimeId,
-          mode: 'capture',
-          ...{ storageRef, scopeDigest, attachmentGeneration, workSlot, collectionId },
-          ...(acceptedBase ? { acceptedBase } : {}),
-          ...(previousHead ? { previousHead } : {}),
-        },
-        deliveryDeadlineUnixMs: askHost.deadlineUnixMs,
-        signal,
-      });
-    }
+    if (!result && askHost)
+      result = await requestFiles(worker, request, { collectionId, cursor, askHost, signal });
     if (!result) return null;
+    if (result.outcome === 'credential_hit') throw new FilesNotTakenError('credential_in_files');
     await publish(dataRoot, worker, collectionId, result, signal);
   }
   const handoff = await recordSandboxReleaseHandoffOffMain(
@@ -183,6 +198,51 @@ export async function collectWorkerFiles(
   if (typeof result?.stagingPath === 'string')
     await removePrivateTree(dirname(result.stagingPath)).catch(() => {});
   return handoff;
+}
+
+/** Asks the Host once for the files of one Worker, not before the time that the request before set. */
+async function requestFiles(
+  worker: CollectedWorker,
+  { transferId, transfer, notBefore }: CaptureRequest,
+  options: {
+    readonly collectionId: string;
+    readonly cursor: SandboxCaptureStateResult['cursor'];
+    readonly askHost: AskHost;
+    readonly signal: AbortSignal;
+  }
+): Promise<HostResult> {
+  const { collectionId, cursor, askHost, signal } = options;
+  if (notBefore && Date.parse(notBefore) > Date.now())
+    throw new FilesNotTakenError('host_sent_nothing');
+  const checkValues = await askHost.checkValues();
+  if (!checkValues) throw new FilesNotTakenError('check_values_gone');
+  const { storageRef, scopeDigest, workSlot, attachmentGeneration } = worker;
+  const { sandboxRuntimeId, packageSnapshotId, attemptId } = worker;
+  // A transfer that is still open keeps the baseline with which Core asked first.
+  const original = transfer?.spec as
+    | Extract<HostTransferObjectSpec, { readonly operation: 'collect' }>
+    | undefined;
+  const acceptedBase = original?.acceptedBase ?? cursor?.acceptedBase;
+  const previousHead = original?.lastCaptured ?? cursor?.head;
+  try {
+    return await executeTurnTransferObject(askHost.exchange, 'workspace.collect', {
+      identity: { backendSessionId: sandboxRuntimeId, packageSnapshotId },
+      attemptId,
+      requestId: transferId,
+      carriage: {
+        sandboxId: sandboxRuntimeId,
+        mode: 'capture',
+        ...{ storageRef, scopeDigest, attachmentGeneration, workSlot, collectionId, checkValues },
+        ...(acceptedBase ? { acceptedBase } : {}),
+        ...(previousHead ? { previousHead } : {}),
+      },
+      deliveryDeadlineUnixMs: askHost.deadlineUnixMs,
+      signal,
+    });
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new FilesNotTakenError('host_sent_nothing', error);
+  }
 }
 
 /**

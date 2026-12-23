@@ -364,6 +364,16 @@
       "gapOrLimit": "An instruction that was sent before this column existed has no obligation. No operation settles an open one by a decision of a person yet; the abandonment of the attempt names it and leaves it open."
     },
     {
+      "family": "Digests of the credentials with which a Worker reaches Core",
+      "predecessorLocation": "Core SQLite: `scheduler_execution_attempts`",
+      "predecessorOwner": "docs/core/vault.md; docs/core/runtime-model.md",
+      "class": "canonical execution state; no credential value",
+      "versionMarkerOrIdentity": "J(core) `0005_attempt_loopback_digests`, column loopback_digests_json; the attempt and its package identify the Worker",
+      "readerBoundary": "C/storage/execution-turn-storage-ops.ts reads a JSON array of exactly two different lowercase SHA-256 digests: the credential for tools, then the credential for models, each over the characters that the Worker gets. The value is written once, before the Worker gets the credentials. Null means that no Worker of this attempt got any. A value that does not parse is recovery_required.",
+      "fixtureSources": "C/runtime/worker-files-credentials.contract.test.ts",
+      "gapOrLimit": "An attempt from before this column has no digests, so Core cannot check files of its Worker that it did not collect yet, and its Sandbox stays held."
+    },
+    {
       "family": "Attempt abandonment decisions",
       "predecessorLocation": "Core SQLite: `audit_events`",
       "predecessorOwner": "docs/core/fault-tolerance.md, A-FLT-80; docs/core/evidence.md",
@@ -608,7 +618,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0004_attempt_input_obligations; J(workspace): 0000_baseline..0003_observation_content; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0005_attempt_loopback_digests; J(workspace): 0000_baseline..0003_observation_content; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
