@@ -850,30 +850,20 @@ pub fn prepare_verified_session_transport(
 pub fn build_verified_tls_client_config(
     trust: &TlsTrustMaterial,
 ) -> Result<Arc<ClientConfig>, VerifiedTransportReject> {
+    let mut roots = RootCertStore::empty();
     match trust {
         TlsTrustMaterial::Missing | TlsTrustMaterial::Untrusted => {
-            Err(VerifiedTransportReject::UntrustedTlsMaterial)
+            return Err(VerifiedTransportReject::UntrustedTlsMaterial);
         }
         TlsTrustMaterial::ConfiguredRef { reference } if reference.is_empty() => {
-            Err(VerifiedTransportReject::EmptyTrustReference)
+            return Err(VerifiedTransportReject::EmptyTrustReference);
         }
         TlsTrustMaterial::Platform => {
-            let mut roots = RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let mut config = ClientConfig::builder_with_provider(
-                rustls::crypto::ring::default_provider().into(),
-            )
-            .with_safe_default_protocol_versions()
-            .map_err(|_| VerifiedTransportReject::UntrustedTlsMaterial)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            config.alpn_protocols = vec![b"h2".to_vec()];
-            Ok(Arc::new(config))
         }
         TlsTrustMaterial::ConfiguredRef { reference } => {
             let certificates = CertificateDer::pem_file_iter(reference)
                 .map_err(|_| VerifiedTransportReject::UntrustedTlsMaterial)?;
-            let mut roots = RootCertStore::empty();
             for certificate in certificates {
                 roots
                     .add(certificate.map_err(|_| VerifiedTransportReject::UntrustedTlsMaterial)?)
@@ -882,17 +872,16 @@ pub fn build_verified_tls_client_config(
             if roots.is_empty() {
                 return Err(VerifiedTransportReject::UntrustedTlsMaterial);
             }
-            let mut config = ClientConfig::builder_with_provider(
-                rustls::crypto::ring::default_provider().into(),
-            )
+        }
+    }
+    let mut config =
+        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(|_| VerifiedTransportReject::UntrustedTlsMaterial)?
             .with_root_certificates(roots)
             .with_no_client_auth();
-            config.alpn_protocols = vec![b"h2".to_vec()];
-            Ok(Arc::new(config))
-        }
-    }
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(Arc::new(config))
 }
 
 /// Returns whether the rendezvous URL uses the `https` scheme.
