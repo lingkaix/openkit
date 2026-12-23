@@ -63,7 +63,7 @@ import {
 } from '../config/runtime-config-file-ops.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
-import { validateNotebookCandidate } from '../knowledge/notebook-validation.js';
+import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
 import { runSubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
@@ -1004,7 +1004,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           id,
           path,
           content,
-          contentDigest: `sha256:${createHash('sha256').update(content).digest('hex')}`,
+          contentDigest: pageDigest(content),
           updatedAt,
           parentId,
         });
