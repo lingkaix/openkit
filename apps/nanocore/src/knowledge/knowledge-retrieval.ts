@@ -215,9 +215,27 @@ async function rank(
         try {
           return await run();
         } catch (error) {
-          // A damaged derived pointer keeps search closed until that scope is rebuilt once.
           if (!(error instanceof RetrievalServiceError) || error.code !== 'unavailable')
             throw error;
+          // A lost publication reply is not damage: inspect the committed pointer before any retry.
+          if (error.uncertain) {
+            try {
+              const generation = await service.inspect(partition, signal);
+              if (generation !== null)
+                return service.search(
+                  { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
+                  signal
+                );
+              return await run();
+            } catch (inspectError) {
+              if (
+                !(inspectError instanceof RetrievalServiceError) ||
+                inspectError.code !== 'unavailable'
+              )
+                throw inspectError;
+            }
+          }
+          // A damaged derived pointer keeps search closed until that scope is rebuilt once.
           await fileWorkerRemoveDerivedTree(
             join(ownerRoot, 'indexes', 'retrieval', sha256Hex(partition))
           );

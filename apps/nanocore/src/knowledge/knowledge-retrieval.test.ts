@@ -5,7 +5,11 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeEach, expect, it } from 'vitest';
-import { closeRetrievalServices } from '../retrieval-service.js';
+import {
+  closeRetrievalServices,
+  RetrievalService,
+  RetrievalServiceError,
+} from '../retrieval-service.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import {
   getCoreStorageClient,
@@ -152,6 +156,34 @@ it('finds a page that is too long for one message to the Kernel, and leaves no c
   expect(left.filter((path) => /[a-f0-9]{64}$/.test(path) && path.includes('transport'))).toEqual(
     []
   );
+});
+
+it('keeps a committed generation when the publication reply is lost', async () => {
+  const notebook = notebookOf(1);
+  const original = RetrievalService.prototype.publish;
+  let committed: string | undefined;
+  let publishes = 0;
+  RetrievalService.prototype.publish = async function (view, expected, signal) {
+    const generation = await original.call(this, view, expected, signal);
+    publishes += 1;
+    if (publishes === 1) {
+      committed = generation;
+      throw new RetrievalServiceError('unavailable', true);
+    }
+    return generation;
+  };
+  try {
+    const found = await retrieveKnowledge(asker(), { query: 'ferry' }, notebook);
+    expect(found.selected).toHaveLength(1);
+    expect(publishes).toBe(1);
+    const current = readdirSync(indexes())
+      .map((name) => join(indexes(), name, 'CURRENT'))
+      .find((path) => existsSync(path));
+    expect(current).toBeDefined();
+    expect(readFileSync(current!, 'utf8').trim()).toBe(committed);
+  } finally {
+    RetrievalService.prototype.publish = original;
+  }
 });
 
 it('writes no index while the Workspace is frozen', async () => {
