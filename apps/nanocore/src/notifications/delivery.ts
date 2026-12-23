@@ -160,12 +160,7 @@ export function createDelivery(
       await running;
     },
     async list({ cursor, limit = 50 }: OperationInput<'notification.list'>, caller: StorageCaller) {
-      if (
-        caller.kind === 'user' &&
-        !cursor &&
-        (await db().read(target, discordStorage.ops.mine, { caller }))
-      )
-        await scan(caller.userId);
+      if (caller.kind === 'user' && !cursor) await scan(caller.userId);
       const page = await db().read(target, ops.list, { caller, cursor: cursor ?? null, limit });
       const items = [];
       for (const row of page) if (await request(row)) items.push(project(row));
