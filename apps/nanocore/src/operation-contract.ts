@@ -7,9 +7,18 @@ import type {
 import type { ActorRef, AuditEvent } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
+import type { WorkspaceMembershipQuerySelector } from './auth/workspace-membership-worker-read.js';
 import { OperationError } from './operation-error.js';
 import type { SchedulerExecutionLineage } from './scheduler-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
+
+/** Something that admission decided and that an answer rests on. */
+export interface AnswerDecision {
+  /** Selects the authority facts of now that decide it. */
+  readonly facts: () => WorkspaceMembershipQuerySelector;
+  /** Decides it again with the facts that are loaded around it, and tells whether nothing changed. */
+  readonly isUnchanged: () => Promise<boolean>;
+}
 
 /** Request-local facts supplied only by trusted entry assembly. */
 export interface OperationRequestFacts {
@@ -31,10 +40,10 @@ export interface OperationRequestFacts {
   readonly ingress?: 'remote-mcp';
   readonly observeSuccessStatus?: (status: 200 | 201 | 202 | 204) => void;
   /**
-   * Gets the last check of each finished read. An entry that still waits before its reply leaves runs
-   * them again, because access that ended meanwhile discloses nothing.
+   * Gets each decision that a read rests on. An entry that waits before its reply leaves sets it, and
+   * then asks `stillDecided` as its last step. No other check decides what the reply may tell.
    */
-  readonly observeRead?: (recheck: () => Promise<void>) => void;
+  readonly observeDecision?: (decision: AnswerDecision) => void;
 }
 /** Trusted entry context, constructed by authentication or Worker supply assembly. */
 export type OperationInvocationContext = OperationRequestFacts &

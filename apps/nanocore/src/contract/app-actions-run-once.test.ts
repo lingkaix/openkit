@@ -25,6 +25,7 @@ import {
   connectAgent,
   type Issue,
   issueToken,
+  toldAfter,
 } from '../test-support/outside-agent.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -377,31 +378,53 @@ describe('an Action that a person has to approve', () => {
     expect(await birds.records()).toEqual([]);
   });
 
+  it('is found no more once the rules prohibit it, also in an answer that was on its way', async () => {
+    const { core, birds, agent, call } = await arrange(approval(team.member));
+    const { workspaceId } = team;
+    const { key, version, bindingRevision } = call({});
+    const search = { operation: 'action.search', input: { workspaceId, query: '', limit: 50 } };
+    const describe = {
+      operation: 'action.describe',
+      input: { workspaceId, key, version, bindingRevision },
+    };
+    const prohibit = await prepare(core, (rules) =>
+      rules.map((rule) => ({ ...rule, effect: 'prohibit' }))
+    );
+    const late = await toldAfter(
+      core,
+      agent,
+      [
+        ['openkit_read', search, birds.appId],
+        ['openkit_read', describe, birds.appId],
+      ],
+      prohibit
+    );
+    expect(late).toEqual([]);
+  });
+
   it('belongs to one of two people who use the same request id at the same moment', async () => {
     const { core, birds, agent, call } = await arrange(approval(team.member));
     const free = await agentOf(core, team.owner);
+    const conflict = { refused: true, answer: { code: 'idempotency_key_conflict' } };
     for (let round = 0; round < 6; round += 1) {
       const kind = `heron ${round}`;
       const input = call({ kind });
-      const stored = async () =>
-        (await birds.records()).filter(({ data }) => data.kind === kind).length;
       const send = (one: Pick<Agent, 'call'>) => one.call('action.call', input);
       const pair = round % 2 ? [free, agent] : [agent, free];
       const sent = await Promise.all(pair.map(send));
       const [asking, running] = round % 2 ? sent.reverse() : sent;
+      // One of the two calls has the request id, and the other one is told so at once.
       if (running!.refused) {
-        expect(running!.answer.code).toBe('idempotency_key_conflict');
-        await answer(core, await ask(agent, input), team.member);
+        expect(running).toMatchObject(conflict);
+        expect(asking!.answer.code).toBe('approval_required');
+        await answer(core, asking!.answer.details, team.member);
         expect((await send(agent)).refused).toBe(false);
-      } else {
-        // The one who has the record reads it again. The other one can never add a second.
-        expect((await send(free)).texts).toEqual(running!.texts);
-        await expectRefused(send(agent), 'idempotency_key_conflict');
-        if (asking!.answer.code === 'approval_required')
-          await answer(core, asking!.answer.details, team.member);
-        expect((await send(free)).texts).toEqual(running!.texts);
-      }
-      expect(await stored()).toBe(1);
+      } else expect(asking).toMatchObject(conflict);
+      // Nobody is asked about a call that can never run.
+      expect(await waiting(core, team.member)).toEqual([]);
+      expect(await send(running!.refused ? free : agent)).toMatchObject(conflict);
+      const stored = (await birds.records()).filter(({ data }) => data.kind === kind);
+      expect(stored).toHaveLength(1);
     }
   });
 

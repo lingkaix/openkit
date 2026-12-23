@@ -267,9 +267,27 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     return value;
   }
 
+  /** The last call under each request id. */
+  const calls = new Map<string, Promise<unknown>>();
+
+  /** Runs the calls under one request id one after the other: the App and the approvals share it. */
+  async function inTurn<T>(
+    { workspaceId, appId, requestId }: ActionCall,
+    run: () => Promise<T>
+  ): Promise<T> {
+    const id = JSON.stringify([workspaceId, appId, requestId]);
+    const result = (calls.get(id) ?? Promise.resolve()).then(run, run);
+    calls.set(id, result);
+    try {
+      return await result;
+    } finally {
+      if (calls.get(id) === result) calls.delete(id);
+    }
+  }
+
   async function call(input: CallInput, context: AdmittedOperationContext): Promise<CallOutput> {
     const named = appCall(input);
-    // The record decides who has the request id. Someone else could ask while it was written.
+    // An approval whose end could not be stored still has its record in the App.
     const earlier = await findActionResult(accessOf(named, context), context, named);
     if (earlier) return { result: earlier };
     const asked = await findApproval(named);
@@ -320,8 +338,8 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
   };
 
   return {
-    call: (input: CallInput, context: AdmittedOperationContext) =>
-      call(input, context).catch(asUnknownAction),
+    call: async (input: CallInput, context: AdmittedOperationContext) =>
+      await inTurn(appCall(input), () => call(input, context)).catch(asUnknownAction),
     runApproved,
   };
 }

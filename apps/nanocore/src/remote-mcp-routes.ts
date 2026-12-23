@@ -11,7 +11,8 @@ import { asOperationError } from './api-errors.js';
 import type { Actor } from './auth/identity.js';
 import type { CoreApp, CoreServices } from './composition/core-module.js';
 import { serveStatelessMcp } from './mcp-stateless-http.js';
-import type { OperationInvocationContext } from './operation-contract.js';
+import { stillDecided } from './operation-admission.js';
+import type { AnswerDecision, OperationInvocationContext } from './operation-contract.js';
 import {
   OperationError,
   projectOperationError,
@@ -44,6 +45,9 @@ import { createWorkContext, usableSkill } from './remote-mcp-work-context.js';
 
 /** How many Workspaces one search for Skills reads at the same time. */
 const CATALOGS_AT_ONCE = 4;
+
+/** How often Core answers one call when the access of its person changes again and again meanwhile. */
+const ANSWERS = 3;
 
 const asText = (value: unknown) => ({ type: 'text' as const, text: JSON.stringify(value) });
 
@@ -127,7 +131,9 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       // It runs with the authority facts of the call, so a switch that turns off counts at once.
       recheckEntry: () => requireExposure(PolicyInterception.isExposureAvailable(exposure())),
     }) as const satisfies OperationInvocationContext;
-  type ModelEntry = ReturnType<typeof entryOf>;
+  type ModelEntry = ReturnType<typeof entryOf> &
+    Pick<OperationInvocationContext, 'observeDecision'>;
+  type ToolCall = { name: string; arguments?: Record<string, unknown> | undefined };
 
   const acceptsChange = ({ definition }: OfferedOperation) =>
     !definition.mutating || readiness().acceptingProductWork;
@@ -138,23 +144,58 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
     return (operation) => ids.has(operation.id) && acceptsChange(operation);
   };
 
-  /** Runs one Tool call and records it. A refusal is a Tool result, so that the agent can read it. */
+  /**
+   * Runs one Tool call and records it. A refusal is a Tool result, so that the agent can read it.
+   *
+   * The record makes the reply wait. The last step therefore asks admission once about everything that
+   * the answer rests on, and an answer that would be another one now is not given: Core answers again.
+   * A change observes no decision, so it runs once and its outcome is told as it is.
+   */
   async function answerCall(
-    {
-      name,
-      arguments: args = {},
-    }: { name: string; arguments?: Record<string, unknown> | undefined },
+    call: ToolCall,
     caller: ModelEntry,
     record: (facts: RemoteMcpRequestRecord) => Promise<void>
   ): Promise<CallToolResult> {
-    /** The last check of everything that this call read. */
-    const rechecks: (() => Promise<void>)[] = [];
-    const entry = {
-      ...caller,
-      observeRead: (recheck: () => Promise<void>) => void rechecks.push(recheck),
+    /** Records how the call ended. A lost record goes to the operator and never changes that end. */
+    const isRecorded = (facts: RemoteMcpRequestRecord) =>
+      record(facts).then(
+        () => true,
+        (lost: unknown) => {
+          logRedactedErrorCause('remote_mcp_audit_lost', lost);
+          return false;
+        }
+      );
+    for (let turn = 0; turn < ANSWERS; turn += 1) {
+      const decisions: AnswerDecision[] = [];
+      const entry = {
+        ...caller,
+        observeDecision: (decision: AnswerDecision) => void decisions.push(decision),
+      };
+      const { target, content, refusal } = await answer(call, entry, caller);
+      const hasRecord = await isRecorded(
+        refusal
+          ? { ...target, outcome: outcomeOf(refusal), errorCode: refusal.code }
+          : { ...target, outcome: 'succeeded' }
+      );
+      if (!(await stillDecided(admission, caller, decisions))) continue;
+      if (refusal) return { isError: true, content: [asText(refusal)] };
+      return { content: hasRecord ? content : [...content, asText(RECORD_UNKNOWN)] };
+    }
+    const errorCode = 'access_changing';
+    await isRecorded({ outcome: 'failed', errorCode });
+    const message = 'Your access changed while Core answered. Send the call again.';
+    return {
+      isError: true,
+      content: [asText(refusalOf(new OperationError(errorCode, message, 503)))],
     };
-    /** What the reply can say without anything that was read. */
-    let general: CallToolResult['content'] | undefined;
+  }
+
+  /** Runs one Tool call. A read reports to `entry` what it rests on, and a change does not. */
+  async function answer(
+    { name, arguments: args = {} }: ToolCall,
+    entry: ModelEntry,
+    changing: ModelEntry
+  ) {
     /** Only an id of the catalog and a UUID go to the Audit, never what the agent wrote. */
     const target: { operationId?: string; requestId?: string } = {};
 
@@ -175,7 +216,7 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
         );
       const bound = requestId ? bindRequestId(id, definition, input, requestId) : input;
       return await invoke(id, bound as OperationInput<typeof id>, {
-        ...entry,
+        ...(definition.mutating ? changing : entry),
         ...(requestId ? { publicRequestId: requestId } : {}),
       });
     };
@@ -187,7 +228,7 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       return operation;
     };
 
-    const answer = async (): Promise<CallToolResult['content']> => {
+    const tell = async (): Promise<CallToolResult['content']> => {
       switch (name) {
         case 'openkit_search': {
           const wanted = searchInput.parse(args);
@@ -202,9 +243,8 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
         case 'openkit_guide': {
           const { workspaceId } = guideInput.parse(args);
           const guide = { type: 'text' as const, text: REMOTE_MCP_GUIDE };
-          general = [guide];
           const context = await workContext(entry, workspaceId);
-          return context ? [guide, { type: 'text', text: context }] : general;
+          return context ? [guide, { type: 'text', text: context }] : [guide];
         }
         case 'openkit_describe': {
           const operation = knownOperation(describeInput.parse(args).operation);
@@ -238,34 +278,11 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       }
     };
 
-    /** Records how the call ended. A lost record goes to the operator and never changes that end. */
-    const isRecorded = (facts: Pick<RemoteMcpRequestRecord, 'outcome' | 'errorCode'>) =>
-      record({ ...target, ...facts }).then(
-        () => true,
-        (lost: unknown) => {
-          logRedactedErrorCause('remote_mcp_audit_lost', lost);
-          return false;
-        }
-      );
-
-    let content: CallToolResult['content'];
     try {
-      content = await answer();
+      return { target, content: await tell() };
     } catch (error) {
-      const refusal = refusalOf(error);
-      const outcome = refusal.status === 401 || refusal.status === 403 ? 'denied' : 'failed';
-      await isRecorded({ outcome, errorCode: refusal.code });
-      return { isError: true, content: [asText(refusal)] };
+      return { target, refusal: refusalOf(error) };
     }
-    const hasRecord = await isRecorded({ outcome: 'succeeded' });
-    try {
-      await Promise.all(rechecks.map((recheck) => recheck()));
-    } catch (error) {
-      // The access ended while the record was written. What was read stays here.
-      if (!general) return { isError: true, content: [asText(refusalOf(error))] };
-      content = general;
-    }
-    return { content: hasRecord ? content : [...content, asText(RECORD_UNKNOWN)] };
   }
 
   type SkillContent = OperationOutput<'catalog.skill-content-read'>;
@@ -336,6 +353,9 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
     return rank(query, found);
   }
 }
+
+const outcomeOf = ({ status }: { readonly status: number }) =>
+  status === 401 || status === 403 ? 'denied' : 'failed';
 
 /** What the agent reads about a failure. An unexpected one tells nothing about its cause. */
 function refusalOf(error: unknown) {

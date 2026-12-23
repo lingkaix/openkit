@@ -273,6 +273,56 @@ describe('a file of finished work', () => {
   });
 });
 
+describe('finished work that Core dies on', () => {
+  it('is there whole or not at all, and once after the agent sends it again', async () => {
+    let at = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+    const { token } = await issueToken(at, team.administrator, team.owner, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const bytes = Buffer.alloc(FILE_BYTES, 0xfb);
+    let agent = await connectAgent(at, token);
+    const thread = { workspaceId, name: 'Log', visibility: 'workspace' };
+    const threadId = ok(await at.call('thread.create', thread, team.owner.session)).id;
+    for (const wait of [0, 4, 8, 16, 32, 64]) {
+      const [title, fileId, messageId] = [`Log ${wait}`, randomUUID(), randomUUID()];
+      const send = () => [
+        deposit(agent, inline(title, bytes), fileId),
+        append(agent, threadId, title, messageId),
+      ];
+      const cut = Promise.allSettled(send());
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      await at.kill();
+      await cut;
+      at = await startCore({ dataRoot: at.dataRoot, mode: 'server' });
+      agent = await connectAgent(at, token);
+
+      const files = async () =>
+        (await agent.read('artifact.list', { workspaceId })).answer.items.filter(
+          (item: { title: string }) => item.title === title
+        );
+      const messages = async () =>
+        (await itemsOf(agent, threadId)).filter(({ text }: { text: string }) => text === title);
+      const isWhole = async ({ id }: { id: string }) => {
+        const { contentBase64 } = (await fileOf(agent, id)).answer;
+        expect(contentBase64 === bytes.toString('base64')).toBe(true);
+      };
+      const found = await files();
+      expect(found.length).toBeLessThanOrEqual(1);
+      await Promise.all(found.map(isWhole));
+      expect((await messages()).length).toBeLessThanOrEqual(1);
+
+      for (const { refused, texts } of await Promise.all(send()))
+        expect(refused, texts[0]).toBe(false);
+      const [file, ...others] = await files();
+      expect(others).toEqual([]);
+      await isWhole(file);
+      expect(await messages()).toHaveLength(1);
+    }
+    await at.stop();
+  });
+});
+
 describe('who records finished work', () => {
   it('is a person who may write, for as long as that person may', async () => {
     const threadId = await openThread('Watch');

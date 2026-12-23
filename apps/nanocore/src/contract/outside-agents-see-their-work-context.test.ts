@@ -24,6 +24,7 @@ import {
   connectAgent,
   issueToken,
   type OutsideAgent,
+  toldAfter,
 } from '../test-support/outside-agent.js';
 import { page } from '../test-support/workspace-content.js';
 import { importSkill, skillOperator } from '../test-support/workspace-skills.js';
@@ -289,37 +290,21 @@ describe('the guide of an outside agent', () => {
   it('tells nothing after its person left, also in an answer that was on its way', async () => {
     const { administrator, member } = team;
     const dock = await openWorkspace(core, 'Secret Dock');
-    const scope = { scope: 'workspace', workspaceIds: [dock] };
-    const { token } = await issueToken(core, administrator, member, scope);
+    const agent = await agentOf(core, member, [dock]);
     const read = { operation: 'workspace.read', input: { workspaceId: dock } };
-    const tools = [['openkit_guide', {}] as const, ['openkit_read', read] as const];
-    let left = Number.POSITIVE_INFINITY;
-    let told = 0;
-    const late: string[] = [];
-    // So many calls at once wait for each other, and each of them for its Audit record.
-    const calls = Array.from({ length: 60 }, async (_, index) => {
-      const [name, input] = tools[index % tools.length]!;
-      const { raw } = await core.request('/mcp', {
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: index,
-          method: 'tools/call',
-          params: { name, arguments: input },
-        }),
-      });
-      if (!raw.includes('Secret Dock')) return;
-      told += 1;
-      if (performance.now() > left) late.push(name);
-    });
-    await expect.poll(() => told, { interval: 1 }).toBeGreaterThan(0);
-    await removeMember(core, dock, administrator, member);
-    left = performance.now();
-    await Promise.all(calls);
+    const operation = '"id":"goal.create"';
+    const late = await toldAfter(
+      core,
+      agent,
+      [
+        ['openkit_guide', {}, 'Secret Dock'],
+        ['openkit_read', read, 'Secret Dock'],
+        ['workspace_list', {}, 'Secret Dock'],
+        ['openkit_search', { query: 'goal.create' }, operation],
+        ['openkit_describe', { operation: 'goal.create' }, operation],
+      ],
+      () => removeMember(core, dock, administrator, member)
+    );
     expect(late).toEqual([]);
   });
 

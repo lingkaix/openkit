@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
@@ -33,6 +34,7 @@ import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type {
   AdmittedOperationContext,
   AdmittedOperationScope,
+  AnswerDecision,
   ApprovalRequirement,
   OperationInvocationContext,
 } from './operation-contract.js';
@@ -117,6 +119,8 @@ export interface AdmittedOperation {
   readonly context:
     | AdmittedOperationContext
     | Extract<OperationInvocationContext, { kind: 'bootstrap' }>;
+  /** What admission decided about whose data this call reads. A bootstrap call reads none. */
+  readonly decision?: AnswerDecision;
 }
 
 /** One call whose authority facts can be loaded and checked, now and again later. */
@@ -337,6 +341,12 @@ export function workspaceAuthority(
     : { mode: 'none', ...selection };
 }
 
+/** Selects the facts that decide what one person may do in all of their Workspaces. */
+const authorityEverywhere = (
+  owner: OperationAdmissionOwner,
+  actor: Actor
+): WorkspaceMembershipQuerySelector => ({ ...workspaceAuthority(owner, actor), mode: 'all' });
+
 interface AdmissionTarget {
   readonly workspaceId?: string;
   readonly lineage?: OperationLineage;
@@ -460,15 +470,22 @@ export async function prepareOperation(
   const id = operationIdOf(definition);
   requireCredential(id, definition, entry);
   const target = await resolveWorkspace(owner, definition, input, entry);
-  const selector = selectAuthority(owner, id, definition, input, entry, target.workspaceId);
+  const facts = () => selectAuthority(owner, id, definition, input, entry, target.workspaceId);
+  const decide = () => admit(owner, { id, definition, input, entry, target });
+  const selector = facts();
   return {
     run: (use) =>
       withWorkerWorkspaceMembership(owner, selector, async () => {
         try {
           await entry.recheckEntry?.();
-          const context = await admit(owner, { id, definition, input, entry, target });
+          const context = await decide();
           await entry.recheckEntry?.();
-          return await use({ input, context });
+          const { scope, caller } = context;
+          const isUnchanged = async () => {
+            const now = await decide();
+            return isDeepStrictEqual([now.scope, now.caller], [scope, caller]);
+          };
+          return await use({ input, context, decision: { facts, isUnchanged } });
         } catch (error) {
           // A person whose session ended meanwhile learns that, not that the access is missing.
           if (entry.kind !== 'public') throw error;
@@ -954,19 +971,28 @@ export async function mayAlsoCall(
   id: OperationId
 ): Promise<boolean> {
   const definition: OperationDefinition = OPERATION_DEFINITIONS[id];
-  const caller = identify(owner, id, context);
-  const { lifecycleState } =
-    resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId] ?? {};
-  if (
-    !takesCredential(definition, caller.entry) ||
-    !isExposed(owner, definition) ||
-    !(await permitsCaller(owner, id, definition, {}, caller)) ||
-    (needsActiveWorkspace(id, definition) && lifecycleState !== 'active')
-  )
-    return false;
-  const permission = await permitWorkspace(owner, definition, caller.entry, workspaceId);
-  // Only a call of the person can ask the person for an approval.
-  return permission !== null && (context.kind === 'public' || !permission.approvalRequirement);
+  const decide = async () => {
+    const caller = identify(owner, id, context);
+    const { lifecycleState } =
+      resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId] ?? {};
+    if (
+      !takesCredential(definition, caller.entry) ||
+      !isExposed(owner, definition) ||
+      !(await permitsCaller(owner, id, definition, {}, caller)) ||
+      (needsActiveWorkspace(id, definition) && lifecycleState !== 'active')
+    )
+      return false;
+    const permission = await permitWorkspace(owner, definition, caller.entry, workspaceId);
+    // Only a call of the person can ask the person for an approval.
+    return permission !== null && (context.kind === 'public' || !permission.approvalRequirement);
+  };
+  const answer = await decide();
+  if (context.kind === 'public')
+    context.observeDecision?.({
+      facts: () => workspaceAuthority(owner, context.actor, workspaceId),
+      isUnchanged: async () => (await decide()) === answer,
+    });
+  return answer;
 }
 
 /** Finds a Turn among the Workspaces that the caller may use for this operation. */
@@ -1139,9 +1165,8 @@ export async function callableOperations(
   candidates: readonly OperationId[]
 ): Promise<ReadonlySet<OperationId>> {
   const { actor } = entry;
-  const selector = { ...workspaceAuthority(owner, actor), mode: 'all' as const };
-  return await withWorkerWorkspaceMembership(owner, selector, async () => {
-    await entry.recheckEntry?.();
+  const facts = () => authorityEverywhere(owner, actor);
+  const decide = async () => {
     const workspaces = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces ?? {};
     const visible = authorizedWorkspaceSet(owner, actor, WORKSPACE_READ);
     const active = visible.filter((id) => workspaces[id]?.lifecycleState === 'active');
@@ -1207,5 +1232,37 @@ export async function callableOperations(
         callable.add(id);
     }
     return callable;
+  };
+  return await withWorkerWorkspaceMembership(owner, facts(), async () => {
+    await entry.recheckEntry?.();
+    const callable = await decide();
+    entry.observeDecision?.({
+      facts,
+      isUnchanged: async () => isDeepStrictEqual(await decide(), callable),
+    });
+    return callable;
   });
+}
+
+/**
+ * Tells whether every decision that an answer rests on would be the same now.
+ *
+ * It is the last step of an entry before its reply leaves. All decisions use the same facts, so they
+ * are about one moment. What cannot be decided again counts as changed.
+ */
+export async function stillDecided(
+  owner: OperationAdmissionOwner,
+  entry: PublicEntry,
+  decisions: readonly AnswerDecision[]
+): Promise<boolean> {
+  const [first, ...others] = decisions.map(({ facts }) => facts());
+  if (!first) return true;
+  const facts = others.every((other) => isDeepStrictEqual(other, first))
+    ? first
+    : authorityEverywhere(owner, entry.actor);
+  return await withWorkerWorkspaceMembership(owner, facts, async () => {
+    await entry.recheckEntry?.();
+    const unchanged = await Promise.all(decisions.map(({ isUnchanged }) => isUnchanged()));
+    return unchanged.every(Boolean);
+  }).catch(() => false);
 }
