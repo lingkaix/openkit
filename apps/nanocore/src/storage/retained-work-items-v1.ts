@@ -75,6 +75,22 @@ export const StoredTaskSteerDeliveryV1Schema = z
   .strict();
 export type TaskSteerDelivery = z.infer<typeof StoredTaskSteerDeliveryV1Schema>;
 
+/**
+ * What the Worker Harness reported about the command that carried an instruction. It is a fact of its
+ * own: `steerDisposition` keeps the answer to the person, which can be older than this report.
+ */
+export const StoredTaskSteerReportV1Schema = z
+  .object({
+    /** SHA-256 of the canonical result envelope, so that the same report is known again. */
+    fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    disposition: z.enum(['succeeded', 'refused', 'unknown']),
+    /** The code of the Harness for a refusal or an unknown end. */
+    reasonCode: z.string().min(1).max(128).optional(),
+    exhaustedBound: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type TaskSteerReport = z.infer<typeof StoredTaskSteerReportV1Schema>;
+
 /** Native maintenance result stored on a Status Item, independent of its current API projection. */
 const KnowledgeMaintenanceOutcomeSchema = z
   .object({
@@ -434,6 +450,7 @@ export const StoredItemV1Schema = z.discriminatedUnion('type', [
     schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
     steerDisposition: StoredTaskSteerDispositionV1ReaderSchema.optional(),
     steerDelivery: StoredTaskSteerDeliveryV1Schema.strip().optional(),
+    steerReport: StoredTaskSteerReportV1Schema.strip().optional(),
   }),
   itemRows[0]!,
   ...itemRows.slice(1),

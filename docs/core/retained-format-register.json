@@ -69,7 +69,7 @@
       "predecessorOwner": "L/E; X; docs/core/protocol.md",
       "class": "canonical ordered product history",
       "versionMarkerOrIdentity": "Descriptor schema_version 1; Item/event body schemaVersion 1; closed representation tag; J(scope)",
-      "readerBoundary": "C/runtime/history-records.ts checks the marker before C/storage/retained-work-items-v1.ts and C/storage/retained-work-events-v1.ts decode the body",
+      "readerBoundary": "C/runtime/history-records.ts checks the marker before C/storage/retained-work-items-v1.ts and C/storage/retained-work-events-v1.ts decode the body. The Item of an instruction (user-message) may keep three private members beside its public content: steerDelivery, the command that carried it; steerDisposition, the one answer to the person; and steerReport, what the Worker reported, with the SHA-256 of the report. An Item without steerReport proves no report",
       "fixtureSources": "P/conformance/{item,event-envelope}.json",
       "gapOrLimit": "JSONL logs are not current authority. Wire examples do not replace stored-body or cross-release fixtures."
     },

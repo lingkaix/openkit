@@ -44,6 +44,11 @@ describe('steer outcomes', () => {
     rerender(<SteerOutcome receipt={receipt('unknown')} />);
     expect(screen.getByRole('status').textContent).toBe(steerCopy.unknown);
     expect(screen.getByText(steerCopy.unknownDetail)).toBeTruthy();
+    // The answer stays, and what the worker reported after it is shown beside it.
+    const lateReport = { state: 'accepted', reason: null } as const;
+    rerender(<SteerOutcome receipt={{ ...receipt('unknown'), lateReport }} />);
+    expect(screen.getByRole('status').textContent).toBe(steerCopy.unknown);
+    expect(screen.getByText(steerCopy.reportedAccepted)).toBeTruthy();
   });
 
   it('keeps the same outcome after the view is remounted', () => {

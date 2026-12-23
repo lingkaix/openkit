@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { type Item, writeRetainedV1 } from '@openkit/protocol';
+import { type Item, ItemSchema, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { receivedItemInfluences } from '../security/context-influence.js';
 import { type ContentBody, storeContentBody } from '../storage/content-body.js';
@@ -135,12 +135,10 @@ function readCurrentItem(tx: StorageReadTx, itemId: string): CurrentItemColumns 
   );
 }
 
-/** Stores one revision and publishes it. The only place that writes an Item. */
+/** Stores one revision and publishes it. */
 function writeItemRevision(writer: HistoryWriter, item: Item): void {
-  const { tx, owner, now } = writer;
-  const body = itemBodyText(item);
-  requireReadable('item', () => decodeItemBody(owner, body, { ...item, sequence: 0 }));
-  const identity = itemIdentity(item);
+  const { tx, now } = writer;
+  requireReadableItem(writer, item);
   const target = retainedItemState[item.status];
   const current = readCurrentItem(tx, item.id);
   if (!current && target === 'Incomplete') {
@@ -153,7 +151,7 @@ function writeItemRevision(writer: HistoryWriter, item: Item): void {
     const createdAt = (JSON.parse(current.read_metadata_json ?? '{}') as { createdAt?: string })
       .createdAt;
     if (
-      !isDeepStrictEqual(JSON.parse(current.identity_json), identity) ||
+      !isDeepStrictEqual(JSON.parse(current.identity_json), itemIdentity(item)) ||
       createdAt !== item.createdAt
     ) {
       refuseHistoryConflict('item-attribution');
@@ -163,8 +161,7 @@ function writeItemRevision(writer: HistoryWriter, item: Item): void {
   }
 
   // The bytes are the only effect outside the transaction, so everything that can refuse comes first.
-  const content = { ...storeContentBody(writer.contentRoot, owner, body) };
-  const data = { turnId: item.turnId, content, identity, readMetadata: itemReadMetadata(item) };
+  const data = storeItemContent(writer, item);
   const common = {
     object: 'Item',
     ownerModule: 'History',
@@ -209,6 +206,50 @@ function writeItemRevision(writer: HistoryWriter, item: Item): void {
     });
   }
   publishItemRevision(writer, item.id);
+}
+
+/**
+ * Adds private evidence to an Item that is sealed as Incomplete, for example what a Worker reported
+ * after its Turn had ended. Everything that a reader sees of the Item stays, so nothing is published.
+ */
+export function addItemEvidence(writer: HistoryWriter, item: Item): void {
+  requireReadableItem(writer, item);
+  const current = readCurrentItem(writer.tx, item.id);
+  if (!current || retainedItemState[item.status] !== 'Incomplete')
+    refuseHistoryConflict('item-evidence');
+  const stored = decodeStoredItem(writer, readStoredItem(writer.tx, item.id)!);
+  if (!isDeepStrictEqual(ItemSchema.parse(item), ItemSchema.parse(stored)))
+    refuseHistoryConflict('item-sealed');
+  runObjectFactWrite(writer.tx, {
+    kind: 'fact',
+    object: 'Item',
+    ownerModule: 'History',
+    subjectKey: { id: item.id },
+    expectedVersion: current.revision,
+    originalKey: `item-evidence:${item.id}:${current.revision}`,
+    recordOriginalCommit: false,
+    committedAt: writer.now,
+    decide: () => ({
+      authorized: true,
+      patch: { ...storeItemContent(writer, item), status: item.status },
+    }),
+  });
+}
+
+function requireReadableItem({ owner }: HistoryWriter, item: Item): void {
+  requireReadable('item', () =>
+    decodeItemBody(owner, itemBodyText(item), { ...item, sequence: 0 })
+  );
+}
+
+/** Stores the bytes of one revision, and gives what its row holds. */
+function storeItemContent({ contentRoot, owner }: HistoryWriter, item: Item) {
+  return {
+    turnId: item.turnId,
+    content: { ...storeContentBody(contentRoot, owner, itemBodyText(item)) },
+    identity: itemIdentity(item),
+    readMetadata: itemReadMetadata(item),
+  };
 }
 
 function sealed(item: Item): 'completed' | 'declined' {
@@ -273,21 +314,25 @@ export function isOpenEffect(item: Item): boolean {
   return EFFECT_ITEM_TYPES.has(item.type);
 }
 
-/** The command that carried an instruction. Its Item keeps it, whatever becomes of the instruction. */
-function steerDeliveryOf(reader: HistoryReader, item: Item): { steerDelivery?: unknown } {
-  const row = item.type === 'user-message' ? readStoredItem(reader.tx, item.id) : undefined;
+const STEER_MEMBERS = ['steerDisposition', 'steerDelivery', 'steerReport'] as const;
+/** What the Item of an instruction keeps beside its public content. */
+export type StoredSteerMembers = { readonly [K in (typeof STEER_MEMBERS)[number]]?: unknown };
+
+/** Reads those members. Every new revision of the Item has to carry them on. */
+export function readSteerMembers(reader: HistoryReader, itemId: string): StoredSteerMembers {
+  const row = readStoredItem(reader.tx, itemId);
   if (!row) return {};
-  const { steerDelivery } = JSON.parse(readStoredItemBody(reader, row)) as {
-    readonly steerDelivery?: unknown;
-  };
-  return steerDelivery === undefined ? {} : { steerDelivery };
+  const stored = JSON.parse(readStoredItemBody(reader, row)) as StoredSteerMembers;
+  return Object.fromEntries(
+    STEER_MEMBERS.flatMap((key) => (stored[key] === undefined ? [] : [[key, stored[key]]]))
+  );
 }
 
 /** Seals an open Item whose Turn ends before its result was recorded. The result stays unknown. */
 export function sealInterruptedItem(writer: HistoryWriter, item: Item): void {
   writeItemRevision(writer, {
     ...item,
-    ...steerDeliveryOf(writer, item),
+    ...(item.type === 'user-message' ? readSteerMembers(writer, item.id) : {}),
     status: 'failed',
     completedAt: writer.now,
     ...(item.type === 'tool-call' && !item.error

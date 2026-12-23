@@ -1,3 +1,4 @@
+import type { SteerDeliveries } from '../runtime/turn-steer.js';
 import { createAgentsModule } from './agents.js';
 import { createAppUpdateModule } from './app-update.js';
 import { createAssistantModule } from './assistant.js';
@@ -35,7 +36,13 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   const appUpdate = createAppUpdateModule(services);
   const execution = createExecutionModule(services, hosts, gateway);
   const assistant = createAssistantModule(services, gateway);
-  const history = createHistoryModule(services, execution.readTurnFacts, execution.capturedCall);
+  const steerDeliveries: SteerDeliveries = new Map();
+  const history = createHistoryModule(
+    services,
+    execution.readTurnFacts,
+    execution.capturedCall,
+    () => [...steerDeliveries.keys()]
+  );
   const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),
@@ -57,7 +64,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createEvaluationModule(services),
     createSupplyModule(services),
     assistant,
-    createTurnsModule(services, gateway, assistant.turns, execution.turnExecution),
+    createTurnsModule(services, gateway, assistant.turns, execution.turnExecution, steerDeliveries),
     createConversationsModule(
       services,
       gateway,

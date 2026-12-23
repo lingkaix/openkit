@@ -58120,6 +58120,35 @@
                                     "type": "null"
                                   }
                                 ]
+                              },
+                              "lateReport": {
+                                "type": "object",
+                                "properties": {
+                                  "state": {
+                                    "type": "string",
+                                    "enum": [
+                                      "accepted",
+                                      "not-delivered",
+                                      "unknown"
+                                    ]
+                                  },
+                                  "reason": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "maxLength": 512
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "state",
+                                  "reason"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -61459,6 +61488,35 @@
                                       "type": "null"
                                     }
                                   ]
+                                },
+                                "lateReport": {
+                                  "type": "object",
+                                  "properties": {
+                                    "state": {
+                                      "type": "string",
+                                      "enum": [
+                                        "accepted",
+                                        "not-delivered",
+                                        "unknown"
+                                      ]
+                                    },
+                                    "reason": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string",
+                                          "maxLength": 512
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "state",
+                                    "reason"
+                                  ],
+                                  "additionalProperties": false
                                 }
                               },
                               "required": [
@@ -65334,6 +65392,35 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "lateReport": {
+                          "type": "object",
+                          "properties": {
+                            "state": {
+                              "type": "string",
+                              "enum": [
+                                "accepted",
+                                "not-delivered",
+                                "unknown"
+                              ]
+                            },
+                            "reason": {
+                              "anyOf": [
+                                {
+                                  "type": "string",
+                                  "maxLength": 512
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "state",
+                            "reason"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
@@ -68707,6 +68794,35 @@
                                       "type": "null"
                                     }
                                   ]
+                                },
+                                "lateReport": {
+                                  "type": "object",
+                                  "properties": {
+                                    "state": {
+                                      "type": "string",
+                                      "enum": [
+                                        "accepted",
+                                        "not-delivered",
+                                        "unknown"
+                                      ]
+                                    },
+                                    "reason": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string",
+                                          "maxLength": 512
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "state",
+                                    "reason"
+                                  ],
+                                  "additionalProperties": false
                                 }
                               },
                               "required": [
@@ -78774,6 +78890,35 @@
                                 "type": "null"
                               }
                             ]
+                          },
+                          "lateReport": {
+                            "type": "object",
+                            "properties": {
+                              "state": {
+                                "type": "string",
+                                "enum": [
+                                  "accepted",
+                                  "not-delivered",
+                                  "unknown"
+                                ]
+                              },
+                              "reason": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "maxLength": 512
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "state",
+                              "reason"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [
@@ -190387,5 +190532,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:8829accee2ea3c637ba2103627bee2dbf46406f6f3f8be82f3cb03d002e5ef2e"
+  "x-openkit-source-digest": "sha256:6a031df225058c6c827e7f6dabd6a2b03060a911379ba3603a11ab13b81362bd"
 }

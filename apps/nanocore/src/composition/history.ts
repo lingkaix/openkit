@@ -45,7 +45,8 @@ export function authorityOf({
 export function createHistoryModule(
   services: CoreServices,
   readTurnExecutionFacts: ReadTurnExecutionFacts,
-  capturedCall: CapturedCall
+  capturedCall: CapturedCall,
+  itemsOnTheirWay: () => readonly string[]
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -95,6 +96,7 @@ export function createHistoryModule(
       ...createThreadOperations(dataRoot, {
         mayReadReference,
         attention,
+        itemsOnTheirWay,
         mayRead: (context, workspaceId, policyOperation) =>
           permits(context, workspaceId, policyOperation, false),
       }),

@@ -11,7 +11,9 @@ import type { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
+  DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
@@ -22,11 +24,13 @@ import {
   StoredTaskSteerDeliveryV1Schema,
   StoredTaskSteerDispositionV1ReaderSchema,
   StoredTaskSteerDispositionV1Schema,
+  StoredTaskSteerReportV1Schema,
   type TaskSteerDelivery,
   type TaskSteerDisposition,
+  type TaskSteerReport,
 } from '../storage/retained-work-items-v1.js';
-import { decodeStoredItem, readStoredItem, readStoredItemBody } from './history-events.js';
-import { putItem } from './history-items.js';
+import { decodeStoredItem, readStoredItem } from './history-events.js';
+import { addItemEvidence, putItem, readSteerMembers } from './history-items.js';
 import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
 import {
   parseCommand,
@@ -42,8 +46,11 @@ import { visibleTurn } from './turn-command-operations.js';
  *
  * One Item of the Turn holds it. The Item is open while the instruction is on its way, and it is
  * stored before anything reaches the Worker. Then it takes the exact command that carries it, also
- * before the Worker is contacted. It is sealed together with what became of the instruction. An Item
- * that has no such result, and that nobody delivers any more, is unknown; it still names the command.
+ * before the Worker is contacted. It is sealed together with what became of the instruction.
+ *
+ * Two facts about the end stay apart. The result is the answer to the person: it is stored once and
+ * never changes. The report is what the Worker said. A report that comes after Core stopped waiting is
+ * added beside the result, and only a stored report may be confirmed to the Worker.
  */
 
 /** What identifies one instruction, and what it says. */
@@ -58,14 +65,21 @@ export type SteerResult = Omit<TaskSteerDisposition, 'inputHash'>;
 
 export interface SteerRecord {
   readonly itemId: string;
-  /** Null while the instruction is on its way, and for ever when its delivery was cut off. */
+  /** Null while the instruction is on its way, and after its delivery was cut off. */
   readonly result: SteerResult | null;
   /** The command that carried it, or null when Core never chose one. It says nothing about arrival. */
   readonly delivery: TaskSteerDelivery | null;
+  /** What the Worker reported about that command, or null when no report was stored. */
+  readonly report: TaskSteerReport | null;
 }
 
 /** The command that is about to carry an instruction. */
 export type SteerCommand = Omit<TaskSteerDelivery, 'inputDigest'>;
+
+/** A report of the Worker, and the command that it is about. */
+export interface SteerReport extends TaskSteerReport {
+  readonly command: SteerCommand;
+}
 
 /** The exact text of an instruction for its Worker, and its SHA-256. */
 export interface SteerText {
@@ -74,7 +88,12 @@ export interface SteerText {
 }
 
 type DispatchSteerInput = SteerInput & { readonly command: SteerCommand };
-type SettleSteerInput = SteerInput & { readonly result: SteerResult };
+type ReportSteerInput = SteerInput & { readonly report: SteerReport };
+type SettleSteerInput = SteerInput & {
+  readonly result: SteerResult;
+  /** Null when Core stops waiting, or knows by itself that nothing was sent. */
+  readonly report: SteerReport | null;
+};
 
 /** The Item of an instruction. It follows from the request only, so changed text finds the same Item. */
 export function steerItemId({
@@ -96,30 +115,48 @@ export function steerItemId({
 const steerInputHash = ({ owner, threadId, turnId, text: input }: SteerInput): string =>
   commandInputHash({ workspaceId: owner.workspaceId, threadId, turnId, input });
 
-/** The Item of this request, or null when there is none. Another instruction under its id is refused. */
-function readSteer(
-  tx: StorageReadTx,
-  input: SteerInput
-): { readonly item: Item; readonly record: SteerRecord } | null {
+interface StoredSteer {
+  readonly item: Item;
+  readonly record: SteerRecord;
+  /** What the request asked for, or null while there is no result. */
+  readonly inputHash: string | null;
+}
+
+/** The Item of this request id, or null when there is none. It may hold another instruction. */
+function readKeyedSteer(tx: StorageReadTx, input: SteerInput): StoredSteer | null {
   const itemId = steerItemId(input);
   const row = readStoredItem(tx, itemId);
   if (!row) return null;
   const reader = { tx, owner: input.owner, contentRoot: input.contentRoot };
-  const item = decodeStoredItem(reader, row);
+  const { steerDisposition, steerDelivery, steerReport } = readSteerMembers(reader, itemId);
+  const { inputHash, ...result } =
+    steerDisposition === undefined
+      ? { inputHash: null }
+      : StoredTaskSteerDispositionV1ReaderSchema.parse(steerDisposition);
+  return {
+    item: decodeStoredItem(reader, row),
+    record: {
+      itemId,
+      result: 'disposition' in result ? result : null,
+      delivery:
+        steerDelivery === undefined
+          ? null
+          : StoredTaskSteerDeliveryV1Schema.strip().parse(steerDelivery),
+      report:
+        steerReport === undefined ? null : StoredTaskSteerReportV1Schema.strip().parse(steerReport),
+    },
+    inputHash,
+  };
+}
+
+/** The Item of this request, or null when there is none. Another instruction under its id is refused. */
+function readSteer(tx: StorageReadTx, input: SteerInput): StoredSteer | null {
+  const stored = readKeyedSteer(tx, input);
+  if (!stored) return null;
+  const { item } = stored;
   if (item.type !== 'user-message' || item.turnId !== input.turnId || item.text !== input.text)
     return refuse('idempotency_key_conflict', 'steer-input');
-  const { steerDisposition, steerDelivery } = JSON.parse(readStoredItemBody(reader, row)) as {
-    readonly steerDisposition?: unknown;
-    readonly steerDelivery?: unknown;
-  };
-  const delivery =
-    steerDelivery === undefined
-      ? null
-      : StoredTaskSteerDeliveryV1Schema.strip().parse(steerDelivery);
-  if (steerDisposition === undefined) return { item, record: { itemId, result: null, delivery } };
-  const { inputHash: _hash, ...result } =
-    StoredTaskSteerDispositionV1ReaderSchema.parse(steerDisposition);
-  return { item, record: { itemId, result, delivery } };
+  return stored;
 }
 
 const requireSteer = (tx: StorageReadTx, input: SteerInput) =>
@@ -144,10 +181,64 @@ function requireRunningTurn(ctx: StorageReadContext, input: SteerInput): void {
     refuse('steer_target_stale', 'steer-turn-parents');
 }
 
+const SteerCommandSchema = StoredTaskSteerDeliveryV1Schema.omit({ inputDigest: true });
+
 const deliveryOf = ({ command, text: input }: DispatchSteerInput): TaskSteerDelivery => ({
   ...command,
   inputDigest: sha256Hex(input),
 });
+
+/** Whether this report is about the one command that carried the instruction. */
+const isAboutDelivery = (
+  { text: input, report: { command } }: ReportSteerInput,
+  { delivery }: SteerRecord
+): boolean => isDeepStrictEqual(delivery, { ...command, inputDigest: sha256Hex(input) });
+
+/** A report is added only where the answer to the person had to be given without one. */
+const isMissingReport = (input: ReportSteerInput, record: SteerRecord): boolean =>
+  record.result?.disposition === 'unknown' &&
+  record.report === null &&
+  isAboutDelivery(input, record);
+
+const storedReport = ({ command: _command, ...report }: SteerReport): TaskSteerReport => report;
+
+function parseReport(payload: unknown): SteerReport {
+  const { command, ...report } = ((payload as { report?: unknown }).report ?? {}) as SteerReport;
+  const parsed = StoredTaskSteerReportV1Schema.safeParse(report);
+  const carrier = SteerCommandSchema.safeParse(command);
+  if (!parsed.success || !carrier.success) return refuse('invalid_request', 'steer-report');
+  return { ...parsed.data, command: carrier.data };
+}
+
+/** The one Audit event of an instruction. Its time tells how long the receipt has to exist. */
+const steerAuditId = (itemId: string) => deriveEntityId('aud', ['task.steer', itemId]);
+
+/**
+ * What the Item proves when no valid receipt tells about this request. Before its receipt could end
+ * by age, a missing one is lost evidence, and then nobody can vouch for the answer.
+ */
+function earlierSteer(
+  tx: StorageReadTx,
+  input: SteerInput,
+  hasExpiredReceipt: boolean
+): EarlierRequest {
+  const known = readKeyedSteer(tx, input);
+  if (!known?.record.result) return 'never-happened';
+  if (!hasExpiredReceipt) {
+    const audit = tx.get<{ readonly at: string }>(
+      "SELECT created_at AS at FROM audit_events WHERE audit_event_id = ? AND action = 'task.steer'",
+      steerAuditId(known.record.itemId)
+    );
+    if (!audit || !(Date.parse(audit.at) + DEFAULT_IDEMPOTENCY_TTL_MS <= Date.now()))
+      return 'unknown';
+  }
+  return known.inputHash === steerInputHash(input) ? { repeats: known.record.itemId } : 'key-used';
+}
+
+const CORE_ONLY = (_ctx: StorageReadContext, { caller }: SteerInput) =>
+  caller.kind === 'core'
+    ? { allowed: true as const, grant: caller }
+    : { allowed: false as const, refusal: 'forbidden' as const };
 
 const sealedAs = ({ disposition }: SteerResult) =>
   disposition === 'accepted' ? 'completed' : 'failed';
@@ -159,7 +250,10 @@ const common = {
 } as const;
 
 export const turnSteerOperations = defineOwnerStorageOperations('History', {
-  /** What is known about an instruction. Null when its request is new. */
+  /**
+   * What is known about the instruction of this request id. Null when there is none. It does not
+   * compare the request: only a result can tell a repeat from another instruction.
+   */
   find: {
     ...common,
     kind: 'read',
@@ -167,8 +261,9 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
     validateInput: parseSteer,
     validateOutput: (value: unknown) => value as SteerRecord | null,
     handler: ({ tx }: StorageReadContext, input: SteerInput): SteerRecord | null => {
-      visibleTurn(tx, input, input.turnId);
-      return readSteer(tx, input)?.record ?? null;
+      const known = readKeyedSteer(tx, input);
+      visibleTurn(tx, input, known?.item.turnId ?? input.turnId);
+      return known?.record ?? null;
     },
   },
   /**
@@ -230,7 +325,7 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
     lifecycleObjects: ['Item', 'Turn'],
     receipt: { mode: 'none' },
     validateInput: (payload: unknown): DispatchSteerInput => {
-      const command = StoredTaskSteerDeliveryV1Schema.omit({ inputDigest: true }).safeParse(
+      const command = SteerCommandSchema.safeParse(
         (payload as Partial<DispatchSteerInput>).command
       );
       if (!command.success) return refuse('invalid_request', 'steer-command');
@@ -263,24 +358,24 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
     },
   },
   /**
-   * Records what became of an instruction, once. Execution knows it, so Core writes it: a person who
-   * lost access in the meantime changes nothing about what the Worker took.
+   * Records what became of an instruction, once, with the report of the Worker when there is one.
+   * Execution knows it, so Core writes it: a person who lost access in the meantime changes nothing
+   * about what the Worker took. The first result that is stored stays. It can also come after the end
+   * of the Turn sealed the Item.
    */
   settle: {
     ...common,
     kind: 'write',
     op: 'history.turn-steer.settle',
     lifecycleObjects: ['Item', 'Turn'],
-    authorize: (_ctx: StorageReadContext, { caller }: SettleSteerInput) =>
-      caller.kind === 'core'
-        ? { allowed: true as const, grant: caller }
-        : { allowed: false as const, refusal: 'forbidden' as const },
+    authorize: CORE_ONLY,
     validateInput: (payload: unknown): SettleSteerInput => {
       const result = StoredTaskSteerDispositionV1Schema.omit({ inputHash: true }).safeParse(
         (payload as Partial<SettleSteerInput>).result
       );
       if (!result.success) return refuse('invalid_request', 'steer-result');
-      return { ...parseSteer(payload), result: result.data };
+      const report = (payload as Partial<SettleSteerInput>).report ? parseReport(payload) : null;
+      return { ...parseSteer(payload), result: result.data, report };
     },
     validateOutput: (value: unknown) => value as SteerRecord,
     answer: {
@@ -299,33 +394,36 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
         responseId: steerItemId({ actor, owner, threadId, requestId }),
       }),
       authorizeReplay: authorizeHistoryCaller,
-      // The Item itself keeps the result, also after its receipt has expired.
-      checkPriorEffectOnMiss: (tx: StorageReadTx, input: SettleSteerInput) => {
-        const known = readSteer(tx, input)?.record;
-        return known?.result ? { repeats: known.itemId } : 'never-happened';
-      },
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: SettleSteerInput, expired) =>
+        earlierSteer(tx, input, expired !== null),
     },
-    effects: (_ctx: StorageReadContext, input: SettleSteerInput): LifecycleEffect[] => [
-      {
-        object: 'Item',
-        subjectKey: { id: steerItemId(input) },
-        endsIn: [sealedAs(input.result) === 'completed' ? 'Complete' : 'Incomplete'],
-      },
-    ],
+    effects: ({ tx }: StorageReadContext, input: SettleSteerInput): LifecycleEffect[] => {
+      const isOpen = requireSteer(tx, input).item.status === 'in_progress';
+      return [
+        {
+          object: 'Item',
+          subjectKey: { id: steerItemId(input) },
+          endsIn: [isOpen && sealedAs(input.result) === 'completed' ? 'Complete' : 'Incomplete'],
+        },
+      ];
+    },
     handler: (ctx: StorageWriteContext, input: SettleSteerInput): void => {
-      const { result, owner, threadId, turnId, requestId, actor, authentication } = input;
+      const { result, report, owner, threadId, turnId, requestId, actor, authentication } = input;
       const { item, record } = requireSteer(ctx.tx, input);
-      const sealed = {
-        ...item,
+      if (report && !isAboutDelivery({ ...input, report }, record))
+        refuse('recovery_required', 'steer-report');
+      const known: Item = Object.assign({}, item, {
         ...(record.delivery ? { steerDelivery: record.delivery } : {}),
-        status: sealedAs(result),
-        completedAt: ctx.now,
+        ...(report ? { steerReport: storedReport(report) } : {}),
         steerDisposition: { inputHash: steerInputHash(input), ...result },
-      };
-      putItem(writerOf(ctx, input), sealed as Item);
+      });
+      const writer = writerOf(ctx, input);
+      if (item.status !== 'in_progress') addItemEvidence(writer, known);
+      else putItem(writer, { ...known, status: sealedAs(result), completedAt: ctx.now } as Item);
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
+          auditEventId: steerAuditId(item.id),
           workspaceId: owner.workspaceId,
           threadId,
           turnId,
@@ -340,6 +438,43 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
           summary: `Instruction to a running Worker: ${result.disposition}.`,
           now: new Date(ctx.now),
         })
+      );
+    },
+  },
+  /**
+   * Adds a report that came after the person was told that the outcome is unknown. It changes neither
+   * that answer nor its receipt and Audit event. A second or another report changes nothing: the
+   * answer gives the report that is stored.
+   */
+  addReport: {
+    ...common,
+    kind: 'write',
+    op: 'history.turn-steer.report',
+    lifecycleObjects: ['Item'],
+    receipt: { mode: 'none' },
+    authorize: CORE_ONLY,
+    validateInput: (payload: unknown): ReportSteerInput => ({
+      ...parseSteer(payload),
+      report: parseReport(payload),
+    }),
+    validateOutput: (value: unknown) => value as SteerRecord,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: ReportSteerInput) => steerItemId(input),
+      key: ({ itemId }: SteerRecord) => itemId,
+      project: (tx: StorageReadTx, input: ReportSteerInput) => requireSteer(tx, input).record,
+    },
+    effects: ({ tx }: StorageReadContext, input: ReportSteerInput): LifecycleEffect[] =>
+      isMissingReport(input, requireSteer(tx, input).record)
+        ? [{ object: 'Item', subjectKey: { id: steerItemId(input) }, endsIn: ['Incomplete'] }]
+        : [],
+    handler: (ctx: StorageWriteContext, input: ReportSteerInput): void => {
+      const { item, record } = requireSteer(ctx.tx, input);
+      if (!isMissingReport(input, record)) return;
+      const writer = writerOf(ctx, input);
+      const steerReport = storedReport(input.report);
+      addItemEvidence(
+        writer,
+        Object.assign({}, item, readSteerMembers(writer, item.id), { steerReport })
       );
     },
   },

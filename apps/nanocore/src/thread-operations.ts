@@ -47,6 +47,8 @@ export interface ThreadOperationPorts {
   readonly mayReadReference: ReferenceAudience;
   /** Reads what waits for a decision of this person in one Thread. */
   readonly attention: AttentionSource;
+  /** The Items of the instructions whose delivery to a Worker is still awaited. */
+  readonly itemsOnTheirWay: () => readonly string[];
   readonly mayRead: (
     context: AdmittedOperationContext,
     workspaceId: string,
@@ -126,6 +128,7 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
     'thread.timeline': async (input, context) => {
       const { workspaceId, threadId } = input;
       const { caller } = context;
+      const itemsOnTheirWay = { asOf: new Date().toISOString(), itemIds: ports.itemsOnTheirWay() };
       const [rows, seenItemIds] = await Promise.all([
         ports.attention({ workspaceId, threadId, context }),
         caller.kind === 'user' ? readAllSeenItemIds(dataRoot, caller, threadOf(input)) : [],
@@ -137,6 +140,7 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
         decisions: rows.flatMap(waitingDecision),
         mayReadArtifacts: mayRead('artifact.read'),
         mayReadAudit: mayRead('audit.read'),
+        itemsOnTheirWay,
       });
     },
     'thread.read-state': async (input, context) => {

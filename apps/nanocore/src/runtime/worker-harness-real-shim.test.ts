@@ -52,9 +52,15 @@ import {
 } from './turn-commands.js';
 import { TURN_OBSERVATION_LIMITS } from './turn-observation-account.js';
 import { listTurnObservations, recordTurnObservation } from './turn-observations.js';
+import type { SteerReport, SteerResult } from './turn-steer-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from './work-history-writes.js';
-import { createWorkerHarnessBroker, HarnessCommandUnsentError } from './worker-harness-broker.js';
+import {
+  type ArrivedHarnessResult,
+  createWorkerHarnessBroker,
+  HarnessCommandUnsentError,
+  type RecordHarnessResult,
+} from './worker-harness-broker.js';
 import { createWorkerObservationKeeper } from './worker-observations.js';
 import type { WorkerStorageLayout } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
@@ -1365,7 +1371,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     ).rejects.toThrow();
   });
 
-  it('takes a result of the Harness only when its record is stored, also when it arrives twice', async () => {
+  it('confirms a result of the Harness only when its owner keeps exactly this result', async () => {
     // A-FLT-60; live steer: the deciding proof is committed before the acknowledgement.
     const env = setupRealShimEnvironment();
     const binding = {
@@ -1387,25 +1393,33 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
         },
         body: JSON.stringify(body),
       });
-    const recording = Promise.withResolvers<void>();
-    const record = vi.fn(() => recording.promise);
-    const sent = env.broker.sendHarnessCommand(
-      binding.sandboxBindingRef,
-      'session.close',
-      { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_recorded' },
-      undefined,
-      { record }
-    );
-    const poll = { schemaVersion: 2, report: REAL_SHIM_REPORT, harnesses: [] };
-    const { operationId, sequence, harnessInstanceId } = await (await post('poll', poll)).json();
-    const result = {
-      schemaVersion: 2,
-      harnessInstanceId,
-      operationId,
-      sequence,
-      disposition: 'succeeded',
-      body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+    const send = (record: RecordHarnessResult, signal?: AbortSignal) =>
+      env.broker.sendHarnessCommand(
+        binding.sandboxBindingRef,
+        'session.close',
+        { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_recorded' },
+        signal,
+        { record }
+      );
+    /** The Harness fetches the next command and works on it. */
+    const work = async () => {
+      const reply = await post('poll', { schemaVersion: 2, report: REAL_SHIM_REPORT });
+      const { operationId, sequence, harnessInstanceId } = await reply.json();
+      return {
+        schemaVersion: 2,
+        harnessInstanceId,
+        operationId,
+        sequence,
+        disposition: 'succeeded',
+        body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+      };
     };
+    const recording = Promise.withResolvers<void>();
+    const record = vi.fn(({ fingerprint }: ArrivedHarnessResult) =>
+      recording.promise.then(() => fingerprint)
+    );
+    const sent = send(record);
+    const result = await work();
     const replies: number[] = [];
     const deliveries = [result, result].map(async (body) => {
       replies.push((await post('result', body)).status);
@@ -1419,6 +1433,31 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     expect(await sent).toMatchObject({ disposition: 'succeeded' });
     expect((await post('result', result)).status).toBe(204);
     expect(record).toHaveBeenCalledOnce();
+
+    // Nobody waits any more and the first attempt to store fails: the same result still gets stored.
+    const patience = new AbortController();
+    const store = vi.fn(async ({ fingerprint }: ArrivedHarnessResult) => fingerprint);
+    store.mockRejectedValueOnce(new Error('database is locked'));
+    const late = send(store, patience.signal);
+    const lateResult = await work();
+    patience.abort();
+    await expect(late).rejects.toThrow('Aborted');
+    const isBusy = () => env.broker.isWorkingOn(binding.sandboxBindingRef, 'session.close');
+    expect((await post('result', lateResult)).status).toBe(503);
+    expect(isBusy()).toBe(true);
+    expect((await post('result', lateResult)).status).toBe(204);
+    expect(isBusy()).toBe(false);
+    expect(store).toHaveBeenCalledTimes(2);
+
+    // The owner knows another end, so the Harness is not confirmed and gets nothing else.
+    const contradicted = send(async () => null);
+    contradicted.catch(() => {});
+    const refused = await work();
+    expect((await post('result', refused)).status).toBe(409);
+    await expect(contradicted).rejects.toThrow('refused');
+    send(record).catch(() => {});
+    const next = await post('poll', { schemaVersion: 2, report: REAL_SHIM_REPORT });
+    expect(next.status).toBe(204);
     env.broker.unregisterHarness(binding.sandboxBindingRef);
   });
 
@@ -1444,8 +1483,9 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     let isStorageFree = false;
     const itemId = allocateEntityId('it');
     const text = 'Look at the tests';
-    const settle = vi.fn(async () => {
+    const settle = vi.fn(async (_result: SteerResult, stored: SteerReport | null) => {
       if (!isStorageFree) throw new Error('database is locked');
+      return stored?.fingerprint ?? null;
     });
     const steered = env.runner.turnExecution.steer(task, {
       itemId,
@@ -1453,7 +1493,13 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
       dispatch: async () => ({ itemId, text, inputDigest: sha256Hex(text) }),
       settle,
     });
-    await expect(steered).rejects.toThrow('database is locked');
+    const unstored = expect(steered).rejects.toThrow('database is locked');
+    const report = expect.objectContaining({ disposition: 'succeeded' });
+    await waitFor(async () => settle.mock.calls.length > 0, 'the report of the Harness');
+    expect(settle).toHaveBeenCalledWith(
+      expect.objectContaining({ disposition: 'accepted' }),
+      report
+    );
     const stopRequestedAt = Date.now();
     await env.runner.turnExecution.stop(task);
     await waitFor(async () => env.stoppedSandboxes.length > 0, 'the stop of the Sandbox');
@@ -1463,10 +1509,15 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     expect(env.resultReplies).not.toContainEqual({ operation: 'turn.steer', status: 204 });
     expect(env.pollErrors).toEqual([]);
     expect(env.resultReplies.map(({ operation }) => operation)).not.toContain('turn.interrupt');
+    // Without a report that can still come, Core settles for an unknown end.
+    await unstored;
+    expect(settle).toHaveBeenLastCalledWith(
+      expect.objectContaining({ disposition: 'unknown' }),
+      null
+    );
     isStorageFree = true;
     const finished = await env.waitForTerminal(task.turnId);
     expect(finished.status, JSON.stringify(finished.error)).toBe('interrupted');
-    expect(settle.mock.calls.length).toBeGreaterThan(1);
   });
 
   it('gives the number of an abandoned command that never arrived to the next one, and never sends the abandoned one again', async () => {

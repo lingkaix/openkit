@@ -26,6 +26,7 @@ const TIME = '2026-12-22T00:00:00.000Z';
 let fixture: StorageFixture;
 let threadId: string;
 let artifactsOpen: boolean;
+let itemsOnTheirWay: string[];
 
 const caller = (userId: string) => ({
   kind: 'user' as const,
@@ -40,6 +41,7 @@ beforeEach(async () => {
   fixture = createStorageFixture([OWNER, MEMBER]);
   for (const userId of fixture.memberIds) addUserDatabase(fixture, userId);
   artifactsOpen = true;
+  itemsOnTheirWay = [];
   threadId = await startThread('workspace');
 });
 afterEach(() => fixture.close());
@@ -73,6 +75,7 @@ function operationsOf(userId: string) {
         async () => true
       ),
     mayRead: (_context, _workspaceId, operation) => operation !== 'artifact.read' || artifactsOpen,
+    itemsOnTheirWay: () => itemsOnTheirWay,
   });
   const context = {
     caller: caller(userId),
@@ -453,6 +456,7 @@ it('reports an instruction into a running Turn as delivered only when that was r
     steer(id, 'r4', {}),
     question(id, 'Ordinary'),
   ]);
+  itemsOnTheirWay = [(await timeline()).runs[0]!.narrative[0]!.id];
   const { runs } = await timeline();
   expect(runs[0]!.narrative.map(({ steer }) => steer)).toEqual([
     { requestId: 'r1', state: 'sending', reason: null },
@@ -461,6 +465,9 @@ it('reports an instruction into a running Turn as delivered only when that was r
     { requestId: 'r4', state: 'unknown', reason: null },
     null,
   ]);
+  // Nobody waits for the open one any more, and nothing tells whether it arrived.
+  itemsOnTheirWay = [];
+  expect((await timeline()).runs[0]!.narrative[0]!.steer).toMatchObject({ state: 'unknown' });
 });
 
 it('answers for a Thread, a run or an Item that the reader may not see as if it did not exist', async () => {

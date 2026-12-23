@@ -84,8 +84,8 @@ describe('an instruction to a running Worker', () => {
     );
   });
 
-  it('keeps its result through a crash; one that was on its way becomes unknown and is not sent again', async () => {
-    // A-FLT-2, A-FLT-59, A-FLT-60
+  it('keeps its result through a crash; one that was on its way needs an inspection and is not sent again', async () => {
+    // A-FLT-2, A-FLT-59, A-FLT-60; A-PRT-106: nothing proves what became of the second one.
     const { core, host, task } = await openRunningTask();
     const [accepted, open] = [randomUUID(), randomUUID()];
     expect(await steer(core, task, 'Accepted words', accepted)).toMatchObject({ status: 200 });
@@ -108,10 +108,11 @@ describe('an instruction to a running Worker', () => {
       status: 200,
       body: { delivery: 'accepted' },
     });
-    expect(await steer(next, task, 'Words on their way', open)).toMatchObject({
-      status: 409,
-      body: { code: 'steer_outcome_unknown' },
-    });
+    for (const words of ['Words on their way', 'Other words'])
+      expect(await steer(next, task, words, open)).toMatchObject({
+        status: 409,
+        body: { code: 'recovery_required' },
+      });
     await new Promise((resolve) => setTimeout(resolve, 3000));
     expect(host.failure).toBeUndefined();
     expect(delivered(host)).toEqual(['Accepted words', 'Words on their way']);

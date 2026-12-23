@@ -8,39 +8,51 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
 import { IdempotencyKeyConflictError } from './idempotent-command.js';
 import { STEER_REFUSALS, type TurnExecution } from './turn-execution.js';
 import {
   type SteerInput,
   type SteerRecord,
+  type SteerReport,
   type SteerResult,
   steerItemId,
   turnSteerOperations,
 } from './turn-steer-operations.js';
 import { historyTarget, workspaceHistory } from './work-history.js';
 
-const { dispatch, find, open, settle } = turnSteerOperations.ops;
+const RECOVERY_REQUIRED = APPROVED_STORAGE_REFUSALS.recovery_required;
+const { addReport, dispatch, find, open, settle } = turnSteerOperations.ops;
+
+/**
+ * The instructions whose senders this process still lets wait, by their Item. They are not a record:
+ * only the Item tells what became of an instruction.
+ */
+export type SteerDeliveries = Map<
+  string,
+  { readonly request: SteerTaskRequest; readonly answer: Promise<SteerTaskResponse> }
+>;
 
 /**
  * Sends the instruction of a person into a running Worker Turn (`task.steer`).
  *
  * The Item of the instruction is the only record of it. A repeat gets the result that the Item keeps
- * and never reaches the Worker again. Without a result the delivery is unknown, unless this process is
- * still working on it: then the repeat waits for the same delivery.
+ * and never reaches the Worker again. While this process still delivers it, the repeat waits for the
+ * same delivery. An Item without a result that nobody delivers any more proves nothing, so its
+ * request cannot be answered at all.
  */
 export function createTurnSteering(
   { dataRoot, runtimeConfig }: CoreServices,
   {
     assistantTurns,
     execution,
-  }: { readonly assistantTurns: AssistantTurns; readonly execution: TurnExecution | undefined }
+    inFlight,
+  }: {
+    readonly assistantTurns: AssistantTurns;
+    readonly execution: TurnExecution | undefined;
+    readonly inFlight: SteerDeliveries;
+  }
 ): (request: SteerTaskRequest, context: AdmittedOperationContext) => Promise<SteerTaskResponse> {
-  /** The instructions that this process delivers now, by their Item. */
-  const inFlight = new Map<
-    string,
-    { readonly request: SteerTaskRequest; readonly answer: Promise<SteerTaskResponse> }
-  >();
-
   async function steer(
     itemId: string,
     { workspaceId, threadId, turnId, requestId, input: text }: SteerTaskRequest,
@@ -76,17 +88,40 @@ export function createTurnSteering(
         message:
           'Nobody can tell whether the Worker took this instruction. Look at the run before you send it again.',
       });
+    const inspect = () => refusal({ code: 'recovery_required', ...RECOVERY_REQUIRED });
     const requireAgentWork = () =>
       assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
     /** The answer to the first request and to every repeat of it. */
-    const answer = ({ result }: Pick<SteerRecord, 'result'>): SteerTaskResponse => {
-      if (result?.disposition === 'accepted') return { ...details, delivery: 'accepted' };
-      if (result?.disposition !== 'refused') throw unknown();
+    const answer = (result: SteerResult): SteerTaskResponse => {
+      if (result.disposition === 'accepted') return { ...details, delivery: 'accepted' };
+      if (result.disposition === 'unknown') throw unknown();
       throw refusal(result.refusal ?? STEER_REFUSALS.unavailable);
+    };
+    /** Stores the result, unless there is one, and adds the report that came after it. */
+    const store = async (result: SteerResult, report: SteerReport | null): Promise<SteerRecord> => {
+      const asCore = { ...command, caller: CORE_CALLER };
+      const { value } = await client.write(await target('write'), settle, {
+        ...asCore,
+        result,
+        report,
+      });
+      if (!report || value.report) return value;
+      return (await client.write(await target('write'), addReport, { ...asCore, report })).value;
     };
 
     const earlier = await client.read(await target('read'), find, command);
-    if (earlier) return answer(earlier);
+    if (earlier) {
+      if (!earlier.result) throw inspect();
+      // The rules for receipts tell a repeat from another instruction with the same request id.
+      const repeat = await client.findReplay(await target('write'), settle, {
+        ...command,
+        caller: CORE_CALLER,
+        result: earlier.result,
+        report: null,
+      });
+      if (!repeat?.value.result) throw inspect();
+      return answer(repeat.value.result);
+    }
 
     requireAgentWork();
     if (!execution || assistantTurns.runs(turnId))
@@ -96,7 +131,7 @@ export function createTurnSteering(
         409
       );
     const delivered: { result: SteerResult | null } = { result: null };
-    let isStored = false;
+    let isOpen = false;
     try {
       await execution.steer(
         { workspaceId, threadId, turnId },
@@ -104,9 +139,9 @@ export function createTurnSteering(
           itemId,
           open: async () => {
             const { value } = await client.write(await target('write'), open, command);
-            isStored = true;
-            // Another Core stored it first, so this one does not know whether it was sent.
-            if (!value.isNew) throw unknown();
+            // Somebody else stored it first, so nobody here knows whether it was sent.
+            if (!value.isNew) throw inspect();
+            isOpen = true;
           },
           // The instruction may have waited for a Worker that was out of reach, so everything that
           // admitted it is decided again.
@@ -119,24 +154,27 @@ export function createTurnSteering(
             });
             return value;
           },
-          settle: async (result) => {
-            const { value } = await client.write(await target('write'), settle, {
-              ...command,
-              caller: CORE_CALLER,
-              result,
-            });
-            delivered.result = value.result;
+          settle: async (result, report) => {
+            try {
+              const stored = await store(result, report);
+              delivered.result = stored.result;
+              return stored.report?.fingerprint ?? null;
+            } catch (error) {
+              logRedactedErrorCause('steer_result_not_stored', error, { workspaceId, turnId });
+              throw error;
+            }
           },
         }
       );
     } catch (error) {
-      if (!isStored) throw error;
-      // The instruction may have arrived, and its result could not be stored.
-      if (!(error instanceof OperationError && error.code === 'steer_outcome_unknown'))
-        logRedactedErrorCause('steer_result_not_stored', error, { workspaceId, turnId });
-      throw unknown();
+      if (!isOpen) throw error;
+      // The write failed, but it may have been committed, or the report was stored meanwhile.
+      const known = await client.read(await target('read'), find, command).catch(() => null);
+      delivered.result = known?.result ?? null;
     }
-    return answer(delivered);
+    // Without a stored result this answer says only that the delivery is unknown now.
+    if (!delivered.result) throw unknown();
+    return answer(delivered.result);
   }
 
   return (request, context) => {

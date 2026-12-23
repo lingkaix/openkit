@@ -65,7 +65,16 @@ function steer(
   requestId: string = randomUUID(),
   person: Person = seed.team.owner
 ) {
-  return core.call('task.steer', { ...task, input }, person.session, requestId);
+  // Core waits up to 40 seconds for the Worker, which is longer than an ordinary call may take.
+  return core.request(
+    '/api/app/operations/task.steer',
+    {
+      signal: AbortSignal.timeout(75_000),
+      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+      body: JSON.stringify({ ...task, input }),
+    },
+    person.session
+  );
 }
 
 /** The instructions that reached a Worker. */
@@ -74,8 +83,8 @@ const delivered = () =>
     .filter(({ operation }) => operation === 'turn.steer')
     .map(({ body }) => body.input as string);
 
-/** Lets the Worker keep one instruction without an answer until the case gives the ordinary one. */
-function holdInstruction(text: string): () => void {
+/** Lets the Worker keep one instruction without an answer, by default the ordinary one, for a while. */
+function holdInstruction(text: string, other?: HarnessAnswer): () => void {
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;
@@ -84,13 +93,29 @@ function holdInstruction(text: string): () => void {
     if (operation !== 'turn.steer' || body.input !== text) return undefined;
     const { turnId, inputItemId, inputDigest } = body;
     return held.then(
-      (): HarnessAnswer => ({
-        disposition: 'succeeded',
-        body: { state: 'accepted', turnId, inputItemId, inputDigest },
-      })
+      (): HarnessAnswer =>
+        other ?? {
+          disposition: 'succeeded',
+          body: { state: 'accepted', turnId, inputItemId, inputDigest },
+        }
     );
   };
   return release;
+}
+
+/** The command that carried an instruction. */
+const carrierOf = (text: string): string =>
+  host.commands.find(({ operation, body }) => operation === 'turn.steer' && body.input === text)!
+    .operationId;
+
+/** What the timeline of the Thread tells a reader about an instruction. */
+async function shownState({ workspaceId, threadId }: WorkerTask, text: string) {
+  const { runs } = ok(
+    await core.call('thread.timeline', { workspaceId, threadId }, seed.team.owner.session)
+  );
+  type Shown = { detail: { value?: { text?: string } }; steer: unknown };
+  const items = (runs as { narrative: Shown[] }[]).flatMap((run) => run.narrative);
+  return items.find(({ detail }) => detail.value?.text === text)?.steer;
 }
 
 /** The running Worker as the composer of the Thread shows it. */
@@ -210,10 +235,14 @@ describe('one instruction on its way', () => {
     try {
       storage.exec('BEGIN IMMEDIATE');
       release();
-      expect(await first).toMatchObject(refusedAs('steer_outcome_unknown'));
       expect(await steer(task, 'Another one')).toMatchObject(refusedAs('steer_busy'));
-      const { operationId } = host.commands.findLast((sent) => sent.operation === 'turn.steer')!;
-      expect(host.settled).not.toContain(operationId);
+      expect(await first).toMatchObject(refusedAs('steer_outcome_unknown'));
+      // That answer could not be stored either, so nothing tells yet what became of it.
+      expect(await steer(task, 'Another one')).toMatchObject(refusedAs('steer_busy'));
+      expect(await steer(task, 'Result without a place', requestId)).toMatchObject(
+        refusedAs('recovery_required')
+      );
+      expect(host.settled).not.toContain(carrierOf('Result without a place'));
     } finally {
       storage.close();
     }
@@ -227,7 +256,50 @@ describe('one instruction on its way', () => {
     expect(delivered().filter((text) => text === 'Result without a place')).toHaveLength(1);
     accepted(await (await workerTurn(host, task)).finish());
     await endOfTask(core, host, task, owner);
-  });
+  }, 120_000);
+
+  it('keeps the answer that it is unknown, and shows beside it what the Worker reported later', async () => {
+    // A-FLT-60, A-FLT-75, A-PRT-103: the late report is stored before the Worker may forget it.
+    const { owner, workspaceId } = seed.team;
+    const task = await runningTask();
+    const text = 'Refused too late';
+    const release = holdInstruction(text, { disposition: 'refused', body: { reasonCode: 'busy' } });
+    const requestId = randomUUID();
+    const first = steer(task, text, requestId);
+    await expect.poll(delivered).toContain(text);
+    expect(await shownState(task, text)).toMatchObject({ requestId, state: 'sending' });
+    const answer = refusedAs('steer_outcome_unknown');
+    expect(await first).toMatchObject(answer);
+    expect(await shownState(task, text)).toEqual({
+      requestId,
+      state: 'unknown',
+      reason: 'steer_outcome_unknown',
+    });
+
+    // The report comes while nothing can be stored: the Worker keeps it and takes nothing else.
+    const storage = new Database(databaseOf(core, workspaceId));
+    try {
+      storage.exec('BEGIN IMMEDIATE');
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      expect(await steer(task, 'Another one')).toMatchObject(refusedAs('steer_busy'));
+      expect(host.settled).not.toContain(carrierOf(text));
+    } finally {
+      storage.close();
+    }
+    await expect.poll(() => host.settled, { timeout: 30_000 }).toContain(carrierOf(text));
+    expect(await shownState(task, text)).toMatchObject({
+      state: 'unknown',
+      lateReport: { state: 'not-delivered', reason: 'steer_busy' },
+    });
+    // The person keeps the first answer, and the Worker takes the next instruction.
+    expect(await steer(task, text, requestId)).toMatchObject(answer);
+    expect(await steer(task, 'Another one')).toMatchObject(TAKEN);
+    expect(delivered().filter((sent) => sent === text)).toHaveLength(1);
+    accepted(await (await workerTurn(host, task)).finish());
+    await endOfTask(core, host, task, owner);
+    expect(await steer(task, text, requestId)).toMatchObject(answer);
+  }, 180_000);
 
   it('is taken back when the Turn is stopped before the Worker fetched it', async () => {
     // A-FLT-59; live steer: interrupt races steer, and the Turn ends before dispatch.

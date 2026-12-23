@@ -1188,7 +1188,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:73cd50f9df9966bdfe015fa910ac70c7579709d2fce67da8e484e3c74d39595d"
+      "digest": "sha256:0d82e8b1cdd290f708b4d2f1b82f84112adee80e455c02245706a1009ac34d45"
     },
     "thread.item-body": {
       "stability": "release-coupled",

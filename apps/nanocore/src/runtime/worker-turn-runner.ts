@@ -102,6 +102,7 @@ import {
   STEER_REFUSALS,
   type Steerability,
   type SteerMessage,
+  steerRefusalOf,
   type TurnExecution,
   type TurnStart,
 } from './turn-execution.js';
@@ -112,7 +113,7 @@ import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './wor
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import {
-  type BrokerHarnessResult,
+  type ArrivedHarnessResult,
   type BrokerWorkerFinalStatus,
   HarnessCommandUnsentError,
   type WorkerHarnessBroker,
@@ -168,9 +169,6 @@ const STEER_SEND_MS = 20_000;
 const STEER_ANSWER_MS = 40_000;
 /** How long the end of a Turn waits until the result of its last instruction is stored. */
 const STEER_SETTLE_MS = 10_000;
-
-/** The first wait before Core tries again to store the result of an instruction. */
-const STEER_RETRY_MS = 250;
 
 /** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
 export interface WorkerTurnBudgets {
@@ -1009,15 +1007,20 @@ export function createWorkerTurnRunner(deps: {
     // What the Worker can do is known when it has started.
     if (run.instructions === 'starting') return 'busy';
     if (!broker.hasFeature(run.sandboxBindingRef, 'turn.steer')) return 'unsupported';
-    return run.steer ? 'busy' : 'available';
+    // Core can have stopped waiting while the Harness still has the last one or its report.
+    return run.steer || broker.isWorkingOn(run.sandboxBindingRef, 'turn.steer')
+      ? 'busy'
+      : 'available';
   }
 
-  /** Sends an instruction that is stored, and gives what became of it to `record`. */
+  /**
+   * Sends an instruction that is stored, and has what became of it stored. The report of the Harness is
+   * stored whenever it comes, also after this has stopped waiting for it.
+   */
   async function deliverSteer(
     run: ActiveWorkerRun,
-    { itemId, dispatch }: Pick<SteerMessage, 'itemId' | 'dispatch'>,
-    takeBack: AbortSignal,
-    record: (result: SteerResult) => Promise<void>
+    { itemId, dispatch, settle }: Omit<SteerMessage, 'open'>,
+    takeBack: AbortSignal
   ): Promise<void> {
     const operationId = randomBytes(32).toString('hex');
     const known = { operationId, executionId: run.attemptId };
@@ -1032,19 +1035,29 @@ export function createWorkerTurnRunner(deps: {
       refusedAs({ ...STEER_REFUSALS[why], status: 409 });
     const { turnId, threadId, workspaceId } = run.turn;
     let inputDigest: string | null = null;
-    const resultOf = ({ disposition, body }: BrokerHarnessResult): SteerResult => {
+    /** What a report means, or null when it says that the Worker took something else. */
+    const resultOf = ({ disposition, body }: ArrivedHarnessResult): SteerResult | null => {
+      if (disposition === 'unknown') return unknown;
       if (disposition === 'refused')
-        return refused(
-          body.reasonCode === 'busy' || body.reasonCode === 'unsupported'
-            ? body.reasonCode
-            : 'unavailable'
-        );
-      return disposition === 'succeeded' &&
-        body.turnId === turnId &&
+        return refusedAs({ ...steerRefusalOf(body.reasonCode), status: 409 });
+      return body.turnId === turnId &&
         body.inputItemId === itemId &&
         body.inputDigest === inputDigest
         ? { disposition: 'accepted', reason: null, ...known }
-        : unknown;
+        : null;
+    };
+    const recordReport = async (arrived: ArrivedHarnessResult): Promise<string | null> => {
+      const result = resultOf(arrived);
+      if (!result) return null;
+      const { fingerprint, disposition, body, harnessInstanceId, sequence } = arrived;
+      const { reasonCode, exhaustedBound } = body as Partial<Record<string, string>>;
+      return settle(result, {
+        fingerprint,
+        disposition,
+        ...(reasonCode ? { reasonCode } : {}),
+        ...(exhaustedBound ? { exhaustedBound } : {}),
+        command: { ...known, harnessInstanceId, sequence },
+      });
     };
     const resultWithout = (error: unknown): SteerResult => {
       if (!(error instanceof HarnessCommandUnsentError)) return unknown;
@@ -1079,11 +1092,11 @@ export function createWorkerTurnRunner(deps: {
         {
           operationId,
           whileQueued: AbortSignal.any([takeBack, AbortSignal.timeout(STEER_SEND_MS)]),
-          record: (result) => record(resultOf(result)),
+          record: recordReport,
         }
       );
     } catch (error) {
-      await record(resultWithout(error));
+      await settle(resultWithout(error), null);
     }
   }
 
@@ -1096,36 +1109,18 @@ export function createWorkerTurnRunner(deps: {
       throw new OperationError(code, explanation, 409);
     }
     const takeBack = new AbortController();
-    const answer = createDeferred<void>();
-    /** Tries until the result is stored. Without that the Harness keeps it and does nothing else. */
-    const store = async (result: SteerResult): Promise<void> => {
-      for (let wait = STEER_RETRY_MS; ; wait = Math.min(2 * wait, STEER_SETTLE_MS)) {
-        try {
-          return await message.settle(result);
-        } catch (error) {
-          answer.reject(error);
-          await delay(wait, shutdown);
-          if (shutdown.aborted || activeRuns.get(turn.turnId) !== run) throw error;
-        }
-      }
-    };
-    // What is known first is the result, also when the Harness answers after Core stopped waiting.
-    let stored: Promise<void> | undefined;
-    const record = (result: SteerResult): Promise<void> => {
-      stored ??= store(result);
-      return stored;
-    };
     const deliver = async (): Promise<void> => {
       await message.open();
-      await deliverSteer(run, message, takeBack.signal, record);
+      await deliverSteer(run, message, takeBack.signal);
     };
-    const settled = deliver()
-      .finally(() => {
-        run.steer = null;
-      })
-      .then(answer.resolve, answer.reject);
-    run.steer = { takeBack, settled };
-    await answer.promise;
+    const delivery = deliver().finally(() => {
+      run.steer = null;
+    });
+    run.steer = {
+      takeBack,
+      settled: delivery.catch(() => {}),
+    };
+    await delivery;
   }
 
   async function safeEndTurn(

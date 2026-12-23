@@ -144,6 +144,20 @@ export interface HarnessCommandPlace {
   readonly sequence: number;
 }
 
+/** One result as it arrived, with what identifies it. */
+export interface ArrivedHarnessResult extends BrokerHarnessResult, HarnessCommandPlace {
+  readonly operationId: string;
+  /** SHA-256 of the canonical result envelope. The same result has the same one each time. */
+  readonly fingerprint: string;
+}
+
+/**
+ * Stores a result with its owner, and gives the fingerprint of the result that the owner now keeps
+ * for this command: null when it keeps none, because this one contradicts what it knows. It throws
+ * when nobody can tell yet. The same result can come again after that.
+ */
+export type RecordHarnessResult = (result: ArrivedHarnessResult) => Promise<string | null>;
+
 interface PendingHarnessCommand {
   readonly operationId: string;
   readonly operation: HarnessOperation;
@@ -151,8 +165,8 @@ interface PendingHarnessCommand {
   readonly bodyAt: (place: HarnessCommandPlace) => Promise<Readonly<Record<string, unknown>>>;
   /** Settles when the caller has its result or no longer waits for one. */
   readonly over: Promise<void>;
-  /** Records the result. The Harness keeps its own copy until this has succeeded. */
-  readonly record?: ((result: BrokerHarnessResult) => Promise<void>) | undefined;
+  /** Records the result. The Harness keeps its own copy until the owner has stored it. */
+  readonly record?: RecordHarnessResult | undefined;
   /** The caller stopped waiting. The Harness may still work on it, and its answer keeps the order. */
   abandoned: boolean;
   resolve(result: BrokerHarnessResult): void;
@@ -175,8 +189,14 @@ interface LiveHarnessSession {
   inflight: {
     readonly command: PendingHarnessCommand;
     readonly envelope: z.infer<typeof HarnessCommandEnvelopeSchema>;
-    /** The result that arrived and waits for its record. Each delivery of it waits for the same one. */
-    result?: { readonly fingerprint: string; readonly recorded: Promise<boolean> } | undefined;
+    /** The result that arrived. The Harness gets nothing else before its owner has stored it. */
+    result?:
+      | {
+          readonly fingerprint: string;
+          /** The attempt to store it that runs now. Each delivery of the result waits for the same one. */
+          storing: Promise<string | null> | null;
+        }
+      | undefined;
   } | null;
   resultRefused: boolean;
   /** A poll is waiting for the body of the next command. Every other poll gets nothing meanwhile. */
@@ -244,12 +264,15 @@ export interface WorkerHarnessBroker {
       /** Takes the command back while it is still queued. It changes nothing after that. */
       readonly whileQueued?: AbortSignal | undefined;
       /**
-       * Records the result before the Harness is told that it may forget it. While this has not
-       * succeeded, the Harness sends the same result again and works on nothing else.
+       * Records the result before the Harness is told that it may forget it, also when the caller no
+       * longer waits. While this has not succeeded, the Harness sends the same result again and works
+       * on nothing else.
        */
-      readonly record?: ((result: BrokerHarnessResult) => Promise<void>) | undefined;
+      readonly record?: RecordHarnessResult | undefined;
     }
   ): Promise<BrokerHarnessResult>;
+  /** Whether the Harness may still work on such a command, or has its result and may not forget it. */
+  isWorkingOn(sandboxBindingRef: string, operation: HarnessOperation): boolean;
   registerWorkerSession(
     environmentPackage: AgentEnvironmentPackage,
     sandboxBindingRef: string,
@@ -681,6 +704,9 @@ export function createWorkerHarnessBroker(deps: {
     hasFeature: (sandboxBindingRef, feature) =>
       harnessesByBinding.get(sandboxBindingRef)?.features.includes(feature) ?? false,
 
+    isWorkingOn: (sandboxBindingRef, operation) =>
+      harnessesByBinding.get(sandboxBindingRef)?.inflight?.command.operation === operation,
+
     sendHarnessCommand(sandboxBindingRef, operation, body, signal, options = {}) {
       const session = harnessesByBinding.get(sandboxBindingRef);
       if (!session) {
@@ -1026,13 +1052,7 @@ export function createWorkerHarnessBroker(deps: {
           body: parsedResultBody,
         };
         if (command.record) {
-          inflight.result ??= {
-            fingerprint,
-            recorded: command.record(result).then(
-              () => true,
-              () => false
-            ),
-          };
+          inflight.result ??= { fingerprint, storing: null };
           const arrived = inflight.result;
           if (arrived.fingerprint !== fingerprint) {
             session.resultRefused = true;
@@ -1041,13 +1061,34 @@ export function createWorkerHarnessBroker(deps: {
               409
             );
           }
+          arrived.storing ??= command
+            .record({
+              ...result,
+              fingerprint,
+              operationId: data.operationId,
+              harnessInstanceId: data.harnessInstanceId,
+              sequence: data.sequence,
+            })
+            .catch((error) => {
+              arrived.storing = null;
+              throw error;
+            });
           const waiting = new AbortController();
-          const recorded = await Promise.race([
-            arrived.recorded,
-            delay(RESULT_RECORD_MS, false, { signal: waiting.signal }).catch(() => false),
+          // Undefined means that it is not stored yet: the attempt failed, or it still runs.
+          const stored = await Promise.race([
+            arrived.storing.catch(() => undefined),
+            delay(RESULT_RECORD_MS, undefined, { signal: waiting.signal }).catch(() => undefined),
           ]);
           waiting.abort();
-          if (!recorded) {
+          if (stored !== undefined && stored !== fingerprint) {
+            session.resultRefused = true;
+            command.reject(new Error(`The result of Harness ${command.operation} was refused.`));
+            return c.json(
+              { code: 'harness_conflict', message: 'Core knows another end of this command.' },
+              409
+            );
+          }
+          if (stored === undefined) {
             return c.json(
               {
                 code: 'harness_result_not_recorded',

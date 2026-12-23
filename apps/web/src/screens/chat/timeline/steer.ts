@@ -21,6 +21,8 @@ export const steerCopy = {
   notDeliveredDetail: 'The draft is still here. Try again, or stop the run.',
   unknown: 'Delivery unknown',
   unknownDetail: "We can't confirm the worker took this note. Check before trying again.",
+  reportedAccepted: 'The worker reported later that it took this note.',
+  reportedNotDelivered: 'The worker reported later that it did not take this note.',
   ended: 'The run ended before this note arrived.',
   busy: 'The worker can’t take another note right now.',
   conflict: 'This note does not match the one already sent.',
@@ -49,6 +51,8 @@ export interface SteerReceiptView {
   requestId: string;
   state: SteerDeliveryState;
   reason: string | null;
+  /** What the worker reported after the delivery had already been answered as unknown. */
+  lateReport?: NonNullable<TimelineItem['steer']>['lateReport'];
   /** Exact text when the read included the complete message. Null when only a preview is present. */
   text: string | null;
   turnId: string;
@@ -80,7 +84,8 @@ export function steerReasonSentence(reason: string | null | undefined): string |
 /** Visible title and optional detail for one receipt state. */
 export function steerOutcomeCopy(
   state: SteerDeliveryState,
-  reason: string | null
+  reason: string | null,
+  lateReport?: SteerReceiptView['lateReport']
 ): { title: string; detail: string | null } {
   switch (state) {
     case 'sending':
@@ -95,7 +100,12 @@ export function steerOutcomeCopy(
     case 'unknown':
       return {
         title: steerCopy.unknown,
-        detail: steerReasonSentence(reason) ?? steerCopy.unknownDetail,
+        detail:
+          lateReport?.state === 'accepted'
+            ? steerCopy.reportedAccepted
+            : lateReport?.state === 'not-delivered'
+              ? steerCopy.reportedNotDelivered
+              : (steerReasonSentence(reason) ?? steerCopy.unknownDetail),
       };
   }
 }
@@ -166,7 +176,12 @@ export function steerReplayFrom(receipt: SteerReceiptView): SteerReplay | null {
 
 /** A transport loss or an unproved outcome is unknown. A definite refusal is not delivered. */
 export function classifySteerError(error: unknown): 'not-delivered' | 'unknown' {
-  if (error instanceof ApiCallError && error.code === 'steer_outcome_unknown') return 'unknown';
+  // `recovery_required`: the note may have been sent, and Core holds no complete record of its end.
+  if (
+    error instanceof ApiCallError &&
+    (error.code === 'steer_outcome_unknown' || error.code === 'recovery_required')
+  )
+    return 'unknown';
   if (error instanceof ApiCallError) {
     if (error.status === 0 || error.status === 408 || error.status === 504 || error.status >= 500) {
       return 'unknown';
@@ -194,6 +209,7 @@ function addReceipt(map: Map<string, SteerReceiptView>, item: TimelineItem | nul
     requestId: item.steer.requestId,
     state: item.steer.state,
     reason: item.steer.reason,
+    ...(item.steer.lateReport ? { lateReport: item.steer.lateReport } : {}),
     text: messageText(item),
     turnId: item.turnId,
   });

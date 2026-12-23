@@ -3,14 +3,14 @@ import type { TimelineItem } from '@openkit/app-api-schemas';
 import { contractsPort, type Item, ItemSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { previewUtf8 } from '../bounded-read-text.js';
-import { StoredTaskSteerDispositionV1ReaderSchema } from '../storage/retained-work-items-v1.js';
-import { itemBodyText } from '../thread-item-body.js';
 import {
-  type ItemPlace,
-  readItemPlace,
-  readStoredItemField,
-  type TimelineReader,
-} from './thread-timeline-windows.js';
+  StoredTaskSteerDispositionV1ReaderSchema,
+  StoredTaskSteerReportV1Schema,
+} from '../storage/retained-work-items-v1.js';
+import { itemBodyText } from '../thread-item-body.js';
+import { readSteerMembers } from './history-items.js';
+import { type ItemPlace, readItemPlace, type TimelineReader } from './thread-timeline-windows.js';
+import { steerRefusalOf } from './turn-execution.js';
 
 /** Size of a value in the JSON of the response. */
 export function jsonBytes(value: unknown): number {
@@ -80,19 +80,46 @@ function argumentDigest(item: Item): string | null {
 
 const STEER_CAUSATION = 'task.steer:';
 
+const STEER_STATES = {
+  accepted: 'accepted',
+  succeeded: 'accepted',
+  refused: 'not-delivered',
+  unknown: 'unknown',
+} as const;
+
 /**
- * What is known about an instruction that a person sent into a running Turn. The Item is open while
- * the instruction is on its way. One that is closed without a recorded result was perhaps delivered.
+ * What is known about an instruction that a person sent into a running Turn: the answer that the
+ * person got, and beside an unknown one the report that the Worker gave later. An instruction without
+ * an answer is on its way only while somebody still waits for it. Otherwise it was perhaps delivered.
  */
 function steerState(reader: TimelineReader, item: Item): TimelineItem['steer'] {
   if (item.type !== 'user-message' || !item.causationId?.startsWith(STEER_CAUSATION)) return null;
   const requestId = item.causationId.slice(STEER_CAUSATION.length);
   if (!requestId || requestId.length > 128) return null;
-  if (item.status === 'in_progress') return { requestId, state: 'sending', reason: null };
-  const stored = StoredTaskSteerDispositionV1ReaderSchema.safeParse(
-    readStoredItemField(reader, item.id, 'steerDisposition')
-  );
-  if (!stored.success) return { requestId, state: 'unknown', reason: null };
-  const { disposition, reason } = stored.data;
-  return { requestId, state: disposition === 'refused' ? 'not-delivered' : disposition, reason };
+  const { steerDisposition, steerReport } = readSteerMembers(reader, item.id);
+  const answer = StoredTaskSteerDispositionV1ReaderSchema.safeParse(steerDisposition);
+  if (!answer.success) {
+    const { itemIds, asOf } = reader.itemsOnTheirWay;
+    const isOnItsWay =
+      item.status === 'in_progress' && (itemIds.includes(item.id) || item.createdAt >= asOf);
+    return { requestId, state: isOnItsWay ? 'sending' : 'unknown', reason: null };
+  }
+  const { disposition, reason } = answer.data;
+  const report = StoredTaskSteerReportV1Schema.strip().safeParse(steerReport);
+  return {
+    requestId,
+    state: STEER_STATES[disposition],
+    reason,
+    ...(disposition === 'unknown' && report.success
+      ? {
+          lateReport: {
+            state: STEER_STATES[report.data.disposition],
+            reason:
+              report.data.disposition === 'refused'
+                ? steerRefusalOf(report.data.reasonCode).code
+                : null,
+          },
+        }
+      : {}),
+  };
 }

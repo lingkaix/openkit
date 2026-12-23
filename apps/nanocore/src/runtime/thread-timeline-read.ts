@@ -26,6 +26,7 @@ import { presentRun } from './thread-timeline-runs.js';
 import {
   END,
   type ItemPlace,
+  type ItemsOnTheirWay,
   itemsAround,
   readCatchUpPlace,
   readItemPlace,
@@ -43,6 +44,7 @@ export interface TimelineFacts {
   readonly decisions: readonly WaitingDecision[];
   readonly mayReadArtifacts: boolean;
   readonly mayReadAudit: boolean;
+  readonly itemsOnTheirWay: ItemsOnTheirWay;
 }
 
 interface TimelineRequest extends HistoryRequest {
@@ -104,6 +106,7 @@ function openThread(
       (item.type !== 'artifact-reference' || facts.mayReadArtifacts) &&
       mayReadThreadItem(history, caller, item),
     mayReadAudit: facts.mayReadAudit,
+    itemsOnTheirWay: facts.itemsOnTheirWay,
     shape,
   };
 }

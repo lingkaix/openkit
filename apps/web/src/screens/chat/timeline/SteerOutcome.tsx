@@ -10,7 +10,7 @@ export function SteerOutcome({
   onReplay?: (replay: SteerReplay) => void;
 }) {
   const replay = onReplay ? steerReplayFrom(receipt) : null;
-  const copy = steerOutcomeCopy(receipt.state, receipt.reason);
+  const copy = steerOutcomeCopy(receipt.state, receipt.reason, receipt.lateReport);
   return (
     <div
       className="ok-outcome max-w-full break-words"

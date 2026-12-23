@@ -105,6 +105,7 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     shape,
     mayRead: (item) => mayReadThreadItem(history, caller, item),
     mayReadAudit: false,
+    itemsOnTheirWay: { itemIds: [], asOf: new Date().toISOString() },
   };
   const activeRow = readActiveTurnRow(tx, owner, threadId);
   const current = activeRow ?? listTurnRowsBefore(tx, owner, threadId, END, 1)[0];

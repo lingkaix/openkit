@@ -3,7 +3,6 @@ import {
   decodeStoredItem,
   type HistoryReader,
   readStoredItem,
-  readStoredItemBody,
   type StoredItemColumns,
 } from './history-events.js';
 import { historyIntegrityError } from './history-records.js';
@@ -22,6 +21,13 @@ export interface TimelineShape {
   };
 }
 
+/** The Items of the instructions whose delivery to a Worker was awaited at one moment. */
+export interface ItemsOnTheirWay {
+  readonly itemIds: readonly string[];
+  /** An open Item that is younger than this moment is on its way too. */
+  readonly asOf: string;
+}
+
 /** One visible Thread in one read transaction, and what its reader may see of it. */
 export interface TimelineReader extends HistoryReader {
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
@@ -29,6 +35,7 @@ export interface TimelineReader extends HistoryReader {
   /** Whether the caller may see an Item. One that names another record can be hidden. */
   readonly mayRead: (item: Item) => boolean;
   readonly mayReadAudit: boolean;
+  readonly itemsOnTheirWay: ItemsOnTheirWay;
   readonly shape: TimelineShape;
 }
 
@@ -169,16 +176,6 @@ function requireBody({ tx, threadId }: TimelineReader, itemId: string): StoredIt
 /** Reads the current revision of an Item that a place names. */
 export function readPlacedItem(reader: TimelineReader, itemId: string): Item {
   return decodeStoredItem(reader, requireBody(reader, itemId));
-}
-
-/** Reads one field that the stored Item carries beside its public content. */
-export function readStoredItemField(
-  reader: TimelineReader,
-  itemId: string,
-  field: 'steerDisposition'
-): unknown {
-  const body = readStoredItemBody(reader, requireBody(reader, itemId));
-  return (JSON.parse(body) as Record<string, unknown>)[field];
 }
 
 /** One stored revision of a plan, at its own position. */

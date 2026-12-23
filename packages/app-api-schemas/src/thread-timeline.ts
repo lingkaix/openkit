@@ -128,6 +128,16 @@ export const TimelineSteerStateSchema = z.object({
   requestId: z.string().min(1).max(128),
   state: z.enum(['sending', 'accepted', 'not-delivered', 'unknown']),
   reason: z.string().max(512).nullable(),
+  /**
+   * What the Worker reported after the person had already been told `unknown`. It does not change that
+   * answer: a repeat of the request still gets it.
+   */
+  lateReport: z
+    .object({
+      state: z.enum(['accepted', 'not-delivered', 'unknown']),
+      reason: z.string().max(512).nullable(),
+    })
+    .optional(),
 });
 
 /** Recorded MCP policy only; absence is not permission and a pending approval is not denial. */
