@@ -20,6 +20,7 @@ import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retr
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { page } from '../test-support/workspace-content.js';
 import { type KnowledgeAsker, retrieveKnowledge } from './knowledge-retrieval.js';
+import { searchedRanges } from './notebook-page-read.js';
 import type { NotebookPage, NotebookPages } from './notebook-pages.js';
 import { parseOkfDocument } from './okf.js';
 
@@ -60,14 +61,18 @@ function notebookOf(
       kind: 'workspace',
       workspaceId,
     });
+    const document = parseOkfDocument({ path: `knowledge/pages/${id}.md`, content }).document;
     pages.set(id, {
       id,
       content,
       contentDigest: `sha256:${sha256Hex(content)}`,
-      document: parseOkfDocument({ path: `knowledge/pages/${id}.md`, content }).document,
+      document,
       sensitivity: 'normal',
       sourceReferences: [],
       isOpen: true,
+      textRanges: document
+        ? searchedRanges(content, document.body)
+        : [{ start: 0, end: Buffer.byteLength(content) }],
     });
   }
   const notebook = {

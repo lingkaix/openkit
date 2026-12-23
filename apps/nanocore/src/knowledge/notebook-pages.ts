@@ -62,6 +62,8 @@ export interface NotebookPage {
   readonly isOpen: boolean;
   /** Whether no model may read it. */
   readonly isSensitive: boolean;
+  /** Byte ranges that the Kernel searches. */
+  readonly textRanges: readonly { readonly start: number; readonly end: number }[];
 }
 
 /** A notebook at the revision that was current when it was read. */

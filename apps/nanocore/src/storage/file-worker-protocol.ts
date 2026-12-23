@@ -742,6 +742,7 @@ export interface FileWorkerStoredNotebookPage {
   readonly sensitivity: string | null;
   readonly isSensitive: boolean;
   readonly sourceReferences: readonly string[];
+  readonly textRanges: readonly { readonly start: number; readonly end: number }[];
 }
 
 /** The pages of one notebook revision, read inside the file worker. */

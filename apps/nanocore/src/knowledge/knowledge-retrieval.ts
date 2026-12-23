@@ -14,7 +14,6 @@ import {
   type RetrieveKnowledgeRequest,
   RetrieveKnowledgeRequestSchema,
 } from '@openkit/protocol/retained';
-import { parseDocument } from 'yaml';
 import { z } from 'zod';
 import {
   type AdmittedOperationContext,
@@ -128,26 +127,6 @@ export function mapRetrievalError(error: unknown): never {
   return mapKnowledgeError(error);
 }
 
-/** Byte ranges that the Kernel searches: the body, the description and the tags. */
-function searchedRanges(content: string, body: string): { start: number; end: number }[] {
-  const bodyStart = content.length - body.length;
-  const range = (start: number, end: number) => ({
-    start: Buffer.byteLength(content.slice(0, start)),
-    end: Buffer.byteLength(content.slice(0, end)),
-  });
-  const ranges = body.length > 0 ? [range(bodyStart, content.length)] : [];
-  const yamlEnd = content.lastIndexOf('\n---\n', bodyStart);
-  if (content.startsWith('---\n') && yamlEnd >= 4) {
-    const yaml = parseDocument(content.slice(4, yamlEnd));
-    for (const key of ['description', 'tags']) {
-      const node = yaml.get(key, true);
-      if (node && typeof node === 'object' && 'range' in node && Array.isArray(node.range))
-        ranges.push(range(4 + node.range[0], 4 + node.range[1]));
-    }
-  }
-  return ranges.sort((left, right) => left.start - right.start);
-}
-
 /** The language that a page names, when the Kernel can analyze it. */
 export function pageLanguage({ document }: NotebookPage): 'zh' | 'ja' | 'unicode' | undefined {
   const language = document && stringFrontmatterField(document, 'language');
@@ -160,7 +139,7 @@ export function pageTitle({ id, document }: NotebookPage): string {
 }
 
 function kernelDocument(page: NotebookPage, revision: string): RetrievalDocument {
-  const { id, content, contentDigest, document } = page;
+  const { id, content, contentDigest, textRanges } = page;
   const size = Buffer.byteLength(content);
   const language = pageLanguage(page);
   return {
@@ -171,7 +150,7 @@ function kernelDocument(page: NotebookPage, revision: string): RetrievalDocument
     name: `${id}.md`,
     title: pageTitle(page),
     media_type: 'text/markdown',
-    text_ranges: document ? searchedRanges(content, document.body) : [{ start: 0, end: size }],
+    text_ranges: [...textRanges],
     ...(language ? { language } : {}),
     locator: `knowledge/pages/${id}.md`,
     content: { kind: 'inline-text', text: content },
