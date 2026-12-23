@@ -5,33 +5,17 @@ import { join } from 'node:path';
 import { allocateEntityId, LifecycleGateError, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { getTurn, listTurnItems, workspaceHistory } from './runtime/work-history.js';
-import { createThread, createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
-import { prepareDatabases } from './storage/boot-preparation.js';
-import { controlStoreFor } from './storage/control-store.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
-import { openCoreDb } from './storage/db.js';
-import {
-  ensureLayout,
-  ensureWorkspaceLayout,
-  serverStoragePath,
-  workspaceGenerationPath,
-} from './storage/fs-layout.js';
-import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
-import { runObjectFactWrite } from './storage/lifecycle-commit-p03.js';
-import { applyScopedMigrations, stageNewWorkspaceGeneration } from './storage/migrate.js';
-import { CORE_CALLER } from './storage/storage-caller.js';
-import { WorkspaceOwnerMembershipRemovedError } from './storage/workspace-owner-records.js';
-import { coreTarget, workspaceTarget } from './storage/workspace-target.js';
+import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
-} from './storage-operations/workspace.js';
+} from '../storage-operations/workspace.js';
 import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
   unarchiveWorkspaceOffMain,
-} from './workspace-lifecycle-service.js';
+} from '../workspace-lifecycle-service.js';
 import {
   createWorkspaceOffMain,
   ensurePersonalWorkspace,
@@ -39,8 +23,24 @@ import {
   recoverRestoringWorkspaces,
   removeWorkspaceMemberOffMain,
   transferWorkspaceOwnershipOffMain,
-} from './workspace-provisioning.js';
-import { captureWorkspaceBackupOffMain } from './workspace-snapshot-service.js';
+} from '../workspace-provisioning.js';
+import { captureWorkspaceBackupOffMain } from '../workspace-snapshot-service.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import {
+  ensureLayout,
+  ensureWorkspaceLayout,
+  serverStoragePath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
+import type { WorkspaceEdgeEvidence } from './lifecycle-bindings-workspace.js';
+import { runObjectFactWrite } from './lifecycle-commit-p03.js';
+import { applyScopedMigrations, stageNewWorkspaceGeneration } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
 
