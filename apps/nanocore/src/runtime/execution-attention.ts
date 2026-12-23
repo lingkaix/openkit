@@ -23,22 +23,16 @@ function schedulerAdmissionSummary(entry: CoreSchedulerQueueEntry): string {
 }
 
 function schedulerAdmissionActions(entry: CoreSchedulerQueueEntry): HumanAttentionAction[] {
-  const actions: HumanAttentionAction[] = [openThreadAction(entry.threadId)];
-  if (entry.status === 'denied') {
-    actions.push({
-      kind: 'retry_work',
-      label: 'Retry',
+  // No Retry for a denied entry: its Turn has ended, and an ended Turn never runs again.
+  return [
+    openThreadAction(entry.threadId),
+    {
+      kind: 'abort',
+      label: 'Cancel',
       method: 'POST',
-      href: operationHttpPath('scheduler.retry'),
-    });
-  }
-  actions.push({
-    kind: 'abort',
-    label: 'Cancel',
-    method: 'POST',
-    href: operationHttpPath('scheduler.cancel'),
-  });
-  return actions;
+      href: operationHttpPath('scheduler.cancel'),
+    },
+  ];
 }
 
 /**
@@ -76,7 +70,7 @@ export function createExecutionAttentionSource(dataRoot: string): AttentionSourc
         createdAt: entry.enqueuedAt,
         recommendedAction:
           status === 'denied'
-            ? 'Open the thread and resolve the scheduler blocker before retrying.'
+            ? 'Open the thread, resolve the cause, and send the work again.'
             : 'Open the thread to review the queued worker turn.',
         source: {
           type: 'scheduler_admission',

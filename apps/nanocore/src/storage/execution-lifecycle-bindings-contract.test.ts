@@ -1768,7 +1768,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
 
       const retried = await admitCoreScheduler(
         { dataRoot: fixture.dataRoot },
-        { mode: 'retry', workspaceId: fixture.workspaceId, queueEntryId }
+        { mode: 'retry', workspaceId: fixture.workspaceId, queueEntryId, othersWaiting: 0 }
       );
       expect(retried.entry.status).toBe('queued');
 

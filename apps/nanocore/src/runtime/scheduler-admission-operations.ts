@@ -1,6 +1,6 @@
 import type { SCHEDULER_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ListSchedulerAdmissionsResponseSchema } from '@openkit/app-api-schemas';
-import type { ActorRef, ReasoningEffort } from '@openkit/protocol';
+import { type ActorRef, isSealedTurnTerminal, type ReasoningEffort } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
@@ -39,7 +39,8 @@ type SchedulerCredentialRef = z.infer<typeof SchedulerCredentialRefSchema>;
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { WorkInputRef } from '../storage/workspace-work-inputs-storage-ops.js';
 import { mayUseThread, requireThreadAccess, type ThreadAccessEntry } from './thread-access.js';
-import { getThreadAudience, workspaceHistory } from './work-history.js';
+import type { TurnExecution } from './turn-execution.js';
+import { getThreadAudience, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn } from './work-history-writes.js';
 
 /** External trigger attribution carried on a scheduled admission. */
@@ -80,6 +81,7 @@ export type CoreSchedulerDraft =
       readonly mode: 'retry';
       readonly queueEntryId: string;
       readonly workspaceId: string;
+      readonly othersWaiting: number;
       readonly actor?: Actor | undefined;
     }
   | {
@@ -132,6 +134,7 @@ export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
       const retried = await retryDeniedSchedulerAdmissionOffMain(db.dataRoot, {
         queueEntryId: prepared.queueEntryId,
         workspaceId: prepared.workspaceId,
+        othersWaiting: prepared.othersWaiting,
       });
       return { kind: 'queue', entry: retried };
     }
@@ -160,6 +163,8 @@ export interface SchedulerAdmissionOperationDependencies {
   readonly dataRoot?: string | undefined;
   readonly coreDb?: Pick<CoreDb, 'dataRoot'> | undefined;
   readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'> | undefined;
+  /** Counts a retried entry among the Turns that wait. */
+  readonly whileAdmitting: TurnExecution['whileAdmitting'];
 }
 
 function asThreadAccessEntry(context: OperationInvocationContext): ThreadAccessEntry {
@@ -298,14 +303,24 @@ export function createSchedulerAdmissionOperationImplementations(
         const actingActor = publicOperationActor(context);
         const auditRequestId =
           context.publicRequestId ?? ('requestId' in context ? context.requestId : null);
-        await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
-        const published = await admitCoreScheduler(
-          { dataRoot },
-          { mode: 'retry', queueEntryId, workspaceId },
-          async (request) => {
-            await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
-            return request;
-          }
+        const { turnId } = await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
+        // A refused start ends its Turn, and an ended Turn never runs again. The entry would wait for good.
+        const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+        if (isSealedTurnTerminal((await getTurnMetadata(history, turnId)).status))
+          throw new OperationError(
+            'scheduler_admission_retry_failed',
+            'The Turn of this entry has ended. Send the work again to start a new one.',
+            409
+          );
+        const published = await dependencies.whileAdmitting((othersWaiting) =>
+          admitCoreScheduler(
+            { dataRoot },
+            { mode: 'retry', queueEntryId, workspaceId, othersWaiting },
+            async (request) => {
+              await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
+              return request;
+            }
+          )
         );
         const retried = published.entry;
         await recordWorkspaceAuditEvent(dataRoot, {

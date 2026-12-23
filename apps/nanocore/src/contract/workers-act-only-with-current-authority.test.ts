@@ -7,6 +7,7 @@ import {
   accepted,
   COMPLETED,
   endOfTask,
+  openBeforeTheHost,
   openWorkers,
   readTask,
   seedWorkers,
@@ -99,6 +100,30 @@ describe('a running Worker of a person who loses access', () => {
     await worker.finish();
     expect((await endOfTask(core, host, task, owner)).completedAt).not.toBeNull();
     expect(await artifacts(core)).toHaveLength(1);
+  });
+});
+
+describe('a waiting Task of a person who loses access', () => {
+  it('ends without a Worker, and a retry of its entry says so and lets nothing wait', async () => {
+    const { workspaceId, owner, member } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    const task = await startTask(core, workspaceId, member);
+    await removeMember(core, workspaceId, owner, member);
+    await host.connect();
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      ...{ status: 'failed', error: { code: 'workspace_access_denied' } },
+    });
+    const entries = async () =>
+      ok(await core.call('scheduler.list', { workspaceId }, owner.session)).items;
+    const refused = await entries();
+    expect(refused).toMatchObject([{ turnId: task.turnId, status: 'denied' }]);
+    const [{ queueEntryId }] = refused;
+    const retry = await core.call('scheduler.retry', { workspaceId, queueEntryId }, owner.session);
+    expect(retry).toMatchObject({
+      ...{ status: 409, body: { code: 'scheduler_admission_retry_failed' } },
+    });
+    expect(await entries()).toEqual(refused);
+    expect(host.turns).toEqual([]);
   });
 });
 

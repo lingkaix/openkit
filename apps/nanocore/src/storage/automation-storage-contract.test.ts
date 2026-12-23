@@ -583,6 +583,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const retried = await retryDeniedSchedulerAdmissionOffMain(dataRoot, {
       queueEntryId: queued.queueEntryId,
       workspaceId,
+      othersWaiting: 0,
     });
     expect(retried.status).toBe('queued');
     expect(retried.denialReason).toBeNull();
@@ -1588,7 +1589,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
     );
 
-    // Composition A2: scheduler.retry and scheduler.cancel Audit records the acting member (NOT null, NOT original requestId)!
+    // Composition A2: the Audit of scheduler.cancel records the acting member (NOT null, NOT original requestId)!
     const userTurnId = allocateEntityId('tu');
     const stagedRef = {
       owner: { kind: 'workspace' as const, workspaceId },
@@ -1619,53 +1620,32 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       denialReason: 'authority-denied',
     });
 
-    const retryReqId = '00000000-0000-7000-8000-000000000101';
     const cancelReqId = '00000000-0000-7000-8000-000000000102';
-    const retryCtxB = {
+    const cancelCtxB = {
       kind: 'public' as const,
       actor: { kind: 'session' as const, userId: userB, sessionId: 'sess_b' },
       actorRef: { kind: 'user' as const, id: userB },
       caller: callerB,
       authentication: { credentialKind: 'session' as const, credentialId: null },
-      publicRequestId: retryReqId,
+      publicRequestId: cancelReqId,
       scope: { kind: 'workspace' as const, workspaceId },
     };
-    const retryRes = await withWorkerWorkspaceMembership(
-      coreDb,
-      { mode: 'workspace', workspaceId, actor: retryCtxB.actor },
-      () =>
-        ops['scheduler.retry']!(
-          { workspaceId, queueEntryId: userEntry.queueEntryId },
-          retryCtxB as never
-        )
-    );
-    expect(retryRes).toEqual({ retried: true });
     const cancelRes = await withWorkerWorkspaceMembership(
       coreDb,
-      { mode: 'workspace', workspaceId, actor: retryCtxB.actor },
+      { mode: 'workspace', workspaceId, actor: cancelCtxB.actor },
       () =>
-        ops['scheduler.cancel']!({ workspaceId, queueEntryId: userEntry.queueEntryId }, {
-          ...retryCtxB,
-          publicRequestId: cancelReqId,
-        } as never)
+        ops['scheduler.cancel']!(
+          { workspaceId, queueEntryId: userEntry.queueEntryId },
+          cancelCtxB as never
+        )
     );
     expect(cancelRes).toEqual({ cancelled: true });
 
     const schedulerAudits = (
       await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)
-    ).filter(
-      (ev) =>
-        ev.action === 'scheduler.admission.retry' || ev.action === 'scheduler.admission.cancel'
-    );
-    expect(schedulerAudits).toHaveLength(2);
+    ).filter((ev) => ev.action === 'scheduler.admission.cancel');
+    expect(schedulerAudits).toHaveLength(1);
     expect(schedulerAudits[0]!).toMatchObject({
-      action: 'scheduler.admission.retry',
-      actor: { kind: 'user', id: userB },
-      authentication: { credentialKind: 'session', credentialId: null },
-      requestId: retryReqId,
-      outcome: 'succeeded',
-    });
-    expect(schedulerAudits[1]!).toMatchObject({
       action: 'scheduler.admission.cancel',
       actor: { kind: 'user', id: userB },
       authentication: { credentialKind: 'session', credentialId: null },

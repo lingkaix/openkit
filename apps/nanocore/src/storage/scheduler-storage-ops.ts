@@ -504,6 +504,7 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
       return {
         queueEntryId: assertNonEmptyString(obj.queueEntryId, 'queueEntryId'),
         workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+        othersWaiting: z.number().int().nonnegative().parse(obj.othersWaiting),
       };
     },
     bindSubject: () => 'core',
@@ -533,7 +534,7 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
           stage: 'execute',
         });
       }
-      if (isWaitingFull(ctx.readTx, 0)) {
+      if (isWaitingFull(ctx.readTx, p.othersWaiting)) {
         throw new StorageOperationRefusalError('scheduler_queue_full', {
           owner: 'Execution',
           check: 'retry-queue-bound',
