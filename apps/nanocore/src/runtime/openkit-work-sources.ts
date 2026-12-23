@@ -383,7 +383,7 @@ export function createWorkSourceTools(services: CoreServices) {
       } catch (cause) {
         throw new OperationError(
           'source_unavailable',
-          'This source cannot be given now (not enough space). Nothing of it was shown.',
+          'This source cannot be given now (temporary storage is unavailable). Nothing of it was shown.',
           409,
           { cause }
         );

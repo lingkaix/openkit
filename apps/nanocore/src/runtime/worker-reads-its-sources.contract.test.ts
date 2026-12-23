@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
@@ -360,6 +360,25 @@ describe('the files that a person sent with the message', () => {
 });
 
 describe('work_source_read', () => {
+  it('does not call a blocked staging directory a space shortage', async () => {
+    const { core, worker, paths } = await workerWith(['report']);
+    const staging = join(core.dataRoot, 'workspaces', '.staging');
+    await rm(staging, { recursive: true, force: true });
+    try {
+      await writeFile(staging, 'not a directory');
+      const result = await use(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        code: 'source_unavailable',
+        message:
+          'This source cannot be given now (temporary storage is unavailable). Nothing of it was shown.',
+      });
+    } finally {
+      await rm(staging, { force: true });
+      await mkdir(staging, { recursive: true });
+    }
+  });
+
   it('reads the text of a PDF, and says that it read all of it', async () => {
     const { worker, paths } = await workerWith(['report']);
     const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
