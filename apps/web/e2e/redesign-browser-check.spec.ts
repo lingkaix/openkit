@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,8 +12,14 @@ import {
   type Response,
   test,
 } from '@playwright/test';
+import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
 import { hitArea } from './_lib/hit-area.js';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  ownerCookie,
+  signInStandInOwner,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 /**
  * Browser check for the Web surfaces landed on 2026-11-06.
@@ -45,10 +52,11 @@ test.afterEach(async () => {
 test('checks the landed surfaces at phone and desktop widths', async ({ page }) => {
   test.setTimeout(360_000);
   await mkdir(EVIDENCE, { recursive: true });
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   const seeded = await seedConversationAndKnowledge(client);
   await installSmallPageLimit(page);
+  await signInStandInOwner(stack, page);
 
   const defects: string[] = [];
   const notes: string[] = [];
@@ -253,6 +261,7 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
         url: `${stack!.webUrl}/knowledge`,
         ready: async () => {
           await expect(page.getByRole('heading', { name: 'Knowledge', exact: true })).toBeVisible();
+          await expect(pages.locator('.knowledge-ui-title').first()).toBeVisible();
         },
         button: () => page.getByRole('button', { name: 'Load earlier', exact: true }),
         names: async () =>
@@ -276,8 +285,8 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
 
     await check(`${viewport.name} gateway family`, async () => {
       const diagnostics = await client.operations['diagnostics.app']({});
-      const model = diagnostics.gateway.models.find((item) => item.displayName === 'Reasoning');
-      if (!model) throw new Error('The fixture has no Reasoning logical model.');
+      const model = diagnostics.gateway.models.find((item) => item.displayName === 'Smart');
+      if (!model) throw new Error('The fixture has no Smart logical model.');
       const published = Object.hasOwn(model.contract ?? {}, 'modelFamilyId')
         ? model.contract?.modelFamilyId
         : Object.hasOwn(model, 'modelFamilyId')
@@ -290,7 +299,7 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
             ? 'mixed'
             : `Family ${published}`;
       await page.goto(`${stack!.webUrl}/settings/gateway`);
-      const card = page.getByRole('region', { name: 'Reasoning' });
+      const card = page.getByRole('region', { name: 'Smart' });
       await expect(card).toBeVisible();
       await card.getByRole('button', { name: 'Contract', exact: true }).click();
       await expect(card.getByText(expected, { exact: true })).toBeVisible();
@@ -676,23 +685,25 @@ async function installSmallPageLimit(page: Page) {
 }
 
 async function seedConversationAndKnowledge(client: CoreClient) {
+  const workspaceId = stack?.demo?.personalWorkspaceId;
+  if (!workspaceId) throw new Error('The server stack created no Personal Workspace.');
   const { items } = await client.operations['workspace.list']({});
-  const workspace =
-    items.find((item) => item.workspace.kind === 'personal')?.workspace ?? items[0]?.workspace;
-  if (!workspace) throw new Error('The fixture has no workspace.');
+  const workspace = items.find((item) => item.workspace.id === workspaceId)?.workspace;
+  if (!workspace) throw new Error('The fixture has no Personal Workspace.');
   const created = await Promise.all(
     ['Paging alpha', 'Paging bravo', 'Paging charlie'].map((name) =>
       client.operations['thread.create']({
         workspaceId: workspace.id,
         name,
         visibility: 'workspace',
+        requestId: randomUUID(),
       })
     )
   );
   for (const [path, title] of [
-    ['notes/aa-page.md', 'Alpha note'],
-    ['notes/bb-page.md', 'Bravo note'],
-    ['notes/cc-page.md', 'Charlie note'],
+    ['aa-page.md', 'Alpha note'],
+    ['bb-page.md', 'Bravo note'],
+    ['cc-page.md', 'Charlie note'],
   ] as const) {
     const listed = await client.operations['knowledge.notebook.list']({
       workspaceId: workspace.id,
@@ -726,9 +737,37 @@ async function seedConversationAndKnowledge(client: CoreClient) {
 }
 
 async function seedNotifications(client: CoreClient, workspaceId: string) {
+  const host = stack?.host;
+  if (!host) throw new Error('The server stack prepared no stand-in Host.');
+  host.worker = async (turn) => {
+    await turn.start();
+    toolResult(
+      await turn.tool('openkit-work', 'work_input_request', {
+        requestId: randomUUID(),
+        prompt: 'Which summary tone should the Worker use?',
+        questions: [
+          {
+            id: 'tone',
+            header: 'Tone',
+            question: 'Which summary tone should the Worker use?',
+            options: null,
+            isOther: false,
+            isSecret: false,
+          },
+        ],
+      })
+    );
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
   const threads = await Promise.all(
     ['Notice one', 'Notice two', 'Notice three'].map((name) =>
-      client.operations['thread.create']({ workspaceId, name, visibility: 'workspace' })
+      client.operations['thread.create']({
+        workspaceId,
+        name,
+        visibility: 'workspace',
+        requestId: randomUUID(),
+      })
     )
   );
   // These Turns share a Workspace submit scope. Join each original Turn and its
@@ -739,8 +778,8 @@ async function seedNotifications(client: CoreClient, workspaceId: string) {
       workspaceId,
       threadId: thread.id,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
-      input: 'Raise the deterministic simulator question for the notification page.',
+      modelId: 'smart',
+      input: 'Raise a Worker question for the notification page.',
     });
     const remaining = deadline - performance.now();
     if (remaining <= 0) throw new Error('Notification fixture exceeded its seed deadline.');

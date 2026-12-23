@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   StartTaskModeResponseSchema,
   SubmitConversationResponseSchema,
@@ -15,9 +15,20 @@ import {
 } from '@openkit/protocol';
 import type { ArtifactReviewView } from '@openkit/protocol/retained';
 import { expect, type Page, type TestInfo, test } from '@playwright/test';
+import {
+  accepted,
+  toolResult,
+  type WorkerScript,
+} from '../../nanocore/src/test-support/outside-host.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
 import { isQuestionAnswerResponse } from './_lib/question-answer-response.js';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  ownerCookie,
+  signInStandInOwner,
+  startIsolatedWebStack,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
 
@@ -115,17 +126,20 @@ test('completes the local Workspace self-check', async ({ page }) => {
     (target) => target.kind === 'new-task-worker' && target.availability === 'available'
   );
   expect(worker, 'The isolated stack must offer an available Worker target.').toBeTruthy();
-  const refused = await client.operations['conversation.submit']({
-    workspaceId: assistantWorkspaceId,
-    threadId: assistant.id,
-    input: 'Story thread',
-    targetRef: worker!.targetRef,
-    requestId: createRequestId(),
+  await expect(
+    client.operations['conversation.submit']({
+      workspaceId: assistantWorkspaceId,
+      threadId: assistant.id,
+      input: 'Story thread',
+      targetRef: worker!.targetRef,
+      requestId: createRequestId(),
+    })
+  ).rejects.toMatchObject({
+    status: 403,
+    code: 'file_handoff_confirmation_required',
+    message:
+      'The whole Workspace can see a Task. Confirm that this message may leave your private conversation.',
   });
-  expect(refused.outcome).toBe('refused');
-  expect(refused.explanation).toBe(
-    'Explicit disclosure admission is required before private Assistant input becomes shared Task work.'
-  );
   await expect(page.getByRole('heading', { name: assistant.name })).toBeVisible();
   expect(
     (await client.operations['thread.list']({ workspaceId: assistantWorkspaceId })).items.map(
@@ -215,6 +229,10 @@ interface ThreadMaterialSummary {
  * @returns Parsed response body.
  * @throws When the stack is absent, the request fails, the status is not 200, or JSON is invalid.
  */
+function sessionHeaders(): Record<string, string> {
+  return stack?.owner ? ownerCookie(stack) : {};
+}
+
 async function getJson<T>(path: string, input?: Record<string, unknown>): Promise<T> {
   if (!stack) throw new Error('The isolated Web stack is not running.');
   const response = await fetch(
@@ -222,10 +240,10 @@ async function getJson<T>(path: string, input?: Record<string, unknown>): Promis
     input
       ? {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', ...sessionHeaders() },
           body: JSON.stringify(input),
         }
-      : undefined
+      : { headers: sessionHeaders() }
   );
   const body = await response.text();
   expect(response.status, `${input ? 'POST' : 'GET'} ${path}: ${body}`).toBe(200);
@@ -240,7 +258,9 @@ async function proposalOriginal(artifact: ProposalArtifactSummary): Promise<stri
     artifactId: artifact.id,
     artifactVersion: String(artifact.version),
   });
-  const response = await fetch(`${stack.coreUrl}/api/app/operations/artifact.download?${query}`);
+  const response = await fetch(`${stack.coreUrl}/api/app/operations/artifact.download?${query}`, {
+    headers: sessionHeaders(),
+  });
   expect(response.status).toBe(200);
   expect(response.headers.get('x-openkit-content-digest')).toBe(artifact.contentDigest);
   const bytes = Buffer.from(await response.arrayBuffer());
@@ -353,7 +373,7 @@ async function startTaskTurn(page: Page, threadId: string, input: string): Promi
     page.request,
     `${stack.coreUrl}/api/app/operations/task.start`,
     {
-      headers: { 'x-openkit-request-id': requestId },
+      headers: { 'x-openkit-request-id': requestId, ...sessionHeaders() },
       data: { workspaceId, threadId, input, requestId },
     }
   );
@@ -516,7 +536,7 @@ async function readPublicOperation(
   try {
     response = await fetch(`${stack.coreUrl}${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...sessionHeaders() },
       body: JSON.stringify(input),
       signal,
     });
@@ -723,8 +743,34 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   test.setTimeout(150_000);
   const browserRuntimeErrors: string[] = [];
   page.on('pageerror', (error) => browserRuntimeErrors.push(error.message));
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const threadId = 'th_00000000-0000-7000-8000-000000000001';
+  stack = await startWorkerWebStack();
+  const threadId = stack.demo?.threadId;
+  if (!threadId) throw new Error('The server stack created no Demo Thread.');
+  const host = stack.host;
+  if (!host) throw new Error('The server stack prepared no stand-in Host.');
+  const askTone: WorkerScript = async (turn) => {
+    await turn.start();
+    toolResult(
+      await turn.tool('openkit-work', 'work_input_request', {
+        requestId: randomUUID(),
+        prompt: 'Which summary tone should the simulator use?',
+        questions: [
+          {
+            id: 'tone',
+            header: 'Tone',
+            question: 'Which summary tone should the simulator use?',
+            options: null,
+            isOther: false,
+            isSecret: false,
+          },
+        ],
+      })
+    );
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
+  host.worker = askTone;
+  await signInStandInOwner(stack, page);
   const revisionOneContent = '# Release note\n\nRevision one.';
   const revisionTwoContent =
     '# Release note\n\nRevision two, saved after revision one was delivered.';
@@ -838,6 +884,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
 
   await waitForAnswerTurn(threadId, beforeAnswer);
   await stack.restartCore();
+  if (stack.host) stack.host.worker = askTone;
   await startTaskTurn(page, threadId, 'Use the exact queued second release revision.');
   await expect(
     page.getByRole('feed').getByText('Which summary tone should the simulator use?')
