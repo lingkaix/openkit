@@ -158,7 +158,8 @@ function foreignFiles(
 
 /**
  * Removes what is left of a deleted Workspace: the states that were kept as they were found, and
- * the files at its place. Core repeats this when it starts, so each step can follow a crash.
+ * the files at its place. Core repeats this when it starts, so each step can follow a crash. After
+ * Core has recorded that nothing is left, whatever stands at the place belongs to somebody else.
  */
 export async function removeDeletedWorkspace(
   victim: FileWorkerDeletedWorkspace
@@ -166,6 +167,13 @@ export async function removeDeletedWorkspace(
   const { dataRoot, workspaceId } = victim;
   const root = workspaceLiveDir(dataRoot, workspaceId);
   const place = lstatSync(root, { throwIfNoEntry: false });
+  if (victim.isGone) {
+    if (!place) return { removed: false };
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Core keeps what stands at the place of the deleted Workspace ${workspaceId}. Somebody put it there after Core had removed that Workspace completely.`
+    );
+  }
   const backups = backupsOf(dataRoot, workspaceId);
   const keptAsFound = bundlesOn(backups).filter((backupId) =>
     lstatSync(join(workspaceBackupDir(dataRoot, workspaceId, backupId), KEPT_AS_FOUND_FILE), {

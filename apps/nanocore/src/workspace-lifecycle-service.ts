@@ -13,7 +13,7 @@ import {
   fileWorkerRemoveUnusedDeletionCopies,
   fileWorkerSealWorkspaceDeletionClosure,
 } from './storage/file-worker-client.js';
-import type { FileWorkerDeletedWorkspace } from './storage/file-worker-protocol.js';
+import type { DeletedWorkspace } from './storage/file-worker-protocol.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
@@ -498,12 +498,14 @@ export async function deleteWorkspaceOffMain(
 
 /**
  * Removes the stored secrets of deleted Workspaces and what is left at their places. One that
- * cannot be removed keeps no other. Core tries again whenever it starts.
+ * cannot be removed keeps no other. Core tries again whenever it starts, until it has recorded that
+ * nothing is left.
  */
 async function cleanUpDeletedWorkspaces(
   dataRoot: string,
-  victims: readonly FileWorkerDeletedWorkspace[]
+  victims: readonly DeletedWorkspace[]
 ): Promise<boolean> {
+  if (victims.length === 0) return true;
   let finished = true;
   const attempt = async (what: string, removal: Promise<unknown>) => {
     try {
@@ -514,10 +516,24 @@ async function cleanUpDeletedWorkspaces(
     }
   };
   const workspaceIds = victims.map(({ workspaceId }) => workspaceId);
-  if (victims.length > 0)
-    await attempt('stored secrets', fileWorkerRemoveSecretsOfWorkspaces(dataRoot, workspaceIds));
-  for (const victim of victims)
-    await attempt(victim.workspaceId, fileWorkerRemoveDeletedWorkspace(victim));
+  await attempt('stored secrets', fileWorkerRemoveSecretsOfWorkspaces(dataRoot, workspaceIds));
+  const client = getCoreStorageClient(dataRoot);
+  const core = coreTarget(dataRoot);
+  const { goneWorkspacesRead, goneWorkspaceRecord } = workspaceStorageOperations.ops;
+  const remove = async (victim: DeletedWorkspace, isGone: boolean) => {
+    await fileWorkerRemoveDeletedWorkspace({ ...victim, isGone });
+    if (isGone) return;
+    const { workspaceId } = victim;
+    await client.write(core, goneWorkspaceRecord, { caller: CORE_CALLER, workspaceId });
+  };
+  const removeAll = async () => {
+    const gone = new Set(
+      await client.read(core, goneWorkspacesRead, { caller: CORE_CALLER, workspaceIds })
+    );
+    for (const victim of victims)
+      await attempt(victim.workspaceId, remove(victim, gone.has(victim.workspaceId)));
+  };
+  await attempt('places', removeAll());
   return finished;
 }
 
@@ -945,7 +961,7 @@ export async function recoverWorkspaceLifecyclesOffMain(
     kind: 'deleted-victims',
   });
   if (deletedVictims.kind === 'deleted-victims') {
-    const deleted: FileWorkerDeletedWorkspace[] = [];
+    const deleted: DeletedWorkspace[] = [];
     for (const victim of deletedVictims.victims) {
       refuseScope(dataRoot, { scope: 'workspace', id: victim.workspaceId, check: 'retired' });
       if (victim.kind === 'hold') {

@@ -624,6 +624,16 @@
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path)."
     },
     {
+      "family": "Deleted Workspaces of which nothing is left",
+      "predecessorLocation": "Core SQLite: `server_settings`, one key for each deleted Workspace",
+      "predecessorOwner": "C/storage-operations/workspace.ts",
+      "class": "canonical proof that Core finished the removal of a Workspace",
+      "versionMarkerOrIdentity": "SQL schema_version 1; the key is `storage.workspace-gone:` and the ID of the Workspace; the value is an empty JSON object",
+      "readerBoundary": "Only the key is read. With it Core removes nothing at the place of that Workspace. Without it Core goes on with the removal and compares each file with the last copy first.",
+      "fixtureSources": "C/storage/workspace-deletion-cleanup.test.ts",
+      "gapOrLimit": "Fresh-install v0.2.0 format; no migration path."
+    },
+    {
       "family": "Sandbox release handoffs",
       "predecessorLocation": "Core SQLite: `server_settings`, one key for each Sandbox, attempt and package",
       "predecessorOwner": "C/storage/execution-turn-storage-ops.ts",

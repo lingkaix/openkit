@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
 import {
@@ -44,6 +45,7 @@ let dataRoot: string;
 let place: string;
 let database: string;
 let victim: Extract<FileWorkerDeletedWorkspace, { edge: 'W8' }>;
+let requestDeletion: () => ReturnType<typeof deleteWorkspaceOffMain>;
 
 /** A Workspace that Core deleted, with everything still at its place. */
 beforeEach(async () => {
@@ -79,14 +81,15 @@ beforeEach(async () => {
   const cleanup = vi
     .mocked(fileWorkerRemoveDeletedWorkspace)
     .mockRejectedValueOnce(new Error('Interrupted.'));
-  const deleted = await deleteWorkspaceOffMain(dataRoot, {
+  const deletion = {
     caller,
     workspaceId,
     expectedRegistryRevision: revision,
     confirmation: `permanently-delete-workspace:${workspaceId}:${revision}`,
     requestId: randomUUID(),
-  });
-  expect(deleted.phase).toBe('deleted');
+  };
+  requestDeletion = () => deleteWorkspaceOffMain(dataRoot, deletion);
+  expect((await requestDeletion()).phase).toBe('deleted');
   victim = cleanup.mock.lastCall![0] as typeof victim;
   expect(existsSync(database)).toBe(true);
 });
@@ -189,4 +192,25 @@ it('finishes a removal that a crash interrupted', async () => {
   expect(await cleanUp()).toEqual({ removed: true });
   expect(existsSync(place)).toBe(false);
   expect(await cleanUp()).toEqual({ removed: false });
+});
+
+it('keeps what somebody puts at the place after the Workspace is gone', async () => {
+  // A-STO-101
+  await cleanUp();
+  expect(existsSync(place)).toBe(false);
+  // Core stopped before it could record that. It does so when it starts again.
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+
+  mkdirSync(join(place, 'db'), { recursive: true });
+  const stranger = new Database(database);
+  stranger.exec(`CREATE TABLE kept (id TEXT); INSERT INTO kept VALUES ('mine')`);
+  stranger.close();
+  const bytes = readFileSync(database);
+  await recoverWorkspaceLifecyclesOffMain(dataRoot);
+  expect(readFileSync(database)).toEqual(bytes);
+  expect((await requestDeletion()).phase).toBe('deleted');
+  expect(readFileSync(database)).toEqual(bytes);
+
+  rmSync(place, { recursive: true });
+  expect((await requestDeletion()).phase).toBe('cleaned');
 });

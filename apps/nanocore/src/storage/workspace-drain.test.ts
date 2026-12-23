@@ -312,6 +312,8 @@ it('neither archives nor deletes a Workspace while the store of the Hosts is mis
     renameSync(from, to);
   };
   const place = join(dataRoot, 'workspaces', workspaceId);
+  const requestId = randomUUID();
+  const archive = () => archiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId });
   await move(store, `${store}-aside`);
   await expect(archive()).rejects.toMatchObject({ code: 'recovery_required' });
   await move(`${store}-aside`, store);

@@ -6788,6 +6788,46 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       return { replayed: false, record: projectRegistryRow(row) };
     },
   },
+  /** Tells of which deleted Workspaces nothing is left at their places. */
+  goneWorkspacesRead: {
+    kind: 'read',
+    op: 'workspace.deletion.gone-read',
+    families: ['core'],
+    validateInput: (payload: unknown) => GoneWorkspacesSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: authorizeCore,
+    validateOutput: (value: unknown) => z.array(WorkspaceIdSchema).parse(value),
+    handler: (ctx, { workspaceIds }: z.output<typeof GoneWorkspacesSchema>) =>
+      workspaceIds.filter((workspaceId) =>
+        ctx.tx.get('SELECT 1 FROM server_settings WHERE key = ?', goneWorkspaceKey(workspaceId))
+      ),
+  },
+  /**
+   * Records that nothing of a deleted Workspace is left at its place. From then on Core removes
+   * nothing there.
+   */
+  goneWorkspaceRecord: {
+    kind: 'write',
+    op: 'workspace.deletion.gone-record',
+    families: ['core'],
+    validateInput: (payload: unknown) => GoneWorkspaceSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: authorizeCore,
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, { workspaceId }: z.output<typeof GoneWorkspaceSchema>) => {
+      if (readRegistryRow(ctx.tx, workspaceId)?.lifecycle_state !== 'deleted')
+        throw refusal('workspace_lifecycle_conflict', 'workspace-gone-not-deleted', 'execute');
+      ctx.tx.run(
+        `INSERT INTO server_settings (key, value, updated_at, schema_version) VALUES (?, '{}', ?, 1)
+         ON CONFLICT (key) DO NOTHING`,
+        goneWorkspaceKey(workspaceId),
+        new Date().toISOString()
+      );
+      return null;
+    },
+  },
   deleteOriginRead: {
     kind: 'read',
     op: 'workspace.lifecycle.delete-origin',
@@ -7910,10 +7950,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     families: ['core'],
     validateInput: (payload: unknown) => DailyWorkspaceBackupSchema.parse(payload),
     bindSubject: () => 'core',
-    authorize: (_ctx, { caller }: { readonly caller: StorageCaller }) =>
-      caller.kind === 'core'
-        ? { allowed: true as const, grant: null }
-        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    authorize: authorizeCore,
     validateOutput: (value: unknown) => value as null,
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
@@ -8126,6 +8163,22 @@ const WorkspaceBackupCaptureLookupSchema = z.strictObject({
   purpose: z.enum(['backup', 'move']),
   requestId: RequestIdSchema,
 });
+
+const GoneWorkspaceSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  workspaceId: WorkspaceIdSchema,
+});
+const GoneWorkspacesSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  workspaceIds: z.array(WorkspaceIdSchema),
+});
+const goneWorkspaceKey = (workspaceId: string) => `storage.workspace-gone:${workspaceId}`;
+
+function authorizeCore(_ctx: unknown, { caller }: { readonly caller: StorageCaller }) {
+  return caller.kind === 'core'
+    ? { allowed: true as const, grant: null }
+    : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+}
 
 const DailyWorkspaceBackupSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),

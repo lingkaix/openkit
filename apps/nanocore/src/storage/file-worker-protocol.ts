@@ -699,7 +699,7 @@ export interface FileWorkerSealClosureInput {
 }
 
 /** A Workspace that Core deleted, and what has to be whole before Core removes the rest of it. */
-export type FileWorkerDeletedWorkspace =
+export type DeletedWorkspace =
   | {
       readonly edge: 'W8';
       readonly dataRoot: string;
@@ -712,6 +712,9 @@ export type FileWorkerDeletedWorkspace =
     }
   /** Its creation failed, so it never had content or a copy. */
   | { readonly edge: 'W3'; readonly dataRoot: string; readonly workspaceId: string };
+
+/** It is gone when Core has recorded that nothing of it is left at its place. */
+export type FileWorkerDeletedWorkspace = DeletedWorkspace & { readonly isGone: boolean };
 
 export type {
   FileWorkerGatewaySupplyObservation,
