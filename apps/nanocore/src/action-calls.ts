@@ -2,9 +2,9 @@ import { isDeepStrictEqual } from 'node:util';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { ActorRefSchema, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { type ActionDescription, describeAction } from './action-descriptions.js';
-import type { Actor } from './auth/identity.js';
 import type { ActionCall } from './generative-kernel/app-operations.js';
 import {
   callLightAppAction,
@@ -34,19 +34,29 @@ type CallOutput = OperationOutput<'action.call'>;
 /** The server that an approval names for an Action. The Actions of Core are no outside server. */
 const ACTION_SERVER = 'openkit-actions';
 
+/** What the one who asked was signed in with. It names a Token and never holds its value. */
+const CredentialSchema = z.strictObject({
+  userId: z.string(),
+  kind: z.enum(['local', 'session', 'token']),
+  tokenId: z.string().exactOptional(),
+  tokenScope: OpenKitAccessTokenScopeSchema.exactOptional(),
+  tokenWorkspaceIds: z.array(z.string()).exactOptional(),
+  adminTokenId: z.string().exactOptional(),
+});
+
 /** Who asked, and under which conditions. The approved call runs only while both still hold. */
 const IntentSchema = z.strictObject({
   operation: z.literal('action.call'),
   requester: z.strictObject({
     actorRef: ActorRefSchema,
-    credential: z.custom<Actor>((value) => typeof value === 'object' && value !== null),
+    credential: CredentialSchema,
   }),
   requirement: z.array(z.strictObject({ id: z.string(), digest: z.string() })).min(1),
 });
 
-/** Tells whether an approval is about an Action that this owner runs. */
-export const isActionApproval = ({ serverId }: Pick<GateRecord, 'serverId'>): boolean =>
-  serverId === ACTION_SERVER;
+/** Tells whether an approval is about an Action that this owner runs, and not a call of a Worker. */
+export const isActionApproval = ({ serverId, governedIntent }: GateRecord): boolean =>
+  serverId === ACTION_SERVER && governedIntent?.operation === 'action.call';
 
 export const actionNotFound = () =>
   new OperationError(

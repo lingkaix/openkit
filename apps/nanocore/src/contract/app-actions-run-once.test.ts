@@ -260,6 +260,9 @@ describe('an Action that a person has to approve', () => {
       'idempotency_key_conflict'
     );
     await ask(agent, heron);
+    // Another person learns nothing about it, also when the same request id is sent.
+    const free = await agentOf(core, team.owner);
+    await expectRefused(free.call('action.call', heron), 'idempotency_key_conflict');
     expect(await birds.records()).toEqual([]);
 
     // Two answers at the same time still give one record.
@@ -270,10 +273,10 @@ describe('an Action that a person has to approve', () => {
     const result = await agent.call('action.call', heron);
     expect(result.refused, result.texts[0]).toBe(false);
     expect(result.answer.result.id).toBe((await birds.records())[0]!.id);
+    await expectRefused(free.call('action.call', heron), 'idempotency_key_conflict');
     expect(await birds.values()).toEqual(['heron 2']);
 
     // Another person, for whom there is no rule, still calls without an approval.
-    const free = await agentOf(core, team.owner);
     const curlew = (await birds.find(free))({ kind: 'curlew', seen: 1 });
     expect((await free.call('action.call', curlew)).refused).toBe(false);
     expect(await birds.values()).toEqual(['curlew 1', 'heron 2']);

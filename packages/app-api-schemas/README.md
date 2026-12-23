@@ -391,9 +391,11 @@ The `connector-operations.ts` family takes an explicit catalog scope for adminis
 
 `action.search` and `action.describe` use `action.discover`. A Light App key identifies the live instance and its export. Its version is the admitted definition digest and its binding revision is the schema revision. Use the complete result key and both versions when describing an Action. For Light App strings, `maxLength` counts UTF-8 bytes, including for select options. For example, `été` requires five bytes.
 
-The four Action operations accept the Worker package credential. The Worker Tool projection omits the bound Workspace and request IDs. The Agent Environment Package supplies connector selections separately from operation input.
+The four Action operations accept the Worker package credential. A call that a person has to approve answers 409 `approval_required` to that person's own caller, and a Worker does not find such an Action. The Worker Tool projection omits the bound Workspace and request IDs. The Agent Environment Package supplies connector selections separately from operation input.
 
 `action.read` requires Action read and Workspace read access. `action.call` requires Action execution and Workspace write access. Both require admission for the pinned target before dispatch.
+
+`thread.message-append` takes 1 to 65,536 UTF-8 bytes of text for one Thread. `artifact.import-inline` takes canonical base64 of at most 1,048,576 bytes with the byte length and the SHA-256 digest of the file, and `artifact.file-read` answers with the same form for one exact version. All three have a `requestId` or an exact version as their identity, and none starts an Agent.
 
 ## Server connector grants
 
