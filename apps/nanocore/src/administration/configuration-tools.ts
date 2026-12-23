@@ -38,6 +38,19 @@ export interface AdministrationConfigurationOwner extends ConfigurationCandidate
   readonly publish: (text: string) => Promise<PublishedCandidate>;
 }
 
+// These JSON Schemas are the published Tool contract. They do not read the Turn snapshot.
+const GIT_READ_CORRECTION_SCHEMA = z.toJSONSchema(WorkerGitReadConfigurationProposalSchema);
+const PROPOSE_INPUT_SCHEMA = z.toJSONSchema(ProposeAdministrationConfigurationRequestSchema, {
+  override: ({ jsonSchema }) => {
+    // A string constant already constrains the type. Omit the redundant assertion in the model Tool.
+    if (jsonSchema.type === 'string' && typeof jsonSchema.const === 'string')
+      delete jsonSchema.type;
+  },
+});
+const DISPATCH_INPUT_SCHEMA = z.toJSONSchema(
+  ApplyDelegatedAdministrationConfigurationRequestSchema
+);
+
 /** Creates the read, schema, proposal and delegated apply Tools of one Turn, in a fixed order. */
 export function createAdministrationConfigurationTools(
   owner: AdministrationConfigurationOwner
@@ -94,7 +107,7 @@ export function createAdministrationConfigurationTools(
           targetFamily: 'agent',
           title: entry.title,
           schema: entry.schema,
-          gitReadCorrection: z.toJSONSchema(WorkerGitReadConfigurationProposalSchema),
+          gitReadCorrection: GIT_READ_CORRECTION_SCHEMA,
         });
       },
     },
@@ -102,13 +115,7 @@ export function createAdministrationConfigurationTools(
       name: 'administration.configuration.propose',
       description:
         'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. Include the exact failed Turn for a Worker correction. This Tool never writes configuration.',
-      inputSchema: z.toJSONSchema(ProposeAdministrationConfigurationRequestSchema, {
-        override: ({ jsonSchema }) => {
-          // A string constant already constrains the type. Omit the redundant assertion in the model Tool.
-          if (jsonSchema.type === 'string' && typeof jsonSchema.const === 'string')
-            delete jsonSchema.type;
-        },
-      }),
+      inputSchema: PROPOSE_INPUT_SCHEMA,
       execute: async (value) =>
         catalogResult(() => proposeConfiguration(owner, value, owner.publish)),
     },
@@ -116,7 +123,7 @@ export function createAdministrationConfigurationTools(
       name: 'administration.configuration.dispatch',
       description:
         'Apply an exact Worker Git-read candidate only under the current finite Server Policy assignment. Provider, Gateway and Policy candidates require human confirmation through their public command. Inspect the receipt and source after an unknown outcome; do not regenerate a request to retry.',
-      inputSchema: z.toJSONSchema(ApplyDelegatedAdministrationConfigurationRequestSchema),
+      inputSchema: DISPATCH_INPUT_SCHEMA,
       // The delegated apply is not offered yet, so nothing changes and the model is told that.
       execute: async () => configurationFailure('configuration_apply_unavailable'),
     },

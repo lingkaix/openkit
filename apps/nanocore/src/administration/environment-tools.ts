@@ -95,6 +95,18 @@ export function createAdministrationEnvironmentTools(
   ];
 }
 
+// The model input of prepare and recover is the published operation minus the bound Turn fields.
+const PREPARE_MODEL_SCHEMA = operationModelInput(
+  WORKER_ENVIRONMENT_OPERATION_DEFINITIONS['worker-environment.prepare'].inputSchema,
+  ['administrationThreadId', 'requestId']
+);
+const RECOVER_MODEL_SCHEMA = operationModelInput(
+  WORKER_ENVIRONMENT_OPERATION_DEFINITIONS['worker-environment.recover'].inputSchema,
+  ['administrationThreadId', 'requestId']
+);
+const PREPARE_INPUT_SCHEMA = z.toJSONSchema(PREPARE_MODEL_SCHEMA);
+const RECOVER_INPUT_SCHEMA = z.toJSONSchema(RECOVER_MODEL_SCHEMA);
+
 /** Creates preparation and recovery Tools bound to its actual private Turn, with no model-selected authority. */
 export function createAdministrationEnvironmentCandidateTools(input: {
   readonly actor: Actor;
@@ -107,14 +119,11 @@ export function createAdministrationEnvironmentCandidateTools(input: {
 }): readonly [AgentTool, AgentTool] {
   function candidateTool(mode: 'prepare' | 'recover'): AgentTool {
     const definition = WORKER_ENVIRONMENT_OPERATION_DEFINITIONS[`worker-environment.${mode}`];
-    const schema = operationModelInput(definition.inputSchema, [
-      'administrationThreadId',
-      'requestId',
-    ]);
+    const schema = mode === 'prepare' ? PREPARE_MODEL_SCHEMA : RECOVER_MODEL_SCHEMA;
     return {
       name: `worker-environment.${mode}`,
       description: definition.description,
-      inputSchema: z.toJSONSchema(schema),
+      inputSchema: mode === 'prepare' ? PREPARE_INPUT_SCHEMA : RECOVER_INPUT_SCHEMA,
       execute: async (value, context) =>
         operationResult(async () => {
           const parsed = schema.safeParse(value);

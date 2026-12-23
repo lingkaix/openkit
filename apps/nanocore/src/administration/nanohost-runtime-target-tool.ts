@@ -18,6 +18,11 @@ export interface CreateAdministrationNanoHostRuntimeTargetToolInput {
   };
 }
 
+// The RuntimeTarget read Tool keeps the published operation input. It does not change with the Turn.
+const RUNTIME_TARGET_INPUT_SCHEMA = z.toJSONSchema(
+  ADMINISTRATION_OPERATION_DEFINITIONS['nanohost.runtime-target'].inputSchema
+);
+
 /** Derives the fixed administration read Tool and routes each call through native invocation. */
 export function createAdministrationNanoHostRuntimeTargetTool(
   input: CreateAdministrationNanoHostRuntimeTargetToolInput
@@ -27,7 +32,7 @@ export function createAdministrationNanoHostRuntimeTargetTool(
   return {
     name: id,
     description: definition.description,
-    inputSchema: z.toJSONSchema(definition.inputSchema),
+    inputSchema: RUNTIME_TARGET_INPUT_SCHEMA,
     execute: async (value): Promise<AgentToolResult> => {
       try {
         const output = await input.invoke(id, value as never, {
