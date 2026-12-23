@@ -3968,15 +3968,18 @@ export async function createVaultInjectionPlanOffMain(
   return value;
 }
 
+/** One plan with the version of the material that it was made for. */
+export async function getVaultPlanSupplyOffMain(dataRoot: string, planId: string) {
+  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.planSupplyRead, {
+    planId,
+  });
+}
+
 async function resolvePlanOriginOffMain(
   dataRoot: string,
   planId: string
 ): Promise<VaultSupplyOrigin | undefined> {
-  const planSupply = await getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    vaultOps.planSupplyRead,
-    { planId }
-  );
+  const planSupply = await getVaultPlanSupplyOffMain(dataRoot, planId);
   if (!planSupply || planSupply.grantScope === 'server') return undefined;
   return {
     scope: planSupply.grantScope,

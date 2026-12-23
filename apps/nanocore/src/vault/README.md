@@ -105,7 +105,7 @@ The existing `vault.bootstrap-codex-auth` operation acquires a Codex harness Log
 
 Prerelease upgrade: The existing vault.bootstrap-codex-auth operation now acquires a human-owned User Login. Rerun acquisition as the actual human using authJsonBase64 through existing secret stdin. The obsolete optional expiresAt is removed: requests containing it fail existing strict validation. No field is silently ignored, no replacement grant or lifetime field is added, and historical Server material is not promoted or migrated.
 
-Worker Codex Login delivery, refresh, replacement and automatic quarantine remain unavailable without a current native Policy check. Manual quarantine still requires the actual User owner or an eligible administrator and records its own Audit.
+A running Worker gets its Codex login through `../runtime/worker-login.ts`. Renewal and replacement for a Worker, and automatic quarantine, remain unavailable. Manual quarantine still requires the actual User owner or an eligible administrator and records its own Audit.
 
 The human bootstrap stock refresh stays in the Main-only `codex-login-refresh.ts` owner. The provider SDK is excluded from the native worker bundle.
 

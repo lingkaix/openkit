@@ -116,6 +116,7 @@ import {
   HarnessCommandUnsentError,
   type WorkerHarnessBroker,
 } from './worker-harness-broker.js';
+import { planWorkerLogin, type WorkerLoginPorts } from './worker-login.js';
 import {
   type WorkerStorageBinding,
   type WorkerStorageLayout,
@@ -283,7 +284,7 @@ interface ActiveWorkerRun {
   readonly turnSequence: number;
   readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
   /** The credentials that this process gave to the Worker. */
-  readonly secrets: readonly string[];
+  readonly secrets: string[];
   /** What the Turn may use of its tool servers, from the write that started it. */
   toolGrants?: ToolGrants | undefined;
   turnStartSubmitted: boolean;
@@ -314,6 +315,7 @@ export interface WorkerTurnRunner {
   readonly captureFile: WorkerToolPorts['captureFile'];
   readonly secretsOf: WorkerToolPorts['secretsOf'];
   readonly toolGrantOf: ReadToolGrant;
+  readonly loginRunOf: WorkerLoginPorts['runOf'];
   /** Recovers outstanding Workspace collection from a held Sandbox and releases it only after durable commit. */
   collectAndReleaseHeldSandbox(
     sandboxRuntimeId: string,
@@ -2678,7 +2680,7 @@ export function createWorkerTurnRunner(deps: {
         placementController.abort();
       }, startupBudgetMs);
 
-      let runSecrets: readonly string[];
+      let runSecrets: string[];
       let executionDeadlineAt: number;
       let executionDeadline: ReturnType<typeof deadlineFromTimeoutMs>;
       try {
@@ -2905,6 +2907,7 @@ export function createWorkerTurnRunner(deps: {
         }
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
+        await planWorkerLogin(dataRoot, environmentPackage);
         const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef, {
           leaseId: attemptId,
         });
@@ -4112,6 +4115,11 @@ export function createWorkerTurnRunner(deps: {
     beginAutomationTurn,
 
     secretsOf: (turnId) => activeRuns.get(turnId)?.secrets ?? [],
+
+    loginRunOf(turnId) {
+      const run = activeRuns.get(turnId);
+      return run ? { ...run, keepSecret: (secret) => void run.secrets.push(secret) } : null;
+    },
 
     toolGrantOf({ scope: { turnId, launchId }, snapshotId }, serverId) {
       const run = activeRuns.get(turnId);

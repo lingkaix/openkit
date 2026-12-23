@@ -259,6 +259,8 @@ export interface WorkerHarnessBroker {
   waitForFinalStatus(snapshotId: string, signal?: AbortSignal): Promise<BrokerWorkerFinalStatus>;
   readFinalStatus(snapshotId: string): BrokerWorkerFinalStatus | null;
   readLiveEventFingerprints(snapshotId: string): ReadonlyMap<number, string>;
+  /** Whether the Host sent a request for the Sandbox in which this package runs now. */
+  isFromSandboxOf(snapshotId: string, integrationBinding: string | undefined): boolean;
   mountRoutes(app: CoreApp): void;
 }
 
@@ -826,6 +828,12 @@ export function createWorkerHarnessBroker(deps: {
     readLiveEventFingerprints(snapshotId) {
       return new Map(controlBySnapshotId.get(snapshotId)?.liveEventSequences ?? []);
     },
+
+    isFromSandboxOf: (snapshotId, integrationBinding) =>
+      findHarnessFromHeaders(
+        integrationBinding,
+        controlBySnapshotId.get(snapshotId)?.sandboxBindingRef
+      ) !== null,
 
     mountRoutes(app) {
       app.post('/worker-control/harness/poll', async (c) => {

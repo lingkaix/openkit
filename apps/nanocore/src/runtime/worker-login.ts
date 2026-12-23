@@ -1,0 +1,439 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import type { Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { z } from 'zod';
+import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import type { CoreApp, CoreServices } from '../composition/core-module.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  selectorForSchedulerAdmission,
+} from '../policy/worker-lineage-authorizer.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { HarnessLoginObservationsSchema } from '../storage/vault-native-codecs.js';
+import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
+import {
+  createVaultInjectionPlanOffMain,
+  createVaultInjectionReceiptOffMain,
+  findVaultReferenceOffMain,
+  getVaultGrantOffMain,
+  getVaultInjectionReceiptOffMain,
+  getVaultPlanSupplyOffMain,
+  listVaultUseRecordsOffMain,
+  observeVaultLoginOffMain,
+} from '../vault/vault-storage.js';
+import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
+import type { WorkerControlGateway } from './worker-control-gateway.js';
+import type { WorkerToolPorts } from './worker-tools.js';
+
+const REQUEST_BYTES = 16 * 1024;
+const ACCESS_TOKEN_BYTES = 64 * 1024;
+const REFUSED = {
+  code: 'worker_login_unavailable',
+  message: 'This Worker cannot use a login now.',
+} as const;
+const UNKNOWN = {
+  code: 'worker_login_outcome_unknown',
+  message: 'It is not known whether this was recorded. Send the same request again.',
+} as const;
+
+const runFields = {
+  workspaceId: z.string(),
+  threadId: z.string(),
+  turnId: z.string(),
+  launchId: z.string(),
+  packageSnapshotId: z.string(),
+  harnessHandleId: z.string(),
+  leaseId: z.string(),
+  turnSequence: z.number(),
+};
+const deliveryFields = { receiptId: z.string(), materialGeneration: z.number() };
+const RequestSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('acquire'),
+    reason: z.enum(['activate', 'refresh']),
+    ...runFields,
+  }),
+  z.strictObject({ kind: z.literal('complete'), ...deliveryFields, ...runFields }),
+  z.strictObject({
+    kind: z.literal('observe'),
+    ...deliveryFields,
+    observation: HarnessLoginObservationsSchema.pick({ state: true, windows: true, source: true }),
+    ...runFields,
+  }),
+]);
+type LoginRequest = z.output<typeof RequestSchema>;
+
+/** The part of a stored Codex login that a Worker can get. Its refresh token never leaves Core. */
+const MaterialSchema = z.object({
+  tokens: z.object({
+    access_token: z
+      .string()
+      .min(1)
+      .refine((value) => Buffer.byteLength(value) <= ACCESS_TOKEN_BYTES && !value.includes('\0')),
+    account_id: z.string().min(1).max(256),
+  }),
+});
+
+/** The run that this process works on for one Turn. */
+export interface WorkerLoginRun {
+  readonly attemptId: string;
+  readonly snapshotId: string;
+  readonly launchId: string;
+  readonly harnessHandleId: string;
+  readonly turnSequence: number;
+  /** Adds a credential to those that may not appear in anything that the run leaves behind. */
+  readonly keepSecret: (secret: string) => void;
+}
+
+export interface WorkerLoginPorts {
+  readonly gateway: Pick<WorkerControlGateway, 'authenticatePackageToken'>;
+  readonly readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'];
+  /** Whether the Host sent this request for the Sandbox in which this package runs. */
+  readonly isFromSandboxOf: (snapshotId: string, integrationBinding: string | undefined) => boolean;
+  readonly runOf: (turnId: string) => WorkerLoginRun | null;
+}
+
+/** The one login that a package declares, or null when its Worker uses the gateway of Core. */
+function loginOf(environment: AgentEnvironmentPackage) {
+  if (environment.llm.mode !== 'harness') return null;
+  const declared = environment.credentials.declarations.filter(
+    (entry) => entry.visibility === 'runtime-token' && entry.consumer === 'codex-login'
+  );
+  const [declaration] = declared;
+  const grant = environment.vault.grants.find(({ id }) => id === declaration?.vaultGrantId);
+  if (!declaration || declared.length !== 1 || !grant)
+    throw new Error('A package with a harness login needs exactly one login and its grant.');
+  return {
+    grantId: grant.id,
+    referenceId: grant.vaultRefId,
+    planId: `plan_${environment.snapshotId}_${declaration.id}`,
+    receiptId: `receipt_${environment.snapshotId}_${declaration.id}`,
+  };
+}
+type DeclaredLogin = NonNullable<ReturnType<typeof loginOf>>;
+
+/** The grant of the Workspace and the login of its owner, when this Worker may have them now. */
+async function requireCurrent(
+  dataRoot: string,
+  { agent, scope: { workspaceId, launchId } }: AgentEnvironmentPackage,
+  { grantId, referenceId }: DeclaredLogin
+) {
+  const grant = await getVaultGrantOffMain(
+    dataRoot,
+    { ownerScope: 'workspace', workspaceId },
+    grantId
+  );
+  const reference = grant && (await findVaultReferenceOffMain(dataRoot, referenceId));
+  const isNamedOr = (target: string | null, value: string) => target === null || target === value;
+  if (
+    !grant ||
+    !reference?.userId ||
+    !reference.login ||
+    grant.vaultReferenceId !== referenceId ||
+    grant.workspaceId !== workspaceId ||
+    grant.issuance !== 'target' ||
+    !isTargetIssuedEffectAuthority(grant.grantId) ||
+    (grant.approvalId !== null &&
+      (!isTargetIssuedEffectAuthority(grant.approvalId) || grant.policyDecisionId === null)) ||
+    grant.status !== 'active' ||
+    (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now())) ||
+    !grant.allowedInjectionPaths.includes('runtime-token') ||
+    !isNamedOr(grant.targetAgentId, agent.agentId) ||
+    !isNamedOr(grant.targetLaunchId, launchId) ||
+    grant.targetCapabilityId !== null ||
+    reference.ownerScope !== 'user' ||
+    reference.status !== 'active' ||
+    reference.secretKind !== 'codex-auth-json' ||
+    reference.login.provider !== 'codex' ||
+    reference.login.quarantined ||
+    !(await isCanonicalUserActiveOffMain(dataRoot, reference.userId))
+  )
+    throw new Error('The login of a Worker or its grant is not current.');
+  return {
+    grant,
+    login: reference.login,
+    ownerId: reference.userId,
+    version: reference.currentVersion,
+  };
+}
+
+/**
+ * Fixes the version of the login that a Worker gets when it starts. A package without a login of its
+ * own needs nothing.
+ */
+export async function planWorkerLogin(
+  dataRoot: string,
+  environment: AgentEnvironmentPackage
+): Promise<void> {
+  const declared = loginOf(environment);
+  if (!declared) return;
+  const { grant } = await requireCurrent(dataRoot, environment, declared);
+  await createVaultInjectionPlanOffMain(dataRoot, {
+    planId: declared.planId,
+    grantId: grant.grantId,
+    grantOwner: { ownerScope: 'workspace', workspaceId: environment.scope.workspaceId },
+    packageSnapshotId: environment.snapshotId,
+    injectionVisibility: 'runtime-token',
+    expirationBehavior: grant.expiresAt ? `expires-at:${grant.expiresAt}` : 'grant-lifetime',
+    revocationBehavior: 'fence-native-login',
+    redactionRule: 'exact-resolved-material',
+    backendCapabilityRequirement: 'runtime-token:codex-login',
+  });
+}
+
+/**
+ * Gives a running Worker the login that its package declares, and records that it arrived.
+ *
+ * A request counts only when its token, its package, the current run and the Sandbox agree. The
+ * Worker learns nothing from a refusal: it is the same answer for every reason.
+ */
+export function createWorkerLogin(
+  { dataRoot, vault, admission }: Pick<CoreServices, 'dataRoot' | 'vault' | 'admission'>,
+  ports: WorkerLoginPorts
+): { readonly mountRoutes: (app: CoreApp) => void } {
+  /** Proves that the current run of this package sent the request from its own Sandbox. */
+  async function callerOf(c: Context, request: LoginRequest) {
+    const environment = await ports.gateway.authenticatePackageToken(
+      c.req.header('authorization') ?? null
+    );
+    const { workspaceId, threadId, turnId, launchId } = environment.scope;
+    const run = ports.runOf(turnId);
+    const declared = loginOf(environment);
+    if (
+      !run ||
+      !declared ||
+      run.snapshotId !== environment.snapshotId ||
+      !ports.isFromSandboxOf(
+        environment.snapshotId,
+        c.req.header('x-openkit-integration-binding')
+      ) ||
+      !isDeepStrictEqual(
+        {
+          workspaceId,
+          threadId,
+          turnId,
+          launchId,
+          packageSnapshotId: environment.snapshotId,
+          harnessHandleId: run.harnessHandleId,
+          leaseId: run.attemptId,
+          turnSequence: run.turnSequence,
+        },
+        {
+          workspaceId: request.workspaceId,
+          threadId: request.threadId,
+          turnId: request.turnId,
+          launchId: request.launchId,
+          packageSnapshotId: request.packageSnapshotId,
+          harnessHandleId: request.harnessHandleId,
+          leaseId: request.leaseId,
+          turnSequence: request.turnSequence,
+        }
+      )
+    )
+      throw new Error('A login was asked for outside its run.');
+    const supply = await getVaultPlanSupplyOffMain(dataRoot, declared.planId);
+    if (supply?.plan.status !== 'active' || supply.plan.grantId !== declared.grantId)
+      throw new Error('A login was asked for that the start of the Worker did not plan.');
+    return { environment, run, declared, version: supply.materialVersion };
+  }
+  type Caller = Awaited<ReturnType<typeof callerOf>>;
+
+  /** Runs `work` while the person of this Worker may still use credentials here. */
+  async function whileAuthorized<T>({ environment }: Caller, work: () => Promise<T>): Promise<T> {
+    const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
+    const record = await ports.readWorkerAdmission({
+      workspaceId,
+      threadId,
+      turnId,
+      launchId,
+      packageSnapshotId: environment.snapshotId,
+    });
+    if (!record) throw new Error('The Turn of a login is over.');
+    return withWorkerWorkspaceMembership(
+      admission,
+      selectorForSchedulerAdmission(record),
+      async () => {
+        if (
+          !currentWorkerLineageWorkspaceAuthority(
+            admission,
+            record,
+            triggerActor,
+            'vault.use',
+            true
+          )
+        )
+          throw new Error('The person of a Worker may not use credentials now.');
+        return work();
+      }
+    );
+  }
+
+  /** The login, when it is still the version that the start of the Worker planned. */
+  async function plannedLogin({ environment, declared, version }: Caller) {
+    const current = await requireCurrent(dataRoot, environment, declared);
+    if (current.version !== version) throw new Error('A login changed after the Worker started.');
+    return current;
+  }
+
+  async function acquire(c: Context, request: LoginRequest) {
+    const caller = await callerOf(c, request);
+    const { environment, run, declared, version } = caller;
+    const { workspaceId, triggerActor, launchId } = environment.scope;
+    const { login, material } = await whileAuthorized(caller, async () => ({
+      ...(await plannedLogin(caller)),
+      material: readMaterial(
+        vaultSecretMaterialToString(
+          await createVaultUseAuditedBackend({
+            backend: vault.backend(),
+            db: { dataRoot, scope: 'workspace', workspaceId },
+            ownerScope: 'workspace',
+            workspaceId,
+            actor: triggerActor,
+            resolvingPath: 'grant',
+            grantId: declared.grantId,
+            planId: declared.planId,
+            launchId,
+          }).resolve({ referenceId: declared.referenceId, version })
+        )
+      ),
+    }));
+    if (material.account_id !== login.accountId)
+      throw new Error('A stored login belongs to another account.');
+    run.keepSecret(material.access_token);
+    // The run, the person, the grant or the login can have ended while the material was opened.
+    const later = await callerOf(c, request);
+    await whileAuthorized(later, () => plannedLogin(later));
+    return {
+      accessToken: material.access_token,
+      accountId: login.accountId,
+      planType: null,
+      receiptId: declared.receiptId,
+      materialGeneration: version,
+    };
+  }
+
+  /** Records that the login arrived. A repeated report changes nothing. */
+  async function complete({ environment, run, declared, version }: Caller): Promise<void> {
+    if (await getVaultInjectionReceiptOffMain(dataRoot, declared.receiptId)) return;
+    const { workspaceId, launchId } = environment.scope;
+    const owner = { ownerScope: 'workspace', workspaceId } as const;
+    const [opened, grant] = await Promise.all([
+      listVaultUseRecordsOffMain(dataRoot, owner, {
+        planId: declared.planId,
+        outcome: 'succeeded',
+      }),
+      getVaultGrantOffMain(dataRoot, owner, declared.grantId),
+    ]);
+    if (opened.length === 0 || !grant)
+      throw new Error('A Worker reports a login that Core did not open for it.');
+    await createVaultInjectionReceiptOffMain(dataRoot, {
+      receiptId: declared.receiptId,
+      planId: declared.planId,
+      grantId: declared.grantId,
+      launchId,
+      attemptId: run.attemptId,
+      exposureClass: 'guest-direct-bytes',
+      backendSummary: 'runtime-token:codex-login',
+      injectedAt: new Date().toISOString(),
+      expiresAt: grant.expiresAt,
+      revocationStatus: 'active',
+      expectedVersion: version,
+    });
+  }
+
+  async function observe(
+    caller: Caller,
+    observation: Extract<LoginRequest, { kind: 'observe' }>['observation']
+  ): Promise<void> {
+    if (!(await getVaultInjectionReceiptOffMain(dataRoot, caller.declared.receiptId)))
+      throw new Error('A Worker reports about a login that it did not receive.');
+    const { login, ownerId } = await plannedLogin(caller);
+    const now = new Date().toISOString();
+    await observeVaultLoginOffMain(dataRoot, {
+      userId: ownerId,
+      referenceId: caller.declared.referenceId,
+      accountId: login.accountId,
+      materialGeneration: caller.version,
+      observations: {
+        ...observation,
+        observedAt: now,
+        bindingId: caller.run.harnessHandleId,
+        materialGeneration: caller.version,
+      },
+      now,
+    });
+  }
+
+  return {
+    mountRoutes(app) {
+      const refuse = (c: Context) => c.json(REFUSED, 403);
+      app.post(
+        '/worker-control/harness/login',
+        bodyLimit({ maxSize: REQUEST_BYTES, onError: refuse }),
+        async (c) => {
+          c.header('cache-control', 'no-store');
+          const parsed = RequestSchema.safeParse(await c.req.json().catch(() => null));
+          if (!parsed.success) return refuse(c);
+          const request = parsed.data;
+          try {
+            if (request.kind === 'acquire') {
+              // Core does not renew a login for a Worker: storage has no guarded write for it.
+              if (request.reason === 'refresh') return refuse(c);
+              return c.json(await acquire(c, request));
+            }
+            const caller = await callerOf(c, request);
+            if (
+              request.receiptId !== caller.declared.receiptId ||
+              request.materialGeneration !== caller.version
+            )
+              return refuse(c);
+            await (request.kind === 'complete'
+              ? complete(caller)
+              : observe(caller, request.observation));
+            return c.body(null, 204);
+          } catch (error) {
+            logRedactedErrorCause('worker.login.refused', error, { kind: request.kind });
+            return request.kind !== 'acquire' && isUnknown(error)
+              ? c.json(UNKNOWN, 503)
+              : refuse(c);
+          }
+        }
+      );
+    },
+  };
+}
+
+function isUnknown(error: unknown): boolean {
+  return error instanceof ControlStoreWorkerError && error.commit === 'unknown';
+}
+
+/** Reads the login. A failure says nothing about the text, because that text is the secret. */
+function readMaterial(text: string): z.output<typeof MaterialSchema>['tokens'] {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    value = null;
+  }
+  const parsed = MaterialSchema.safeParse(value);
+  if (!parsed.success) throw new Error('A stored login cannot be read.');
+  if (hasExpired(parsed.data.tokens.access_token)) throw new Error('A stored login has expired.');
+  return parsed.data.tokens;
+}
+
+/** Whether the token names a time that is over. A token that names none is left to its vendor. */
+function hasExpired(token: string): boolean {
+  try {
+    const claims: unknown = JSON.parse(
+      Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')
+    );
+    const { exp } = z.object({ exp: z.number() }).parse(claims);
+    return exp * 1000 <= Date.now();
+  } catch {
+    return false;
+  }
+}

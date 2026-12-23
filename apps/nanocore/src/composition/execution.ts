@@ -49,6 +49,7 @@ import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-hist
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
+import { createWorkerLogin } from '../runtime/worker-login.js';
 import { createWorkerObservationKeeper } from '../runtime/worker-observations.js';
 import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
@@ -706,6 +707,13 @@ export function createExecutionModule(
     teamServer: createTeamToolServers(services, gateway.workerMcpGateway, turnRunner.toolGrantOf),
   });
 
+  const workerLogin = createWorkerLogin(services, {
+    gateway: workerHarnessBroker.gateway,
+    readWorkerAdmission,
+    isFromSandboxOf: workerHarnessBroker.isFromSandboxOf,
+    runOf: turnRunner.loginRunOf,
+  });
+
   const resolveAutomationSelection = async (
     occurrence: Parameters<Parameters<typeof runAutomationScanOnce>[0]['resolveSelection']>[0]
   ): Promise<AutomationSelectionOutcome> => {
@@ -874,6 +882,7 @@ export function createExecutionModule(
     selfAuthenticatedRoutes: (app) => {
       workerHarnessBroker.mountRoutes(app);
       workerTools.mountRoutes(app);
+      workerLogin.mountRoutes(app);
     },
     operations: {
       ...createAutomationOperationImplementations({
