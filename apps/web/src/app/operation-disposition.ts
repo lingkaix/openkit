@@ -23,13 +23,10 @@ const DISPOSITION_FIELDS: Record<DispositionKind, readonly string[]> = {
 };
 const RECORD_FIELDS = ['key', 'disposition'];
 
-/** The evaluated access record NanoCore admits each public operation with. */
-export interface EvaluatedAccess {
-  readonly scope: string;
-  readonly authentication?: string;
-}
-
-interface CredentialDefinition {
+/** The facts of a published operation that decide whether an ordinary person can use it. */
+export interface OperationAudience {
+  readonly scope: { readonly kind: string };
+  readonly binding: string;
   readonly credentials: readonly string[];
 }
 
@@ -38,22 +35,15 @@ export function admitsOnlyWorkerPackage(credentials: readonly string[]): boolean
   return credentials.length === 1 && credentials[0] === 'worker-package';
 }
 
-/**
- * The ordinary-user inclusion set, read from the evaluated access catalog for every key:
- * user or Workspace scope, not the Gateway actor, and (where a definition exists) not
- * admitted only to the Worker package.
- */
+/** The published operations of a person: not those of the server, of a Worker or of one runtime. */
 export function includedOrdinaryUserOperationIds(
-  access: Readonly<Record<string, EvaluatedAccess>>,
-  definitions: Readonly<Record<string, CredentialDefinition>>
+  definitions: Readonly<Record<string, OperationAudience>>
 ): string[] {
-  return Object.entries(access)
-    .filter(([, record]) => record.scope === 'user' || record.scope === 'workspace')
-    .filter(([, record]) => record.authentication !== 'gateway-actor')
-    .filter(([id]) => {
-      const definition = definitions[id];
-      return !definition || !admitsOnlyWorkerPackage(definition.credentials);
-    })
+  return Object.entries(definitions)
+    .filter(
+      ([, { scope, binding, credentials }]) =>
+        scope.kind !== 'server' && binding !== 'native' && !admitsOnlyWorkerPackage(credentials)
+    )
     .map(([id]) => id)
     .sort();
 }

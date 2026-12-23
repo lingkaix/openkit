@@ -1,23 +1,23 @@
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { describe, expect, it } from 'vitest';
-import { PUBLIC_OPERATION_ACCESS } from '../../../nanocore/src/auth/operation-access';
 import {
   type DispositionRecord,
   dispositionGuardErrors,
-  type EvaluatedAccess,
   includedOrdinaryUserOperationIds,
+  type OperationAudience,
   tierASurfaceIds,
 } from './operation-disposition';
 import { OPERATION_DISPOSITIONS } from './operation-dispositions';
 
+/** The one stream of a person that is not an operation of the catalog. */
 const EVENTS_KEY = 'GET /api/workspaces/:workspaceId/threads/:threadId/events';
 
 function guard(
   dispositions: readonly DispositionRecord[],
-  access: Readonly<Record<string, EvaluatedAccess>> = PUBLIC_OPERATION_ACCESS
+  definitions: Readonly<Record<string, OperationAudience>> = OPERATION_DEFINITIONS
 ) {
-  const included = includedOrdinaryUserOperationIds(access, OPERATION_DEFINITIONS);
+  const included = [EVENTS_KEY, ...includedOrdinaryUserOperationIds(definitions)];
   return {
     included,
     errors: dispositionGuardErrors({
@@ -63,13 +63,7 @@ describe('operation disposition guard', () => {
     const result = guard(OPERATION_DISPOSITIONS);
     expect(result.errors).toEqual([]);
     expect(result.included.length).toBe(OPERATION_DISPOSITIONS.length);
-    const transports = result.included.filter((id) => / \//.test(id));
-    expect(transports).toEqual([EVENTS_KEY]);
     expect(await composedEventRequest()).toEqual(expectedRequest(EVENTS_KEY));
-    // Every other included key is a published operation in the catalog the Core Client composes.
-    for (const id of result.included.filter((key) => !transports.includes(key))) {
-      expect(Object.hasOwn(OPERATION_DEFINITIONS, id), id).toBe(true);
-    }
   });
 
   it('publishes workspace.delete through selected Workspace settings', () => {
@@ -100,26 +94,19 @@ describe('operation disposition guard', () => {
     expect(unknown.errors).toContain(`unknown disposition for ${sample.key}`);
   });
 
-  it('reads scope from the evaluated access record for definitions and transports', () => {
-    for (const key of [EVENTS_KEY, 'approval.respond']) {
-      const current = PUBLIC_OPERATION_ACCESS[key];
-      expect(current?.scope, key).not.toBe('server');
-      const access = {
-        ...PUBLIC_OPERATION_ACCESS,
-        [key]: { ...current, scope: 'server', authentication: 'deployment-admin' },
-      };
-      expect(guard(OPERATION_DISPOSITIONS, access).errors).toContain(
-        `leftover disposition for ${key}`
-      );
-    }
-  });
-
-  it('fails when the evaluated catalog includes a transport with no disposition', () => {
-    const extra = 'GET /api/workspaces/:workspaceId/threads/:threadId/after-the-loop';
-    const access = { ...PUBLIC_OPERATION_ACCESS, [extra]: PUBLIC_OPERATION_ACCESS[EVENTS_KEY] };
-    expect(guard(OPERATION_DISPOSITIONS, access).errors).toContain(
-      `missing disposition for ${extra}`
-    );
+  it('fails when an operation of a person moves to the server, and when a new one has no place', () => {
+    const current = OPERATION_DEFINITIONS['approval.respond'];
+    const moved = {
+      ...OPERATION_DEFINITIONS,
+      'approval.respond': { ...current, scope: { kind: 'server' } },
+    };
+    expect(guard(OPERATION_DISPOSITIONS, moved).errors).toEqual([
+      'leftover disposition for approval.respond',
+    ]);
+    const added = { ...OPERATION_DEFINITIONS, 'approval.after-the-loop': current };
+    expect(guard(OPERATION_DISPOSITIONS, added).errors).toEqual([
+      'missing disposition for approval.after-the-loop',
+    ]);
   });
 
   it('matches the composed request exactly, not by prefix', async () => {

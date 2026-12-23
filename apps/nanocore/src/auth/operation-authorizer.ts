@@ -400,9 +400,7 @@ export function isWorkspaceOperationAuthorized(
   owner: AuthorityDataRoot,
   actor: Actor,
   workspaceId: string,
-  access: Pick<PublicOperationAccess, 'mutating' | 'policyOperation'> & {
-    readonly authentication?: PublicOperationAccess['authentication'];
-  }
+  access: PublicOperationAccess
 ): boolean {
   return authorizeWorkspace(owner, actor, workspaceId, access) !== null;
 }
@@ -997,8 +995,7 @@ export function authorizeWorkspace(
   owner: AuthorityDataRoot,
   actor: Actor,
   workspaceId: string,
-  access: Pick<PublicOperationAccess, 'mutating' | 'policyOperation'> & {
-    readonly authentication?: PublicOperationAccess['authentication'];
+  access: PublicOperationAccess & {
     readonly diagnoseOwnedScope?: {
       readonly ownerUserId: string;
       readonly assertAdmitted: () => void;
