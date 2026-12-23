@@ -7,6 +7,8 @@ const REDACTED_VALUE = '[redacted]';
  * @returns Text with common secret, token, authorization, and account-id patterns removed.
  */
 export function redactInternalAgentText(value: string): string {
+  // JSON.parse of text that cannot be JSON throws; capture asks this of every request string.
+  if (!canBeJson(value)) return redactOpaqueText(value);
   try {
     JSON.parse(value);
   } catch (error) {
@@ -20,6 +22,25 @@ export function redactInternalAgentText(value: string): string {
     const redacted = redactInternalAgentText(decoded);
     return redacted === decoded ? literal : JSON.stringify(redacted);
   });
+}
+
+/** JSON values start with `{`, `[`, `"`, a number, `-`, `true`, `false` or `null`. */
+function canBeJson(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) continue;
+    return (
+      code === 0x7b ||
+      code === 0x5b ||
+      code === 0x22 ||
+      code === 0x2d ||
+      (code >= 0x30 && code <= 0x39) ||
+      code === 0x74 ||
+      code === 0x66 ||
+      code === 0x6e
+    );
+  }
+  return false;
 }
 
 /** Applies the existing common credential filters to one non-JSON text value. */

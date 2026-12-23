@@ -473,7 +473,7 @@ function containsExcludedCredential(value: unknown, secrets: readonly string[]):
       if (
         variants.some((secret) => entry.includes(secret) || decoded.includes(secret)) ||
         redactInternalAgentText(entry) !== entry ||
-        redactInternalAgentText(decoded) !== decoded
+        (decoded !== entry && redactInternalAgentText(decoded) !== decoded)
       )
         return true;
     } else if (entry && typeof entry === 'object' && !seen.has(entry)) {
