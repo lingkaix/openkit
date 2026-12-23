@@ -70,7 +70,8 @@ export function page(
   body: string,
   owner:
     | { readonly kind: 'workspace'; readonly workspaceId: string }
-    | { readonly kind: 'user'; readonly userId: string },
+    | { readonly kind: 'user'; readonly userId: string }
+    | { readonly kind: 'server' },
   sources: readonly string[] = []
 ): string {
   const authored = '2026-12-01T00:00:00.000Z';

@@ -1,0 +1,283 @@
+// openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import {
+  lastToolResult,
+  type ModelProvider,
+  type ModelRequest,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
+import { page } from '../test-support/workspace-content.js';
+
+/*
+ * What the people who administer a server get from its shared notebook: A-POL-56, and "Server
+ * Knowledge" in docs/core/knowledge.md.
+ */
+
+let core: Core;
+let provider: ModelProvider;
+let team: Awaited<ReturnType<typeof seedTeam>>;
+/** A Workspace that the administrator is a member of. */
+let workspaceId: string;
+const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+
+// biome-ignore lint/suspicious/noExplicitAny: A result is read by its documented members.
+type Any = any;
+const call = (operation: string, input: object, person?: Person, requestId?: string) =>
+  core.call(
+    operation,
+    input as Readonly<Record<string, unknown>>,
+    (person ?? team.administrator).session,
+    requestId
+  );
+
+beforeAll(async () => {
+  team = await seedTeam();
+  provider = await startModelProvider();
+  await useModelProvider(team.dataRoot, provider);
+  await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
+  core = await start();
+  workspaceId = ok(await call('workspace.list', {})).items[0].workspace.id;
+});
+beforeEach(() => {
+  provider.requests.length = 0;
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const use = (name: string, input: object) => ({ toolCalls: [{ name, arguments: input }] });
+const edit = (...changes: object[]) => use('knowledge_notebook_edit', { changes });
+const finish = (summary: string) => use('knowledge_notebook_update', { summary });
+/** What the model got at the start of the run that is running. */
+function given(request: ModelRequest): Any {
+  for (const [whole] of JSON.stringify(request).matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+    const value = JSON.parse(whole);
+    if (value.startsWith('{"task":"maintenance"')) return JSON.parse(value);
+  }
+  throw new Error('The model got no task.');
+}
+/** Plays these replies one after the other. Each sees the result of the Tool call before it. */
+function play(...steps: ((result: Any, request: ModelRequest) => object)[]) {
+  provider.answer = (request) => steps.shift()!(lastToolResult(request), request) as Any;
+}
+const text = (title: string, body: string, sources?: readonly string[]) =>
+  page(title, body, { kind: 'server' }, sources);
+const maintain = (instruction = 'Go.', requestId?: string) =>
+  call('knowledge.server.maintain', { instruction }, undefined, requestId);
+/** Lets the Knowledge Manager add one page, and answers what became of it. */
+async function add(path: string, title: string, body: string): Promise<Any> {
+  play(
+    () => edit({ path, content: text(title, body) }),
+    () => finish(`Add ${title}.`)
+  );
+  return ok(await maintain());
+}
+const decisionOn = async (proposalId: string, decision: string) => {
+  const proposal = ok(await call('knowledge.server.proposal.read', { proposalId }));
+  const { proposalDigest, baseRevision, candidateRevision } = proposal;
+  return { proposalId, proposalDigest, baseRevision, candidateRevision, decision };
+};
+const decide = (decision: object, requestId?: string) =>
+  call('knowledge.server.proposal.decide', decision, undefined, requestId);
+const search = (query: string, person?: Person, where = workspaceId) =>
+  call('knowledge.retrieval', { workspaceId: where, query, sourceScope: 'server' }, person);
+const found = async (query: string) =>
+  ok(await search(query)).selected.map(({ reference }: Any) => reference.objectId);
+
+it('Server Knowledge: is closed to everybody who does not administer the server', async () => {
+  const proposalId = `kp_${'0'.repeat(64)}`;
+  for (const person of [team.owner, team.member, team.outsider])
+    for (const [operation, input] of [
+      ['knowledge.server.tell', { content: 'Something.' }],
+      ['knowledge.server.maintain', { instruction: 'Something.' }],
+      ['knowledge.server.proposal.read', { proposalId }],
+    ] as const)
+      expect(await call(operation, input, person)).toMatchObject({ status: 403 });
+  expect(await search('ferry', team.owner, team.workspaceId)).toMatchObject({ status: 403 });
+  expect(provider.requests).toHaveLength(0);
+  expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
+});
+
+it('Server Knowledge: what an administrator tells waits for a decision, and is then found', async () => {
+  let task: Any;
+  play(
+    (_, request) => {
+      task = given(request);
+      const { reference } = task.information;
+      return edit({
+        path: 'ferry.md',
+        content: text('Ferry', 'The ferry leaves at noon.', [reference]),
+      });
+    },
+    () => finish('The time of the ferry.')
+  );
+  const content = 'The ferry leaves at noon.';
+  const told = ok(await call('knowledge.server.tell', { content }));
+  expect(told).toMatchObject({ outcome: 'review-required', summary: 'The time of the ferry.' });
+  expect(task.information.content).toBe(content);
+  const { proposalId, threadId, turnId } = told;
+  expect(await found('ferry')).toEqual([]);
+
+  // Every administrator reads the run, and nobody else.
+  const threads = ok(await call('thread.server.list', {})).items;
+  expect(threads.map(({ id }: Any) => id)).toEqual([threadId]);
+  const history = ok(await call('thread.server.read', { threadId }));
+  expect(history.turns).toMatchObject([{ id: turnId, status: 'completed' }]);
+  expect((await call('thread.server.read', { threadId }, team.owner)).status).toBe(403);
+
+  const shown = ok(await call('knowledge.server.proposal.read', { proposalId, path: 'ferry.md' }));
+  expect(JSON.stringify(shown)).toContain('The ferry leaves at noon.');
+  const requestId = randomUUID();
+  const decision = await decisionOn(proposalId, 'accepted');
+  const other = { ...decision, proposalDigest: `sha256:${'0'.repeat(64)}` };
+  expect(await decide(other)).toMatchObject({ status: 409 });
+  const accepted = ok(await decide(decision, requestId));
+  expect(accepted).toMatchObject({
+    notebookRevision: told.candidateRevision,
+    review: { decision: 'accepted', actor: { id: team.administrator.userId } },
+  });
+  // A repeat has the same answer, and another decision under the same request has none.
+  expect(ok(await decide(decision, requestId))).toEqual(accepted);
+  expect(await decide({ ...decision, decision: 'rejected' }, requestId)).toMatchObject({
+    status: 409,
+    body: { code: 'idempotency_key_conflict' },
+  });
+  expect(await found('ferry')).toEqual(['ferry']);
+});
+
+it('Server Knowledge: a rejected change stays out, and a change of an older notebook is refused', async () => {
+  const rejected = await add('tram.md', 'Tram', 'The tram is yellow.');
+  const older = await add('bus.md', 'Bus', 'The bus is green.');
+  expect(
+    ok(await decide(await decisionOn(rejected.proposalId, 'rejected'))).notebookRevision
+  ).toBeNull();
+  expect(await decide(await decisionOn(rejected.proposalId, 'accepted'))).toMatchObject({
+    status: 409,
+  });
+  const { proposalId } = await add('boat.md', 'Boat', 'The boat is red.');
+  ok(await decide(await decisionOn(proposalId, 'accepted')));
+  expect(await decide(await decisionOn(older.proposalId, 'accepted'))).toMatchObject({
+    status: 409,
+  });
+  expect(await found('tram')).toEqual([]);
+  expect(await found('bus')).toEqual([]);
+  expect(await found('boat')).toEqual(['boat']);
+});
+
+it('Server Knowledge: answers a repeat with the same result and asks no model again', async () => {
+  const requestId = randomUUID();
+  play(() => finish('Nothing is missing.'));
+  const first = ok(await maintain('Look.', requestId));
+  expect(first).toMatchObject({ outcome: 'no-change' });
+  expect(ok(await maintain('Look.', requestId))).toEqual(first);
+  expect(provider.requests).toHaveLength(1);
+  expect(await maintain('Look again.', requestId)).toMatchObject({
+    status: 409,
+    body: { code: 'idempotency_key_conflict' },
+  });
+});
+
+it('Server Knowledge: a run ends when an administrator interrupts it, or when the server stopped', async () => {
+  const running = async () => {
+    await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
+    const [{ id: threadId }] = ok(await call('thread.server.list', {})).items;
+    return ok(await call('thread.server.read', { threadId })).turns.at(-1);
+  };
+  provider.answer = () => ({ text: 'Let me think.', hold: true });
+  const asked = maintain();
+  const { id: turnId } = await running();
+  expect((await call('turn.server.interrupt', { turnId }, team.owner)).status).toBe(403);
+  const elsewhere = { turnId: turnId.replace(/.$/, (last: string) => (last === '0' ? '1' : '0')) };
+  expect((await call('turn.server.interrupt', elsewhere)).status).toBe(404);
+  expect(ok(await call('turn.server.interrupt', { turnId }))).toEqual({
+    turnId,
+    interrupted: true,
+  });
+  expect(ok(await asked)).toMatchObject({ outcome: 'failed', turnId });
+  expect(ok(await call('turn.server.interrupt', { turnId })).interrupted).toBe(false);
+
+  const requestId = randomUUID();
+  const content = 'The mill burned down in June.';
+  const tell = () => call('knowledge.server.tell', { content }, undefined, requestId);
+  const lost = tell().catch(() => null);
+  await running();
+  await core.kill();
+  await lost;
+  core = await start();
+  expect(ok(await tell())).toMatchObject({
+    outcome: 'failed',
+    summary: expect.stringMatching(/server stopped.*source:ks_/),
+  });
+  expect(provider.requests).toHaveLength(2);
+});
+
+it('Server Knowledge: publishes on the authority that the server gave, except protected and removed pages', async () => {
+  await core.stop();
+  const path = join(team.dataRoot, 'config', 'server.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  config.knowledgeMaintenance = { enabled: true, reviewRequiredPageIds: ['bread'] };
+  await writeFile(path, JSON.stringify(config));
+  core = await start();
+  expect(await add('plane.md', 'Plane', 'The plane is silver.')).toMatchObject({
+    outcome: 'published',
+  });
+  expect(await found('plane')).toEqual(['plane']);
+  expect(await add('bread.md', 'Bread', 'Knead the dough.')).toMatchObject({
+    outcome: 'review-required',
+  });
+  play(
+    (_, request) => {
+      const { pageId } = given(request).pages.find((listed: Any) => listed.path === 'plane.md');
+      return use('knowledge_page_read', { pageId });
+    },
+    () => edit({ path: 'plane.md', remove: true }),
+    () => finish('Remove the plane.')
+  );
+  expect(ok(await maintain())).toMatchObject({ outcome: 'review-required' });
+  expect(await found('plane')).toEqual(['plane']);
+});
+
+it('Server Knowledge: takes over the notebook of an earlier release, only when its last revision is proved', async () => {
+  // DA-1: that release kept the published revision in the repository, and its evidence in the Audit.
+  await core.stop();
+  const database = new Database(join(team.dataRoot, 'server', 'db', 'core.sqlite'));
+  const { id, head } = database
+    .prepare('SELECT knowledge_base_id AS id, notebook_commit AS head FROM server_knowledge_heads')
+    .get() as { id: string; head: string };
+  const forget = () => {
+    database.exec('DELETE FROM server_knowledge_heads');
+  };
+  forget();
+  const path = join(team.dataRoot, 'config', 'server.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(path, JSON.stringify({ ...config, defaultKnowledgeBaseId: id }));
+  const repository = join(team.dataRoot, 'server', 'knowledge', 'notebook.git');
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', repository, ...args], { encoding: 'utf8' }).trim();
+  expect(git('rev-parse', 'refs/heads/published')).toBe(head);
+
+  // An older revision has a later one in the evidence.
+  git('update-ref', 'refs/heads/published', `${head}^`);
+  core = await start();
+  expect(await search('plane')).toMatchObject({ body: { code: 'recovery_required' } });
+  git('update-ref', 'refs/heads/published', head);
+  expect(await found('plane')).toEqual(['plane']);
+  database.close();
+});

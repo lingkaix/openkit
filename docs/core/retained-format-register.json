@@ -623,7 +623,7 @@
   "serverKnowledgeControl": [
     {
       "family": "Server Knowledge published head, immutable Proposals and ordered Reviews",
-      "predecessorLocation": "Core SQLite: `server_knowledge_heads`, `server_knowledge_proposals` (`0003_server_knowledge`); files `server/knowledge/notebook.git`, `server/knowledge/schema/scope-schema.yaml` and `server/knowledge/raw/sources/<sourceId>/original`; Knowledge Base id in `server/config/server.jsonc`",
+      "predecessorLocation": "Core SQLite: `server_knowledge_heads`, `server_knowledge_proposals` (`0003_server_knowledge`); files `server/knowledge/notebook.git`, `server/knowledge/schema/scope-schema.yaml` and `server/knowledge/raw/sources/<sourceId>/original`; `defaultKnowledgeBaseId` in `config/server.jsonc` names the Knowledge Base of a notebook that an earlier release made",
       "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
       "class": "additive canonical Server Knowledge publication pointer and append-only Proposal/Review control state",
       "versionMarkerOrIdentity": "J(core) `0003_server_knowledge`; `schema_version = 1`; `record_json` schemaVersion 1 with `requiredFeatures`; `proposal_digest` is the SHA-256 of the stored `record_json` text; ordered `reviews_json` entries that name that digest",

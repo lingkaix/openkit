@@ -172,5 +172,5 @@ it('refuses a person who is no member, a foreign cursor and Knowledge of the ser
   });
   expect(
     await call('knowledge.retrieval', { query: 'ferry', sourceScope: 'server' })
-  ).toMatchObject({ status: 503, body: { code: 'knowledge_unavailable' } });
+  ).toMatchObject({ status: 403 });
 });
