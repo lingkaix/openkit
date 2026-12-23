@@ -44,11 +44,12 @@ const InstructionSchema = z.object({
 /** One instruction that is about to go to the Worker of an attempt. */
 export type SentInstruction = z.infer<typeof InstructionSchema>;
 
+/** What ended an obligation. The kinds are closed; a later version may add members to one of them. */
 const EvidenceSchema = z.discriminatedUnion('kind', [
   /** The Worker reported that its native work processes these exact bytes. */
-  z.object({ kind: z.literal('consumed'), recordedAt: z.iso.datetime() }),
+  z.looseObject({ kind: z.literal('consumed'), recordedAt: z.iso.datetime() }),
   /** It had no effect: Core never sent it, or the Worker refused it before any contact. */
-  z.object({
+  z.looseObject({
     kind: z.literal('not-delivered'),
     decidedBy: z.enum(['core', 'worker']),
     reason: z.string().min(1).max(128),
@@ -72,7 +73,11 @@ function refuse(
   throw new StorageOperationRefusalError(code, { owner: 'Execution', check, stage: 'apply' });
 }
 
-function readObligations(tx: StorageReadTx, attemptId: string) {
+/** Reads the attempt from its row and, apart from it, what the row stores about its instructions. */
+function readObligations(
+  tx: StorageReadTx,
+  attemptId: string
+): { readonly turnId: string; readonly phase: string; readonly known: Obligations } {
   const attempt =
     tx.get<{ readonly turnId: string; readonly phase: string; readonly stored: string | null }>(
       `SELECT turn_id AS turnId, phase, input_obligations_json AS stored
@@ -80,15 +85,15 @@ function readObligations(tx: StorageReadTx, attemptId: string) {
       attemptId
     ) ?? refuse('not_found', 'instruction-attempt');
   const { turnId, phase, stored } = attempt;
-  if (stored === null) return { turnId, phase, version: 1 as const, inputs: [] };
+  if (stored === null) return { turnId, phase, known: { version: 1, inputs: [] } };
   const parsed = ObligationsV1Schema.safeParse(JSON.parse(stored));
   if (!parsed.success) return refuse('recovery_required', 'instruction-obligations');
-  return { turnId, phase, ...parsed.data };
+  return { turnId, phase, known: parsed.data };
 }
 
 /** The instructions of one attempt that nobody proved to be processed or not delivered. */
 export function readOpenInstructions(tx: StorageReadTx, attemptId: string): readonly string[] {
-  return readObligations(tx, attemptId).inputs.flatMap(({ itemId, evidence }) =>
+  return readObligations(tx, attemptId).known.inputs.flatMap(({ itemId, evidence }) =>
     evidence === null ? [itemId] : []
   );
 }
@@ -159,7 +164,7 @@ export const instructionObligationOperations = defineOwnerStorageOperations('Exe
     op: 'execution.instruction.hold',
     validateInput: (payload: unknown): HoldInput => parse(HoldSchema, payload),
     handler: (ctx: StorageWriteContext, { attemptId, instruction }: HoldInput) => {
-      const { turnId, phase, ...known } = readObligations(ctx.tx, attemptId);
+      const { turnId, phase, known } = readObligations(ctx.tx, attemptId);
       const same = known.inputs.find(({ itemId }) => itemId === instruction.itemId);
       if (same) {
         if (!isDeepStrictEqual(InstructionSchema.parse(same), instruction))
@@ -184,7 +189,7 @@ export const instructionObligationOperations = defineOwnerStorageOperations('Exe
     op: 'execution.instruction.conclude',
     validateInput: (payload: unknown): ConcludeInput => parse(ConcludeSchema, payload),
     handler: (ctx: StorageWriteContext, { attemptId, finding }: ConcludeInput) => {
-      const { turnId: _turnId, phase: _phase, ...known } = readObligations(ctx.tx, attemptId);
+      const { known } = readObligations(ctx.tx, attemptId);
       const input =
         known.inputs.find((candidate) =>
           finding.kind === 'consumed'

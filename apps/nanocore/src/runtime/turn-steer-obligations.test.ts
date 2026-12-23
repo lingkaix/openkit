@@ -63,13 +63,14 @@ const open = () =>
     } as StorageReadTx,
     attemptId
   );
-const evidenceOf = (itemId: string) => {
+const storedRecord = () => {
   const { stored } = fixture.core
     .prepare('SELECT input_obligations_json AS stored FROM scheduler_execution_attempts')
     .get() as { stored: string };
-  return JSON.parse(stored).inputs.find((input: SentInstruction) => input.itemId === itemId)
-    .evidence;
+  return JSON.parse(stored);
 };
+const evidenceOf = (itemId: string) =>
+  storedRecord().inputs.find((input: SentInstruction) => input.itemId === itemId).evidence;
 
 it('holds an instruction once, and refuses other bytes or another command under its Item', async () => {
   const { sent } = instruction('Look at the tests');
@@ -123,4 +124,27 @@ it('ends when the instruction had no effect, and the proof that it was processed
   expect(processed).toMatchObject({ kind: 'consumed' });
   await notDelivered(itemId);
   expect(evidenceOf(itemId)).toEqual(processed);
+});
+
+it('keeps what a later version added to the record, and reads the attempt only from its row', async () => {
+  // A-EVO-15
+  const [first, second] = [instruction('First'), instruction('Second')];
+  await hold(first.sent);
+  await conclude(first.consumed);
+  const later = storedRecord();
+  later.phase = 'closed';
+  later.turnId = allocateEntityId('tu');
+  later.inputs[0].note = 'about the input';
+  later.inputs[0].evidence.note = 'about the proof';
+  fixture.core
+    .prepare('UPDATE scheduler_execution_attempts SET input_obligations_json = ?')
+    .run(JSON.stringify(later));
+
+  await hold(second.sent);
+  await notDelivered(second.itemId);
+  const { inputs, ...record } = storedRecord();
+  const { inputs: before, ...added } = later;
+  expect(record).toEqual(added);
+  expect(inputs[0]).toEqual(before[0]);
+  expect(evidenceOf(second.itemId)).toMatchObject({ kind: 'not-delivered' });
 });
