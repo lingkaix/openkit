@@ -313,6 +313,8 @@ export class OutsideHost {
   collected: (mode: 'baseline' | 'capture') => Json | undefined = () => undefined;
   /** The commands that Core gave to the Harness, in their order. */
   readonly commands: HarnessCommand[] = [];
+  /** The commands whose result Core took, by their operation. */
+  readonly settled: string[] = [];
   /** An answer in place of the ordinary one; `undefined` keeps the ordinary one. */
   answer: (command: HarnessCommand) => HarnessAnswer | undefined | Promise<HarnessAnswer> = () =>
     undefined;
@@ -612,6 +614,7 @@ export class OutsideHost {
   async #harness(sandbox: Sandbox): Promise<void> {
     const { bindings } = sandbox;
     if (!bindings) return;
+    if (sandbox.unsettled) return this.#settle(sandbox, sandbox.unsettled);
     const poll = await this.#post(
       '/worker-control/harness/poll',
       { report: this.report, schemaVersion: 2 },
@@ -660,19 +663,31 @@ export class OutsideHost {
       command.operation === 'turn.start' && answer.disposition === 'succeeded'
         ? this.#newTurn(sandbox, command.body)
         : undefined;
-    const settled = await this.#post(
-      '/worker-control/harness/result',
-      {
+    sandbox.unsettled = {
+      operationId: command.operationId,
+      turn,
+      result: {
         ...answer,
         harnessInstanceId: command.harnessInstanceId,
         operationId: command.operationId,
         schemaVersion: 2,
         sequence: command.sequence,
       },
-      bindings
-    );
-    if (settled.status !== 204)
-      throw new Error(`Core refused ${command.operation}: ${settled.status} ${settled.text}`);
+    };
+    await this.#settle(sandbox, sandbox.unsettled);
+  }
+
+  /** Reports one result. The Harness keeps it, and asks for no other command, until Core took it. */
+  async #settle(
+    sandbox: Sandbox,
+    { operationId, result, turn }: NonNullable<Sandbox['unsettled']>
+  ): Promise<void> {
+    const reply = await this.#post('/worker-control/harness/result', result, sandbox.bindings);
+    if (reply.status === 503) return;
+    if (reply.status !== 204)
+      throw new Error(`Core refused a result of the Harness: ${reply.status} ${reply.text}`);
+    sandbox.unsettled = undefined;
+    this.settled.push(operationId);
     if (turn) {
       this.turns.push(turn);
       void this.worker(turn).catch((error) => {
@@ -698,6 +713,14 @@ interface Sandbox {
   readonly files: Map<string, Buffer>;
   bindings?: Readonly<Record<string, string>> | undefined;
   turn?: WorkerTurn;
+  /** The result that Core did not take yet. */
+  unsettled?:
+    | {
+        readonly operationId: string;
+        readonly result: Json;
+        readonly turn: WorkerTurn | undefined;
+      }
+    | undefined;
 }
 
 /** The Git identities of an empty tree and an empty file list. */

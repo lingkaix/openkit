@@ -111,6 +111,7 @@ import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './wor
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import {
+  type BrokerHarnessResult,
   type BrokerWorkerFinalStatus,
   HarnessCommandUnsentError,
   type WorkerHarnessBroker,
@@ -1006,12 +1007,13 @@ export function createWorkerTurnRunner(deps: {
     return run.steer ? 'busy' : 'available';
   }
 
-  /** Sends an instruction that is stored, and tells what became of it. It never throws. */
+  /** Sends an instruction that is stored, and gives what became of it to `record`. */
   async function deliverSteer(
     run: ActiveWorkerRun,
     { itemId, dispatch }: Pick<SteerMessage, 'itemId' | 'dispatch'>,
-    takeBack: AbortSignal
-  ): Promise<SteerResult> {
+    takeBack: AbortSignal,
+    record: (result: SteerResult) => Promise<void>
+  ): Promise<void> {
     const operationId = randomBytes(32).toString('hex');
     const known = { operationId, executionId: run.attemptId };
     const unknown = { disposition: 'unknown', reason: 'steer_outcome_unknown', ...known } as const;
@@ -1025,8 +1027,30 @@ export function createWorkerTurnRunner(deps: {
       refusedAs({ ...STEER_REFUSALS[why], status: 409 });
     const { turnId, threadId, workspaceId } = run.turn;
     let inputDigest: string | null = null;
+    const resultOf = ({ disposition, body }: BrokerHarnessResult): SteerResult => {
+      if (disposition === 'refused')
+        return refused(
+          body.reasonCode === 'busy' || body.reasonCode === 'unsupported'
+            ? body.reasonCode
+            : 'unavailable'
+        );
+      return disposition === 'succeeded' &&
+        body.turnId === turnId &&
+        body.inputItemId === itemId &&
+        body.inputDigest === inputDigest
+        ? { disposition: 'accepted', reason: null, ...known }
+        : unknown;
+    };
+    const resultWithout = (error: unknown): SteerResult => {
+      if (!(error instanceof HarnessCommandUnsentError)) return unknown;
+      if (takeBack.aborted) return refused('unavailable');
+      const { cause } = error;
+      if (!(cause instanceof OperationError)) return refused('busy');
+      const { code, message, status } = cause;
+      return refusedAs({ code, message, status });
+    };
     try {
-      const { disposition, body } = await broker.sendHarnessCommand(
+      await broker.sendHarnessCommand(
         run.sandboxBindingRef,
         'turn.steer',
         async (place) => {
@@ -1050,27 +1074,11 @@ export function createWorkerTurnRunner(deps: {
         {
           operationId,
           whileQueued: AbortSignal.any([takeBack, AbortSignal.timeout(STEER_SEND_MS)]),
+          record: (result) => record(resultOf(result)),
         }
       );
-      if (disposition === 'refused')
-        return refused(
-          body.reasonCode === 'busy' || body.reasonCode === 'unsupported'
-            ? body.reasonCode
-            : 'unavailable'
-        );
-      return disposition === 'succeeded' &&
-        body.turnId === turnId &&
-        body.inputItemId === itemId &&
-        body.inputDigest === inputDigest
-        ? { disposition: 'accepted', reason: null, ...known }
-        : unknown;
     } catch (error) {
-      if (!(error instanceof HarnessCommandUnsentError)) return unknown;
-      if (takeBack.aborted) return refused('unavailable');
-      const { cause } = error;
-      if (!(cause instanceof OperationError)) return refused('busy');
-      const { code, message, status } = cause;
-      return refusedAs({ code, message, status });
+      await record(resultWithout(error));
     }
   }
 
@@ -1084,20 +1092,27 @@ export function createWorkerTurnRunner(deps: {
     }
     const takeBack = new AbortController();
     const answer = createDeferred<void>();
-    const deliver = async (): Promise<void> => {
-      await message.open();
-      const result = await deliverSteer(run, message, takeBack.signal);
-      // The result decides what the person learns, and this process has the only copy of it. The
-      // Worker takes no other instruction until it is stored, or until the Turn has ended.
+    /** Tries until the result is stored. Without that the Harness keeps it and does nothing else. */
+    const store = async (result: SteerResult): Promise<void> => {
       for (let wait = STEER_RETRY_MS; ; wait = Math.min(2 * wait, STEER_SETTLE_MS)) {
         try {
           return await message.settle(result);
         } catch (error) {
           answer.reject(error);
+          await delay(wait, shutdown);
+          if (shutdown.aborted || activeRuns.get(turn.turnId) !== run) throw error;
         }
-        await delay(wait, shutdown);
-        if (shutdown.aborted || activeRuns.get(turn.turnId) !== run) return;
       }
+    };
+    // What is known first is the result, also when the Harness answers after Core stopped waiting.
+    let stored: Promise<void> | undefined;
+    const record = (result: SteerResult): Promise<void> => {
+      stored ??= store(result);
+      return stored;
+    };
+    const deliver = async (): Promise<void> => {
+      await message.open();
+      await deliverSteer(run, message, takeBack.signal, record);
     };
     const settled = deliver()
       .finally(() => {

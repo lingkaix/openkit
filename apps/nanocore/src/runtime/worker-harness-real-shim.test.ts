@@ -465,6 +465,10 @@ function setupRealShimEnvironment(options?: {
           }
           return {
             settled,
+            async steer({ input, inputItemId, inputDigest }) {
+              observedInputs.push(input);
+              return { disposition: 'accepted' as const, inputItemId, inputDigest };
+            },
             async interrupt() {
               if (options?.ignoreInterrupt) {
                 return;
@@ -495,6 +499,8 @@ function setupRealShimEnvironment(options?: {
   const activePollLoops: Array<ReturnType<typeof setInterval>> = [];
   const inFlightPolls = new Set<Promise<void>>();
   const pollErrors: Error[] = [];
+  const resultReplies: { readonly operation: string; readonly status: number }[] = [];
+  const stoppedSandboxes: string[] = [];
   const harnessesSeen = new Map<string, number>();
 
   const startRealHarnessPolling = (binding: {
@@ -573,13 +579,24 @@ function setupRealShimEnvironment(options?: {
             );
           }
           await options?.onBeforeHarnessResult?.(envelope.operation);
-          const resReply = await hono.request(
-            new Request('http://local/worker-control/harness/result', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify(result),
-            })
-          );
+          const report = async () => {
+            const reply = await hono.request(
+              new Request('http://local/worker-control/harness/result', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(result),
+              })
+            );
+            resultReplies.push({ operation: envelope.operation, status: reply.status });
+            return reply;
+          };
+          let resReply = await report();
+          // The real serial loop keeps a result until Core took it, or until its binding is closed.
+          while (resReply.status === 503 && !shutdown.signal.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            resReply = await report();
+            if (resReply.status === 401) return;
+          }
           if (resReply.status !== 204) {
             throw new Error(`Harness result refused ${resReply.status}: ${await resReply.text()}`);
           }
@@ -693,6 +710,7 @@ function setupRealShimEnvironment(options?: {
       readonly sandboxId: string;
       readonly originPhysicalEpoch: string;
     }) => {
+      stoppedSandboxes.push(req.incarnationId);
       const proof = {
         kind: 'exact_stop',
         incarnationId: req.incarnationId,
@@ -861,6 +879,8 @@ function setupRealShimEnvironment(options?: {
     coreHistory,
     observedInputs,
     pollErrors,
+    resultReplies,
+    stoppedSandboxes,
     threadRoot,
     heldTurnStarted,
     releaseHeldTurn: () => releaseHeldTurn?.(),
@@ -1342,6 +1362,110 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
         openAllowanceMs: 5000,
       })
     ).rejects.toThrow();
+  });
+
+  it('takes a result of the Harness only when its record is stored, also when it arrives twice', async () => {
+    // A-FLT-60; live steer: the deciding proof is committed before the acknowledgement.
+    const env = setupRealShimEnvironment();
+    const binding = {
+      sandboxBindingRef: 'sbind_recorded',
+      sandboxIntegrationBindingRef: 'sibind_recorded',
+    };
+    env.broker.registerHarness({
+      harnessInstanceId: 'hinst_recorded',
+      requiredAdapterKind: 'codex',
+      ...binding,
+    });
+    const post = (route: 'poll' | 'result', body: unknown) =>
+      env.hono.request(`http://local/worker-control/harness/${route}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-sandbox-binding': binding.sandboxBindingRef,
+          'x-openkit-integration-binding': binding.sandboxIntegrationBindingRef,
+        },
+        body: JSON.stringify(body),
+      });
+    const recording = Promise.withResolvers<void>();
+    const record = vi.fn(() => recording.promise);
+    const sent = env.broker.sendHarnessCommand(
+      binding.sandboxBindingRef,
+      'session.close',
+      { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_recorded' },
+      undefined,
+      { record }
+    );
+    const poll = { schemaVersion: 2, report: REAL_SHIM_REPORT, harnesses: [] };
+    const { operationId, sequence, harnessInstanceId } = await (await post('poll', poll)).json();
+    const result = {
+      schemaVersion: 2,
+      harnessInstanceId,
+      operationId,
+      sequence,
+      disposition: 'succeeded',
+      body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+    };
+    const replies: number[] = [];
+    const deliveries = [result, result].map(async (body) => {
+      replies.push((await post('result', body)).status);
+    });
+    await vi.waitFor(() => expect(record).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(replies).toEqual([]);
+    recording.resolve();
+    await Promise.all(deliveries);
+    expect(replies).toEqual([204, 204]);
+    expect(await sent).toMatchObject({ disposition: 'succeeded' });
+    expect((await post('result', result)).status).toBe(204);
+    expect(record).toHaveBeenCalledOnce();
+    env.broker.unregisterHarness(binding.sandboxBindingRef);
+  });
+
+  it('stops the Worker in the ordinary time when the result of an instruction cannot be stored', async () => {
+    // A-FLT-59; live steer: no acknowledgement without a record, and the interrupt still ends the Worker.
+    const env = setupRealShimEnvironment({
+      holdTurn: true,
+      budgets: { interruptGraceMs: 250, stopWaitMs: 2_000 },
+    });
+    const task = await env.admitTask('Work until stopped.');
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    await env.heldTurnStarted;
+    await waitFor(
+      async () => env.runner.turnExecution.steerability(task) === 'available',
+      'a Worker that takes instructions'
+    );
+    let isStorageFree = false;
+    const itemId = allocateEntityId('it');
+    const text = 'Look at the tests';
+    const settle = vi.fn(async () => {
+      if (!isStorageFree) throw new Error('database is locked');
+    });
+    const steered = env.runner.turnExecution.steer(task, {
+      itemId,
+      open: async () => {},
+      dispatch: async () => ({ itemId, text, inputDigest: sha256Hex(text) }),
+      settle,
+    });
+    await expect(steered).rejects.toThrow('database is locked');
+    const stopRequestedAt = Date.now();
+    await env.runner.turnExecution.stop(task);
+    await waitFor(async () => env.stoppedSandboxes.length > 0, 'the stop of the Sandbox');
+    expect(Date.now() - stopRequestedAt).toBeLessThan(4_000);
+    // The Harness worked on it and still has the result, so it never asked for the interrupt.
+    expect(env.observedInputs).toContain(text);
+    expect(env.resultReplies).not.toContainEqual({ operation: 'turn.steer', status: 204 });
+    expect(env.pollErrors).toEqual([]);
+    expect(env.resultReplies.map(({ operation }) => operation)).not.toContain('turn.interrupt');
+    isStorageFree = true;
+    const finished = await env.waitForTerminal(task.turnId);
+    expect(finished.status, JSON.stringify(finished.error)).toBe('interrupted');
+    expect(settle.mock.calls.length).toBeGreaterThan(1);
   });
 
   it('gives the number of an abandoned command that never arrived to the next one, and never sends the abandoned one again', async () => {

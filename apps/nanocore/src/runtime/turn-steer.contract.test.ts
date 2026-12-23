@@ -198,8 +198,8 @@ describe('one instruction on its way', () => {
     await endOfTask(core, host, task, owner);
   });
 
-  it('keeps every other one out until its result is stored', async () => {
-    // A-FLT-59; live steer: the result is stored before the slot of the Worker is free again.
+  it('keeps every other one out, and the Worker keeps its result, until Core has stored it', async () => {
+    // A-FLT-59; live steer: the result is stored before the Worker may forget it.
     const { owner, workspaceId } = seed.team;
     const task = await runningTask();
     const release = holdInstruction('Result without a place');
@@ -212,6 +212,8 @@ describe('one instruction on its way', () => {
       release();
       expect(await first).toMatchObject(refusedAs('steer_outcome_unknown'));
       expect(await steer(task, 'Another one')).toMatchObject(refusedAs('steer_busy'));
+      const { operationId } = host.commands.findLast((sent) => sent.operation === 'turn.steer')!;
+      expect(host.settled).not.toContain(operationId);
     } finally {
       storage.close();
     }
