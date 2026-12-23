@@ -95,6 +95,7 @@ function columnsOf(body) {
 /**
  * Lists the tables and `table.column` names that the migrations of one database leave behind.
  * Reads CREATE TABLE, ALTER TABLE ADD COLUMN, RENAME TO and DROP TABLE from the migration text.
+ * An ALTER TABLE or CREATE TABLE it does not read fails the check.
  */
 function tablesOf(directory) {
   const folder = new URL(`${directory}/`, migrations);
@@ -123,7 +124,16 @@ function tablesOf(directory) {
         continue;
       }
       const dropped = statement.match(/^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\S+)/iu);
-      if (dropped) tables.delete(identifier(dropped[1]).name);
+      if (dropped) {
+        tables.delete(identifier(dropped[1]).name);
+        continue;
+      }
+      if (/^ALTER\s+TABLE\b/iu.test(statement)) {
+        assert.fail(`${name} leaves an ALTER TABLE unread: ${statement.slice(0, 80)}`);
+      }
+      if (/^CREATE\s+TABLE\b/iu.test(statement)) {
+        assert.fail(`${name} leaves a CREATE TABLE unread: ${statement.slice(0, 80)}`);
+      }
     }
   }
   const names = new Set();
