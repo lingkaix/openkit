@@ -942,6 +942,9 @@ export function createWorkerTurnRunner(deps: {
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     try {
       await endTurn(history, turnId, ending);
+      const { outcome, error } = ending;
+      if (outcome !== 'completed')
+        console.warn('worker_turn_ended', { workspaceId, turnId, outcome, code: error?.code });
     } catch (error) {
       try {
         const current = await getTurnMetadata(history, turnId);
@@ -1678,6 +1681,7 @@ export function createWorkerTurnRunner(deps: {
       });
     } catch (error) {
       if (shutdown.aborted) return;
+      logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,

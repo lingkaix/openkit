@@ -194,9 +194,12 @@ export async function startCore(options: {
     });
   try {
     onTestFailed(() => {
-      // Only the records whose text `logRedactedErrorCause` chose. A case can look for secrets in the rest.
+      // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
+      // A case can look for secrets in the rest.
       const records = output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
-      const causes = records.filter((record) => /\bcauses: /.test(record)).slice(-10);
+      const causes = records
+        .filter((record) => /^worker_turn_ended |\bcauses: /.test(record))
+        .slice(-10);
       if (causes.length > 0) console.error(`Causes that Core recorded:\n${causes.join('\n')}`);
     });
   } catch {
