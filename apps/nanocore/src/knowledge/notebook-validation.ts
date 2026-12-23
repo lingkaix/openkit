@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import { setImmediate as yieldToMain } from 'node:timers/promises';
 import {
   type KnowledgeOwnerScope,
   parseReferenceScope,
@@ -22,51 +21,6 @@ const markdown = new MarkdownIt({ html: false, linkify: false });
 // Keep the authored destination before URL/path normalization for same-author feedback.
 markdown.normalizeLink = (target) => target;
 const MAX_DIAGNOSTICS = 100;
-
-/** Exact immutable bytes and tree selected by an existing native Notebook owner. */
-export interface NotebookReferencePage {
-  readonly path: string;
-  readonly content: string;
-  readonly tree: 'base' | 'candidate' | 'current';
-}
-
-/** Operation-local reference facts only; never a reusable disclosure or publication grant. */
-export type NotebookReferenceClosure = Map<
-  string,
-  { readonly page: NotebookReferencePage; readonly references: ReadonlySet<string> }
->;
-
-/** One depth-first closure; native inspectors retain every scope/source check and its order. */
-export function* validateNotebookReferenceClosure(
-  page: NotebookReferencePage,
-  inspect: (
-    page: NotebookReferencePage
-  ) => Generator<void | NotebookReferencePage, ReadonlySet<string> | null, void>,
-  checked: NotebookReferenceClosure,
-  active: Set<string>
-): Generator<void, void, void> {
-  const key = `${page.tree}:${page.path}`;
-  if (checked.has(key)) return;
-  if (active.has(key)) throw new NotebookError('invalid_request');
-  active.add(key);
-  const inspection = inspect(page);
-  try {
-    for (;;) {
-      const step = inspection.next();
-      if (step.done) {
-        active.delete(key);
-        if (step.value !== null) checked.set(key, { page, references: step.value });
-        return;
-      }
-      // A yielded node is an exact dependency, not a permission or an acknowledgement.
-      if (step.value) yield* validateNotebookReferenceClosure(step.value, inspect, checked, active);
-      else yield;
-    }
-  } finally {
-    // Preserve delegated-generator cleanup on cancellation or a dependency refusal.
-    inspection.return(null);
-  }
-}
 
 /** Bounded structural diagnostics; current source disclosure and publication authority remain separate checks. */
 export interface NotebookValidationResult {
@@ -140,51 +94,9 @@ export function validateNotebookCandidate(input: {
   return validatePreparedNotebookCandidate(input);
 }
 
-/** Immutable syntax/link facts from this one complete candidate, never a current disclosure grant. */
-interface CandidateDocuments {
-  readonly documents: ReadonlyMap<string, ReturnType<typeof parseOkfDocument>>;
-  readonly links: ReadonlyMap<string, ReturnType<typeof pageLinks>>;
-}
-
-/** Fully parses each candidate again for this publication, releasing Main between Pages. */
-export async function prepareNotebookCandidateValidation(
-  input: Parameters<typeof validateNotebookCandidate>[0]
-) {
-  const base = { files: { ...input.base.files } };
-  const candidate = { files: { ...input.candidate.files } };
-  const documents = new Map<string, ReturnType<typeof parseOkfDocument>>();
-  const links = new Map<string, ReturnType<typeof pageLinks>>();
-  for (const [path, content] of Object.entries(candidate.files)) {
-    const parsed = parseOkfDocument({ path, content });
-    documents.set(path, parsed);
-    if (parsed.ok) links.set(path, pageLinks(path, parsed.document.body));
-    await yieldToMain();
-  }
-  return (
-    facts: Pick<
-      Parameters<typeof validateNotebookCandidate>[0],
-      | 'pageScopeId'
-      | 'scopeSchemaText'
-      | 'registeredSources'
-      | 'resolvedReferences'
-      | 'suppressedPageIds'
-    >
-  ) =>
-    validatePreparedNotebookCandidate(
-      {
-        ownerScope: input.ownerScope,
-        base,
-        candidate,
-        ...facts,
-      },
-      { documents, links }
-    );
-}
-
-/** Rechecks the original complete predicate with fresh authority facts and optional immutable syntax. */
+/** Rechecks the complete predicate with current authority facts. */
 function validatePreparedNotebookCandidate(
-  input: Parameters<typeof validateNotebookCandidate>[0],
-  prepared?: CandidateDocuments
+  input: Parameters<typeof validateNotebookCandidate>[0]
 ): NotebookValidationResult {
   const paths = [
     ...new Set([...Object.keys(input.base.files), ...Object.keys(input.candidate.files)]),
@@ -247,7 +159,7 @@ function validatePreparedNotebookCandidate(
       }
     }
 
-    const parsed = prepared?.documents.get(path) ?? parseOkfDocument({ path, content });
+    const parsed = parseOkfDocument({ path, content });
     if (!parsed.ok) {
       // An unchanged malformed member indicates corrupt content, rather than permission to omit it.
       fail(pageId, 'notebook.invalid_document');
@@ -305,7 +217,7 @@ function validatePreparedNotebookCandidate(
           }
       }
     }
-    const links = prepared?.links.get(path) ?? pageLinks(path, parsed.document.body);
+    const links = pageLinks(path, parsed.document.body);
     let unresolved = false;
     for (const { target, resolved } of links) {
       if (suppressedPaths.has(resolved) && !Object.hasOwn(input.candidate.files, resolved))
