@@ -3,6 +3,7 @@ import {
   ActorRefSchema,
   deriveEntityId,
   type Item,
+  responsibleUserIdForActor,
   type Thread,
   ThreadIdSchema,
   TurnIdSchema,
@@ -52,6 +53,8 @@ interface KnowledgeWorkRequest extends HistoryRequest {
   readonly captureCoverage: z.output<typeof StoredCaptureCoverageV1Schema>;
   /** Set when an outside agent asks: its words count as influenced. */
   readonly ingress?: 'remote-mcp' | undefined;
+  /** Set only by the daily pass. A person's request leaves this unset. */
+  readonly trigger?: 'schedule' | 'request' | undefined;
 }
 
 /** One question. The ids are new for each request. */
@@ -118,6 +121,12 @@ export const maintenanceEffectRequestId = (turnId: string): string =>
 export const MAINTENANCE_ADMITTED = 'knowledge.maintenance.admit';
 
 /**
+ * What admission records when the daily setting started the run.
+ * A person's request keeps the notebook's own name. The model later stores the same run as `schedule`.
+ */
+export const SCHEDULED_MAINTENANCE_SUMMARY = 'Knowledge Manager scheduled maintenance.';
+
+/**
  * The one maintenance Thread of a notebook. The first request opens it.
  *
  * It holds the history of the maintenance, so nothing takes its place: while it is archived, or when
@@ -175,6 +184,7 @@ const maintenanceOf = requestOf.extend({
   requestId: z.string().min(1),
   conditions: z.record(z.string(), z.unknown()),
   notebookRevision: z.string().min(1),
+  trigger: z.enum(['schedule', 'request']).optional(),
 });
 
 /** Who may read this work, and whether its question may carry words from outside. */
@@ -262,7 +272,10 @@ function begin(
       owner,
       threadId,
       triggerActor: actor,
-      triggerSource: { kind: 'system-input', summary: `${name}.` },
+      triggerSource: {
+        kind: 'system-input',
+        summary: input.trigger === 'schedule' ? SCHEDULED_MAINTENANCE_SUMMARY : `${name}.`,
+      },
       agentId: KNOWLEDGE_MANAGER_AGENT_ID,
       agentProfileId: null,
       error: null,
@@ -393,11 +406,22 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
           threadId,
           turnId,
           requestId: maintenanceEffectRequestId(turnId),
-          actor: input.actor,
+          // A scheduled run records the schedule as its starter.
+          actor:
+            input.trigger === 'schedule'
+              ? {
+                  kind: 'system',
+                  id: 'knowledge-manager',
+                  responsibleUserId: responsibleUserIdForActor(input.actor),
+                }
+              : input.actor,
           action: MAINTENANCE_ADMITTED,
           resource: `knowledge-notebook:${input.notebookRevision}`,
           outcome: 'succeeded',
-          summary: `${input.name} was requested.`,
+          summary:
+            input.trigger === 'schedule'
+              ? SCHEDULED_MAINTENANCE_SUMMARY
+              : `${input.name} was requested.`,
           now: new Date(ctx.now),
         })
       );

@@ -1,0 +1,280 @@
+// openkit-test-platform: posix
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import {
+  type Caller,
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  openSession,
+  type Person,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import {
+  type ModelProvider,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
+
+const DAY_MS = 86_400_000;
+const SCHEDULED = 'Knowledge Manager scheduled maintenance.';
+const WORKSPACE_MARK = 'do not invent sources';
+const USER_MARK = 'Memory overview';
+const SERVER_MARK = 'Do not learn from Workspace or User Threads.';
+
+let team: Awaited<ReturnType<typeof seedTeam>>;
+let provider: ModelProvider;
+/** A Token of the administrator that outlives the days of these cases. */
+let administrator: Caller;
+
+const maintenance = {
+  enabled: false,
+  schedule: { enabled: true },
+  reviewRequiredPageIds: [] as string[],
+};
+
+interface Run {
+  readonly id: string;
+  readonly status: string;
+  readonly triggerSource: { readonly summary: string | null } | null;
+}
+
+interface Day {
+  readonly core: Core;
+  readonly owner: Person;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const marked = (text: string) => provider.requests.filter((request) => request.raw.includes(text));
+
+async function startDay(dataRoot: string, daysLater = 0): Promise<Day> {
+  const core = await startCore({
+    dataRoot,
+    mode: 'server',
+    identified: true,
+    ...(daysLater ? { daysLater } : {}),
+  });
+  return { core, owner: await openSession(core, 'owner') };
+}
+
+async function enableSchedule(dataRoot: string): Promise<void> {
+  const workspacePath = join(dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
+  const workspace = JSON.parse(await readFile(workspacePath, 'utf8'));
+  workspace.workspace.knowledgeMaintenance = maintenance;
+  await writeFile(workspacePath, JSON.stringify(workspace));
+  const userDir = join(dataRoot, 'users', team.owner.userId, 'config');
+  await mkdir(userDir, { recursive: true });
+  await writeFile(
+    join(userDir, 'user.jsonc'),
+    JSON.stringify({ schemaVersion: 1, knowledgeMaintenance: maintenance })
+  );
+}
+
+async function maintenanceThread(day: Day): Promise<string | undefined> {
+  const { items } = ok(
+    await day.core.call('thread.list', { workspaceId: team.workspaceId }, day.owner.session)
+  );
+  const found = items.filter(
+    (item: { entryPath: string; name: string }) =>
+      item.entryPath === 'knowledge-manager' && item.name === 'Knowledge maintenance'
+  );
+  return found.length === 1 ? found[0].id : undefined;
+}
+
+async function runsOf(day: Day): Promise<Run[]> {
+  const threadId = await maintenanceThread(day);
+  if (!threadId) return [];
+  const { runs } = ok(
+    await day.core.call(
+      'thread.timeline',
+      { workspaceId: team.workspaceId, threadId, view: 'runs' },
+      day.owner.session
+    )
+  );
+  return runs;
+}
+
+const scheduled = (runs: readonly Run[]) =>
+  runs.filter((run) => run.triggerSource?.summary === SCHEDULED);
+
+async function serverAudits(
+  core: Core
+): Promise<{ action: string; outcome: string; summary: string; actor: { kind: string } }[]> {
+  const found: { action: string; outcome: string; summary: string; actor: { kind: string } }[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = ok(
+      await core.call(
+        'audit.server-list',
+        { limit: 100, ...(cursor ? { cursor } : {}) },
+        administrator
+      )
+    );
+    found.push(...page.auditEvents);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return found;
+}
+
+async function workspaceAudits(day: Day) {
+  const found: { action: string; summary: string; actor: { kind: string } }[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = ok(
+      await day.core.call(
+        'audit.workspace-list',
+        { workspaceId: team.workspaceId, limit: 100, ...(cursor ? { cursor } : {}) },
+        day.owner.session
+      )
+    );
+    found.push(...page.auditEvents);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return found;
+}
+
+/** Waits until this many scheduled runs have settled, and no further run has started. */
+async function untilScheduled(day: Day, count: number): Promise<Run[]> {
+  const deadline = Date.now() + 90_000;
+  for (;;) {
+    const runs = scheduled(await runsOf(day));
+    const settled = runs.filter((run) => run.status === 'completed' || run.status === 'failed');
+    if (runs.length > count || (settled.length >= count && runs.length === settled.length))
+      return runs;
+    if (Date.now() > deadline) {
+      const audits = await serverAudits(day.core);
+      const skipped = audits
+        .filter((event) => event.action === 'knowledge.maintenance.schedule')
+        .map((event) => event.summary);
+      throw new Error(
+        `Expected ${count} scheduled runs, saw ${runs.length}. Skips: ${JSON.stringify(skipped)}. ${day.core.output().slice(-1500)}`
+      );
+    }
+    await sleep(250);
+  }
+}
+
+beforeAll(async () => {
+  team = await seedTeam();
+  provider = await startModelProvider();
+  await useModelProvider(team.dataRoot, provider);
+  const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  const { token } = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        ownerUserId: team.administrator.userId,
+        expiresAt: new Date(Date.now() + 30 * DAY_MS).toISOString(),
+      },
+      team.administrator.session
+    )
+  );
+  administrator = { authorization: `Bearer ${token}` };
+  await core.stop();
+}, 240_000);
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+it('asks for no maintenance while the daily schedule is off', async () => {
+  const { core } = await startDay(await copyRoot(team.dataRoot));
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    expect(marked(WORKSPACE_MARK)).toHaveLength(0);
+    expect(marked(USER_MARK)).toHaveLength(0);
+    await sleep(250);
+  }
+  await core.stop();
+}, 60_000);
+
+it('maintains a Workspace once each UTC day, and skips any other User', async () => {
+  provider.answer = () => ({
+    toolCalls: [
+      { name: 'knowledge_notebook_update', arguments: { summary: 'Nothing to change.' } },
+    ],
+  });
+  const root = await copyRoot(team.dataRoot);
+  await enableSchedule(root);
+  let day = await startDay(root);
+  const first = await untilScheduled(day, 1);
+  expect(first).toHaveLength(1);
+  expect(first[0]?.status).toBe('completed');
+  const threadId = await maintenanceThread(day);
+  const turn = ok(
+    await day.core.call(
+      'turn.read',
+      { workspaceId: team.workspaceId, threadId, turnId: first[0]?.id },
+      day.owner.session
+    )
+  );
+  expect(turn.internalExecution.knowledge).toMatchObject({
+    purpose: 'maintenance',
+    trigger: 'schedule',
+    ownerScope: { kind: 'workspace', workspaceId: team.workspaceId },
+  });
+  expect(marked(WORKSPACE_MARK)).toHaveLength(1);
+  expect(marked(USER_MARK)).toHaveLength(0);
+  expect(marked(SERVER_MARK)).toHaveLength(0);
+  const skips = (await serverAudits(day.core)).filter(
+    (event) => event.action === 'knowledge.maintenance.schedule'
+  );
+  expect(skips).toEqual([
+    expect.objectContaining({
+      outcome: 'denied',
+      summary: 'Scheduled User maintenance was skipped because this User is not the local User.',
+      actor: expect.objectContaining({ kind: 'system' }),
+    }),
+  ]);
+  const admitted = (await workspaceAudits(day)).filter(
+    (event) => event.action === 'knowledge.maintenance.admit' && event.summary === SCHEDULED
+  );
+  expect(admitted).toEqual([
+    expect.objectContaining({
+      actor: expect.objectContaining({ kind: 'system', id: 'knowledge-manager' }),
+    }),
+  ]);
+
+  ok(
+    await day.core.call(
+      'knowledge.maintain',
+      { workspaceId: team.workspaceId, instruction: 'A person asked.' },
+      day.owner.session
+    )
+  );
+  const afterPerson = await runsOf(day);
+  expect(scheduled(afterPerson)).toHaveLength(1);
+  expect(
+    afterPerson.filter((run) => run.triggerSource?.summary === 'Knowledge maintenance.')
+  ).toHaveLength(1);
+  const calls = marked(WORKSPACE_MARK).length;
+
+  await day.core.stop();
+  day = await startDay(day.core.dataRoot);
+  const quiet = Date.now() + 15_000;
+  let seen = false;
+  while (Date.now() < quiet) {
+    const runs = scheduled(await runsOf(day));
+    expect(runs.length).toBeLessThanOrEqual(1);
+    expect(marked(WORKSPACE_MARK)).toHaveLength(calls);
+    expect(marked(USER_MARK)).toHaveLength(0);
+    if (runs.length === 1) seen = true;
+    await sleep(250);
+  }
+  expect(seen).toBe(true);
+
+  await day.core.stop();
+  day = await startDay(day.core.dataRoot, 1);
+  const next = await untilScheduled(day, 2);
+  expect(next).toHaveLength(2);
+  expect(next.every((run) => run.status === 'completed')).toBe(true);
+  expect(marked(WORKSPACE_MARK)).toHaveLength(calls + 1);
+  expect(marked(USER_MARK)).toHaveLength(0);
+  await day.core.stop();
+}, 240_000);

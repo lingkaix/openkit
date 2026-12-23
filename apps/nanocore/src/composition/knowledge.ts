@@ -1,4 +1,5 @@
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
+import { createDailyKnowledgeMaintenance } from '../knowledge/daily-maintenance.js';
 import {
   createKnowledgeMaintenanceOperations,
   createNotebookMaintenance,
@@ -35,6 +36,7 @@ export function createKnowledgeModule(
     runtimeConfig: services.runtimeConfig,
   });
   const maintain = createNotebookMaintenance(services, gateway, turns);
+  const daily = createDailyKnowledgeMaintenance(services, gateway);
   return {
     owner: 'Knowledge',
     operations: {
@@ -66,7 +68,9 @@ export function createKnowledgeModule(
     },
     attention: createKnowledgeReviewAttentionSource(services.dataRoot),
     search: searchWorkspaceKnowledge(services.dataRoot),
+    start: daily.start,
     stop: async () => {
+      await daily.stop();
       await closeRetrievalServices();
       await shutdownFileWorker();
     },

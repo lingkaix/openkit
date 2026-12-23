@@ -233,6 +233,27 @@ function changePage(
 const workspaceIdOf = (owner: ContentOwner): string | undefined =>
   owner.kind === 'workspace' ? owner.workspaceId : undefined;
 
+/**
+ * Request ids the daily pass is about to send.
+ * Only that pass adds one, and only until its operation returns. A person cannot.
+ */
+const scheduledMaintenanceRequestIds = new Set<string>();
+
+/** Marks one maintenance request as started by the daily setting. */
+export function noteScheduledMaintenance(requestId: string): void {
+  scheduledMaintenanceRequestIds.add(requestId);
+}
+
+/** Drops that mark. The caller does this after the operation returns, including when it fails. */
+export function releaseScheduledMaintenance(requestId: string): void {
+  scheduledMaintenanceRequestIds.delete(requestId);
+}
+
+/** Whether this request id is the daily pass that is running now. */
+export function isScheduledMaintenance(requestId: string): boolean {
+  return scheduledMaintenanceRequestIds.has(requestId);
+}
+
 /** Gives the Knowledge Manager work on a notebook, and answers what became of it. */
 export type MaintainNotebook = (
   home: MaintainedNotebook,
@@ -570,7 +591,7 @@ export function createNotebookMaintenance(
           purpose: 'maintenance',
           ownerScope,
           baseRevision: notebook.revision,
-          trigger: 'request',
+          trigger: isScheduledMaintenance(task.input.requestId) ? 'schedule' : 'request',
           instructions,
           sourceRange: [],
           ...(asking ? { askingThreadId: asking.threadId } : {}),
@@ -668,6 +689,7 @@ export function createNotebookMaintenance(
         request: instructionsOf(home, task),
         asking: isAskedHere ? asking : null,
         ingress: context.ingress,
+        ...(isScheduledMaintenance(requestId) ? { trigger: 'schedule' as const } : {}),
         ...(asking && !isAskedHere
           ? {
               askingElsewhere: {
