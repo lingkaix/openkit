@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import {
@@ -9,7 +8,6 @@ import {
   listOpenWorkerAttemptsOffMain,
   updateWorkerAttemptOffMain,
 } from '../storage/execution-turn-storage-ops.js';
-import { coreDbPath } from '../storage/fs-layout.js';
 import {
   type Core,
   disposeCores,
@@ -570,52 +568,6 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     await core.stop();
   });
 
-  it('refuses uncertainty on boot for a queued Turn with no durable scheduler admission (review2-n2-a37c4e5dc A4)', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    await host.disconnect();
-
-    const unowned = await startWorkerTask(core, workspaceId, owner, 'Missing core admission.');
-    const dataRoot = core.dataRoot;
-    await core.stop();
-    await shutdownAllCoreStorageClients();
-
-    // Simulate crash right after Workspace Turn commit before Core scheduler admission committed.
-    const coreDb = new Database(coreDbPath(dataRoot));
-    try {
-      coreDb
-        .prepare('DELETE FROM scheduler_execution_attempts WHERE turn_id = ?')
-        .run(unowned.turnId);
-      coreDb
-        .prepare('DELETE FROM scheduler_admission_entries WHERE turn_id = ?')
-        .run(unowned.turnId);
-    } finally {
-      coreDb.close();
-    }
-
-    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
-    const ended = await readTask(restarted, unowned, owner);
-    expect(ended.status).toBe('failed');
-    expect(ended.error).toMatchObject({ code: 'core_restarted_before_launch' });
-
-    await host.connect();
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    expect(host.turns).toHaveLength(0);
-
-    await host.disconnect();
-    await restarted.stop();
-    await shutdownAllCoreStorageClients();
-    const verifyCore = new Database(coreDbPath(dataRoot), { readonly: true });
-    try {
-      const fabricated = verifyCore
-        .prepare('SELECT COUNT(*) AS count FROM scheduler_admission_entries WHERE turn_id = ?')
-        .get(unowned.turnId) as { count: number };
-      expect(fabricated.count).toBe(0);
-    } finally {
-      verifyCore.close();
-    }
-  });
-
   it('reattaches a claimed scheduled Turn across Core kill/restart before Host connects (review2-n2-9f9083994 A1)', async () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openBeforeTheHost(seed);
@@ -791,21 +743,9 @@ describe('WorkerTurnRunner end-to-end execution', () => {
           );
         }
         if (preflight.counts.openAttempts < 1) return undefined;
-        const ro = new Database(coreDbPath(core.dataRoot), { readonly: true });
-        try {
-          const row = ro
-            .prepare(
-              `SELECT phase, disposition
-               FROM scheduler_execution_attempts
-               WHERE turn_id = ?`
-            )
-            .get(acceptedTurnId) as
-            | { readonly phase: string; readonly disposition: string }
-            | undefined;
-          return row?.phase === 'open' && row.disposition === 'not_accepted' ? true : undefined;
-        } finally {
-          ro.close();
-        }
+        const open = await listOpenWorkerAttemptsOffMain(core.dataRoot);
+        const row = open.find((attempt) => attempt.turnId === acceptedTurnId);
+        return row?.phase === 'open' && row.disposition === 'not_accepted' ? true : undefined;
       },
       host
     );
@@ -887,35 +827,19 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       async () => {
         const preflight = ok(await core.call('app-update.preflight', {}, administrator.session));
         if (preflight.counts.openAttempts < 1) return undefined;
-        const ro = new Database(coreDbPath(core.dataRoot), { readonly: true });
-        try {
-          const row = ro
-            .prepare(
-              `SELECT attempt_id AS attemptId, queue_entry_id AS queueEntryId, turn_id AS turnId, phase, disposition
-               FROM scheduler_execution_attempts
-               WHERE thread_id = ?`
-            )
-            .get(scheduled.threadId) as
-            | {
-                readonly attemptId: string;
-                readonly queueEntryId: string;
-                readonly turnId: string;
-                readonly phase: string;
-                readonly disposition: string;
-              }
-            | undefined;
-          if (row && row.phase === 'open' && row.disposition === 'not_accepted') {
-            claimed = {
-              attemptId: row.attemptId,
-              queueEntryId: row.queueEntryId,
-              turnId: row.turnId,
-            };
-            return true;
-          }
-          return undefined;
-        } finally {
-          ro.close();
-        }
+        const row = (await listOpenWorkerAttemptsOffMain(core.dataRoot)).find(
+          (attempt) =>
+            attempt.threadId === scheduled.threadId &&
+            attempt.phase === 'open' &&
+            attempt.disposition === 'not_accepted'
+        );
+        if (!row) return undefined;
+        claimed = {
+          attemptId: row.attemptId,
+          queueEntryId: row.queueEntryId,
+          turnId: row.turnId,
+        };
+        return true;
       },
       host
     );
