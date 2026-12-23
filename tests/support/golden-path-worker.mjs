@@ -38,17 +38,19 @@ export const VAULT_KEY_PATH = '/run/openkit-golden/vault.key';
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 /**
- * Whether one public repository answers from where this runs. `refused` needs the words of the proxy of
- * the Sandbox: its own header on the answer, or its 403 to the CONNECT, which no other party can send.
- * Every other end is `failed`, because it says nothing about the rules.
+ * Whether one public repository answers from where this runs. `refused` needs the words of the rules of
+ * the Sandbox. A host with a rule answers a request that the rule does not allow with the header of the
+ * policy. A host without a rule never gets a connection: the Sandbox ends `connect` with EACCES, and a
+ * network that is down has other codes. Every other end is `failed`, because it says nothing about the
+ * rules. `says` keeps the reason of the connection, because the last line of git does not have it.
  */
 const REACH = `reach() {
   said=$(GIT_TERMINAL_PROMPT=0 GIT_TRACE_CURL=1 GIT_TRACE_CURL_NO_DATA=1 timeout 60 git ls-remote "$2" HEAD 2>&1)
   code=$?
   if [ $code = 0 ]; then end=answers
-  elif printf '%s' "$said" | grep -qiE 'recv header: x-openshell-policy:|connect tunnel failed, response 403|http code 403 from proxy'; then end=refused
+  elif printf '%s' "$said" | grep -qiE 'recv header: x-openshell-policy:|info: (immediate )?connect .*: permission denied'; then end=refused
   else end=failed; fi
-  printf '%s=%s\\n%s-says=%s %s\\n' "$1" $end "$1" $code "$(printf '%s' "$said" | grep '^fatal:' | tail -n 1)"
+  printf '%s=%s\\n%s-says=%s %s\\n' "$1" $end "$1" $code "$(printf '%s' "$said" | grep -E '^fatal:|Info: connect to ' | sed 's/^.*Info: //' | tail -n 2 | tr '\\n' ' ')"
 }`;
 
 /** What the Worker runs in its directory in the first Turn. It never prints the secret. */
