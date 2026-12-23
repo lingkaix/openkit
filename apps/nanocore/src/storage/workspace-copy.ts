@@ -49,7 +49,9 @@ export class WorkspaceCopy<T extends StorageReadTx = StorageReadTx> {
     readonly files: ReadonlySet<string>,
     readonly tx: T,
     /** A restore already holds the changes that its owners make to it. A backup never does. */
-    readonly restored = false
+    readonly restored = false,
+    /** Files of the Workspace that are not in the copy, because the disk did not give them back. */
+    readonly unreadable: ReadonlySet<string> = new Set()
   ) {
     this.owner = { kind: 'workspace', workspaceId };
   }

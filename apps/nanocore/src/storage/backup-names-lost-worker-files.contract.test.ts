@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -135,6 +135,41 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
       await rename(aside, file);
     };
   };
+  /** Changes the last byte of a text in a file by one bit. The answer puts it back. */
+  const flip = async (core: Core, path: string, text: string) => {
+    const file = join(placeOf(core), path);
+    const bytes = await readFile(file);
+    const at = bytes.indexOf(text) + text.length - 1;
+    expect(at, text).toBeGreaterThanOrEqual(text.length - 1);
+    bytes[at]! ^= 1;
+    const putBack = await lose(core, path, 'missing');
+    await writeFile(file, bytes);
+    return putBack;
+  };
+  /** Takes from Core the right to read a file, as a disk can lose the bytes of one. */
+  const close = async (core: Core, path: string) => {
+    const file = join(placeOf(core), path);
+    const { mode } = await stat(file);
+    await chmod(file, 0o000);
+    return () => chmod(file, mode & 0o777);
+  };
+  /** Backs the Workspace up, checks the backup, and restores it. Each names the same files. */
+  const namedByAll = async (core: Core): Promise<Lost[]> => {
+    const { workspaceId, owner } = seed.team;
+    const backupId = newBackupId();
+    const captured = ok(await backUp(core, backupId));
+    expect(captured.disposition).toBe('sealed');
+    const checked = ok(await ask(core, 'workspace.backup-verify', { backupId }));
+    expect(checked.disposition).toBe('verified');
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const restored = ok(
+      await ask(core, 'workspace.backup-restore', { backupId, acknowledgeLostSafety: true })
+    );
+    expect(restored.disposition).toBe('restored');
+    expect(lostIn(checked)).toEqual(lostIn(captured));
+    expect(lostIn(restored)).toEqual(lostIn(captured));
+    return lostIn(captured);
+  };
   const loseAll = async (core: Core, files: readonly Lost[]) => {
     const back: (() => Promise<void>)[] = [];
     for (const { path, state } of files) back.push(await lose(core, path, state));
@@ -220,6 +255,70 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     expect(lostIn(ok(await backUp(core)))).toEqual([]);
   }, 180_000);
 
+  it('names only the damaged one when a description of a package can still be read', async () => {
+    // A-STO-30, A-STO-95
+    const core = await start(await copyRoot(written));
+    const { turnId } = task;
+    const [record, index] = [`${contextOf(task)}.json`, join(contextOf(task), 'package.json')];
+    // Each of these is still JSON, and says something else about the package or the search.
+    for (const [path, text] of [
+      [record, 'contextPackageDigest'],
+      [record, 'retrievalTraceDigest'],
+      [index, 'fileInventory'],
+      [index, 'workerRequestItemId'],
+    ] as const) {
+      const putBack = await flip(core, path, text);
+      const backupId = newBackupId();
+      const named = lostIn(ok(await backUp(core, backupId)));
+      expect(named, text).toEqual([{ turnId, path, state: 'damaged' }]);
+      expect(lostIn(ok(await ask(core, 'workspace.backup-verify', { backupId }))), text).toEqual(
+        named
+      );
+      await putBack();
+    }
+    // Two copies of one deployment cannot run at once.
+    await core.stop();
+    // The index names a file that never was, and the record a search that never was.
+    for (const [path, text] of [
+      [index, 'instructions.md'],
+      [record, 'retrievalTraceRef'],
+    ] as const) {
+      const copy = await start(await copyRoot(written));
+      await flip(copy, path, text);
+      expect(await namedByAll(copy), text).toEqual([{ turnId, path, state: 'damaged' }]);
+      await copy.stop();
+    }
+  }, 300_000);
+
+  it('names the files that the disk does not give back any more', async () => {
+    // A-STO-30, A-STO-95
+    const core = await start(await copyRoot(written));
+    const { turnId } = task;
+    const place = placeOf(core);
+    const index = join(contextOf(task), 'package.json');
+    const kept = [
+      ...(await filesBelow(place, 'threads')).filter((path) => path !== index),
+      ...(await filesBelow(place, 'evidence/backend')).filter((path) =>
+        path.startsWith('evidence/backend/evb_')
+      ),
+    ];
+    const missing = (paths: readonly string[]) =>
+      inOrder(paths.map((path) => ({ turnId, path, state: 'missing' })));
+    const open: (() => Promise<void>)[] = [];
+    for (const path of kept) open.push(await close(core, path));
+    expect(kept.some((path) => path.includes('/retrieval-traces/'))).toBe(true);
+    expect(lostIn(ok(await backUp(core)))).toEqual(missing(kept));
+    // Without the index, their place says whose files they are.
+    open.push(await close(core, index));
+    expect(lostIn(ok(await backUp(core)))).toEqual(missing([...kept, index]));
+    for (const openAgain of open) await openAgain();
+    expect(lostIn(ok(await backUp(core)))).toEqual([]);
+
+    const path = join(contextOf(task), 'instructions.md');
+    await close(core, path);
+    expect(await namedByAll(core)).toEqual(missing([path]));
+  }, 300_000);
+
   it('is refused when Core lost something of its own', async () => {
     // A-STO-30
     const core = await start(await copyRoot(written));
@@ -230,8 +329,16 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     for (const path of await filesBelow(place, '.'))
       if ((await readFile(join(place, path))).includes(BUDGET)) files.push(path);
     expect(files).toHaveLength(1);
-    for (const state of ['missing', 'damaged'] as const) {
-      const putBack = await lose(core, files[0]!, state);
+    // An unknown file belongs to nobody, also in the directory of a package.
+    const unknown = join(contextOf(task), 'unknown.md');
+    await writeFile(join(place, unknown), 'Nobody placed this.');
+    for (const damage of [
+      () => lose(core, files[0]!, 'missing'),
+      () => lose(core, files[0]!, 'damaged'),
+      () => close(core, files[0]!),
+      () => close(core, unknown),
+    ]) {
+      const putBack = await damage();
       expect(await backUp(core)).toMatchObject({
         status: 409,
         body: { code: 'recovery_required' },
@@ -250,9 +357,13 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     const working = await startTask(core, workspaceId, owner);
     const turn = await workerTurn(host, working);
     const path = join(contextOf(working), 'instructions.md');
+    for (const damage of [() => close(core, path), () => lose(core, path, 'missing')]) {
+      const putBack = await damage();
+      const refused = await backUp(core);
+      expect(refused.status, refused.raw).toBe(409);
+      await putBack();
+    }
     await lose(core, path, 'missing');
-    const refused = await backUp(core);
-    expect(refused.status, refused.raw).toBe(409);
     accepted(await turn.finish());
     expect(await endOfTask(core, host, working, owner)).toMatchObject({ status: 'completed' });
     await host.disconnect();

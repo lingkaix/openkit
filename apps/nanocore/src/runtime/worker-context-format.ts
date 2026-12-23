@@ -102,58 +102,78 @@ export interface KeptContext {
 /** Reads a record with its index. Null when they do not name one and the same package. */
 export function readKeptContext(recordText: string, manifestText: string): KeptContext | null {
   const recorded = parsed(recordText);
-  const manifest = parsed(manifestText);
-  if (!recorded || !Array.isArray(manifest?.fileInventory)) return null;
+  const manifest = parsedIndex(manifestText);
+  if (!recorded || !manifest) return null;
   const { contextPackageDigest: digest, ...record } = recorded;
   const manifestBytes = Buffer.from(manifestText, 'utf8');
   if (digestOfContext(record, manifestBytes) !== digest) return null;
-  return { record, files: keptFiles(manifest, manifestBytes), trace: traceOf(record), digest };
+  const search = record.knowledgeSelectionInput;
+  return {
+    record,
+    files: keptFiles(manifest, manifestBytes),
+    trace: search
+      ? { reference: search.retrievalTraceRef, contentDigest: search.retrievalTraceDigest }
+      : null,
+    digest,
+  };
 }
 
-/** The search that a record names. */
-// biome-ignore lint/suspicious/noExplicitAny: a stored record is checked by its digest, not by its type.
-function traceOf({ knowledgeSelectionInput: search }: any): KeptContext['trace'] {
-  return search
-    ? { reference: search.retrievalTraceRef, contentDigest: search.retrievalTraceDigest }
-    : null;
-}
-
-/** The name of the record and of the index of a package, and what became of them. */
-type PartState = 'whole' | 'missing' | 'damaged';
-
-/** What a package still names after its record or its index was lost. Nothing proves it. */
+/** What is left of a package whose record and index do not agree, or are not both there. */
 export interface ContextRemains {
-  readonly record: PartState;
-  readonly index: PartState;
-  readonly files: readonly FileEntry[];
-  readonly trace: KeptContext['trace'];
+  /** What cannot be used any more. `package` stands for both, when nobody can tell which it is. */
+  readonly lost: readonly {
+    readonly part: 'record' | 'index' | 'package';
+    readonly state: 'missing' | 'damaged';
+  }[];
+  /** The files that must hold these bytes. Null when nothing proves the index that names them. */
+  readonly files: readonly FileEntry[] | null;
 }
 
 /**
- * Reads what is left of a package that `readKeptContext` cannot read. A text is null when its file is
- * missing. When both can be read and do not agree, nobody can tell which one is damaged.
+ * Tells which description of a package is lost, where `readKeptContext` finds no package. A text is
+ * null when its file is missing.
+ *
+ * A damaged description can still be read and name files that never were. So it counts only as far as
+ * Core knows it from elsewhere: `placed` are the digests of what Core placed for the Turn, and each
+ * covers the bytes of the index. `digest` is the package that the Worker got.
  */
 export function readContextRemains(
   recordText: string | null,
-  manifestText: string | null
+  manifestText: string | null,
+  known: { readonly digest: string | null; readonly placed: ReadonlySet<string> }
 ): ContextRemains {
+  const manifest = manifestText === null ? null : parsedIndex(manifestText);
+  const kept = manifest && keptFiles(manifest, Buffer.from(manifestText!, 'utf8'));
+  const files =
+    kept && known.placed.has(digestOfPlaced(placedFiles(kept, manifest.sourceFiles ?? [])))
+      ? kept
+      : null;
   const record = recordText === null ? null : parsed(recordText);
-  const manifest = manifestText === null ? null : parsed(manifestText);
-  const isIndex = Array.isArray(manifest?.fileInventory);
-  const stateOf = (text: string | null, isReadable: boolean): PartState =>
-    text === null ? 'missing' : isReadable ? 'whole' : 'damaged';
-  const states = { record: stateOf(recordText, !!record), index: stateOf(manifestText, isIndex) };
-  const agree = states.record !== 'whole' || states.index !== 'whole';
-  return {
-    ...(agree ? states : { record: 'damaged', index: 'damaged' }),
-    files: isIndex
-      ? manifest.fileInventory.filter(
-          (file: Partial<FileEntry> | null) =>
-            typeof file?.path === 'string' && typeof file.contentDigest === 'string'
-        )
-      : [],
-    trace: record ? traceOf(record) : null,
-  };
+  const isOther = known.digest !== null && record?.contextPackageDigest !== known.digest;
+  const lost: ContextRemains['lost'][number][] = [];
+  if (recordText === null) lost.push({ part: 'record', state: 'missing' });
+  else if (!record || files || isOther) lost.push({ part: 'record', state: 'damaged' });
+  if (manifestText === null) lost.push({ part: 'index', state: 'missing' });
+  else if (!manifest || (!files && known.placed.size > 0))
+    lost.push({ part: 'index', state: 'damaged' });
+  return { lost: lost.length > 0 ? lost : [{ part: 'package', state: 'damaged' }], files };
+}
+
+/** The index of a package. Null when the text is damaged so far that it is none. */
+function parsedIndex(text: string): {
+  readonly fileInventory: readonly FileEntry[];
+  readonly sourceFiles?: readonly OriginalEntry[];
+} | null {
+  const manifest = parsed(text);
+  const { fileInventory, sourceFiles = [] } = manifest ?? {};
+  const isIndex =
+    Array.isArray(fileInventory) &&
+    fileInventory.every(
+      (file) => typeof file?.path === 'string' && typeof file.contentDigest === 'string'
+    ) &&
+    Array.isArray(sourceFiles) &&
+    sourceFiles.every((source) => typeof source?.originalDigest === 'string');
+  return isIndex ? manifest : null;
 }
 
 /** The object that a stored text holds. Null when the text is damaged. */
@@ -161,6 +181,8 @@ export function readContextRemains(
 function parsed(text: string): any {
   try {
     const value = JSON.parse(text);
+    // Damage can leave text that is JSON and that no digest can stand for.
+    canonicalJsonText(value);
     return value !== null && typeof value === 'object' ? value : null;
   } catch {
     return null;

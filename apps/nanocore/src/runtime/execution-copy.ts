@@ -1,5 +1,4 @@
 import { join } from 'node:path';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
 import {
   BackendWorkspaceHandleReaderSchema,
@@ -32,6 +31,7 @@ import {
   readKeptExecutionStep,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
+import { readTurnRow } from './history-records.js';
 import { expectWorkerFile } from './kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
 import { contextPathRef, readContextRemains, readKeptContext } from './worker-context-format.js';
@@ -146,9 +146,23 @@ const workers: WorkspaceRecords = {
 
 const RETRIEVAL_TRACE = /^threads\/.+\/retrieval-traces\/[^/]+\.json$/;
 
-/** Whether Core placed a context for the Worker of a launch. */
-const hasContext = ({ snapshot }: { readonly snapshot: AgentEnvironmentPackage }) =>
-  snapshot.workspace.inputs.some(({ materialization }) => materialization?.slotId === 'context');
+/** What Core keeps for one Turn: the package of its Worker, and what its searches found. */
+const KEPT_FOR_TURN =
+  /^threads\/([^/]+)\/turns\/([^/]+)\/(?:(context-package)(?:\.json|\/.+)|retrieval-traces\/[^/]+\.json)$/;
+
+/** The digests of what Core placed as the context of each Turn, one for every launch. */
+async function placedContextsOf(copy: WorkspaceCopy): Promise<Map<string, Set<string>>> {
+  const placed = new Map<string, Set<string>>();
+  for (const { turnId, snapshot } of await packagesOf(copy))
+    for (const { materialization } of snapshot.workspace.inputs) {
+      if (materialization?.slotId !== 'context') continue;
+      const digests = placed.get(turnId) ?? new Set();
+      placed.set(turnId, digests);
+      if (typeof materialization.contentDigest === 'string')
+        digests.add(materialization.contentDigest);
+    }
+  return placed;
+}
 
 /**
  * What each Worker got to read, and which pages Core found for a Thread.
@@ -163,16 +177,20 @@ const contexts: WorkspaceRecords = {
   tables: [],
   paths: ['threads'],
   verify: async (copy) => {
-    const withContext = new Set(
-      (await packagesOf(copy)).filter(hasContext).map(({ turnId }) => turnId)
-    );
+    const placedContexts = await placedContextsOf(copy);
     const taken = new Set<string>();
+    /** Turns whose index is proven, so that it names every file of the package. */
+    const indexed = new Set<string>();
+    /** Traces that hold the bytes of their record. */
+    const whole = new Set<string>();
     for (const { threadId, turnId, digest } of listTakenContextsInTx(copy.tx)) {
       const directory = contextPathRef(threadId, turnId);
       const recordPath = `${directory}.json`;
       const indexPath = `${directory}/package.json`;
+      const placed = placedContexts.get(turnId);
       // Some releases placed no context, and kept no record of it.
-      if (!digest && !withContext.has(turnId) && !copy.files.has(recordPath)) continue;
+      if (!digest && !placed && !copy.files.has(recordPath) && !copy.unreadable.has(recordPath))
+        continue;
       taken.add(turnId);
       const expect = (path: string, state: ReturnType<WorkspaceCopy['stateOf']>) =>
         expectWorkerFile(copy, turnId, path, state);
@@ -183,38 +201,45 @@ const contexts: WorkspaceRecords = {
         throw new WorkspaceCopyFileError(
           `${recordPath} does not describe the package that the Worker of the Turn ${turnId} got.`
         );
-      const remains = context ? null : readContextRemains(record, index);
-      if (remains) {
-        expect(recordPath, remains.record);
-        expect(indexPath, remains.index);
-      }
-      const { files, trace } = (context ?? remains)!;
-      for (const file of files) {
+      const remains = context
+        ? { lost: [], files: context.files }
+        : readContextRemains(record, index, { digest, placed: placed ?? new Set() });
+      for (const { part, state } of remains.lost)
+        expect({ record: recordPath, index: indexPath, package: directory }[part], state);
+      for (const file of remains.files ?? []) {
         const path = `${directory}/${file.path}`;
         if (path !== indexPath) expect(path, copy.stateOf(path, file));
       }
-      if (!trace) continue;
-      const tracePath = retrievalTraceRelativePath(trace.reference);
-      const { contentDigest } = trace;
-      expect(
-        tracePath,
-        // An older record names the trace and not its bytes.
-        contentDigest
-          ? copy.stateOf(tracePath, { contentDigest })
-          : copy.files.has(tracePath)
-            ? 'whole'
-            : 'missing'
-      );
+      if (remains.files) indexed.add(turnId);
+      // Only a record that agrees with its index says where the search is.
+      if (!context?.trace) continue;
+      const tracePath = retrievalTraceRelativePath(context.trace.reference);
+      const { contentDigest } = context.trace;
+      // An older record names the trace and not its bytes.
+      const state = contentDigest
+        ? copy.stateOf(tracePath, { contentDigest })
+        : copy.files.has(tracePath)
+          ? 'whole'
+          : 'missing';
+      if (contentDigest && state === 'whole') whole.add(tracePath);
+      expect(tracePath, state);
     }
 
     const lost = new Set(copy.lostWorkerFiles.map(({ path }) => path));
+    // A file that Core could not read is one of a Worker by its place, when no index can say it.
+    for (const path of copy.unreadable) {
+      const [, threadId, turnId, isPackage] = KEPT_FOR_TURN.exec(path) ?? [];
+      if (!turnId || lost.has(path) || (isPackage && indexed.has(turnId))) continue;
+      if (readTurnRow(copy.tx, copy.owner, turnId)?.turn.threadId === threadId)
+        expectWorkerFile(copy, turnId, path, 'missing');
+    }
     for (const path of copy.filesBelow('threads')) {
       if (!RETRIEVAL_TRACE.test(path) || lost.has(path)) continue;
       try {
         readRetainedV1(JSON.parse(copy.readText(path)), (trace) => trace);
       } catch (error) {
-        const turnId = /\/turns\/([^/]+)\//.exec(path)?.[1];
-        if (!(error instanceof SyntaxError) || !turnId || !taken.has(turnId)) throw error;
+        const turnId = KEPT_FOR_TURN.exec(path)?.[2];
+        if (whole.has(path) || !turnId || !taken.has(turnId)) throw error;
         expectWorkerFile(copy, turnId, path, 'damaged');
       }
     }

@@ -301,14 +301,22 @@ export interface ClosedCopy {
   readonly databasePath: string;
   readonly files: Iterable<string>;
   readonly restored?: boolean | undefined;
+  /** Files that the disk did not give back, so the copy does not have them. */
+  readonly unreadable?: ReadonlySet<string> | undefined;
 }
 
 /** A copy with its database at the place where every backup has it. */
-const portableCopy = (workspaceId: string, root: string, files: Iterable<string>): ClosedCopy => ({
+const portableCopy = (
+  workspaceId: string,
+  root: string,
+  files: Iterable<string>,
+  unreadable?: ReadonlySet<string>
+): ClosedCopy => ({
   workspaceId,
   root,
   databasePath: join(root, ...PORTABLE_WORKSPACE_DB_RELATIVE_PATH.split('/')),
   files,
+  unreadable,
 });
 
 export function readClosedCopy<T>(
@@ -318,7 +326,9 @@ export function readClosedCopy<T>(
   const files = new Set(input.files);
   files.delete(relative(input.root, input.databasePath).replaceAll(sep, '/'));
   return readWorkspaceCopyDatabase(input.databasePath, (tx) =>
-    read(new WorkspaceCopy(input.workspaceId, input.root, files, tx, input.restored))
+    read(
+      new WorkspaceCopy(input.workspaceId, input.root, files, tx, input.restored, input.unreadable)
+    )
   );
 }
 
@@ -529,10 +539,28 @@ function findBackupOfRequest(
   return null;
 }
 
-/** Copies the databases, files and directories of a Workspace that nobody writes to. */
+/** What the system says when a disk or a file system does not give the bytes of a file back. */
+const UNREADABLE = new Set([
+  'EIO',
+  'ENODATA',
+  'EBADMSG',
+  'EUCLEAN',
+  'EILSEQ',
+  'EREMOTEIO',
+  'EACCES',
+  'EPERM',
+]);
+
+/**
+ * Copies the databases, files and directories of a Workspace that nobody writes to.
+ *
+ * With `unreadable`, a file that the disk does not give back is left out and named there with the
+ * error. The caller decides what its loss means. Any other failure ends the copy.
+ */
 export async function copyWorkspaceTree(
   walked: WalkedWorkspaceBackupSource,
-  stageDir: string
+  stageDir: string,
+  unreadable?: Map<string, unknown>
 ): Promise<ReturnType<typeof measureTree>> {
   const target = (path: string) => {
     const absolute = join(stageDir, ...path.split('/'));
@@ -554,7 +582,15 @@ export async function copyWorkspaceTree(
     syncInstalledFile(copy);
   }
   for (const { relPath, sourcePath, bytes, mode } of walked.regularFiles) {
-    const measured = measureCanonicalFile(sourcePath);
+    let measured: ReturnType<typeof measureCanonicalFile>;
+    try {
+      // This only reads the source, so its failure says nothing about the destination.
+      measured = measureCanonicalFile(sourcePath);
+    } catch (error) {
+      if (!unreadable || !UNREADABLE.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      unreadable.set(relPath, error);
+      continue;
+    }
     if (measured.byteLength !== bytes) {
       throw new WorkerTaskError(
         'recovery_required',
@@ -575,7 +611,11 @@ export async function copyWorkspaceTree(
     chmodSync(join(stageDir, ...path.split('/')), mode);
 
   const staged = measureTree(stageDir);
-  const expected = new Set([...databases, ...walked.regularFiles].map(({ relPath }) => relPath));
+  const expected = new Set(
+    [...databases, ...walked.regularFiles]
+      .map(({ relPath }) => relPath)
+      .filter((path) => !unreadable?.has(path))
+  );
   if (
     staged.files.length !== expected.size ||
     staged.files.some(({ path }) => !expected.has(path))
@@ -611,15 +651,28 @@ export async function captureWorkspaceBackupAsync(
   const verified = await publishWorkspaceBackup(
     input,
     async (stageDir) => {
-      const staged = await copyWorkspaceTree(walked, stageDir);
+      const unreadable = new Map<string, unknown>();
+      const staged = await copyWorkspaceTree(walked, stageDir, unreadable);
+      for (const [path, error] of unreadable)
+        console.warn(`Workspace ${workspaceId}: the disk did not give back ${path}.`, error);
       // The owners read the copy before its manifest is written, so the manifest names every loss.
       const lost = await findLostWorkerFiles(
         portableCopy(
           workspaceId,
           stageDir,
-          staged.files.map(({ path }) => path)
+          staged.files.map(({ path }) => path),
+          new Set(unreadable.keys())
         )
       );
+      // Only the owner of a file can say that the Workspace goes on without it.
+      const named = new Set(lost.map(({ path }) => path));
+      for (const [path, cause] of unreadable)
+        if (!named.has(path))
+          throw new WorkerTaskError(
+            'recovery_required',
+            `A file of this Workspace cannot be read: ${path}`,
+            { cause }
+          );
       return {
         knowledgeBaseIds: input.knowledgeBaseIds,
         inventory: [...staged.files],
