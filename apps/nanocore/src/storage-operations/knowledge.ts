@@ -2575,6 +2575,9 @@ function userProposalDraftSemanticInput(proposal: {
   readonly baseRevision: string;
   readonly candidateRevision: string;
   readonly contentDigest: string;
+  readonly producer: ActorRef;
+  readonly sourceReferences: readonly string[];
+  readonly rationale: string;
 }): Readonly<Record<string, unknown>> {
   return {
     userId: proposal.userId,
@@ -2583,6 +2586,9 @@ function userProposalDraftSemanticInput(proposal: {
     baseRevision: proposal.baseRevision,
     candidateRevision: proposal.candidateRevision,
     contentDigest: proposal.contentDigest,
+    producer: proposal.producer,
+    sourceReferences: proposal.sourceReferences,
+    rationale: proposal.rationale,
   };
 }
 
@@ -2745,28 +2751,28 @@ function readUserMemoryHeadInTx(
     });
   }
   if (admission.authority.kind === 'proposal') {
-    const propRow = tx.get<RawUserProposalRow>(
-      `SELECT user_id, proposal_id, proposal_digest, base_revision, candidate_revision,
-              content_digest, record_json, reviews_json, schema_version, created_at, updated_at
-       FROM user_memory_proposals
-       WHERE proposal_id = ?`,
-      admission.authority.proposalId
+    const verifiedProposal = verifyUserProposalEvidenceInTx(
+      tx,
+      userId,
+      admission.authority.proposalId,
+      stage
     );
-    if (!propRow) {
+    if (!verifiedProposal) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Knowledge',
         check: 'user-head-proposal-missing',
         stage,
       });
     }
-    const decoded = decodeRawUserProposalRow(userId, propRow, stage);
-    const accepted = decoded.reviews.find(
+    const accepted = verifiedProposal.reviews.find(
       (entry) => entry.decision === 'accepted' && entry.requestId === admitRow.request_id
     );
     if (
       !accepted ||
-      decoded.proposal.candidateRevision !== row.notebook_commit ||
-      accepted.decidedAt !== row.updated_at
+      verifiedProposal.proposal.candidateRevision !== row.notebook_commit ||
+      accepted.decidedAt !== row.updated_at ||
+      !verifiedProposal.acceptedAdmission ||
+      !isDeepStrictEqual(verifiedProposal.acceptedAdmission, admission)
     ) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Knowledge',
