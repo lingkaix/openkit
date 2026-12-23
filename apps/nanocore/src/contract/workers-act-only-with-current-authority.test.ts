@@ -116,10 +116,11 @@ describe('the credential of a Worker', () => {
     const running = await workerTurn(host, second);
     for (const report of [
       await submitReport(ended, 'late'),
-      await ended.finish(),
       await ended.finish(COMPLETED, running.lineage),
     ])
       expect([401, 403]).toContain(report.status);
+    // A Worker that lost the answer to its final report can learn that Core has it already.
+    expect([401, 403, 409]).toContain((await ended.finish()).status);
     expect((await ended.infer('Late?')).status).toBeGreaterThanOrEqual(400);
     expect(timesAsked('Late?')).toBe(0);
     expect(await artifacts(core)).toHaveLength(0);
