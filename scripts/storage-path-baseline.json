@@ -36,9 +36,6 @@
   "runtime/goal-task-policy-context.ts": {
     "native-database": 10
   },
-  "runtime/harness-login-authority.ts": {
-    "native-database": 3
-  },
   "runtime/nanohost-runtime-target-records.ts": {
     "native-database": 2
   },
@@ -50,9 +47,6 @@
   },
   "runtime/worker-checkpoints.ts": {
     "native-database": 1
-  },
-  "runtime/worker-control-final-receipt.ts": {
-    "native-database": 2
   },
   "runtime/worker-storage-binding-records.ts": {
     "native-database": 6
@@ -103,10 +97,6 @@
   },
   "storage/nanohost-transport-storage-ops.ts": {
     "native-database": 1
-  },
-  "storage/nanohost-worker-binding.ts": {
-    "native-database": 1,
-    "transaction": 1
   },
   "storage/native-thread-login.ts": {
     "native-database": 1

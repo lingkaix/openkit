@@ -3,10 +3,12 @@ import type {
   AgentEnvironmentCredentialDeclaration,
   AgentEnvironmentPackage,
 } from '@openkit/config-schema';
+import type { z } from 'zod';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { type NativeThreadLogin, nextNativeThreadLogin } from '../storage/native-thread-login.js';
+import type { HarnessLoginContextSchema } from '../storage/vault-native-codecs.js';
 import { readHarnessLoginThreadFromWorkerOffMain } from '../vault/vault-storage.js';
 import type { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import type { readSchedulerRetirementSelectionContext } from './execution-attempt-records.js';
@@ -17,7 +19,7 @@ import type { WorkerGovernanceNativeResume } from './worker-governance-backend.j
 
 /** Exact native predecessor correlation, never old Login permission or a refresh selector. */
 export interface HarnessLoginReplacement {
-  readonly context: import('./harness-login-authority.js').HarnessLoginContext;
+  readonly context: z.infer<typeof HarnessLoginContextSchema>;
   readonly nativeResume: WorkerGovernanceNativeResume;
   readonly previousReceiptId: string;
   /** Complete canonical departure history frozen before governed access. */

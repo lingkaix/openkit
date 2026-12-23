@@ -212,8 +212,6 @@
     "src/turn-error-presentation.test.ts": 21,
     "src/vault/codex-login-refresh.test.ts": 43,
     "src/vault/credential-writer.test.ts": 9,
-    "src/vault/delegated-refresh-authority.test.ts": 27,
-    "src/vault/login-selection.test.ts": 16,
     "src/vault/vault-backend.test.ts": 9,
     "src/vault/vault-encrypted-file-backend.test.ts": 306,
     "src/vault/vault-encrypted-file-store.test.ts": 45,

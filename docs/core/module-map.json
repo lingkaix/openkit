@@ -1672,7 +1672,6 @@
         "apps/nanocore/src/runtime/worker-backend-session-records.ts",
         "apps/nanocore/src/runtime/worker-backend-sessions.ts",
         "apps/nanocore/src/runtime/worker-checkpoints.ts",
-        "apps/nanocore/src/runtime/worker-control-final-receipt.ts",
         "apps/nanocore/src/runtime/worker-control-rebuild.ts",
         "apps/nanocore/src/runtime/worker-control-records.ts",
         "apps/nanocore/src/runtime/worker-control-rejected-evidence-codecs.ts",
@@ -1718,8 +1717,6 @@
         "apps/nanocore/src/storage/nanohost-recovery-native.ts",
         "apps/nanocore/src/storage/nanohost-retirement-native.ts",
         "apps/nanocore/src/storage/nanohost-simulator-final.ts",
-        "apps/nanocore/src/storage/nanohost-submitted-lease.ts",
-        "apps/nanocore/src/storage/nanohost-worker-binding.ts",
         "apps/nanocore/src/storage/openai-agents-port.ts",
         "apps/nanocore/src/storage/recurring-portable-history.ts",
         "apps/nanocore/src/storage/recurring-records.ts",
@@ -1949,11 +1946,6 @@
           ]
         },
         {
-          "id": "P151",
-          "path": "apps/nanocore/src/storage/nanohost-submitted-lease.ts",
-          "exports": ["readRetainedNanoHostSubmission"]
-        },
-        {
           "id": "P159",
           "path": "apps/nanocore/src/storage/server-work-intents.ts",
           "exports": [
@@ -2113,7 +2105,6 @@
         "apps/nanocore/src/bootstrap/vault.ts",
         "apps/nanocore/src/providers/vault-credential-resolver.ts",
         "apps/nanocore/src/runtime/credential-helper-exchange.ts",
-        "apps/nanocore/src/runtime/harness-login-authority.ts",
         "apps/nanocore/src/runtime/harness-login-selection.ts",
         "apps/nanocore/src/runtime/provider-credential-binding.ts",
         "apps/nanocore/src/runtime/worker-credential-authority.ts",
@@ -2153,11 +2144,6 @@
           "id": "P69",
           "path": "apps/nanocore/src/storage/vault-derived-native.ts",
           "exports": ["sealWorkspaceVaultInTx", "sealWorkspaceVaultOffMain"]
-        },
-        {
-          "id": "P125",
-          "path": "apps/nanocore/src/runtime/harness-login-authority.ts",
-          "exports": ["readHarnessLoginBinding"]
         },
         {
           "id": "P126",

@@ -24,7 +24,6 @@ import {
 } from '../storage/control-store-input.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import type { NanoHostRecoveryLease } from '../storage/nanohost-submitted-lease.js';
 import {
   type StorageDecision,
   type StorageReceiptLookup,
@@ -2955,115 +2954,6 @@ export function commitKernelInputProofInDb(
     [receipt.receiptDigest]
   );
   return { state: 'settled', receipt };
-}
-
-/** One proof occurrence per original Worker submission, including a pre-contact refusal. */
-function workerInputProofOccurrence(db: CoreDb, grant: ExecutionGrant) {
-  const occurrence = {
-    deploymentId: readDataRootLayoutMarker(db.dataRoot).deploymentId,
-    sourceOwner: grant.backendId,
-    verb: 'apply-execution-proof',
-    occurrenceKey: `worker-input:${grant.operationId}`,
-  } as const;
-  return { ...occurrence, requestId: storageRequestId(occurrence) };
-}
-
-/** Only callers holding verified receiver or original no-contact evidence can settle the selection. */
-export function commitWorkerInputFinding(
-  db: CoreDb,
-  lease: NanoHostRecoveryLease,
-  finding:
-    | { kind: 'consumed'; deploymentId: string; inputDigest: string; digest: string }
-    | { kind: 'non-submission'; digest: string }
-): boolean {
-  const { attempt, grant } = lease;
-  const obligation = readKernelInputObligation(db, grant, {
-    owner: { kind: 'workspace', workspaceId: attempt.workspaceId },
-    inputId: attempt.turnId,
-  });
-  if (!obligation) return finding.kind === 'non-submission';
-  const { ref, original, selected } = obligation;
-  const occurrence = workerInputProofOccurrence(db, grant);
-  if (finding.kind === 'consumed' && occurrence.deploymentId !== finding.deploymentId) return false;
-  const proof = {
-    ...(finding.kind === 'consumed'
-      ? ({ kind: 'intake', finding: 'consumed', boundary: 'receiver-read-back' } as const)
-      : ({
-          kind: 'non-submission',
-          reason: 'refused-before-contact',
-          boundary: 'original-preparation',
-        } as const)),
-    selected,
-    obligation: ref,
-    evidence: { backendId: grant.backendId, ref: occurrence.occurrenceKey, digest: finding.digest },
-  };
-  const { span } = original;
-  const decision = commitKernelInputProofInDb(
-    db,
-    {
-      ...original,
-      carriage: {
-        operation: 'submit',
-        requestId: grant.operationId,
-        sequence: null,
-        bindingRef: grant.bindingRef,
-      },
-      inspectedStep: ref,
-      control: { ...original.control, kind: 'observe' },
-      span: {
-        ...span,
-        spanId: sha256Hex(occurrence.occurrenceKey).slice(0, 16),
-        name: 'Worker input evidence',
-        links: [
-          {
-            traceId: span.traceId,
-            spanId: span.spanId,
-            flags: 0,
-            attributes: [],
-            droppedAttributesCount: 0,
-          },
-        ],
-      },
-    },
-    {
-      ...occurrence,
-      target: grant,
-      expectedGeneration: grant.generation,
-      inputDigest: sha256CanonicalJson(proof),
-    },
-    proof,
-    true,
-    (received, target) =>
-      isDeepStrictEqual(target, grant) &&
-      received.evidence?.digest === finding.digest &&
-      selected.order === 0 &&
-      selected.originalInvocationId === grant.turnId &&
-      (finding.kind === 'non-submission' ||
-        isDeepStrictEqual(original.control.inputRefs, [
-          grant.inputRef,
-          `sha256:${finding.inputDigest}`,
-        ]))
-  );
-  return decision.state === 'settled';
-}
-
-export function readKernelInputObligation(
-  db: CoreDb,
-  grant: ExecutionGrant,
-  input: Pick<SelectedExecutionInput['input'], 'owner' | 'inputId'>
-) {
-  const ref = { execution: grant.execution, stepId: kernelInputObligationId({ grant, input }) };
-  if (
-    !db.db.get(
-      sql`SELECT 1 FROM control_execution_steps WHERE execution_id=${ref.execution.executionId} AND step_id=${ref.stepId}`
-    )
-  )
-    return null;
-  const original = readRetainedExecutionJournalIntent(db, ref);
-  const fact = original.carriage.kernelInput;
-  if (fact?.kind !== 'input-obligation' || !isDeepStrictEqual(fact.selected.grant, grant))
-    throw new Error('Conflicting kernel input obligation.');
-  return { ref, original, selected: fact.selected };
 }
 
 /** Derives the strongest retained finding for one input. A later unknown never weakens it. */
