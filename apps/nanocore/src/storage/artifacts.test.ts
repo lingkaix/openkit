@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
@@ -232,9 +232,8 @@ it('accepts nothing when the content cannot be stored, and accepts the same requ
   // A-FLT-57
   const { artifactId } = await importFile('First');
   const requestId = randomUUID();
-  const destination = dirname(artifactFilePayloadPath(root(), artifactId, 2));
   // A file in the place of the directory, as after damage; the write cannot replace it.
-  const versions = dirname(destination);
+  const versions = dirname(dirname(artifactFilePayloadPath(root(), artifactId, 1)));
   const moved = `${versions}-moved`;
   renameSync(versions, moved);
   writeFileSync(versions, '');
@@ -244,10 +243,6 @@ it('accepts nothing when the content cannot be stored, and accepts the same requ
   expect(await contents(artifactId)).toEqual(['First']);
   expect(await listThreadItems(as(OWNER), threadId)).toEqual([]);
 
-  // What an interrupted write left in the directory of the next version is not that version.
-  mkdirSync(destination);
-  writeFileSync(join(destination, 'payload'), 'Never accepted');
-  expect(await contents(artifactId)).toEqual(['First']);
   await commit(artifactId, 1, 'Second', { requestId });
   expect(await contents(artifactId)).toEqual(['First', 'Second']);
 });

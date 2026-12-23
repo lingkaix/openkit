@@ -338,15 +338,17 @@ function versionsWithoutRow(tx: StorageReadTx, workspaceRoot: string) {
   const artifacts = join(workspaceRoot, 'artifacts');
   return directoriesIn(artifacts).flatMap((artifactId) => {
     const versions = join(artifacts, artifactId, 'versions');
-    const accepted = tx
-      .all<{ readonly version: number }>(
-        'SELECT accepted_version_id AS version FROM artifact_version_heads WHERE artifact_id = ?',
-        artifactId
-      )
-      .map(({ version }) => version);
-    const current = Math.max(0, ...accepted);
+    const current = currentArtifactVersion(tx, artifactId) ?? 0;
+    const accepted = new Set(
+      tx
+        .all<{ readonly version: number }>(
+          'SELECT accepted_version_id AS version FROM artifact_version_heads WHERE artifact_id = ?',
+          artifactId
+        )
+        .map(({ version }) => version)
+    );
     return directoriesIn(versions)
-      .filter((version) => !accepted.includes(Number(version)))
+      .filter((version) => !accepted.has(Number(version)))
       .map((version) => {
         const directory = join(versions, version);
         // Versions are accepted one after the other, so an accepted later one proves this one too.
