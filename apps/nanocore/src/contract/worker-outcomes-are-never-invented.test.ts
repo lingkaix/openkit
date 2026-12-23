@@ -249,6 +249,13 @@ describe('the files a Host sends for a Worker', () => {
       host.worker = (turn) => leave(turn, 3);
       const third = await startTask(core, workspaceId, owner, first.threadId);
       expect((await endOfTask(core, host, third, owner)).status).toBe('completed');
+      expect(await filesOf(core, third.turnId)).toContainEqual(
+        expect.objectContaining({
+          action: 'files.capture.published',
+          outcome: 'succeeded',
+          summary: expect.not.stringContaining('no_new_head'),
+        })
+      );
 
       await core.kill();
       await host.disconnect();
@@ -257,6 +264,13 @@ describe('the files a Host sends for a Worker', () => {
       host.worker = (turn) => leave(turn, 4);
       const fourth = await startTask(again, workspaceId, owner, first.threadId);
       expect((await endOfTask(again, host, fourth, owner)).status).toBe('completed');
+      expect(await filesOf(again, fourth.turnId)).toContainEqual(
+        expect.objectContaining({
+          action: 'files.capture.published',
+          outcome: 'succeeded',
+          summary: expect.not.stringContaining('no_new_head'),
+        })
+      );
       await host.disconnect();
       await again.stop();
     },
