@@ -50,8 +50,8 @@ pub const IMAGE_SEED_EXTRACTION_FAILED: &str = "private Docker seed extraction f
 
 const METADATA_NAME: &str = "identity.json";
 const PURGED_PREFIX: &str = ".purged-";
-/// How many proofs of a finished removal this Host keeps. A further removal drops the oldest one,
-/// and a repeat of that old purge is then unknown. Core asks again for minutes only, until the
+/// How many proofs of a finished removal this Host keeps. A further removal drops the one with the
+/// oldest change time, and a repeat of that purge is then unknown. Core asks again for minutes only, until the
 /// deadline of its deletion.
 const MAX_PURGE_PROOFS: usize = if cfg!(test) { 8 } else { 1_024 };
 const MAX_TARGETS: usize = 32;
@@ -993,7 +993,9 @@ impl PersistentVolumeStore {
             })
     }
 
-    /// Drops the oldest proofs, so that one more stays inside the bound.
+    /// Drops proofs, so that one more stays inside the bound. The oldest change time goes first and
+    /// equal times go by name, so a clock that was set back can cost a newer proof. The repeat of
+    /// its purge is then unknown, never falsely purged.
     fn make_room_for_purge_proof(&self) -> io::Result<()> {
         let mut proofs = Vec::new();
         for entry in fs::read_dir(&self.root)? {
@@ -4702,14 +4704,14 @@ mod tests {
     }
 
     #[test]
-    fn purge_keeps_a_bounded_number_of_proofs_and_drops_the_oldest() {
+    fn purge_keeps_a_bounded_number_of_proofs_and_drops_the_oldest_change_time() {
         let root = temporary_root();
         let mut store = test_store(&root);
         for index in 0..=MAX_PURGE_PROOFS {
             let storage_ref = format!("storage-{index}");
             detached_volume(&mut store, &storage_ref, 1);
             assert_eq!(store.purge(&storage_ref, 1)["state"], "purged");
-            // The change time of a file can be as coarse as one kernel tick.
+            // The order is the change time, which can be as coarse as one kernel tick.
             sleep(Duration::from_millis(20));
         }
         assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_PURGE_PROOFS);

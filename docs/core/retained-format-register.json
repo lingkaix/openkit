@@ -49,7 +49,7 @@
       "predecessorOwner": "L; X",
       "class": "canonical product record",
       "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; J(workspace)",
-      "readerBoundary": "C/storage/control-store-product-records.ts checks markers and exact Workspace identity before payload decoding; descriptive additions remain readable",
+      "readerBoundary": "C/storage-operations/workspace.ts checks markers and exact Workspace identity before payload decoding; descriptive additions remain readable",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "W/workspace-record.json is not current authority; no release-pair fixture is qualified."
     },
@@ -59,7 +59,7 @@
       "predecessorOwner": "L/D; X; pre-reset Thread visibility owner; pre-reset internal agent runtime owner",
       "class": "canonical scope-owned product records",
       "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; J(scope)",
-      "readerBoundary": "C/storage/control-store-product-records.ts and C/storage/retained-work-metadata-v1.ts check the marker, exact owner and lineage. C/storage/work-turn-admission-read.ts resolves the Thread report by run and verifies the T1 participant, generation, launch, package and storage attachment before resume. Turn internalExecution retains role/model/context/threshold, selected nullable profileId and effective initial limits. P/src/models/thread.ts and C/storage/retained-work-events-v1.ts retain the optional `segment` and `segmentation` reader reservations. Turn.runOccurrenceId selects the original T1. The launch ID is retained only in the admission and evidence. Portable history excludes Thread binding and physical attachment authority. The archive verifies context coverage from T1 and published environment packages.",
+      "readerBoundary": "C/runtime/history-records.ts and C/storage/retained-work-metadata-v1.ts check the marker, exact owner and lineage. C/runtime/execution-step-journal.ts retains the run of the Thread report that a Turn resumed from (`sourceReportRunId`). Turn internalExecution retains role/model/context/threshold, selected nullable profileId and effective initial limits. P/src/models/thread.ts and C/storage/retained-work-events-v1.ts retain the optional `segment` and `segmentation` reader reservations. Turn.runOccurrenceId selects the original T1. The launch ID is retained only in the admission and evidence. Portable history excludes Thread binding and physical attachment authority. The archive verifies context coverage from T1 and published environment packages.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Stale thread.json/turn.json files grant no authority; absent historical internal metadata is not synthesized. New continuous Assistant conversations produce `segment` and `segmentation`; native admission checks successor lineage and boundary-only rollover. Historical absence is not a default and is not a clear. Settled product Thread outputs still omit the reservations (`packages/app-api-schemas/src/thread-projection.ts`). Boundary-only rollover has native component coverage; no release-pair qualification is claimed."
     },
@@ -69,7 +69,7 @@
       "predecessorOwner": "L/E; X; docs/core/protocol.md",
       "class": "canonical ordered product history",
       "versionMarkerOrIdentity": "Descriptor schema_version 1; Item/event body schemaVersion 1; closed representation tag; J(scope)",
-      "readerBoundary": "C/storage/control-store-product-records.ts validates descriptor marker, owner, digest and bytes before C/storage/retained-work-{items,events}-v1.ts decodes the body",
+      "readerBoundary": "C/runtime/history-records.ts checks the marker before C/storage/retained-work-items-v1.ts and C/storage/retained-work-events-v1.ts decode the body",
       "fixtureSources": "P/conformance/{item,event-envelope}.json",
       "gapOrLimit": "JSONL logs are not current authority. Wire examples do not replace stored-body or cross-release fixtures."
     },
@@ -109,7 +109,7 @@
       "predecessorOwner": "B; X",
       "class": "canonical restore/MOVE ownership, decisions and restart evidence",
       "versionMarkerOrIdentity": "schema_version 1; core-workspace-recovery/v1; J(core)",
-      "readerBoundary": "C/storage/workspace-recovery-journal.ts binds the exact admission/revision, candidate and original proof to the journal scope and stage; the existing byte owner verifies Core content identity and digest. Journal order is not admission revision, and logical completion is not physical close",
+      "readerBoundary": "C/storage-operations/workspace.ts and C/runtime/execution-journal.ts bind the exact admission/revision, candidate and original proof to the journal scope and stage; the existing byte owner verifies Core content identity and digest. Journal order is not admission revision, and logical completion is not physical close",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "No predecessor table, fallback or temporary proof-file codec; bundle presence alone grants no authority. Current restart tests do not qualify a release pair."
     },
@@ -119,7 +119,7 @@
       "predecessorOwner": "G; X; pre-reset knowledge notebook editing owner",
       "class": "canonical publication selection and exact candidate/review history",
       "versionMarkerOrIdentity": "record_json schemaVersion 1; Review entry schemaVersion 1; J(workspace) current baseline",
-      "readerBoundary": "C/storage/control-store-knowledge-heads.ts checks markers and exact publication/candidate identity; ordered Reviews preserve their original bytes. C/storage/control-store-knowledge.ts prepares fresh initial authority before the native baseline transaction",
+      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts check markers and exact publication/candidate identity; ordered Reviews preserve their original bytes.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Proposal remains distinct from a published Page; its `kp_` id hashes the canonical `{ownerScope,requestId}` tuple with the complete scope object. Candidate Git refs and exact schema bytes remain evidence. Files and Git refs alone never select publication or provide fallback authority."
     },
@@ -139,7 +139,7 @@
       "predecessorOwner": "I; pre-reset multi-user Workspace owner; pre-reset remote auth credential bootstrap owner",
       "class": "canonical authority, including externally encoded authentication values",
       "versionMarkerOrIdentity": "J(core) and J(workspace) baseline for scalar/library encodings (`workspace_invitations` adds nullable unique `code_digest` and nullable `invitee_user_id` for unredeemed or revoked link rows); OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml",
-      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data; C/auth/workspace-membership-native.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed",
+      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data; C/storage-operations/workspace.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed",
       "fixtureSources": "C/auth/identity.test.ts",
       "gapOrLimit": "No per-row original library writer version. Library replacement requires qualified decoding or an accepted one-way migration when continuity applies; current revocation/journal checks do not prove carry-forward."
     },
@@ -159,7 +159,7 @@
       "predecessorOwner": "docs/core/policy.md; pre-reset audit usage and evidence owner",
       "class": "canonical decision evidence",
       "versionMarkerOrIdentity": "J(core) current baseline; required schema_version 1",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks the marker before JSON decoding and validates the frozen decision core; summaries tolerate descriptive additions. Native containment decisions in C/storage/core-journal-native.ts record system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}`, action `security.containment` and enforcement point `security.containment@admit`, with retained context linking execution, Workspace, process, sensor Audit and template",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks the marker before JSON decoding and validates the frozen decision core; summaries tolerate descriptive additions. Containment decisions record system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}`, action `security.containment` and enforcement point `security.containment@admit`, with retained context linking execution, Workspace, process, sensor Audit and template",
       "fixtureSources": "C/policy/retained-records-v1.test.ts",
       "gapOrLimit": "Policy revision and row format remain separate; no predecessor conversion or release-pair qualification."
     },
@@ -169,7 +169,7 @@
       "predecessorOwner": "pre-reset audit usage and evidence owner",
       "class": "retained evidence",
       "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) through 0001_supply_publication_audit (nullable supply_publication_json with version 1); boot and Vault Audit retain their separate marker boundaries",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Native containment Audit records in C/storage/core-journal-native.ts use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
       "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/catalog/supply-storage.contract.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
     },
@@ -199,7 +199,7 @@
       "predecessorOwner": "docs/core/vault.md",
       "class": "retained Login observation payload",
       "versionMarkerOrIdentity": "Payload schemaVersion 1; J(user) current baseline",
-      "readerBoundary": "C/storage/vault-native-codecs.ts checks the shared v1 marker before strict observation decoding; C/storage/vault-native.ts stamps native writes",
+      "readerBoundary": "C/storage/vault-native-codecs.ts checks the shared v1 marker before strict observation decoding; C/vault/vault-storage.ts stamps native writes",
       "fixtureSources": "C/storage/layout-report.test.ts",
       "gapOrLimit": "Missing or unsupported versions produce a typed format refusal. NULL remains absent evidence; public observations omit the payload marker. No legacy reader."
     },
@@ -209,7 +209,7 @@
       "predecessorOwner": "docs/core/vault.md; pre-reset OpenShell mechanism owner",
       "class": "retained exclusive writer of one refresh family",
       "versionMarkerOrIdentity": "Payload schemaVersion 1; J(owner) current baseline",
-      "readerBoundary": "C/storage/vault-native-codecs.ts checks the shared v1 marker before strict decoding of the closed `core` (holder null, active) and `gateway` (Core-allocated binding receipt holder; active, pending or fenced) forms; generation is at least 1 when retained; C/storage/vault-native.ts stamps native writes",
+      "readerBoundary": "C/storage/vault-native-codecs.ts checks the shared v1 marker before strict decoding of the closed `core` (holder null, active) and `gateway` (Core-allocated binding receipt holder; active, pending or fenced) forms; generation is at least 1 when retained; C/vault/vault-storage.ts stamps native writes",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "#604. NULL means Core is the writer at generation 0. The native Vault owner produces versioned writer transitions without DDL. Missing or unsupported versions produce a typed format refusal; `expiresAt` and a harness mode are not members. Workspace export omits it and import yields NULL. No legacy reader."
     },
@@ -229,7 +229,7 @@
       "predecessorOwner": "L; pre-reset NanoHost runtime owner; V",
       "class": "canonical authority and lineage",
       "versionMarkerOrIdentity": "schema_version 1 on owned Harness, handle, participant, backend-session, image-settlement and accepted control JSON; J(extensions/nanohost) on scalar Sandbox, contributor, fingerprint and rejection relations; original_key on lifecycle_original_commits (9ab69ef87)",
-      "readerBoundary": "backend_session_id and sandbox_id carry the full Core incarnation. The package column distinguishes members. The NanoHost session reader rejects locators and package bindings in those identity columns. Binding and creator lookups use exact incarnation equality. C/runtime/{worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; C/storage/sandbox-participant-native.ts charges the current run only at successful start. The original JOIN pins the launch ID via `participant-launch:<launchId>` in `lifecycle_original_commits`. SandboxTurnAdmission (`participant-run:<attemptId>:<operationId>` and T1 `turn-admit:<turnId>:<rev>`) strictly retains nullable `sourceReportRunId` alongside `requestedSession` for durable source-run reconstruction and basis compare-and-set without dual read. The run-end original pins the first release time and cover through later BIND and process retirement. C/storage/lifecycle-commit-p03.ts reads the NanoHost extension ledger by original_key. 525db9c38 places the same ledger on the Server work journal; this row names only the NanoHost table.",
+      "readerBoundary": "backend_session_id and sandbox_id carry the full Core incarnation. The package column distinguishes members. The NanoHost session reader rejects locators and package bindings in those identity columns. Binding and creator lookups use exact incarnation equality. C/runtime/{worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; C/storage/lifecycle-bindings-execution.ts writes the participant rows. The original JOIN pins the launch ID via `participant-launch:<launchId>` in `lifecycle_original_commits`. SandboxTurnAdmission (`participant-run:<attemptId>:<operationId>` and T1 `turn-admit:<turnId>:<rev>`) strictly retains nullable `sourceReportRunId` alongside `requestedSession` for durable source-run reconstruction and basis compare-and-set without dual read. The run-end original pins the first release time and cover through later BIND and process retirement. C/storage/lifecycle-commit-p03.ts reads the NanoHost extension ledger by original_key. 525db9c38 places the same ledger on the Server work journal; this row names only the NanoHost table.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Scalar rows have no independent payload-major marker. Populated current-row migration does not prove native history readability."
     },
@@ -261,7 +261,7 @@
       "versionMarkerOrIdentity": "schemaVersion 1 of the Volume identity.json; key (storageRef, attachmentGeneration)",
       "readerBoundary": "The record is the identity.json of the Volume, moved out of its tomb in one rename after all its bytes were removed. It proves the removal of its exact storage reference and generation. A purge of an absent Volume without a readable record of that key is unknown. While the record exists, the Host refuses to attach that storage reference again.",
       "fixtureSources": "apps/nanohost/src/durable_store/persistent_volume.rs tests",
-      "gapOrLimit": "The Host keeps the newest 1,024 records and drops the oldest one before it makes another. A repeat of a purge whose record was dropped, or that a Host before this record finished, is unknown and ends under V8."
+      "gapOrLimit": "The Host keeps 1,024 records. Before it makes another, it drops the one with the oldest file change time; equal times go in the order of the file name. The order therefore follows the clock of the Host, and a clock that was set back can drop a newer record first. A repeat of a purge whose record was dropped, or that a Host before this record finished, is unknown and ends under V8."
     },
     {
       "family": "NanoHost runtime targets",
@@ -269,7 +269,7 @@
       "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); NanoHost runtime integration semantic owner; L; pre-reset NanoHost runtime owner",
       "class": "canonical readiness, connection generation and physical Epoch binding",
       "versionMarkerOrIdentity": "J(extensions/nanohost); scalar columns, no independent payload marker",
-      "readerBoundary": "C/storage/schema/nanohost-runtime-targets.ts defines the target and readiness fields. P1 host_store_id is the identity of one physical NanoHost receipt store (store_instance_id). NanoHost creates it once in an empty store. C/runtime/nanohost-runtime-target-records.ts pins it and compares it only for equality. A replacement store has a new identity and cannot supply qualified release proof for older receipts. Without an exact proof, hold those claims until explicit fencing.",
+      "readerBoundary": "C/runtime/nanohost-runtime-target-records.ts defines the target and readiness fields. P1 host_store_id is the identity of one physical NanoHost receipt store (store_instance_id). NanoHost creates it once in an empty store. C/runtime/nanohost-runtime-target-records.ts pins it and compares it only for equality. A replacement store has a new identity and cannot supply qualified release proof for older receipts. Without an exact proof, hold those claims until explicit fencing.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "NanoHost-specific target fields remain NanoHost-owned storage; metadata readability does not prove native runtime compatibility."
     },
@@ -286,10 +286,10 @@
     {
       "family": "NanoHost receipt prune horizon",
       "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `receipt_prune_horizon`",
-      "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); C/storage/core-write-receipts.ts; W1 oracle (w1-entry-compare-1214.md, ruling 4a)",
+      "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); W1 oracle (w1-entry-compare-1214.md, ruling 4a)",
       "class": "canonical deciding-receipt prune watermark for horizon-faithful readback",
       "versionMarkerOrIdentity": "J(extensions/nanohost); single-row receipt_prune_horizon(id=1, pruned_through_seq, pruned_through_ms, prune_generation)",
-      "readerBoundary": "C/storage/core-write-receipts.ts advances the NanoHost prune horizon in the same SQLite transaction as pruning lifecycle_original_commits; readback never proves non-commit once the horizon covers the attempt.",
+      "readerBoundary": "No code writes this table or prunes `lifecycle_original_commits` in this database, so it stays empty.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; W1 oracle moved desired-object tables to core.sqlite and added NanoHost receipt prune horizon; no prerelease carriage migration applies)."
     },
@@ -305,23 +305,23 @@
     },
     {
       "family": "Discord bindings, pairing, disclosures and inbound receipts",
-      "predecessorLocation": "`server/db/core.sqlite`: `discord_pairing_challenges`, `discord_account_bindings`, `discord_disclosures`; inbound events as `channel.discord.inbound` rows in `idempotency_requests`",
+      "predecessorLocation": "`server/db/core.sqlite`: `channel_pairing_challenges`, `channel_account_bindings`, `channel_disclosures`; inbound events as `channel.inbound` rows in `idempotency_requests`",
       "predecessorOwner": "Core physical owner; Discord connector semantic owner; docs/core/communication.md; pre-reset pending requests owner",
       "class": "deployment-local binding and response observations",
       "versionMarkerOrIdentity": "J(core) current baseline; challenge/disclosure digests, binding revision and inbound identity",
-      "readerBoundary": "C/channels/discord.ts reads known columns and checks current actor, binding, exact disclosure and input identity before dispatch; C/storage/discord-inbound-commands.ts owns inbound event state and origin",
+      "readerBoundary": "C/channels/discord-storage.ts reads known columns, checks the current actor, binding, exact disclosure and input identity before dispatch, and owns inbound event state and origin",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "No independent row format marker; pairing retains no credential privilege and an unknown response is not a Core decision."
     },
     {
       "family": "Discord Reports guild mention receipts",
       "predecessorLocation": "`server/db/core.sqlite`: `idempotency_requests`",
-      "predecessorOwner": "[Communication](../core/communication.md); `storage/discord-guild-receipts.ts`",
+      "predecessorOwner": "docs/core/communication.md; C/channels/discord-group-mention.ts",
       "class": "Permanent, connection-independent replay and immutable first principal/revisions",
-      "versionMarkerOrIdentity": "Existing `channel.discord.inbound` command; disjoint `guild-mention` tuple key and guild/channel scope; SHA-256 of versioned exact routing and question bytes; NULL expiry",
+      "versionMarkerOrIdentity": "Disjoint `guild-mention` tuple key and guild/channel scope; SHA-256 of versioned exact routing and question bytes; NULL expiry",
       "readerBoundary": "No raw author ID or question in receipt; optional `questionDigest` and lossless `postedAt` bind new reservations to exact Turn preparation. Missing proof is not inferred from old rows. Unknown or interrupted work cannot dispatch again. Direct interactions keep their original numeric keys, scopes and responder origins.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "Local SQLite reopen; no live Discord contact."
+      "gapOrLimit": "No production caller writes this receipt; C/channels/discord-group-mention.ts only derives its key and digest."
     },
     {
       "family": "Core command receipts",
@@ -329,7 +329,7 @@
       "predecessorOwner": "docs/core/protocol.md",
       "class": "canonical replay authority",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core); command/input hash",
-      "readerBoundary": "Read the SQL marker before decoding. The original storageRequestId binds the deployment, source, verb and occurrence. Last durable readers in C/storage/command-request-records.ts are inspectChannelInboundReceipt for channel.inbound, inspectPairingAuditReceipt for relay-pairing-audit, inspectServerWorkReceipt for admit-thread, admit-turn, settle-turn, admit-call, settle-call and settle-usage, and inspectNanoHostEpochFenceReceipt for fence-vault-epoch. C/storage/workspace-lifecycle.ts readWorkspaceLifecycleReceipt reads workspace.backup-restore and workspace.lifecycle-delete by command, Workspace and request ID after cutover or deletion. All eleven storage receipts require NULL expiry. They have no release event. Acknowledgement, terminal work and ordinary pruning leave the original key available for recovery. Missing evidence in incomplete history cannot authorize a retry.",
+      "readerBoundary": "C/storage/core-write-operation-table.ts writes and replays the receipt of a declared operation in the transaction of its effect, and compares the command, scope and input hash before it answers. Each owner reads only its own commands, for example C/channels/discord-storage.ts for channel.inbound and C/storage-operations/workspace.ts for Workspace recovery and deletion. A receipt without an expiry stays available for recovery. Missing evidence in incomplete history cannot authorize a retry.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Historical command/result interpretation has no complete qualified corpus."
     },
@@ -409,7 +409,7 @@
       "predecessorOwner": "docs/core/protocol.md; pre-reset worker Turn reliability owner",
       "class": "canonical approval/replay/recovery authority",
       "versionMarkerOrIdentity": "schema_version 1 on Pending Requests and command receipts; checkpoints use J(workspace) and scalar columns",
-      "readerBoundary": "C/runtime/pending-requests.ts checks the marker before decoding; malformed requests remain inspect-only. C/storage/command-request-records.ts validates replay intent; checkpoints retain their native closed columns",
+      "readerBoundary": "C/runtime/gate-records.ts reads the Pending Request rows and C/runtime/gate.ts decodes them; C/storage/core-write-operation-table.ts validates replay intent; checkpoints retain their native closed columns",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Checkpoints have no independent row-major marker. Descriptor migration and retirement checks are not release qualification."
     },
@@ -419,7 +419,7 @@
       "predecessorOwner": "[Pending Requests](pre-reset pending requests owner): optional `governedIntent` variant `channel.publish`",
       "class": "Exact fallback proposal; not a grant, delivery claim or sent proof",
       "versionMarkerOrIdentity": "Existing Pending schema_version 1; digest binds origin, authority, audience and rendered dispatch",
-      "readerBoundary": "C/channels/discord-publication-intent.ts prepares the closed producer shape; C/channels/discord-publication-pending.ts delegates the write to the existing Pending owner",
+      "readerBoundary": "C/channels/discord-publication-intent.ts prepares the closed producer shape",
       "fixtureSources": "C/channels/discord-publication-intent.test.ts",
       "gapOrLimit": "No production caller or native release reader in this landing. Existing Pending intents and DM semantics are unchanged."
     },
@@ -449,7 +449,7 @@
       "predecessorOwner": "F; target owner in pre-reset work resource interaction owner",
       "class": "canonical attributable judgement on an exact target",
       "versionMarkerOrIdentity": "schemaVersion 1 per judgement",
-      "readerBoundary": "API/evaluation-readers.ts validates closed kinds, exact targets and typed choices; owner-local readers ignore descriptive additions and writers retain existing raw history",
+      "readerBoundary": "packages/app-api-schemas/src/evaluation-judgement-operations.ts defines the closed kinds, targets and choices; C/evaluation/evaluation-storage.ts validates them. Owner-local readers ignore descriptive additions and writers retain existing raw history",
       "fixtureSources": "API/evaluation.test.ts; C/material-range-corrections.test.ts",
       "gapOrLimit": "No independent generic judgement store or qualified release-pair fixture."
     },
@@ -459,7 +459,7 @@
       "predecessorOwner": "F",
       "class": "canonical immutable membership and attributable selection history",
       "versionMarkerOrIdentity": "schemaVersion 1; J(workspace) adds the owning table",
-      "readerBoundary": "API/evaluation-readers.ts and C/evaluation-candidates.ts validate every exact member, closed selection choice and current access; raw descriptive additions survive append and portability",
+      "readerBoundary": "C/evaluation/evaluation-storage.ts validates every exact member, closed selection choice and current access; raw descriptive additions survive append and portability",
       "fixtureSources": "API/evaluation.test.ts",
       "gapOrLimit": "Deployment-local command receipts and unsent next-step drafts are not portable authority; no qualified release-pair fixture."
     },
@@ -479,7 +479,7 @@
       "predecessorOwner": "pre-reset audit usage and evidence owner; D",
       "class": "retained evidence",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(scope): J(core) or J(workspace), according to the owning database; bundle/capture/digest identities",
-      "readerBoundary": "Shared marker check before JSON decode; C/evidence-bundles.ts and C/runtime/runtime-evidence.ts normalize descriptive additions; unknown evidence kinds quarantine",
+      "readerBoundary": "Shared marker check before JSON decode; C/evidence-bundles.ts and C/runtime/runtime-evidence-v1.ts normalize descriptive additions; unknown evidence kinds quarantine",
       "fixtureSources": "C/evidence-bundles.test.ts; C/runtime/runtime-evidence.test.ts",
       "gapOrLimit": "Current import, replay and retention checks do not qualify historical readers."
     },
@@ -555,11 +555,11 @@
     },
     {
       "family": "Core write deciding receipts and prune horizon",
-      "predecessorLocation": "`idempotency_requests` (Core/Workspace/User/App), `lifecycle_original_commits` (Workspace/ServerWork), and `receipt_prune_horizon` (Core/Workspace/User/App/ServerWork)",
-      "predecessorOwner": "C/storage/core-write-receipts.ts; W1 oracle (w1-entry-compare-1214.md, rulings 4 and 4a)",
+      "predecessorLocation": "`idempotency_requests` (Core/Workspace/User/App), `lifecycle_original_commits` (Core/Workspace), and `receipt_prune_horizon` (Core/Workspace/User/App)",
+      "predecessorOwner": "C/storage/core-write-operation-table.ts; W1 oracle (w1-entry-compare-1214.md, rulings 4 and 4a)",
       "class": "canonical deciding-receipt replay and horizon-faithful readback authority",
       "versionMarkerOrIdentity": "Fresh-install baseline columns `acknowledged_at` (nullable), `expires_at` (nullable until caller ACK), `receipt_seq`, and single-row prune horizon `(id=1, pruned_through_seq, pruned_through_ms, prune_generation)`",
-      "readerBoundary": "C/storage/core-write-receipts.ts writes deciding receipts with NULL acknowledged_at/expires_at, sets expiry only from explicit batched Main ACK, advances the prune horizon in the same SQLite transaction as pruning, and never proves non-commit once a prune horizon has advanced.",
+      "readerBoundary": "C/storage/core-write-operation-table.ts writes a deciding receipt in the transaction of its effect. No code prunes receipts or writes the horizon. When a horizon exists and does not cover an expired request, C/storage-operations/knowledge.ts answers `recovery_required`.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; rc data disposable; no migration path)."
     },
