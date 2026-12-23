@@ -2,6 +2,7 @@ import {
   AgentNativeEnvironmentResponseSchema,
   UpdateAgentNativeEnvironmentRequestSchema,
 } from '@openkit/app-api-schemas';
+import { canonicalJsonText } from '@openkit/protocol';
 import {
   canonicalNativeEnvironment,
   isProtectedNativeEnvironmentName,
@@ -199,7 +200,7 @@ export function createAgentNativeEnvironmentService(input: {
       reload: {
         matchesDesired:
           !!reloaded &&
-          JSON.stringify(reloaded.runtime.image) === JSON.stringify(manifest.runtime.image) &&
+          canonicalJsonText(reloaded.runtime.image) === canonicalJsonText(manifest.runtime.image) &&
           canonicalNativeEnvironment(reloaded.runtime.environment ?? {}) ===
             canonicalNativeEnvironment(manifest.runtime.environment ?? {}),
         snapshotVersion: snapshot.version,
