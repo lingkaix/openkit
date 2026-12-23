@@ -42,13 +42,13 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Actor } from './auth/identity.js';
-import { registerAppApiRoute } from './openapi.js';
-import { OperationError, projectOperationError } from './operation-error.js';
+import type { Actor } from '../auth/identity.js';
+import { registerAppApiRoute } from '../openapi.js';
+import { OperationError, projectOperationError } from '../operation-error.js';
 import {
   createCommandIntentCheck,
   createPendingRequestOperationImplementations,
-} from './pending-request-operations.js';
+} from '../pending-request-operations.js';
 import {
   createGate,
   executionCallIdForGate,
@@ -63,14 +63,14 @@ import {
   startGateExpirySweep,
   sweepExpiredGates,
   workspaceStorageTarget,
-} from './runtime/gate.js';
-import { ControlStoreBusyError, controlStoreFor } from './storage/control-store.js';
-import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
+} from '../runtime/gate.js';
+import { ControlStoreBusyError, controlStoreFor } from './control-store.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   CoreStorageClient,
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
-} from './storage/core-write-entry.js';
+} from './core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
   createStorageOperationRegistry,
@@ -81,15 +81,15 @@ import {
   prepareRegisteredStorageRequest,
   type StoredIdempotencyReceipt,
   serializeStorageError,
-} from './storage/core-write-operation-table.js';
-import { coreDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
+} from './core-write-operation-table.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import {
   appendControlProductEvent,
   type LifecycleEffect,
   runLifecycleTransition,
   runObjectFactWrite,
-} from './storage/lifecycle-commit-p03.js';
-import { type StorageWorkerReply, wireStorageWorker } from './storage/storage-worker.js';
+} from './lifecycle-commit-p03.js';
+import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000011';
 const OTHER_WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000099';
@@ -100,11 +100,11 @@ const ADMIN_USER_ID = 'usr_00000000-0000-7000-8000-000000000003';
 const OUTSIDER_USER_ID = 'usr_00000000-0000-7000-8000-000000000004';
 
 const WORKSPACE_BASELINE_SQL = readFileSync(
-  fileURLToPath(new URL('../drizzle/workspace/0000_baseline.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/workspace/0000_baseline.sql', import.meta.url)),
   'utf8'
 );
 const CORE_BASELINE_SQL = readFileSync(
-  fileURLToPath(new URL('../drizzle/core/0000_baseline.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
   'utf8'
 );
 

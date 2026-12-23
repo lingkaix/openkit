@@ -36,7 +36,7 @@ A-1. `CR-LIFECYCLE-ENF-1222` (`design-lifecycle-enforcement-1222.md`, `gaps-life
 ## Effects
 
 - [docs/core/module-map.json](../core/module-map.json) updates `P21` (`lifecycle-commit-p03.ts`), `P190` (`runtime/gate.ts`), `operations.entries` (replacing `gate.read-turn` with `gate.list-due`), and the narrowed `History -> Entry` edge for `operation-error.ts`.
-- `apps/nanocore/src/storage/control-store.ts`, `apps/nanocore/src/storage/core-write-operation-table.ts`, `apps/nanocore/src/storage/lifecycle-commit-p03.ts`, `apps/nanocore/src/runtime/gate.ts`, `apps/nanocore/src/pending-request-operations.ts`, `apps/nanocore/src/operation-composition.ts`, and `apps/nanocore/src/gate-contract.test.ts` implement and verify the blanket barrier, exclusive runner writes, and Gate vertical slice.
+- `apps/nanocore/src/storage/control-store.ts`, `apps/nanocore/src/storage/core-write-operation-table.ts`, `apps/nanocore/src/storage/lifecycle-commit-p03.ts`, `apps/nanocore/src/runtime/gate.ts`, `apps/nanocore/src/pending-request-operations.ts`, `apps/nanocore/src/operation-composition.ts`, and `apps/nanocore/src/storage/gate-contract.test.ts` implement and verify the blanket barrier, exclusive runner writes, and Gate vertical slice.
 
 ## Reasoning
 
