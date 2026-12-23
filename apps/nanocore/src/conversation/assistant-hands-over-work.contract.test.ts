@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { handoffIds } from '../runtime/assistant-handoff.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -51,6 +51,25 @@ afterAll(async () => {
   await provider?.close();
 });
 
+/** Every Core that a case opens ends with its case, so the cases of this file do not pile up. */
+const started: Core[] = [];
+
+afterEach(async () => {
+  for (const core of started.splice(0)) await core.kill();
+});
+
+async function open(seed: WorkerSeed): Promise<{ core: Core; host: OutsideHost }> {
+  const opened = await openWorkers(seed);
+  started.push(opened.core);
+  return opened;
+}
+
+/** Tracks one more Core that a case starts by itself. */
+function keep<T extends Core>(core: T): T {
+  started.push(core);
+  return core;
+}
+
 type Call = { readonly name: string; readonly arguments: unknown };
 
 /** Has the model make these calls first, one request for each list, and then say `text`. */
@@ -88,7 +107,14 @@ async function talk(core: Core, person: Person = seed.team.owner) {
     threadId,
     call,
     submit,
-    ask: async () => ok(await submit()).item,
+    ask: async () => {
+      const body = ok(await submit());
+      expect(body.outcome, 'the answer of the model becomes a question').toBe(
+        'clarification-needed'
+      );
+      expect(body.item?.type).toBe('user-input-request');
+      return body.item;
+    },
     answer: (item: { userInputRequestId: string }, choice: string, requestId?: string) =>
       call(
         'question.answer',
@@ -125,7 +151,7 @@ async function taskOf(core: Core, host: OutsideHost, { items, threads, threadId 
 
 describe('a proposal', () => {
   it('shows the exact work and its Workspace, and starts nothing', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await open(seed);
     const talking = await talk(core);
     const count = (await talking.threads()).length;
     const work = { ...TASK, agentId: WORKER_AGENT };
@@ -164,7 +190,7 @@ describe('a proposal', () => {
   });
 
   it('is one for each answer, and the first one stands', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const talking = await talk(core);
     const results = propose([task()], [goal()]);
     const item = await talking.ask();
@@ -177,7 +203,7 @@ describe('a proposal', () => {
   });
 
   it('is not asked when the Assistant ends without an answer', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const talking = await talk(core);
     let asked = 0;
     provider.answer = () =>
@@ -197,7 +223,7 @@ describe('a proposal', () => {
     ['a credential', goal({ intent: `Use sk-${'a1B2'.repeat(12)}` }), 'handoff_holds_credential'],
     ['no words', task({ input: ' \n ' }), 'invalid_tool_input'],
   ])('is refused to the model for %s', async (_name, call, code) => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const talking = await talk(core);
     const results = propose([call]);
     expect((await talking.submit()).body.outcome).toBe('answered');
@@ -207,10 +233,11 @@ describe('a proposal', () => {
 
 describe('a confirmed proposal', () => {
   it('starts exactly the shown Task, and nothing else of the conversation goes along', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await open(seed);
     const talking = await talk(core);
     propose([task()]);
     const { body } = await talking.submit('My secret is the blue door. Have somebody do this.');
+    expect(body.outcome, 'the answer of the model becomes a question').toBe('clarification-needed');
     ok(await talking.answer(body.item, CONFIRM));
     const { thread, end, worker } = await taskOf(core, host, talking);
     expect(thread).toMatchObject({ visibility: 'workspace', threadSource: 'worker' });
@@ -232,7 +259,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts once, also when the answer comes again', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await open(seed);
     const talking = await talk(core);
     propose([task()]);
     const item = await talking.ask();
@@ -250,7 +277,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('creates exactly the shown Goal', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal({ intent: `  ${INTENT}  ` })]);
     const item = await talking.ask();
@@ -269,7 +296,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts in the Workspace that the question names', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const { owner } = seed.team;
     const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
     const talking = await talk(core);
@@ -282,7 +309,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts nothing when the person lost the receiving Workspace, and says so', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const { owner, member } = seed.team;
     const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
     await joinWorkspace(core, receiver, owner, member);
@@ -297,7 +324,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('refuses, once, a Goal whose Workspace was deleted meanwhile, and the next one starts', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const { owner } = seed.team;
     const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
     const talking = await talk(core);
@@ -335,7 +362,7 @@ describe('a confirmed proposal', () => {
     ok(await call('goal.create', { intent, requestId }, requestId)).goal;
 
   it('starts beside another Goal that the person made with the ID of the question', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
@@ -347,7 +374,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('never shows a Goal with another intent as the confirmed one, also in its place', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
@@ -359,7 +386,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('shows the Goal that an earlier start created and did not record', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
@@ -373,7 +400,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts a Task in another Workspace, where its Turn names the Thread without a parent', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await open(seed);
     const { owner } = seed.team;
     const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
     const talking = await talk(core);
@@ -397,7 +424,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts after Core stopped between the answer and the start', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await open(seed);
     const talking = await talk(core);
     propose([task()]);
     const item = await talking.ask();
@@ -428,7 +455,9 @@ describe('a confirmed proposal', () => {
     await core.kill();
     release();
     await busy;
-    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    const next = keep(
+      await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true })
+    );
     await host.connect();
     const { workspaceId, owner } = seed.team;
     const items = async () =>
@@ -466,7 +495,7 @@ it.each([
 ])(
   'starts nothing when the person %s, and the conversation shows it',
   async (_name, end, shown) => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await open(seed);
     const talking = await talk(core);
     const count = (await talking.threads()).length;
     propose([task()]);
@@ -481,7 +510,7 @@ it.each([
 );
 
 it('starts nothing when the conversation ends before the answer, and it shows that', async () => {
-  const { core, host } = await openWorkers(seed);
+  const { core, host } = await open(seed);
   const talking = await talk(core);
   propose([task()]);
   const item = await talking.ask();
@@ -500,14 +529,14 @@ it('starts nothing when the conversation ends before the answer, and it shows th
 });
 
 it('starts nothing when nobody answered in time, and the conversation shows it', async () => {
-  const { core, host } = await openWorkers(seed);
+  const { core, host } = await open(seed);
   const talking = await talk(core);
   const count = (await talking.threads()).length;
   propose([task()]);
   const item = await talking.ask();
   await host.disconnect();
   await core.stop();
-  const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 2 });
+  const later = keep(await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 2 }));
   const owner = await openSession(later, 'owner');
   const { workspaceId } = seed.team;
   const call = (operation: string, input: object) =>
@@ -527,7 +556,7 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
 });
 
 it('cannot be answered by an administrator for the person, and nothing starts', async () => {
-  const { core, host } = await openWorkers(seed);
+  const { core, host } = await open(seed);
   const { workspaceId, administrator } = seed.team;
   const talking = await talk(core);
   const count = (await talking.threads()).length;
