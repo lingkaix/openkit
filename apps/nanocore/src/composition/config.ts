@@ -3,6 +3,7 @@ import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { authorizedWorkspaceSet } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createAgentNativeEnvironmentService } from '../config/agent-native-environment.js';
 import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
@@ -66,6 +67,11 @@ export function createConfigModule(services: CoreServices): CoreModule {
   const runtimeOps = createRuntimeConfigOperationImplementations({
     filesForActor,
     manager: runtimeConfig,
+    nativeEnvironment: createAgentNativeEnvironmentService({
+      dataRoot,
+      manager: runtimeConfig,
+      filesForActor,
+    }),
   });
   const withAllWorkspaces = <I, O>(
     op: (
@@ -86,8 +92,12 @@ export function createConfigModule(services: CoreServices): CoreModule {
     operations: {
       'administration.configuration-apply': (request, context) =>
         applyAdministrationConfiguration(services, request, context),
-      'runtime.agent-environment-read': runtimeOps['runtime.agent-environment-read'],
-      'runtime.agent-environment-update': runtimeOps['runtime.agent-environment-update'],
+      'runtime.agent-environment-read': withAllWorkspaces(
+        runtimeOps['runtime.agent-environment-read']
+      ),
+      'runtime.agent-environment-update': withAllWorkspaces(
+        runtimeOps['runtime.agent-environment-update']
+      ),
       'runtime.reload': runtimeOps['runtime.reload'],
       'runtime.schemas': withAllWorkspaces(runtimeOps['runtime.schemas']),
       'runtime.file-list': withAllWorkspaces(runtimeOps['runtime.file-list']),
