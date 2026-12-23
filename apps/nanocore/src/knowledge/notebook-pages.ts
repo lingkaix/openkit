@@ -14,6 +14,7 @@ import { readNotebookPage } from './notebook-page-read.js';
 import {
   type OkfDocument,
   parseKnowledgePageSourceReference,
+  parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
   stringListFrontmatterField,
@@ -361,6 +362,8 @@ export function openNotebook(
   }
 
   const contradicted = unresolvedNotebookSubjects(all, pageScopeId);
+  // Each exclusion used to parse the same Scope Schema again; mixed retrieval still held Main.
+  const scopeSchema = parseScopeKnowledgeSchema(scopeSchemaText);
   const knowledgeIds = new Set(
     [...all.values()].flatMap(({ document }) =>
       document ? [stringFrontmatterField(document, 'openkit_entry_id') ?? document.conceptId] : []
@@ -398,7 +401,7 @@ export function openNotebook(
       content: page.content,
       document,
       pageScopeId,
-      scopeSchemaText,
+      scopeSchema,
       registeredSources,
       knowledgeIds,
       // Whatever an open page cites was found.
