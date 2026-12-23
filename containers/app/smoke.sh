@@ -116,12 +116,12 @@ try {
     child.stdin.end();
     assert.equal(await exited, 0);
   } finally { child.kill(); }
-  const supervised = getRetrievalService(root, sources);
+  const supervised = await getRetrievalService(root, sources);
   await supervised.start();
   const generation = await supervised.publish(view, await supervised.inspect(view.scope));
   assert.equal((await supervised.search({ mode: 'lexical', query: '测试', scopes: [view], limit: 20 })).hits[0].key.id, 'text');
   await closeRetrievalServices();
-  const restarted = getRetrievalService(root, sources);
+  const restarted = await getRetrievalService(root, sources);
   assert.equal(await restarted.inspect(view.scope), generation);
   assert.deepEqual((await restarted.search({ mode: 'lexical', query: '测试', scopes: [], limit: 20 })).hits, []);
   await closeRetrievalServices();

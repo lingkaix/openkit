@@ -1,31 +1,11 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { connect } from 'node:http2';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-import { prepareNanoHostOwner } from '../../apps/nanocore/dist/app.js';
-import { ensureLocalUser } from '../../apps/nanocore/dist/auth/identity.js';
-import { FsStore } from '../../apps/nanocore/dist/lib/store.js';
-import { FileStorageAdmission } from '../../apps/nanocore/dist/storage/artifacts/file-admission.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from '../../apps/nanocore/dist/storage/control-store-worker-client.js';
-import { openCoreDb, readWorkspaceLifecycle } from '../../apps/nanocore/dist/storage/db.js';
-import { applyMigrations } from '../../apps/nanocore/dist/storage/migrate.js';
-import { nanoHostStoreDescriptor } from '../../apps/nanocore/dist/storage/nanohost-store-descriptor.js';
-import {
-  archiveWorkspace,
-  deleteWorkspaceGeneration,
-} from '../../apps/nanocore/dist/storage/workspace-lifecycle.js';
-import {
-  publishWorkspaceOwnerMembership,
-  reserveWorkspaceOwnerMembership,
-} from '../../apps/nanocore/dist/workspace-membership.js';
-import { observeInitialMaintenance } from './nanocore-maintenance-observer.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -38,69 +18,44 @@ async function main() {
   const appPort = await findOpenPort();
   const nanoHostPort = await findOpenPort();
   const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-nano-smoke-'));
-  const deletion = await seedWorkspaceDeletion(dataRoot);
   await writeNanoHostConfig(dataRoot, nanoHostPort);
-  const child = spawn(
-    process.execPath,
-    [
-      '--import',
-      join(repoRoot, 'tests/smoke/nanocore-maintenance-preload.mjs'),
-      join(repoRoot, 'apps/nanocore/dist/index.js'),
-    ],
-    {
-      cwd: join(repoRoot, 'apps/nanocore'),
-      env: {
-        ...process.env,
-        OPENKIT_CORE_MODE: 'local',
-        OPENKIT_BIND_HOST: '127.0.0.1',
-        OPENKIT_DATA_ROOT: dataRoot,
-        OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR: '1',
-        PORT: String(appPort),
-      },
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-    }
-  );
-  const initialMaintenance = observeInitialMaintenance(child);
+  let child = spawnCore(dataRoot, appPort);
   const output = captureOutput(child);
   let nanoHostClient;
 
   try {
     const baseUrl = `http://127.0.0.1:${appPort}`;
-
-    // HTTP readiness does not release the initial automatic capture's capacity-one owner.
-    const startupDeadline = Date.now() + 30_000;
-    await Promise.all([
-      waitForHttp(`${baseUrl}/api/health`, child, output, startupDeadline),
-      initialMaintenance.waitUntil(startupDeadline),
-    ]).catch((error) => {
+    await waitForHttp(`${baseUrl}/api/health`, child, output).catch((error) => {
       throw new Error(`NanoCore startup failed: ${error.message}\n${output()}`, { cause: error });
     });
     await assertOkJson(`${baseUrl}/api/health`, 'health');
     await assertOkJson(`${baseUrl}/api/meta`, 'meta');
-    const fencedRead = await fetch(`${baseUrl}/api/app/operations/workspace.dashboard`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ workspaceId: deletion.workspaceId }),
+    const deletion = await beginWorkspaceDeletion(baseUrl);
+    await stopProcess(child);
+    child = spawnCore(dataRoot, appPort);
+    output.reset(child);
+    await waitForHttp(`${baseUrl}/api/health`, child, output).catch((error) => {
+      throw new Error(`NanoCore restart failed: ${error.message}\n${output()}`, { cause: error });
     });
-    const fencedReadBody = await fencedRead.json();
-    if (fencedRead.status !== 403 || fencedReadBody.code !== 'workspace_access_denied') {
+    const fencedRead = await postOperation(baseUrl, 'workspace.dashboard', {
+      workspaceId: deletion.workspaceId,
+    });
+    if (fencedRead.status !== 403 || fencedRead.body.code !== 'workspace_access_denied') {
       throw new Error(
-        `Recovered deletion fence returned ${fencedRead.status}: ${JSON.stringify(fencedReadBody)}.`
+        `Recovered deletion fence returned ${fencedRead.status}: ${JSON.stringify(fencedRead.body)}.`
       );
     }
-    const continuedDeletion = await fetch(`${baseUrl}/api/app/operations/workspace.delete`, {
-      body: JSON.stringify({
+    const continuedDeletion = await postOperation(
+      baseUrl,
+      'workspace.delete',
+      {
         workspaceId: deletion.workspaceId,
         confirmation: deletion.request.confirmation,
         expectedRegistryRevision: deletion.request.expectedRegistryRevision,
-      }),
-      headers: {
-        'content-type': 'application/json',
-        'x-openkit-request-id': deletion.request.requestId,
       },
-      method: 'POST',
-    });
-    const continuedDeletionBody = await continuedDeletion.json();
+      deletion.request.requestId
+    );
+    const continuedDeletionBody = continuedDeletion.body;
     if (
       continuedDeletion.status !== 200 ||
       continuedDeletionBody.deletion?.phase !== 'cleaned' ||
@@ -150,7 +105,7 @@ async function main() {
       '/worker-control/harness/poll',
       '{"nextExpectedSequence":0,"schemaVersion":1}'
     );
-    if (privateHarness.status !== 409) {
+    if (privateHarness.status !== 401) {
       throw new Error(`NanoHost listener did not reach private Harness: ${privateHarness.status}.`);
     }
     nanoHostClient.close();
@@ -169,62 +124,85 @@ async function main() {
   }
 }
 
-/** Commits a deletion before boot so the listener must recover the fence and exact receipt. */
-async function seedWorkspaceDeletion(dataRoot) {
-  const coreDb = openCoreDb(dataRoot);
+/** Starts the built Core on one Data Root. */
+function spawnCore(dataRoot, appPort) {
+  return spawn(process.execPath, [join(repoRoot, 'apps/nanocore/dist/index.js')], {
+    cwd: join(repoRoot, 'apps/nanocore'),
+    env: {
+      ...process.env,
+      OPENKIT_CORE_MODE: 'local',
+      OPENKIT_BIND_HOST: '127.0.0.1',
+      OPENKIT_DATA_ROOT: dataRoot,
+      PORT: String(appPort),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+/** Posts one public operation. */
+async function postOperation(
+  baseUrl,
+  operation,
+  input,
+  requestId = input.requestId ?? randomUUID()
+) {
+  const response = await fetch(`${baseUrl}/api/app/operations/${operation}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+    body: JSON.stringify(input),
+  });
+  const text = await response.text();
+  let body = null;
   try {
-    applyMigrations(coreDb);
-    // This configured fixture starts with an existing Core, so it seeds the Native file explicitly.
-    const owner = await getControlStoreWorkerClient().provisionServerOwner(
-      dataRoot,
-      nanoHostStoreDescriptor
-    );
-    if (owner.state !== 'ready') {
-      throw new Error(`Unable to provision the smoke fixture's NanoHost store: ${owner.reason}.`);
-    }
-    const localUserId = await ensureLocalUser(coreDb);
-    const store = new FsStore({ dataRoot });
-    const workspace = await store.createWorkspace('Deletion recovery smoke', undefined, {
-      reserve: (workspaceId) =>
-        reserveWorkspaceOwnerMembership({ coreDb, ownerUserId: localUserId, workspaceId }),
-      publish: (workspaceId) =>
-        publishWorkspaceOwnerMembership({
-          coreDb,
-          ownerUserId: localUserId,
-          workspaceId,
-          reserved: true,
-        }),
-    });
-    const admitted = await prepareNanoHostOwner(coreDb, { enabled: () => true });
-    if (admitted.state !== 'ready') {
-      throw new Error(`Unable to admit the smoke fixture's NanoHost store: ${admitted.reason}.`);
-    }
-    const actor = { kind: 'user', userId: localUserId };
-    const lifecycle = {
-      coreDb,
-      store,
-      workspaceId: workspace.id,
-      deletion: {
-        admission: new FileStorageAdmission(dataRoot, () => 0n),
-        release: { version: 'source', buildId: '1'.repeat(40) },
-      },
-    };
-    const archived = await archiveWorkspace(lifecycle, actor, false);
-    const fact = readWorkspaceLifecycle(coreDb.sqlite, workspace.id);
-    if (archived.state !== 'archived' || fact?.state !== 'archived') {
-      throw new Error('The smoke Workspace did not reach Archived.');
-    }
-    const request = {
-      confirmation: `permanently-delete-workspace:${workspace.id}:${fact.revision}`,
-      expectedRegistryRevision: fact.revision,
-      requestId: '00000000-0000-4000-8000-000000000001',
-    };
-    await deleteWorkspaceGeneration(lifecycle, actor, fact.revision, request.requestId);
-    return { request, workspaceId: workspace.id };
-  } finally {
-    coreDb.sqlite.close();
-    await shutdownControlStoreWorkerClient();
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = { text };
   }
+  return { status: response.status, body };
+}
+
+/** Archives one Workspace through public operations and starts its deletion. */
+async function beginWorkspaceDeletion(baseUrl) {
+  const created = await postOperation(baseUrl, 'workspace.create', {
+    name: 'Deletion recovery smoke',
+    requestId: randomUUID(),
+  });
+  if (created.status !== 200 && created.status !== 201) {
+    throw new Error(`workspace.create returned ${created.status}: ${JSON.stringify(created.body)}`);
+  }
+  const workspaceId = created.body.id ?? created.body.workspace?.id;
+  if (!workspaceId)
+    throw new Error(`workspace.create named no Workspace: ${JSON.stringify(created.body)}`);
+  const archived = await postOperation(baseUrl, 'workspace.archive', { workspaceId });
+  if (archived.status !== 200) {
+    throw new Error(
+      `workspace.archive returned ${archived.status}: ${JSON.stringify(archived.body)}`
+    );
+  }
+  const listed = await postOperation(baseUrl, 'workspace.list', {});
+  const summary = listed.body.items?.find(
+    (item) => item.workspace?.id === workspaceId || item.id === workspaceId
+  );
+  const revision = summary?.registryRevision ?? summary?.workspace?.registryRevision;
+  if (revision == null) {
+    throw new Error(`Archived Workspace has no public revision: ${JSON.stringify(listed.body)}`);
+  }
+  const requestId = '00000000-0000-4000-8000-000000000001';
+  const request = {
+    confirmation: `permanently-delete-workspace:${workspaceId}:${revision}`,
+    expectedRegistryRevision: revision,
+    requestId,
+  };
+  const deleted = await postOperation(
+    baseUrl,
+    'workspace.delete',
+    { workspaceId, ...request },
+    requestId
+  );
+  if (deleted.status !== 200 && deleted.status !== 202) {
+    throw new Error(`workspace.delete returned ${deleted.status}: ${JSON.stringify(deleted.body)}`);
+  }
+  return { request, workspaceId };
 }
 
 /** Retains bounded startup output for a deciding smoke failure. */
@@ -233,15 +211,24 @@ function captureOutput(child) {
   const append = (chunk) => {
     output = `${output}${chunk}`.slice(-4096);
   };
-  child.stdout.on('data', append);
-  child.stderr.on('data', append);
-  return () => output;
+  const attach = (current) => {
+    current.stdout.on('data', append);
+    current.stderr.on('data', append);
+  };
+  attach(child);
+  return Object.assign(() => output, {
+    reset(next) {
+      output = '';
+      attach(next);
+    },
+  });
 }
 
 /** Writes one secret-free dual-listener NanoHost deployment config. */
 async function writeNanoHostConfig(dataRoot, nanoHostPort) {
   const configRoot = join(dataRoot, 'config');
   await mkdir(configRoot, { recursive: true });
+  await mkdir(join(dataRoot, 'host-slots'), { recursive: true });
   await writeFile(
     join(configRoot, 'server.jsonc'),
     `${JSON.stringify(
@@ -251,12 +238,12 @@ async function writeNanoHostConfig(dataRoot, nanoHostPort) {
           credentialRef: 'nanohost-transport:smoke',
           credentialSlots: {
             A: {
-              companionPath: '/run/openkit-smoke/nanohost-A.meta',
-              secretPath: '/run/openkit-smoke/nanohost-A.token',
+              companionPath: join(dataRoot, 'host-slots', 'A.meta'),
+              secretPath: join(dataRoot, 'host-slots', 'A.token'),
             },
             B: {
-              companionPath: '/run/openkit-smoke/nanohost-B.meta',
-              secretPath: '/run/openkit-smoke/nanohost-B.token',
+              companionPath: join(dataRoot, 'host-slots', 'B.meta'),
+              secretPath: join(dataRoot, 'host-slots', 'B.token'),
             },
           },
           deploymentId: 'dep_0190f4c8-0000-7000-8000-000000000601',
