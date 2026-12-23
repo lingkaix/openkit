@@ -83,14 +83,24 @@ const DERIVED_NAMESPACES = {
 export type DerivedEntityKind = keyof typeof DERIVED_NAMESPACES;
 
 const kinds = new Set<string>(ENTITY_KINDS);
-/** Returns the canonical kind rule for schemas and their generated JSON Schema projection. */
-export function entityIdPattern(kind: EntityKind): RegExp {
-  if (!kinds.has(kind)) throw new TypeError('Unknown entity kind');
+
+/** Compiles the canonical kind rule once. The final negative lookahead rejects every trailing character, including a final newline. */
+function compileEntityIdPattern(kind: EntityKind): RegExp {
   const version = Object.hasOwn(DERIVED_NAMESPACES, kind) ? '[57]' : '7';
-  // The final negative lookahead rejects every trailing character, including a final newline.
   return new RegExp(
     `^${kind}_[0-9a-f]{8}-[0-9a-f]{4}-${version}[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])`
   );
+}
+
+const patterns = Object.fromEntries(
+  ENTITY_KINDS.map((kind) => [kind, compileEntityIdPattern(kind)])
+) as Readonly<Record<EntityKind, RegExp>>;
+
+/** Returns the canonical kind rule for schemas and their generated JSON Schema projection. */
+export function entityIdPattern(kind: EntityKind): RegExp {
+  const pattern = patterns[kind];
+  if (!pattern) throw new TypeError('Unknown entity kind');
+  return pattern;
 }
 
 /** Checks canonical text only at a boundary that already names the expected kind. */

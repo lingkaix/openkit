@@ -4,12 +4,22 @@ import {
   canonicalIdentifierName,
   deriveEntityId,
   ENTITY_KINDS,
+  entityIdPattern,
   isEntityId,
 } from './entity-id.js';
 
 const turnId = 'tu_01890f3e-0000-7000-8000-000000000001';
 
 describe('canonical entity identifiers', () => {
+  it('keeps one compiled pattern for each kind', () => {
+    for (const kind of ENTITY_KINDS) {
+      expect(entityIdPattern(kind)).toBe(entityIdPattern(kind));
+    }
+    expect(() => entityIdPattern('not-a-kind' as (typeof ENTITY_KINDS)[number])).toThrow(
+      'Unknown entity kind'
+    );
+  });
+
   it.each(['host', 'hepoch', 'sbx', 'sbxi', 'wkr'] as const)(
     'admits independent UUIDv7 for runtime kind %s',
     (kind) => {
