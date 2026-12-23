@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
@@ -49,8 +51,8 @@ function start(dataRoot: string): Promise<Core> {
 }
 
 /** Starts one more copy of the deployment for a case. */
-async function resume(): Promise<Core> {
-  const core = await start(await copyRoot(archived));
+async function resume(dataRoot?: string): Promise<Core> {
+  const core = await start(dataRoot ?? (await copyRoot(archived)));
   const { items } = ok(await call(core, 'workspace.list', {}, team.owner.session));
   const isIt = ({ workspace }: { workspace: { id: string } }) => workspace.id === team.workspaceId;
   revision = items.find(isIt).registryRevision;
@@ -111,6 +113,21 @@ async function access(core: Core, reads = content): Promise<'open' | 'closed'> {
   expect([...seen]).toHaveLength(1);
   return seen.has('open') ? 'open' : 'closed';
 }
+
+/** The stored secrets of the deployment: every file of its Vault, with whose it is in clear text. */
+async function storedSecrets(dataRoot: string): Promise<ReadonlyMap<string, string>> {
+  const vault = join(dataRoot, 'server', 'vault');
+  const entries = await readdir(vault, { recursive: true, withFileTypes: true });
+  const files = entries.filter((entry) => entry.isFile());
+  const read = async ({ parentPath, name }: (typeof files)[number]) => {
+    const path = join(parentPath, name);
+    return [path.slice(vault.length), await readFile(path, 'utf8')] as const;
+  };
+  return new Map(await Promise.all(files.map(read)));
+}
+
+const secretsOf = async (dataRoot: string, workspaceId: string) =>
+  [...(await storedSecrets(dataRoot))].filter(([, text]) => text.includes(workspaceId));
 
 beforeAll(async () => {
   team = await seedTeam();
@@ -216,6 +233,34 @@ describe('a deleted Workspace', () => {
     }
   });
 
+  it('takes its stored secrets along, and none of another Workspace', async () => {
+    // A-STO-101; ENG-DELETED-FINAL-1223
+    const { workspaceId, owner } = team;
+    const core = await resume();
+    const other = ok(await call(core, 'workspace.create', { name: 'Other team' }, owner.session));
+    const kept = { secretKind: 'mcp-credential', material: 'fixture-other-secret' };
+    ok(await call(core, 'vault.secret-create', { workspaceId: other.id, ...kept }, operator));
+    const before = await storedSecrets(core.dataRoot);
+    const own = await secretsOf(core.dataRoot, workspaceId);
+    expect(own).not.toEqual([]);
+    ok(await remove(core, owner.session));
+    const others = [...before].filter(([, text]) => !text.includes(workspaceId));
+    expect([...(await storedSecrets(core.dataRoot))].sort()).toEqual(others.sort());
+  });
+
+  it('takes its stored secrets along while nobody can open the Vault', async () => {
+    // A-STO-101; ENG-DELETED-FINAL-1223
+    const { workspaceId, owner } = team;
+    const dataRoot = await copyRoot(archived);
+    const path = join(dataRoot, 'config', 'server.jsonc');
+    const { vault: _key, ...locked } = JSON.parse(await readFile(path, 'utf8'));
+    await writeFile(path, JSON.stringify(locked));
+    const core = await resume(dataRoot);
+    expect(await secretsOf(dataRoot, workspaceId)).not.toEqual([]);
+    ok(await remove(core, owner.session));
+    expect(await secretsOf(dataRoot, workspaceId)).toEqual([]);
+  });
+
   it('gives nobody its Knowledge, also after a crash', async () => {
     // A-STO-101
     const reads = knowledge();
@@ -277,6 +322,7 @@ describe('a deleted Workspace', () => {
       // Without an answer the outcome is unknown; the same request settles it.
       ok(await remove(core, team.owner.session, requestId));
       expect(await access(core)).toBe('closed');
+      expect(await secretsOf(core.dataRoot, team.workspaceId)).toEqual([]);
     }
   );
 });
