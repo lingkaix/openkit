@@ -47,6 +47,13 @@ const CONFIGURATION_READ_INPUT = z.strictObject({
 const SCHEMA_READ_INPUT = z.strictObject({ targetFamily: CONFIGURATION_FAMILY });
 
 // These JSON Schemas are the published Tool contract. They do not read the Turn snapshot.
+const { $schema: _configurationReadSchema, ...CONFIGURATION_READ_SCHEMA } = z.toJSONSchema(
+  CONFIGURATION_READ_INPUT,
+  { io: 'input' }
+);
+const { $schema: _schemaReadSchema, ...SCHEMA_READ_SCHEMA } = z.toJSONSchema(SCHEMA_READ_INPUT, {
+  io: 'input',
+});
 const GIT_READ_CORRECTION_SCHEMA = z.toJSONSchema(WorkerGitReadConfigurationProposalSchema);
 const PROPOSE_INPUT_SCHEMA = z.toJSONSchema(ProposeAdministrationConfigurationRequestSchema, {
   override: ({ jsonSchema }) => {
@@ -68,16 +75,7 @@ export function createAdministrationConfigurationTools(
       name: 'administration.configuration.read',
       description:
         'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules and exact source revision. Provider/Gateway reads return editable catalog fields and the exact revision; Use targetId gateway for Gateway and server for Policy.',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          targetFamily: { enum: ['agent', 'provider', 'gateway', 'policy'] },
-          targetId: { type: 'string', minLength: 1 },
-          agentId: { type: 'string', minLength: 1 },
-        },
-        required: ['targetFamily'],
-      },
+      inputSchema: CONFIGURATION_READ_SCHEMA,
       input: CONFIGURATION_READ_INPUT,
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
@@ -97,12 +95,7 @@ export function createAdministrationConfigurationTools(
       name: 'administration.schema.read',
       description:
         'Read the registered Agent schema for image preparation and its finite Git-read proposal shape, or allowed Provider/Gateway/Policy change fields. Configuration application excludes credential and endpoint changes.',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { targetFamily: { enum: ['agent', 'provider', 'gateway', 'policy'] } },
-        required: ['targetFamily'],
-      },
+      inputSchema: SCHEMA_READ_SCHEMA,
       input: SCHEMA_READ_INPUT,
       execute: async (value) => {
         const family = (value as { targetFamily: string }).targetFamily;

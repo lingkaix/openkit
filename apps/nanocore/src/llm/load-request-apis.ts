@@ -18,24 +18,16 @@
  * - `context/vision-view-child.ts` canvas and pdfjs, in the vision child
  */
 /** pi-ai API modules that a registered provider loads on the first model request. */
-export const REQUEST_SERVING_API_MODULES = [
-  'openai-completions',
-  'openai-responses',
-  'anthropic-messages',
-  'google-generative-ai',
-  'openai-codex-responses',
-  'openrouter-images',
-  'typesafe-system-one',
-] as const;
+export const REQUEST_SERVING_API_MODULES = {
+  'openai-completions': () => import('@earendil-works/pi-ai/api/openai-completions'),
+  'openai-responses': () => import('@earendil-works/pi-ai/api/openai-responses'),
+  'anthropic-messages': () => import('@earendil-works/pi-ai/api/anthropic-messages'),
+  'google-generative-ai': () => import('@earendil-works/pi-ai/api/google-generative-ai'),
+  'openai-codex-responses': () => import('@earendil-works/pi-ai/api/openai-codex-responses'),
+  'openrouter-images': () => import('@earendil-works/pi-ai/api/openrouter-images'),
+  'typesafe-system-one': () => import('@earendil-works/pi-ai/api/typesafe-system-one'),
+} as const;
 
 export async function loadRequestServingApis(): Promise<void> {
-  await Promise.all([
-    import('@earendil-works/pi-ai/api/openai-completions'),
-    import('@earendil-works/pi-ai/api/openai-responses'),
-    import('@earendil-works/pi-ai/api/anthropic-messages'),
-    import('@earendil-works/pi-ai/api/google-generative-ai'),
-    import('@earendil-works/pi-ai/api/openai-codex-responses'),
-    import('@earendil-works/pi-ai/api/openrouter-images'),
-    import('@earendil-works/pi-ai/api/typesafe-system-one'),
-  ]);
+  await Promise.all(Object.values(REQUEST_SERVING_API_MODULES).map((load) => load()));
 }

@@ -26,5 +26,5 @@ it('loads every request-serving pi-ai API before Core is healthy', async () => {
   // A configured Provider that is not a stock family still serves through these two APIs.
   needed.add('openai-completions');
   needed.add('openai-responses');
-  expect([...needed].sort()).toEqual([...REQUEST_SERVING_API_MODULES].sort());
+  expect([...needed].sort()).toEqual(Object.keys(REQUEST_SERVING_API_MODULES).sort());
 });
