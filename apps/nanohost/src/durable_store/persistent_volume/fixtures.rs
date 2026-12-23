@@ -5,14 +5,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 static FIXTURE_PREPARED_LAYOUTS: OnceLock<Mutex<BTreeMap<(PathBuf, String), ImageStorageLayout>>> =
     OnceLock::new();
 
-use crate::contract::{
-    StorageAttachmentRequest, VolumeMount, validate_digest, validate_opaque_ref,
-};
+use crate::contract::{StorageAttachmentRequest, VolumeMount, validate_digest};
 
 use super::{
     ImageStorageLayout, PersistentVolumeStore, StoredAttachment, StoredTarget, filesystem_capacity,
@@ -57,11 +55,7 @@ impl PersistentVolumeStore {
         verify_private_directory(&self.root, self.owner_uid)
             .map_err(|_| "persistent volume root identity invalid")?;
         let association = self.association_path(&request.storage_ref);
-        if path_present_nofollow(&self.purging_path(&request.storage_ref))
-            .map_err(|_| "persistent storage purge lookup unavailable")?
-        {
-            return Err("persistent storage purge outcome unknown");
-        }
+        self.require_not_purged(&request.storage_ref)?;
         let previous = path_present_nofollow(&association)
             .map_err(|_| "persistent storage association lookup unavailable")?
             .then(|| self.read_metadata(&association))
@@ -177,13 +171,10 @@ impl PersistentVolumeStore {
     }
 
     pub(crate) fn purge(&mut self, storage_ref: &str, expected_generation: u64) -> Value {
-        if validate_opaque_ref(storage_ref).is_err() || expected_generation == 0 {
-            return json!({"storageRef": storage_ref, "state": "retained"});
-        }
-        let state = self
-            .purge_detached_association(storage_ref, expected_generation)
-            .unwrap_or("unknown");
-        json!({"storageRef": storage_ref, "state": state})
+        self.purge_with_permit(storage_ref, expected_generation, || {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|(never, _)| match never {})
     }
 
     pub(crate) fn test_store_fixture(root: &Path) -> Self {

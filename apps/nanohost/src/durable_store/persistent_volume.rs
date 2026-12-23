@@ -49,6 +49,11 @@ pub const IMAGE_SEED_COPY_FAILED: &str = "private Docker seed copy failed";
 pub const IMAGE_SEED_EXTRACTION_FAILED: &str = "private Docker seed extraction failed";
 
 const METADATA_NAME: &str = "identity.json";
+const PURGED_PREFIX: &str = ".purged-";
+/// How many proofs of a finished removal this Host keeps. A further removal drops the oldest one,
+/// and a repeat of that old purge is then unknown. Core asks again for minutes only, until the
+/// deadline of its deletion.
+const MAX_PURGE_PROOFS: usize = if cfg!(test) { 8 } else { 1_024 };
 const MAX_TARGETS: usize = 32;
 const MAX_SEED_ENTRIES: u64 = 1_000_000;
 const MAX_SEED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -378,11 +383,7 @@ impl PersistentVolumeStore {
         verify_private_directory(&self.root, self.owner_uid)
             .map_err(|_| "persistent volume root identity invalid")?;
         let association = self.association_path(&request.storage_ref);
-        if path_present_nofollow(&self.purging_path(&request.storage_ref))
-            .map_err(|_| "persistent storage purge lookup unavailable")?
-        {
-            return Err("persistent storage purge outcome unknown");
-        }
+        self.require_not_purged(&request.storage_ref)?;
         let previous = path_present_nofollow(&association)
             .map_err(|_| "persistent storage association lookup unavailable")?
             .then(|| self.read_metadata(&association))
@@ -870,6 +871,10 @@ impl PersistentVolumeStore {
                 return Ok(Err(err));
             }
             let Ok(metadata) = self.read_identity_metadata(&tomb) else {
+                // The identity left the tomb last, as the proof. Only the empty tomb is then left.
+                if !self.removal_is_proved(storage_ref, expected_generation) {
+                    return Ok(Ok("unknown"));
+                }
                 take_permit()?;
                 *mutated = true;
                 return Ok((|| {
@@ -891,11 +896,18 @@ impl PersistentVolumeStore {
                 if let Err(err) = sync_purge_directory(&self.root) {
                     return Ok(Err(err));
                 }
-                return Ok(Ok("purged"));
+                // Absence alone says nothing about who removed the bytes, or whether they are gone.
+                return Ok(Ok(
+                    if self.removal_is_proved(storage_ref, expected_generation) {
+                        "purged"
+                    } else {
+                        "unknown"
+                    },
+                ));
             }
             let metadata = match self.read_metadata(&association) {
                 Ok(metadata) => metadata,
-                Err(_) => return Ok(Ok("retained")),
+                Err(_) => return Ok(Ok("unknown")),
             };
             if metadata.storage_ref != storage_ref
                 || metadata.attachment_generation != expected_generation
@@ -937,81 +949,71 @@ impl PersistentVolumeStore {
             }
         }
         take_permit()?;
-        Ok((|| {
+        let proved = (|| {
             sync_purge_directory(&tomb)?;
-            fs::remove_file(tomb.join(METADATA_NAME))?;
+            self.make_room_for_purge_proof()?;
+            // All bytes are gone. In one step the identity stops being the name of what is left to
+            // remove and becomes the proof that this Host removed it.
+            fs::rename(tomb.join(METADATA_NAME), self.purged_path(storage_ref))?;
+            sync_purge_directory(&self.root)
+        })();
+        if let Err(err) = proved {
+            return Ok(Err(err));
+        }
+        take_permit()?;
+        Ok((|| {
             fs::remove_dir(&tomb)?;
             sync_purge_directory(&self.root)?;
             Ok("purged")
         })())
     }
 
-    #[cfg(test)]
-    fn purge_detached_association(
-        &self,
-        storage_ref: &str,
-        expected_generation: u64,
-    ) -> io::Result<&'static str> {
-        verify_private_directory(&self.root, self.owner_uid)?;
-        let association = self.association_path(storage_ref);
-        let tomb = self.purging_path(storage_ref);
-        let association_present = path_present_nofollow(&association)?;
-        if path_present_nofollow(&tomb)? {
-            if association_present {
-                return Ok("unknown");
-            }
-            verify_private_directory(&tomb, self.owner_uid)?;
-            let Ok(metadata) = self.read_identity_metadata(&tomb) else {
-                // After identity unlink, only the empty original tomb can remain.
-                // remove_dir refuses any surviving entries without a readable identity.
-                fs::remove_dir(&tomb)?;
-                sync_purge_directory(&self.root)?;
-                return Ok("purged");
-            };
-            if metadata.storage_ref != storage_ref
-                || metadata.attachment_generation != expected_generation
-                || metadata.attachment.is_some()
+    /// Refuses a Volume whose removal has started or is proved: its identity is never used again.
+    fn require_not_purged(&self, storage_ref: &str) -> Result<(), &'static str> {
+        for path in [
+            self.purging_path(storage_ref),
+            self.purged_path(storage_ref),
+        ] {
+            if path_present_nofollow(&path)
+                .map_err(|_| "persistent storage purge lookup unavailable")?
             {
-                return Ok("unknown");
-            }
-        } else {
-            if !association_present {
-                sync_purge_directory(&self.root)?;
-                return Ok("purged");
-            }
-            let metadata = match self.read_metadata(&association) {
-                Ok(metadata) => metadata,
-                Err(_) => return Ok("retained"),
-            };
-            if metadata.storage_ref != storage_ref
-                || metadata.attachment_generation != expected_generation
-                || metadata.attachment.is_some()
-            {
-                return Ok("retained");
-            }
-            if fs::rename(&association, &tomb).is_err() {
-                return Ok("retained");
+                return Err("persistent storage purge outcome unknown");
             }
         }
-        // Persist the rename before deleting data. Keep the generation readable until the
-        // rest of the tomb has been removed and that removal has been synchronized.
-        sync_purge_directory(&self.root)?;
-        for entry in fs::read_dir(&tomb)? {
+        Ok(())
+    }
+
+    /// Whether this Host finished the removal of exactly this Volume and generation.
+    fn removal_is_proved(&self, storage_ref: &str, generation: u64) -> bool {
+        self.read_identity_file(&self.purged_path(storage_ref))
+            .is_ok_and(|removed| {
+                removed.storage_ref == storage_ref
+                    && removed.attachment_generation == generation
+                    && removed.attachment.is_none()
+            })
+    }
+
+    /// Drops the oldest proofs, so that one more stays inside the bound.
+    fn make_room_for_purge_proof(&self) -> io::Result<()> {
+        let mut proofs = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry.file_name() == METADATA_NAME {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
+            if entry
+                .file_name()
+                .as_bytes()
+                .starts_with(PURGED_PREFIX.as_bytes())
+            {
+                // The rename that made the proof set its change time.
+                let metadata = entry.metadata()?;
+                proofs.push((metadata.ctime(), metadata.ctime_nsec(), entry.path()));
             }
         }
-        sync_purge_directory(&tomb)?;
-        fs::remove_file(tomb.join(METADATA_NAME))?;
-        fs::remove_dir(&tomb)?;
-        sync_purge_directory(&self.root)?;
-        Ok("purged")
+        proofs.sort();
+        let excess = (proofs.len() + 1).saturating_sub(MAX_PURGE_PROOFS);
+        for (_, _, path) in proofs.into_iter().take(excess) {
+            fs::remove_file(path)?;
+        }
+        Ok(())
     }
 
     fn create_association(
@@ -1212,6 +1214,12 @@ impl PersistentVolumeStore {
             .join(format!(".purging-{}", component_key(storage_ref)))
     }
 
+    /// The identity of a removed Volume, kept as the proof of its removal.
+    fn purged_path(&self, storage_ref: &str) -> PathBuf {
+        self.root
+            .join(format!("{PURGED_PREFIX}{}", component_key(storage_ref)))
+    }
+
     fn volume_path(&self, association: &Path, volume_ref: &str) -> PathBuf {
         association.join("volumes").join(component_key(volume_ref))
     }
@@ -1226,9 +1234,12 @@ impl PersistentVolumeStore {
 
     /// Reads the identity after its caller checks the private association or tomb directory.
     fn read_identity_metadata(&self, association: &Path) -> Result<StorageMetadata, &'static str> {
-        let path = association.join(METADATA_NAME);
+        self.read_identity_file(&association.join(METADATA_NAME))
+    }
+
+    fn read_identity_file(&self, path: &Path) -> Result<StorageMetadata, &'static str> {
         let metadata =
-            fs::symlink_metadata(&path).map_err(|_| "persistent storage metadata unavailable")?;
+            fs::symlink_metadata(path).map_err(|_| "persistent storage metadata unavailable")?;
         if !metadata.file_type().is_file()
             || metadata.uid() != self.owner_uid
             || metadata.mode() & 0o777 != 0o600
@@ -4601,6 +4612,142 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Stores a Volume with one file whose writer has ended, so that it may be purged.
+    fn detached_volume(store: &mut PersistentVolumeStore, storage_ref: &str, generation: u64) {
+        let (_, volume) = stored_association(store, storage_ref, "sandbox-ended", generation);
+        fs::write(volume.join("work.txt"), b"work").unwrap();
+        store
+            .release_writer(&crate::exec_core::WriterAbsenceProof::fixture(Some(
+                "sandbox-ended",
+            )))
+            .unwrap();
+    }
+
+    #[test]
+    fn purge_of_a_volume_that_this_host_did_not_remove_is_unknown() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        // Never seen here.
+        assert_eq!(store.purge("storage-absent", 4)["state"], "unknown");
+        // Lost here before its first purge.
+        detached_volume(&mut store, "storage-lost", 4);
+        fs::remove_dir_all(store.association_path("storage-lost")).unwrap();
+        assert_eq!(store.purge("storage-lost", 4)["state"], "unknown");
+        // Present, but nothing says whose bytes these are.
+        detached_volume(&mut store, "storage-unreadable", 4);
+        let unreadable = store.association_path("storage-unreadable");
+        fs::write(unreadable.join(METADATA_NAME), b"not-json").unwrap();
+        assert_eq!(store.purge("storage-unreadable", 4)["state"], "unknown");
+        assert!(unreadable.join("volumes").is_dir());
+        // An empty tomb without the proof of a removal.
+        let tomb = store.purging_path("storage-tomb");
+        DirBuilder::new().mode(0o700).create(&tomb).unwrap();
+        assert_eq!(store.purge("storage-tomb", 4)["state"], "unknown");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn purge_repeats_its_answer_only_for_the_exact_volume_and_generation_also_after_a_restart() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        detached_volume(&mut store, "storage-subject", 4);
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        drop(store);
+        let mut store = test_store(&root);
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        assert_eq!(store.purge("storage-subject", 3)["state"], "unknown");
+        assert_eq!(store.purge("storage-subject", 5)["state"], "unknown");
+        assert_eq!(store.purge("storage-other", 4)["state"], "unknown");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn purge_that_stopped_after_any_step_is_finished_by_its_repeat() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        let (other, other_volume) = stored_association(&store, "storage-other", "sandbox-other", 9);
+        fs::write(other_volume.join("retain.txt"), b"other generation").unwrap();
+        // The purge asks for a permit before each step, so each refused permit is one stop.
+        let mut stops = 0_usize;
+        loop {
+            let storage_ref = format!("storage-stopped-{stops}");
+            detached_volume(&mut store, &storage_ref, 4);
+            let mut permits = 0_usize;
+            let first = store.purge_with_permit(&storage_ref, 4, || {
+                permits += 1;
+                if permits > stops { Err(()) } else { Ok(()) }
+            });
+            store = test_store(&root);
+            for generation in [3, 5] {
+                assert_ne!(store.purge(&storage_ref, generation)["state"], "purged");
+            }
+            assert_eq!(store.purge(&storage_ref, 4)["state"], "purged");
+            assert_eq!(store.purge(&storage_ref, 4)["state"], "purged");
+            assert!(!path_exists_nofollow(&store.association_path(&storage_ref)));
+            assert!(!path_exists_nofollow(&store.purging_path(&storage_ref)));
+            if first.is_ok() {
+                break;
+            }
+            stops += 1;
+        }
+        // Before the rename, the content, the proof and the removal of the empty tomb.
+        assert_eq!(stops, 4);
+        assert!(other.is_dir());
+        assert_eq!(
+            fs::read(other_volume.join("retain.txt")).unwrap(),
+            b"other generation"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn purge_keeps_a_bounded_number_of_proofs_and_drops_the_oldest() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        for index in 0..=MAX_PURGE_PROOFS {
+            let storage_ref = format!("storage-{index}");
+            detached_volume(&mut store, &storage_ref, 1);
+            assert_eq!(store.purge(&storage_ref, 1)["state"], "purged");
+            // The change time of a file can be as coarse as one kernel tick.
+            sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_PURGE_PROOFS);
+        assert_eq!(store.purge("storage-0", 1)["state"], "unknown");
+        for index in 1..=MAX_PURGE_PROOFS {
+            assert_eq!(
+                store.purge(&format!("storage-{index}"), 1)["state"],
+                "purged"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn purged_volume_is_never_attached_again() {
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        detached_volume(&mut store, "storage-subject", 4);
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        let layout = stored_layout();
+        let request = StorageAttachmentRequest {
+            storage_ref: "storage-subject".into(),
+            scope_digest: digest('b'),
+            attachment_generation: 5,
+            layout_digest: layout.layout_digest(),
+            targets: vec![StorageTargetBinding {
+                target: "/workspace".into(),
+                volume_ref: "storage-subject-volume".into(),
+            }],
+        };
+        assert!(store.attach("sandbox-next", &request, &layout).is_err());
+        assert!(!path_exists_nofollow(
+            &store.association_path("storage-subject")
+        ));
+        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn purge_resumes_only_an_intact_exact_detached_tomb() {
         let root = temporary_root();
@@ -4630,26 +4777,6 @@ mod tests {
         fs::remove_file(partial_tomb.join(METADATA_NAME)).unwrap();
         assert_eq!(store.purge("storage-partial", 5)["state"], "unknown");
         assert!(path_exists_nofollow(&partial_tomb));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn inv_1049_purge_replays_after_identity_unlink_from_an_empty_tomb() {
-        let root = temporary_root();
-        let mut store = test_store(&root);
-        let tomb = store.purging_path("storage-subject");
-        DirBuilder::new().mode(0o700).create(&tomb).unwrap();
-        let (other, other_volume) = stored_association(&store, "storage-other", "sandbox-other", 9);
-        fs::write(other_volume.join("retain.txt"), b"other generation").unwrap();
-
-        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
-        assert!(!path_exists_nofollow(&tomb));
-        assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
-        assert!(other.is_dir());
-        assert_eq!(
-            fs::read(other_volume.join("retain.txt")).unwrap(),
-            b"other generation"
-        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4785,8 +4912,14 @@ mod tests {
         fs::write(outside.join("keep.txt"), b"keep").unwrap();
         symlink(&outside, store.association_path("storage-one")).unwrap();
 
-        assert_eq!(store.purge("storage-one", 1)["state"], "retained");
-        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        for _ in 0..2 {
+            assert_eq!(store.purge("storage-one", 1)["state"], "unknown");
+            assert_eq!(
+                fs::read_link(store.association_path("storage-one")).unwrap(),
+                outside
+            );
+            assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        }
         fs::remove_file(store.association_path("storage-one")).unwrap();
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();

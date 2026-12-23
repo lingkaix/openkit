@@ -254,6 +254,16 @@
       "gapOrLimit": "Retain one row per admitted target Epoch until lawful target deletion. Closure and successor qualification do not prove Sandbox Stop or writer detachment."
     },
     {
+      "family": "NanoHost proof of a removed Worker Volume",
+      "predecessorLocation": "`.purged-<SHA-256 of the storage reference>` in the root of the retained Worker volume store on the Host",
+      "predecessorOwner": "NanoHost persistent Volume owner (apps/nanohost/src/durable_store/persistent_volume.rs); docs/core/lifecycle-contract.json V7",
+      "class": "receipt of a finished removal",
+      "versionMarkerOrIdentity": "schemaVersion 1 of the Volume identity.json; key (storageRef, attachmentGeneration)",
+      "readerBoundary": "The record is the identity.json of the Volume, moved out of its tomb in one rename after all its bytes were removed. It proves the removal of its exact storage reference and generation. A purge of an absent Volume without a readable record of that key is unknown. While the record exists, the Host refuses to attach that storage reference again.",
+      "fixtureSources": "apps/nanohost/src/durable_store/persistent_volume.rs tests",
+      "gapOrLimit": "The Host keeps the newest 1,024 records and drops the oldest one before it makes another. A repeat of a purge whose record was dropped, or that a Host before this record finished, is unknown and ends under V8."
+    },
+    {
       "family": "NanoHost runtime targets",
       "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `nanohost_runtime_targets`; predecessor `server/db/core.sqlite`",
       "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); NanoHost runtime integration semantic owner; L; pre-reset NanoHost runtime owner",

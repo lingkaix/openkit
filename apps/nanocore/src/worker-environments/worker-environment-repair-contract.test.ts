@@ -1566,7 +1566,7 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
 
       // Now Host delivers the original storage.purge `succeeded` ack on a subsequent Sync -> fresh follow-up purge
       // reads the original receipt via lookupPurgeReceipt and commits V7 without dispatching another purge!
-      await syncHost(afterBareInspect.revision, [
+      const afterRecovery = await syncHost(afterBareInspect.revision, [
         {
           id: lostPurgeObjId,
           kind: 'storage',
@@ -1590,6 +1590,53 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
       expect(
         (await readWorkerStorageBindingOffMain(fixture.dataRoot, vol2.storageRef))?.state
       ).toBe('purged');
+
+      // Case 3: The Host finds no Volume and has no proof that it removed it, so it answers `unknown`.
+      // The person reads that, and the Volume stays in deletion until its deadline.
+      const vol3 = await seedMaterializedIdleVolume({
+        fixture,
+        dataRoot: fixture.dataRoot,
+        workspaceId: fixture.workspaceId,
+        threadId: workThreadId,
+        userId: env.adminUserId,
+        targetId,
+        deploymentId,
+        physicalEpoch,
+        receiptStoreId: STORE_ID,
+      });
+      const absentReq = randomUUID();
+      const absentObjId = workerEnvironmentEffectRequestId(absentReq, 'storage.purge');
+      const absentPromise = operations.purge(opCtx, {
+        storageRef: vol3.storageRef,
+        expectedRevision: vol3.revision,
+        requestId: absentReq,
+      });
+      pendingPurges.push(absentPromise);
+      let desired4 = await syncHost(afterRecovery.revision, []);
+      for (
+        let attempt = 0;
+        attempt < 20 && !desired4.objects.some((o) => o.id === absentObjId);
+        attempt++
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+        desired4 = await syncHost(desired4.revision, []);
+      }
+      expect(desired4.objects.some((o) => o.id === absentObjId)).toBe(true);
+      await syncHost(desired4.revision, [
+        {
+          id: absentObjId,
+          kind: 'storage',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { state: 'unknown', storageRef: vol3.storageRef },
+        },
+      ]);
+      const absentResult = await absentPromise;
+      expect(absentResult.outcome).toBe('unknown');
+      expect(absentResult.environment?.state).toBe('purge-pending');
+      expect(
+        (await readWorkerStorageBindingOffMain(fixture.dataRoot, vol3.storageRef))?.state
+      ).toBe('purge-pending');
     } finally {
       purgeAbort.abort();
       await Promise.allSettled(pendingPurges);
