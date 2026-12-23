@@ -7,20 +7,20 @@ import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAppSearchOperation } from '../app-search.js';
 import { runWithWorkspaceMembershipContext } from '../auth/identity-port.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
-import { createThread } from '../runtime/work-history-writes.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerExists, shutdownFileWorker } from '../storage/file-worker-client.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { knowledgeProposalId } from './knowledge-records.js';
-import { searchWorkspaceKnowledge } from './knowledge-search.js';
-import { KnowledgeNotebook } from './notebook.js';
+import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
+import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
+import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
   withWorkspaceKnowledgeWrite,
-} from './workspace-knowledge-service.js';
+} from '../knowledge/workspace-knowledge-service.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
+import { createThread } from '../runtime/work-history-writes.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { fileWorkerExists, shutdownFileWorker } from './file-worker-client.js';
 
 const fixtures: StorageFixture[] = [];
 
