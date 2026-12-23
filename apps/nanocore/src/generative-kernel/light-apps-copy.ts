@@ -1,9 +1,19 @@
 import { join } from 'node:path';
+import { compareCodeUnits } from '@openkit/protocol';
+import type { Database } from 'better-sqlite3';
 import { readKeptPresentation } from '../generative-ui/presentations.js';
 import { openAppDbReadOnly } from '../storage/app-db.js';
 import { LIGHT_APP_DB_BASENAME } from '../storage/migrate.js';
-import type { WorkspaceCopy, WorkspaceRecords } from '../storage/workspace-copy.js';
-import { type AppMetadataRow, METADATA_SQL, verifyMetadata } from './app-model.js';
+import { projected, type WorkspaceCopy, type WorkspaceRecords } from '../storage/workspace-copy.js';
+import {
+  type AppMetadataRow,
+  METADATA_SQL,
+  parseSchema,
+  projectApp,
+  projectRecord,
+  verifyMetadata,
+} from './app-model.js';
+import { collectionTableName, quoteIdent } from './native.js';
 import { assertSnapshotRelations, readLightAppSnapshots, snapshotFile } from './snapshots.js';
 
 const APPS = 'light-apps';
@@ -29,6 +39,43 @@ function verifyApp(copy: WorkspaceCopy, appId: string): void {
     });
 }
 
+/** The records of an App, each with the name of its collection. */
+function* recordsOf(app: Database, appId: string): Generator<unknown> {
+  const metadata = metadataOf(app);
+  if (metadata.schemaRevision === null || metadata.schemaJson === null) return;
+  for (const collection of [...parseSchema(metadata).collections].sort((left, right) =>
+    compareCodeUnits(left.name, right.name)
+  ))
+    for (const row of app
+      .prepare<[], Record<string, unknown>>(
+        `SELECT * FROM ${quoteIdent(collectionTableName(collection.id))} ORDER BY id`
+      )
+      .iterate())
+      yield {
+        appId,
+        collection: collection.name,
+        ...projectRecord(collection, metadata.schemaRevision, row),
+      };
+}
+
+const metadataOf = (app: Database) => app.prepare<[], AppMetadataRow>(METADATA_SQL).get()!;
+
+/** Reads the databases of the Apps one after the other. */
+function* eachApp(
+  copy: WorkspaceCopy,
+  appIds: readonly string[],
+  read: (app: Database, appId: string) => Iterable<unknown>
+): Generator<unknown> {
+  for (const appId of appIds) {
+    const app = openAppDbReadOnly(copy.requireFile(`${APPS}/${appId}/${LIGHT_APP_DB_BASENAME}`));
+    try {
+      yield* read(app, appId);
+    } finally {
+      app.close();
+    }
+  }
+}
+
 const lightApps: WorkspaceRecords = {
   name: 'Light Apps',
   tables: ['generative_presentations'],
@@ -40,6 +87,46 @@ const lightApps: WorkspaceRecords = {
       if (source.kind === 'kernel-records') apps.add(source.appId);
     }
     for (const appId of apps) verifyApp(copy, appId);
+  },
+  exports: {
+    rows: ['generative_presentations'],
+    written: [APPS],
+    write: async (copy, out) => {
+      if (copy.tx.get('SELECT 1 FROM generative_presentations LIMIT 1'))
+        out.requires('workspace.generative-ui.native-v1');
+      const appIds = [...new Set(copy.filesBelow(APPS).map((path) => path.split('/')[1]!))].sort(
+        compareCodeUnits
+      );
+      if (appIds.length === 0) return;
+      const each = (read: (app: Database, appId: string) => Iterable<unknown>) =>
+        eachApp(copy, appIds, read);
+      await out.lines(
+        'records/light-apps.jsonl',
+        each((app) => [projectApp(metadataOf(app))])
+      );
+      await out.lines(
+        'records/light-app-snapshots.jsonl',
+        each((_app, appId) =>
+          readLightAppSnapshots(join(copy.root, APPS, appId, 'snapshots')).map((snapshot) => ({
+            appId,
+            ...snapshot,
+          }))
+        )
+      );
+      await out.lines('records/light-app-records.jsonl', each(recordsOf));
+      await out.lines(
+        'records/light-app-audit-events.jsonl',
+        each((app, appId) =>
+          projected(
+            app
+              .prepare<[], Record<string, unknown>>('SELECT * FROM audit_events ORDER BY rowid')
+              .iterate(),
+            (event) => ({ appId, ...event })
+          )
+        )
+      );
+      out.requires('workspace.generative-kernel.v1');
+    },
   },
 };
 

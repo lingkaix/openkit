@@ -40,7 +40,6 @@ import {
   type NewTurnObservation,
   OBSERVATION_RECORDS,
   type ObservationRow,
-  readObservationRow,
   type StoredTurnObservation,
   shownObservation,
   type TurnObservation,
@@ -119,10 +118,11 @@ function parseAppendContent(payload: unknown): AppendContentInput {
   return { ...parseHistoryRequest(payload), turnId: parseTurnId(payload), ...part.data };
 }
 
-/** Reads one kept observation, with a body that is kept beside it. */
-export function readKeptObservation(reader: HistoryReader, row: ObservationRow): void {
-  const { body } = readObservationRow(row).record;
-  if (body) readBody(reader, body);
+/** Reads one kept observation as an export holds it, with a body that is kept beside it. */
+export function readKeptObservation(reader: HistoryReader, row: ObservationRow) {
+  const { body, content, ...observation } = shownObservation(row);
+  const bodyText = body ? readBody(reader, body) : content;
+  return bodyText === undefined ? observation : { ...observation, bodyText };
 }
 
 /** Opens the record of one Turn, and says whether the Turn still takes observations. */

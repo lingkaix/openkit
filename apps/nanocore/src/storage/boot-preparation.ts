@@ -41,7 +41,7 @@ export async function prepareDatabases(
   dataRoot: string,
   options: { readonly freshInitialization: boolean }
 ): Promise<{ readonly migrationIds: string[] }> {
-  reapInterruptedWorkspaceBackupStaging(dataRoot);
+  reapInterruptedWorkspaceCopies(dataRoot);
   if (!options.freshInitialization) await verifyExistingCoreBaseline(dataRoot);
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);
   try {
@@ -219,32 +219,30 @@ function prepareScope(
 }
 
 /**
- * Reaps abandoned private capture staging directories (`server/backups/.staging/workspaces/**`,
- * legacy `workspace-capture-*` staging directories, and `server/exports/workspace-closures/.staging/**`)
- * left behind by a crash during backup or deletion capture (RG-TA-6). Runs strictly after the
- * exclusive Data Root lock is held, never touching sealed backup bundles or published closures.
+ * Removes the private copies of Workspaces that a crash left behind while Core made a backup, an
+ * export, or the last copy before a deletion (RG-TA-6). It runs only while Core holds the Data Root
+ * lock, and it never touches a finished backup, export, or closure. Core opens no database of these
+ * copies, so they go before the layout check meets them.
  */
-function reapInterruptedWorkspaceBackupStaging(dataRoot: string): void {
-  const privateStagingRoot = join(dataRoot, 'server', 'backups', '.staging', 'workspaces');
-  if (existsSync(privateStagingRoot)) {
-    for (const wsEntry of readdirSync(privateStagingRoot, { withFileTypes: true })) {
-      if (!wsEntry.isDirectory()) continue;
-      const wsStageDir = join(privateStagingRoot, wsEntry.name);
-      for (const entry of readdirSync(wsStageDir, { withFileTypes: true })) {
-        removeTree(join(wsStageDir, entry.name));
-      }
+function reapInterruptedWorkspaceCopies(dataRoot: string): void {
+  const server = join(dataRoot, 'server');
+  const childrenOf = (path: string) =>
+    existsSync(path)
+      ? readdirSync(path, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map(({ name }) => join(path, name))
+      : [];
+  for (const workspace of [
+    ...childrenOf(join(server, 'backups', '.staging', 'workspaces')),
+    ...childrenOf(join(server, 'exports', 'workspace-closures', '.staging')),
+  ])
+    for (const name of readdirSync(workspace)) removeTree(join(workspace, name));
+  // The record of an export says later whether what was written from the copy stays.
+  for (const workspace of childrenOf(join(server, 'exports', '.staging', 'workspaces')))
+    for (const staged of childrenOf(workspace)) {
+      const copy = join(staged, 'source');
+      if (existsSync(copy)) removeTree(copy);
     }
-  }
-  const closureStagingRoot = join(dataRoot, 'server', 'exports', 'workspace-closures', '.staging');
-  if (existsSync(closureStagingRoot)) {
-    for (const wsEntry of readdirSync(closureStagingRoot, { withFileTypes: true })) {
-      if (!wsEntry.isDirectory()) continue;
-      const wsStageDir = join(closureStagingRoot, wsEntry.name);
-      for (const entry of readdirSync(wsStageDir, { withFileTypes: true })) {
-        removeTree(join(wsStageDir, entry.name));
-      }
-    }
-  }
   const backupsRoot = join(dataRoot, 'server', 'backups', 'workspaces');
   if (!existsSync(backupsRoot)) return;
   for (const wsEntry of readdirSync(backupsRoot, { withFileTypes: true })) {

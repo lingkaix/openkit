@@ -14,11 +14,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { EMPTY_RESOURCE_CATALOG } from '@openkit/config-schema';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  reconstructImportedWorkspaceCatalog,
-  writeImportedWorkspaceCatalog,
-} from '../test-support/catalog-portability-fixture.js';
-import { projectWorkspaceCatalogExport } from './catalog-portability.js';
+import { projectCatalogExport } from './catalog-portability.js';
 import {
   createMcpConfig,
   importWorkspaceSkill,
@@ -81,8 +77,8 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/** Creates a retained Skill with nested executable bytes and a real portability consumer. */
-function snapshotFixture(kind: 'import' | 'portability', withCatalogAuthority = false) {
+/** Prepares the import of a Skill with nested executable bytes. */
+function snapshotFixture(withCatalogAuthority = false) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-tree-durable-'));
   roots.push(dataRoot);
   const tree = [
@@ -118,35 +114,15 @@ function snapshotFixture(kind: 'import' | 'portability', withCatalogAuthority = 
     tree,
     workspaceId: 'ws_00000000-0000-7ca8-a881-c3c5386365fe',
   };
-  if (kind === 'import') {
-    durability.events.length = 0;
-    return {
-      dataRoot,
-      publish: () => importWorkspaceSkill(input),
-      read: () =>
-        projectWorkspaceCatalogExport(dataRoot, 'ws_00000000-0000-7ca8-a881-c3c5386365fe'),
-    };
-  }
-  importWorkspaceSkill(input);
-  const projection = projectWorkspaceCatalogExport(
-    dataRoot,
-    'ws_00000000-0000-7ca8-a881-c3c5386365fe'
-  );
-  const catalog = reconstructImportedWorkspaceCatalog(
-    projection.catalog,
-    new Map(projection.payloads.map(({ path, payload }) => [path, payload]))
-  );
-  const targetRoot = join(dataRoot, 'workspaces', 'ws_00000000-0000-7000-8000-000000000099');
   durability.events.length = 0;
   return {
     dataRoot,
-    publish: () =>
-      writeImportedWorkspaceCatalog(
-        targetRoot,
-        catalog,
-        projection.payloads.map(({ payload }) => payload)
-      ),
-    read: () => projectWorkspaceCatalogExport(dataRoot, 'ws_00000000-0000-7000-8000-000000000099'),
+    publish: () => importWorkspaceSkill(input),
+    read: () =>
+      projectCatalogExport(join(dataRoot, 'workspaces', input.workspaceId, 'catalog'), {
+        kind: 'workspace',
+        workspaceId: input.workspaceId,
+      }),
   };
 }
 
@@ -360,106 +336,93 @@ describe('resource catalog durable publication', () => {
     expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(second.revision);
   });
 
-  it.each(['import', 'portability'] as const)(
-    'syncs the complete %s snapshot before publication and preserves executable bytes on readback',
-    (kind) => {
-      const f = snapshotFixture(kind);
-      f.publish();
-      const renameAt = durability.events.findIndex(
-        (event) => event.op === 'rename' && event.from?.endsWith('.staging')
-      );
-      expect(renameAt).toBeGreaterThan(0);
-      const publication = durability.events[renameAt];
-      const staged = publication.from as string;
-      const before = durability.events.slice(0, renameAt);
-      const fileAt = before.findLastIndex(
+  it('syncs the complete snapshot before publication and preserves executable bytes on readback', () => {
+    const f = snapshotFixture();
+    f.publish();
+    const renameAt = durability.events.findIndex(
+      (event) => event.op === 'rename' && event.from?.endsWith('.staging')
+    );
+    expect(renameAt).toBeGreaterThan(0);
+    const publication = durability.events[renameAt];
+    const staged = publication.from as string;
+    const before = durability.events.slice(0, renameAt);
+    const fileAt = before.findLastIndex(
+      (event) =>
+        event.op === 'sync' && !event.directory && event.path === join(staged, 'scripts', 'run.sh')
+    );
+    const directoryAt = before.findLastIndex(
+      (event) => event.op === 'sync' && event.directory && event.path === join(staged, 'scripts')
+    );
+    const rootAt = before.findLastIndex(
+      (event) => event.op === 'sync' && event.directory && event.path === staged
+    );
+    expect(
+      before.some(
+        (event) =>
+          event.op === 'sync' && !event.directory && event.path === join(staged, 'SKILL.md')
+      )
+    ).toBe(true);
+    expect(fileAt).toBeGreaterThanOrEqual(0);
+    expect(directoryAt).toBeGreaterThan(fileAt);
+    expect(rootAt).toBeGreaterThan(directoryAt);
+    expect(
+      durability.events
+        .slice(renameAt + 1)
+        .some(
+          (event) =>
+            event.op === 'sync' && event.directory && event.path === dirname(publication.path)
+        )
+    ).toBe(true);
+    // A fresh entry directory must itself be reachable after a host crash.
+    expect(
+      durability.events.some(
         (event) =>
           event.op === 'sync' &&
-          !event.directory &&
-          event.path === join(staged, 'scripts', 'run.sh')
-      );
-      const directoryAt = before.findLastIndex(
-        (event) => event.op === 'sync' && event.directory && event.path === join(staged, 'scripts')
-      );
-      const rootAt = before.findLastIndex(
-        (event) => event.op === 'sync' && event.directory && event.path === staged
-      );
-      expect(
-        before.some(
-          (event) =>
-            event.op === 'sync' && !event.directory && event.path === join(staged, 'SKILL.md')
-        )
-      ).toBe(true);
-      expect(fileAt).toBeGreaterThanOrEqual(0);
-      expect(directoryAt).toBeGreaterThan(fileAt);
-      expect(rootAt).toBeGreaterThan(directoryAt);
-      expect(
-        durability.events
-          .slice(renameAt + 1)
-          .some(
-            (event) =>
-              event.op === 'sync' && event.directory && event.path === dirname(publication.path)
-          )
-      ).toBe(true);
-      // A fresh entry directory must itself be reachable after a host crash.
-      expect(
-        durability.events.some(
-          (event) =>
-            event.op === 'sync' &&
-            event.directory &&
-            event.path === dirname(dirname(publication.path))
-        )
-      ).toBe(true);
-      expect(statSync(join(publication.path, 'scripts', 'run.sh')).mode & 0o777).toBe(0o755);
-      expect(readFileSync(join(publication.path, 'scripts', 'run.sh'), 'utf8')).toBe(
-        '#!/bin/sh\nprintf retained\n'
-      );
-      expect(f.read().payloads[0].payload.tree).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ path: 'scripts/run.sh', executable: true }),
-        ])
-      );
-    }
-  );
+          event.directory &&
+          event.path === dirname(dirname(publication.path))
+      )
+    ).toBe(true);
+    expect(statSync(join(publication.path, 'scripts', 'run.sh')).mode & 0o777).toBe(0o755);
+    expect(readFileSync(join(publication.path, 'scripts', 'run.sh'), 'utf8')).toBe(
+      '#!/bin/sh\nprintf retained\n'
+    );
+    expect(f.read().payloads[0].payload.tree).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'scripts/run.sh', executable: true }),
+      ])
+    );
+  });
 
-  it.each(['import', 'portability'] as const)(
-    'does not publish a %s snapshot when a descendant sync fails',
-    (kind) => {
-      const f = snapshotFixture(kind);
-      durability.fail = (path, directory) => !directory && path.endsWith('.staging/scripts/run.sh');
-      expect(f.publish).toThrow('Injected publication sync failure');
-      expect(
-        durability.events.some((event) => event.op === 'rename' && event.from?.endsWith('.staging'))
-      ).toBe(false);
-    }
-  );
+  it('does not publish a snapshot when a descendant sync fails', () => {
+    const f = snapshotFixture();
+    durability.fail = (path, directory) => !directory && path.endsWith('.staging/scripts/run.sh');
+    expect(f.publish).toThrow('Injected publication sync failure');
+    expect(
+      durability.events.some((event) => event.op === 'rename' && event.from?.endsWith('.staging'))
+    ).toBe(false);
+  });
 
-  it.each(['import', 'portability'] as const)(
-    'rejects %s success when the snapshot parent sync fails after rename',
-    (kind) => {
-      const f = snapshotFixture(kind);
-      durability.fail = (path, directory) =>
-        directory &&
-        durability.events.some(
-          (event) =>
-            event.op === 'rename' &&
-            event.from?.endsWith('.staging') &&
-            dirname(event.path) === path
-        );
-      expect(f.publish).toThrow('Injected publication sync failure');
-      const publication = durability.events.find(
-        (event) => event.op === 'rename' && event.from?.endsWith('.staging')
+  it('rejects success when the snapshot parent sync fails after rename', () => {
+    const f = snapshotFixture();
+    durability.fail = (path, directory) =>
+      directory &&
+      durability.events.some(
+        (event) =>
+          event.op === 'rename' && event.from?.endsWith('.staging') && dirname(event.path) === path
       );
-      expect(publication).toBeDefined();
-      expect(existsSync(join(publication?.path as string, 'scripts', 'run.sh'))).toBe(true);
-    }
-  );
+    expect(f.publish).toThrow('Injected publication sync failure');
+    const publication = durability.events.find(
+      (event) => event.op === 'rename' && event.from?.endsWith('.staging')
+    );
+    expect(publication).toBeDefined();
+    expect(existsSync(join(publication?.path as string, 'scripts', 'run.sh'))).toBe(true);
+  });
 });
 
 describe('resource snapshot acknowledgement recovery', () => {
   it('does not admit catalog authority on exact retry until the visible snapshot and parent synchronize', () => {
     // Existing authority lets exact retry reach the retained snapshot; orphan-only reads fail closed.
-    const f = snapshotFixture('import', true);
+    const f = snapshotFixture(true);
     durability.fail = (path, directory) =>
       directory &&
       durability.events.some(

@@ -6,7 +6,13 @@ import {
   type VaultReferenceRow,
   type VaultUseRow,
 } from '../storage/vault-native-codecs.js';
-import type { WorkspaceRecords } from '../storage/workspace-copy.js';
+import { projected, type WorkspaceRecords } from '../storage/workspace-copy.js';
+
+/** The columns of a grant that say who could use which secret for what. */
+const EXPORTED_GRANT = `grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id,
+  reference_generation, subject_summary, target_agent_id, target_launch_id, target_capability_id,
+  allowed_injection_paths, lifetime, policy_decision_id, approval_id, status, created_at, expires_at,
+  schema_version`;
 
 /** Which secrets the Workspace had and who used them. A copy never holds a secret. */
 const vault: WorkspaceRecords = {
@@ -21,6 +27,33 @@ const vault: WorkspaceRecords = {
     ))
       mapVaultGrantRow(row);
     for (const row of copy.rows<VaultUseRow>('vault_use_records')) mapVaultUseRow(row);
+  },
+  // The names and the use of secrets, and never what they hold.
+  exports: {
+    rows: ['vault_use_records'],
+    written: ['vault_references', 'vault_grants'],
+    write: async (copy, out) => {
+      await out.lines(
+        'records/vault-references.jsonl',
+        projected(copy.rows<VaultReferenceRow>('vault_references'), (row) => ({
+          referenceId: row.reference_id,
+          displayName: row.display_name,
+          secretKind: row.secret_kind,
+          backendKind: row.backend_kind,
+          status: row.status,
+          currentVersion: row.current_version,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        }))
+      );
+      await out.lines(
+        'records/vault-grants.jsonl',
+        projected(
+          copy.rows<{ readonly copy_rowid?: number }>('vault_grants', EXPORTED_GRANT),
+          ({ copy_rowid: _position, ...grant }) => grant
+        )
+      );
+    },
   },
 };
 

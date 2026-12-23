@@ -12,10 +12,7 @@ import type {
   GatewaySupplySubscriptionPairInput,
 } from '../llm/gateway-supply-worker-ops.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
-import type {
-  WorkspaceExportSnapshotOutput,
-  WorkspaceExportWorkerAdmission,
-} from '../storage-operations/workspace.js';
+import type {} from '../storage-operations/workspace.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
 import type {
   KnowledgePackageFile,
@@ -231,42 +228,30 @@ export type FileWorkerRequest =
       readonly directory: string;
       readonly limits: KnowledgePackageLimits;
     }
+  | ({
+      readonly id: number;
+      readonly kind: 'copy-workspace-for-export';
+      readonly sourceGeneration: number;
+      readonly maxAllowedBytes: number;
+    } & FileWorkerExportPlace)
+  | ({
+      readonly id: number;
+      readonly kind: 'measure-workspace-export';
+    } & FileWorkerWriteExportInput)
+  | ({
+      readonly id: number;
+      readonly kind: 'write-workspace-export';
+      readonly maxAllowedBytes: number;
+    } & FileWorkerWriteExportInput)
+  | ({
+      readonly id: number;
+      readonly kind: 'open-workspace-export' | 'remove-staged-workspace-export';
+    } & FileWorkerExportPlace)
   | {
       readonly id: number;
-      readonly kind: 'estimate-workspace-export';
+      readonly kind: 'list-staged-workspace-exports';
       readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly databasePath: string;
-      readonly snapshot: WorkspaceExportSnapshotOutput;
-      readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
-      readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'publish-workspace-export';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly databasePath: string;
-      readonly exportId: string;
-      readonly createdAt: string;
-      readonly snapshot: WorkspaceExportSnapshotOutput;
-      readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
-      readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
-      readonly maxAllowedBytes?: number | undefined;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'verify-workspace-export';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly exportId: string;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'remove-workspace-export';
-      readonly dataRoot: string;
-      readonly workspaceId: string;
-      readonly exportId: string;
+      readonly workspaceId?: string | undefined;
     }
   | {
       readonly id: number;
@@ -461,27 +446,17 @@ export type FileWorkerRequest =
       readonly nowIso?: string | undefined;
     };
 
-/** One Light App's single-transaction export snapshot (metadata, snapshots, records, app-local audit). */
-export interface WorkspaceExportLightAppSnapshot {
-  readonly app: Record<string, unknown>;
-  readonly snapshots: readonly Record<string, unknown>[];
-  readonly records: readonly Record<string, unknown>[];
-  readonly auditEvents: readonly Record<string, unknown>[];
+/** Where one export of a Workspace is, whether or not it has its place yet. */
+export interface FileWorkerExportPlace {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly exportId: string;
 }
 
-/** Pre-flight byte forecast computed off-Main across every Workspace export family before admission. */
-export interface FileWorkerWorkspaceExportEstimateResult {
-  readonly totalPublicationBytes: number;
-  readonly maxFileBytes: number;
-}
-
-/** Result of off-Main Workspace export publication and on-disk readback verification. */
-export interface FileWorkerWorkspaceExportPublishResult {
-  readonly manifest: WorkspaceExportManifest;
-  readonly manifestByteLength: number;
-  readonly fileCount: number;
-  readonly totalBytes: number;
-  readonly checkedFiles: readonly string[];
+export interface FileWorkerWriteExportInput extends FileWorkerExportPlace {
+  readonly createdAt: string;
+  /** What only Core knows of the Workspace. */
+  readonly workspace: { readonly lifecycleState: string; readonly ownerUserId: string };
 }
 
 /** Pre-flight byte forecast computed off-Main across the whole Workspace root before backup admission. */

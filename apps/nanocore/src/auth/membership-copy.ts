@@ -91,6 +91,12 @@ const people: WorkspaceRecords = {
     for (const row of copy.rows<WorkspaceInvitationRowData>('workspace_invitations'))
       WorkspaceInvitationSchema.parse(projectWorkspaceInvitationRow(row, new Date()));
   },
+  exports: {
+    leftOut: {
+      workspace_members: 'Access belongs to the accounts of this deployment.',
+      workspace_invitations: 'An invitation is for an account of this deployment.',
+    },
+  },
 };
 
 export const membershipCopy: readonly WorkspaceRecords[] = [people];

@@ -1685,14 +1685,13 @@ export function createWorkspaceOperations(
       try {
         const actor = publicOperationActor(context);
         await context.recheckAdmission?.();
-        const requestId =
-          context.publicRequestId !== undefined ? lifecycleRequestId(context) : undefined;
         return await exportWorkspaceOffMain({
           dataRoot,
           fileAdmission,
           workspaceId: value.workspaceId,
           caller: userCaller(actor, context),
-          ...(requestId ? { requestId } : {}),
+          requestId: lifecycleRequestId(context),
+          recheck: context.recheckAdmission,
           signal: context.signal,
         });
       } catch (error) {

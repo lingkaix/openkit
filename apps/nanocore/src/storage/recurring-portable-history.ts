@@ -1,8 +1,6 @@
 import { readRetainedV1 } from '@openkit/protocol';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import type { WorkspaceDb } from './lifecycle-commit-p03.js';
+import type { StorageReadTx } from './core-write-operation-table.js';
 import {
   type ExpiredOccurrenceRange,
   ExpiredOccurrenceRangeSchema,
@@ -14,6 +12,7 @@ import {
   StoredRecurringOccurrenceV1Schema,
   StoredRecurringScheduleV1Schema,
 } from './recurring-retained-v1.js';
+
 /** Required marker for the three inert recurring portable record families. */
 export const RECURRING_PORTABLE_FEATURE = 'workspace.recurring-triggers.v1';
 export const RECURRING_PORTABLE_PATHS = {
@@ -130,19 +129,18 @@ export function readRecurringPortableHistory(
   return graph;
 }
 
-/** Read only the selected Workspace cut, including the original event and range keys. */
+/** Reads the history of every Automation of a Workspace, and refuses rows that contradict it. */
 export function exportRecurringPortableHistory(
-  sqlite: WorkspaceDb['sqlite'],
+  tx: StorageReadTx,
   workspaceId: string,
   references?: RecurringPortableReferences
 ) {
-  const db = drizzle(sqlite);
   type Row = { schemaVersion: number; record_json: string; id: string };
-  const schedules = db
+  const schedules = tx
     .all<Row>(
-      sql`SELECT schema_version AS schemaVersion,record_json,id FROM recurring_schedules ORDER BY id`
+      'SELECT schema_version AS schemaVersion,record_json,id FROM recurring_schedules ORDER BY id'
     )
-    .map((row) => {
+    .map((row: Row) => {
       const s = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
       if (s.workspaceId !== workspaceId || s.id !== row.id)
         throw new Error('Schedule scope mismatch.');
@@ -150,10 +148,10 @@ export function exportRecurringPortableHistory(
     });
   const occurrences: RecurringOccurrence[] = [];
   const expiredRanges: ExpiredOccurrenceRange[] = [];
-  for (const row of db.all<
+  for (const row of tx.all<
     Row & { kind: string; schedule_id: string; occurrence_key: string; scheduled_at: number }
   >(
-    sql`SELECT schema_version AS schemaVersion,record_json,id,kind,schedule_id,occurrence_key,scheduled_at FROM recurring_occurrences ORDER BY id`
+    'SELECT schema_version AS schemaVersion,record_json,id,kind,schedule_id,occurrence_key,scheduled_at FROM recurring_occurrences ORDER BY id'
   )) {
     const record = readRetainedV1(row, () =>
       row.kind === 'range'
@@ -177,26 +175,4 @@ export function exportRecurringPortableHistory(
     else expiredRanges.push(record);
   }
   return readRecurringPortableHistory({ schedules, occurrences, expiredRanges }, references);
-}
-
-export function readRecurringPortableFiles(
-  files: ReadonlyMap<string, string>,
-  references: RecurringPortableReferences
-): RecurringPortableHistory {
-  const values = Object.entries(RECURRING_PORTABLE_PATHS).map(([family, path]) => {
-    const text = files.get(path);
-    if (text === undefined) throw new Error(`Missing recurring portable file: ${path}`);
-    if (text !== '' && !text.endsWith('\n'))
-      throw new Error(`Uncommitted recurring portable file: ${path}`);
-    return [
-      family,
-      text === ''
-        ? []
-        : text
-            .slice(0, -1)
-            .split('\n')
-            .map((line) => JSON.parse(line)),
-    ];
-  });
-  return readRecurringPortableHistory(Object.fromEntries(values), references);
 }

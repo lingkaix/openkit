@@ -8,6 +8,11 @@ import {
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
 import {
+  AGENT_RESOURCE_CATALOG_EXPORT_PATH,
+  projectCatalogExport,
+  WORKSPACE_EXPORT_CATALOG_FEATURE,
+} from './catalog-portability.js';
+import {
   type CatalogTargetRef,
   publishResourceCatalogAt,
   readResourceCatalogAt,
@@ -143,6 +148,20 @@ const catalog: WorkspaceRecords = {
       '*, schema_version AS schemaVersion'
     ))
       resolvedAgentSetupFromRow(row);
+  },
+  exports: {
+    rows: ['resolved_agent_setups'],
+    written: ['catalog'],
+    write: async (copy, out) => {
+      const owner = { kind: 'workspace' as const, workspaceId: copy.workspaceId };
+      const { catalog: portable, payloads } = projectCatalogExport(
+        join(copy.root, 'catalog'),
+        owner
+      );
+      await out.json(AGENT_RESOURCE_CATALOG_EXPORT_PATH, portable);
+      for (const { path, payload } of payloads) await out.json(path, payload);
+      out.requires(WORKSPACE_EXPORT_CATALOG_FEATURE);
+    },
   },
 };
 

@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import type { RequiredFeatureId } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
 import { measureCanonicalFile, readCanonicalTextFile } from '@openkit/storage';
 import type { ContentOwner } from './content-body.js';
@@ -100,7 +101,37 @@ export interface WorkspaceRestore {
   readonly interruptedTurnIds: string[];
 }
 
-/** The records of one owner in a Workspace that are read and restored together. */
+/**
+ * Takes what an export of a Workspace holds. A path is relative to the export, and nothing is written
+ * twice. An export is for work outside OpenKit, so it holds records and not databases.
+ */
+export interface WorkspaceExportWriter {
+  /** What only Core knows of the Workspace. */
+  readonly workspace: { readonly lifecycleState: string; readonly ownerUserId: string };
+  json(path: string, value: unknown): Promise<void>;
+  text(path: string, text: string): Promise<void>;
+  /** One record in each line. A file without a record is left out unless a reader expects it. */
+  lines(path: string, records: Iterable<unknown>, expected?: boolean): Promise<void>;
+  /** The bytes of a file of the copy. */
+  file(path: string, source: string): Promise<void>;
+  /** Names something that a reader of the export has to understand. */
+  requires(...features: readonly RequiredFeatureId[]): void;
+  /** The version of the Notebook that the export holds. */
+  knowledgeNotebookRevision?: string | undefined;
+}
+
+/** What an export of a Workspace holds of the records of one owner. */
+export interface WorkspaceRecordsExport {
+  /** Tables whose rows the export holds as they are. */
+  readonly rows?: readonly string[] | undefined;
+  /** Tables and paths that `write` puts into a form that a reader outside OpenKit can use. */
+  readonly written?: readonly string[] | undefined;
+  readonly write?: ((copy: WorkspaceCopy, out: WorkspaceExportWriter) => Promise<void>) | undefined;
+  /** Tables and paths that the export leaves out, each with the reason. */
+  readonly leftOut?: Readonly<Record<string, string>> | undefined;
+}
+
+/** The records of one owner in a Workspace that are read, restored and exported together. */
 export interface WorkspaceRecords {
   /** What a person would call these records. */
   readonly name: string;
@@ -119,6 +150,8 @@ export interface WorkspaceRecords {
    * after the backup. It runs in a write of its own, before `verify` reads the restore.
    */
   readonly restore?: ((restore: WorkspaceRestore) => void) | undefined;
+  /** Says for every table and path of this owner what an export does with it. */
+  readonly exports: WorkspaceRecordsExport;
 }
 
 /** Records in a copy that nobody can read, or that no owner knows. */
@@ -210,5 +243,36 @@ export function restoreWorkspaceRecords(
         copy: new WorkspaceCopy(workspaceId, root, files, tx, true),
       })
     );
+  }
+}
+
+/** Writes what an export holds of a copy whose records can all be read. */
+export async function exportWorkspaceRecords(
+  all: readonly WorkspaceRecords[],
+  copy: WorkspaceCopy,
+  out: WorkspaceExportWriter
+): Promise<void> {
+  for (const { exports } of all) {
+    for (const table of exports.rows ?? [])
+      await out.lines(`records/tables/${table}.jsonl`, rowsAsTheyAre(copy, table));
+    await exports.write?.(copy, out);
+  }
+}
+
+function* rowsAsTheyAre(copy: WorkspaceCopy, table: string): Generator<unknown> {
+  for (const { copy_rowid: _position, ...row } of copy.rows<{ readonly copy_rowid?: number }>(
+    table
+  ))
+    yield row;
+}
+
+/** Reads records one after the other in the form that an export holds. */
+export function* projected<TRow, TRecord>(
+  rows: Iterable<TRow>,
+  project: (row: TRow) => TRecord | undefined
+): Generator<TRecord> {
+  for (const row of rows) {
+    const record = project(row);
+    if (record !== undefined) yield record;
   }
 }

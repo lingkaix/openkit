@@ -60,6 +60,20 @@ it('gives every directory of a Workspace one owner, or leaves it out of every co
   ).toEqual([]);
 });
 
+it('says for every table and path of a Workspace once what an export does with it', () => {
+  for (const { name, tables, paths, exports } of WORKSPACE_RECORDS) {
+    const { rows = [], written = [], leftOut = {} } = exports;
+    expect([...rows, ...written, ...Object.keys(leftOut)].sort(), name).toEqual(
+      [...tables, ...paths].sort()
+    );
+    expect(
+      Object.values(leftOut).filter((reason) => !reason.trim()),
+      name
+    ).toEqual([]);
+    expect(Boolean(exports.write), name).toBe(written.length > 0);
+  }
+});
+
 it('refuses a copy with records that no owner reads', () => {
   const { sqlite, copyWith } = newWorkspaceDatabase();
   for (const file of ['new-feature/state.json', 'evidence/new.json', 'evidence/backend/new/1'])

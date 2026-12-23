@@ -1,3 +1,4 @@
+import { relative, sep } from 'node:path';
 import { listArtifactReviewRecords } from '../artifact-review-storage-operations.js';
 import { parseCandidateSetRow } from '../evaluation/evaluation-storage.js';
 import {
@@ -5,7 +6,10 @@ import {
   listCurrentArtifacts,
   readArtifactVersion,
 } from '../storage/artifacts/artifact-version-records.js';
-import { verifyArtifactFileDigest } from '../storage/artifacts/file-records.js';
+import {
+  artifactFilePayloadPath,
+  verifyArtifactFileDigest,
+} from '../storage/artifacts/file-records.js';
 import {
   assertEvidenceBundleDirectoryId,
   type EvidenceBundleRow,
@@ -13,9 +17,13 @@ import {
 } from '../storage/evidence-bundle-records.js';
 import { readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import { THREAD_REQUIRED_FEATURES } from '../storage/retained-work-events-v1.js';
+import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
 import {
+  projected,
   readPayload,
   type WorkspaceCopy,
+  type WorkspaceExportWriter,
   type WorkspaceRecords,
 } from '../storage/workspace-copy.js';
 import { rowToGateRecord } from './gate.js';
@@ -37,8 +45,8 @@ import {
   historyIntegrityError,
 } from './history-records.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
-import type { ObservationRow } from './turn-observation-records.js';
-import { readKeptObservation } from './turn-observations.js';
+import { OBSERVATION_RECORDS, type ObservationRow } from './turn-observation-records.js';
+import { readKeptObservation, readObservationCutoff } from './turn-observations.js';
 import { settleRestoredWork } from './workspace-drain.js';
 
 const EVIDENCE = 'evidence/backend';
@@ -48,6 +56,103 @@ const historyOf = ({ tx, owner, root }: WorkspaceCopy): HistoryReader => ({
   owner,
   contentRoot: `${root}/${EVIDENCE}`,
 });
+
+type StoredEntry = Omit<StoredItemColumns, 'thread_id'> & {
+  readonly kind: string;
+  readonly revision: number;
+  readonly sequence: number;
+  readonly is_current: number;
+};
+
+async function exportConversations(copy: WorkspaceCopy, out: WorkspaceExportWriter): Promise<void> {
+  const { owner } = copy;
+  const history = historyOf(copy);
+  await out.lines(
+    'records/threads.jsonl',
+    projected(
+      copy.rows<Parameters<typeof decodeThreadRow>[1]>('control_threads'),
+      (row) => decodeThreadRow(owner, row).thread
+    )
+  );
+  out.requires(...THREAD_REQUIRED_FEATURES);
+
+  const threadOf = new Map<string, string>();
+  let isCut = false;
+  await out.lines(
+    'records/turns.jsonl',
+    projected(copy.rows<Parameters<typeof decodeTurnRow>[1]>('control_turns'), (row) => {
+      const turn = decodeTurnRow(owner, row);
+      threadOf.set(row.id, row.thread_id);
+      const cutoff = readObservationCutoff(turn);
+      if (!cutoff) return turn.turn;
+      isCut = true;
+      // The Turn says how much its record of observations omits. What it omits stays private.
+      return {
+        ...turn.turn,
+        observationTruncation: cutoff.summary,
+        requiredFeatures: turn.stored.requiredFeatures ?? [],
+      };
+    })
+  );
+
+  const entries = <T>(project: (row: StoredEntry, threadId: string, body: string) => T) =>
+    projected(copy.rows<StoredEntry>('control_product_entries'), (row) => {
+      const thread_id = threadOf.get(row.turn_id)!;
+      return project(row, thread_id, readStoredItemBody(history, { ...row, thread_id }));
+    });
+  const identityOf = ({ id, turn_id: turnId, sequence }: StoredEntry, threadId: string) => ({
+    turnId,
+    threadId,
+    sequence,
+    id,
+  });
+  const itemOf = (row: StoredEntry, threadId: string, body: string) =>
+    decodeItemBody(owner, body, identityOf(row, threadId));
+  await out.lines(
+    'records/items.jsonl',
+    entries((row, threadId, body) =>
+      row.kind === 'item' && row.is_current === 1 ? itemOf(row, threadId, body) : undefined
+    )
+  );
+  await out.lines(
+    'records/item-revisions.jsonl',
+    entries((row, threadId, body) =>
+      row.kind === 'item'
+        ? {
+            ...identityOf(row, threadId),
+            revision: row.revision,
+            isCurrent: row.is_current === 1,
+            item: itemOf(row, threadId, body),
+          }
+        : undefined
+    )
+  );
+  await out.lines(
+    'records/turn-events.jsonl',
+    entries((row, threadId, body) =>
+      row.kind === 'event'
+        ? {
+            ...identityOf(row, threadId),
+            revision: row.revision,
+            event: decodeEventBody(owner, body, identityOf(row, threadId)),
+          }
+        : undefined
+    )
+  );
+
+  const observations = function* () {
+    for (const { id } of copy.rows<{ readonly id: string }>('control_turns', 'id'))
+      for (const row of copy.tx.all<ObservationRow>(
+        `${OBSERVATION_RECORDS} WHERE turn_id = ? ORDER BY sequence`,
+        id
+      ))
+        yield readKeptObservation(history, row);
+  };
+  await out.lines('records/turn-observations.jsonl', observations(), isCut);
+  if (isCut || copy.tx.get('SELECT 1 FROM control_work_observations LIMIT 1'))
+    out.requires('openkit.work-observations.v1');
+  if (isCut) out.requires(WORK_OBSERVATION_TRUNCATION_FEATURE);
+}
 
 /** Threads, Turns, what happened in them, and the requests that wait for a person. */
 const conversations: WorkspaceRecords = {
@@ -102,6 +207,17 @@ const conversations: WorkspaceRecords = {
       readKeptObservation(history, row);
     for (const row of copy.rows<StoredGateRow>('pending_requests')) rowToGateRecord(row);
   },
+  exports: {
+    written: [
+      'control_threads',
+      'control_turns',
+      'control_product_entries',
+      'control_work_observations',
+      `${EVIDENCE}/sha256`,
+    ],
+    write: exportConversations,
+    leftOut: { pending_requests: 'The Item holds the question and the answer.' },
+  },
 };
 
 type StoredPayload = Parameters<typeof readPayload>[0];
@@ -121,6 +237,7 @@ const goals: WorkspaceRecords = {
     for (const row of copy.rows<StoredPayload>('goal_plan_versions'))
       readPayload(row, StoredGoalPlanVersionV1Schema);
   },
+  exports: { rows: ['goals', 'goal_cards', 'goal_card_tasks', 'goal_plan_versions'] },
 };
 
 const artifacts: WorkspaceRecords = {
@@ -143,6 +260,27 @@ const artifacts: WorkspaceRecords = {
       if (!readArtifactVersion(store, artifactId, artifactVersion))
         throw historyIntegrityError('review-artifact');
   },
+  exports: {
+    rows: ['artifact_reviews'],
+    written: ['artifact_version_heads', 'artifacts'],
+    write: async (copy, out) => {
+      const store = { tx: copy.tx, workspaceId: copy.workspaceId, workspaceRoot: copy.root };
+      const ids = listCurrentArtifacts(copy.tx).map(({ artifactId }) => artifactId);
+      const versions = function* () {
+        for (const id of ids) yield* listArtifactVersions(store, id);
+      };
+      await out.lines('records/artifact-versions.jsonl', versions());
+      for (const { artifact } of versions()) {
+        if (artifact.content.format !== 'file') continue;
+        const { id, version } = artifact;
+        const source = artifactFilePayloadPath(copy.root, id, version);
+        await out.file(
+          `artifacts/${id}/versions/${version}/payload`,
+          relative(copy.root, source).replaceAll(sep, '/')
+        );
+      }
+    },
+  },
 };
 
 const evaluations: WorkspaceRecords = {
@@ -156,6 +294,7 @@ const evaluations: WorkspaceRecords = {
     ))
       parseCandidateSetRow(copy.workspaceId, row);
   },
+  exports: { rows: ['evaluation_candidate_sets'] },
 };
 
 /**
@@ -198,6 +337,14 @@ const evidence: WorkspaceRecords = {
     ))
       for (const id of runtimeEvidenceFromRow(row).evidenceBundleIds)
         if (!known.has(id)) throw historyIntegrityError('runtime-evidence-bundle');
+  },
+  exports: {
+    rows: ['evidence_bundles', 'runtime_evidence'],
+    written: [`${EVIDENCE}/evb_*`],
+    write: async (copy, out) => {
+      for (const path of copy.files)
+        if (path.startsWith(`${EVIDENCE}/evb_`)) await out.file(`workspace-files/${path}`, path);
+    },
   },
 };
 

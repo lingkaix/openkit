@@ -21,6 +21,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { settleInterruptedWorkspaceExports } from './workspace/export-service.js';
 import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
@@ -951,4 +952,5 @@ export async function recoverWorkspaceLifecyclesOffMain(
       );
     }
   }
+  await settleInterruptedWorkspaceExports(dataRoot);
 }

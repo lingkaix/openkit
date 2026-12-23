@@ -10,6 +10,7 @@ const decisions: WorkspaceRecords = {
     for (const row of copy.rows('permission_decisions')) readPermissionDecisionRowV1(row);
     for (const row of copy.rows('audit_events')) readAuditEventRowV1(row);
   },
+  exports: { rows: ['permission_decisions', 'audit_events'] },
 };
 
 export const policyCopy: readonly WorkspaceRecords[] = [decisions];

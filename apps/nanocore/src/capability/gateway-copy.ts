@@ -10,6 +10,7 @@ const calls: WorkspaceRecords = {
     for (const row of copy.rows('capability_calls')) capabilityCallFromRow(row);
     for (const row of copy.rows('usage_records')) usageRecordFromRow(row);
   },
+  exports: { rows: ['capability_calls', 'usage_records', 'mcp_tool_schema_snapshots'] },
 };
 
 export const gatewayCopy: readonly WorkspaceRecords[] = [calls];

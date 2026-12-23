@@ -27,6 +27,7 @@ import {
   evidenceBundleFromRow,
 } from './storage/evidence-bundle-records.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
+import { createStagingReadTx } from './storage/migrate.js';
 import {
   exportRecurringPortableHistory,
   readRecurringPortableHistory,
@@ -320,7 +321,7 @@ export function createWorkspaceDeletionClosure(input: {
       copiedEvidenceDirs.push(destEvidenceDir);
     }
     const recurringHistory = JSON.stringify(
-      exportRecurringPortableHistory(input.workspaceSqlite, input.workspaceId)
+      exportRecurringPortableHistory(createStagingReadTx(input.workspaceSqlite), input.workspaceId)
     );
     writePrivateText(join(stageRoot, RECURRING_HISTORY_PATH), `${recurringHistory.trimEnd()}\n`);
     const contentInventory = listRegularFiles(stageRoot)

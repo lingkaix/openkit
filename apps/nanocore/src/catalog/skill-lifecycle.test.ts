@@ -13,12 +13,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { digestOpenKitTree, hashOpenKitTreeEntries } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
-import {
-  reconstructImportedWorkspaceCatalog,
-  writeImportedWorkspaceCatalog,
-} from '../test-support/catalog-portability-fixture.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { projectWorkspaceCatalogExport } from './catalog-portability.js';
+import { projectCatalogExport } from './catalog-portability.js';
 import {
   CatalogConflictError,
   CatalogContentUnavailableError,
@@ -76,6 +72,13 @@ function tree(text: string) {
     },
   ];
 }
+
+/** Projects the catalog of a Workspace as an export of it does. */
+const exportCatalog = (f: { readonly dataRoot: string; readonly workspaceId: string }) =>
+  projectCatalogExport(join(f.dataRoot, 'workspaces', f.workspaceId, 'catalog'), {
+    kind: 'workspace',
+    workspaceId: f.workspaceId,
+  });
 
 describe('Skill catalog lifecycle', () => {
   it.each([
@@ -778,29 +781,10 @@ describe('Skill catalog lifecycle', () => {
         )
       );
       expect(purged.skills.entries).toEqual(second.catalog.skills.entries);
-      const exported = projectWorkspaceCatalogExport(f.dataRoot, f.workspaceId);
+      const exported = exportCatalog(f);
       expect(exported.payloads).toHaveLength(1);
       expect(exported.payloads[0]?.payload.digest).toBe(second.version.digest);
       expect(exported.catalog.skills.versions).toEqual(purged.skills.versions);
-      const imported = reconstructImportedWorkspaceCatalog(
-        exported.catalog,
-        new Map(exported.payloads.map((payload) => [payload.path, payload.payload]))
-      );
-      writeImportedWorkspaceCatalog(
-        join(f.dataRoot, 'workspaces', testEntityId('ws', 'ws_imported')),
-        imported,
-        exported.payloads.map((payload) => payload.payload)
-      );
-      expect(
-        loadWorkspaceResourceCatalog(f.dataRoot, testEntityId('ws', 'ws_imported')).skills.versions
-      ).toEqual(purged.skills.versions);
-      expect(() =>
-        readWorkspaceSkillContent({
-          ...input,
-          workspaceId: testEntityId('ws', 'ws_imported'),
-          path: 'SKILL.md',
-        })
-      ).toThrow(CatalogContentUnavailableError);
       const restored = importWorkspaceSkill({
         ...f,
         activate: false,
@@ -820,9 +804,7 @@ describe('Skill catalog lifecycle', () => {
         recursive: true,
         force: true,
       });
-      expect(() => projectWorkspaceCatalogExport(f.dataRoot, f.workspaceId)).toThrow(
-        CatalogContentUnavailableError
-      );
+      expect(() => exportCatalog(f)).toThrow(CatalogContentUnavailableError);
       expect(
         loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId).skills.versions.find(
           (version) => version.digest === second.version.digest

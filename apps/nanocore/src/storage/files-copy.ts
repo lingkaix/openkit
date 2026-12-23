@@ -36,7 +36,16 @@ const materials: WorkspaceRecords = {
     for (const { materialId } of listWorkspaceMaterials(copy))
       listWorkspaceMaterialRevisions(copy, materialId);
   },
+  exports: {
+    rows: ['workspace_materials', 'workspace_material_revisions', 'thread_material_bindings'],
+    written: ['files'],
+    write: async (copy, out) => {
+      for (const path of copy.filesBelow('files')) await out.file(`workspace-files/${path}`, path);
+    },
+  },
 };
+
+const PLACE = 'It says where this deployment kept files while it compared them.';
 
 /** What Workers changed in the files of the Workspace, and what people decided about it. */
 const changes: WorkspaceRecords = {
@@ -142,6 +151,25 @@ const changes: WorkspaceRecords = {
       );
       if (!input) throw new Error('A work input does not match its digest.');
     }
+  },
+  exports: {
+    rows: [
+      'staged_workspace_reviews',
+      'workspace_apply_plans',
+      'workspace_apply_results',
+      'workspace_change_sets',
+      'workspace_quarantine_records',
+      'workspace_reconciliation_records',
+    ],
+    leftOut: {
+      workspace_capture_records: PLACE,
+      workspace_filesystem_staging_roots: PLACE,
+      workspace_snapshot_collections: PLACE,
+      workspace_snapshot_cursors: PLACE,
+      workspace_work_inputs:
+        'The Turn that the input started holds what a person or a Worker wrote.',
+      [CAPTURES]: 'Files of a Worker that nobody accepted. The change set says what they were.',
+    },
   },
 };
 

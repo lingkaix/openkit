@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import {
   AGENT_RESOURCE_CATALOG_FEATURE,
   type PortableAgentResourceCatalog,
@@ -6,7 +7,7 @@ import {
   parsePortableAgentResourceCatalog,
 } from '@openkit/config-schema';
 
-import { loadWorkspaceResourceCatalog, readWorkspaceSkillSnapshot } from './resource-catalog.js';
+import { readResourceCatalogAt, verifySkillSnapshotAt } from './resource-catalog.js';
 
 /** Inventory path for the portable catalog projection. */
 export const AGENT_RESOURCE_CATALOG_EXPORT_PATH = 'records/agent-resource-catalog.json';
@@ -31,18 +32,16 @@ export interface WorkspaceCatalogExportProjection {
 }
 
 /**
- * Builds the portable catalog projection for one Workspace.
+ * Projects a catalog into the form that an export holds, with every Skill that it still keeps.
  *
- * @param dataRoot Canonical data root.
- * @param workspaceId Workspace that owns the catalog.
- * @returns Whitelist catalog plus retained Skill payloads.
- * @throws Error when a retained Skill version is missing its snapshot bytes.
+ * @param catalogRoot Directory with the catalog and its snapshots.
+ * @param owner Whose catalog it is.
  */
-export function projectWorkspaceCatalogExport(
-  dataRoot: string,
-  workspaceId: string
+export function projectCatalogExport(
+  catalogRoot: string,
+  owner: Parameters<typeof readResourceCatalogAt>[1]
 ): WorkspaceCatalogExportProjection {
-  const catalog = loadWorkspaceResourceCatalog(dataRoot, workspaceId);
+  const catalog = readResourceCatalogAt(join(catalogRoot, 'catalog.json'), owner);
   const portable = parsePortableAgentResourceCatalog({
     lightApps: {
       entries: catalog.lightApps.entries.map(({ currentDigest, ...entry }) => ({
@@ -88,37 +87,17 @@ export function projectWorkspaceCatalogExport(
     payloads: catalog.skills.versions
       .filter((version) => version.contentState === 'retained')
       .map((version) => {
-        const tree = readWorkspaceSkillSnapshot({
-          dataRoot,
-          digest: version.digest,
-          entryId: version.entryId,
-          workspaceId,
-        });
+        const entries = verifySkillSnapshotAt(catalogRoot, version);
         return {
           path: skillPayloadExportPath(version.entryId, version.digest),
           payload: {
             digest: version.digest,
             entryId: version.entryId,
-            tree: tree.entries.map(treeEntryToPortable),
+            tree: entries.map(treeEntryToPortable),
           },
         };
       }),
   };
-}
-
-/** Empty portable catalog written when a Workspace has never published resources. */
-export function emptyPortableAgentResourceCatalog(): PortableAgentResourceCatalog {
-  return parsePortableAgentResourceCatalog({
-    mcp: { entries: [], versions: [] },
-    plugins: { entries: [], versions: [] },
-    schemaVersion: 1,
-    skills: { candidates: [], entries: [], pins: [], versions: [] },
-  });
-}
-
-/** Reads one portable catalog document from export bytes. */
-export function readPortableAgentResourceCatalog(text: string): PortableAgentResourceCatalog {
-  return parsePortableAgentResourceCatalog(JSON.parse(text));
 }
 
 /** Export-relative path for one retained Skill tree. */

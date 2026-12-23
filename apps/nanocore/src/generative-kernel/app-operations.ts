@@ -3,7 +3,6 @@ import type { OperationInput } from '@openkit/app-api-schemas';
 import {
   ActorRefSchema,
   AuditEventSchema,
-  compareCodeUnits,
   RequestIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -54,7 +53,6 @@ import {
 import { selectedSchema, selection } from './definition.js';
 import { KernelCommandError } from './errors.js';
 import { updateSchema } from './migration.js';
-import { collectionTableName, quoteIdent } from './native.js';
 import { changesFor, getRecord, listRecords, writeRecords } from './records.js';
 import { admitLightAppSchema } from './schema.js';
 import {
@@ -569,58 +567,6 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
           snapshots: readLightAppSnapshots(snapshotRoot(root(ctx), input.workspaceId, input.appId)),
         })
       ),
-  },
-  exportApp: {
-    kind: 'read',
-    op: 'kernel.apps.export-snapshot',
-    families: ['app'],
-    bindSubject: appSubject,
-    authorize: authorizeApp,
-    validateInput: (payload: unknown) =>
-      parseRead(definitions['kernel.apps.get'].inputSchema, payload),
-    validateOutput: (value: unknown) =>
-      value as {
-        readonly app: z.output<typeof GetLightAppResponseSchema>;
-        readonly snapshots: readonly z.output<typeof StoredLightAppSnapshotV1Schema>[];
-        readonly records: readonly (LightAppRecord & {
-          readonly appId: string;
-          readonly collection: string;
-        })[];
-        readonly auditEvents: readonly Record<string, unknown>[];
-      },
-    handler: (ctx: StorageReadContext, { input }: Read<AppInput>) =>
-      kernel(() => {
-        const meta = metadata(ctx.tx);
-        const app = projectApp(meta);
-        const snapshots = readLightAppSnapshots(
-          snapshotRoot(root(ctx), input.workspaceId, input.appId)
-        );
-        const records: Array<
-          LightAppRecord & { readonly appId: string; readonly collection: string }
-        > = [];
-        if (meta.schemaRevision !== null && meta.schemaJson !== null) {
-          const schema = parseSchema(meta);
-          const collections = [...schema.collections].sort((left, right) =>
-            compareCodeUnits(left.name, right.name)
-          );
-          for (const collection of collections) {
-            const rows = ctx.tx.all<Record<string, unknown>>(
-              `SELECT * FROM ${quoteIdent(collectionTableName(collection.id))} ORDER BY id`
-            );
-            for (const row of rows) {
-              records.push({
-                appId: input.appId,
-                collection: collection.name,
-                ...projectRecord(collection, meta.schemaRevision, row, undefined),
-              });
-            }
-          }
-        }
-        const auditEvents = ctx.tx.all<Record<string, unknown>>(
-          'SELECT * FROM audit_events ORDER BY rowid'
-        );
-        return { app, snapshots, records, auditEvents };
-      }),
   },
   rollback: appWrite(
     'kernel.snapshots.rollback',

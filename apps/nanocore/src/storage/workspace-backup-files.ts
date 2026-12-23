@@ -292,24 +292,30 @@ export function estimateWorkspaceBackupSync(input: {
   };
 }
 
-/** Reads a closed copy of a Workspace with the owners of its records. */
-export async function requireReadableCopy(input: {
+/** A closed copy of a Workspace, and every file in it relative to its root. */
+export interface ClosedCopy {
   readonly workspaceId: string;
   readonly root: string;
   readonly databasePath: string;
-  /** Every file of the copy, relative to its root. */
   readonly files: Iterable<string>;
   readonly restored?: boolean | undefined;
-}): Promise<void> {
+}
+
+export function readClosedCopy<T>(
+  input: ClosedCopy,
+  read: (copy: WorkspaceCopy) => Promise<T>
+): Promise<T> {
   const files = new Set(input.files);
   files.delete(relative(input.root, input.databasePath).replaceAll(sep, '/'));
+  return readWorkspaceCopyDatabase(input.databasePath, (tx) =>
+    read(new WorkspaceCopy(input.workspaceId, input.root, files, tx, input.restored))
+  );
+}
+
+/** Reads a closed copy of a Workspace with the owners of its records. */
+export async function requireReadableCopy(input: ClosedCopy): Promise<void> {
   try {
-    await readWorkspaceCopyDatabase(input.databasePath, (tx) =>
-      verifyWorkspaceCopy(
-        WORKSPACE_RECORDS,
-        new WorkspaceCopy(input.workspaceId, input.root, files, tx, input.restored)
-      )
-    );
+    await readClosedCopy(input, (copy) => verifyWorkspaceCopy(WORKSPACE_RECORDS, copy));
   } catch (error) {
     if (!(error instanceof UnreadableWorkspaceRecordsError)) throw error;
     // The person who asked learns which records are damaged. Only the operator sees the details.
@@ -491,6 +497,65 @@ function findBackupOfRequest(
   return null;
 }
 
+/** Copies the databases, files and directories of a Workspace that nobody writes to. */
+export async function copyWorkspaceTree(
+  walked: WalkedWorkspaceBackupSource,
+  stageDir: string
+): Promise<ReturnType<typeof measureTree>> {
+  const target = (path: string) => {
+    const absolute = join(stageDir, ...path.split('/'));
+    ensureCanonicalDirectory(dirname(absolute));
+    return absolute;
+  };
+  // SQLite copies each database that can still change, so the copy holds one committed state.
+  const databases = [
+    {
+      relPath: PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+      sourcePath: walked.selectedWorkspaceDbPath,
+      scrubVault: true,
+    },
+    ...walked.liveLightAppDbs.map((database) => ({ ...database, scrubVault: false })),
+  ];
+  for (const { relPath, sourcePath, scrubVault } of databases) {
+    const copy = target(relPath);
+    snapshotSqliteToPortableCopy(sourcePath, copy, { scrubVault });
+    syncInstalledFile(copy);
+  }
+  for (const { relPath, sourcePath, bytes, mode } of walked.regularFiles) {
+    const measured = measureCanonicalFile(sourcePath);
+    if (measured.byteLength !== bytes) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Source file changed during Workspace capture: ${relPath}`
+      );
+    }
+    const copy = target(relPath);
+    await verifyPrivateFileCopy(sourcePath, measured, copy);
+    chmodSync(copy, mode);
+    syncInstalledFile(copy);
+  }
+  for (const { path } of walked.directories)
+    ensureCanonicalDirectory(join(stageDir, ...path.split('/')));
+  // The deepest directories come first, because a directory of the person can be read-only.
+  for (const { path, mode } of [...walked.directories].sort(
+    (a, b) => b.path.length - a.path.length
+  ))
+    chmodSync(join(stageDir, ...path.split('/')), mode);
+
+  const staged = measureTree(stageDir);
+  const expected = new Set([...databases, ...walked.regularFiles].map(({ relPath }) => relPath));
+  if (
+    staged.files.length !== expected.size ||
+    staged.files.some(({ path }) => !expected.has(path))
+  ) {
+    throw new WorkerTaskError(
+      'recovery_required',
+      'Workspace capture staged files do not match the walked source.'
+    );
+  }
+  return staged;
+}
+
 export async function captureWorkspaceBackupAsync(
   input: BackupIdentity & {
     readonly knowledgeBaseIds?: readonly string[] | undefined;
@@ -514,59 +579,7 @@ export async function captureWorkspaceBackupAsync(
   const verified = await publishWorkspaceBackup(
     input,
     async (stageDir) => {
-      const target = (path: string) => {
-        const absolute = join(stageDir, ...path.split('/'));
-        ensureCanonicalDirectory(dirname(absolute));
-        return absolute;
-      };
-      // SQLite copies each database that can still change, so the copy holds one committed state.
-      const databases = [
-        {
-          relPath: PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
-          sourcePath: walked.selectedWorkspaceDbPath,
-          scrubVault: true,
-        },
-        ...walked.liveLightAppDbs.map((database) => ({ ...database, scrubVault: false })),
-      ];
-      for (const { relPath, sourcePath, scrubVault } of databases) {
-        const copy = target(relPath);
-        snapshotSqliteToPortableCopy(sourcePath, copy, { scrubVault });
-        syncInstalledFile(copy);
-      }
-      for (const { relPath, sourcePath, bytes, mode } of walked.regularFiles) {
-        const measured = measureCanonicalFile(sourcePath);
-        if (measured.byteLength !== bytes) {
-          throw new WorkerTaskError(
-            'recovery_required',
-            `Source file changed during Workspace capture: ${relPath}`
-          );
-        }
-        const copy = target(relPath);
-        await verifyPrivateFileCopy(sourcePath, measured, copy);
-        chmodSync(copy, mode);
-        syncInstalledFile(copy);
-      }
-      for (const { path } of walked.directories)
-        ensureCanonicalDirectory(join(stageDir, ...path.split('/')));
-      // The deepest directories come first, because a directory of the person can be read-only.
-      for (const { path, mode } of [...walked.directories].sort(
-        (a, b) => b.path.length - a.path.length
-      ))
-        chmodSync(join(stageDir, ...path.split('/')), mode);
-
-      const staged = measureTree(stageDir);
-      const expected = new Set(
-        [...databases, ...walked.regularFiles].map(({ relPath }) => relPath)
-      );
-      if (
-        staged.files.length !== expected.size ||
-        staged.files.some(({ path }) => !expected.has(path))
-      ) {
-        throw new WorkerTaskError(
-          'recovery_required',
-          'Workspace capture staged files do not match the walked source.'
-        );
-      }
+      const staged = await copyWorkspaceTree(walked, stageDir);
       return {
         knowledgeBaseIds: input.knowledgeBaseIds,
         inventory: [...staged.files],

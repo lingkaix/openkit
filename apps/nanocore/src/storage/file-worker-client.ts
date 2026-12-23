@@ -20,15 +20,13 @@ import type {
   ConfigSaveResult,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
-import type {
-  WorkspaceExportSnapshotOutput,
-  WorkspaceExportWorkerAdmission,
-} from '../storage-operations/workspace.js';
+import type {} from '../storage-operations/workspace.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
   FileWorkerDeletedWorkspace,
   FileWorkerErrorCode,
+  FileWorkerExportPlace,
   FileWorkerGatewaySupplyObservation,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKeepAsFoundInput,
@@ -44,13 +42,11 @@ import type {
   FileWorkerWorkspaceBackupEstimateResult,
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceDamage,
-  FileWorkerWorkspaceExportEstimateResult,
-  FileWorkerWorkspaceExportPublishResult,
   FileWorkerWorkspaceExportVerifyResult,
   FileWorkerWorkspaceRestoreSlotEntry,
+  FileWorkerWriteExportInput,
   GatewaySupplySubscriptionPairInput,
   SerializedAepSnapshotRecord,
-  WorkspaceExportLightAppSnapshot,
 } from './file-worker-protocol.js';
 import type {
   KnowledgePackageFile,
@@ -104,10 +100,17 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'write-knowledge-package-format' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-knowledge-package-format' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-export' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'publish-workspace-export' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-export' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'remove-workspace-export' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'copy-workspace-for-export' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'measure-workspace-export' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'write-workspace-export' }>, 'id'>
+  | Omit<
+      Extract<
+        FileWorkerRequest,
+        { kind: 'open-workspace-export' | 'remove-staged-workspace-export' }
+      >,
+      'id'
+    >
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-staged-workspace-exports' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-backup' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'capture-workspace-backup' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-workspace-damage' }>, 'id'>
@@ -150,8 +153,10 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'install-package-files' ||
     request.kind === 'remove-package-files' ||
     request.kind === 'write-knowledge-package-format' ||
-    request.kind === 'publish-workspace-export' ||
-    request.kind === 'remove-workspace-export' ||
+    request.kind === 'copy-workspace-for-export' ||
+    request.kind === 'write-workspace-export' ||
+    request.kind === 'open-workspace-export' ||
+    request.kind === 'remove-staged-workspace-export' ||
     request.kind === 'capture-workspace-backup' ||
     request.kind === 'keep-workspace-as-found' ||
     request.kind === 'stage-workspace-restore-tree' ||
@@ -775,68 +780,47 @@ export function fileWorkerVerifyKnowledgePackageFormat(
     .then((res) => res.manifest);
 }
 
-export function fileWorkerEstimateWorkspaceExport(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly databasePath: string;
-    readonly snapshot: WorkspaceExportSnapshotOutput;
-    readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
-    readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
-  },
-  signal?: AbortSignal
-): Promise<FileWorkerWorkspaceExportEstimateResult> {
-  return sharedFileWorker.call<FileWorkerWorkspaceExportEstimateResult>(
-    { kind: 'estimate-workspace-export', ...input },
-    signal
-  );
+/** Copies a Workspace for an export. The caller holds its freeze. */
+export function fileWorkerCopyWorkspaceForExport(
+  input: FileWorkerExportPlace & {
+    readonly sourceGeneration: number;
+    readonly maxAllowedBytes: number;
+  }
+): Promise<{ readonly bytes: number }> {
+  return sharedFileWorker.call({ kind: 'copy-workspace-for-export', ...input });
 }
 
-export function fileWorkerPublishWorkspaceExport(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly databasePath: string;
-    readonly exportId: string;
-    readonly createdAt: string;
-    readonly snapshot: WorkspaceExportSnapshotOutput;
-    readonly lightApps: readonly WorkspaceExportLightAppSnapshot[];
-    readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
-    readonly maxAllowedBytes?: number | undefined;
-  },
-  signal?: AbortSignal
-): Promise<FileWorkerWorkspaceExportPublishResult> {
-  return sharedFileWorker.call<FileWorkerWorkspaceExportPublishResult>(
-    { kind: 'publish-workspace-export', ...input },
-    signal
-  );
+export function fileWorkerMeasureWorkspaceExport(
+  input: FileWorkerWriteExportInput
+): Promise<{ readonly bytes: number }> {
+  return sharedFileWorker.call({ kind: 'measure-workspace-export', ...input });
 }
 
-export function fileWorkerVerifyWorkspaceExport(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly exportId: string;
-  },
+export function fileWorkerWriteWorkspaceExport(
+  input: FileWorkerWriteExportInput & { readonly maxAllowedBytes: number }
+): Promise<{ readonly fileCount: number; readonly totalBytes: number }> {
+  return sharedFileWorker.call({ kind: 'write-workspace-export', ...input });
+}
+
+/** Gives a recorded export its place if it has none yet, and proves that it is whole. */
+export function fileWorkerOpenWorkspaceExport(
+  input: FileWorkerExportPlace,
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceExportVerifyResult> {
-  return sharedFileWorker.call<FileWorkerWorkspaceExportVerifyResult>(
-    { kind: 'verify-workspace-export', ...input },
-    signal
-  );
+  return sharedFileWorker.call({ kind: 'open-workspace-export', ...input }, signal);
 }
 
-export function fileWorkerRemoveWorkspaceExport(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly exportId: string;
-  },
-  signal?: AbortSignal
+export async function fileWorkerRemoveStagedWorkspaceExport(
+  input: FileWorkerExportPlace
 ): Promise<void> {
-  return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'remove-workspace-export', ...input }, signal)
-    .then(() => undefined);
+  await sharedFileWorker.call({ kind: 'remove-staged-workspace-export', ...input });
+}
+
+export function fileWorkerListStagedWorkspaceExports(input: {
+  readonly dataRoot: string;
+  readonly workspaceId?: string | undefined;
+}): Promise<readonly { readonly workspaceId: string; readonly exportId: string }[]> {
+  return sharedFileWorker.call({ kind: 'list-staged-workspace-exports', ...input });
 }
 
 export function fileWorkerEstimateWorkspaceBackup(

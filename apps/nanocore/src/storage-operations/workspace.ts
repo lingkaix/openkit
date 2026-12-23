@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   type ActorRef,
-  type ArtifactVersionRecord,
   allocateEntityId,
   compareCodeUnits,
   deriveEntityId,
@@ -53,41 +52,20 @@ import { endRequestsOfMember, memberRequestEffects } from '../runtime/gate-membe
 import { isUnfinished } from '../runtime/gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from '../runtime/gate-records.js';
 import {
-  decodeEventBody,
   decodeItemBody,
-  type FileBackedEntry,
   listThreadRows,
   listTurnItems,
   listTurnRows,
-  type RetainedTurnEvent,
   readThreadRow,
-  type TurnMetadata,
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
-import {
-  OBSERVATION_RECORDS,
-  type ObservationRow,
-  type StoredTurnObservation,
-  shownObservation,
-} from '../runtime/turn-observation-records.js';
-import { readObservationCutoff } from '../runtime/turn-observations.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
   countUnfinishedWorkInTx,
   settleWorkspaceWork,
 } from '../runtime/workspace-drain.js';
-import { lightAppsRoot } from '../storage/app-db.js';
-import {
-  listArtifactVersions,
-  listCurrentArtifacts,
-} from '../storage/artifacts/artifact-version-records.js';
-import {
-  CONTENT_BODY_LIMITS,
-  ContentBodySchema,
-  contentMount,
-  readInlineContentBody,
-} from '../storage/content-body.js';
+import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -141,17 +119,6 @@ import {
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
 import {
-  type RecurringPortableHistory,
-  readRecurringPortableHistory,
-} from '../storage/recurring-portable-history.js';
-import {
-  type ExpiredOccurrenceRange,
-  ExpiredOccurrenceRangeSchema,
-  type RecurringOccurrence,
-  readRecurringOccurrence,
-  readRecurringSchedule,
-} from '../storage/recurring-records.js';
-import {
   StoredArtifactV1Schema,
   StoredWorkspaceV1Schema,
   TurnStateSchema,
@@ -164,7 +131,6 @@ import {
   type UserStorageCaller,
 } from '../storage/storage-caller.js';
 import { sealWorkspaceVaultInTx } from '../storage/vault-derived-native.js';
-import type { ObservationTruncation } from '../storage/work-observation-collection.js';
 import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
 import {
   DATABASE_CHECK,
@@ -7231,368 +7197,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
-  exportSnapshot: {
-    kind: 'read',
-    op: 'workspace.export.snapshot',
-    families: ['workspace'],
-    readsCore: true,
-    validateInput: (payload: unknown) => {
-      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = WorkspaceExportSnapshotPayloadSchema.safeParse({
-        workspaceId: (payload as { workspaceId?: unknown } | null)?.workspaceId,
-        workspaceRoot: (payload as { workspaceRoot?: unknown } | null)?.workspaceRoot,
-        ...((payload as { requestId?: unknown } | null)?.requestId !== undefined
-          ? { requestId: (payload as { requestId?: unknown }).requestId }
-          : {}),
-      });
-      if (!parsed.success) {
-        throw refusal('invalid_request', 'workspace-export-snapshot', 'validate');
-      }
-      return { caller, ...parsed.data };
-    },
-    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: { readonly caller: StorageCaller; readonly workspaceId: string }) => {
-      if (input.caller.kind !== 'core' && !input.caller.isDeploymentAdministrator) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      if (!ctx.coreTx) {
-        return { allowed: false as const, refusal: 'recovery_required' as const };
-      }
-      if (
-        input.caller.kind === 'user' &&
-        !isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)
-      ) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
-      if (
-        !registry ||
-        (registry.lifecycle_state !== 'active' && registry.lifecycle_state !== 'archived')
-      ) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      return { allowed: true as const, grant: { caller: input.caller } };
-    },
-    validateOutput: (value: unknown) => value as WorkspaceExportSnapshotOutput,
-    handler: (
-      ctx,
-      input: {
-        readonly caller: StorageCaller;
-        readonly workspaceId: string;
-        readonly workspaceRoot: string;
-        readonly requestId?: string | undefined;
-      }
-    ): WorkspaceExportSnapshotOutput => {
-      if (!ctx.coreTx) {
-        throw refusal('recovery_required', 'workspace-export-core-view', 'read');
-      }
-      const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
-      if (!registry) {
-        throw refusal('not_found', 'workspace-export-registry', 'read');
-      }
-      const wsRow = ctx.tx.get<{
-        readonly id: string;
-        readonly revision: number;
-        readonly record_json: string;
-      }>(
-        'SELECT id, revision, record_json FROM control_workspaces WHERE id = ?',
-        input.workspaceId
-      );
-      if (!wsRow) {
-        throw refusal('recovery_required', 'workspace-export-record', 'read');
-      }
-      const rawWsRecord = JSON.parse(wsRow.record_json) as Record<string, unknown>;
-      const {
-        name: _movedName,
-        defaultAgentId: _movedDefaultAgentId,
-        defaults: _movedDefaults,
-        ...systemRecord
-      } = rawWsRecord;
-
-      // 0. Fast-path replay lookup when the caller supplies a public request identity (A-PRT-101..105).
-      if (input.requestId !== undefined && input.caller.kind === 'user') {
-        const existingExportId = lookupExistingExportByRequestInTx(ctx.tx, {
-          workspaceId: input.workspaceId,
-          actorId: input.caller.userId,
-          requestId: input.requestId,
-        });
-        if (existingExportId !== null) {
-          return {
-            existingExportId,
-            workspaceId: input.workspaceId,
-            workspace: {
-              id: wsRow.id,
-              revision: wsRow.revision,
-              lifecycleState: registry.lifecycle_state,
-              ownerUserId: registry.owner_user_id,
-              record: systemRecord,
-            },
-            threads: [],
-            turns: [],
-            workerAdmissions: [],
-            workerCheckpointLaunches: [],
-            productEntries: [],
-            observations: [],
-            artifactVersions: [],
-            knowledgeHead: null,
-            recurring: { schedules: [], occurrences: [], expiredRanges: [] },
-            tables: [],
-            vaultReferences: [],
-            vaultGrants: [],
-            lightAppIds: [],
-          };
-        }
-      }
-
-      const store = {
-        tx: ctx.tx,
-        workspaceId: input.workspaceId,
-        workspaceRoot: input.workspaceRoot,
-      };
-      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-
-      // 1. Read ALL Threads (shared & private) and Turns in this same single read transaction.
-      const threads: Thread[] = [];
-      let afterThreadId = '';
-      for (;;) {
-        const page = listThreadRows(ctx.tx, owner, afterThreadId, 500);
-        if (page.length === 0) break;
-        for (const row of page) threads.push(row.thread);
-        afterThreadId = page.at(-1)!.thread.id;
-        if (page.length < 500) break;
-      }
-      threads.sort(
-        (left, right) =>
-          compareCodeUnits(left.createdAt, right.createdAt) || compareCodeUnits(left.id, right.id)
-      );
-
-      const turns: WorkspaceExportTurn[] = [];
-      for (const thread of threads) {
-        let afterOrder = 0;
-        for (;;) {
-          const page = listTurnRows(ctx.tx, owner, thread.id, afterOrder, 500);
-          if (page.length === 0) break;
-          for (const row of page) {
-            // The header says what the record of the Turn omitted. What was omitted stays private.
-            const cutoff = readObservationCutoff(row);
-            turns.push(
-              cutoff
-                ? {
-                    ...row.turn,
-                    observationTruncation: cutoff.summary,
-                    requiredFeatures: row.stored.requiredFeatures ?? [],
-                  }
-                : row.turn
-            );
-          }
-          afterOrder = page.at(-1)!.admissionOrder;
-          if (page.length < 500) break;
-        }
-      }
-
-      // 1b. Read portable original Worker admission references (T1 commits & bound checkpoints),
-      //     strictly excluding local execution bindings.
-      const workerAdmissions = readPortableWorkerAdmissionsInTx(ctx.tx, input.workspaceId);
-      const workerCheckpointLaunches = readPortableWorkerCheckpointLaunchesInTx(
-        ctx.tx,
-        input.workspaceId
-      );
-
-      // 2. Read ALL control_product_entries (every Item revision 1..N AND every Turn event).
-      const entryRows = ctx.tx.all<{
-        readonly kind: 'item' | 'event';
-        readonly turn_id: string;
-        readonly thread_id: string;
-        readonly sequence: number;
-        readonly id: string;
-        readonly revision: number;
-        readonly is_current: number;
-        readonly schema_version: number;
-        readonly content_json: string;
-      }>(
-        `SELECT e.kind, e.turn_id, t.thread_id, e.sequence, e.id, e.revision, e.is_current,
-                e.schema_version, e.content_json
-         FROM control_product_entries e
-         JOIN control_turns t ON t.id = e.turn_id
-         ORDER BY e.turn_id, e.kind, e.sequence, e.revision`
-      );
-      const productEntries: WorkspaceExportProductEntry[] = entryRows.map((row) => {
-        if (row.schema_version !== 1) {
-          throw refusal('recovery_required', 'workspace-export-entry-version', 'read');
-        }
-        const { status: _status, ...descriptor } = JSON.parse(row.content_json) as Record<
-          string,
-          unknown
-        >;
-        const content = ContentBodySchema.parse(descriptor);
-        const identity = {
-          turnId: row.turn_id,
-          threadId: row.thread_id,
-          id: row.id,
-          sequence: row.sequence,
-        };
-        const inlineBody = readInlineContentBody(owner, content);
-        if (row.kind === 'item') {
-          return inlineBody === undefined
-            ? {
-                kind: 'item',
-                turnId: row.turn_id,
-                threadId: row.thread_id,
-                sequence: row.sequence,
-                id: row.id,
-                revision: row.revision,
-                isCurrent: row.is_current === 1,
-                file: { ...identity, content },
-              }
-            : {
-                kind: 'item',
-                turnId: row.turn_id,
-                threadId: row.thread_id,
-                sequence: row.sequence,
-                id: row.id,
-                revision: row.revision,
-                isCurrent: row.is_current === 1,
-                value: decodeItemBody(owner, inlineBody, identity),
-              };
-        }
-        return inlineBody === undefined
-          ? {
-              kind: 'event',
-              turnId: row.turn_id,
-              threadId: row.thread_id,
-              sequence: row.sequence,
-              id: row.id,
-              revision: row.revision,
-              isCurrent: row.is_current === 1,
-              file: { ...identity, content },
-            }
-          : {
-              kind: 'event',
-              turnId: row.turn_id,
-              threadId: row.thread_id,
-              sequence: row.sequence,
-              id: row.id,
-              revision: row.revision,
-              isCurrent: row.is_current === 1,
-              value: decodeEventBody(owner, inlineBody, identity),
-            };
-      });
-
-      // 3. Read ALL Turn observations in this same read transaction.
-      const obsRows = ctx.tx.all<ObservationRow & { readonly schema_version: number }>(
-        `${OBSERVATION_RECORDS} ORDER BY turn_id, sequence`
-      );
-      const observations: StoredTurnObservation[] = obsRows.map((row) => {
-        if (row.schema_version !== 1) {
-          throw refusal('recovery_required', 'workspace-export-obs-version', 'read');
-        }
-        return shownObservation(row);
-      });
-
-      // 4. Read ALL Artifact versions.
-      const artifactVersions: ArtifactVersionRecord[] = [];
-      for (const current of listCurrentArtifacts(ctx.tx)) {
-        artifactVersions.push(...listArtifactVersions(store, current.artifactId));
-      }
-
-      // 5. Read Knowledge head (never exporting actionable proposals/reviews per archive spec).
-      const headRow = ctx.tx.get<{
-        readonly knowledge_base_id: string;
-        readonly record_json: string;
-      }>(
-        `SELECT knowledge_base_id, record_json FROM knowledge_notebook_heads
-         WHERE workspace_id = ? ORDER BY knowledge_base_id LIMIT 1`,
-        input.workspaceId
-      );
-
-      // 6. Read recurring portable history inside this same consistent transaction.
-      const recurring = readRecurringPortableHistoryInTx(ctx.tx, input.workspaceId, {
-        workspaceId: input.workspaceId,
-        threadIds: new Set(threads.map((thread) => thread.id)),
-        turns: new Map(turns.map((turn) => [turn.id, turn.threadId])),
-      });
-
-      // 7. Read remaining portable raw tables.
-      const tables: WorkspaceExportTableDump[] = WORKSPACE_EXPORT_RAW_TABLES.map((table) => ({
-        table,
-        rows: readOptionalExportTableRows(ctx.tx, table),
-      }));
-
-      // 8. Read Vault metadata only (zero secret material).
-      const vaultRefRows = ctx.tx.all<{
-        readonly reference_id: string;
-        readonly display_name: string;
-        readonly secret_kind: string;
-        readonly backend_kind: string;
-        readonly status: string;
-        readonly current_version: number;
-        readonly created_at: string;
-        readonly updated_at: string;
-      }>(
-        `SELECT reference_id, display_name, secret_kind, backend_kind, status,
-                current_version, created_at, updated_at
-         FROM vault_references ORDER BY reference_id`
-      );
-      const vaultGrantRows = ctx.tx.all<Record<string, unknown>>(
-        `SELECT grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id,
-                reference_generation, subject_summary, target_agent_id, target_launch_id,
-                target_capability_id, allowed_injection_paths, lifetime, policy_decision_id,
-                approval_id, status, created_at, expires_at, schema_version
-         FROM vault_grants ORDER BY grant_id`
-      );
-
-      // 9. Enumerate Light App IDs for this Workspace consistently.
-      const appsDir = ctx.dataRoot ? lightAppsRoot(ctx.dataRoot, input.workspaceId) : null;
-      const appsStat = appsDir ? lstatSync(appsDir, { throwIfNoEntry: false }) : undefined;
-      if (appsStat && !appsStat.isDirectory()) {
-        throw refusal('recovery_required', 'workspace-export-light-apps-root', 'read');
-      }
-      const lightAppIds = appsStat && appsDir ? readdirSync(appsDir).sort(compareCodeUnits) : [];
-      if (lightAppIds.some((appId) => !z.uuid().safeParse(appId).success)) {
-        throw refusal('recovery_required', 'workspace-export-light-app-id', 'read');
-      }
-
-      return {
-        existingExportId: null,
-        workspaceId: input.workspaceId,
-        workspace: {
-          id: wsRow.id,
-          revision: wsRow.revision,
-          lifecycleState: registry.lifecycle_state,
-          ownerUserId: registry.owner_user_id,
-          record: systemRecord,
-        },
-        threads,
-        turns,
-        workerAdmissions,
-        workerCheckpointLaunches,
-        productEntries,
-        observations,
-        artifactVersions,
-        knowledgeHead: headRow
-          ? {
-              knowledgeBaseId: headRow.knowledge_base_id,
-              record: JSON.parse(headRow.record_json) as Record<string, unknown>,
-            }
-          : null,
-        recurring,
-        tables,
-        vaultReferences: vaultRefRows.map((row) => ({
-          referenceId: row.reference_id,
-          displayName: row.display_name,
-          secretKind: row.secret_kind,
-          backendKind: row.backend_kind,
-          status: row.status,
-          currentVersion: row.current_version,
-          createdAt: row.created_at,
-          updatedAt: row.updated_at,
-        })),
-        vaultGrants: vaultGrantRows,
-        lightAppIds,
-      };
-    },
-  },
-
   exportRecordAccounting: {
     kind: 'write',
     op: 'workspace.export.record-accounting',
@@ -7613,31 +7217,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       return { caller, ...parsed.data };
     },
     bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: { readonly caller: StorageCaller; readonly workspaceId: string }) => {
-      if (input.caller.kind !== 'user' || !input.caller.isDeploymentAdministrator) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      if (!ctx.coreTx) {
-        return { allowed: false as const, refusal: 'recovery_required' as const };
-      }
-      if (!isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
-      if (!registry || registry.lifecycle_state !== 'active') {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      return { allowed: true as const, grant: { caller: input.caller } };
-    },
-    validateOutput: (value: unknown) =>
-      z
-        .strictObject({
-          callId: z.string().min(1),
-          exportId: WorkspaceExportIdSchema,
-          fileCount: z.number().int().nonnegative(),
-          totalBytes: z.number().int().nonnegative(),
-        })
-        .parse(value),
+    authorize: (ctx, input: { readonly caller: StorageCaller; readonly workspaceId: string }) =>
+      authorizeExport(ctx, input, ['active']),
+    validateOutput: (value: unknown) => WorkspaceExportRecordSchema.parse(value),
     answer: {
       requested: (_ctx, input: { readonly exportId: string }) => input.exportId,
       key: (result: { readonly exportId: string }) => result.exportId,
@@ -7649,15 +7231,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly exportId: string;
         }
       ) => {
-        if (input.caller.kind !== 'user') {
-          throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-export-project-actor', 'project');
-        }
-        const stored = readExportAccountingInTx(tx, {
-          workspaceId: input.workspaceId,
-          exportId: input.exportId,
-          userId: input.caller.userId,
-        });
-        if (!stored) {
+        const stored = readExportAccountingInTx(tx, input);
+        if (!stored || input.caller.kind !== 'user' || stored.userId !== input.caller.userId) {
           throw refusal('recovery_required', 'workspace-export-accounting-missing', 'project');
         }
         return stored;
@@ -7666,7 +7241,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     receipt: {
       mode: 'required',
       commandName: 'workspace.export',
-      ttlMs: null,
       allocatedIdField: 'exportId',
       keyFromInput: (input: {
         readonly caller: StorageCaller;
@@ -7686,25 +7260,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       authorizeReplay: (
         ctx,
         input: { readonly caller: StorageCaller; readonly workspaceId: string }
-      ) => {
-        if (input.caller.kind !== 'user' || !input.caller.isDeploymentAdministrator) {
-          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-        }
-        if (!ctx.coreTx) {
-          return { allowed: false as const, refusal: 'recovery_required' as const };
-        }
-        if (!isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)) {
-          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-        }
-        const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
-        if (
-          !registry ||
-          (registry.lifecycle_state !== 'active' && registry.lifecycle_state !== 'archived')
-        ) {
-          return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-        }
-        return { allowed: true as const, grant: { caller: input.caller } };
-      },
+      ) => authorizeExport(ctx, input, ['active', 'archived']),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         input: {
@@ -7738,23 +7294,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal(WORKSPACE_ACCESS_DENIED.code, 'workspace-export-accounting-actor', 'write');
       }
       const callId = deriveEntityId('cap', ['storage_export', input.exportId]);
-      const existingCall = ctx.tx.get<{ readonly call_id: string }>(
-        'SELECT call_id FROM capability_calls WHERE call_id = ?',
-        callId
-      );
-      if (existingCall) {
-        const matches = verifyExportAccountingInTx(ctx.tx, {
-          workspaceId: input.workspaceId,
-          exportId: input.exportId,
-          userId: input.caller.userId,
-          fileCount: input.fileCount,
-          totalBytes: input.totalBytes,
-        });
-        if (!matches) {
-          throw refusal('conflict', 'workspace-export-accounting-conflict', 'write');
-        }
-        return;
-      }
       const nowIso = new Date(ctx.now).toISOString();
       ctx.tx.run(
         `INSERT INTO capability_calls (
@@ -7807,65 +7346,37 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
-  exportVerifyCreator: {
+  /** What Core recorded of one export, for the person who asked for it or for Core. */
+  exportRecord: {
     kind: 'read',
-    op: 'workspace.export.verify-creator',
+    op: 'workspace.export.record',
     families: ['workspace'],
     readsCore: true,
     validateInput: (payload: unknown) => {
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = WorkspaceExportAccountingPayloadSchema.safeParse({
+      const parsed = WorkspaceExportRecordPayloadSchema.safeParse({
         workspaceId: (payload as { workspaceId?: unknown } | null)?.workspaceId,
         exportId: (payload as { exportId?: unknown } | null)?.exportId,
-        fileCount: (payload as { fileCount?: unknown } | null)?.fileCount,
-        totalBytes: (payload as { totalBytes?: unknown } | null)?.totalBytes,
       });
-      if (!parsed.success) {
-        throw refusal('invalid_request', 'workspace-export-verify-creator', 'validate');
-      }
+      if (!parsed.success) throw refusal('invalid_request', 'workspace-export-record', 'validate');
       return { caller, ...parsed.data };
     },
     bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: { readonly caller: StorageCaller; readonly workspaceId: string }) => {
-      if (input.caller.kind !== 'user' || !input.caller.isDeploymentAdministrator) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      if (!ctx.coreTx) {
-        return { allowed: false as const, refusal: 'recovery_required' as const };
-      }
-      if (!isCanonicalUserActiveInTx(ctx.coreTx, input.caller.userId)) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      const registry = readRegistryRow(ctx.coreTx, input.workspaceId);
-      if (
-        !registry ||
-        (registry.lifecycle_state !== 'active' && registry.lifecycle_state !== 'archived')
-      ) {
-        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-      }
-      return { allowed: true as const, grant: { caller: input.caller } };
-    },
-    validateOutput: (value: unknown) => z.strictObject({ authorized: z.boolean() }).parse(value),
+    authorize: (ctx, input: { readonly caller: StorageCaller; readonly workspaceId: string }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : authorizeExport(ctx, input, ['active', 'archived']),
+    validateOutput: (value: unknown) => WorkspaceExportRecordSchema.nullable().parse(value),
     handler: (
       ctx,
-      input: {
-        readonly caller: StorageCaller;
-        readonly workspaceId: string;
-        readonly exportId: string;
-        readonly fileCount: number;
-        readonly totalBytes: number;
-      }
-    ): { readonly authorized: boolean } => {
-      if (input.caller.kind !== 'user') return { authorized: false };
-      return {
-        authorized: verifyExportAccountingInTx(ctx.tx, {
-          workspaceId: input.workspaceId,
-          exportId: input.exportId,
-          userId: input.caller.userId,
-          fileCount: input.fileCount,
-          totalBytes: input.totalBytes,
-        }),
-      };
+      {
+        caller,
+        exportId,
+        workspaceId,
+      }: { readonly caller: StorageCaller; readonly exportId: string; readonly workspaceId: string }
+    ): WorkspaceExportRecord | null => {
+      const record = readExportAccountingInTx(ctx.tx, { workspaceId, exportId });
+      return record && (caller.kind === 'core' || record.userId === caller.userId) ? record : null;
     },
   },
 
@@ -8313,197 +7824,42 @@ const WorkspaceBackupCaptureReceiptSchema = WorkspaceBackupCaptureLookupSchema.e
   capturedRevision: z.number().int().positive(),
 });
 
-const WorkspaceExportSnapshotPayloadSchema = z.strictObject({
-  workspaceId: z.string().min(1),
-  workspaceRoot: z.string().min(1),
-  requestId: RequestIdSchema.optional(),
-});
-
-const WorkspaceExportAccountingPayloadSchema = z.strictObject({
+const WorkspaceExportRecordPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   exportId: WorkspaceExportIdSchema,
+});
+
+const WorkspaceExportRecordAccountingPayloadSchema = WorkspaceExportRecordPayloadSchema.extend({
+  requestId: RequestIdSchema,
   fileCount: z.number().int().nonnegative(),
   totalBytes: z.number().int().nonnegative(),
 });
 
-const WorkspaceExportRecordAccountingPayloadSchema = WorkspaceExportAccountingPayloadSchema.extend({
-  requestId: RequestIdSchema,
+const WorkspaceExportRecordSchema = z.strictObject({
+  callId: z.string().min(1),
+  exportId: WorkspaceExportIdSchema,
+  /** Who asked for the export. Nobody else gets it. */
+  userId: z.string().min(1),
+  fileCount: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
 });
+type WorkspaceExportRecord = z.output<typeof WorkspaceExportRecordSchema>;
 
-/** Portable Worker Turn admission reference (zero local execution bindings). */
-export interface WorkspaceExportWorkerAdmission {
-  readonly turnId: string;
-  readonly threadId: string;
-  readonly launchId: string;
-  readonly packageSnapshotId: string;
-}
-
-/** Portable Worker Turn checkpoint launch reference bound to an exported Turn. */
-export interface WorkspaceExportWorkerCheckpointLaunch {
-  readonly turnId: string;
-  readonly threadId: string;
-  readonly launchId: string;
-}
-
-/** One Item revision or Turn event captured in the single Workspace export read transaction. */
-export type WorkspaceExportProductEntry =
-  | {
-      readonly kind: 'item';
-      readonly turnId: string;
-      readonly threadId: string;
-      readonly sequence: number;
-      readonly id: string;
-      readonly revision: number;
-      readonly isCurrent: boolean;
-      readonly value: Item;
-    }
-  | {
-      readonly kind: 'item';
-      readonly turnId: string;
-      readonly threadId: string;
-      readonly sequence: number;
-      readonly id: string;
-      readonly revision: number;
-      readonly isCurrent: boolean;
-      readonly file: FileBackedEntry;
-    }
-  | {
-      readonly kind: 'event';
-      readonly turnId: string;
-      readonly threadId: string;
-      readonly sequence: number;
-      readonly id: string;
-      readonly revision: number;
-      readonly isCurrent: boolean;
-      readonly value: RetainedTurnEvent;
-    }
-  | {
-      readonly kind: 'event';
-      readonly turnId: string;
-      readonly threadId: string;
-      readonly sequence: number;
-      readonly id: string;
-      readonly revision: number;
-      readonly isCurrent: boolean;
-      readonly file: FileBackedEntry;
-    };
-
-/** One table's deterministically ordered raw rows projected inside a single export read tx. */
-export interface WorkspaceExportTableDump {
-  readonly table: string;
-  readonly rows: readonly Record<string, unknown>[];
-}
-
-/** One Turn in an export. A Turn whose record of observations is incomplete says so. */
-export type WorkspaceExportTurn = TurnMetadata & {
-  readonly observationTruncation?: ObservationTruncation;
-  readonly requiredFeatures?: readonly string[];
-};
-
-/** Off-Main Workspace export snapshot collected inside one read transaction. */
-export interface WorkspaceExportSnapshotOutput {
-  /** Existing export handle when a repeat public requestId already committed on this Workspace. */
-  readonly existingExportId: string | null;
-  readonly workspaceId: string;
-  readonly workspace: {
-    readonly id: string;
-    readonly revision: number;
-    readonly lifecycleState: string;
-    readonly ownerUserId: string;
-    readonly record: Record<string, unknown>;
-  };
-  readonly threads: readonly Thread[];
-  readonly turns: readonly WorkspaceExportTurn[];
-  readonly workerAdmissions: readonly WorkspaceExportWorkerAdmission[];
-  readonly workerCheckpointLaunches: readonly WorkspaceExportWorkerCheckpointLaunch[];
-  readonly productEntries: readonly WorkspaceExportProductEntry[];
-  readonly observations: readonly StoredTurnObservation[];
-  readonly artifactVersions: readonly ArtifactVersionRecord[];
-  readonly knowledgeHead: {
-    readonly knowledgeBaseId: string;
-    readonly record: Record<string, unknown>;
-  } | null;
-  readonly recurring: RecurringPortableHistory;
-  readonly tables: readonly WorkspaceExportTableDump[];
-  readonly vaultReferences: readonly {
-    readonly referenceId: string;
-    readonly displayName: string;
-    readonly secretKind: string;
-    readonly backendKind: string;
-    readonly status: string;
-    readonly currentVersion: number;
-    readonly createdAt: string;
-    readonly updatedAt: string;
-  }[];
-  readonly vaultGrants: readonly Record<string, unknown>[];
-  readonly lightAppIds: readonly string[];
-}
-
-function readRecurringPortableHistoryInTx(
-  tx: StorageReadTx,
-  workspaceId: string,
-  references: {
-    readonly workspaceId: string;
-    readonly threadIds: ReadonlySet<string>;
-    readonly turns: ReadonlyMap<string, string>;
-  }
-): RecurringPortableHistory {
-  const hasSchedules = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'recurring_schedules'`
-  );
-  const hasOccurrences = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'recurring_occurrences'`
-  );
-  if (!hasSchedules || !hasOccurrences) {
-    return { schedules: [], occurrences: [], expiredRanges: [] };
-  }
-  type Row = { readonly schemaVersion: number; readonly record_json: string; readonly id: string };
-  const schedules = tx
-    .all<Row>(
-      'SELECT schema_version AS schemaVersion, record_json, id FROM recurring_schedules ORDER BY id'
-    )
-    .map((row) => {
-      const schedule = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
-      if (schedule.workspaceId !== workspaceId || schedule.id !== row.id) {
-        throw refusal('recovery_required', 'workspace-export-recurring-schedule', 'read');
-      }
-      return schedule;
-    });
-  const occurrences: RecurringOccurrence[] = [];
-  const expiredRanges: ExpiredOccurrenceRange[] = [];
-  for (const row of tx.all<
-    Row & {
-      readonly kind: string;
-      readonly schedule_id: string;
-      readonly occurrence_key: string;
-      readonly scheduled_at: number;
-    }
-  >(
-    'SELECT schema_version AS schemaVersion, record_json, id, kind, schedule_id, occurrence_key, scheduled_at FROM recurring_occurrences ORDER BY id'
-  )) {
-    const record = readRetainedV1(row, () =>
-      row.kind === 'range'
-        ? ExpiredOccurrenceRangeSchema.parse(JSON.parse(row.record_json))
-        : readRecurringOccurrence(row.record_json)
-    );
-    const at = 'source' in record ? record.scheduledAt : record.firstScheduledAt;
-    const key = JSON.stringify([
-      row.kind,
-      'source' in record && record.source.kind === 'event' ? record.source.eventKey : at,
-    ]);
-    if (
-      row.id !== record.id ||
-      row.schedule_id !== record.scheduleId ||
-      key !== row.occurrence_key ||
-      Date.parse(at) !== row.scheduled_at ||
-      ('source' in record && row.kind !== record.source.kind)
-    ) {
-      throw refusal('recovery_required', 'workspace-export-recurring-occurrence', 'read');
-    }
-    if ('source' in record) occurrences.push(record);
-    else expiredRanges.push(record);
-  }
-  return readRecurringPortableHistory({ schedules, occurrences, expiredRanges }, references);
+/** Only a person who administers this deployment gets a whole Workspace. */
+function authorizeExport(
+  { coreTx }: StorageReadContext,
+  { caller, workspaceId }: { readonly caller: StorageCaller; readonly workspaceId: string },
+  states: readonly CoreWorkspaceRegistryRecord['lifecycleState'][]
+) {
+  if (!coreTx) return { allowed: false as const, refusal: 'recovery_required' as const };
+  const state = readRegistryRow(coreTx, workspaceId)?.lifecycle_state;
+  return caller.kind === 'user' &&
+    caller.isDeploymentAdministrator &&
+    isCanonicalUserActiveInTx(coreTx, caller.userId) &&
+    state !== undefined &&
+    states.includes(state)
+    ? { allowed: true as const, grant: { caller } }
+    : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
 }
 
 function findPriorExportAuditInTx(
@@ -8537,127 +7893,10 @@ function findPriorExportAuditInTx(
   return exportId;
 }
 
-function lookupExistingExportByRequestInTx(
-  tx: StorageReadTx,
-  input: { readonly workspaceId: string; readonly actorId: string; readonly requestId: string }
-): string | null {
-  const key = storageIdempotencyKey('workspace.export', input.requestId, {
-    workspaceId: input.workspaceId,
-    actorId: input.actorId,
-  });
-  const receipt = tx.get<{
-    readonly command_name: string;
-    readonly input_hash: string;
-    readonly response_kind: string;
-    readonly response_id: string;
-  }>(
-    `SELECT command_name, input_hash, response_kind, response_id
-     FROM idempotency_requests
-     WHERE request_key = ?`,
-    key
-  );
-  if (receipt) {
-    if (
-      receipt.command_name !== 'workspace.export' ||
-      receipt.response_kind !== 'workspace_export' ||
-      !isEntityId('wsexp', receipt.response_id)
-    ) {
-      throw refusal('recovery_required', 'workspace-export-receipt-shape', 'read');
-    }
-    if (receipt.input_hash !== sha256CanonicalJson({ workspaceId: input.workspaceId })) {
-      throw refusal('idempotency_key_conflict', 'workspace-export-receipt-input', 'read');
-    }
-    return receipt.response_id;
-  }
-  return findPriorExportAuditInTx(tx, input.workspaceId, input.actorId, input.requestId);
-}
-
-function readPortableWorkerAdmissionsInTx(
-  tx: StorageReadTx,
-  workspaceId: string
-): readonly WorkspaceExportWorkerAdmission[] {
-  const exists = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_original_commits'`
-  );
-  if (!exists) return [];
-  const rows = tx.all<{ readonly intent_json: string }>(
-    `SELECT intent_json FROM lifecycle_original_commits
-     WHERE owner_module = 'History' AND object_name = 'Turn' AND edge_id = 'T1'
-       AND committed_state = 'Running'
-     ORDER BY rowid ASC`
-  );
-  const admissions: WorkspaceExportWorkerAdmission[] = [];
-  for (const row of rows) {
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(row.intent_json) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const launch = parsed.launch as Record<string, unknown> | undefined;
-    const sandboxAdmission = parsed.sandboxAdmission as Record<string, unknown> | undefined;
-    const turnId = parsed.turnId;
-    const threadId = parsed.threadId;
-    const launchId = launch?.launchId;
-    const packageSnapshotId = launch?.packageSnapshotId;
-    if (
-      typeof turnId === 'string' &&
-      turnId.length > 0 &&
-      typeof threadId === 'string' &&
-      threadId.length > 0 &&
-      typeof launchId === 'string' &&
-      launchId.length > 0 &&
-      typeof packageSnapshotId === 'string' &&
-      packageSnapshotId.length > 0 &&
-      (sandboxAdmission === undefined || sandboxAdmission.workspaceId === workspaceId)
-    ) {
-      admissions.push({ turnId, threadId, launchId, packageSnapshotId });
-    }
-  }
-  return admissions;
-}
-
-function readPortableWorkerCheckpointLaunchesInTx(
-  tx: StorageReadTx,
-  workspaceId: string
-): readonly WorkspaceExportWorkerCheckpointLaunch[] {
-  const exists = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'worker_turn_checkpoints'`
-  );
-  if (!exists) return [];
-  const rows = tx.all<{
-    readonly turn_id: string;
-    readonly thread_id: string;
-    readonly worker_session_id: string;
-  }>(
-    `SELECT turn_id, thread_id, worker_session_id
-     FROM worker_turn_checkpoints
-     WHERE workspace_id = ? AND worker_session_id IS NOT NULL
-     ORDER BY turn_id ASC`,
-    workspaceId
-  );
-  return rows
-    .filter((row) => row.worker_session_id.length > 0)
-    .map((row) => ({
-      turnId: row.turn_id,
-      threadId: row.thread_id,
-      launchId: row.worker_session_id,
-    }));
-}
-
 function readExportAccountingInTx(
   tx: StorageReadTx,
-  input: {
-    readonly workspaceId: string;
-    readonly exportId: string;
-    readonly userId: string;
-  }
-): {
-  readonly callId: string;
-  readonly exportId: string;
-  readonly fileCount: number;
-  readonly totalBytes: number;
-} | null {
+  input: { readonly workspaceId: string; readonly exportId: string }
+): WorkspaceExportRecord | null {
   const callId = deriveEntityId('cap', ['storage_export', input.exportId]);
   const rows = tx.all<{
     readonly callSchemaVersion: unknown;
@@ -8698,6 +7937,8 @@ function readExportAccountingInTx(
     return null;
   }
   const byUnit = new Map<string, number>();
+  const userId = rows[0]!.responsible_user_id;
+  if (!userId) return null;
   for (const row of rows) {
     if (
       !isEntityId('use', row.usage_id) ||
@@ -8712,7 +7953,7 @@ function readExportAccountingInTx(
       row.capability_id !== 'storage.workspace_export' ||
       row.status !== 'succeeded' ||
       row.workspace_id !== input.workspaceId ||
-      row.responsible_user_id !== input.userId ||
+      row.responsible_user_id !== userId ||
       !Number.isSafeInteger(row.quantity) ||
       row.quantity < 0
     ) {
@@ -8723,76 +7964,7 @@ function readExportAccountingInTx(
   const fileCount = byUnit.get('files');
   const totalBytes = byUnit.get('bytes');
   if (fileCount === undefined || totalBytes === undefined) return null;
-  return { callId, exportId: input.exportId, fileCount, totalBytes };
-}
-
-function verifyExportAccountingInTx(
-  tx: StorageReadTx,
-  input: {
-    readonly workspaceId: string;
-    readonly exportId: string;
-    readonly userId: string;
-    readonly fileCount: number;
-    readonly totalBytes: number;
-  }
-): boolean {
-  const stored = readExportAccountingInTx(tx, {
-    workspaceId: input.workspaceId,
-    exportId: input.exportId,
-    userId: input.userId,
-  });
-  return (
-    stored !== null &&
-    stored.fileCount === input.fileCount &&
-    stored.totalBytes === input.totalBytes
-  );
-}
-
-const WORKSPACE_EXPORT_RAW_TABLES: readonly string[] = [
-  'workspace_materials',
-  'workspace_material_revisions',
-  'thread_material_bindings',
-  'goals',
-  'goal_cards',
-  'goal_plan_versions',
-  'goal_card_tasks',
-  'recurring_schedules',
-  'recurring_occurrences',
-  'artifact_reviews',
-  'staged_workspace_reviews',
-  'workspace_change_sets',
-  'workspace_input_snapshots',
-  'workspace_materialization_records',
-  'backend_workspace_handles',
-  'worker_output_manifests',
-  'workspace_apply_plans',
-  'workspace_apply_results',
-  'workspace_reconciliation_records',
-  'workspace_quarantine_records',
-  'evidence_bundles',
-  'runtime_evidence',
-  'resolved_agent_setups',
-  'mcp_tool_schema_snapshots',
-  'worker_turn_checkpoints',
-  'generative_presentations',
-  'evaluation_candidate_sets',
-  'audit_events',
-  'permission_decisions',
-  'capability_calls',
-  'usage_records',
-  'vault_use_records',
-];
-
-function readOptionalExportTableRows(
-  tx: StorageReadTx,
-  table: string
-): readonly Record<string, unknown>[] {
-  const exists = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`,
-    table
-  );
-  if (!exists) return [];
-  return tx.all<Record<string, unknown>>(`SELECT * FROM "${table}" ORDER BY rowid`);
+  return { callId, exportId: input.exportId, userId, fileCount, totalBytes };
 }
 
 /** Storage operation bundles that Workspace registers in the storage worker. */

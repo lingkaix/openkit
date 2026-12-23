@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -7,52 +6,55 @@ import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
 import { WorkspaceExportResponseSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, isEntityId, RequestIdSchema } from '@openkit/protocol';
-import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
-import { kernelOperations } from '../generative-kernel/app-operations.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   FileAdmissionError,
   type FileStorageAdmission,
 } from '../storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   FileWorkerError,
-  fileWorkerEstimateWorkspaceExport,
-  fileWorkerPublishWorkspaceExport,
-  fileWorkerRemoveWorkspaceExport,
-  fileWorkerVerifyWorkspaceExport,
+  fileWorkerCopyWorkspaceForExport,
+  fileWorkerEstimateWorkspaceBackup,
+  fileWorkerListStagedWorkspaceExports,
+  fileWorkerMeasureWorkspaceExport,
+  fileWorkerOpenWorkspaceExport,
+  fileWorkerRemoveStagedWorkspaceExport,
+  fileWorkerWriteWorkspaceExport,
 } from '../storage/file-worker-client.js';
-import type { WorkspaceExportLightAppSnapshot } from '../storage/file-worker-protocol.js';
+import type { FileWorkerWorkspaceExportVerifyResult } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { listWorkspaceTurnBackendSessionsOffMain } from '../storage/worker-backend-session-storage-ops.js';
 import {
   assertWorkspaceArchiveFilePath,
   WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE,
   WORKSPACE_EXPORT_MANIFEST_FILE,
   workspaceArchiveHeader,
 } from '../storage/workspace-archive.js';
-import { lightAppTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
-  type WorkspaceExportWorkerAdmission,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { withWorkspacePublisherGate } from '../workspace-snapshot-service.js';
 
 const STREAM_CHUNK_BYTES = 65_536;
 
-function safeSegment(segment: string, label: string): void {
-  if (
-    !segment ||
-    segment.includes('/') ||
-    segment.includes('\\') ||
-    segment === '.' ||
-    segment === '..'
-  ) {
-    throw new OperationError('invalid_request', `Invalid ${label}.`, 400);
-  }
-}
+const denied = () =>
+  new OperationError(
+    WORKSPACE_ACCESS_DENIED.code,
+    WORKSPACE_ACCESS_DENIED.message,
+    WORKSPACE_ACCESS_DENIED.status
+  );
+
+const unavailable = (cause?: unknown) =>
+  new OperationError(
+    'workspace_export_unavailable',
+    'Workspace export is unavailable or failed integrity verification.',
+    503,
+    { cause }
+  );
 
 function mapExportError(error: unknown): never {
   if (error instanceof OperationError) throw error;
@@ -77,315 +79,243 @@ function mapExportError(error: unknown): never {
         cause: error,
       });
     }
-    throw new OperationError(
-      'workspace_export_unavailable',
-      'Workspace export is unavailable or failed integrity verification.',
-      503,
-      { cause: error }
-    );
+    throw unavailable(error);
   }
   throw error;
 }
 
-async function readPortableWorkerAdmissionsForExport(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly turnIds: readonly string[];
-  readonly workspaceAdmissions: readonly WorkspaceExportWorkerAdmission[];
-}): Promise<readonly WorkspaceExportWorkerAdmission[]> {
-  const { dataRoot, workspaceId, turnIds, workspaceAdmissions } = input;
-  const merged: WorkspaceExportWorkerAdmission[] = [...workspaceAdmissions];
-  const seen = new Set(
-    workspaceAdmissions.map(
-      (entry) => `${entry.turnId}:${entry.launchId}:${entry.packageSnapshotId}`
-    )
-  );
-  if (turnIds.length === 0) return merged;
-  let sessions: Awaited<ReturnType<typeof listWorkspaceTurnBackendSessionsOffMain>>;
+/** The export that each Workspace is at. The next one of the same Workspace waits for it. */
+const running = new Map<string, Promise<unknown>>();
+
+async function oneAtATime<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const earlier = running.get(key);
+  const mine = (async () => {
+    await earlier?.catch(() => undefined);
+    return work();
+  })();
+  running.set(key, mine);
   try {
-    sessions = await listWorkspaceTurnBackendSessionsOffMain(dataRoot, workspaceId, turnIds);
-  } catch (error) {
-    if (
-      error instanceof ControlStoreWorkerError &&
-      error.code === 'not-open' &&
-      !scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')
-    ) {
-      return merged;
-    }
-    throw error;
+    return await mine;
+  } finally {
+    if (running.get(key) === mine) running.delete(key);
   }
-  for (const session of sessions) {
-    const key = `${session.turnId}:${session.launchId}:${session.packageSnapshotId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push({
-      turnId: session.turnId,
-      threadId: session.threadId,
-      launchId: session.launchId,
-      packageSnapshotId: session.packageSnapshotId,
-    });
-  }
-  return merged;
 }
 
-async function verifyAndBuildReplayResponse(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly exportId: string;
-  readonly caller: StorageCaller;
-  readonly target: StorageDbTarget;
-  readonly signal?: AbortSignal | undefined;
-}) {
-  const { dataRoot, workspaceId, exportId, caller, target, signal } = input;
-  let verified: Awaited<ReturnType<typeof fileWorkerVerifyWorkspaceExport>>;
-  try {
-    verified = await fileWorkerVerifyWorkspaceExport({ dataRoot, workspaceId, exportId }, signal);
-  } catch (error) {
-    if (error instanceof FileWorkerError && error.code === 'not_found') {
-      throw new OperationError(
-        'workspace_export_unavailable',
-        'Recorded Workspace export is missing on disk.',
-        503,
-        { cause: error }
-      );
-    }
-    throw error;
-  }
-  if (
-    verified.manifest.sourceDeploymentId !== verified.deploymentId &&
-    verified.manifest.sourceDeploymentId !== verified.predecessorDeploymentId
-  ) {
-    throw new OperationError(
-      WORKSPACE_ACCESS_DENIED.code,
-      WORKSPACE_ACCESS_DENIED.message,
-      WORKSPACE_ACCESS_DENIED.status
-    );
-  }
-  const proof = await getCoreStorageClient(dataRoot).read(
+/** Reads what Core recorded of an export. Nobody gets an export that has no record. */
+async function readExportRecord(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly workspaceId: string;
+    readonly exportId: string;
+  },
+  signal?: AbortSignal
+) {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal });
+  return getCoreStorageClient(dataRoot).read(
     target,
-    workspaceStorageOperations.ops.exportVerifyCreator,
-    {
-      caller,
-      workspaceId,
-      exportId,
-      fileCount: verified.fileCount,
-      totalBytes: verified.totalBytes,
-    },
+    workspaceStorageOperations.ops.exportRecord,
+    input,
     { signal }
   );
-  if (!proof.authorized) {
-    throw new OperationError(
-      WORKSPACE_ACCESS_DENIED.code,
-      WORKSPACE_ACCESS_DENIED.message,
-      WORKSPACE_ACCESS_DENIED.status
-    );
-  }
-  return WorkspaceExportResponseSchema.parse({
-    exportId,
-    workspaceId,
-    manifest: verified.manifest,
-    fileCount: verified.fileCount,
-    totalBytes: verified.totalBytes,
-    checkedFiles: [...verified.checkedFiles],
+}
+
+/** Opens a recorded export, and proves that it is the one that Core recorded. */
+async function openExport(
+  place: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly exportId: string;
+  },
+  recorded: { readonly fileCount: number; readonly totalBytes: number },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceExportVerifyResult> {
+  const found = await fileWorkerOpenWorkspaceExport(place, signal).catch((error) => {
+    // Core recorded it, so an export that is not there is lost.
+    if (error instanceof FileWorkerError && error.code === 'not_found') throw unavailable(error);
+    throw error;
   });
+  if (found.fileCount !== recorded.fileCount || found.totalBytes !== recorded.totalBytes)
+    throw unavailable();
+  const { sourceDeploymentId } = found.manifest;
+  if (
+    sourceDeploymentId !== found.deploymentId &&
+    sourceDeploymentId !== found.predecessorDeploymentId
+  )
+    throw denied();
+  return found;
 }
 
 /**
- * Exports all durable content of one Workspace off the Main thread for a current deployment
- * administrator (`A-POL-25`, `A-STO-40/41`, `A-STO-95`, `A-STO-92`, `A-FLT-57`, `A-PRT-101..105`).
+ * Finishes what an interrupted export left: one with a record gets its place, and everything else
+ * goes, because nobody was told about it. An export whose record cannot be read stays for later.
+ */
+export async function settleInterruptedWorkspaceExports(
+  dataRoot: string,
+  workspaceId?: string
+): Promise<void> {
+  for (const staged of await fileWorkerListStagedWorkspaceExports({ dataRoot, workspaceId })) {
+    const place = { dataRoot, ...staged };
+    try {
+      const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+        kind: 'registry',
+        workspaceId: staged.workspaceId,
+      });
+      const state = registry.kind === 'registry' ? registry.record?.lifecycleState : undefined;
+      const hasRecords = state === 'active' || state === 'archived';
+      if (state !== undefined && state !== 'deleted' && !hasRecords) continue;
+      const isRecorded =
+        hasRecords &&
+        isEntityId('wsexp', staged.exportId) &&
+        (await readExportRecord(dataRoot, { caller: CORE_CALLER, ...staged })) !== null;
+      if (isRecorded) await fileWorkerOpenWorkspaceExport(place);
+      else await fileWorkerRemoveStagedWorkspaceExport(place);
+    } catch (error) {
+      // One Workspace that cannot be read keeps its export, and no other work waits for it.
+      console.warn('An interrupted Workspace export stays for later.', staged, error);
+    }
+  }
+}
+
+/**
+ * Exports everything that a Workspace holds, for an administrator of this deployment.
  *
- * Uses one atomic SQLite read transaction for Workspace history/records, one atomic read
- * transaction per Light App (including app-local audit), off-Main pre-flight sizing and
- * destination-filesystem capacity admission, off-Main file-worker publication and readback
- * verification, and receipt-backed storage accounting for idempotent replay and creator proof.
+ * The record of the export is the only thing that makes it exist (`A-PRT-104`). A person who leaves
+ * does not stop it: it goes on, and the same request gives it back.
  */
 export async function exportWorkspaceOffMain(input: {
   readonly dataRoot: string;
   readonly fileAdmission: FileStorageAdmission;
   readonly workspaceId: string;
   readonly caller: StorageCaller;
-  readonly exportId?: string | undefined;
-  readonly requestId?: string | undefined;
+  readonly requestId: string;
+  /** Checks again that the person is still an administrator. */
+  readonly recheck?: (() => Promise<void> | void) | undefined;
   readonly signal?: AbortSignal | undefined;
 }) {
-  const { dataRoot, fileAdmission, workspaceId, caller, signal } = input;
-  if (caller.kind !== 'user' || !caller.isDeploymentAdministrator) {
-    throw new OperationError(
-      WORKSPACE_ACCESS_DENIED.code,
-      WORKSPACE_ACCESS_DENIED.message,
-      WORKSPACE_ACCESS_DENIED.status
-    );
-  }
-  const exportId = input.exportId ?? allocateEntityId('wsexp');
-  if (!isEntityId('wsexp', exportId)) {
-    throw new OperationError('invalid_request', 'Invalid Workspace export identifier.', 400);
-  }
-  let requestId: string;
-  if (input.requestId !== undefined) {
-    const parsedReq = RequestIdSchema.safeParse(input.requestId);
-    if (!parsedReq.success) {
-      throw new OperationError('invalid_request', 'Invalid request identifier.', 400);
-    }
-    requestId = parsedReq.data;
-  } else {
-    requestId = randomUUID();
-  }
-  safeSegment(workspaceId, 'Workspace id');
-  safeSegment(exportId, 'Export id');
-
+  const { dataRoot, workspaceId, caller } = input;
+  if (caller.kind !== 'user' || !caller.isDeploymentAdministrator) throw denied();
+  if (!RequestIdSchema.safeParse(input.requestId).success)
+    throw new OperationError('invalid_request', 'Invalid request identifier.', 400);
   try {
-    const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-    const client = getCoreStorageClient(dataRoot);
-
-    // 1. Capture the complete Workspace DB closure (and fast-path replay check) in ONE atomic read tx.
-    const snapshot = await client.read(
-      target,
-      workspaceStorageOperations.ops.exportSnapshot,
-      {
+    return await oneAtATime(`${dataRoot} ${workspaceId}`, async () => {
+      input.signal?.throwIfAborted();
+      const client = getCoreStorageClient(dataRoot);
+      const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+      const command = {
         caller,
         workspaceId,
-        workspaceRoot,
-        ...(input.requestId !== undefined ? { requestId } : {}),
-      },
-      { signal }
-    );
-    if (snapshot.existingExportId !== null) {
-      return await verifyAndBuildReplayResponse({
-        dataRoot,
-        workspaceId,
-        exportId: snapshot.existingExportId,
-        caller,
-        target,
-        signal,
-      });
-    }
-
-    // 2. Capture each Light App (metadata, snapshots, ALL records, AND app-local audit) in ONE
-    //    atomic read transaction bound to the same Workspace generation.
-    const lightApps: WorkspaceExportLightAppSnapshot[] = [];
-    for (const appId of snapshot.lightAppIds) {
-      const appTarget = lightAppTarget(dataRoot, target, appId);
-      const appSnapshot = await client.read(
-        appTarget,
-        kernelOperations.ops.exportApp,
-        { caller: CORE_CALLER, input: { workspaceId, appId } },
-        { signal }
-      );
-      lightApps.push(appSnapshot as unknown as WorkspaceExportLightAppSnapshot);
-    }
-
-    // 3. Collect portable Worker Turn admission identities off-Main (zero local execution bindings).
-    const workerAdmissions = await readPortableWorkerAdmissionsForExport({
-      dataRoot,
-      workspaceId,
-      turnIds: snapshot.turns.map((turn) => turn.id),
-      workspaceAdmissions: snapshot.workerAdmissions,
-    });
-
-    // 4. Pre-flight size ALL export families off-Main and fund the exact destination filesystem.
-    const estimate = await fileWorkerEstimateWorkspaceExport(
-      {
-        dataRoot,
-        workspaceId,
-        databasePath: target.dbPath,
-        snapshot,
-        lightApps,
-        workerAdmissions,
-      },
-      signal
-    );
-    const exportsWorkspaceDir = join(
-      resolveDataRootPath(dataRoot, 'server', 'exports'),
-      'workspaces',
-      workspaceId
-    );
-    const reservation = await fileAdmission.forPath(exportsWorkspaceDir).reserveAsync(
-      {
-        stagingBytes: BigInt(estimate.maxFileBytes),
-        extractionBytes: 0n,
-        derivativeBytes: 0n,
-        publicationBytes: BigInt(estimate.totalPublicationBytes),
-      },
-      signal ? { signal } : undefined
-    );
-    let published = false;
-    try {
-      const result = await fileWorkerPublishWorkspaceExport(
-        {
-          dataRoot,
-          workspaceId,
-          databasePath: target.dbPath,
-          exportId,
-          createdAt: new Date().toISOString(),
-          snapshot,
-          lightApps,
-          workerAdmissions,
-          maxAllowedBytes: estimate.totalPublicationBytes,
-        },
-        signal
-      );
-      published = true;
-      reservation.recordWritten(result.totalBytes + result.manifestByteLength);
-
-      // 5. Bind request identity, creator attribution, and exact inventory quantities atomically.
-      const accounting = await client.write(
-        target,
-        workspaceStorageOperations.ops.exportRecordAccounting,
-        {
-          caller,
-          workspaceId,
-          exportId,
-          requestId,
-          fileCount: result.fileCount,
-          totalBytes: result.totalBytes,
-        },
-        { signal }
-      );
-
-      // Concurrent duplicate request race: discard this unused copy and return the verified winner.
-      if (accounting.replayed || accounting.value.exportId !== exportId) {
-        await fileWorkerRemoveWorkspaceExport({ dataRoot, workspaceId, exportId }).catch(
-          () => undefined
-        );
-        return await verifyAndBuildReplayResponse({
-          dataRoot,
-          workspaceId,
-          exportId: accounting.value.exportId,
-          caller,
-          target,
-          signal,
-        });
+        exportId: allocateEntityId('wsexp'),
+        requestId: input.requestId,
+        fileCount: 0,
+        totalBytes: 0,
+      };
+      const { exportRecordAccounting } = workspaceStorageOperations.ops;
+      const earlier = await client.findReplay(target, exportRecordAccounting, command);
+      let recorded = earlier?.value;
+      if (!recorded) {
+        await settleInterruptedWorkspaceExports(dataRoot, workspaceId);
+        const written = await buildExport(input, command.exportId);
+        try {
+          await input.recheck?.();
+          const { value } = await client.write(target, exportRecordAccounting, {
+            ...command,
+            ...written,
+          });
+          recorded = value;
+        } catch (error) {
+          // A record whose fate nobody knows decides later, for the same request or at the next start.
+          if (!(error instanceof ControlStoreWorkerError && error.commit === 'unknown'))
+            await removeStaged({ dataRoot, workspaceId, exportId: command.exportId });
+          throw error;
+        }
       }
-
+      const { exportId } = recorded;
+      const found = await openExport({ dataRoot, workspaceId, exportId }, recorded);
+      const { manifest, fileCount, totalBytes, checkedFiles } = found;
       return WorkspaceExportResponseSchema.parse({
         exportId,
         workspaceId,
-        manifest: result.manifest,
-        fileCount: result.fileCount,
-        totalBytes: result.totalBytes,
-        checkedFiles: [...result.checkedFiles],
+        manifest,
+        fileCount,
+        totalBytes,
+        checkedFiles: [...checkedFiles],
       });
-    } catch (error) {
-      const unknownOutcome = error instanceof ControlStoreWorkerError && error.commit === 'unknown';
-      if (!unknownOutcome && published) {
-        await fileWorkerRemoveWorkspaceExport({ dataRoot, workspaceId, exportId }).catch(
-          () => undefined
-        );
-      }
-      throw error;
-    } finally {
-      reservation.release();
-    }
+    });
   } catch (error) {
     mapExportError(error);
   }
 }
 
+type Place = Parameters<typeof fileWorkerRemoveStagedWorkspaceExport>[0];
+
+/** The first error says what happened. The next export or start removes what stays. */
+const removeStaged = (place: Place) =>
+  fileWorkerRemoveStagedWorkspaceExport(place).catch(() => undefined);
+
+/** Writes an export that nobody can see yet. The Workspace waits only while it is copied. */
+async function buildExport(
+  {
+    dataRoot,
+    fileAdmission,
+    workspaceId,
+  }: {
+    readonly dataRoot: string;
+    readonly fileAdmission: FileStorageAdmission;
+    readonly workspaceId: string;
+  },
+  exportId: string
+): Promise<{ readonly fileCount: number; readonly totalBytes: number }> {
+  const place = { dataRoot, workspaceId, exportId };
+  const exports = resolveDataRootPath(dataRoot, 'server', 'exports');
+  const reserve = (bytes: number) =>
+    fileAdmission.forPath(join(exports, 'workspaces', workspaceId)).reserveAsync({
+      stagingBytes: 0n,
+      extractionBytes: 0n,
+      derivativeBytes: 0n,
+      publicationBytes: BigInt(bytes),
+    });
+  const rooms: { release(): void }[] = [];
+  try {
+    const workspace = await withWorkspacePublisherGate(dataRoot, workspaceId, () =>
+      getCoreStorageClient(dataRoot).withWorkspaceFreeze(workspaceId, async () => {
+        const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId,
+        });
+        const record = registry.kind === 'registry' ? registry.record : null;
+        if (record?.lifecycleState !== 'active' || record.activeDbGeneration === null)
+          throw denied();
+        const source = { ...place, sourceGeneration: record.activeDbGeneration };
+        const { totalPublicationBytes } = await fileWorkerEstimateWorkspaceBackup(source);
+        const room = await reserve(totalPublicationBytes);
+        rooms.push(room);
+        const { bytes } = await fileWorkerCopyWorkspaceForExport({
+          ...source,
+          maxAllowedBytes: totalPublicationBytes,
+        });
+        room.recordWritten(bytes);
+        return { lifecycleState: record.lifecycleState, ownerUserId: record.ownerUserId };
+      })
+    );
+    const writing = { ...place, workspace, createdAt: new Date().toISOString() };
+    const { bytes } = await fileWorkerMeasureWorkspaceExport(writing);
+    const room = await reserve(bytes);
+    rooms.push(room);
+    const written = await fileWorkerWriteWorkspaceExport({ ...writing, maxAllowedBytes: bytes });
+    room.recordWritten(bytes);
+    return written;
+  } catch (error) {
+    await removeStaged(place);
+    throw error;
+  } finally {
+    for (const room of rooms) room.release();
+  }
+}
+
 /**
- * Verifies one server-managed Workspace export tree off-Main (complete inventory digest, exact
- * file set, supported features, creator attribution, and deployment lineage) and streams it
- * incrementally as a `.tar.zst` archive with bounded O(64 KiB) working memory.
+ * Streams a recorded export as a `.tar.zst` archive to the person who asked for it. It checks every
+ * file before the first byte, and keeps no more than one piece of a file in memory.
  */
 export async function streamWorkspaceExportArchiveOffMain(input: {
   readonly dataRoot: string;
@@ -395,77 +325,15 @@ export async function streamWorkspaceExportArchiveOffMain(input: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<Response> {
   const { dataRoot, workspaceId, exportId, caller, signal } = input;
-  if (caller.kind !== 'user' || !caller.isDeploymentAdministrator) {
-    throw new OperationError(
-      WORKSPACE_ACCESS_DENIED.code,
-      WORKSPACE_ACCESS_DENIED.message,
-      WORKSPACE_ACCESS_DENIED.status
-    );
-  }
-  safeSegment(workspaceId, 'Workspace id');
-  safeSegment(exportId, 'Export id');
+  if (caller.kind !== 'user' || !caller.isDeploymentAdministrator) throw denied();
   if (!isEntityId('wsexp', exportId)) {
     throw new OperationError('invalid_request', 'Invalid Workspace export identifier.', 400);
   }
-
   try {
-    const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-      kind: 'registry',
-      workspaceId,
-    });
-    if (
-      reg.kind !== 'registry' ||
-      !reg.record ||
-      (reg.record.lifecycleState !== 'active' && reg.record.lifecycleState !== 'archived')
-    ) {
-      throw new OperationError(
-        WORKSPACE_ACCESS_DENIED.code,
-        WORKSPACE_ACCESS_DENIED.message,
-        WORKSPACE_ACCESS_DENIED.status
-      );
-    }
+    const recorded = await readExportRecord(dataRoot, { caller, workspaceId, exportId }, signal);
+    if (!recorded) throw denied();
+    const verified = await openExport({ dataRoot, workspaceId, exportId }, recorded, signal);
 
-    // 1. Verify full export tree on disk off-Main without buffering any file payloads into Main.
-    const verified = await fileWorkerVerifyWorkspaceExport(
-      { dataRoot, workspaceId, exportId },
-      signal
-    );
-
-    // 2. Enforce current or recorded predecessor deployment lineage.
-    if (
-      verified.manifest.sourceDeploymentId !== verified.deploymentId &&
-      verified.manifest.sourceDeploymentId !== verified.predecessorDeploymentId
-    ) {
-      throw new OperationError(
-        WORKSPACE_ACCESS_DENIED.code,
-        WORKSPACE_ACCESS_DENIED.message,
-        WORKSPACE_ACCESS_DENIED.status
-      );
-    }
-
-    // 3. Enforce recorded creator proof and exact inventory quantities via registered storage path.
-    const readTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-    const proof = await getCoreStorageClient(dataRoot).read(
-      readTarget,
-      workspaceStorageOperations.ops.exportVerifyCreator,
-      {
-        caller,
-        workspaceId,
-        exportId,
-        fileCount: verified.fileCount,
-        totalBytes: verified.totalBytes,
-      },
-      { signal }
-    );
-    if (!proof.authorized) {
-      throw new OperationError(
-        WORKSPACE_ACCESS_DENIED.code,
-        WORKSPACE_ACCESS_DENIED.message,
-        WORKSPACE_ACCESS_DENIED.status
-      );
-    }
-
-    // 4. Stream tar.zst incrementally in 64 KiB chunks directly from open no-follow file handles.
     const exportRoot = join(
       resolveDataRootPath(dataRoot, 'server', 'exports'),
       'workspaces',

@@ -13,9 +13,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { describe, expect, it, vi } from 'vitest';
-import { reconstructImportedWorkspaceCatalog } from '../test-support/catalog-portability-fixture.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { projectWorkspaceCatalogExport } from './catalog-portability.js';
+import { projectCatalogExport } from './catalog-portability.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
@@ -1776,7 +1775,7 @@ describe('workspace resource catalog', () => {
     }
   });
 
-  it('exports Skill bytes and reconstructs an inactive target catalog', () => {
+  it('exports the kept bytes of a Skill and names its current version', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-export-'));
     try {
       const created = importWorkspaceSkill({
@@ -1796,75 +1795,19 @@ describe('workspace resource catalog', () => {
         expectedRevision: created.catalog.revision,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
-      const projection = projectWorkspaceCatalogExport(
-        dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const { catalog, payloads } = projectCatalogExport(
+        join(dataRoot, 'workspaces', workspaceId, 'catalog'),
+        { kind: 'workspace', workspaceId }
       );
-      expect(projection.payloads).toHaveLength(1);
-      const reconstructed = reconstructImportedWorkspaceCatalog(
-        projection.catalog,
-        new Map(projection.payloads.map((item) => [item.path, item.payload]))
-      );
-      expect(reconstructed.skills.entries[0]).toMatchObject({
-        currentDigest: null,
+      expect(catalog.skills.entries[0]).toMatchObject({
         id: 'repo-guidelines',
+        sourceCurrentDigest: created.version.digest,
       });
-      expect(reconstructed.skills.pins).toEqual([]);
-      expect(reconstructed.skills.versions).toHaveLength(1);
-      expect(reconstructed.mcp.bindings).toEqual([]);
-    } finally {
-      rmSync(dataRoot, { force: true, recursive: true });
-    }
-  });
-
-  it('rejects a portable Skill payload whose inventory disagrees with the retained tree', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-inventory-'));
-    try {
-      importWorkspaceSkill({
-        activate: true,
-        createdAt: '2026-09-08T00:00:00.000Z',
-        dataRoot,
-        displayName: 'Repo Guidelines',
-        expectedRevision: 0,
-        producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
-        tree: skillTree('# v1\n'),
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const projection = projectWorkspaceCatalogExport(
-        dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
-      const payload = projection.payloads[0]?.payload;
-      const version = projection.catalog.skills.versions[0];
-      if (!payload || !version) {
-        throw new Error('expected exported Skill payload');
-      }
-      const conflicting = {
-        ...projection.catalog,
-        skills: {
-          ...projection.catalog.skills,
-          versions: [
-            {
-              ...version,
-              inventory: [
-                {
-                  executable: true,
-                  kind: 'file' as const,
-                  path: 'other.txt',
-                  sha256: `sha256:${'a'.repeat(64)}`,
-                  size: 999,
-                },
-              ],
-            },
-          ],
-        },
-      };
-      expect(() =>
-        reconstructImportedWorkspaceCatalog(
-          conflicting,
-          new Map([[projection.payloads[0]!.path, payload]])
-        )
-      ).toThrow(/inventory mismatch/);
+      expect(catalog.skills.versions).toHaveLength(1);
+      expect(payloads.map(({ payload }) => payload)).toMatchObject([
+        { digest: created.version.digest, entryId: 'repo-guidelines', tree: skillTree('# v1\n') },
+      ]);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }

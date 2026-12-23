@@ -688,7 +688,7 @@ function syncPathFs(path: string): void {
   }
 }
 
-function createStagingReadTx(sqlite: Database.Database): StorageReadTx {
+export function createStagingReadTx(sqlite: Database.Database): StorageReadTx {
   return {
     get: <TRow = unknown>(sql: string, ...params: unknown[]) =>
       sqlite.prepare(sql).get(...params) as TRow | undefined,

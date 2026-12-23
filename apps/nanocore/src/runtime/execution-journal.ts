@@ -986,11 +986,12 @@ export function readKeptExecution(value: unknown): void {
   decode(spanSchema, row.span_json);
   decode(z.array(text), row.exclusion_refs_json);
 }
-export function readKeptExecutionStep(value: unknown): void {
+export function readKeptExecutionStep(value: unknown) {
   const row = stepRowSchema.parse(value);
-  decode(controlSchema, row.control_json);
+  const control = decode(controlSchema, row.control_json);
   decode(invocationSchema, row.invocation_json);
   decode(spanSchema, row.span_json);
+  return control;
 }
 
 /** Enforces the physical owner and prevents a primitive from opening its own transaction. */
