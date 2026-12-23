@@ -23,10 +23,14 @@ async function sharedThread(
   ).id;
 }
 
-/** The shared Thread that a change restricts, a new one by default, and the members that it names. */
+/**
+ * The shared Thread that a change restricts, a new one by default, the members that it names, and
+ * what they may still do there; reading by default.
+ */
 export interface Restriction {
   readonly target?: string;
   readonly readers?: readonly Person[];
+  readonly actions?: readonly string[];
 }
 
 /** One person asks, on a shared Thread of its own, to restrict another shared Thread. */
@@ -52,7 +56,11 @@ export async function raiseRestriction(
     ...statement,
     id: `reader-${index}-${target}`,
     kind: 'permission',
-    scope: { subjects: [{ kind: 'human', id }], actions: ['thread.read'], resources },
+    scope: {
+      subjects: [{ kind: 'human', id }],
+      actions: restriction.actions ?? ['thread.read'],
+      resources,
+    },
     effect: 'allow',
     grant: { kind: 'ordinary' },
   }));

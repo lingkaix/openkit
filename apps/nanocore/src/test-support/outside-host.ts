@@ -637,7 +637,8 @@ export class OutsideHost {
         {}
       );
       if (status !== 200) throw new Error(`Core refused the file ${spec.relativePath}: ${status}`);
-      sandbox?.files.set(`${spec.slot}/${spec.relativePath}`, bytes);
+      const end = spec.entryKind === 'directory' ? '/' : '';
+      sandbox?.files.set(`${spec.slot}/${spec.relativePath}${end}`, bytes);
       return {
         byteLength: bytes.byteLength,
         reference: `sandbox://${spec.sandboxId}/${spec.slot}/${spec.relativePath}`,
