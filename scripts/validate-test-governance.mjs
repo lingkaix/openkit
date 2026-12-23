@@ -37,6 +37,33 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'packages/worker-shim/src/adapters/opencode.test.ts',
 ]);
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
+const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
+// Test files outside the storage owner that still arrange rows through its test support. Names only
+// leave this set; docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md owns the gap.
+const STORAGE_TEST_SUPPORT_IMPORTERS = new Set([
+  'apps/nanocore/src/artifact-reviews.test.ts',
+  'apps/nanocore/src/attention.test.ts',
+  'apps/nanocore/src/auth/access-token-attribution.test.ts',
+  'apps/nanocore/src/bootstrap/audit.test.ts',
+  'apps/nanocore/src/conversation/navigation.test.ts',
+  'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
+  'apps/nanocore/src/evaluation/evaluation-storage.test.ts',
+  'apps/nanocore/src/internal-agents/history-tool.test.ts',
+  'apps/nanocore/src/knowledge/knowledge-retrieval.test.ts',
+  'apps/nanocore/src/llm/provider-subscription-accounts.contract.test.ts',
+  'apps/nanocore/src/runtime/closed-threads.test.ts',
+  'apps/nanocore/src/runtime/cr-place-release-1222.test.ts',
+  'apps/nanocore/src/runtime/work-history-writes.test.ts',
+  'apps/nanocore/src/runtime/worker-harness-real-shim.test.ts',
+  'apps/nanocore/src/runtime/worker-outcomes.test.ts',
+  'apps/nanocore/src/runtime/worker-turn-runner-faults.test.ts',
+  'apps/nanocore/src/thread-timeline.test.ts',
+  'apps/nanocore/src/vault/vault-commit-decides.contract.test.ts',
+  'apps/nanocore/src/vault/vault-storage.contract.test.ts',
+  'apps/nanocore/src/vault/vault-unlock-state.test.ts',
+  'apps/nanocore/src/vault/withdrawn-server-mcp-credentials.contract.test.ts',
+  'apps/nanocore/src/work-evidence-reads.test.ts',
+]);
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const NANOCORE_ROOT = 'apps/nanocore';
 // Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.
@@ -123,6 +150,8 @@ export function validateTestGovernance(root) {
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
     const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
     const grandfathered = STORAGE_TEST_GRANDFATHERED_PATHS.has(relativePath);
+    if (!storageOwner && !STORAGE_TEST_SUPPORT_IMPORTERS.has(relativePath))
+      errors.push(...storageTestSupportImports(path, relativePath, source));
     visit(source, (node) => {
       const access = testStorageAccess(node);
       if (!access) return;
@@ -183,6 +212,37 @@ export function testFileLineTrend(root) {
   return { files, excessLines };
 }
 
+/** Whether one node loads a module of the test support of the storage owner. */
+function importsStorageTestSupport(relativePath, node) {
+  const specifier =
+    ts.isImportDeclaration(node) || ts.isExportDeclaration(node)
+      ? node.moduleSpecifier
+      : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        ? node.arguments[0]
+        : undefined;
+  return (
+    specifier !== undefined &&
+    ts.isStringLiteralLike(specifier) &&
+    posix.join(posix.dirname(relativePath), specifier.text).startsWith(STORAGE_TEST_SUPPORT)
+  );
+}
+
+function storageTestSupportImports(path, relativePath, source) {
+  const errors = [];
+  visit(source, (node) => {
+    if (importsStorageTestSupport(relativePath, node))
+      errors.push(
+        finding(
+          path,
+          source,
+          node,
+          'test outside the storage owner uses its test support; use a public operation or an owner operation'
+        )
+      );
+  });
+  return errors;
+}
+
 /**
  * Lists every storage access in NanoCore test support outside the storage owner, as `path:line`.
  * The same syntactic detector and the same owner as for test files apply, with no filename filter, so
@@ -204,7 +264,7 @@ export function supportStorageAccesses(root) {
       true
     );
     visit(source, (node) => {
-      if (!testStorageAccess(node)) return;
+      if (!testStorageAccess(node) && !importsStorageTestSupport(relativePath, node)) return;
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
       result.push(`${path}:${line}`);
     });

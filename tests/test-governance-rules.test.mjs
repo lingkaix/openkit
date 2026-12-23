@@ -286,6 +286,39 @@ test('validateTestGovernance refuses storage access in NanoCore test support out
   }
 });
 
+test('validateTestGovernance refuses a new use of the test support of the storage owner from outside it', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const nanocore = 'apps/nanocore/src';
+  const uses = (path) => `import { rows } from '${path}/test-support/any-rows.js';\nrows();`;
+  const table = [
+    // It names no database, so only its import tells what it does.
+    { path: `${nanocore}/contract/new.test.ts`, source: uses('../storage'), refused: true },
+    { path: `${nanocore}/new.test.ts`, source: uses('./storage'), refused: true },
+    {
+      path: `${nanocore}/contract/later.test.ts`,
+      source: "const { rows } = await import('../storage/test-support/any-rows.js');",
+      refused: true,
+    },
+    { path: `${nanocore}/test-support/around.ts`, source: uses('../storage'), refused: true },
+    { path: `${nanocore}/storage/rows.test.ts`, source: uses('.'), refused: false },
+    { path: `${nanocore}/contract/public.test.ts`, source: uses('..'), refused: false },
+    // A known gap that is named in the check.
+    { path: `${nanocore}/attention.test.ts`, source: uses('./storage'), refused: false },
+  ];
+  const root = writeFixtureRepo(
+    Object.fromEntries(table.map(({ path, source }) => [path, source]))
+  );
+  try {
+    const errors = validateTestGovernance(root);
+    assert.deepEqual(
+      table.map(({ path }) => [path, errors.some((error) => error.includes(path))]),
+      table.map(({ path, refused }) => [path, refused])
+    );
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 // Contract: T-TEST-VALUE (files split by cohesion) and cohesion-survey-1220.md — file size alone is not a
 // violation (apps/nanocore/AGENTS.md prefers a larger cohesive file over arbitrary splitting), so
 // line counts are a non-blocking trend.
