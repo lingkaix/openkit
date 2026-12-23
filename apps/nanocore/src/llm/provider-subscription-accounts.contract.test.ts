@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -48,6 +48,7 @@ describe('the use of limit resets that expire soon', () => {
   let vault: VaultUnlockState;
   let stopping: AbortController;
   let calls: ProviderCall[];
+  let intact: string;
 
   /** What the Audit says of one reset request. */
   const auditOf = async (account: string, redeemRequestId: string) => {
@@ -132,6 +133,7 @@ describe('the use of limit resets that expire soon', () => {
         accountId: accountSlotId,
       }));
     }
+    intact = readFileSync(join(dataRoot, DAMAGED, 'account.json'), 'utf8');
     writeFileSync(join(dataRoot, DAMAGED, 'account.json'), '{"broken":true}\n');
   });
   afterEach(async () => {
@@ -247,9 +249,9 @@ describe('the use of limit resets that expire soon', () => {
       const accountSlotId = kind === 'store' ? 'd-new' : 'b-first';
       const pair = { subscriptionProviderId: PROVIDER, accountSlotId } as const;
       const accounts = gateway.providerSubscriptionAccountManager;
+      const damaged = join(fixture.dataRoot, DAMAGED, 'account.json');
+      writeFileSync(damaged, intact);
       if (kind === 'store') {
-        // Core tells nothing about a new account while another one cannot be read.
-        rmSync(join(fixture.dataRoot, DAMAGED), { recursive: true });
         await accounts.createAccount(pair);
       }
       const { credentials } = await accounts.getPairHandle(pair);
@@ -276,13 +278,33 @@ describe('the use of limit resets that expire soon', () => {
       );
       expect(changes).toMatchObject([{ outcome: 'succeeded' }]);
       await expect(credentials.read(PROVIDER)).rejects.toMatchObject(waits);
-      expect(await accounts.getStatus(pair)).toMatchObject({
+      await expect(credentials.list()).rejects.toMatchObject(waits);
+      // The list says the same as the account itself, and every other account stays as it was.
+      const listed = async () =>
+        Object.fromEntries(
+          (await accounts.listAccounts(PROVIDER)).map((account) => [account.accountSlotId, account])
+        );
+      const { [accountSlotId]: waiting, ...others } = await listed();
+      expect(waiting).toMatchObject({
         status: 'unavailable',
         message: expect.stringContaining('unlocked again'),
       });
+      expect(await accounts.getStatus(pair)).toEqual(waiting);
+      expect(Object.values(others)).toContainEqual(
+        expect.objectContaining({ status: 'logged_in' })
+      );
       await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
       expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-new' });
       expect(await accounts.getStatus(pair)).toMatchObject({ status: 'logged_in' });
+      const { [accountSlotId]: usable, ...unchanged } = await listed();
+      expect(usable).toMatchObject({ status: 'logged_in' });
+      expect(unchanged).toEqual(others);
+      expect(await credentials.list()).toHaveLength(1);
+      // An account that contradicts itself is no waiting one, so it still closes the list.
+      writeFileSync(damaged, '{"broken":true}\n');
+      await expect(accounts.listAccounts(PROVIDER)).rejects.toMatchObject({
+        code: 'provider_subscription_persistence_failed',
+      });
     }
   );
 

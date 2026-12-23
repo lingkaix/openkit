@@ -1035,8 +1035,13 @@ export class ProviderSubscriptionAccountManager {
         // A change of this account can run beside this list. Behind it, the account must agree.
         if (!inspection || !isListed(inspection))
           inspection = await this.withPairFence(pair, () => this.inspectPair(pair, true));
-        if (!isListed(inspection)) throw await this.closedAccountError(inspection);
-        if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
+        if (!isListed(inspection)) {
+          const failure = normalizeAccountError(await this.closedAccountError(inspection));
+          const record = await this.readAccount(pair);
+          // An account that only waits for an unlock hides no other one.
+          if (failure.code !== 'vault_unlock_required' || !record) throw failure;
+          accounts.push(unavailableAccount(record, failure.message));
+        } else if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
       }
 
       return accounts;
@@ -1302,11 +1307,7 @@ export class ProviderSubscriptionAccountManager {
           // Unavailable dependencies cannot attest a credential or change durable account state.
           const record = await this.readAccount(exactPair);
           if (!record) throw error;
-          return {
-            ...snapshot(record, 'logged_out'),
-            status: 'unavailable' as const,
-            message: failure.message,
-          };
+          return unavailableAccount(record, failure.message);
         }
         const state = await this.pairHandleInsideFence(exactPair);
         if (state.login?.interaction) {
@@ -1493,12 +1494,9 @@ export class ProviderSubscriptionAccountManager {
       list: async () => {
         try {
           this.requireActiveHandle(state);
-          const record = await this.readAccount(pair);
+          const inspection = await this.inspectPair(pair);
+          if (inspection.kind === 'absent') throw persistenceError();
           const inventory = await this.listInventory();
-          const inspection = await this.classifyPair(pair, record, inventory);
-          if (inspection.kind !== 'live' && inspection.kind !== 'unbound') {
-            throw persistenceError();
-          }
           const inspected = new Set([pairKey(pair)]);
           for (const entry of inventory) {
             const candidate = entry.providerSubscriptionAccount;
@@ -2838,11 +2836,23 @@ function pairKey(pair: ProviderSubscriptionAccountPair): string {
 const isBehind = ({ entry, coreReference }: AccountEntry): boolean =>
   entry.currentVersion < coreReference.currentVersion;
 
-/** Tells whether a list can show an account in this state. An absent one is left out. */
+/** Tells whether the state of an account is what a person sees of it. An absent one is left out. */
 const isListed = (
   inspection: PairInspection
 ): inspection is Exclude<PairInspection, { kind: 'ended' | 'missing-material' }> =>
-  inspection.kind !== 'ended' && inspection.kind !== 'missing-material';
+  inspection.kind !== 'ended' &&
+  inspection.kind !== 'missing-material' &&
+  !(inspection.kind === 'live' && isBehind(inspection));
+
+/** An account whose credential nobody can use now, with the reason. */
+const unavailableAccount = (
+  record: ProviderSubscriptionAccountRecord,
+  message: string
+): ProviderSubscriptionAccountSnapshot => ({
+  ...snapshot(record, 'logged_out'),
+  status: 'unavailable',
+  message,
+});
 
 /**
  * Checks exact object keys against one allowlist.
