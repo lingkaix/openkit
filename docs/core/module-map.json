@@ -2599,7 +2599,6 @@
         "apps/nanohost/src/exec_core/staging.rs",
         "apps/nanohost/src/observe/telemetry.rs",
         "apps/nanohost/src/witness_harness.rs",
-        "apps/nanohost/compile-fail/**",
         "apps/nanohost/src/boundary_tests/**",
         "apps/nanohost/src/exec_core/**",
         "apps/nanohost/src/observe/**",

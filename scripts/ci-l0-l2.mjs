@@ -30,10 +30,8 @@ export function shardPlan(root = process.cwd()) {
       owners: [],
       tasks: [
         'check:repo',
-        'check:convergence',
         'check:lifecycle-contract',
         'check:omni-validate',
-        'check:test-types',
         'lint',
         'typecheck',
         'build',

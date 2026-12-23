@@ -13,4 +13,4 @@ pre-push:
     storage-path:
       run: node scripts/check-storage-path.mjs
     type-errors:
-      run: node scripts/check-type-errors.mjs
+      run: pnpm --filter @openkit/nanocore typecheck

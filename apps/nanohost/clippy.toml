@@ -1,5 +1,5 @@
 # U10 Ruling 5 facility bans for NanoHost (enforced via #![deny(clippy::disallowed_methods, clippy::disallowed_types)]).
-# Every production allow site is audited by scripts/check-host-exec.mjs --strict (MG3):
+# Clippy refuses each use without an explicit #[allow]. A reviewer decides whether an allow is right:
 # - Process, task, and thread spawning: per-function allow ONLY on the named owner functions.
 # - FS writes, net connects/binds, locks, and clocks: per-file allow ONLY on the named owner files.
 

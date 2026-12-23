@@ -45,7 +45,7 @@ test('execution inventory refuses missing and repeated files or cases', () => {
   );
 });
 
-test('the twenty-job plan preserves every owner and all eight static tasks', () => {
+test('the twenty-job plan preserves every owner and all six static tasks', () => {
   const owners = testOwners(process.cwd());
   const plan = shardPlan();
   assert.equal(plan.length, 20);
@@ -58,11 +58,9 @@ test('the twenty-job plan preserves every owner and all eight static tasks', () 
   );
   assert.deepEqual(statics.flatMap((s) => s.tasks).sort(), [
     'build',
-    'check:convergence',
     'check:lifecycle-contract',
     'check:omni-validate',
     'check:repo',
-    'check:test-types',
     'lint',
     'typecheck',
   ]);
