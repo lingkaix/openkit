@@ -1,5 +1,6 @@
 import { KnowledgeNotebookPathSchema } from '@openkit/app-api-schemas';
-import { compareCodeUnits } from '@openkit/protocol';
+import type { KnowledgeMaintenance } from '@openkit/config-schema';
+import { compareCodeUnits, type KnowledgeOwnerScope } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { CoreServices } from '../composition/core-module.js';
@@ -27,6 +28,7 @@ import { conversationAnswerId, KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/cor
 import {
   KNOWLEDGE_MAINTENANCE,
   knowledgeWorkOperations,
+  type MaintenanceCommand,
   maintenanceEffectRequestId,
 } from '../runtime/knowledge-work-operations.js';
 import {
@@ -38,7 +40,10 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { knowledgeStorageOperations } from '../storage-operations/knowledge.js';
+import {
+  knowledgeStorageOperations,
+  type MaintenanceEffect,
+} from '../storage-operations/knowledge.js';
 import {
   agentTool,
   guidance,
@@ -65,6 +70,7 @@ import {
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
 import {
   ensureWorkspaceKnowledgeInitialized,
+  type MaintainedNotebookEdit,
   mapKnowledgeError,
   type NotebookDelegation,
   proposeMaintainedNotebook,
@@ -73,12 +79,14 @@ import {
 } from './workspace-knowledge-service.js';
 
 /*
- * Maintenance of the notebook of a Workspace by the Knowledge Manager.
+ * Maintenance of a notebook by the Knowledge Manager.
  *
- * A request names information or a task. One bounded run reads what is open for the whole Workspace,
- * edits a copy of the notebook, and hands the copy in once. Core publishes it when the Workspace gave
- * that authority in advance; otherwise a person decides the exact change. What the run says about
- * itself never counts: the result tells what is stored.
+ * A request names information or a task. One bounded run reads what is open for all readers of the
+ * notebook, edits a copy of it, and hands the copy in once. Core publishes it when the owner of the
+ * notebook gave that authority in advance; otherwise a person decides the exact change. What the run
+ * says about itself never counts: the result tells what is stored.
+ *
+ * `MaintainedNotebook` is what differs between the notebook of a Workspace and the Memory of a person.
  */
 
 /** How many pages the model gets by name. It finds the others with a search. */
@@ -89,10 +97,59 @@ const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 type Tell = Parameters<OperationImplementations['knowledge.tell']>[0];
 type Maintain = Parameters<OperationImplementations['knowledge.maintain']>[0];
 
-/** What one request asks for. */
-type MaintenanceRequest =
-  | { readonly command: 'knowledge.tell'; readonly input: Tell }
-  | { readonly command: 'knowledge.maintain'; readonly input: Maintain };
+/** What one request asks for: to work information in, or to do a task. */
+export type MaintenanceTask =
+  | { readonly kind: 'tell'; readonly input: Tell }
+  | { readonly kind: 'maintain'; readonly input: Maintain };
+
+/** The Turn or Thread that asks for the maintenance. */
+export interface MaintenanceAsking {
+  readonly threadId: string;
+  readonly turnId?: string | undefined;
+  readonly externallyInfluenced?: boolean | undefined;
+}
+
+/** One finished copy of a notebook, as it is stored. */
+export type NotebookCopy = Omit<MaintainedNotebookEdit, 'workspaceId'>;
+
+/** A notebook that the Knowledge Manager maintains, for one request. */
+export interface MaintainedNotebook {
+  readonly ownerScope: KnowledgeOwnerScope;
+  /** The Workspace that keeps the runs. */
+  readonly workspaceId: string;
+  /** The name of the Thread of its runs. */
+  readonly threadName: string;
+  readonly commands: Readonly<Record<MaintenanceTask['kind'], MaintenanceCommand>>;
+  /** Whom it helps, in words for the model. */
+  readonly readers: string;
+  readonly currentRevision: () => Promise<string>;
+  /** Reads what is open for whoever can read the Thread of the run. */
+  readonly read: (scope: WorkspaceHistoryScope, threadId: string) => Promise<NotebookPages>;
+  /** The setting of its owner for maintenance, as it is now. */
+  readonly setting: () => KnowledgeMaintenance | null | undefined;
+  /** Keeps information that a run was told as a Source. */
+  readonly keepSource: (
+    information: {
+      readonly requestId: string;
+      readonly title: string;
+      readonly content: string;
+      readonly origin: MaintenanceAsking;
+    },
+    context: AdmittedOperationContext
+  ) => Promise<{ readonly id: string; readonly contentDigest: string }>;
+  /** Completes the pages of a run that was told something, before they are stored. */
+  readonly completeTold?: (copy: Copy, notebook: NotebookPages) => Copy;
+  readonly publish: (
+    copy: NotebookCopy,
+    delegation: NotebookDelegation
+  ) => Promise<{ readonly notebookRevision: string }>;
+  readonly propose: (
+    copy: NotebookCopy
+  ) => Promise<{ readonly proposalId: string; readonly candidateRevision: string }>;
+  /** What the run with this request id has left in the notebook. */
+  readonly effect: (requestId: string) => Promise<MaintenanceEffect>;
+  readonly mapError: (error: unknown) => never;
+}
 
 const edit = z.strictObject({
   changes: z
@@ -115,15 +172,15 @@ const submit = z.strictObject({ summary: z.string().trim().min(1).max(4_096) });
 const EDIT =
   'Edit pages of your copy of the notebook; nothing is published yet. Each change names a path such as topics/ferry.md and one of: content (the complete page), replace (exact text that occurs once, and what stands there instead), or remove. Read an existing page before you change it, and the whole page before you give new content for it.';
 const SUBMIT =
-  'Hand in your copy of the notebook with a short summary for the people of the Workspace. This ends the run. Without an edit it reports that nothing had to change.';
+  'Hand in your copy of the notebook with a short summary for its readers. This ends the run. Without an edit it reports that nothing had to change.';
 
 /** One page of the copy: its text, or null when it is removed. */
-type Copy = Map<string, string | null>;
+export type Copy = Map<string, string | null>;
 
 /** What a person reads when a run failed after it had kept what it was told. */
 const withKeptSource = (why: string, sourceId: string | null | undefined): string =>
   sourceId && !why.includes(sourceId)
-    ? `${why} The information is kept as source:${sourceId}. Name this Source in knowledge.maintain to go on with it.`
+    ? `${why} The information is kept as source:${sourceId}. Name this Source in a request for maintenance to go on with it.`
     : why;
 
 /** Changes one page of the copy. Returns why it cannot, or null. */
@@ -161,26 +218,38 @@ function changePage(
   return null;
 }
 
-/** The operations that give the Knowledge Manager work on the notebook of a Workspace. */
-export function createKnowledgeMaintenanceOperations(
+/** Gives the Knowledge Manager work on a notebook, and answers what became of it. */
+export type MaintainNotebook = (
+  home: MaintainedNotebook,
+  task: MaintenanceTask,
+  asking: MaintenanceAsking | null,
+  context: AdmittedOperationContext
+) => Promise<MaintenanceOutcome>;
+
+/** Creates the maintenance that every kind of notebook shares. */
+export function createNotebookMaintenance(
   services: CoreServices,
   gateway: GatewayModule,
-  turns: AssistantTurns,
-  registerSource: OperationImplementations['knowledge.source.register']
-): Pick<OperationImplementations, 'knowledge.tell' | 'knowledge.maintain'> {
+  turns: AssistantTurns
+): MaintainNotebook {
   const { dataRoot, deploymentId, runtimeConfig } = services;
 
-  /** The authority that this Workspace gives in advance now, or null when it gives none. */
-  function delegationOf(workspaceId: string) {
-    const setting = findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
-      .knowledgeMaintenance;
+  /** The authority that the owner of the notebook gives in advance now, or null when there is none. */
+  function delegationOf({ ownerScope, setting: settingOf }: MaintainedNotebook) {
+    const setting = settingOf();
     if (!setting?.enabled) return null;
     const settingDigest = `sha256:${sha256CanonicalJson(setting)}`;
+    const owner =
+      ownerScope.kind === 'workspace'
+        ? `workspace:${ownerScope.workspaceId}`
+        : ownerScope.kind === 'user'
+          ? `user:${ownerScope.userId}`
+          : 'server';
     return {
       reviewRequiredPageIds: setting.reviewRequiredPageIds,
       authority: {
         kind: 'delegated' as const,
-        settingReference: `workspace:${workspaceId}:knowledgeMaintenance:${JSON.stringify(setting)}`,
+        settingReference: `${owner}:knowledgeMaintenance:${JSON.stringify(setting)}`,
         settingDigest,
       },
     };
@@ -188,23 +257,22 @@ export function createKnowledgeMaintenanceOperations(
 
   /** Stores the copy: published on the authority given in advance, or for a person to decide. */
   async function store(
+    home: MaintainedNotebook,
     run: AssistantRun,
     context: AdmittedOperationContext,
     baseRevision: string,
     summary: string,
     copy: Copy
   ): Promise<Omit<MaintenanceOutcome, 'threadId' | 'turnId'>> {
-    const { workspaceId } = run.history.owner;
     if (copy.size === 0) return { outcome: 'no-change', notebookRevision: baseRevision, summary };
     const maintained = {
-      workspaceId,
       requestId: maintenanceEffectRequestId(run.turn.id),
       baseRevision,
       summary,
       changes: Object.fromEntries(copy),
       context,
     };
-    const given = delegationOf(workspaceId);
+    const given = delegationOf(home);
     const needsPerson = [...copy].some(
       ([path, content]) =>
         content === null || given?.reviewRequiredPageIds.includes(path.slice(0, -'.md'.length))
@@ -213,27 +281,25 @@ export function createKnowledgeMaintenanceOperations(
       const delegation: NotebookDelegation = {
         authority: given.authority,
         assertCurrent: () => {
-          if (delegationOf(workspaceId)?.authority.settingDigest !== given.authority.settingDigest)
+          if (delegationOf(home)?.authority.settingDigest !== given.authority.settingDigest)
             throw new OperationError(
               'review_required',
-              'The Workspace changed its settings for Knowledge maintenance during this run.',
+              'The settings for the maintenance of this notebook changed during this run.',
               409
             );
         },
       };
-      const { notebookRevision } = await publishMaintainedNotebook(
-        dataRoot,
-        maintained,
-        delegation
-      );
+      const { notebookRevision } = await home.publish(maintained, delegation);
       return { outcome: 'published', notebookRevision, summary };
     }
-    const proposal = await proposeMaintainedNotebook(dataRoot, maintained);
+    const proposal = await home.propose(maintained);
     return { outcome: 'review-required', notebookRevision: baseRevision, summary, ...proposal };
   }
 
   /** The Tools with which the model edits its copy and hands it in. */
   function openCopy(
+    home: MaintainedNotebook,
+    task: MaintenanceTask,
     run: AssistantRun,
     context: AdmittedOperationContext,
     notebook: NotebookPages,
@@ -251,9 +317,11 @@ export function createKnowledgeMaintenanceOperations(
     /** Stores the copy, or tells the model or the person why nothing was stored. */
     async function handIn(summary: string): Promise<AgentToolResult> {
       try {
-        // What the run has read must still be open for the Workspace when it becomes a page.
+        // What the run has read must still be open for all readers when it becomes a page.
         await reading.assertUnchanged();
-        const result = await store(run, context, notebook.revision, summary, copy);
+        const complete =
+          task.kind === 'tell' && home.completeTold ? home.completeTold(copy, notebook) : copy;
+        const result = await store(home, run, context, notebook.revision, summary, complete);
         outcome = { threadId: run.turn.threadId, turnId: run.turn.id, ...result };
         return shown({ outcome: outcome.outcome });
       } catch (error) {
@@ -270,7 +338,7 @@ export function createKnowledgeMaintenanceOperations(
             'conflict',
             'The notebook changed during this run, so its edits were not used.'
           );
-        else failure = refusalOf(error);
+        else failure = refusalOf(home, error);
         return guidance('Nothing more can be done in this run.');
       }
     }
@@ -315,7 +383,7 @@ export function createKnowledgeMaintenanceOperations(
   async function changesSinceLastRun(
     history: WorkspaceHistoryScope,
     { id, threadId }: AssistantRun['turn'],
-    { notebook, pages, overview, revision }: NotebookPages
+    { notebook, ownerScope, pages, overview, revision }: NotebookPages
   ) {
     const earlier = (await listThreadTurnMetadata(history, threadId)).filter(
       (turn) => turn.id !== id && turn.status === 'completed'
@@ -332,7 +400,8 @@ export function createKnowledgeMaintenanceOperations(
       const page = pageId === overview?.id ? overview : pages.get(pageId);
       return page?.isOpen === true && !page.isSensitive;
     };
-    const gone = Object.keys(before)
+    // A page that is gone from the Memory of a person can be one that they forgot, also by its name.
+    const gone = Object.keys(ownerScope.kind === 'user' ? {} : before)
       .filter((path) => !Object.hasOwn(now, path))
       .slice(0, LISTED_PAGES);
     const { files } = await notebook.readRevisionAsync(result.notebookRevision, gone);
@@ -342,18 +411,20 @@ export function createKnowledgeMaintenanceOperations(
         .slice(0, LISTED_PAGES),
       // Nobody can tell any more who could read what a page that is gone was made from.
       deleted: gone.filter((path) =>
-        isOpenByItself(path.slice(0, -'.md'.length), files[path] as string, 'workspace')
+        isOpenByItself(path.slice(0, -'.md'.length), files[path] as string, ownerScope.kind)
       ),
     };
   }
 
   /** One run, from the capture of what was told to what is stored of its edits. */
   async function maintain(
+    home: MaintainedNotebook,
     run: AssistantRun,
-    { command, input }: MaintenanceRequest,
+    task: MaintenanceTask,
+    asking: MaintenanceAsking | null,
     given: AdmittedOperationContext
   ): Promise<AssistantOutcome> {
-    const { workspaceId } = input;
+    const { ownerScope, workspaceId } = home;
     const { turn, signal } = run;
     // The run goes on without the caller who asked for it.
     const context: AdmittedOperationContext = { ...given, signal };
@@ -373,29 +444,26 @@ export function createKnowledgeMaintenanceOperations(
     });
     try {
       let information: object | null = null;
-      if (command === 'knowledge.tell') {
-        const origin = direct.work ?? { threadId: turn.threadId, turnId: turn.id };
-        const { source } = await registerSource(
+      if (task.kind === 'tell') {
+        const { content, sources: references } = task.input;
+        const source = await home.keepSource(
           {
-            workspaceId,
             requestId: maintenanceEffectRequestId(turn.id),
-            kind: 'document',
-            title: input.content.trim().split('\n', 1)[0]?.slice(0, 120) || 'Information',
-            content: input.content,
-            originatingThreadId: origin.threadId,
-            ...(origin.turnId ? { originatingTurnId: origin.turnId } : {}),
+            title: content.trim().split('\n', 1)[0]?.slice(0, 120) || 'Information',
+            content,
+            origin: asking ?? { threadId: turn.threadId, turnId: turn.id },
           },
           context
         );
         told = source;
         information = {
           reference: `source:${source.id}@${source.contentDigest}`,
-          content: input.content,
-          references: input.sources,
+          content,
+          references,
         };
       }
-      // Everybody in the Workspace can read this Thread, so nothing private comes into the run.
-      const notebook = await readNotebookPages(asker.scope, turn.threadId);
+      // Whoever reads this Thread reads what the run says, so nothing else than they may read comes in.
+      const notebook = await home.read(asker.scope, turn.threadId);
       await receiveNotebookInfluence(asker.scope, turn.id, notebook);
       const reading = openReading(asker, notebook, KNOWLEDGE_MANAGER_LIMITS.maxToolCalls);
 
@@ -404,7 +472,7 @@ export function createKnowledgeMaintenanceOperations(
       const open = [...notebook.pages.values()]
         .filter((page) => page.isOpen && !page.isSensitive)
         .sort((left, right) => compareCodeUnits(left.id, right.id));
-      const wanted = new Set(command === 'knowledge.maintain' ? input.pageIds : []);
+      const wanted = new Set(task.kind === 'maintain' ? task.input.pageIds : []);
       const listed = [
         ...open.filter(({ id }) => wanted.has(id)),
         ...open.filter(({ id }) => !wanted.has(id)),
@@ -413,9 +481,9 @@ export function createKnowledgeMaintenanceOperations(
         [...notebook.sources].map(([id, { source }]) => [id, source.contentDigest])
       );
       const namedSources =
-        command === 'knowledge.maintain'
-          ? (input.sourceIds ?? []).map((id) => `source:${id}`)
-          : input.sources;
+        task.kind === 'maintain'
+          ? (task.input.sourceIds ?? []).map((id) => `source:${id}`)
+          : task.input.sources;
       const sources = [...(told ? [`source:${told.id}`] : []), ...namedSources].map((reference) => {
         const { resolved, targetId } = resolveRegisteredKnowledgeSourceReference(
           reference,
@@ -430,6 +498,8 @@ export function createKnowledgeMaintenanceOperations(
         };
       });
       const copy = openCopy(
+        home,
+        task,
         run,
         {
           ...context,
@@ -442,7 +512,7 @@ export function createKnowledgeMaintenanceOperations(
         notebook,
         reading
       );
-      const instructions = instructionsOf({ command, input } as MaintenanceRequest);
+      const instructions = instructionsOf(home, task);
       const outcome = await answerWithModel(services, gateway, run, {
         name: KNOWLEDGE_MANAGER,
         actorRef: context.actorRef,
@@ -469,10 +539,7 @@ export function createKnowledgeMaintenanceOperations(
           unavailablePageIds: [...wanted].filter((id) => !listed.some((page) => page.id === id)),
           changedByPeopleSinceLastRun: await changesSinceLastRun(run.history, turn, notebook),
           overviews: reading.overview,
-          authoring: notebookAuthoringGuidance(notebook.scopeSchemaText, {
-            kind: 'workspace',
-            workspaceId,
-          }),
+          authoring: notebookAuthoringGuidance(notebook.scopeSchemaText, ownerScope),
         }),
         tools: [...reading.tools, ...copy.tools],
         limits: KNOWLEDGE_MANAGER_LIMITS,
@@ -484,16 +551,16 @@ export function createKnowledgeMaintenanceOperations(
             'Nothing was handed in. Finish your edits, then call knowledge.notebook.update with a summary. Plain text is no result.',
         },
         readAnswer: () => copy.outcome()?.summary ?? copy.failure()?.explanation ?? '',
-        refusalOf: (error) => (error instanceof OperationError ? refusalOf(error) : null),
+        refusalOf: (error) => (error instanceof OperationError ? refusalOf(home, error) : null),
         knowledge: {
           purpose: 'maintenance',
-          ownerScope: { kind: 'workspace', workspaceId },
+          ownerScope,
           baseRevision: notebook.revision,
           trigger: 'request',
           instructions,
           sourceRange: [],
-          ...(direct.work ? { askingThreadId: direct.work.threadId } : {}),
-          ...(direct.work?.turnId ? { askingTurnId: direct.work.turnId } : {}),
+          ...(asking ? { askingThreadId: asking.threadId } : {}),
+          ...(asking?.turnId ? { askingTurnId: asking.turnId } : {}),
         },
         usage: {
           agentId: KNOWLEDGE_MANAGER_AGENT_ID,
@@ -510,12 +577,13 @@ export function createKnowledgeMaintenanceOperations(
       return outcome.kind === 'refused' ? failedWith(inTime(outcome)) : outcome;
     } catch (error) {
       if (signal.aborted) throw error;
-      return failedWith(refusalOf(error));
+      return failedWith(refusalOf(home, error));
     }
   }
 
   /** What became of one request, by what is stored now. */
   async function resultOf(
+    home: MaintainedNotebook,
     history: WorkspaceHistoryScope,
     turnId: string
   ): Promise<MaintenanceOutcome> {
@@ -528,12 +596,7 @@ export function createKnowledgeMaintenanceOperations(
       );
     const result = resultIn(turn);
     if (result) return result;
-    const { workspaceId } = history.owner;
-    const effect = await getCoreStorageClient(dataRoot).read(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-      knowledgeStorageOperations.ops.maintenanceEffect,
-      { workspaceId, caller: history.caller, requestId: maintenanceEffectRequestId(turnId) }
-    );
+    const effect = await home.effect(maintenanceEffectRequestId(turnId));
     const why = turn.error?.message ?? 'The run ended without a result.';
     const ids = { threadId: turn.threadId, turnId };
     if (effect.notebookRevision)
@@ -567,42 +630,38 @@ export function createKnowledgeMaintenanceOperations(
     };
   }
 
-  async function request(
-    asked: MaintenanceRequest,
-    context: AdmittedOperationContext
-  ): Promise<MaintenanceOutcome> {
+  return async (home, task, asking, context) => {
     assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
-    const { workspaceId, requestId, ...conditions } = asked.input;
+    const { workspaceId } = home;
+    const { requestId, workspaceId: askedIn, ...conditions } = task.input;
     const { caller, actorRef, signal } = context;
-    const { scope, work } = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
+    const { scope } = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
     const owner = { kind: 'workspace' as const, workspaceId };
-    const { head, workspaceName } = await readHeadOffMain(dataRoot, workspaceId, caller, {
-      signal,
-    });
-    const { notebookCommit: notebookRevision } =
-      head ??
-      (await ensureWorkspaceKnowledgeInitialized(
-        dataRoot,
-        workspaceId,
-        caller,
-        workspaceName,
-        signal
-      ));
+    const isAskedHere = home.ownerScope.kind === 'workspace';
     const { value: turn, replayed } = await getCoreStorageClient(dataRoot).write(
       await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
       knowledgeWorkOperations.ops.maintain,
       {
         owner,
         caller,
-        command: asked.command,
+        command: home.commands[task.kind],
         requestId,
-        conditions,
-        notebookRevision,
+        conditions: isAskedHere ? conditions : { ...conditions, askedIn },
+        notebookRevision: await home.currentRevision(),
         contentRoot: contentMount(dataRoot, owner).root,
         actor: actorRef,
-        name: KNOWLEDGE_MAINTENANCE,
-        request: instructionsOf(asked),
-        asking: work,
+        name: home.threadName,
+        request: instructionsOf(home, task),
+        asking: isAskedHere ? asking : null,
+        ...(asking && !isAskedHere
+          ? {
+              askingElsewhere: {
+                id: asking.turnId ?? asking.threadId,
+                // What is not known about the asking work counts as influenced.
+                externallyInfluenced: asking.externallyInfluenced !== false,
+              },
+            }
+          : {}),
         captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
       },
       { signal }
@@ -613,24 +672,87 @@ export function createKnowledgeMaintenanceOperations(
     if (!replayed)
       void turns.start(turn, history, {
         name: KNOWLEDGE_MANAGER,
-        answer: (run) => maintain(run, asked, context),
+        answer: (run) => maintain(home, run, task, asking, context),
       });
     await turns.ended(turn.id);
-    return resultOf(history, turn.id);
+    return resultOf(home, history, turn.id);
+  };
+}
+
+/** The operations that give the Knowledge Manager work on the notebook of a Workspace. */
+export function createKnowledgeMaintenanceOperations(
+  { dataRoot, deploymentId, runtimeConfig }: CoreServices,
+  maintain: MaintainNotebook,
+  registerSource: OperationImplementations['knowledge.source.register']
+): Pick<OperationImplementations, 'knowledge.tell' | 'knowledge.maintain'> {
+  function request(task: MaintenanceTask, context: AdmittedOperationContext) {
+    const { workspaceId } = task.input;
+    const { caller, signal } = context;
+    const { work } = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
+    const home: MaintainedNotebook = {
+      ownerScope: { kind: 'workspace', workspaceId },
+      workspaceId,
+      threadName: KNOWLEDGE_MAINTENANCE,
+      commands: { tell: 'knowledge.tell', maintain: 'knowledge.maintain' },
+      readers: 'the people of the Workspace',
+      currentRevision: async () => {
+        const { head, workspaceName } = await readHeadOffMain(dataRoot, workspaceId, caller, {
+          signal,
+        });
+        return (
+          head ??
+          (await ensureWorkspaceKnowledgeInitialized(
+            dataRoot,
+            workspaceId,
+            caller,
+            workspaceName,
+            signal
+          ))
+        ).notebookCommit;
+      },
+      read: readNotebookPages,
+      setting: () =>
+        findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
+          .knowledgeMaintenance,
+      keepSource: async ({ content, origin, ...source }, given) =>
+        (
+          await registerSource(
+            {
+              ...source,
+              workspaceId,
+              kind: 'document',
+              content,
+              originatingThreadId: origin.threadId,
+              ...(origin.turnId ? { originatingTurnId: origin.turnId } : {}),
+            },
+            given
+          )
+        ).source,
+      publish: (copy, delegation) =>
+        publishMaintainedNotebook(dataRoot, { ...copy, workspaceId }, delegation),
+      propose: (copy) => proposeMaintainedNotebook(dataRoot, { ...copy, workspaceId }),
+      effect: async (requestId) =>
+        getCoreStorageClient(dataRoot).read(
+          await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+          knowledgeStorageOperations.ops.maintenanceEffect,
+          { workspaceId, caller, requestId }
+        ),
+      mapError: mapKnowledgeError,
+    };
+    return maintain(home, task, work, context);
   }
 
   return {
-    'knowledge.tell': (input, context) => request({ command: 'knowledge.tell', input }, context),
-    'knowledge.maintain': (input, context) =>
-      request({ command: 'knowledge.maintain', input }, context),
+    'knowledge.tell': (input, context) => request({ kind: 'tell', input }, context),
+    'knowledge.maintain': (input, context) => request({ kind: 'maintain', input }, context),
   };
 }
 
 /** What the run is asked to do, in words. */
-function instructionsOf({ command, input }: MaintenanceRequest): string {
-  return command === 'knowledge.maintain'
-    ? input.instruction
-    : 'Work the given information into the notebook, where it helps the people of the Workspace later. Cite its Source.';
+function instructionsOf({ readers }: MaintainedNotebook, task: MaintenanceTask): string {
+  return task.kind === 'maintain'
+    ? task.input.instruction
+    : `Work the given information into the notebook, where it helps ${readers} later. Cite its Source.`;
 }
 
 /** The result that a run stored at its end. */
@@ -642,9 +764,9 @@ function resultIn({ id, items }: Awaited<ReturnType<typeof getTurn>>): Maintenan
 const sameEntry = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
 /** Tells a person why a run ended without a result. An unknown failure is thrown. */
-function refusalOf(error: unknown): AssistantRefusal {
+function refusalOf({ mapError }: MaintainedNotebook, error: unknown): AssistantRefusal {
   try {
-    return mapKnowledgeError(error);
+    return mapError(error);
   } catch (mapped) {
     if (mapped instanceof OperationError) return refused(mapped.code, mapped.message);
     throw mapped;

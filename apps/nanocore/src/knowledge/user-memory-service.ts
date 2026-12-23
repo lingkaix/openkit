@@ -106,7 +106,11 @@ import {
   type SourcePointer,
   serializeSourcePointer,
 } from './source-pointers.js';
-import { verifyPublishedGitRevisionAsync } from './workspace-knowledge-service.js';
+import {
+  type NotebookDelegation,
+  resolveInheritedNotebookInfluenceAsync,
+  verifyPublishedGitRevisionAsync,
+} from './workspace-knowledge-service.js';
 
 /** Deterministic User Memory operations registered by this service (the search and the work of the Knowledge Manager have their own files). */
 type CoreMemoryHandlers = Omit<
@@ -1402,7 +1406,9 @@ async function validateUserProposalCandidateAsync(input: {
     throw new NotebookError(
       validation.errors.some((entry) => entry.code === 'review_required')
         ? 'review_required'
-        : 'invalid_request'
+        : 'invalid_request',
+      undefined,
+      validation.errors.map(({ code }) => code)
     );
   }
 }
@@ -1472,178 +1478,58 @@ export async function draftUserMemoryProposalAsync(input: {
   readonly contentDigest: string;
   readonly proposalState: ControlUserMemoryProposalState;
 }> {
-  try {
-    const {
-      dataRoot,
-      userId,
-      caller,
-      requestId,
-      baseRevision,
-      changes,
-      summary,
-      producer,
-      signal,
-    } = input;
-    if (producer.kind !== 'agent' || producer.responsibleUserId !== userId) {
-      throw new NotebookError('invalid_request');
-    }
-    const ownerScope = { kind: 'user' as const, userId };
-    const proposalId = knowledgeProposalId(ownerScope, requestId);
-    const submittedCount = Object.keys(changes).length;
-    if (submittedCount === 0 || submittedCount > 256) {
-      throw new NotebookError('invalid_request');
-    }
-    const sourceReferences = [...(input.sourceReferences ?? [])];
-    const actor = { kind: 'user' as const, id: userId };
+  const { dataRoot, userId, caller, requestId, baseRevision, changes, summary, producer, signal } =
+    input;
+  if (producer.kind !== 'agent' || producer.responsibleUserId !== userId) {
+    throw new NotebookError('invalid_request');
+  }
+  const ownerScope = { kind: 'user' as const, userId };
+  const proposalId = knowledgeProposalId(ownerScope, requestId);
+  const submittedCount = Object.keys(changes).length;
+  if (submittedCount === 0 || submittedCount > 256) {
+    throw new NotebookError('invalid_request');
+  }
+  const sourceReferences = [...(input.sourceReferences ?? [])];
+  const actor = { kind: 'user' as const, id: userId };
 
-    return await withUserMemoryGate(dataRoot, userId, async () => {
-      const target = userTarget(dataRoot, userId);
-      const existingSnapshot = await getCoreStorageClient(dataRoot).read(
-        target,
-        userMemoryStorageOperations.ops.proposalRead,
-        { userId, caller, proposalId },
-        { signal }
-      );
-      const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
-      if (existingSnapshot.proposalState) {
-        if (!loaded || !existingSnapshot.head) {
-          throw new NotebookError('recovery_required');
-        }
-        const existingProposal = existingSnapshot.proposalState.proposal;
-        // Verify original Markdown + Git evidence BEFORE returning replay or changed-input conflict.
-        await verifyProposalContentAndGitAsync({
-          loaded,
-          userId,
-          proposalState: existingSnapshot.proposalState,
-          headCommit: existingSnapshot.head.notebookCommit,
-          signal,
-        });
-        const repeatCreatedAt = input.createdAt ?? existingProposal.createdAt;
-        const repeatProposalDigest = sha256Digest(
-          formatUserProposalMarkdown(repeatCreatedAt, summary)
-        );
-        let repeatContentDigest: string;
-        if (baseRevision === existingProposal.baseRevision) {
-          const baseRev = await loaded.notebook.readRevisionAsync(baseRevision);
-          const diff = computeUserProposalDiffFromBase(baseRev.files, changes);
-          repeatContentDigest = digestProposalChanges(diff.changeEntries);
-        } else {
-          const submittedEntries = Object.entries(changes)
-            .sort(([left], [right]) => compareCodeUnits(left, right))
-            .map(([path, content]) => ({ path, content: content ?? null }));
-          repeatContentDigest = digestProposalChanges(submittedEntries);
-        }
-        const replay = await getCoreStorageClient(dataRoot).findReplay(
-          target,
-          userMemoryStorageOperations.ops.proposalDraftCommit,
-          {
-            userId,
-            caller,
-            requestId,
-            actor,
-            proposalId,
-            semanticInput: {
-              userId,
-              proposalId,
-              proposalDigest: repeatProposalDigest,
-              baseRevision,
-              candidateRevision: existingProposal.candidateRevision,
-              contentDigest: repeatContentDigest,
-              producer,
-              sourceReferences,
-              rationale: summary,
-            },
-          },
-          { signal }
-        );
-        if (replay) {
-          return {
-            proposalId: replay.value.proposalState.proposal.proposalId,
-            proposalDigest: replay.value.proposalState.proposal.proposalDigest,
-            baseRevision: replay.value.proposalState.proposal.baseRevision,
-            candidateRevision: replay.value.proposalState.proposal.candidateRevision,
-            contentDigest: replay.value.proposalState.proposal.contentDigest,
-            proposalState: replay.value.proposalState,
-          };
-        }
-        throw new NotebookError('conflict');
+  return await withUserMemoryGate(dataRoot, userId, async () => {
+    const target = userTarget(dataRoot, userId);
+    const existingSnapshot = await getCoreStorageClient(dataRoot).read(
+      target,
+      userMemoryStorageOperations.ops.proposalRead,
+      { userId, caller, proposalId },
+      { signal }
+    );
+    const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
+    if (existingSnapshot.proposalState) {
+      if (!loaded || !existingSnapshot.head) {
+        throw new NotebookError('recovery_required');
       }
-
-      if (!loaded || loaded.notebookRevision !== baseRevision) {
-        throw new NotebookError('conflict');
-      }
-      const baseRev = await loaded.notebook.readRevisionAsync(baseRevision);
-      const diff = computeUserProposalDiffFromBase(baseRev.files, changes);
-      await validateUserProposalCandidateAsync({
+      const existingProposal = existingSnapshot.proposalState.proposal;
+      // Verify original Markdown + Git evidence BEFORE returning replay or changed-input conflict.
+      await verifyProposalContentAndGitAsync({
         loaded,
         userId,
-        baseRevision,
-        baseFiles: baseRev.files,
-        candidateFiles: diff.candidateFiles,
-        changedPaths: diff.changedPaths,
-        sourceReferences,
+        proposalState: existingSnapshot.proposalState,
+        headCommit: existingSnapshot.head.notebookCommit,
         signal,
       });
-
-      const createdAt = input.createdAt ?? new Date().toISOString();
-      const proposalDoc = formatUserProposalMarkdown(createdAt, summary);
-      const proposalDigest = sha256Digest(proposalDoc);
-      const contentDigest = digestProposalChanges(diff.changeEntries);
-
-      const candidateRevision = await loaded.notebook.prepareAsync({
-        baseRevision,
-        changes: diff.effectiveChanges,
-        metadata: {
-          summary,
-          producer,
-          authority: { kind: 'proposal', proposalId },
-          changeRequest: {
-            requestId,
-            inputDigest: contentDigest,
-          },
-          sourceReferences,
-          externallyInfluenced: false,
-        },
-      });
-      await loaded.notebook.verifyCandidateForPublishAsync({ baseRevision, candidateRevision });
-      await loaded.notebook.retainCandidateAsync({ proposalId, candidateRevision });
-      await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), signal);
-
-      const proposalFilePath = join(loaded.memoryRoot, 'proposals', `${proposalId}.md`);
-      await fileWorkerWriteAtomic(proposalFilePath, proposalDoc, { signal });
-
-      const changedPageIds = diff.changedPaths.map((path) => path.slice(0, -3));
-      const targetAbsentAtDecision =
-        diff.changeEntries.length === 1
-          ? baseRev.files[diff.changeEntries[0]!.path] === undefined
-          : null;
-      const controlProposal: ControlUserMemoryProposal = {
-        userId,
-        proposalId,
-        draftRequestId: requestId,
-        proposalDigest,
-        baseRevision,
-        candidateRevision,
-        contentDigest,
-        changedPageIds,
-        targetAbsentAtDecision,
-        producer,
-        sourceReferences,
-        rationale: summary,
-        createdAt,
-      };
-      const semanticInput = {
-        userId,
-        proposalId,
-        proposalDigest,
-        baseRevision,
-        candidateRevision,
-        contentDigest,
-        producer,
-        sourceReferences,
-        rationale: summary,
-      };
-      const committed = await getCoreStorageClient(dataRoot).write(
+      const repeatCreatedAt = input.createdAt ?? existingProposal.createdAt;
+      const repeatProposalDigest = sha256Digest(
+        formatUserProposalMarkdown(repeatCreatedAt, summary)
+      );
+      let repeatContentDigest: string;
+      if (baseRevision === existingProposal.baseRevision) {
+        const baseRev = await loaded.notebook.readRevisionAsync(baseRevision);
+        const diff = computeUserProposalDiffFromBase(baseRev.files, changes);
+        repeatContentDigest = digestProposalChanges(diff.changeEntries);
+      } else {
+        const submittedEntries = Object.entries(changes)
+          .sort(([left], [right]) => compareCodeUnits(left, right))
+          .map(([path, content]) => ({ path, content: content ?? null }));
+        repeatContentDigest = digestProposalChanges(submittedEntries);
+      }
+      const replay = await getCoreStorageClient(dataRoot).findReplay(
         target,
         userMemoryStorageOperations.ops.proposalDraftCommit,
         {
@@ -1652,23 +1538,134 @@ export async function draftUserMemoryProposalAsync(input: {
           requestId,
           actor,
           proposalId,
-          proposal: controlProposal,
-          semanticInput,
+          semanticInput: {
+            userId,
+            proposalId,
+            proposalDigest: repeatProposalDigest,
+            baseRevision,
+            candidateRevision: existingProposal.candidateRevision,
+            contentDigest: repeatContentDigest,
+            producer,
+            sourceReferences,
+            rationale: summary,
+          },
         },
         { signal }
       );
-      return {
-        proposalId,
-        proposalDigest,
-        baseRevision,
-        candidateRevision,
-        contentDigest,
-        proposalState: committed.value.proposalState,
-      };
+      if (replay) {
+        return {
+          proposalId: replay.value.proposalState.proposal.proposalId,
+          proposalDigest: replay.value.proposalState.proposal.proposalDigest,
+          baseRevision: replay.value.proposalState.proposal.baseRevision,
+          candidateRevision: replay.value.proposalState.proposal.candidateRevision,
+          contentDigest: replay.value.proposalState.proposal.contentDigest,
+          proposalState: replay.value.proposalState,
+        };
+      }
+      throw new NotebookError('conflict');
+    }
+
+    if (!loaded || loaded.notebookRevision !== baseRevision) {
+      throw new NotebookError('conflict');
+    }
+    const baseRev = await loaded.notebook.readRevisionAsync(baseRevision);
+    const diff = computeUserProposalDiffFromBase(baseRev.files, changes);
+    await validateUserProposalCandidateAsync({
+      loaded,
+      userId,
+      baseRevision,
+      baseFiles: baseRev.files,
+      candidateFiles: diff.candidateFiles,
+      changedPaths: diff.changedPaths,
+      sourceReferences,
+      signal,
     });
-  } catch (error) {
-    mapMemoryError(error);
-  }
+
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    const proposalDoc = formatUserProposalMarkdown(createdAt, summary);
+    const proposalDigest = sha256Digest(proposalDoc);
+    const contentDigest = digestProposalChanges(diff.changeEntries);
+
+    const candidateRevision = await loaded.notebook.prepareAsync({
+      baseRevision,
+      changes: diff.effectiveChanges,
+      metadata: {
+        summary,
+        producer,
+        authority: { kind: 'proposal', proposalId },
+        changeRequest: {
+          requestId,
+          inputDigest: contentDigest,
+        },
+        sourceReferences,
+        externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
+          loaded.notebook,
+          baseRevision,
+          producer
+        ),
+      },
+    });
+    await loaded.notebook.verifyCandidateForPublishAsync({ baseRevision, candidateRevision });
+    await loaded.notebook.retainCandidateAsync({ proposalId, candidateRevision });
+    await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), signal);
+
+    const proposalFilePath = join(loaded.memoryRoot, 'proposals', `${proposalId}.md`);
+    await fileWorkerWriteAtomic(proposalFilePath, proposalDoc, { signal });
+
+    const changedPageIds = diff.changedPaths.map((path) => path.slice(0, -3));
+    const targetAbsentAtDecision =
+      diff.changeEntries.length === 1
+        ? baseRev.files[diff.changeEntries[0]!.path] === undefined
+        : null;
+    const controlProposal: ControlUserMemoryProposal = {
+      userId,
+      proposalId,
+      draftRequestId: requestId,
+      proposalDigest,
+      baseRevision,
+      candidateRevision,
+      contentDigest,
+      changedPageIds,
+      targetAbsentAtDecision,
+      producer,
+      sourceReferences,
+      rationale: summary,
+      createdAt,
+    };
+    const semanticInput = {
+      userId,
+      proposalId,
+      proposalDigest,
+      baseRevision,
+      candidateRevision,
+      contentDigest,
+      producer,
+      sourceReferences,
+      rationale: summary,
+    };
+    const committed = await getCoreStorageClient(dataRoot).write(
+      target,
+      userMemoryStorageOperations.ops.proposalDraftCommit,
+      {
+        userId,
+        caller,
+        requestId,
+        actor,
+        proposalId,
+        proposal: controlProposal,
+        semanticInput,
+      },
+      { signal }
+    );
+    return {
+      proposalId,
+      proposalDigest,
+      baseRevision,
+      candidateRevision,
+      contentDigest,
+      proposalState: committed.value.proposalState,
+    };
+  });
 }
 
 /**
@@ -1735,134 +1732,97 @@ export async function listUserMemoryProposalsAsync(input: {
   }
 }
 
-/** Creates the 15 deterministic User Memory operations on the shared off-Main storage path. */
-export function createUserMemoryOperationImplementations(dependencies: {
-  readonly dataRoot: string;
-  readonly runtimeConfig: RuntimeConfigManager;
-}): CoreMemoryHandlers {
-  const { dataRoot, runtimeConfig } = dependencies;
-  const checkForgetIntent = checkMemoryForgetCommandIntent(dependencies);
+/** One edit of the Memory of a person. */
+interface UserMemoryEdit {
+  readonly userId: string;
+  readonly requestId: string;
+  readonly baseRevision: string;
+  readonly summary: string;
+  readonly operation:
+    | 'knowledge.notebook.create'
+    | 'knowledge.notebook.update'
+    | 'knowledge.notebook.delete'
+    | 'knowledge.notebook.restore'
+    | 'knowledge.notebook.maintain';
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+  readonly context: AdmittedOperationContext;
+  /** Without it, the person edits directly. */
+  readonly delegation?: NotebookDelegation | undefined;
+  readonly allowSuppressedTarget?: boolean | undefined;
+  readonly beforeCommit?: (() => Promise<void>) | undefined;
+  readonly computeChanges: (loaded: {
+    readonly memoryRoot: string;
+    readonly notebook: KnowledgeNotebook;
+    readonly knowledgeBaseId: string;
+    readonly scopeSchemaText: string;
+    readonly baseFiles: Readonly<Record<string, string>>;
+    readonly pointers: ReadonlyMap<string, SourcePointer>;
+  }) => Promise<Readonly<Record<string, string | null>>>;
+}
 
-  async function publishUserMemoryEdit(input: {
-    readonly userId: string;
-    readonly requestId: string;
-    readonly baseRevision: string;
-    readonly summary: string;
-    readonly operation:
-      | 'knowledge.notebook.create'
-      | 'knowledge.notebook.update'
-      | 'knowledge.notebook.delete'
-      | 'knowledge.notebook.restore';
-    readonly semanticInput: Readonly<Record<string, unknown>>;
-    readonly context: AdmittedOperationContext;
-    readonly allowSuppressedTarget?: boolean | undefined;
-    readonly beforeCommit?: (() => Promise<void>) | undefined;
-    readonly computeChanges: (loaded: {
-      readonly memoryRoot: string;
-      readonly notebook: KnowledgeNotebook;
-      readonly knowledgeBaseId: string;
-      readonly scopeSchemaText: string;
-      readonly baseFiles: Readonly<Record<string, string>>;
-      readonly pointers: ReadonlyMap<string, SourcePointer>;
-    }) => Promise<Readonly<Record<string, string | null>>>;
-  }) {
-    const { userId, requestId, baseRevision, summary, operation, semanticInput, context } = input;
-    const ownerScope = { kind: 'user' as const, userId };
-    const commitOp =
-      operation === 'knowledge.notebook.create'
-        ? userMemoryStorageOperations.ops.createCommit
-        : operation === 'knowledge.notebook.update'
-          ? userMemoryStorageOperations.ops.updateCommit
-          : operation === 'knowledge.notebook.restore'
-            ? userMemoryStorageOperations.ops.restoreCommit
-            : userMemoryStorageOperations.ops.deleteCommit;
+/** Publishes one edit of the Memory of a person: their own, or one that they allowed in advance. */
+async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
+  const { userId, requestId, baseRevision, summary, operation, semanticInput, context } = input;
+  const ownerScope = { kind: 'user' as const, userId };
+  const { ops } = userMemoryStorageOperations;
+  const commitOp = {
+    'knowledge.notebook.create': ops.createCommit,
+    'knowledge.notebook.update': ops.updateCommit,
+    'knowledge.notebook.delete': ops.deleteCommit,
+    'knowledge.notebook.restore': ops.restoreCommit,
+    'knowledge.notebook.maintain': ops.maintainCommit,
+  }[operation];
+  const { delegation } = input;
+  const producer: ActorRef = delegation ? context.actorRef : { kind: 'user', id: userId };
+  const authority: NotebookCommitMetadata['authority'] = delegation?.authority ?? {
+    kind: 'direct',
+    instructionReference: `${operation}:${requestId}`,
+  };
 
-    return withUserMemoryGate(dataRoot, userId, async () => {
-      const target = userTarget(dataRoot, userId);
-      const replay = await getCoreStorageClient(dataRoot).findReplay(
-        target,
-        commitOp,
-        {
-          userId,
-          caller: context.caller,
-          requestId,
-          actor: { kind: 'user', id: userId },
-          semanticInput,
-        },
-        { signal: context.signal }
-      );
-      const loaded = await loadExistingUserMemoryAsync(
-        dataRoot,
+  return withUserMemoryGate(dataRoot, userId, async () => {
+    const target = userTarget(dataRoot, userId);
+    const replay = await getCoreStorageClient(dataRoot).findReplay(
+      target,
+      commitOp,
+      {
         userId,
-        context.caller,
-        context.signal
+        caller: context.caller,
+        requestId,
+        actor: producer,
+        semanticInput,
+      },
+      { signal: context.signal }
+    );
+    const loaded = await loadExistingUserMemoryAsync(
+      dataRoot,
+      userId,
+      context.caller,
+      context.signal
+    );
+    if (!loaded) {
+      throw new NotebookError(replay ? 'recovery_required' : 'conflict');
+    }
+    if (replay) {
+      const revision = replay.value.responseId;
+      const pinnedNotebook = new KnowledgeNotebook({
+        repositoryPath: userNotebookRepoPath(dataRoot, userId),
+        selectedRevision: replay.value.headRevision,
+      });
+      await assertRevisionInHeadAncestryAsync(pinnedNotebook, revision);
+      await pinnedNotebook.syncPublishedRefAsync(replay.value.headRevision).catch(() => undefined);
+      await verifyPublishedGitRevisionAsync(pinnedNotebook, revision, {
+        requestId,
+        inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+        producer,
+        authority,
+        baseRevision: replay.value.baseRevision,
+        sourceReferences: replay.value.sourceReferences,
+      });
+      const before = await pinnedNotebook.readContentAsync(
+        replay.value.baseRevision ?? baseRevision
       );
-      if (!loaded) {
-        throw new NotebookError(replay ? 'recovery_required' : 'conflict');
-      }
-      if (replay) {
-        const revision = replay.value.responseId;
-        const pinnedNotebook = new KnowledgeNotebook({
-          repositoryPath: userNotebookRepoPath(dataRoot, userId),
-          selectedRevision: replay.value.headRevision,
-        });
-        await assertRevisionInHeadAncestryAsync(pinnedNotebook, revision);
-        await pinnedNotebook
-          .syncPublishedRefAsync(replay.value.headRevision)
-          .catch(() => undefined);
-        await verifyPublishedGitRevisionAsync(pinnedNotebook, revision, {
-          requestId,
-          inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
-          producer: { kind: 'user', id: userId },
-          authority: { kind: 'direct', instructionReference: `${operation}:${requestId}` },
-          baseRevision: replay.value.baseRevision,
-          sourceReferences: replay.value.sourceReferences,
-        });
-        const before = await pinnedNotebook.readContentAsync(
-          replay.value.baseRevision ?? baseRevision
-        );
-        const after = await pinnedNotebook.readContentAsync(revision);
-        const changedPaths = diffNotebookContentPaths(before, after);
-        if (!input.allowSuppressedTarget) {
-          await assertPagesNotSuppressedAsync(
-            loaded.memoryRoot,
-            userId,
-            changedPaths,
-            context.signal
-          );
-        }
-        return MemoryPublicationSchema.parse({
-          outcome: 'published',
-          ownerScope,
-          baseRevision: replay.value.baseRevision ?? baseRevision,
-          notebookRevision: revision,
-          changedPageIds: changedPaths.map((path) => path.slice(0, -3)),
-          receiptRef: { operation, requestId, ownerScope },
-        });
-      }
-      if (loaded.notebookRevision !== baseRevision) {
-        throw new NotebookError('conflict', loaded.notebookRevision);
-      }
-
-      const baseFiles = (await loaded.notebook.readRevisionAsync(baseRevision)).files;
-      const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
-      const pointers = decodeUserSourcePointers({
-        userId,
-        knowledgeBaseId: loaded.knowledgeBaseId,
-        scopeSchemaText: loaded.scopeSchemaText,
-        rawSources,
-      });
-
-      const rawChanges = await input.computeChanges({
-        memoryRoot: loaded.memoryRoot,
-        notebook: loaded.notebook,
-        knowledgeBaseId: loaded.knowledgeBaseId,
-        scopeSchemaText: loaded.scopeSchemaText,
-        baseFiles,
-        pointers,
-      });
-
-      const changedPaths = Object.keys(rawChanges).sort();
+      const after = await pinnedNotebook.readContentAsync(revision);
+      const changedPaths = diffNotebookContentPaths(before, after);
       if (!input.allowSuppressedTarget) {
         await assertPagesNotSuppressedAsync(
           loaded.memoryRoot,
@@ -1871,103 +1831,219 @@ export function createUserMemoryOperationImplementations(dependencies: {
           context.signal
         );
       }
-
-      const normalizedChanges: Record<string, string | null> = Object.create(null);
-      const candidateFiles: Record<string, string> = { ...baseFiles };
-      for (const [path, content] of Object.entries(rawChanges)) {
-        if (content === null) {
-          normalizedChanges[path] = null;
-          delete candidateFiles[path];
-          continue;
-        }
-        const normalized = attributedNotebookPageBytes(path, content, ownerScope, 'user-authored');
-        if (!memoryPageFacts(path, normalized)) {
-          throw new NotebookError('invalid_request');
-        }
-        if (pageBytesContainCredentialPattern(normalized)) {
-          throw new NotebookError('review_required');
-        }
-        normalizedChanges[path] = normalized;
-        candidateFiles[path] = normalized;
-      }
-
-      const { registeredSources } = admitUserPageSources(candidateFiles, pointers);
-      const pageScopeId = `page/user/${userId}/${loaded.knowledgeBaseId}`;
-      const validation = validateNotebookCandidate({
-        ownerScope,
-        pageScopeId,
-        base: { files: baseFiles },
-        candidate: { files: candidateFiles },
-        scopeSchemaText: loaded.scopeSchemaText,
-        registeredSources,
-        resolvedReferences: new Map(),
-      });
-      if (validation.errors.length > 0) {
-        throw new NotebookError(
-          validation.errors.some((entry) => entry.code === 'review_required')
-            ? 'review_required'
-            : 'invalid_request'
-        );
-      }
-
-      const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-      const authority: NotebookCommitMetadata['authority'] = {
-        kind: 'direct',
-        instructionReference: `${operation}:${requestId}`,
+      return {
+        baseRevision: replay.value.baseRevision ?? baseRevision,
+        notebookRevision: revision,
+        changedPageIds: changedPaths.map((path) => path.slice(0, -3)),
       };
-      const producer = { kind: 'user' as const, id: userId };
-      const metadata: NotebookCommitMetadata = {
-        summary,
-        producer,
-        authority,
-        changeRequest: { requestId, inputDigest },
-        sourceReferences: [],
-        externallyInfluenced: false,
-      };
-      const candidateRevision = await loaded.notebook.prepareAsync({
-        baseRevision,
-        changes: normalizedChanges,
-        metadata,
-      });
-      await loaded.notebook.verifyCandidateForPublishAsync({
-        baseRevision,
-        candidateRevision,
-      });
-      await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
-      await input.beforeCommit?.();
+    }
+    if (loaded.notebookRevision !== baseRevision) {
+      throw new NotebookError('conflict', loaded.notebookRevision);
+    }
 
-      const committed = await getCoreStorageClient(dataRoot).write(
-        target,
-        commitOp,
-        {
-          userId,
-          caller: context.caller,
-          requestId,
-          actor: producer,
-          responseId: candidateRevision,
-          committedRevision: candidateRevision,
-          expectedBaseRevision: baseRevision,
-          sourceReferences: [],
-          summary: `${operation} committed.`,
-          semanticInput,
-        },
-        { signal: context.signal }
-      );
-      await loaded.notebook
-        .syncPublishedRefAsync(committed.value.headRevision)
-        .catch(() => undefined);
-
-      const committedChangedPaths = diffNotebookContentPaths(baseFiles, candidateFiles);
-      return MemoryPublicationSchema.parse({
-        outcome: 'published',
-        ownerScope,
-        baseRevision: committed.value.baseRevision ?? baseRevision,
-        notebookRevision: committed.value.responseId,
-        changedPageIds: committedChangedPaths.map((path) => path.slice(0, -3)),
-        receiptRef: { operation, requestId, ownerScope },
-      });
+    const baseFiles = (await loaded.notebook.readRevisionAsync(baseRevision)).files;
+    const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
+    const pointers = decodeUserSourcePointers({
+      userId,
+      knowledgeBaseId: loaded.knowledgeBaseId,
+      scopeSchemaText: loaded.scopeSchemaText,
+      rawSources,
     });
-  }
+
+    const rawChanges = await input.computeChanges({
+      memoryRoot: loaded.memoryRoot,
+      notebook: loaded.notebook,
+      knowledgeBaseId: loaded.knowledgeBaseId,
+      scopeSchemaText: loaded.scopeSchemaText,
+      baseFiles,
+      pointers,
+    });
+
+    const changedPaths = Object.keys(rawChanges).sort();
+    if (!input.allowSuppressedTarget) {
+      await assertPagesNotSuppressedAsync(loaded.memoryRoot, userId, changedPaths, context.signal);
+    }
+
+    const normalizedChanges: Record<string, string | null> = Object.create(null);
+    const candidateFiles: Record<string, string> = { ...baseFiles };
+    for (const [path, content] of Object.entries(rawChanges)) {
+      if (content === null) {
+        normalizedChanges[path] = null;
+        delete candidateFiles[path];
+        continue;
+      }
+      const normalized = attributedNotebookPageBytes(
+        path,
+        content,
+        ownerScope,
+        delegation ? 'delegated' : 'user-authored'
+      );
+      if (!memoryPageFacts(path, normalized)) {
+        throw new NotebookError('invalid_request');
+      }
+      if (pageBytesContainCredentialPattern(normalized)) {
+        throw new NotebookError('review_required');
+      }
+      normalizedChanges[path] = normalized;
+      candidateFiles[path] = normalized;
+    }
+
+    const { registeredSources } = admitUserPageSources(candidateFiles, pointers);
+    const pageScopeId = `page/user/${userId}/${loaded.knowledgeBaseId}`;
+    const validation = validateNotebookCandidate({
+      ownerScope,
+      pageScopeId,
+      base: { files: baseFiles },
+      candidate: { files: candidateFiles },
+      scopeSchemaText: loaded.scopeSchemaText,
+      registeredSources,
+      resolvedReferences: new Map(),
+    });
+    if (validation.errors.length > 0) {
+      throw new NotebookError(
+        validation.errors.some((entry) => entry.code === 'review_required')
+          ? 'review_required'
+          : 'invalid_request',
+        undefined,
+        validation.errors.map(({ code }) => code)
+      );
+    }
+
+    const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
+    // Who decides the exact pages knows their Sources. For an edit made in advance, the record says them.
+    const sourceReferences = delegation ? [...validation.sourceReferences] : [];
+    const metadata: NotebookCommitMetadata = {
+      summary,
+      producer,
+      authority,
+      changeRequest: { requestId, inputDigest },
+      sourceReferences,
+      externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
+        loaded.notebook,
+        baseRevision,
+        producer
+      ),
+    };
+    const candidateRevision = await loaded.notebook.prepareAsync({
+      baseRevision,
+      changes: normalizedChanges,
+      metadata,
+    });
+    await loaded.notebook.verifyCandidateForPublishAsync({
+      baseRevision,
+      candidateRevision,
+    });
+    await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
+    await input.beforeCommit?.();
+    delegation?.assertCurrent();
+
+    const committed = await getCoreStorageClient(dataRoot).write(
+      target,
+      commitOp,
+      {
+        userId,
+        caller: context.caller,
+        requestId,
+        actor: producer,
+        responseId: candidateRevision,
+        committedRevision: candidateRevision,
+        expectedBaseRevision: baseRevision,
+        sourceReferences,
+        summary: `${operation} committed.`,
+        semanticInput,
+      },
+      { signal: context.signal }
+    );
+    await loaded.notebook
+      .syncPublishedRefAsync(committed.value.headRevision)
+      .catch(() => undefined);
+
+    const committedChangedPaths = diffNotebookContentPaths(baseFiles, candidateFiles);
+    return {
+      baseRevision: committed.value.baseRevision ?? baseRevision,
+      notebookRevision: committed.value.responseId,
+      changedPageIds: committedChangedPaths.map((path) => path.slice(0, -3)),
+    };
+  });
+}
+
+/** Publishes an edit that the person makes, and answers with its record. */
+async function publishUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
+  const { operation, requestId, userId } = input;
+  const ownerScope = { kind: 'user' as const, userId };
+  return MemoryPublicationSchema.parse({
+    outcome: 'published',
+    ownerScope,
+    ...(await commitUserMemoryEdit(dataRoot, input)),
+    receiptRef: { operation, requestId, ownerScope },
+  });
+}
+
+/** An edit that one run of the Knowledge Manager made of the Memory that it started from. */
+export interface MaintainedMemoryEdit {
+  readonly userId: string;
+  /** The same for each attempt of one run, so that the run changes the Memory at most once. */
+  readonly requestId: string;
+  readonly baseRevision: string;
+  readonly summary: string;
+  readonly changes: Readonly<Record<string, string | null>>;
+  /** The Knowledge Manager as the actor, on the authority of the person who is responsible. */
+  readonly context: AdmittedOperationContext;
+}
+
+/** Publishes an edit of the Knowledge Manager on the authority that the person gave in advance. */
+export async function publishMaintainedMemory(
+  dataRoot: string,
+  { changes, ...edit }: MaintainedMemoryEdit,
+  delegation: NotebookDelegation
+): Promise<{ readonly notebookRevision: string }> {
+  const { settingReference, settingDigest } = delegation.authority;
+  const { baseRevision, summary } = edit;
+  return commitUserMemoryEdit(dataRoot, {
+    ...edit,
+    operation: 'knowledge.notebook.maintain',
+    semanticInput: { baseRevision, summary, changes, setting: { settingReference, settingDigest } },
+    delegation,
+    computeChanges: async () => changes,
+  });
+}
+
+/** Keeps an edit of the Knowledge Manager as a Proposal, which the person decides exactly as it is. */
+export async function proposeMaintainedMemory(
+  dataRoot: string,
+  { changes, context, ...edit }: MaintainedMemoryEdit
+): Promise<{ readonly proposalId: string; readonly candidateRevision: string }> {
+  const { caller, actorRef: producer, signal } = context;
+  const ownerScope = { kind: 'user' as const, userId: edit.userId };
+  const attributed = Object.entries(changes).map(([path, content]) => [
+    path,
+    // These bytes become current only when the person accepts exactly them.
+    content === null ? null : attributedNotebookPageBytes(path, content, ownerScope, 'accepted'),
+  ]);
+  const sourceReferences = attributed.flatMap(([path, content]) => {
+    if (content === null) return [];
+    const parsed = parseOkfDocument({ path: path as string, content: content as string });
+    return parsed.ok ? (stringListFrontmatterField(parsed.document, 'source_refs') ?? []) : [];
+  });
+  const { proposalId, candidateRevision } = await draftUserMemoryProposalAsync({
+    ...edit,
+    dataRoot,
+    caller,
+    producer,
+    signal,
+    changes: Object.fromEntries(attributed),
+    sourceReferences: [...new Set(sourceReferences)].sort(compareCodeUnits),
+  });
+  return { proposalId, candidateRevision };
+}
+
+/** Creates the deterministic User Memory operations on the shared off-Main storage path. */
+export function createUserMemoryOperationImplementations(dependencies: {
+  readonly dataRoot: string;
+  readonly runtimeConfig: RuntimeConfigManager;
+}): CoreMemoryHandlers {
+  const { dataRoot, runtimeConfig } = dependencies;
+  const checkForgetIntent = checkMemoryForgetCommandIntent(dependencies);
 
   async function readHistoryFilesAsync(
     loaded: NonNullable<Awaited<ReturnType<typeof loadExistingUserMemoryAsync>>>,
@@ -2267,7 +2343,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
         };
 
         if (input.baseRevision !== null) {
-          return await publishUserMemoryEdit({
+          return await publishUserMemoryEdit(dataRoot, {
             userId,
             requestId: input.requestId,
             baseRevision: input.baseRevision,
@@ -2469,7 +2545,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
         if (isProtectedMemoryPage(runtimeConfig, userId, input.pageId)) {
           throw new NotebookError('review_required');
         }
-        return await publishUserMemoryEdit({
+        return await publishUserMemoryEdit(dataRoot, {
           userId,
           requestId: input.requestId,
           baseRevision: input.baseRevision,
@@ -2664,7 +2740,11 @@ export function createUserMemoryOperationImplementations(dependencies: {
               inputDigest,
             },
             sourceReferences: [],
-            externallyInfluenced: false,
+            externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
+              loaded.notebook,
+              loaded.notebookRevision,
+              producer
+            ),
           };
           const candidateRevision = await loaded.notebook.prepareSourcePointersAsync({
             baseRevision: loaded.notebookRevision,
@@ -2903,7 +2983,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
     'memory.notebook.restore': async (input, context) => {
       try {
         const userId = requireSelfUserId(context);
-        return await publishUserMemoryEdit({
+        return await publishUserMemoryEdit(dataRoot, {
           userId,
           requestId: input.requestId,
           baseRevision: input.baseRevision,
@@ -3596,7 +3676,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             await checkForgetIntent(claimedGate, actor);
             return effect(async () => {
               const path = `${intent.pageId}.md`;
-              return publishUserMemoryEdit({
+              return publishUserMemoryEdit(dataRoot, {
                 userId,
                 requestId: intent.requestId,
                 baseRevision: intent.notebookRevision,

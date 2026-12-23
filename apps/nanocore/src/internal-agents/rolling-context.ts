@@ -272,7 +272,9 @@ export async function prepareInternalAgentContext(
 
   const turns = await readConversationTurns(history, turn.threadId);
   const byId = new Map(turns.map((earlier) => [earlier.id, earlier]));
-  const items = internalContextItems(turns, turn.id);
+  // Work on a notebook starts fresh. What runs share is the notebook, so what was taken out of it, for
+  // example what a person forgot, does not come back through what an earlier run said.
+  const items = input.knowledge ? [] : internalContextItems(turns, turn.id);
   const evidenceOf = async (sources: readonly Item[]) =>
     (await input.readEvidence?.(sources, signal)) ?? NO_EVIDENCE;
   const evidence = await evidenceOf(items);

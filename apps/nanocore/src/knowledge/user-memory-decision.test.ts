@@ -1473,7 +1473,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         summary: 'No-op draft',
         producer,
       })
-    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    ).rejects.toMatchObject({ code: 'invalid_request' });
 
     const newPageBytes = makeUserMemoryPage(userId, 'Added', 'Added content.');
     const draftReqId = randomUUID();
@@ -1531,7 +1531,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         summary: 'Draft invalid type',
         producer,
       })
-    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    ).rejects.toMatchObject({ code: 'invalid_request' });
 
     // B1b (accept-time schema check): even if a persisted Proposal holds type UndefinedType, memory.proposal.decide (accepted) refuses without advancing head or serving it.
     const badDraftReqId = randomUUID();

@@ -1174,6 +1174,14 @@ type MaintenanceEffectInput = z.output<typeof maintenanceEffectPayload> & {
   readonly caller: StorageCaller;
 };
 
+const memoryMaintenanceEffectPayload = z.strictObject({
+  userId: z.string().min(1),
+  requestId: z.string().min(1),
+});
+type MemoryMaintenanceEffectInput = z.output<typeof memoryMaintenanceEffectPayload> & {
+  readonly caller: StorageCaller;
+};
+
 /** What one maintenance request has left. Each member is null when there is no such thing. */
 export interface MaintenanceEffect {
   /** The revision that the kept Proposal changes, or else the one that the request met. */
@@ -3288,6 +3296,18 @@ function collectScopedUserDirectAuditRows(
   return { completionRows, admitRows };
 }
 
+const MEMORY_MAINTAIN = 'knowledge.notebook.maintain';
+
+/** On what authority a request changes the Memory of a person: their own, or what they gave in advance. */
+function memoryEditAuthority(
+  commandName: string,
+  { requestId, semanticInput }: Pick<UserMemoryDirectCommitInput, 'requestId' | 'semanticInput'>
+): ExpectedAdmissionAuthority {
+  return commandName === MEMORY_MAINTAIN
+    ? { kind: 'delegated', ...delegatedSetting.parse(semanticInput.setting) }
+    : { kind: 'direct', instructionReference: `${commandName}:${requestId}` };
+}
+
 function verifyUserDirectAuditPairInTx(
   tx: StorageReadTx,
   input: {
@@ -3296,6 +3316,7 @@ function verifyUserDirectAuditPairInTx(
     readonly commandName: string;
     readonly responseKind: 'knowledge_notebook_revision' | 'knowledge_source';
     readonly actor: ActorRef;
+    readonly authority: ExpectedAdmissionAuthority;
     readonly expectedResponseId?: string | undefined;
     readonly expectedInputDigest?: string | undefined;
     readonly expectedTimestamp?: string | undefined;
@@ -3306,10 +3327,7 @@ function verifyUserDirectAuditPairInTx(
   readonly admission: KnowledgeNotebookAdmission;
   readonly commitTimestamp: string;
 } {
-  const authority: ExpectedAdmissionAuthority = {
-    kind: 'direct',
-    instructionReference: `${input.commandName}:${input.requestId}`,
-  };
+  const { authority } = input;
   const admitPrefix =
     input.responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
   const { completionRows, admitRows } = collectScopedUserDirectAuditRows(tx, {
@@ -3409,10 +3427,7 @@ function checkPriorUserDirectAuditOnReceiptMiss(
   responseKind: 'knowledge_notebook_revision' | 'knowledge_source',
   expiredReceipt: StoredIdempotencyReceipt | null
 ): EarlierRequest {
-  const authority: ExpectedAdmissionAuthority = {
-    kind: 'direct',
-    instructionReference: `${commandName}:${input.requestId}`,
-  };
+  const authority = memoryEditAuthority(commandName, input);
   const admitPrefix =
     responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
   const { completionRows, admitRows } = collectScopedUserDirectAuditRows(tx, {
@@ -3439,6 +3454,7 @@ function checkPriorUserDirectAuditOnReceiptMiss(
     commandName,
     responseKind,
     actor: input.actor,
+    authority,
     stage: 'replay',
   });
   requireUserMemoryHeadInTx(tx, input.userId, 'replay');
@@ -3480,9 +3496,15 @@ function defineUserMemoryDirectCommitOp(
         semanticInput: record?.semanticInput,
       });
       if (!parsed.success) invalidRequest(`${commandName}-user-payload`);
-      if (parsed.data.actor.kind !== 'user' || parsed.data.actor.id !== parsed.data.userId) {
-        invalidRequest(`${commandName}-user-actor-self`);
-      }
+      const { actor, semanticInput, userId } = parsed.data;
+      // A person edits their own Memory. Only the Knowledge Manager edits it for them, as they allowed.
+      const isAllowed =
+        commandName === MEMORY_MAINTAIN
+          ? actor.kind === 'agent' &&
+            actor.responsibleUserId === userId &&
+            delegatedSetting.safeParse(semanticInput.setting).success
+          : actor.kind === 'user' && actor.id === userId;
+      if (!isAllowed) invalidRequest(`${commandName}-user-actor-self`);
       assertActorIsCaller(parsed.data.actor, caller);
       const committedRevision =
         parsed.data.committedRevision ??
@@ -3519,6 +3541,7 @@ function defineUserMemoryDirectCommitOp(
           commandName,
           responseKind,
           actor: input.actor,
+          authority: memoryEditAuthority(commandName, input),
           expectedResponseId: responseId,
           expectedInputDigest: semanticInputDigest(input.semanticInput),
           stage: 'project',
@@ -3558,6 +3581,7 @@ function defineUserMemoryDirectCommitOp(
           commandName,
           responseKind,
           actor: input.actor,
+          authority: memoryEditAuthority(commandName, input),
           expectedResponseId: existing.responseId,
           expectedInputDigest: `sha256:${existing.inputHash}`,
           expectedTimestamp: existing.createdAt,
@@ -3593,10 +3617,7 @@ function defineUserMemoryDirectCommitOp(
       const nowDate = new Date(ctx.now);
       const ownerScope = { kind: 'user' as const, userId: input.userId };
       const inputDigest = semanticInputDigest(input.semanticInput);
-      const authority: ExpectedAdmissionAuthority = {
-        kind: 'direct',
-        instructionReference: `${commandName}:${input.requestId}`,
-      };
+      const authority = memoryEditAuthority(commandName, input);
       const admission: KnowledgeNotebookAdmission = {
         ownerScope,
         requestId: input.requestId,
@@ -4645,6 +4666,50 @@ export const userMemoryStorageOperations = defineOwnerStorageOperations('Knowled
     'knowledge.notebook.delete',
     'knowledge_notebook_revision'
   ),
+
+  /** Publishes an edit of the Knowledge Manager on the authority that the person gave in advance. */
+  maintainCommit: defineUserMemoryDirectCommitOp(
+    'knowledge.memory.maintain-commit',
+    MEMORY_MAINTAIN,
+    'knowledge_notebook_revision'
+  ),
+
+  /** What one maintenance request has left in the Memory of a person, whatever became of its Turn. */
+  maintenanceEffect: {
+    kind: 'read',
+    op: 'knowledge.memory.maintenance-effect',
+    families: ['user'],
+    validateInput: (payload: unknown): MemoryMaintenanceEffectInput => {
+      const { caller, ...rest } = payload as Record<string, unknown>;
+      return { ...memoryMaintenanceEffectPayload.parse(rest), caller: parseStorageCaller(caller) };
+    },
+    bindSubject: (input: MemoryMaintenanceEffectInput) => `user:${input.userId}`,
+    authorize: (ctx: StorageReadContext, input: MemoryMaintenanceEffectInput) =>
+      authorizeUserMemoryCaller(ctx, input),
+    validateOutput: (value: unknown) => value as MaintenanceEffect,
+    handler: ({ tx }: StorageReadContext, input: MemoryMaintenanceEffectInput) => {
+      const left = (action: string) =>
+        tx.get<{ readonly resource: string; readonly revision: string | null }>(
+          `SELECT resource, json_extract(notebook_admission_json, '$.candidateRevision') AS revision
+           FROM audit_events
+           WHERE workspace_id IS NULL AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
+          input.requestId,
+          action
+        );
+      const after = (prefix: string, row: { readonly resource: string } | undefined) =>
+        row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
+      const proposalId = after('knowledge-proposal:', left('knowledge.proposal.draft'));
+      return {
+        baseRevision: proposalId
+          ? (verifyUserProposalEvidenceInTx(tx, input.userId, proposalId, 'read')?.proposal
+              .baseRevision ?? null)
+          : null,
+        notebookRevision: left(MEMORY_MAINTAIN)?.revision ?? null,
+        proposalId,
+        sourceId: after('knowledge-source:', left('knowledge.source.register')),
+      };
+    },
+  },
 
   sourceRegisterCommit: defineUserMemoryDirectCommitOp(
     'knowledge.memory.source-register-commit',

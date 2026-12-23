@@ -1,10 +1,14 @@
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
-import { createKnowledgeMaintenanceOperations } from '../knowledge/knowledge-maintenance.js';
+import {
+  createKnowledgeMaintenanceOperations,
+  createNotebookMaintenance,
+} from '../knowledge/knowledge-maintenance.js';
 import { registerKnowledgePackageRoutesOffMain } from '../knowledge/knowledge-package-service.js';
 import { createKnowledgeQuestionOperations } from '../knowledge/knowledge-questions.js';
 import { createKnowledgeRetrievalOperations } from '../knowledge/knowledge-retrieval.js';
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
+import { createMemoryMaintenanceOperations } from '../knowledge/memory-maintenance.js';
 import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
@@ -25,21 +29,23 @@ export function createKnowledgeModule(
   turns: AssistantTurns
 ): CoreModule {
   const notebook = createKnowledgeOperationImplementations({ dataRoot: services.dataRoot });
+  const memory = createUserMemoryOperationImplementations({
+    dataRoot: services.dataRoot,
+    runtimeConfig: services.runtimeConfig,
+  });
+  const maintain = createNotebookMaintenance(services, gateway, turns);
   return {
     owner: 'Knowledge',
     operations: {
       ...notebook,
-      ...createUserMemoryOperationImplementations({
-        dataRoot: services.dataRoot,
-        runtimeConfig: services.runtimeConfig,
-      }),
+      ...memory,
       ...createKnowledgeQuestionOperations(services, gateway, turns),
       ...createKnowledgeMaintenanceOperations(
         services,
-        gateway,
-        turns,
+        maintain,
         notebook['knowledge.source.register']
       ),
+      ...createMemoryMaintenanceOperations(services, maintain, memory['memory.source.register']),
       ...createKnowledgeRetrievalOperations({
         dataRoot: services.dataRoot,
         serverId: services.deploymentId,
