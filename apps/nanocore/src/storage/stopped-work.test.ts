@@ -2,12 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
-import { coreDbPath } from '../storage/fs-layout.js';
-import { nanohostTarget } from '../storage/workspace-target.js';
+import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -18,7 +13,9 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { createStoppedWorkOperations } from './stopped-work.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath } from './fs-layout.js';
+import { nanohostTarget } from './workspace-target.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

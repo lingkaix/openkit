@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 /*
  * What the files of a Worker leave behind when Core takes them, through the operations of Files. The

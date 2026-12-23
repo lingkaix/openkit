@@ -3,11 +3,11 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
-import type { StorageReadTx } from './storage/control-store.js';
-import { ensureWorkspaceLayoutRoot } from './storage/fs-layout.js';
-import { applyNativeScopeMigrations } from './storage/migrate.js';
-import { ownersOf, WorkspaceCopy, withoutOwner } from './storage/workspace-copy.js';
-import { WORKSPACE_RECORDS } from './workspace-record-families.js';
+import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
+import type { StorageReadTx } from './control-store.js';
+import { ensureWorkspaceLayoutRoot } from './fs-layout.js';
+import { applyNativeScopeMigrations } from './migrate.js';
+import { ownersOf, WorkspaceCopy, withoutOwner } from './workspace-copy.js';
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {

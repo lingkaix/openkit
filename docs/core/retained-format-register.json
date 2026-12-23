@@ -560,7 +560,7 @@
       "class": "canonical operational/evidence graph",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); revision/tree/manifest digests",
       "readerBoundary": "Shared marker check before JSON decode; C/runtime/workspace-sync-records.ts and C/storage/workspace-apply-result-records.ts have descriptive retained readers and closed lineage/effect semantics. C/runtime/workspace-snapshot-chain.ts reads each row of `workspace_snapshot_collections` together with the Audit event that committed with it; without that event the row proves nothing. The outcome is candidate, empty or no_new_head for collected files, or unavailable with recordedAt and one cause: sandbox_ended_before_collection, credential_in_files, check_values_unavailable, host_could_not_read or files_not_stored; the reader of collected files refuses an unavailable row",
-      "fixtureSources": "C/runtime/workspace-apply-results.test.ts; C/runtime/workspace-capture-receipt.test.ts; C/runtime/worker-files-release.contract.test.ts",
+      "fixtureSources": "C/runtime/workspace-apply-results.test.ts; C/storage/workspace-capture-receipt.test.ts; C/runtime/worker-files-release.contract.test.ts",
       "gapOrLimit": "Attachment/cursor evidence is not an imported live grant; no release pair is qualified."
     },
     {
