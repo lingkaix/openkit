@@ -22,6 +22,7 @@ import {
   knowledgePackageArchive,
   stageKnowledgePackage,
 } from '../storage/knowledge-package/archive.js';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   exportKnowledgePackageOffMain,
@@ -1176,48 +1177,40 @@ describe('knowledge package off-Main export and import', () => {
     const tarBytes = Buffer.concat(chunks);
     await exportStage.remove();
 
-    const fixtureB = createStorageFixture([ownerId]);
-    fixtures.push(fixtureB);
-    const fileAdmissionB = new FileStorageAdmission(fixtureB.dataRoot, () => 0n);
-    fixtureB.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
-      )
-      .run(ownerId);
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixtureB.dataRoot });
-    const app = new Hono<{ Variables: { actor: Actor } }>();
-    app.use('*', async (c, next) => {
-      c.set('actor', { kind: 'local', userId: ownerId });
-      await next();
-    });
-    registerKnowledgePackageRoutesOffMain(app as never, {
-      admission: { dataRoot: fixtureB.dataRoot, runtimeConfig, readers: {} },
-      dataRoot: fixtureB.dataRoot,
-      fileAdmission: fileAdmissionB,
-    });
-    const routeDef = getAppApiRouteDefinition('knowledge.package.import');
-    const url = `http://local${routeDef.path}?workspaceId=${encodeURIComponent(fixtureB.workspaceId)}`;
-    const refused = await app.request(
-      new Request(url, {
-        method: 'POST',
-        headers: {
-          'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
-          'x-openkit-request-id': randomUUID(),
+    const team = await seedTeam();
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const workspaceId = ok(
+        await core.call('workspace.create', { name: 'Import target' }, team.owner.session)
+      ).id as string;
+      const routeDef = getAppApiRouteDefinition('knowledge.package.import');
+      const refused = await core.send(
+        `${routeDef.path}?workspaceId=${encodeURIComponent(workspaceId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+            'x-openkit-request-id': randomUUID(),
+          },
+          body: tarBytes,
         },
-        body: tarBytes,
-      })
-    );
-    const body = (await refused.json()) as { code?: string; message?: string };
-    expect(refused.status).toBe(409);
-    expect(body.code).toBe('review_required');
-    expect(body.message).toContain('launch.md');
-    expect(JSON.stringify(body)).not.toContain(held);
+        team.owner.session
+      );
+      const body = (await refused.json()) as { code?: string; message?: string };
+      expect(refused.status).toBe(409);
+      expect(body.code).toBe('review_required');
+      expect(body.message).toContain('launch.md');
+      expect(JSON.stringify(body)).not.toContain(held);
 
-    const opsB = createKnowledgeOperationImplementations({ dataRoot: fixtureB.dataRoot });
-    const listedB = await opsB['knowledge.notebook.list'](
-      { workspaceId: fixtureB.workspaceId },
-      ownerCtx as never
-    );
-    expect(listedB.pages.find((page) => page.path === 'launch.md')).toBeUndefined();
+      const listedB = ok(
+        await core.call('knowledge.notebook.list', { workspaceId }, team.owner.session)
+      );
+      expect(
+        listedB.pages.find((page: { path: string }) => page.path === 'launch.md')
+      ).toBeUndefined();
+    } finally {
+      await core.stop();
+      await disposeCores();
+    }
   });
 });
