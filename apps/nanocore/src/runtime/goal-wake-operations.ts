@@ -1,4 +1,10 @@
-import { deriveEntityId, type Item, ThreadIdSchema, TurnIdSchema } from '@openkit/protocol';
+import {
+  compareCodeUnits,
+  deriveEntityId,
+  type Item,
+  ThreadIdSchema,
+  TurnIdSchema,
+} from '@openkit/protocol';
 import { GoalActorContextSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
@@ -101,7 +107,7 @@ function endedWorkerTurn(tx: StorageReadTx, { goal }: GoalRow, since: string | n
         (row.turn.completedAt ?? '') >= (since ?? '')
     )
     .sort((left, right) => {
-      const completed = (right.turn.completedAt ?? '').localeCompare(left.turn.completedAt ?? '');
+      const completed = compareCodeUnits(right.turn.completedAt ?? '', left.turn.completedAt ?? '');
       return completed !== 0 ? completed : right.admissionOrder - left.admissionOrder;
     })[0]?.turn.id;
 }

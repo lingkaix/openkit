@@ -1,4 +1,9 @@
-import { LaunchIdSchema, type StopReason, WorkerStorageTargetIdSchema } from '@openkit/protocol';
+import {
+  compareCodeUnits,
+  LaunchIdSchema,
+  type StopReason,
+  WorkerStorageTargetIdSchema,
+} from '@openkit/protocol';
 import type { RetryInterruptedWorkerCheckpointResponse } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
@@ -1043,8 +1048,8 @@ export function listTakenContextsInTx(
       };
     })
     .sort((left, right) => {
-      const started = right.startedAt.localeCompare(left.startedAt);
-      return started !== 0 ? started : right.turnId.localeCompare(left.turnId);
+      const started = compareCodeUnits(right.startedAt, left.startedAt);
+      return started !== 0 ? started : compareCodeUnits(right.turnId, left.turnId);
     })
     .map(({ startedAt: _startedAt, ...row }) => row);
 }

@@ -1,4 +1,4 @@
-import type { Thread } from '@openkit/protocol';
+import { compareCodeUnits, type Thread } from '@openkit/protocol';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -104,7 +104,7 @@ function readActivity(
   const selected = [...turns].sort((left, right) => {
     const unfinished = Number(UNFINISHED.has(right.state)) - Number(UNFINISHED.has(left.state));
     if (unfinished !== 0) return unfinished;
-    const started = (right.turn.startedAt ?? '').localeCompare(left.turn.startedAt ?? '');
+    const started = compareCodeUnits(right.turn.startedAt ?? '', left.turn.startedAt ?? '');
     if (started !== 0) return started;
     return right.threadReadOrder - left.threadReadOrder;
   })[0];
