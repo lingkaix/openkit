@@ -171,7 +171,7 @@ llm/provider-subscription-accounts.ts a86b354c72c3507c a86b354c72c3507c | The su
 llm/provider-subscription-accounts.ts 4383d301b6ab4198 4ed319f41d4bda7a 53f56af58c0ada8d | The account owner normalizes subscription errors before propagation.
 llm/provider-subscription-accounts.ts 062d6f9caef07780 | The account owner normalizes credential failures before disclosure.
 llm/provider-subscription-accounts.ts 2e48521119223ba5 | The account owner unwraps this wrapper to the exact updater rejection in provider-subscription-accounts.ts at line 3341.
-llm/provider-subscription-accounts.ts cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 | Account persistence hides private provider state behind a uniform error.
+llm/provider-subscription-accounts.ts cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 | Account persistence hides private provider state behind a uniform error.
 local-ai/operations.ts 2087769cbe433255 2087769cbe433255 | The operation owner classifies the caught error through its failure mapper.
 local-ai/store.ts d2ab5c4a5dad9f4a | The local state reader reports corrupt state without exposing the stored payload.
 local-ai/supervisor.ts 9e0b7ab087997c77 | The supervisor builds the established local service diagnostic from selected failure details.
