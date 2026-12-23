@@ -1,14 +1,18 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, readdir, readFile, unlink } from 'node:fs/promises';
+import { appendFile, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  type Caller,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   openSession,
+  type Person,
   partOfSetup,
   type Reply,
   runRestoreCommand,
@@ -16,11 +20,20 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
+import { placeVaultKey } from '../test-support/stored-credentials.js';
+import {
   type ContentRead,
+  page,
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
 
+let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let content: readonly ContentRead[];
 let original: readonly unknown[];
@@ -91,6 +104,7 @@ async function contentFiles(root: string): Promise<string[]> {
 }
 
 beforeAll(async () => {
+  provider = await startModelProvider();
   team = await seedTeam();
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const { workspaceId, owner } = team;
@@ -112,7 +126,10 @@ beforeAll(async () => {
   };
 });
 
-afterAll(disposeCores);
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
 
 describe('a backup of the whole deployment', () => {
   it('gives back all accepted content and every account on an empty place, without later changes', async () => {
@@ -165,6 +182,34 @@ describe('a backup of the whole deployment', () => {
     }
   });
 
+  it('is not made of a deployment with a damaged database, and the refusal names what is damaged', async () => {
+    // A-STO-34, A-STO-30
+    const { workspaceId } = team;
+    const dataRoot = await copyRoot(made.dataRoot);
+    const databases = (await filesIn(join(dataRoot, 'workspaces', workspaceId))).filter((path) =>
+      path.endsWith('.sqlite')
+    );
+    expect(databases).not.toEqual([]);
+    for (const path of databases) {
+      const original = await readFile(path);
+      const middle = Math.floor(original.length / 2 / 4096) * 4096;
+      for (const at of [0, middle]) {
+        await writeFile(path, Buffer.from(original).fill(0xa5, at, at + 4096));
+        const core = await start(dataRoot);
+        const { status, body } = await call(core, 'backup.create', {});
+        const left = await filesIn(`${dataRoot}.backups`);
+        await core.stop();
+        expect(status, path).toBe(400);
+        expect(body.message).toContain(workspaceId);
+        expect(left).toEqual([]);
+        await writeFile(path, original);
+      }
+    }
+    const core = await start(dataRoot);
+    ok(await call(core, 'backup.create', {}));
+    await core.stop();
+  });
+
   it('does not touch a deployment that is running', async () => {
     // A-FLT-58, A-STO-33
     const { backupRoot } = await workCopy();
@@ -175,6 +220,92 @@ describe('a backup of the whole deployment', () => {
     const listed = await call(core, 'workspace.list', {});
     expect(ok(listed) && listed.raw).toContain('Created after the backup');
     await core.stop();
+  });
+
+  it('is one moment of the deployment, while people go on working', async () => {
+    // A-STO-34, A-FLT-57
+    const dataRoot = await copyRoot(made.dataRoot);
+    await placeVaultKey(dataRoot);
+    await useModelProvider(dataRoot, provider);
+    await arrangeConversationPolicy(dataRoot, team.administrator.userId);
+    let core = await start(dataRoot);
+    /** What Core accepted so far: how it is read again, and what the answer shows. */
+    const accepted: { operation: string; input: object; reader: Caller; marker: string }[] = [];
+    let atWork = true;
+    const work = async (write: (turn: number) => Promise<void>) => {
+      for (let turn = 0; atWork; turn += 1) await write(turn);
+    };
+    const { administrator, owner, member, outsider, workspaceId } = team;
+    const remember = ({ session, userId }: Person) => {
+      let baseRevision: string | null = null;
+      return work(async (turn) => {
+        const pageId = `page-${turn}`;
+        const marker = `Fact ${turn} of ${userId}`;
+        const content = page('Fact', marker, { kind: 'user', userId });
+        const input = { baseRevision, pageId, summary: 'Remember it', content };
+        baseRevision = ok(await core.call('memory.create', input, session)).notebookRevision;
+        accepted.push({ operation: 'memory.read', input: { pageId }, reader: session, marker });
+      });
+    };
+    const keepSecrets = work(async () => {
+      const material = `fixture-secret-${randomUUID()}`;
+      const { session: reader } = administrator;
+      const secret = { workspaceId, secretKind: 'api-key', material };
+      const reply = await core.call('vault.secret-create', secret, reader);
+      if (reply.body?.code === 'workspace_frozen') return;
+      const { referenceId: marker } = ok(reply);
+      const operation = 'vault.reference-list';
+      accepted.push({ operation, input: { workspaceId }, reader, marker });
+    });
+    // The Knowledge Manager of the server adds one page in each run.
+    const { id: place } = ok(await call(core, 'workspace.create', { name: 'Administration' }));
+    const upkeep = work(async (turn) => {
+      const marker = `harbour-${turn}`;
+      const file = { path: `${marker}.md`, content: page('Harbour', marker, { kind: 'server' }) };
+      provider.answer = (request) => ({
+        toolCalls: [
+          lastToolResult(request) === undefined
+            ? { name: 'knowledge_notebook_edit', arguments: { changes: [file] } }
+            : { name: 'knowledge_notebook_update', arguments: { summary: `Add ${marker}.` } },
+        ],
+      });
+      const { session: reader } = administrator;
+      const server = async (operation: string, given: Readonly<Record<string, unknown>>) =>
+        ok(await core.call(`knowledge.server.${operation}`, given, reader));
+      const { proposalId } = await server('maintain', { instruction: `Add ${marker}.` });
+      const { baseRevision, candidateRevision, proposalDigest } = await server('proposal.read', {
+        proposalId,
+      });
+      const proposal = { proposalId, proposalDigest, baseRevision, candidateRevision };
+      await server('proposal.decide', { ...proposal, decision: 'accepted' });
+      const input = { workspaceId: place, query: marker, sourceScope: 'server' };
+      accepted.push({ operation: 'knowledge.retrieval', input, reader, marker });
+    });
+    const people = Promise.all([keepSecrets, upkeep, ...[owner, member, outsider].map(remember)]);
+    const backups: { backupId: string; before: typeof accepted }[] = [];
+    try {
+      for (let round = 0; round < 3; round += 1) {
+        const before = [...accepted];
+        const { backupId } = ok(await call(core, 'backup.create', {}));
+        backups.push({ backupId, before });
+      }
+    } finally {
+      atWork = false;
+      await people;
+      await core.stop();
+    }
+    for (const { backupId, before } of backups) {
+      const restored = join(dirname(dataRoot), `restored-${backupId}`);
+      const backupRoot = join(`${dataRoot}.backups`, backupId);
+      const { code, output } = await restore({ backupRoot, dataRoot: restored });
+      expect(code, output).toBe(0);
+      core = await start(restored);
+      for (const { operation, input, reader, marker } of before) {
+        const reply = await core.call(operation, { ...input }, reader);
+        expect(ok(reply) && reply.raw).toContain(marker);
+      }
+      await core.stop();
+    }
   });
 
   it.each([20, 60, 120])(
