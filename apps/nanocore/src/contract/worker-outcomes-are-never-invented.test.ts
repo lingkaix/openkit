@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, startCore } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -171,6 +171,48 @@ describe('the end that a person sees of a Worker Turn', () => {
 
     await worker.finish(CANCELLED);
     expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'interrupted' });
+  });
+});
+
+/** What the Audit says about the files of one Turn. */
+async function filesOf(core: Core, turnId: string) {
+  const { workspaceId, owner } = seed.team;
+  const { auditEvents } = ok(
+    await core.call('audit.workspace-list', { workspaceId }, owner.session)
+  );
+  return auditEvents.filter(
+    (event: { readonly turnId: string | null; readonly action: string }) =>
+      event.turnId === turnId && event.action.startsWith('files.capture.')
+  ) as {
+    readonly action: string;
+    readonly outcome: string;
+    readonly resource: string | null;
+    readonly summary: string;
+  }[];
+}
+
+describe('the files a Host sends for a Worker', () => {
+  it.each([
+    ['omits whether those files are still changing', { outcome: 'no_new_head' }],
+    ['names that with text', { outcome: 'no_new_head', unstable: 'false' }],
+  ])('are not taken when the Host %s', async (_how, report) => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.collected = (mode) => (mode === 'capture' ? report : undefined);
+    const task = await startTask(core, workspaceId, owner);
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      status: 'failed',
+      error: { code: 'workspace_collection_failed' },
+    });
+    expect(await filesOf(core, task.turnId)).toEqual([
+      expect.objectContaining({
+        action: 'files.capture.unavailable',
+        outcome: 'failed',
+        summary: expect.stringContaining('the Host could not read or send them'),
+      }),
+    ]);
+    await host.disconnect();
+    await core.stop();
   });
 });
 
