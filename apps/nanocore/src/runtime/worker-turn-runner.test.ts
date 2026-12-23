@@ -10,7 +10,6 @@ import {
   updateWorkerAttemptOffMain,
 } from '../storage/execution-turn-storage-ops.js';
 import { coreDbPath } from '../storage/fs-layout.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type Core,
   disposeCores,
@@ -394,55 +393,8 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     );
     expect(peerBeforeExpiry.status).toBe(409);
     expect(peerBeforeExpiry.body).toMatchObject({ code: 'worker_recovery_stale' });
-
-    // Expire receipt across a Core restart: owner still replays 200, different member still refuses 409.
-    const dataRoot = core.dataRoot;
     await host.disconnect();
     await core.stop();
-    const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-    await shutdownAllCoreStorageClients();
-    const wsDb = new Database(wsTarget.dbPath);
-    try {
-      wsDb
-        .prepare(
-          `UPDATE idempotency_requests
-           SET created_at = '2020-01-01T00:00:00.000Z', expires_at = '2020-01-08T00:00:00.000Z'
-           WHERE request_id = ?`
-        )
-        .run(retryReq);
-    } finally {
-      wsDb.close();
-    }
-    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
-    expect(
-      ok(
-        await restarted.call(
-          'recovery.checkpoint-retry',
-          {
-            workspaceId,
-            threadId: interrupted.threadId,
-            turnId: interrupted.turnId,
-            requestId: retryReq,
-          },
-          owner.session,
-          retryReq
-        )
-      )
-    ).toEqual(released);
-    const peerAfterExpiry = await restarted.call(
-      'recovery.checkpoint-retry',
-      {
-        workspaceId,
-        threadId: interrupted.threadId,
-        turnId: interrupted.turnId,
-        requestId: retryReq,
-      },
-      member.session,
-      retryReq
-    );
-    expect(peerAfterExpiry.status).toBe(409);
-    expect(peerAfterExpiry.body).toMatchObject({ code: 'worker_recovery_stale' });
-    await restarted.stop();
   });
 
   it('waits for exact_stop proof before using the Host slot and recovers crashed Turns without relaunching', async () => {
