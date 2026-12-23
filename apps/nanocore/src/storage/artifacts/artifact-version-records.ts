@@ -295,11 +295,27 @@ function publishVersionDirectory(
 /**
  * Removes the versions whose write did not commit. Nobody writes to the Workspace meanwhile.
  *
- * Such a version is complete and comes after every accepted one of its Artifact. When a row has lost
- * its directory, or the version cannot be read, a record is damaged. Then the version stays, because
- * it can be the only original.
+ * Such a version is complete, it comes after every accepted one of its Artifact, and nothing else in
+ * the Workspace knows that it was accepted. Any other version without a row is what a damaged record
+ * left. It stays, because it can be the only original.
  */
 export function removeUnacceptedVersions(tx: StorageReadTx, workspaceRoot: string): void {
+  for (const { directory, origin } of versionsWithoutRow(tx, workspaceRoot))
+    if (origin === 'unaccepted') removePrivateTreeSync(directory);
+}
+
+/** Refuses records that lost the row of an accepted version whose content is still there. */
+export function requireAcceptedVersions(tx: StorageReadTx, workspaceRoot: string): void {
+  if (versionsWithoutRow(tx, workspaceRoot).some(({ origin }) => origin === 'accepted'))
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'History',
+      check: 'artifact-version-row',
+      stage: 'load',
+    });
+}
+
+/** The versions after the last accepted one of each Artifact, and how each one came to have no row. */
+function versionsWithoutRow(tx: StorageReadTx, workspaceRoot: string) {
   // It follows no link.
   const directoriesIn = (path: string) =>
     existsSync(path)
@@ -308,34 +324,79 @@ export function removeUnacceptedVersions(tx: StorageReadTx, workspaceRoot: strin
         )
       : [];
   const artifacts = join(workspaceRoot, 'artifacts');
-  for (const artifactId of directoriesIn(artifacts)) {
+  return directoriesIn(artifacts).flatMap((artifactId) => {
     const versions = join(artifacts, artifactId, 'versions');
     const accepted = currentArtifactVersion(tx, artifactId) ?? 0;
-    for (const version of directoriesIn(versions))
-      if (Number(version) > accepted && !canBeAccepted(tx, workspaceRoot, join(versions, version)))
-        removePrivateTreeSync(join(versions, version));
-  }
+    return directoriesIn(versions)
+      .filter((version) => Number(version) > accepted)
+      .map((version) => {
+        const directory = join(versions, version);
+        return { directory, origin: originOf(tx, workspaceRoot, directory) };
+      });
+  });
 }
 
-/** Whether a version without a row can be an accepted one. */
-function canBeAccepted(tx: StorageReadTx, workspaceRoot: string, directory: string): boolean {
+/** What the record in a directory says about its write, compared with the records of the Workspace. */
+const DirectoryRecordSchema = z.object({
+  artifact: z.object({
+    id: z.string(),
+    version: z.number(),
+    contentDigest: z.string(),
+    lastMutationRequestId: z.string(),
+    updatedAt: z.string(),
+  }),
+  reference: z.object({ id: z.string().optional() }),
+});
+
+function originOf(
+  tx: StorageReadTx,
+  workspaceRoot: string,
+  directory: string
+): 'accepted' | 'unaccepted' | 'unknown' {
+  let record: z.output<typeof DirectoryRecordSchema>;
   try {
-    const { artifact } = z
-      .object({ artifact: z.object({ contentDigest: z.string() }) })
-      .parse(JSON.parse(readCanonicalTextFile(join(directory, 'version-record.json'))));
-    // A row that names no directory can be the row of this one.
-    return tx
-      .all<VersionRow>(
-        `SELECT ${VERSION_COLUMNS} FROM artifact_version_heads WHERE content_digest = ?`,
-        artifact.contentDigest
-      )
-      .some(
-        (row) =>
-          !existsSync(dirname(artifactFilePayloadPath(workspaceRoot, row.artifactId, row.version)))
-      );
+    record = DirectoryRecordSchema.parse(
+      JSON.parse(readCanonicalTextFile(join(directory, 'version-record.json')))
+    );
   } catch {
-    return true;
+    return 'unknown';
   }
+  const { artifact, reference } = record;
+  // The write that accepts a version also stores the Item that presents it. A version that no Item
+  // presents came with a request of its own, and the same write stores the receipt of that request.
+  const evidence = reference.id
+    ? tx.get('SELECT 1 FROM control_product_entries WHERE id = ? LIMIT 1', reference.id)
+    : tx.get(
+        'SELECT 1 FROM idempotency_requests WHERE response_id = ? OR request_id = ? LIMIT 1',
+        artifact.id,
+        artifact.lastMutationRequestId
+      );
+  const isReviewed = tx.get(
+    'SELECT 1 FROM artifact_reviews WHERE artifact_id = ? AND artifact_version = ? LIMIT 1',
+    artifact.id,
+    artifact.version
+  );
+  if (evidence || isReviewed) return 'accepted';
+  // A receipt that Core no longer keeps says nothing by its absence.
+  const isReceiptGone =
+    !reference.id &&
+    tx.get(
+      'SELECT 1 FROM receipt_prune_horizon WHERE pruned_through_ms >= ?',
+      Date.parse(artifact.updatedAt)
+    );
+  if (isReceiptGone) return 'unknown';
+  // A row that names no directory can be the row of this one.
+  return tx
+    .all<VersionRow>(
+      `SELECT ${VERSION_COLUMNS} FROM artifact_version_heads WHERE content_digest = ?`,
+      artifact.contentDigest
+    )
+    .some(
+      (row) =>
+        !existsSync(dirname(artifactFilePayloadPath(workspaceRoot, row.artifactId, row.version)))
+    )
+    ? 'unknown'
+    : 'unaccepted';
 }
 
 function isInside(directory: string, path: string): boolean {

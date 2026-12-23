@@ -6,6 +6,7 @@ import {
   listCurrentArtifacts,
   readArtifactVersion,
   removeUnacceptedVersions,
+  requireAcceptedVersions,
 } from '../storage/artifacts/artifact-version-records.js';
 import {
   artifactFilePayloadPath,
@@ -256,6 +257,7 @@ const artifacts: WorkspaceRecords = {
   removeUnaccepted: removeUnacceptedVersions,
   verify: (copy) => {
     const store = { tx: copy.tx, workspaceId: copy.workspaceId, workspaceRoot: copy.root };
+    requireAcceptedVersions(copy.tx, copy.root);
     for (const { artifactId } of listCurrentArtifacts(copy.tx))
       for (const { artifact } of listArtifactVersions(store, artifactId))
         if (artifact.content.format === 'file')
