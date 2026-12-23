@@ -20,7 +20,8 @@ import { afterEach, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { isNanoHostStorageAvailableOffMain } from '../auth/nanohost-transport-native.js';
 import {
-  createBootReadinessSnapshot,
+  computeBootReadinessSnapshot,
+  createBootId,
   isScopeAdmitted,
   scopeAuthorityFailure,
   withScopeAdmissionReadiness,
@@ -299,7 +300,10 @@ it('contains a corrupt NanoHost database during boot, preserves its bytes and ca
   expect(failure?.check).toBe('database');
   expect(failure?.cause).toBeDefined();
 
-  const readiness = withScopeAdmissionReadiness(createBootReadinessSnapshot(), dataRoot);
+  const readiness = withScopeAdmissionReadiness(
+    computeBootReadinessSnapshot({ bootId: createBootId() }),
+    dataRoot
+  );
   expect(readiness.acceptingProductWork).toBe(true);
   expect(readiness.overall).toBe('degraded');
   expect(readiness.subsystems.storage.state).toBe('degraded');
@@ -430,7 +434,10 @@ it.each([
       expect(scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.reasonCategory).toBe(
         expectedCategory
       );
-      const readiness = withScopeAdmissionReadiness(createBootReadinessSnapshot(), dataRoot);
+      const readiness = withScopeAdmissionReadiness(
+        computeBootReadinessSnapshot({ bootId: createBootId() }),
+        dataRoot
+      );
       expect(readiness.acceptingProductWork).toBe(true);
       expect(
         readiness.subsystems.storage.reasons.some((r) =>

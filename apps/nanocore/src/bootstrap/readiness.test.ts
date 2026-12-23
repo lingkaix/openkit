@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeBootReadinessSnapshot,
   computeCurrentReadiness,
-  createBootReadinessSnapshot,
+  createBootId,
   createShutdownReadinessSnapshot,
   isScopeAdmitted,
   refuseScope,
@@ -15,7 +15,7 @@ import {
 
 describe('boot readiness computation', () => {
   it('creates a ready snapshot by default', () => {
-    expect(createBootReadinessSnapshot()).toMatchObject({
+    expect(computeBootReadinessSnapshot({ bootId: createBootId() })).toMatchObject({
       acceptingProductWork: true,
       overall: 'ready',
       subsystems: {

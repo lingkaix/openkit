@@ -230,15 +230,6 @@ export function createBootId(): string {
 }
 
 /**
- * Creates the first boot readiness projection for the current NanoCore process.
- *
- * @returns App API boot readiness read model.
- */
-export function createBootReadinessSnapshot(): BootReadinessSnapshot {
-  return computeBootReadinessSnapshot({ bootId: createBootId() });
-}
-
-/**
  * Computes a boot readiness projection from subsystem states.
  *
  * @param input Boot id and subsystem states.
