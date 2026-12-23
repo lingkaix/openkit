@@ -6,7 +6,11 @@ import { validateHeaderName, validateHeaderValue } from 'node:http';
 import { Http2ServerResponse, constants as http2Constants } from 'node:http2';
 import { join } from 'node:path';
 import { RESPONSE_ALREADY_SENT } from '@hono/node-server/utils/response';
-import { canonicalJsonText, REFERENCE_IMPORT_SELECTOR_HEADERS } from '@openkit/protocol';
+import {
+  canonicalJsonText,
+  MAX_ARTIFACT_FILE_BYTES,
+  REFERENCE_IMPORT_SELECTOR_HEADERS,
+} from '@openkit/protocol';
 import {
   createPrivateTree,
   ensureCanonicalDirectoryAsync,
@@ -40,6 +44,11 @@ import { sameWorkspaceSnapshot, WorkspaceSnapshotPairSchema } from './workspace-
 const FILE_DATA_CONTENT_TYPE = 'application/octet-stream';
 const FILE_DATA_CHUNK_BYTES = 64 * 1024;
 const FILE_DATA_MAX_BYTES = 16 * 1024 * 1024;
+/** What the Host accepts for one imported file, by the place that it goes to. */
+const importMaxBytes = (slot: string): number =>
+  ['artifact-input', 'turn-inputs', 'context'].includes(slot)
+    ? MAX_ARTIFACT_FILE_BYTES
+    : 256 * 1024 * 1024;
 const TERMINAL_FILE_MAX_BYTES = 64 * 1024 * 1024;
 const CONTROL_BODY_MAX_BYTES = 64 * 1024;
 const MAX_ACTIVE_FILE_DATA_TRANSFERS = 8;
@@ -429,7 +438,10 @@ function sendTransferImportStream(
       'NanoHost file import executable flag is invalid.'
     );
   }
-  const byteLength = readCanonicalByteLength(payload.byteLength ?? spec.byteLength);
+  const byteLength = readCanonicalByteLength(
+    payload.byteLength ?? spec.byteLength,
+    importMaxBytes(slot)
+  );
   const sha256 = readSha256(payload.sha256 ?? spec.sha256);
   if (
     providerMetadata &&
