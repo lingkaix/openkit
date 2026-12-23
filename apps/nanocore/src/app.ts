@@ -94,8 +94,10 @@ export function createApp(input: {
       const peer = (env.incoming ?? env.server?.incoming)?.socket?.remoteAddress;
       return betterAuth.handler(c.req.raw, peer);
     });
-  const openApi = createAppOpenApiDocument();
-  app.get('/api/openapi.json', (c) => c.json(openApi));
+  const openApiJson = JSON.stringify(createAppOpenApiDocument());
+  app.get('/api/openapi.json', (c) =>
+    c.body(openApiJson, 200, { 'content-type': 'application/json' })
+  );
   for (const module of modules) module.routes?.(app);
   registerOperationJsonRoutes({
     app,
