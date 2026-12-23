@@ -17,6 +17,17 @@
  * - `context/pdf-text-layer-child.ts` pdf-lib, in the PDF child
  * - `context/vision-view-child.ts` canvas and pdfjs, in the vision child
  */
+/** pi-ai API modules that a registered provider loads on the first model request. */
+export const REQUEST_SERVING_API_MODULES = [
+  'openai-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+  'openai-codex-responses',
+  'openrouter-images',
+  'typesafe-system-one',
+] as const;
+
 export async function loadRequestServingApis(): Promise<void> {
   await Promise.all([
     import('@earendil-works/pi-ai/api/openai-completions'),
