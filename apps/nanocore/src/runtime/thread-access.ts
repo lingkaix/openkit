@@ -1,5 +1,6 @@
 import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { responsibleUserIdForActor } from '@openkit/protocol';
+import type { ThreadPolicyActor } from '../auth/identity.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import {
   isAuthoritySnapshotUnavailable,
@@ -105,10 +106,53 @@ export function mayUseThread(
 ): boolean {
   const userId =
     entry.kind === 'worker' ? responsibleUserIdForActor(entry.actor) : entry.actor.userId;
-  if (!userId || audience.thread.visibility === 'server' || (entry.kind === 'worker' && !worker))
-    return false;
+  if (!userId || (entry.kind === 'worker' && !worker)) return false;
+  return isAllowed(owner, workspaceId, audience, operation, {
+    userId,
+    isAdministrator:
+      entry.kind !== 'worker' && isCurrentDeploymentAdministrator(owner, entry.actor),
+    actor:
+      entry.kind === 'worker'
+        ? {
+            kind: 'agent',
+            userId,
+            agentId: worker!.agentId,
+            processId: entry.lineage.launchId,
+          }
+        : { kind: 'user', userId },
+  });
+}
+
+/**
+ * Decides one Thread for the person that a Worker acts for, whatever its Agent may do there. Call it
+ * inside the authority snapshot that proved the right of this person on the Workspace.
+ */
+export function mayPersonUseThread(
+  owner: ThreadAccessOwner,
+  { userId, isAdministrator }: { readonly userId: string; readonly isAdministrator: boolean },
+  workspaceId: string,
+  audience: ThreadAudience,
+  operation = 'thread.read'
+): boolean {
+  const actor = { kind: 'user' as const, userId };
+  return isAllowed(owner, workspaceId, audience, operation, { userId, isAdministrator, actor });
+}
+
+function isAllowed(
+  owner: ThreadAccessOwner,
+  workspaceId: string,
+  audience: ThreadAudience,
+  operation: string,
+  who: {
+    readonly userId: string;
+    readonly isAdministrator: boolean;
+    readonly actor: ThreadPolicyActor;
+  }
+): boolean {
+  if (audience.thread.visibility === 'server') return false;
   const policy = workspaceResourcePolicy(owner, workspaceId);
   if (!policy) return false;
+  const { userId, isAdministrator, actor } = who;
   return (
     evaluatePolicyKernel(
       readThreadPolicyFacts({
@@ -116,22 +160,13 @@ export function mayUseThread(
         thread: audience.thread,
         ancestorThreadIds: audience.ancestorThreadIds,
         userId,
-        administrator:
-          entry.kind !== 'worker' && isCurrentDeploymentAdministrator(owner, entry.actor),
+        administrator: isAdministrator,
         personalWorkspaceId:
           audience.workspaceKind === 'personal'
             ? (resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[userId]
                 ?.personalWorkspaceId ?? undefined)
             : undefined,
-        actor:
-          entry.kind === 'worker'
-            ? {
-                kind: 'agent',
-                userId,
-                agentId: worker!.agentId,
-                processId: entry.lineage.launchId,
-              }
-            : { kind: 'user', userId },
+        actor,
         operation,
         policy,
       })

@@ -11,8 +11,10 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   endOfTask,
   type OutsideHost,
+  openBeforeTheHost,
   openWorkers,
   seedWorkers,
+  startTask,
   WORKER_AGENT,
   type WorkerSeed,
   type WorkerTurn,
@@ -288,6 +290,30 @@ describe('the Material of a Thread', () => {
     // Its rules do not let it read the Workspace either.
     expect([...given.files.values()].join('\n')).not.toContain('painted green');
   });
+});
+
+it('is not given when the person of the work lost the Thread before the Turn starts, also when its Agent keeps it', async () => {
+  const { core, host } = await openBeforeTheHost(seed);
+  const { workspaceId, owner, member } = seed.team;
+  const task = await startTask(core, workspaceId, member);
+  // The rules give the Agent of the member all of it, and take only the reading from the member.
+  const actions = [
+    ...['turn.run', 'runtime.launch', 'workspace.read', 'workspace.write', 'llm.gateway.use'],
+  ];
+  await restrictThread(core, workspaceId, owner, {
+    ...{ target: task.threadId, readers: [member], actions },
+    agent: { agentId: WORKER_AGENT, actions: ['thread.read', ...actions] },
+  });
+  await host.connect();
+  const other = await startTask(core, workspaceId, owner);
+  expect(await endOfTask(core, host, other, owner)).toMatchObject({ status: 'completed' });
+  // Nobody can read this Thread now, so its owner opens it again to see how the work ended.
+  await restrictThread(core, workspaceId, owner, { target: task.threadId, readers: [owner] });
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({
+    status: 'failed',
+    error: { code: 'source_unavailable' },
+  });
+  expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([other.turnId]);
 });
 
 it('is on record exactly as the Worker got it, without a second copy of an original', async () => {

@@ -36,6 +36,7 @@ import {
 } from '../workspace-materials.js';
 import {
   closedThreadsOf,
+  mayPersonUseThread,
   mayUseThread,
   policyAuthorFacts,
   type ThreadAccessEntry,
@@ -364,7 +365,10 @@ export function inWorkspace<T>(
   return client.asFileWriter(() => client.inWorkspace(workspaceId, change, { signal }));
 }
 
-/** The rights that a Worker reads with: those of its person, less what a Policy closes to its Agent. */
+/**
+ * The rights that a Worker reads with: those of its person, less what a Policy closes to its Agent.
+ * It refuses when the person may not read the Thread of the work now.
+ */
 async function readerOf(
   owner: ContextOwner,
   { workspaceId, turn, agentId, launchId, packageSnapshotId, requestId, authority }: ContextRun
@@ -399,7 +403,18 @@ async function readerOf(
         'thread.read',
         true
       );
-      if (!userId || !has || !audience)
+      // The Agent acts for this person, so what the rules give the Agent alone opens nothing.
+      if (
+        !userId ||
+        !has ||
+        !audience ||
+        !mayPersonUseThread(
+          owner,
+          { userId, isAdministrator: has === 'administrator' },
+          workspaceId,
+          audience
+        )
+      )
         throw unavailable('The person of this work may not read this Thread any more.');
       const closed = await closedThreadsOf(owner, entry, [workspaceId], { agentId });
       // An Agent may work for a Thread that it may not read. It gets the message and nothing else of it.
