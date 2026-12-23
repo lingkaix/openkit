@@ -26,7 +26,8 @@ import {
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
+import { fileWorkerMeasureFiles, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
+import { retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
   executeControlMaterialCommand,
@@ -234,7 +235,7 @@ export async function prepareWorkerContext(
     goalId: null,
     taskId: null,
     excludedItems: [],
-    knowledgeSelectionInput: knowledge.trace && { retrievalTraceRef: knowledge.trace },
+    knowledgeSelectionInput: knowledge.trace,
     knowledgeExclusions: knowledge.pages
       .filter((page) => !delivered.includes(page))
       .map(({ entry: { sourceRefs: _refs, packagePath: _path, projection: _text, ...page } }) => ({
@@ -623,7 +624,11 @@ interface SelectedKnowledge {
     };
     readonly preview: Buffer;
   }[];
-  readonly trace: RetrievalTraceReference | null;
+  /** The search behind the pages, with the digest of what Core stored of it. */
+  readonly trace: {
+    readonly retrievalTraceRef: RetrievalTraceReference;
+    readonly retrievalTraceDigest: string;
+  } | null;
   readonly assertReadable: (scope: WorkspaceHistoryScope) => Promise<void>;
 }
 
@@ -701,7 +706,7 @@ async function selectKnowledge(
   return {
     overview: overviewText(workspaceId, notebook, isShown, found === null),
     pages,
-    trace: found?.retrievalTraceRef ?? null,
+    trace: found?.retrievalTraceRef ? await traceOf(scope, found.retrievalTraceRef) : null,
     assertReadable: async (now) => {
       if (given.length === 0) return;
       const current = await readNotebookPages(now, threadId);
@@ -712,6 +717,13 @@ async function selectKnowledge(
       }
     },
   };
+}
+
+async function traceOf(scope: WorkspaceHistoryScope, retrievalTraceRef: RetrievalTraceReference) {
+  const path = join(workspaceFilesRoot(scope), retrievalTraceRelativePath(retrievalTraceRef));
+  const [stored] = await fileWorkerMeasureFiles([path], scope.signal);
+  if (!stored) throw new Error('The trace of a search is missing.');
+  return { retrievalTraceRef, retrievalTraceDigest: stored.contentDigest };
 }
 
 /** Writes the overview as every reader of a package knows it. No text in it can end its frame. */

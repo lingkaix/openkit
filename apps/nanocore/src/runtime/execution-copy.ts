@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
+import { readRetainedV1 } from '@openkit/protocol';
 import {
   BackendWorkspaceHandleReaderSchema,
   WorkerOutputManifestReaderSchema,
@@ -13,6 +14,7 @@ import {
   RECURRING_PORTABLE_FEATURE,
   RECURRING_PORTABLE_PATHS,
 } from '../storage/recurring-portable-history.js';
+import { retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
 import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
 import {
   projected,
@@ -28,6 +30,7 @@ import {
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
+import { readKeptContext } from './worker-context-format.js';
 import { verifyTranscriptRecord } from './worker-transcript-evidence.js';
 
 type StoredPayload = Parameters<typeof readPayload>[0];
@@ -137,8 +140,73 @@ const workers: WorkspaceRecords = {
   },
 };
 
+const CONTEXT_RECORD = /^threads\/([^/]+)\/turns\/([^/]+)\/context-package\.json$/;
+const RETRIEVAL_TRACE = /^threads\/.+\/retrieval-traces\/[^/]+\.json$/;
+/** How a checkpoint names the package that its Worker got. */
+const CONTEXT_DIGEST = 'ctxpkg_sha256_';
+
+/**
+ * What each Worker got to read, and which pages Core found for a Thread.
+ *
+ * Core writes the record of a package before the Worker starts and after the files. So a package
+ * without a record went to no Worker, unless the checkpoint of the Worker names it.
+ */
+const contexts: WorkspaceRecords = {
+  name: 'Context Packages of Workers',
+  tables: [],
+  paths: ['threads'],
+  verify: async (copy) => {
+    for (const path of copy.filesBelow('threads')) {
+      if (RETRIEVAL_TRACE.test(path))
+        readRetainedV1(JSON.parse(copy.readText(path)), (trace) => trace);
+      const [, threadId, turnId] = CONTEXT_RECORD.exec(path) ?? [];
+      if (!threadId || !turnId) continue;
+      const directory = path.slice(0, -'.json'.length);
+      const context = readKeptContext(
+        copy.readText(path),
+        copy.readText(`${directory}/package.json`)
+      );
+      if (context?.record.threadId !== threadId || context.record.turnId !== turnId)
+        throw new WorkspaceCopyFileError(`${path} does not describe the package beside it.`);
+      for (const file of context.files) copy.requireBytes(`${directory}/${file.path}`, file);
+      const { trace } = context;
+      if (!trace) continue;
+      const tracePath = retrievalTraceRelativePath(trace.reference);
+      // An older record names the trace and not its bytes.
+      if (trace.contentDigest) copy.requireBytes(tracePath, { contentDigest: trace.contentDigest });
+      else copy.requireFile(tracePath);
+    }
+    const withContext = new Set(
+      (await packagesOf(copy))
+        .filter(({ snapshot }) =>
+          snapshot.workspace.inputs.some(
+            ({ materialization }) => materialization?.slotId === 'context'
+          )
+        )
+        .map(({ launchId }) => launchId)
+    );
+    for (const { threadId, turnId, launchId, digest } of copy.rows<{
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly launchId: string | null;
+      readonly digest: string | null;
+    }>(
+      'worker_turn_checkpoints',
+      'thread_id AS threadId, turn_id AS turnId, worker_session_id AS launchId, context_digest AS digest'
+    ))
+      if (launchId && withContext.has(launchId) && digest?.startsWith(CONTEXT_DIGEST))
+        copy.requireFile(`threads/${threadId}/turns/${turnId}/context-package.json`);
+  },
+  exports: {
+    written: ['threads'],
+    write: async (copy, out) => {
+      for (const path of copy.filesBelow('threads'))
+        await out.file(`workspace-files/${path}`, path);
+    },
+  },
+};
+
 /** Every Automation with the runs that it started or missed, each in a Thread of the Workspace. */
-/** Reads the Automations, and proves that the Threads and Turns that they name are there. */
 function automationsWithTheirWork({ tx, workspaceId }: WorkspaceCopy) {
   const threads = tx.all<{ readonly id: string }>('SELECT id FROM control_threads');
   const turns = tx.all<{ readonly id: string; readonly threadId: string }>(
@@ -171,4 +239,4 @@ const automations: WorkspaceRecords = {
   },
 };
 
-export const executionCopy: readonly WorkspaceRecords[] = [workers, automations];
+export const executionCopy: readonly WorkspaceRecords[] = [workers, contexts, automations];
