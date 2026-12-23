@@ -11,11 +11,10 @@ import {
 } from '@openkit/app-api-schemas';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { coreDbPath } from './storage/fs-layout.js';
 import {
   arrangeConversationPolicy,
   arrangeSwitchedOff,
-} from './test-support/conversation-policy.js';
+} from '../test-support/conversation-policy.js';
 import {
   type Core,
   copyRoot,
@@ -26,21 +25,22 @@ import {
   removeMember,
   seedTeam,
   startCore,
-} from './test-support/core-process.js';
+} from '../test-support/core-process.js';
 import {
   type ModelProvider,
   startModelProvider,
   useModelProvider,
-} from './test-support/model-provider-stub.js';
+} from '../test-support/model-provider-stub.js';
 import {
   closeAgents,
   connectAgent,
   type Issue,
   issueToken,
   parsed,
-} from './test-support/outside-agent.js';
-import { contentDigest, page } from './test-support/workspace-content.js';
-import { importSkill, skillOperator } from './test-support/workspace-skills.js';
+} from '../test-support/outside-agent.js';
+import { contentDigest, page } from '../test-support/workspace-content.js';
+import { importSkill, skillOperator } from '../test-support/workspace-skills.js';
+import { coreDbPath } from './fs-layout.js';
 
 /*
  * A person connects an agent of their own to `/mcp` with a Token. Every case runs a real Core and the

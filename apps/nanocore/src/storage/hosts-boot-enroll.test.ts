@@ -17,7 +17,6 @@ import { allocateEntityId } from '@openkit/protocol';
 import { HostDesiredSetSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
-import { serverStoragePath } from '../storage/fs-layout.js';
 import {
   disposeCores,
   ok,
@@ -26,6 +25,7 @@ import {
   startCore,
   startEmptyDeployment,
 } from '../test-support/core-process.js';
+import { serverStoragePath } from './fs-layout.js';
 
 afterAll(disposeCores);
 

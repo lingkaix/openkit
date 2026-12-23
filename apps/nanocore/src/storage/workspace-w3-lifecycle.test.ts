@@ -14,8 +14,8 @@ import {
   runRestoreCommand,
   seedTeam,
   startCore,
-} from './test-support/core-process.js';
-import { contentDigest, importFile } from './test-support/workspace-content.js';
+} from '../test-support/core-process.js';
+import { contentDigest, importFile } from '../test-support/workspace-content.js';
 
 afterAll(disposeCores);
 
