@@ -157,27 +157,6 @@ export function createEncryptedFileVaultBackend(
 }
 
 /**
- * Authenticates non-secret Vault inventory without mutating storage, for off-Main worker observers.
- *
- * @param input Store directory, master key, optional clock, and optional exact/scope filters.
- * @returns Sorted authenticated inventory rows matching the filter.
- */
-export function observeEncryptedFileVaultReferencesReadOnly(input: {
-  readonly storeDir: string;
-  readonly masterKey: Uint8Array;
-  readonly now?: () => string;
-  readonly filter?: VaultListReferencesInput;
-}): VaultReferenceInventoryEntry[] {
-  const backend = new EncryptedFileVaultBackend({
-    storeDir: input.storeDir,
-    masterKey: input.masterKey,
-    ...(input.now ? { now: input.now } : {}),
-    use: 'read',
-  });
-  return backend.listReferences(input.filter);
-}
-
-/**
  * Removes every stored secret of deleted Workspaces, with all versions and what tells about them.
  * It needs no key: a Vault that nobody can open must not keep the secret of a deleted Workspace.
  * Core repeats this when it starts, so each step can follow a crash.

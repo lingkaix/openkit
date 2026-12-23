@@ -19,6 +19,7 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { storeSecret } from '../test-support/vault-files.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
+import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState, vaultStoreDir } from '../vault/vault-unlock-state.js';
 import { CORE_CALLER } from './storage-caller.js';
 
@@ -223,6 +224,18 @@ describe('Diagnostics internal placement and live-count checks', () => {
         },
       },
     });
+    for (const [referenceId, secretKind] of [
+      [vaultRefId, 'provider-api-key'],
+      [subVaultRefId, 'provider-subscription-oauth'],
+    ] as const)
+      await createVaultReferenceOffMain(fixture.dataRoot, {
+        referenceId,
+        ownerScope: 'server',
+        displayName: 'A secret of the Server',
+        secretKind,
+        backendKind: 'encrypted-file',
+        backendLocator: `encrypted-file://server/vault/${referenceId}`,
+      });
     const subAccountDir = join(
       fixture.dataRoot,
       'server',
@@ -313,8 +326,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
         isMainThread &&
         (stack.includes('vault-encrypted-file-store') ||
           stack.includes('vault-encrypted-file-backend') ||
-          stack.includes('provider-subscription-account') ||
-          stack.includes('gateway-supply-worker-ops'))
+          stack.includes('provider-subscription-account'))
       ) {
         mainThreadStorageJsonParses += 1;
       }

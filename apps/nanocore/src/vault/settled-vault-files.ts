@@ -13,12 +13,11 @@ import { listVaultReferencesOffMain } from './vault-storage.js';
  * as it is and is named in the log. Nobody can use it: a use needs the active reference and its version.
  *
  * @param run Does one step with the files.
- * @returns Whether a file changed.
  */
 export async function settleVaultFiles(
   dataRoot: string,
   run: (use: VaultUse) => Promise<VaultStepAnswer>
-): Promise<boolean> {
+): Promise<void> {
   const { readable, unreadable } = (await run({ kind: 'inspect' })).inspection!;
   const byOwner = new Map<string, VaultReferenceFiles[]>();
   for (const files of readable) {
@@ -27,7 +26,6 @@ export async function settleVaultFiles(
     byOwner.set(key, [...(byOwner.get(key) ?? []), files]);
   }
   const kept = [...unreadable];
-  let isChanged = false;
   for (const files of byOwner.values()) {
     let known: Map<string, VaultReferenceRecord>;
     try {
@@ -45,7 +43,6 @@ export async function settleVaultFiles(
       try {
         if (step === 'kept') throw new Error('The files do not match what Core stored.');
         await run(step);
-        isChanged = true;
       } catch (error) {
         logRedactedErrorCause('vault_files_unsettled', error);
         kept.push(file.referenceId);
@@ -57,7 +54,6 @@ export async function settleVaultFiles(
       'vault_references_need_inspection',
       new Error(`Stored secrets that nobody can use: ${kept.join(', ')}`)
     );
-  return isChanged;
 }
 
 /** What is left to do with the files of one reference. `reference` is what Core stored about it. */

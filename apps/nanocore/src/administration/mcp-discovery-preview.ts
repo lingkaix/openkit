@@ -30,7 +30,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { isUsableServerMcpReference } from '../vault/server-mcp-authority.js';
+import { isActiveServerMcpReference } from '../vault/server-mcp-authority.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import {
   createVaultInjectionPlanOffMain,
@@ -216,7 +216,7 @@ export async function previewMcpDiscovery(
           grant.allowedInjectionPaths.length !== 1 ||
           grant.allowedInjectionPaths[0] !== 'gateway-only' ||
           reference.backendKind !== backend.kind ||
-          (scope.kind === 'server' && !isUsableServerMcpReference(backend, reference))
+          (scope.kind === 'server' && !isActiveServerMcpReference(backend, reference))
         ) {
           throw new OperationError(
             'forbidden',

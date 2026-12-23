@@ -40,7 +40,6 @@ import type {
   FileWorkerDeletedWorkspace,
   FileWorkerErrorCode,
   FileWorkerExportPlace,
-  FileWorkerGatewaySupplyObservation,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKeepAsFoundInput,
   FileWorkerKeptWorkspace,
@@ -63,7 +62,6 @@ import type {
   FileWorkerWorkspaceExportVerifyResult,
   FileWorkerWorkspaceRestoreSlotEntry,
   FileWorkerWriteExportInput,
-  GatewaySupplySubscriptionPairInput,
   SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
 import type { UnsupportedRecord } from './fs-layout.js';
@@ -172,8 +170,7 @@ type FileWorkerCallRequest =
       readonly workspaceIds: readonly string[];
     }
   | { readonly kind: 'vault'; readonly step: VaultStep }
-  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep }
-  | Omit<Extract<FileWorkerRequest, { kind: 'observe-gateway-supply' }>, 'id'>;
+  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep };
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -1368,48 +1365,4 @@ export function fileWorkerSubscriptionAccount(
   step: SubscriptionAccountStep
 ): Promise<SubscriptionAccountAnswer> {
   return sharedFileWorker.call({ kind: 'subscription-account', step });
-}
-
-/**
- * Observes Gateway Vault and subscription supply inside the shared off-Main file worker,
- * transferring the caller's dedicated key buffer off Main and zeroizing it on any early failure.
- */
-export async function fileWorkerObserveGatewaySupply(
-  input: {
-    readonly dataRoot: string;
-    readonly vaultStoreDir: string;
-    readonly vaultMasterKey: Uint8Array;
-    readonly vaultReferenceIds: readonly string[];
-    readonly subscriptionPairs: readonly GatewaySupplySubscriptionPairInput[];
-    readonly nowIso?: string | undefined;
-  },
-  signal?: AbortSignal
-): Promise<FileWorkerGatewaySupplyObservation> {
-  const dedicatedKey =
-    input.vaultMasterKey.byteOffset === 0 &&
-    input.vaultMasterKey.byteLength === input.vaultMasterKey.buffer.byteLength
-      ? (input.vaultMasterKey as Uint8Array<ArrayBuffer>)
-      : new Uint8Array(input.vaultMasterKey);
-  if (dedicatedKey !== input.vaultMasterKey) {
-    input.vaultMasterKey.fill(0);
-  }
-  try {
-    return await sharedFileWorker.call<FileWorkerGatewaySupplyObservation>(
-      {
-        kind: 'observe-gateway-supply',
-        dataRoot: input.dataRoot,
-        vaultStoreDir: input.vaultStoreDir,
-        vaultMasterKey: dedicatedKey,
-        vaultReferenceIds: input.vaultReferenceIds,
-        subscriptionPairs: input.subscriptionPairs,
-        ...(input.nowIso ? { nowIso: input.nowIso } : {}),
-      },
-      signal,
-      [dedicatedKey.buffer]
-    );
-  } finally {
-    if (dedicatedKey.byteLength > 0) {
-      dedicatedKey.fill(0);
-    }
-  }
 }

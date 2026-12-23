@@ -65,7 +65,6 @@ import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
-import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
 import { runSubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
@@ -1631,10 +1630,6 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'subscription-account':
       return runSubscriptionAccountStep(request.step);
-
-    case 'observe-gateway-supply': {
-      return observeGatewaySupplyInWorker(request);
-    }
   }
 }
 

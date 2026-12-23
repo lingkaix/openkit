@@ -83,6 +83,16 @@ export interface VaultReferenceInventoryEntry extends VaultEntryMetadata {
   readonly updatedAt: string;
 }
 
+/** What a use of a Server secret would get now. */
+export interface KnownServerSecret {
+  /** Stable vault reference id. */
+  readonly referenceId: string;
+  /** Why a use would be refused, or null. */
+  readonly refusal: VaultBackendErrorCode | null;
+  /** The subscription account whose credential this is. Only a secret that can be used tells it. */
+  readonly account?: VaultEntryMetadata['providerSubscriptionAccount'];
+}
+
 /** Input used to resolve secret material. */
 export interface VaultResolveInput {
   /** Stable vault reference id. */
@@ -176,12 +186,14 @@ export interface VaultBackend {
   /** Lists non-secret inventory metadata of the asked references, each proven by its files. */
   listReferences(input?: VaultListReferencesInput): Promise<VaultReferenceInventoryEntry[]>;
   /**
-   * The references as Core last read them, for answers that cannot wait. It says what is configured
-   * and permits nothing: each use of a secret is decided where its files are.
+   * The active secrets of the Server, each with the answer that a use of its stored version got when
+   * Core last checked it. It is for answers that cannot wait, and it permits nothing.
    *
-   * @throws VaultBackendError while the Vault is locked, or when its last read failed.
+   * @throws VaultBackendError while the Vault is locked, or when the last check could not be made.
    */
-  knownReferences(): readonly VaultReferenceInventoryEntry[];
+  knownSecrets(): ReadonlyMap<string, KnownServerSecret>;
+  /** Checks them again. It waits for a running change, changes nothing and never fails. */
+  refreshKnownSecrets(): Promise<void>;
 }
 
 /** Error raised by vault backends without carrying secret material. */
@@ -372,9 +384,11 @@ class LockedVaultBackend implements VaultBackend {
     throw this.lockedError();
   }
 
-  public knownReferences(): never {
+  public knownSecrets(): never {
     throw this.lockedError();
   }
+
+  public async refreshKnownSecrets(): Promise<void> {}
 
   /**
    * Builds the shared locked-state error.

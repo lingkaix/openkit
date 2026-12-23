@@ -4,7 +4,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { OperationError } from '../operation-error.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
-import { isUsableServerMcpReference } from '../vault/server-mcp-authority.js';
+import { isActiveServerMcpReference } from '../vault/server-mcp-authority.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import type { VaultReferenceRecord } from '../vault/vault-references.js';
@@ -72,7 +72,7 @@ export async function openToolCredentials(
       !reference ||
       !mayUse(use, grant, reference) ||
       reference.backendKind !== backend.kind ||
-      (isShared && !isUsableServerMcpReference(backend, reference))
+      (isShared && !isActiveServerMcpReference(backend, reference))
     )
       throw new Error('The grant of a tool server is not current.');
     return { grant, reference, backend };

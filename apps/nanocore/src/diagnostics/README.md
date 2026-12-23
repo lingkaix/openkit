@@ -4,7 +4,7 @@ This directory owns redacted NanoCore diagnostics projections; canonical public 
 
 ## Boundaries
 
-- `diagnostics-operations.ts` owns the JSON `diagnostics.app` and `diagnostics.setup` handlers over live off-Main Gateway supply (`observeSupply`, running Vault and subscription inventory verification inside the shared file worker) and operational readiness without performing storage work on the serving thread.
+- `diagnostics-operations.ts` owns the JSON `diagnostics.app` and `diagnostics.setup` handlers over live off-Main Gateway supply (`observeSupply`, for which the file worker reads the subscription accounts and checks each secret as a use would) and operational readiness without performing storage work on the serving thread.
 - `readiness.ts` owns operational readiness projection across service availability, product admission, update configuration, content-free maintenance safety from App Update preflight, and stored execution-host snapshots.
 - `setup.ts` projects configuration and agent-setup readiness from current runtime inputs and the off-Main supply snapshot.
 - `process-sample.ts` samples authorized process observations and local telemetry configuration without persistence or host-health claims.

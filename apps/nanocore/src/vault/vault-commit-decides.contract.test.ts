@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,12 @@ import {
   listWorkspaceAuditEvents,
 } from '../audit-events.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createAppUpdateModule } from '../composition/app-update.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { createDiagnosticsModule } from '../composition/diagnostics.js';
+import { createGatewayModule } from '../composition/gateway.js';
+import type { HostsCoreModule } from '../composition/hosts.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
@@ -881,6 +887,109 @@ describe('the key of a provider', () => {
       await expectSettledFiles();
     })
   );
+
+  /** A Core that runs: its configuration, its Gateway and what it tells an administrator. */
+  const runningCore = () => {
+    const { dataRoot } = fixture;
+    const services = {
+      dataRoot,
+      mode: 'server',
+      vault,
+      releaseIdentity: { releaseTag: null, sourceCommit: 'a'.repeat(40) },
+      runtimeConfig: createRuntimeConfigManager({
+        dataRoot,
+        providerCredentialConfigured: (...asked) => gateway.providerCredentialConfigured(...asked),
+      }),
+      readInFlightCommandCount: () => 0,
+      readiness: () => ({ overall: 'ready', subsystems: {} }),
+    } as unknown as CoreServices;
+    const gateway = createGatewayModule(services);
+    const { operations: ask } = createDiagnosticsModule(
+      services,
+      gateway,
+      {} as HostsCoreModule,
+      createAppUpdateModule(services)
+    );
+    return {
+      /** What the diagnostics say of the first model that needs the key. */
+      shown: async () => {
+        const { gateway } = await ask!['diagnostics.app']!({}, context);
+        const route = gateway.models
+          .flatMap(({ routes }) => routes ?? [])
+          .find(({ providerProfileId }) => providerProfileId === 'openai')!;
+        return route.available ? 'available' : route.unavailableReason;
+      },
+      /** What an administrator reads about the configuration that is on the disk now. */
+      planned: async () => {
+        const { plan } = await services.runtimeConfig.reload({ dryRun: true, mode: 'safe' });
+        const providers = [...plan.applied, ...plan.requiresRestart].find(
+          ({ path }) => path === 'providers'
+        );
+        return providers?.action;
+      },
+    };
+  };
+  const profile = () => {
+    const file = join(fixture.dataRoot, 'config/providers/openai-default.provider.jsonc');
+    const authored = readFileSync(file, 'utf8');
+    return {
+      write: () => writeFileSync(file, authored),
+      writeWithoutVault: () =>
+        writeFileSync(file, authored.replace(/vault:\/\/[^"]+/, 'env:OPENKIT_TEST_NO_KEY')),
+      remove: () => rmSync(file),
+    };
+  };
+
+  it('is shown to an administrator as a use finds it, and reading it repairs nothing', () =>
+    asAdministrator(async () => {
+      await setKey(FIRST);
+      const { referenceId } = await key();
+      const core = runningCore();
+      expect(await core.shown()).toBe('available');
+      await failFileStep('publish', Number.POSITIVE_INFINITY);
+      await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
+      expect(await core.shown()).toBe('provider_api_key_missing');
+      expect(await use(referenceId)).toBe('unlock-required');
+      // The files can be written again. Only an unlock finishes them.
+      vi.mocked(fileWorkerVault).mockReset();
+      expect(await core.shown()).toBe('provider_api_key_missing');
+      expect(await use(referenceId)).toBe('unlock-required');
+      await vault.unlock({ masterKey: MASTER_KEY });
+      expect(await core.shown()).toBe('available');
+      expect(await use(referenceId)).toBe(SECOND);
+    }));
+
+  it('takes over from another credential only when it can be used', () =>
+    asAdministrator(async () => {
+      await setKey(FIRST);
+      const openai = profile();
+      openai.writeWithoutVault();
+      const core = runningCore();
+      openai.write();
+      expect(await core.planned()).toBe('applied');
+      await failFileStep('publish', Number.POSITIVE_INFINITY);
+      await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
+      expect(await core.planned()).toBe('requires-restart');
+      vi.mocked(fileWorkerVault).mockReset();
+      await vault.unlock({ masterKey: MASTER_KEY });
+      expect(await core.planned()).toBe('applied');
+    }));
+
+  it('has to be withdrawn before its profile is removed, also while it waits for an unlock', () =>
+    asAdministrator(async () => {
+      await setKey(FIRST);
+      const { referenceId } = await key();
+      const core = runningCore();
+      await failFileStep('publish', Number.POSITIVE_INFINITY);
+      await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
+      profile().remove();
+      expect(await core.planned()).toBe('requires-restart');
+      await revokeVaultProviderCredential(
+        { coreDb: { dataRoot: fixture.dataRoot }, vaultBackend: () => vault.backend() },
+        `vault://${referenceId}`
+      );
+      expect(await core.planned()).toBe('applied');
+    }));
 
   it('works from a store of v0.2.0-rc.4, and stays closed only when a fault put its file ahead', () =>
     asAdministrator(async () => {

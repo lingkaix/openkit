@@ -14,10 +14,6 @@ import type {
   KnowledgeValidationError,
   OkfDocument,
 } from '../knowledge/okf.js';
-import type {
-  FileWorkerGatewaySupplyObservation,
-  GatewaySupplySubscriptionPairInput,
-} from '../llm/gateway-supply-worker-ops.js';
 import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
@@ -540,16 +536,6 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'subscription-account';
       readonly step: SubscriptionAccountStep;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'observe-gateway-supply';
-      readonly dataRoot: string;
-      readonly vaultStoreDir: string;
-      readonly vaultMasterKey: Uint8Array;
-      readonly vaultReferenceIds: readonly string[];
-      readonly subscriptionPairs: readonly GatewaySupplySubscriptionPairInput[];
-      readonly nowIso?: string | undefined;
     };
 
 /** Where one export of a Workspace is, whether or not it has its place yet. */
@@ -716,12 +702,7 @@ export type DeletedWorkspace =
 /** It is gone when Core has recorded that nothing of it is left at its place. */
 export type FileWorkerDeletedWorkspace = DeletedWorkspace & { readonly isGone: boolean };
 
-export type {
-  FileWorkerGatewaySupplyObservation,
-  GatewaySupplySubscriptionPairInput,
-  RawWorkspaceConfigFiles,
-  SerializedAepSnapshotRecord,
-};
+export type { RawWorkspaceConfigFiles, SerializedAepSnapshotRecord };
 
 /** Result of off-Main Workspace export verification before archive streaming. */
 export interface FileWorkerWorkspaceExportVerifyResult {

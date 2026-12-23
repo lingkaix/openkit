@@ -1065,7 +1065,7 @@ export class ProviderSubscriptionAccountManager {
         return 'subscription_vault_unavailable';
       return classifyProviderSubscriptionAccountPair(
         this.accounts.known(exactPair),
-        this.currentBackend().knownReferences(),
+        this.currentBackend().knownSecrets(),
         exactPair
       );
     } catch (error) {

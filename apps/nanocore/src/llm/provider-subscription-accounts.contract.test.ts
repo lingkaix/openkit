@@ -284,6 +284,9 @@ describe('the use of limit resets that expire soon', () => {
         Object.fromEntries(
           (await accounts.listAccounts(PROVIDER)).map((account) => [account.accountSlotId, account])
         );
+      const supplied = async () =>
+        (await gateway.observeSupply()).subscriptionAccounts.gatewayUnavailableReason(pair);
+      expect(await supplied()).toBe('subscription_vault_unavailable');
       const { [accountSlotId]: waiting, ...others } = await listed();
       expect(waiting).toMatchObject({
         status: 'unavailable',
@@ -296,6 +299,7 @@ describe('the use of limit resets that expire soon', () => {
       await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
       expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-new' });
       expect(await accounts.getStatus(pair)).toMatchObject({ status: 'logged_in' });
+      expect(await supplied()).toBeNull();
       const { [accountSlotId]: usable, ...unchanged } = await listed();
       expect(usable).toMatchObject({ status: 'logged_in' });
       expect(unchanged).toEqual(others);

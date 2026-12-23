@@ -1861,7 +1861,8 @@ function providerCredentialHandoverRequired(
     if (!replacement) {
       // Removing a key profile requires revocation; removing a subscription never revokes its account.
       return Boolean(
-        profile.secretRef && supply?.providerCredentialConfigured?.(profile.secretRef) !== false
+        profile.secretRef &&
+          supply?.providerCredentialConfigured?.(profile.secretRef, 'removal') !== false
       );
     }
     if (binding?.accountSlotId) {

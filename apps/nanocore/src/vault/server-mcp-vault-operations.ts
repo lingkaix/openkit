@@ -20,9 +20,9 @@ import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import { endUsesAfter } from './ended-credential-uses.js';
 import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
 import {
+  isActiveServerMcpReference,
   isServerMcpGrant,
   isServerMcpReference,
-  isUsableServerMcpReference,
 } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
@@ -232,7 +232,7 @@ export function createServerMcpVaultOperationImplementations(
         409
       );
     }
-    if (!isUsableServerMcpReference(vault, value)) throw requiresInspection();
+    if (!isActiveServerMcpReference(vault, value)) throw requiresInspection();
     return { vault, value };
   };
 

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { TextDecoder, toUSVString } from 'node:util';
 import type { SubscriptionProviderId } from '@openkit/config-schema';
 import { isRecord } from '@openkit/protocol';
-import type { VaultReferenceInventoryEntry } from '../vault/vault-backend.js';
+import type { KnownServerSecret, VaultReferenceInventoryEntry } from '../vault/vault-backend.js';
 
 /** Maximum accepted durable account record size in bytes. */
 export const MAX_ACCOUNT_RECORD_BYTES = 16_384;
@@ -133,34 +133,30 @@ export function sameSubscriptionAccountPair(
 }
 
 /**
- * Classifies Gateway availability for one exact subscription pair from its observed account
- * record and non-secret Vault inventory. Returns `null` when exactly one live credential matches.
+ * Says why the Gateway cannot use an account, from its record and from what a use of each secret would
+ * get, or null when it can.
  */
 export function classifyProviderSubscriptionAccountPair(
   record: ProviderSubscriptionAccountRecord | null,
-  inventory: readonly VaultReferenceInventoryEntry[],
+  known: ReadonlyMap<string, KnownServerSecret>,
   pair: ProviderSubscriptionAccountPair
 ):
   | null
   | 'subscription_account_absent'
   | 'subscription_account_logged_out'
-  | 'subscription_account_integrity_unavailable' {
-  const entries = inventory.filter((entry) =>
-    sameSubscriptionAccountPair(entry.providerSubscriptionAccount, pair)
+  | 'subscription_account_integrity_unavailable'
+  | 'subscription_vault_unavailable' {
+  const bound = record?.vaultReferenceId;
+  const isContradicted = [...known.values()].some(
+    ({ referenceId, account }) =>
+      referenceId !== bound && sameSubscriptionAccountPair(account, pair)
   );
-  const live = entries.filter((entry) => !entry.revoked);
-  if (!record) {
-    return live.length > 0
-      ? 'subscription_account_integrity_unavailable'
-      : 'subscription_account_absent';
-  }
-  if (!record.vaultReferenceId) {
-    return live.length > 0
-      ? 'subscription_account_integrity_unavailable'
-      : 'subscription_account_logged_out';
-  }
-  const currentLive = live.filter((entry) => entry.referenceId === record.vaultReferenceId);
-  return currentLive.length === 1 && live.length === 1
+  if (isContradicted) return 'subscription_account_integrity_unavailable';
+  if (!record) return 'subscription_account_absent';
+  if (!bound) return 'subscription_account_logged_out';
+  const secret = known.get(bound);
+  if (secret?.refusal === 'unlock-required') return 'subscription_vault_unavailable';
+  return secret?.refusal === null && sameSubscriptionAccountPair(secret.account, pair)
     ? null
     : 'subscription_account_integrity_unavailable';
 }

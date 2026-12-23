@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -111,7 +111,7 @@ describe('an unlocked Vault', () => {
       ];
       for (const refusal of refusals)
         await expect(refusal).rejects.toMatchObject({ code: 'vault-locked' });
-      expect(() => locked.knownReferences()).toThrow('vault-locked');
+      expect(() => locked.knownSecrets()).toThrow('vault-locked');
     }
     expect(readdirSync(join(vaultStoreDir(dataRoot), 'entries'))).toEqual([referenceId]);
     // Nothing is stored for a change that a locked Vault refuses.
@@ -192,8 +192,30 @@ describe('an unlocked Vault', () => {
     expect(changes.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
     const [lost] = changes.filter(({ status }) => status === 'rejected') as PromiseRejectedResult[];
     expect(lost?.reason).toMatchObject({ code: 'version-expired' });
-    expect(vault.knownReferences()).toMatchObject([{ referenceId, currentVersion: 2 }]);
+    expect([...vault.knownSecrets().values()]).toEqual([{ referenceId, refusal: null }]);
     expect(await read(vault)).toBe(changes[0]!.status === 'fulfilled' ? 'one' : 'two');
+  });
+
+  it('knows of each secret by itself whether a use gets it', async () => {
+    const vault = await state.unlock({ masterKey: KEY });
+    await store(vault);
+    const withdrawn = testEntityId('vault', 'withdrawn');
+    const damaged = testEntityId('vault', 'damaged');
+    await store(vault, withdrawn);
+    await store(vault, damaged);
+    await revokeVaultReferenceOffMain(dataRoot, { referenceId: withdrawn });
+    await vault.erase({ referenceId: withdrawn });
+    writeFileSync(join(vaultStoreDir(dataRoot), 'entries', damaged, 'state.json'), '{}');
+    await vault.refreshKnownSecrets();
+    const refusal = await vault.resolve({ referenceId: damaged }).then(
+      () => null,
+      (error: { code: string }) => error.code
+    );
+    expect(refusal).not.toBeNull();
+    const known = [...vault.knownSecrets().values()];
+    expect(known).toHaveLength(2);
+    expect(known).toContainEqual({ referenceId, refusal: null });
+    expect(known).toContainEqual({ referenceId: damaged, refusal });
   });
 
   it.each([0, 5_000])(

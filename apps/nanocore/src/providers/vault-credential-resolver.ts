@@ -85,7 +85,8 @@ export function createVaultProviderCredentialResolver(
 
 /**
  * Creates the live credential-presence predicate without resolving Vault material or recording use.
- * It answers from what Core last read of the Vault, and permits nothing: a use asks the Vault itself.
+ * It answers with what a use got when Core last checked the secret, and permits nothing: a use asks the
+ * Vault itself. A removal asks for less: whether there is a secret that has to be withdrawn.
  *
  * @param input Dispatch's same non-Vault fallback and optional Core reference authority.
  * @returns Whether an explicit reference has a usable fallback value or active server Vault metadata.
@@ -106,20 +107,9 @@ export function createProviderCredentialConfigured(input: {
       return false;
     }
     try {
-      const entry = backend
-        .knownReferences()
-        .find((candidate) => candidate.referenceId === referenceId);
-      if (
-        !entry ||
-        entry.revoked ||
-        entry.ownerScope !== 'server' ||
-        entry.workspaceId !== undefined ||
-        entry.userId !== undefined ||
-        entry.providerSubscriptionAccount !== undefined
-      ) {
-        return false;
-      }
-      return purpose === 'handover' ? entry.currentVersion >= 1 : true;
+      const known = backend.knownSecrets().get(referenceId);
+      if (!known || known.account) return false;
+      return purpose === 'removal' || known.refusal === null;
     } catch {
       return false;
     }
