@@ -16,7 +16,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { vi } from 'vitest';
+import { onTestFailed, vi } from 'vitest';
 
 /** A case that starts, ends and restarts real processes needs more time than an ordinary one. */
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 180_000 });
@@ -192,6 +192,11 @@ export async function startCore(options: {
     stream.on('data', (chunk) => {
       output += String(chunk);
     });
+  try {
+    onTestFailed(() => console.error(`Core wrote before the case failed:\n${output.slice(-6000)}`));
+  } catch {
+    // A Core that a hook starts belongs to no single case.
+  }
   let ended = false;
   const exited = new Promise<number | null>((resolve) => {
     child.once('close', (code) => {
