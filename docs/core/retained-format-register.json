@@ -666,7 +666,7 @@
       "class": "additive canonical User Memory publication pointer and append-only Proposal/Review control state",
       "versionMarkerOrIdentity": "J(user) `0001_user_memory_control`; `schema_version = 1`; `record_json` schemaVersion 1 and ordered `reviews_json` schemaVersion 1 entries matching existing `MemoryNotebookReview`",
       "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts verify owner scope, immutable Proposal identity, append-only Review sequence, exact ctx.now timestamp parity with Audit and receipt, and Git ancestry; post-commit Review files and refs/heads/published are rebuildable projections only.",
-      "fixtureSources": "C/storage/user-memory-service.test.ts; C/knowledge/user-memory-decision.contract.test.ts",
+      "fixtureSources": "C/storage/user-memory-service.test.ts; C/storage/user-memory-decision.contract.test.ts",
       "gapOrLimit": "Unregistered pre-migration Proposal or isolated Review files without matching user_memory_proposals and Audit rows refuse with recovery_required instead of inferring state."
     }
   ],
