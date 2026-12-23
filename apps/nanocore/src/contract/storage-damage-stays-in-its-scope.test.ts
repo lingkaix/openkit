@@ -6,7 +6,9 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  fixtureRoot,
   ok,
+  openSession,
   type Person,
   type Reply,
   seedTeam,
@@ -146,6 +148,48 @@ describe('storage that is lost or unreadable', () => {
       core = await startCore({ dataRoot, mode: 'server' });
       for (const { name, operation, input, marker } of content)
         expect((await core.call(operation, input, team.owner.session)).raw, name).toContain(marker);
+    }
+  );
+
+  it.each(FAULTS)(
+    'lets a person with a %s personal Workspace in, and Core start, for everything else',
+    async (_fault, harm) => {
+      type Listed = { readonly workspace: { readonly id: string; readonly kind: string } };
+      const personalOf = async (core: Core, session?: Person['session']): Promise<string> =>
+        ok(await core.call('workspace.list', {}, session)).items.find(
+          ({ workspace }: Listed) => workspace.kind === 'personal'
+        ).workspace.id;
+      const use = async (core: Core, personalId: string, healthyId: string, person?: Person) => {
+        const create = (workspaceId: string) =>
+          core.call('thread.create', { workspaceId, name: 'After' }, person?.session);
+        ok(await create(healthyId));
+        expect(await create(personalId)).toMatchObject({
+          status: 409,
+          body: { code: 'recovery_required' },
+        });
+      };
+      const harmPersonal = async (dataRoot: string, personalId: string) => {
+        for (const path of await databases(dataRoot, join('workspaces', personalId)))
+          await harm(path);
+      };
+
+      const dataRoot = await copyRoot(team.dataRoot);
+      let core = await startCore({ dataRoot, mode: 'server' });
+      const personalId = await personalOf(core, team.owner.session);
+      await core.stop();
+      await harmPersonal(dataRoot, personalId);
+      core = await startCore({ dataRoot, mode: 'server' });
+      await use(core, personalId, otherId, await openSession(core, 'owner'));
+      await core.stop();
+
+      // On the computer of one person, Core prepares the personal Workspace before it opens.
+      const localRoot = join(await fixtureRoot(), 'data');
+      core = await startCore({ dataRoot: localRoot });
+      const { id } = ok(await core.call('workspace.create', { name: 'Other' }));
+      const localId = await personalOf(core);
+      await core.stop();
+      await harmPersonal(localRoot, localId);
+      await use(await startCore({ dataRoot: localRoot }), localId, id);
     }
   );
 

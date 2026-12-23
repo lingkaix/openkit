@@ -1,4 +1,5 @@
 import { dirname, join } from 'node:path';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
 import { createApp } from './app.js';
 import { createBetterAuth, resolveBetterAuthSecret } from './auth/better-auth.js';
@@ -33,6 +34,7 @@ import {
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
+import { OperationError } from './operation-error.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
@@ -272,8 +274,16 @@ function compose(): CoreComposition {
 
 /** Opens the listeners over the composed modules, then starts their background work. */
 async function serve(core: CoreComposition, server: CoreListeners): Promise<void> {
-  const { personalWorkspace } = core.services.admission.readers;
-  if (localUserId) await personalWorkspace?.(localUserId);
+  /** A damaged Workspace of one person keeps neither Core from starting nor that person from the others. */
+  const preparePersonalWorkspace = async (userId: string) => {
+    try {
+      await core.services.admission.readers.personalWorkspace?.(userId);
+    } catch (error) {
+      if (!(error instanceof OperationError) || error.code !== 'recovery_required') throw error;
+      logRedactedErrorCause('personal_workspace_damaged', error, { userId });
+    }
+  };
+  if (localUserId) await preparePersonalWorkspace(localUserId);
   const serverMode = core.services.mode === 'server';
   if (serverMode) {
     const issued = await ensureServerBootstrapTokenForStartup({ dataRoot });
@@ -286,9 +296,7 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
           mode: 'server',
           openKitConfig: config(),
           currentOpenKitConfig: config,
-          onActiveUserSession: async (userId) => {
-            await personalWorkspace?.(userId);
-          },
+          onActiveUserSession: preparePersonalWorkspace,
         }
       )
     : undefined;

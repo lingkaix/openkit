@@ -4790,6 +4790,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           if (existing.active_db_generation === null) {
             throw refusal('recovery_required', 'personal-workspace-active-gen', 'execute');
           }
+          // Its kind was proved when it was bound. Whether its files are whole is decided when they are used,
+          // so a damaged one keeps neither Core nor its person from the other Workspaces.
+          if (bound) return;
           const dataRoot = requireWorkerDataRoot(
             ctx.dataRoot ?? input.reserve.dataRoot,
             'personal-workspace-reserve-root'
@@ -4819,18 +4822,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           if (!verifiedPersonal || activeKind !== 'personal') {
             throw refusal('conflict', 'personal-workspace-kind-mismatch', 'execute');
           }
-          if (!bound) {
-            const boundResult = ctx.tx.run(
-              `UPDATE users
-               SET personal_workspace_id = ?
-               WHERE id = ? AND (personal_workspace_id IS NULL OR personal_workspace_id = ?)`,
-              workspaceId,
-              input.reserve.userId,
-              workspaceId
-            );
-            if (boundResult.changes !== 1) {
-              throw refusal('conflict', 'personal-workspace-bind-cas', 'execute');
-            }
+          const boundResult = ctx.tx.run(
+            `UPDATE users
+             SET personal_workspace_id = ?
+             WHERE id = ? AND (personal_workspace_id IS NULL OR personal_workspace_id = ?)`,
+            workspaceId,
+            input.reserve.userId,
+            workspaceId
+          );
+          if (boundResult.changes !== 1) {
+            throw refusal('conflict', 'personal-workspace-bind-cas', 'execute');
           }
           return;
         }
