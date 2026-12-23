@@ -13,7 +13,7 @@ const families = Object.values(register)
   .filter((value) => Array.isArray(value) && typeof value[0] === 'object')
   .flat();
 
-/** Applies every migration of one database and lists the tables that it then has. */
+/** Applies every migration of one database and lists the tables and `table.column` names that it then has. */
 function tablesOf(directory) {
   const folder = new URL(`${directory}/`, migrations);
   const database = new DatabaseSync(':memory:');
@@ -22,11 +22,14 @@ function tablesOf(directory) {
     .sort())
     database.exec(readFileSync(new URL(name, folder), 'utf8'));
   const rows = database
-    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    .prepare(
+      `SELECT t.name AS name, c.name AS "column" FROM sqlite_master AS t, pragma_table_info(t.name) AS c
+       WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%'`
+    )
     .all();
   database.close();
   assert.ok(rows.length > 0, `${directory} has no tables`);
-  return new Set(rows.map(({ name }) => name));
+  return new Set(rows.flatMap(({ name, column }) => [name, `${name}.${column}`]));
 }
 
 const databases = {
@@ -43,15 +46,26 @@ const files = {
   'users/<userId>/db/user.sqlite': 'User',
 };
 
-/** Lists each table that one location places in a named database: `file`: `table`, or `table` (Database/Database). */
+/**
+ * Lists each table, or `table.column`, that one location places in a database.
+ *
+ * A location has two forms: a database and its tables (`file`: `table`, `table` or Core/User SQLite: `table`), and a table and its databases (`table` (Core/User)).
+ */
 function placedTables(location) {
   const placed = [];
-  for (const [, file, list] of location.matchAll(/`([^`]+\.sqlite)`: ((?:`[a-z_0-9]+`(?:, )?)+)/gu))
-    for (const [, table] of list.matchAll(/`([a-z_0-9]+)`/gu)) placed.push([files[file], table]);
-  for (const [, file, table] of location.matchAll(/`([^`:]+\.sqlite): ([a-z_0-9]+)/gu))
-    placed.push([files[file], table]);
-  for (const [, table, scopes] of location.matchAll(/`([a-z_0-9]+)` \(([A-Z][A-Za-z/]+)\)/gu))
-    for (const scope of scopes.split('/')) placed.push([scope, table]);
+  const list = '((?:`[a-z_0-9.]+`(?:, | and )?)+)';
+  const quoted = (names) => [...names.matchAll(/`([a-z_0-9.]+)`/gu)].map(([, name]) => name);
+  for (const [, file, names] of location.matchAll(
+    new RegExp(`\`([^\`]+\\.sqlite)\`: ${list}`, 'gu')
+  ))
+    for (const name of quoted(names)) placed.push([files[file] ?? file, name]);
+  for (const [, scopes, names] of location.matchAll(
+    new RegExp(`([A-Za-z/]+) SQLite: ${list}`, 'gu')
+  ))
+    for (const scope of scopes.split('/'))
+      for (const name of quoted(names)) placed.push([scope, name]);
+  for (const [, name, scopes] of location.matchAll(/`([a-z_0-9.]+)` \(([A-Z][A-Za-z/]+)\)/gu))
+    for (const scope of scopes.split('/')) placed.push([scope, name]);
   return placed;
 }
 
@@ -82,39 +96,73 @@ test('each family is listed once and has every field filled', () => {
   }
 });
 
-test('each NanoHost table belongs to exactly one family', () => {
+test('each NanoHost table, and each copy of it in another database, belongs to exactly one family', () => {
+  const names = new Set([...databases.NanoHost].filter((name) => !name.includes('.')));
+  const copies = Object.entries(databases).flatMap(([database, tables]) =>
+    [...names].filter((name) => tables.has(name)).map((name) => `${database}.${name}`)
+  );
   const claims = families.flatMap(({ predecessorLocation }) =>
     placedTables(predecessorLocation)
-      .filter(([database]) => database === 'NanoHost')
-      .map(([, table]) => table)
+      .filter(([, name]) => names.has(name))
+      .map(([database, name]) => `${database}.${name}`)
   );
-  assert.deepEqual(claims.sort(), [...databases.NanoHost].sort());
+  assert.deepEqual(claims.sort(), copies.sort());
 });
 
-test('a table that a family places in a database exists there', () => {
-  const absent = families.flatMap(({ family, predecessorLocation }) =>
-    placedTables(predecessorLocation)
-      .filter(([database, table]) => !databases[database]?.has(table))
-      .map(([database, table]) => `${family}: ${database}.${table}`)
+test('a family with a NanoHost table names the migration journal of that database', () => {
+  for (const { family, predecessorLocation, versionMarkerOrIdentity } of families) {
+    if (!placedTables(predecessorLocation).some(([database]) => database === 'NanoHost')) continue;
+    assert.match(versionMarkerOrIdentity, /J\(extensions\/nanohost\)/u, family);
+    assert.doesNotMatch(versionMarkerOrIdentity, /J\((?!extensions\/nanohost\))/u, family);
+  }
+});
+
+test('each table that a family names is placed in a database and exists there', () => {
+  const wrong = [];
+  for (const { family, predecessorLocation } of families) {
+    const placed = placedTables(predecessorLocation);
+    for (const [database, name] of placed)
+      if (!databases[database]?.has(name)) wrong.push(`${family}: ${database} has no ${name}`);
+    // A name in a form that `placedTables` does not read must not pass unchecked.
+    const tables = new Set(placed.map(([, name]) => name.split('.')[0]));
+    for (const [name] of predecessorLocation.matchAll(/(?<![\w.])[a-z]+(?:_[a-z0-9]+)+/gu))
+      if (!tables.has(name)) wrong.push(`${family}: ${name} is not placed in a database`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('the format of the Workspace repository supply has its family', () => {
+  const source = readFileSync(
+    new URL('apps/nanocore/src/workspace/repository-source.ts', root),
+    'utf8'
   );
-  assert.deepEqual(absent, []);
+  const [, extension] = source.match(/WORKSPACE_REPOSITORY_EXTENSION = '([^']+)'/u);
+  const owners = families.filter(({ versionMarkerOrIdentity }) =>
+    versionMarkerOrIdentity.includes(`"${extension}"`)
+  );
+  assert.deepEqual(
+    owners.map(({ predecessorOwner }) => predecessorOwner),
+    ['docs/core/agent-supply.md#workspace-repository-supply']
+  );
 });
 
 test('each file and heading that a family names as owner or reader exists', () => {
-  const absent = [];
+  const wrong = [];
   for (const { family, predecessorOwner, readerBoundary } of families) {
-    const references = `${predecessorOwner}\n${readerBoundary}`.matchAll(
-      /((?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|rs|md|mjs|json|sql))(?:#([\w-]+))?/gu
-    );
-    for (const [reference, named, heading] of references) {
+    const text = `${predecessorOwner}\n${readerBoundary}`;
+    const file = /((?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|rs|md|mjs|json|sql))(?:#([\w-]+))?/gu;
+    for (const [reference, named, heading] of text.matchAll(file)) {
       const path = named
         .replace(/^C\//u, 'apps/nanocore/src/')
         .replace(/^API\//u, 'packages/app-api-schemas/src/')
         .replace(/^P\//u, 'packages/protocol/')
         .replace(/^\.\.\//u, 'docs/');
       if (!existsSync(new URL(path, root)) || (heading && !anchorsOf(path).includes(heading)))
-        absent.push(`${family}: ${reference}`);
+        wrong.push(`${family}: ${reference}`);
     }
+    // A short path in another form, such as a group in braces, must not pass unchecked.
+    for (const [rest] of text.replace(file, '').matchAll(/\b(?:C|API|P)\/\S*/gu))
+      wrong.push(`${family}: write ${rest} as one path for each file`);
   }
-  assert.deepEqual(absent, []);
+  assert.deepEqual(wrong, []);
 });
