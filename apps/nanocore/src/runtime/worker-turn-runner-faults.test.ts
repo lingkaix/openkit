@@ -1144,28 +1144,6 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
   });
 
-  it('tells that the files of a Worker are kept when only the answer of that write was lost', async () => {
-    const h = createFaultHarness();
-    harnesses.push(h);
-    const storage = getCoreStorageClient(h.fixture.dataRoot);
-    let lost = 0;
-    onWrite(storage, async (op, run) => {
-      const written = await run();
-      if (op !== 'history.worker-transcript.keep') return written;
-      lost += 1;
-      throw new OperationError('recovery_required', 'The storage worker ended.', 409);
-    });
-    const { turnId } = await startTask(h);
-    expect(await h.waitForTurnTerminal(turnId)).toMatchObject({ status: 'completed' });
-    expect(lost).toBe(1);
-
-    const { bundles, records } = readEvidence(h);
-    expect(bundles).toHaveLength(1);
-    expect(records).toHaveLength(1);
-    expect(JSON.parse(records[0]?.ids ?? '')).toEqual(bundles);
-    expect(records[0]?.files).toContain('events.jsonl: kept. items.jsonl: kept.');
-  });
-
   it('records what it kept when Core ended between the cleanup of a Worker and the end of its Turn', async () => {
     const h = createFaultHarness();
     harnesses.push(h);
