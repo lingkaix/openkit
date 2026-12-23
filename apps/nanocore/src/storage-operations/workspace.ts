@@ -7926,7 +7926,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         outcome: 'succeeded',
         resource: `workspace-backup:${input.backupId}`,
         resourceRevision: input.capturedRevision,
-        summary: `Daily Workspace backup ${input.backupId} sealed (${input.manifestDigest}).`,
+        ...sealedBackupSummary('Daily Workspace backup', input),
       });
       const recorded = ctx.tx.get(
         `SELECT 1 FROM audit_events
@@ -7953,6 +7953,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         requestId: (payload as { requestId?: unknown } | null)?.requestId,
         manifestDigest: (payload as { manifestDigest?: unknown } | null)?.manifestDigest,
         capturedRevision: (payload as { capturedRevision?: unknown } | null)?.capturedRevision,
+        lostWorkerFiles: (payload as { lostWorkerFiles?: unknown } | null)?.lostWorkerFiles,
       });
       if (!parsed.success) {
         throw refusal('invalid_request', 'workspace-backup-capture-record-receipt', 'validate');
@@ -8076,6 +8077,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly requestId: string;
         readonly manifestDigest: string;
         readonly capturedRevision: number;
+        readonly lostWorkerFiles: number;
       }
     ): void => {
       if (input.caller.kind !== 'user') {
@@ -8092,8 +8094,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           outcome: 'succeeded',
           resource: `workspace-backup:${input.backupId}`,
           resourceRevision: input.capturedRevision,
-          severity: 'info',
-          summary: `Workspace ${input.purpose} backup ${input.backupId} sealed (${input.manifestDigest}).`,
+          ...sealedBackupSummary(`Workspace ${input.purpose} backup`, input),
         })
       );
     },
@@ -8132,12 +8133,39 @@ const DailyWorkspaceBackupSchema = z.strictObject({
   backupId: WorkspaceBackupIdSchema,
   manifestDigest: z.string().min(1),
   capturedRevision: z.number().int().positive(),
+  lostWorkerFiles: z.number().int().nonnegative(),
 });
 
 const WorkspaceBackupCaptureReceiptSchema = WorkspaceBackupCaptureLookupSchema.extend({
   manifestDigest: SealedBackupDigestSchema,
   capturedRevision: z.number().int().positive(),
+  lostWorkerFiles: z.number().int().nonnegative(),
 });
+
+/** What the Audit, which is the list of backups, says of a new one. */
+const sealedBackupSummary = (
+  name: string,
+  {
+    backupId,
+    manifestDigest,
+    lostWorkerFiles,
+  }: {
+    readonly backupId: string;
+    readonly manifestDigest: string;
+    readonly lostWorkerFiles: number;
+  }
+) =>
+  ({
+    severity: lostWorkerFiles > 0 ? 'warning' : 'info',
+    summary: [
+      `${name} ${backupId} sealed (${manifestDigest}).`,
+      ...(lostWorkerFiles > 0
+        ? [
+            `Files of finished Workers that were already missing or damaged: ${lostWorkerFiles}. workspace.backup-verify names them.`,
+          ]
+        : []),
+    ].join(' '),
+  }) as const;
 
 const WorkspaceExportRecordPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,

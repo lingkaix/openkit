@@ -221,7 +221,7 @@ describe('the stored records of the work of a Worker', () => {
     180_000
   );
 
-  it('keep what the Worker got, or no backup is made', async () => {
+  it('keep what the Worker got, also when a file of it is lost', async () => {
     // A-STO-30, A-STO-95
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
@@ -240,22 +240,22 @@ describe('the stored records of the work of a Worker', () => {
       replace(join(context, 'package.json')),
       replace(record),
     ];
-    // The past does not change with a file that is lost now.
+    // The past does not change with a file that is lost now, and a backup is made without it.
     for (const damage of damages)
-      expect(await answersAfter(core, task, [damage])).toEqual([digest, refused]);
+      expect(await answersAfter(core, task, [damage])).toEqual([digest, good]);
 
     // Up to 0.2.0-rc.4 the checkpoint named the request of the Task. A crash right after the start leaves none.
     const checkpoint = ['worker_turn_checkpoints', 'context_digest'] as const;
     for (const said of [sha256('the request of the Task'), null]) {
       const older = () => change(core, task.turnId, checkpoint, () => said);
       expect(await answersAfter(core, task, [older])).toEqual([digest, good]);
-      expect(await answersAfter(core, task, [older, replace(record)])).toEqual([null, refused]);
+      expect(await answersAfter(core, task, [older, replace(record)])).toEqual([null, good]);
     }
     const older = () => change(core, task.turnId, checkpoint, () => null);
     const unreadable = replace(record, (path) => mkdirSync(path));
     const [answer, backup] = await answersAfter(core, task, [older, unreadable]);
     expect(answer).toBeGreaterThanOrEqual(400);
-    expect(backup).toEqual(refused);
+    expect(backup).toEqual(good);
   }, 300_000);
 
   it('still name the places that an earlier release recorded', async () => {

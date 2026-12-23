@@ -136,6 +136,7 @@ export async function findWorkspaceDamage(input: Place): Promise<FileWorkerWorks
           !isProvenSqliteSidecarPath(path, databases) &&
           !LEFT_OUT_OF_COPIES.has(path.split('/')[0]!)
       );
+    // A lost file of a finished Worker is no damage here, because a backup is made without it.
     const unreadable = await readWorkspaceCopyDatabase(join(root, database), (tx) =>
       findUnreadableRecords(
         WORKSPACE_RECORDS,

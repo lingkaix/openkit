@@ -83800,6 +83800,10 @@
                     }
                   ]
                 },
+                "logicalModelId": {
+                  "type": "string",
+                  "minLength": 1
+                },
                 "reasoningEffort": {
                   "type": "string",
                   "enum": [
@@ -88037,6 +88041,10 @@
               }
             ]
           },
+          "logicalModelId": {
+            "type": "string",
+            "minLength": 1
+          },
           "reasoningEffort": {
             "type": "string",
             "enum": [
@@ -91807,6 +91815,10 @@
                 "type": "null"
               }
             ]
+          },
+          "logicalModelId": {
+            "type": "string",
+            "minLength": 1
           },
           "reasoningEffort": {
             "type": "string",
@@ -95793,6 +95805,10 @@
                 "type": "null"
               }
             ]
+          },
+          "logicalModelId": {
+            "type": "string",
+            "minLength": 1
           },
           "reasoningEffort": {
             "type": "string",
@@ -126974,6 +126990,10 @@
                   }
                 ]
               },
+              "logicalModelId": {
+                "type": "string",
+                "minLength": 1
+              },
               "reasoningEffort": {
                 "type": "string",
                 "enum": [
@@ -133995,6 +134015,10 @@
                     "type": "null"
                   }
                 ]
+              },
+              "logicalModelId": {
+                "type": "string",
+                "minLength": 1
               },
               "reasoningEffort": {
                 "type": "string",
@@ -148917,6 +148941,10 @@
                       "type": "null"
                     }
                   ]
+                },
+                "logicalModelId": {
+                  "type": "string",
+                  "minLength": 1
                 },
                 "reasoningEffort": {
                   "type": "string",
@@ -172758,6 +172786,10 @@
                   }
                 ]
               },
+              "logicalModelId": {
+                "type": "string",
+                "minLength": 1
+              },
               "reasoningEffort": {
                 "type": "string",
                 "enum": [
@@ -184104,6 +184136,36 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "lostWorkerFiles": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "turnId": {
+                          "type": "string",
+                          "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "missing",
+                            "damaged"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "turnId",
+                        "path",
+                        "state"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "Files that Core kept of the finished work of a Worker, and that were already lost when the backup was made. A restore does not bring them back."
                   }
                 },
                 "required": [
@@ -184111,7 +184173,8 @@
                   "snapshotRoots",
                   "omittedProjections",
                   "omittedVolumes",
-                  "externalDependencies"
+                  "externalDependencies",
+                  "lostWorkerFiles"
                 ],
                 "additionalProperties": false
               },
@@ -184539,6 +184602,36 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "lostWorkerFiles": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "turnId": {
+                          "type": "string",
+                          "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "missing",
+                            "damaged"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "turnId",
+                        "path",
+                        "state"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "Files that Core kept of the finished work of a Worker, and that were already lost when the backup was made. A restore does not bring them back."
                   }
                 },
                 "required": [
@@ -184546,7 +184639,8 @@
                   "snapshotRoots",
                   "omittedProjections",
                   "omittedVolumes",
-                  "externalDependencies"
+                  "externalDependencies",
+                  "lostWorkerFiles"
                 ],
                 "additionalProperties": false
               },
@@ -184983,6 +185077,36 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "lostWorkerFiles": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "turnId": {
+                          "type": "string",
+                          "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "missing",
+                            "damaged"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "turnId",
+                        "path",
+                        "state"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "Files that Core kept of the finished work of a Worker, and that were already lost when the backup was made. A restore does not bring them back."
                   }
                 },
                 "required": [
@@ -184990,7 +185114,8 @@
                   "snapshotRoots",
                   "omittedProjections",
                   "omittedVolumes",
-                  "externalDependencies"
+                  "externalDependencies",
+                  "lostWorkerFiles"
                 ],
                 "additionalProperties": false
               },
@@ -185455,6 +185580,36 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "lostWorkerFiles": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "turnId": {
+                          "type": "string",
+                          "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "missing",
+                            "damaged"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "turnId",
+                        "path",
+                        "state"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "Files that Core kept of the finished work of a Worker, and that were already lost when the backup was made. A restore does not bring them back."
                   }
                 },
                 "required": [
@@ -185462,7 +185617,8 @@
                   "snapshotRoots",
                   "omittedProjections",
                   "omittedVolumes",
-                  "externalDependencies"
+                  "externalDependencies",
+                  "lostWorkerFiles"
                 ],
                 "additionalProperties": false
               },
@@ -185995,6 +186151,36 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "lostWorkerFiles": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "turnId": {
+                          "type": "string",
+                          "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "missing",
+                            "damaged"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "turnId",
+                        "path",
+                        "state"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "Files that Core kept of the finished work of a Worker, and that were already lost when the backup was made. A restore does not bring them back."
                   }
                 },
                 "required": [
@@ -186002,7 +186188,8 @@
                   "snapshotRoots",
                   "omittedProjections",
                   "omittedVolumes",
-                  "externalDependencies"
+                  "externalDependencies",
+                  "lostWorkerFiles"
                 ],
                 "additionalProperties": false
               },
@@ -186472,6 +186659,36 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "lostWorkerFiles": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "turnId": {
+                          "type": "string",
+                          "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "missing",
+                            "damaged"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "turnId",
+                        "path",
+                        "state"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "Files that Core kept of the finished work of a Worker, and that were already lost when the backup was made. A restore does not bring them back."
                   }
                 },
                 "required": [
@@ -186479,7 +186696,8 @@
                   "snapshotRoots",
                   "omittedProjections",
                   "omittedVolumes",
-                  "externalDependencies"
+                  "externalDependencies",
+                  "lostWorkerFiles"
                 ],
                 "additionalProperties": false
               },
@@ -191041,5 +191259,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:c57f98e9e2444afc6ef6d7d11e6338574787db21b85af95cdf227aae3ef3a989"
+  "x-openkit-source-digest": "sha256:0845a72a6e88a47a106f659aadc66e37ba446490138f7cdba39526c25410fc28"
 }

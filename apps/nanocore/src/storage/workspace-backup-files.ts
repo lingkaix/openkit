@@ -39,6 +39,7 @@ import {
 import { assertWorkspaceArchiveFilePath } from './workspace-archive.js';
 import {
   isLiveLightAppBackupDbPath,
+  omissionOfWorkerFile,
   type ServerWorkspaceBackupManifest,
   ServerWorkspaceBackupManifestSchema,
   type ServerWorkspaceBackupOmission,
@@ -52,6 +53,7 @@ import {
   workspaceBackupDir,
 } from './workspace-backup-bundle.js';
 import {
+  type LostWorkerFile,
   leftOutOfCopies,
   UnreadableWorkspaceRecordsError,
   verifyWorkspaceCopy,
@@ -301,6 +303,14 @@ export interface ClosedCopy {
   readonly restored?: boolean | undefined;
 }
 
+/** A copy with its database at the place where every backup has it. */
+const portableCopy = (workspaceId: string, root: string, files: Iterable<string>): ClosedCopy => ({
+  workspaceId,
+  root,
+  databasePath: join(root, ...PORTABLE_WORKSPACE_DB_RELATIVE_PATH.split('/')),
+  files,
+});
+
 export function readClosedCopy<T>(
   input: ClosedCopy,
   read: (copy: WorkspaceCopy) => Promise<T>
@@ -312,15 +322,34 @@ export function readClosedCopy<T>(
   );
 }
 
-/** Reads a closed copy of a Workspace with the owners of its records. */
-export async function requireReadableCopy(input: ClosedCopy): Promise<void> {
+/**
+ * Reads a closed copy of a Workspace with the owners of its records. It refuses a copy with records
+ * that nobody can read, and names the files of finished Workers that are lost.
+ */
+async function findLostWorkerFiles(input: ClosedCopy): Promise<readonly LostWorkerFile[]> {
   try {
-    await readClosedCopy(input, (copy) => verifyWorkspaceCopy(WORKSPACE_RECORDS, copy));
+    return await readClosedCopy(input, (copy) => verifyWorkspaceCopy(WORKSPACE_RECORDS, copy));
   } catch (error) {
     if (!(error instanceof UnreadableWorkspaceRecordsError)) throw error;
     // The person who asked learns which records are damaged. Only the operator sees the details.
     console.warn(`Workspace ${input.workspaceId}: ${error.message}`, error.cause);
     throw new WorkerTaskError('recovery_required', error.message, { cause: error });
+  }
+}
+
+/** Refuses a copy that lost something, unless its manifest already names the loss. */
+export async function requireReadableCopy(
+  input: ClosedCopy,
+  omissions: readonly ServerWorkspaceBackupOmission[] = []
+): Promise<void> {
+  const named = new Set(omissions.map(({ what, reason }) => `${reason} ${what}`));
+  for (const file of await findLostWorkerFiles(input)) {
+    const { what, reason } = omissionOfWorkerFile(file);
+    if (named.has(`${reason} ${what}`)) continue;
+    throw new WorkerTaskError(
+      'recovery_required',
+      `A file that a Worker of this Workspace used is ${file.state}: ${file.path} of the Turn ${file.turnId}.`
+    );
   }
 }
 
@@ -332,12 +361,15 @@ export async function verifyReadableBackup(
     ...input,
     verifySqlite: verifyPortableSqliteIntegrity,
   });
-  await requireReadableCopy({
-    workspaceId: input.expectedWorkspaceId,
-    root: verified.bundleDir,
-    databasePath: join(verified.bundleDir, ...PORTABLE_WORKSPACE_DB_RELATIVE_PATH.split('/')),
-    files: verified.manifest.inventory.map((entry) => entry.path),
-  });
+  const { inventory, omissions } = verified.manifest;
+  await requireReadableCopy(
+    portableCopy(
+      input.expectedWorkspaceId,
+      verified.bundleDir,
+      inventory.map(({ path }) => path)
+    ),
+    omissions
+  );
   return verified;
 }
 
@@ -580,6 +612,14 @@ export async function captureWorkspaceBackupAsync(
     input,
     async (stageDir) => {
       const staged = await copyWorkspaceTree(walked, stageDir);
+      // The owners read the copy before its manifest is written, so the manifest names every loss.
+      const lost = await findLostWorkerFiles(
+        portableCopy(
+          workspaceId,
+          stageDir,
+          staged.files.map(({ path }) => path)
+        )
+      );
       return {
         knowledgeBaseIds: input.knowledgeBaseIds,
         inventory: [...staged.files],
@@ -590,11 +630,13 @@ export async function captureWorkspaceBackupAsync(
             what: `worker-volume:${volumeRef}`,
             reason: 'host-retained-volume-not-in-backup',
           })),
+          ...lost.map(omissionOfWorkerFile),
         ],
       };
     },
-    (stageDir) =>
-      verifyReadableBackup({
+    // The bundle still holds the bytes that the owners read.
+    async (stageDir) =>
+      verifyServerWorkspaceBackupBundleSync({
         bundleDir: stageDir,
         expectedWorkspaceId: workspaceId,
         expectedBackupId: input.backupId,
@@ -602,6 +644,7 @@ export async function captureWorkspaceBackupAsync(
         expectedPurposes: [purpose],
         expectedSourceGeneration: sourceGeneration,
         expectedRequest: request,
+        verifySqlite: verifyPortableSqliteIntegrity,
       })
   );
   return {

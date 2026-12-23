@@ -6,6 +6,7 @@ import { syncCanonicalDirectory } from '@openkit/storage';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { ensureDirectoriesTrackingCreated, removeTree } from './stored-trees.js';
 import {
+  lostWorkerFilesOf,
   type ServerWorkspaceBackupPurpose,
   type ServerWorkspaceBackupRequestBinding,
   verifyServerWorkspaceBackupSealSync,
@@ -52,6 +53,8 @@ export interface StoredWorkspaceBackup {
   readonly capturedRevision: number;
   readonly request: ServerWorkspaceBackupRequestBinding | null;
   readonly manifestDigest: string;
+  /** How many files of finished Workers were lost when the backup was made. */
+  readonly lostWorkerFiles: number;
 }
 
 /** Lists the backups of a Workspace, the newest first, and names what is no readable backup. */
@@ -75,7 +78,11 @@ export function listWorkspaceBackups({
         mayBeAsFound: true,
       });
       const { purpose, createdAt, capturedRevision, request } = manifest;
-      backups.push({ backupId, purpose, createdAt, capturedRevision, request, manifestDigest });
+      const lostWorkerFiles = lostWorkerFilesOf(manifest).length;
+      backups.push({
+        ...{ backupId, purpose, createdAt, capturedRevision, request, manifestDigest },
+        lostWorkerFiles,
+      });
     } catch {
       unreadable.push(backupId);
     }

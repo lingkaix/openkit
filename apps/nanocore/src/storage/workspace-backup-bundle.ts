@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { resolveDataRootPath } from './fs-layout.js';
 import { LIGHT_APP_DB_BASENAME, PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from './migrate.js';
 import { assertWorkspaceArchiveFilePath } from './workspace-archive.js';
+import type { LostWorkerFile } from './workspace-copy.js';
 
 /** Root manifest of a Workspace backup. */
 export const WORKSPACE_BACKUP_MANIFEST_FILE = 'manifest.json';
@@ -122,6 +123,30 @@ export const ServerWorkspaceBackupOmissionSchema = z
   })
   .strict();
 export type ServerWorkspaceBackupOmission = z.infer<typeof ServerWorkspaceBackupOmissionSchema>;
+
+const LOST_WORKER_FILE = /^worker-file:([^:]+):([\s\S]+)$/;
+
+/** Names a lost file of a finished Worker among the things that a backup does not hold. */
+export const omissionOfWorkerFile = ({
+  turnId,
+  path,
+  state,
+}: LostWorkerFile): ServerWorkspaceBackupOmission => ({
+  what: `worker-file:${turnId}:${path}`,
+  reason: state,
+});
+
+/** The files of finished Workers that were already lost when the backup was made. */
+export function lostWorkerFilesOf({
+  omissions,
+}: Pick<ServerWorkspaceBackupManifest, 'omissions'>): LostWorkerFile[] {
+  return omissions.flatMap(({ what, reason }) => {
+    const [, turnId, path] = LOST_WORKER_FILE.exec(what) ?? [];
+    return turnId && path
+      ? [{ turnId, path, state: reason === 'missing' ? 'missing' : 'damaged' }]
+      : [];
+  });
+}
 
 /**
  * A state of a Workspace that Core could not read, kept as it was found before a restore replaced

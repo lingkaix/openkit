@@ -32,10 +32,11 @@ import {
   assertWorkspaceArchiveFilePath,
   workspaceArchiveHeader,
 } from './storage/workspace-archive.js';
-import type {
-  ServerWorkspaceBackupManifest,
-  ServerWorkspaceBackupPurpose,
-  ServerWorkspaceBackupRequestBinding,
+import {
+  lostWorkerFilesOf,
+  type ServerWorkspaceBackupManifest,
+  type ServerWorkspaceBackupPurpose,
+  type ServerWorkspaceBackupRequestBinding,
 } from './storage/workspace-backup-bundle.js';
 import { coreTarget } from './storage/workspace-target.js';
 import {
@@ -187,6 +188,7 @@ export function buildSnapshotReport(input: {
         omittedProjections,
         omittedVolumes,
         externalDependencies,
+        lostWorkerFiles: lostWorkerFilesOf(input.manifest),
       },
       source: { kind: 'live-workspace' },
       interruptedTurnIds: [...(input.interruptedTurnIds ?? [])],
@@ -385,6 +387,7 @@ export async function captureWorkspaceBackupOffMain(
           requestId: publicRequestId,
           manifestDigest: captured.published.manifestDigest,
           capturedRevision: captured.capturedRevision,
+          lostWorkerFiles: lostWorkerFilesOf(captured.published.manifest).length,
         });
       }
 

@@ -97,7 +97,7 @@ export function createDailyWorkspaceBackups({
     const { backups } = await fileWorkerListWorkspaceBackups(scope(workspaceId), shutdown);
     const [newest, ...earlier] = backups.filter(isDaily);
     if (!newest) return;
-    const { backupId, manifestDigest, capturedRevision } = newest;
+    const { backupId, manifestDigest, capturedRevision, lostWorkerFiles } = newest;
     const client = getCoreStorageClient(dataRoot);
     await client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.backupRecordDaily, {
       caller: CORE_CALLER,
@@ -105,6 +105,7 @@ export function createDailyWorkspaceBackups({
       backupId,
       manifestDigest,
       capturedRevision,
+      lostWorkerFiles,
     });
     const tooMany = earlier.slice(KEPT_DAILY_BACKUPS - 1);
     if (tooMany.length === 0) return;

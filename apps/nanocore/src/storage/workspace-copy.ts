@@ -17,9 +17,29 @@ import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table
 /** A file of a copy that is missing or holds other bytes. The path is relative to the Workspace. */
 export class WorkspaceCopyFileError extends Error {}
 
+/**
+ * A file that Core kept of the finished work of a Worker, and that a copy does not have as it was.
+ * Nobody can bring it back, so the copy is made without it and names it.
+ */
+export interface LostWorkerFile {
+  readonly turnId: string;
+  /** Relative to the Workspace. */
+  readonly path: string;
+  readonly state: 'missing' | 'damaged';
+}
+
+/** What a record says of the bytes of a file. */
+interface FileBytes {
+  readonly contentDigest: string;
+  readonly byteLength?: number | undefined;
+}
+
 /** One closed copy of a Workspace. */
 export class WorkspaceCopy<T extends StorageReadTx = StorageReadTx> {
   readonly owner: ContentOwner;
+  /** What the owners found lost while they read their records. */
+  readonly lostWorkerFiles: LostWorkerFile[] = [];
+  readonly #measured = new Map<string, ReturnType<typeof measureCanonicalFile>>();
 
   constructor(
     readonly workspaceId: string,
@@ -63,16 +83,28 @@ export class WorkspaceCopy<T extends StorageReadTx = StorageReadTx> {
     return readCanonicalTextFile(this.requireFile(path));
   }
 
+  /** The size and the digest of a file, or null when the copy does not have it. */
+  measure(path: string): ReturnType<typeof measureCanonicalFile> | null {
+    if (!this.files.has(path)) return null;
+    const measured = this.#measured.get(path) ?? measureCanonicalFile(this.requireFile(path));
+    this.#measured.set(path, measured);
+    return measured;
+  }
+
+  /** Whether a file holds the bytes that its record describes. */
+  stateOf(path: string, expected: FileBytes): 'whole' | LostWorkerFile['state'] {
+    const found = this.measure(path);
+    if (!found) return 'missing';
+    return found.contentDigest === expected.contentDigest &&
+      (expected.byteLength === undefined || found.byteLength === expected.byteLength)
+      ? 'whole'
+      : 'damaged';
+  }
+
   /** Proves that a file holds the bytes that its record describes. */
-  requireBytes(
-    path: string,
-    expected: { readonly contentDigest: string; readonly byteLength?: number | undefined }
-  ): void {
-    const { contentDigest, byteLength } = measureCanonicalFile(this.requireFile(path));
-    if (
-      contentDigest !== expected.contentDigest ||
-      (expected.byteLength !== undefined && byteLength !== expected.byteLength)
-    )
+  requireBytes(path: string, expected: FileBytes): void {
+    this.requireFile(path);
+    if (this.stateOf(path, expected) !== 'whole')
       throw new WorkspaceCopyFileError(`${path} does not hold the bytes of its record.`);
   }
 }
@@ -219,13 +251,14 @@ export async function findUnreadableRecords(
   return unreadable;
 }
 
-/** Refuses a copy with records that cannot be read. */
+/** Refuses a copy with records that cannot be read, and names the lost files of finished Workers. */
 export async function verifyWorkspaceCopy(
   all: readonly WorkspaceRecords[],
   copy: WorkspaceCopy
-): Promise<void> {
+): Promise<readonly LostWorkerFile[]> {
   const [first] = await findUnreadableRecords(all, copy);
   if (first) throw first;
+  return copy.lostWorkerFiles;
 }
 
 /** Lets every owner change its records in a private restore, each in a write of its own. */

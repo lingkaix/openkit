@@ -107,14 +107,52 @@ export function readKeptContext(recordText: string, manifestText: string): KeptC
   const { contextPackageDigest: digest, ...record } = recorded;
   const manifestBytes = Buffer.from(manifestText, 'utf8');
   if (digestOfContext(record, manifestBytes) !== digest) return null;
-  const search = record.knowledgeSelectionInput;
+  return { record, files: keptFiles(manifest, manifestBytes), trace: traceOf(record), digest };
+}
+
+/** The search that a record names. */
+// biome-ignore lint/suspicious/noExplicitAny: a stored record is checked by its digest, not by its type.
+function traceOf({ knowledgeSelectionInput: search }: any): KeptContext['trace'] {
+  return search
+    ? { reference: search.retrievalTraceRef, contentDigest: search.retrievalTraceDigest }
+    : null;
+}
+
+/** The name of the record and of the index of a package, and what became of them. */
+type PartState = 'whole' | 'missing' | 'damaged';
+
+/** What a package still names after its record or its index was lost. Nothing proves it. */
+export interface ContextRemains {
+  readonly record: PartState;
+  readonly index: PartState;
+  readonly files: readonly FileEntry[];
+  readonly trace: KeptContext['trace'];
+}
+
+/**
+ * Reads what is left of a package that `readKeptContext` cannot read. A text is null when its file is
+ * missing. When both can be read and do not agree, nobody can tell which one is damaged.
+ */
+export function readContextRemains(
+  recordText: string | null,
+  manifestText: string | null
+): ContextRemains {
+  const record = recordText === null ? null : parsed(recordText);
+  const manifest = manifestText === null ? null : parsed(manifestText);
+  const isIndex = Array.isArray(manifest?.fileInventory);
+  const stateOf = (text: string | null, isReadable: boolean): PartState =>
+    text === null ? 'missing' : isReadable ? 'whole' : 'damaged';
+  const states = { record: stateOf(recordText, !!record), index: stateOf(manifestText, isIndex) };
+  const agree = states.record !== 'whole' || states.index !== 'whole';
   return {
-    record,
-    files: keptFiles(manifest, manifestBytes),
-    trace: search
-      ? { reference: search.retrievalTraceRef, contentDigest: search.retrievalTraceDigest }
-      : null,
-    digest,
+    ...(agree ? states : { record: 'damaged', index: 'damaged' }),
+    files: isIndex
+      ? manifest.fileInventory.filter(
+          (file: Partial<FileEntry> | null) =>
+            typeof file?.path === 'string' && typeof file.contentDigest === 'string'
+        )
+      : [],
+    trace: record ? traceOf(record) : null,
   };
 }
 

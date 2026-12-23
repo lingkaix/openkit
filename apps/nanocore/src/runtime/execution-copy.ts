@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
@@ -33,8 +32,9 @@ import {
   readKeptExecutionStep,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
+import { expectWorkerFile } from './kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
-import { contextPathRef, readKeptContext } from './worker-context-format.js';
+import { contextPathRef, readContextRemains, readKeptContext } from './worker-context-format.js';
 import { verifyTranscriptRecord } from './worker-transcript-evidence.js';
 
 type StoredPayload = Parameters<typeof readPayload>[0];
@@ -115,12 +115,12 @@ const workers: WorkspaceRecords = {
     )) {
       const record = runtimeEvidenceFromRow(row);
       if (record.phase === 'transcript-collection')
-        verifyTranscriptRecord(
-          copy.tx,
-          record,
-          packages,
-          (file) => statSync(copy.requireFile(`evidence/backend/${file}`)).size
-        );
+        verifyTranscriptRecord(copy.tx, record, packages, (file, contentDigest) => {
+          const path = `evidence/backend/${file}`;
+          return copy.stateOf(path, { contentDigest }) === 'whole'
+            ? copy.measure(path)!.byteLength
+            : null;
+        });
     }
   },
   exports: {
@@ -154,40 +154,69 @@ const hasContext = ({ snapshot }: { readonly snapshot: AgentEnvironmentPackage }
  * What each Worker got to read, and which pages Core found for a Thread.
  *
  * A package counts from the moment that its Worker took it. Its record, its index and its files lie
- * outside the database and can be lost, so a copy needs all of them with their bytes. What Core only
- * placed for a Worker that never started is copied as it is.
+ * outside the database and can be lost, so a copy looks for all of them with their bytes. It names
+ * what is lost of a Worker whose work ended, and refuses for a Worker that can still need the file.
+ * What Core only placed for a Worker that never started is copied as it is.
  */
 const contexts: WorkspaceRecords = {
   name: 'Context Packages of Workers',
   tables: [],
   paths: ['threads'],
   verify: async (copy) => {
-    for (const path of copy.filesBelow('threads'))
-      if (RETRIEVAL_TRACE.test(path))
-        readRetainedV1(JSON.parse(copy.readText(path)), (trace) => trace);
     const withContext = new Set(
       (await packagesOf(copy)).filter(hasContext).map(({ turnId }) => turnId)
     );
+    const taken = new Set<string>();
     for (const { threadId, turnId, digest } of listTakenContextsInTx(copy.tx)) {
       const directory = contextPathRef(threadId, turnId);
-      const path = `${directory}.json`;
+      const recordPath = `${directory}.json`;
+      const indexPath = `${directory}/package.json`;
       // Some releases placed no context, and kept no record of it.
-      if (!digest && !withContext.has(turnId) && !copy.files.has(path)) continue;
-      const context = readKeptContext(
-        copy.readText(path),
-        copy.readText(`${directory}/package.json`)
-      );
-      if (!context || (digest && context.digest !== digest))
+      if (!digest && !withContext.has(turnId) && !copy.files.has(recordPath)) continue;
+      taken.add(turnId);
+      const expect = (path: string, state: ReturnType<WorkspaceCopy['stateOf']>) =>
+        expectWorkerFile(copy, turnId, path, state);
+      const textOf = (path: string) => (copy.files.has(path) ? copy.readText(path) : null);
+      const [record, index] = [textOf(recordPath), textOf(indexPath)];
+      const context = record === null || index === null ? null : readKeptContext(record, index);
+      if (context && digest && context.digest !== digest)
         throw new WorkspaceCopyFileError(
-          `${path} does not describe the package that the Worker of the Turn ${turnId} got.`
+          `${recordPath} does not describe the package that the Worker of the Turn ${turnId} got.`
         );
-      for (const file of context.files) copy.requireBytes(`${directory}/${file.path}`, file);
-      const { trace } = context;
+      const remains = context ? null : readContextRemains(record, index);
+      if (remains) {
+        expect(recordPath, remains.record);
+        expect(indexPath, remains.index);
+      }
+      const { files, trace } = (context ?? remains)!;
+      for (const file of files) {
+        const path = `${directory}/${file.path}`;
+        if (path !== indexPath) expect(path, copy.stateOf(path, file));
+      }
       if (!trace) continue;
       const tracePath = retrievalTraceRelativePath(trace.reference);
-      // An older record names the trace and not its bytes.
-      if (trace.contentDigest) copy.requireBytes(tracePath, { contentDigest: trace.contentDigest });
-      else copy.requireFile(tracePath);
+      const { contentDigest } = trace;
+      expect(
+        tracePath,
+        // An older record names the trace and not its bytes.
+        contentDigest
+          ? copy.stateOf(tracePath, { contentDigest })
+          : copy.files.has(tracePath)
+            ? 'whole'
+            : 'missing'
+      );
+    }
+
+    const lost = new Set(copy.lostWorkerFiles.map(({ path }) => path));
+    for (const path of copy.filesBelow('threads')) {
+      if (!RETRIEVAL_TRACE.test(path) || lost.has(path)) continue;
+      try {
+        readRetainedV1(JSON.parse(copy.readText(path)), (trace) => trace);
+      } catch (error) {
+        const turnId = /\/turns\/([^/]+)\//.exec(path)?.[1];
+        if (!(error instanceof SyntaxError) || !turnId || !taken.has(turnId)) throw error;
+        expectWorkerFile(copy, turnId, path, 'damaged');
+      }
     }
   },
   exports: {

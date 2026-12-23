@@ -650,6 +650,17 @@ export const WorkspaceSnapshotReportSchema = z.strictObject({
             availability: z.enum(['available', 'unavailable', 'omitted']),
           })
         ),
+        lostWorkerFiles: z
+          .array(
+            z.strictObject({
+              turnId: TurnIdSchema,
+              path: snapshotText,
+              state: z.enum(['missing', 'damaged']),
+            })
+          )
+          .describe(
+            'Files that Core kept of the finished work of a Worker, and that were already lost when the backup was made. A restore does not bring them back.'
+          ),
       }),
       source: z
         .discriminatedUnion('kind', [

@@ -213,7 +213,7 @@ export async function verifyPlacedWorkspaceRestore(input: {
   readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
 }): Promise<FileWorkerVerifyPlacedRestoreResult> {
   const { dataRoot, workspaceId, w7Revision } = input;
-  verifyServerWorkspaceBackupSealSync({
+  const { manifest } = verifyServerWorkspaceBackupSealSync({
     bundleDir: resolveDataRootPath(
       dataRoot,
       'server',
@@ -239,13 +239,16 @@ export async function verifyPlacedWorkspaceRestore(input: {
     );
   }
   const databasePath = workspaceGenerationPath(liveDir, workspaceId, input.nextGeneration);
-  await requireReadableCopy({
-    workspaceId,
-    root: liveDir,
-    databasePath,
-    files: placed.files.map(({ path }) => path),
-    restored: true,
-  });
+  await requireReadableCopy(
+    {
+      workspaceId,
+      root: liveDir,
+      databasePath,
+      files: placed.files.map(({ path }) => path),
+      restored: true,
+    },
+    manifest.omissions
+  );
 
   const live = lstatSync(liveDir, { bigint: true });
   const database = lstatSync(databasePath, { bigint: true });

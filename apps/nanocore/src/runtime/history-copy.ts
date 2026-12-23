@@ -44,6 +44,7 @@ import {
   decodeTurnRow,
   historyIntegrityError,
 } from './history-records.js';
+import { expectWorkerFile } from './kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
 import { OBSERVATION_RECORDS, type ObservationRow } from './turn-observation-records.js';
 import { readKeptObservation, readObservationCutoff } from './turn-observations.js';
@@ -325,10 +326,13 @@ const evidence: WorkspaceRecords = {
       }
       if (bundle.rawEvidenceRefs.length !== bundle.contentDigests.length)
         throw historyIntegrityError('evidence-files');
+      const { sourceKind, turnId } = bundle;
       bundle.rawEvidenceRefs.forEach(({ ref }, index) => {
-        copy.requireBytes(`${EVIDENCE}/${bundle.id}/${ref}`, {
-          contentDigest: bundle.contentDigests[index]!,
-        });
+        const path = `${EVIDENCE}/${bundle.id}/${ref}`;
+        const expected = { contentDigest: bundle.contentDigests[index]! };
+        if (sourceKind === 'worker-transcript' && turnId)
+          expectWorkerFile(copy, turnId, path, copy.stateOf(path, expected));
+        else copy.requireBytes(path, expected);
       });
     }
     for (const row of copy.rows<RuntimeEvidenceRow>(

@@ -164,8 +164,8 @@ export function verifyTranscriptRecord(
   tx: StorageReadTx,
   record: RuntimeEvidence,
   packages: readonly StartingPackage[],
-  /** Size of a file that the bundle keeps. */
-  sizeOf: (path: string) => number
+  /** Size of a file that the bundle keeps, or null when the file is lost. */
+  sizeOf: (path: string, digest: string) => number | null
 ): void {
   const disagrees = (check: string): never => {
     throw historyIntegrityError(`transcript-${check}`);
@@ -208,7 +208,9 @@ export function verifyTranscriptRecord(
     if (!record.contentDigests.includes(digest)) disagrees('digest');
     // Core that ended before the Turn did kept the file and cannot say how large it was.
     if (!file && record.outcome === 'unknown') return;
-    if (file?.digest !== digest || file.size !== sizeOf(`${bundleId}/${ref}`)) disagrees('file');
+    const size = sizeOf(`${bundleId}/${ref}`, digest);
+    // The owner of the evidence says what a lost file means for the copy.
+    if (file?.digest !== digest || (size !== null && file.size !== size)) disagrees('file');
   });
 }
 
