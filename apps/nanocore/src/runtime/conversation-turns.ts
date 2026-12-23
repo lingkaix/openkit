@@ -12,6 +12,7 @@ import {
 } from './conversation-worker-turn-operations.js';
 import type { TurnMetadata } from './history-records.js';
 import type { WorkerTurnFacts } from './turn-command-operations.js';
+import { requireTurnFiles } from './turn-files.js';
 import { type HistoryScope, historyTarget, type WorkspaceHistoryScope } from './work-history.js';
 
 /** One message as its sender gives it; the History scope adds where it goes. */
@@ -34,13 +35,18 @@ export async function submitConversationTurn(
   return { turn: value, replayed };
 }
 
-/** Tells whether this message was accepted before. The same request with other content is refused. */
+/**
+ * Tells whether this message was accepted before. The same request with other content is refused, and
+ * so is a message whose files Core lost: a repeat never repairs them.
+ */
 export async function isConversationTurnSubmitted(
   scope: WorkspaceHistoryScope,
   message: ConversationMessage
 ): Promise<boolean> {
   const client = getCoreStorageClient(scope.dataRoot);
-  return (await client.findReplay(...(await submission(scope, message)))) !== null;
+  const found = await client.findReplay(...(await submission(scope, message)));
+  if (found) await requireTurnFiles(scope, found.value, message.fileInputs);
+  return found !== null;
 }
 
 async function submission<T extends object>(scope: WorkspaceHistoryScope, message: T) {
@@ -75,13 +81,14 @@ export async function giveToWorker(
   return (await client.write(...(await workerSubmission(scope, message, facts)))).value;
 }
 
-/** The Turn that this message started before, or null. The same request with other content is refused. */
+/** The Turn that this message started before, or null. It refuses as `isConversationTurnSubmitted` does. */
 export async function findWorkerMessage(
   scope: WorkspaceHistoryScope,
   message: WorkerMessage
 ): Promise<TurnMetadata | null> {
   const client = getCoreStorageClient(scope.dataRoot);
   const found = await client.findReplay(...(await workerSubmission(scope, message, null)));
+  if (found) await requireTurnFiles(scope, found.value, message.fileInputs);
   return found && found.value;
 }
 

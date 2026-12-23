@@ -177,6 +177,11 @@ export interface WorkspaceRecords {
   readonly paths: readonly string[];
   /** Directories that no copy holds, because Core makes them again or keeps nothing in them. */
   readonly leftOut?: readonly string[] | undefined;
+  /**
+   * Removes files below `root` that a write put there before it failed to commit. No record names
+   * them, so they are nobody's. It runs while nobody writes: when Core starts, and before a copy.
+   */
+  readonly removeUnaccepted?: ((tx: StorageReadTx, root: string) => void) | undefined;
   /** Reads every record that the owner relies on, and throws when one cannot be read. */
   readonly verify: (copy: WorkspaceCopy) => void | Promise<void>;
   /**
@@ -210,6 +215,15 @@ export function ownersOf(all: readonly WorkspaceRecords[], file: string): string
       ? file.startsWith(path.slice(0, -1))
       : file === path || file.startsWith(`${path}/`);
   return all.flatMap(({ name, paths }) => paths.filter(covers).map(() => name));
+}
+
+/** Removes what no owner accepted from the place of a Workspace. Nobody writes to it meanwhile. */
+export function removeUnacceptedFiles(
+  all: readonly WorkspaceRecords[],
+  tx: StorageReadTx,
+  root: string
+): void {
+  for (const { removeUnaccepted } of all) removeUnaccepted?.(tx, root);
 }
 
 /** Directories at the top of a Workspace that no copy holds. */

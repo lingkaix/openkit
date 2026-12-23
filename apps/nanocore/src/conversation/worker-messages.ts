@@ -56,10 +56,14 @@ export function createWorkerMessages(admission: TurnAdmission) {
       const admitted = () => {
         const target = requireTarget();
         // The whole Workspace sees a Task, so nothing leaves a private conversation unasked (`A-POL-53`).
-        if (newTask && thread.visibility === 'private' && !request.fileHandoffConfirmed)
+        const leaves = newTask && thread.visibility === 'private';
+        const handsOver = request.fileInputs?.length && target.requiresFileHandoffConfirmation;
+        if ((leaves || handsOver) && !request.fileHandoffConfirmed)
           throw new OperationError(
             'file_handoff_confirmation_required',
-            'The whole Workspace can see a Task. Confirm that this message may leave your private conversation.',
+            leaves
+              ? 'The whole Workspace can see a Task. Confirm that this message may leave your private conversation.'
+              : 'A Worker gets these files in a new Task. Confirm the message and its files.',
             403
           );
         const agentId = newTask ? agentOfWorkspaceWorker(targetRef) : threadAgentId;

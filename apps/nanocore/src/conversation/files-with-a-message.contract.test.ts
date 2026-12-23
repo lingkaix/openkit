@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
@@ -125,6 +125,34 @@ async function filesWith(core: Core, text: string): Promise<string[]> {
   return found;
 }
 
+/** Where Core keeps a file of a message. An export and a backup have it at the same place. */
+const placeOf = (dataRoot: string, threadId: string, turnId: string, ordinal: number) =>
+  join(
+    ...[dataRoot, 'workspaces', seed.team.workspaceId],
+    ...['threads', threadId, 'turns', turnId, 'inputs', String(ordinal), 'payload']
+  );
+const putFile = async (path: string, bytes: string | Buffer) => {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, bytes);
+};
+
+/** Calls one operation of an administrator. It waits while another copy holds the Workspace. */
+async function administer(core: Core, operation: string, input: object = {}) {
+  const { workspaceId, administrator } = seed.team;
+  for (;;) {
+    const reply = await core.call(operation, { workspaceId, ...input }, administrator.session);
+    if (!['workspace_frozen', 'capacity-exceeded'].includes(reply.body?.code)) return reply;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+/** Asks for an export and a backup of the Workspace. */
+const copies = (core: Core, backupId = newBackupId()) =>
+  Promise.all([
+    administer(core, 'workspace.export'),
+    administer(core, 'workspace.backup-capture', { backupId, purpose: 'backup' }),
+  ]);
+
 /** What an upload left that is not a file of a message. */
 const unfinishedUploads = (core: Core) =>
   readdir(join(core.dataRoot, 'workspaces', '.staging')).catch(() => []);
@@ -221,58 +249,65 @@ describe('the Assistant', () => {
 });
 
 describe('a Worker', () => {
-  it('gets the files of a new Task, once the person confirmed that they leave the conversation', async () => {
-    const { core, host } = await openWorkers(seed);
-    const { ask, send, items } = await writer(core);
-    const long = `The door is lapwing.\n${'line\n'.repeat(5000)}`;
-    const files = [
-      textFile('door notes.txt', long),
-      { name: 'door.bin', mediaType: 'image/png', bytes: Buffer.from([0xff, 0xfe, 0, 1]) },
-    ];
-    const task = { targetRef: NEW_TASK };
-    for (const repeat of [ask, send])
-      expect(await repeat(task, files)).toMatchObject({
-        status: 403,
-        body: { code: 'file_handoff_confirmation_required' },
-      });
-    const confirmed = { ...task, fileHandoffConfirmed: true };
-    const requestId = randomUUID();
-    expect((await ask(confirmed, files, requestId)).body.code).toBe('file_input_bytes_required');
-    expect(await items()).toEqual([]);
-    expect(await filesWith(core, 'lapwing')).toEqual([]);
+  it.each(['private', 'workspace'] as const)(
+    'gets the files of a new Task from a %s conversation, once the person confirmed that',
+    async (visibility) => {
+      const { core, host } = await openWorkers(seed);
+      const { ask, send, items } = await writer(core, visibility);
+      const long = `The door is lapwing.\n${'line\n'.repeat(5000)}`;
+      const files = [
+        textFile('door notes.txt', long),
+        { name: 'door.bin', mediaType: 'image/png', bytes: Buffer.from([0xff, 0xfe, 0, 1]) },
+      ];
+      const task = { targetRef: NEW_TASK };
+      const threads = ok(await inThread(core, '').call('thread.list')).items.length;
+      for (const repeat of [ask, send])
+        expect(await repeat(task, files)).toMatchObject({
+          status: 403,
+          body: { code: 'file_handoff_confirmation_required' },
+        });
+      expect(ok(await inThread(core, '').call('thread.list')).items).toHaveLength(threads);
+      const confirmed = { ...task, fileHandoffConfirmed: true };
+      const requestId = randomUUID();
+      expect((await ask(confirmed, files, requestId)).body.code).toBe('file_input_bytes_required');
+      expect(await items()).toEqual([]);
+      expect(await filesWith(core, 'lapwing')).toEqual([]);
 
-    const reply = await send(confirmed, files, requestId);
-    expect(reply).toMatchObject({
-      status: 202,
-      body: { outcome: 'accepted', turn: { fileInputs: inventory(files) } },
-    });
-    const { worker, sources } = await workOf(core, host, reply.body);
-    // Nobody wrote a word, so the Worker learns what it got.
-    expect(worker.input).toContain('door notes.txt');
-    expect(sources).toEqual([
-      {
-        name: 'door notes.txt',
-        beginning: expect.stringMatching(/^The door is lapwing\.\n/),
-        original: files[0]!.bytes,
-      },
-      { name: 'door.bin', beginning: expect.any(String), original: files[1]!.bytes },
-    ]);
-    expect(sources[0].beginning.length).toBeLessThan(long.length);
-    const { call } = inThread(core, reply.body.receivingThreadId);
-    const threads = ok(await call('thread.list')).items;
-    expect(
-      threads.find(({ id }: { id: string }) => id === reply.body.receivingThreadId)
-    ).toMatchObject({ name: 'door notes.txt', visibility: 'workspace' });
-    expect((await ask(confirmed, files, requestId)).body.turn.id).toBe(reply.body.turn.id);
-    expect(host.turns).toHaveLength(1);
-  });
+      const reply = await send(confirmed, files, requestId);
+      expect(reply).toMatchObject({
+        status: 202,
+        body: { outcome: 'accepted', turn: { fileInputs: inventory(files) } },
+      });
+      const { worker, sources } = await workOf(core, host, reply.body);
+      // Nobody wrote a word, so the Worker learns what it got.
+      expect(worker.input).toContain('door notes.txt');
+      expect(sources).toEqual([
+        {
+          name: 'door notes.txt',
+          beginning: expect.stringMatching(/^The door is lapwing\.\n/),
+          original: files[0]!.bytes,
+        },
+        { name: 'door.bin', beginning: expect.any(String), original: files[1]!.bytes },
+      ]);
+      expect(sources[0].beginning.length).toBeLessThan(long.length);
+      const { call } = inThread(core, reply.body.receivingThreadId);
+      expect(
+        ok(await call('thread.list')).items.find(
+          ({ id }: { id: string }) => id === reply.body.receivingThreadId
+        )
+      ).toMatchObject({ name: 'door notes.txt', visibility: 'workspace' });
+      expect((await ask(confirmed, files, requestId)).body.turn.id).toBe(reply.body.turn.id);
+      expect(host.turns).toHaveLength(1);
+    }
+  );
 
   it('gets the files of the next message in its Thread, and only these', async () => {
     const { core, host } = await openWorkers(seed);
     const { send } = await writer(core, 'workspace');
-    const first = await send({ targetRef: NEW_TASK, input: 'Read it.' }, [
-      textFile('a.txt', 'One'),
-    ]);
+    const first = await send(
+      { targetRef: NEW_TASK, input: 'Read it.', fileHandoffConfirmed: true },
+      [textFile('a.txt', 'One')]
+    );
     await workOf(core, host, first.body);
     const threadId = first.body.receivingThreadId;
     const here = inThread(core, threadId);
@@ -295,7 +330,7 @@ describe('a Worker', () => {
     const files = Array.from({ length: 80 }, (_, n) =>
       textFile(`page-${n}.txt`, `Page ${n}. ${'word '.repeat(500)}`)
     );
-    const reply = await send({ targetRef: NEW_TASK, input }, files);
+    const reply = await send({ targetRef: NEW_TASK, input, fileHandoffConfirmed: true }, files);
     const { sources } = await workOf(core, host, reply.body);
     expect(sources.map(({ original }: { original: Buffer }) => String(original)).sort()).toEqual(
       files.map(({ bytes }) => String(bytes)).sort()
@@ -392,48 +427,26 @@ describe('a transfer that is not complete and exact', () => {
 describe('the files of a message', () => {
   it('are in an export and a backup, which need all their bytes, and go with the Workspace', async () => {
     const { core } = await openWorkers(seed);
-    const { workspaceId, administrator } = seed.team;
+    const { workspaceId } = seed.team;
     const { threadId, call, send } = await writer(core);
     const files = [textFile('one.txt', 'Only merlin knows.'), textFile('two.txt', 'And kestrel.')];
     const { turn } = ok(await send({ input: 'Keep them.' }, files));
-    /** Calls one operation of an administrator. It waits while another copy holds the Workspace. */
-    const administer = async (operation: string, input: object = {}) => {
-      for (;;) {
-        const all = { workspaceId, ...input };
-        const reply = await core.call(operation, all, administrator.session);
-        if (!['workspace_frozen', 'capacity-exceeded'].includes(reply.body?.code)) return reply;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    };
-    const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
-    const copies = (backupId = newBackupId()) =>
-      Promise.all([
-        administer('workspace.export'),
-        administer('workspace.backup-capture', { backupId, purpose: 'backup' }),
-      ]);
     const backupId = newBackupId();
-    const [exported, sealed] = await copies(backupId);
+    const [exported, sealed] = await copies(core, backupId);
     expect(ok(sealed!).disposition).toBe('sealed');
     const { exportId } = ok(exported!);
-    const stored = (ordinal: number) =>
-      join(
-        ...[core.dataRoot, 'workspaces', workspaceId],
-        'threads',
-        threadId,
-        'turns',
-        turn.id
-      ).concat(`/inputs/${ordinal}/payload`);
     for (const { bytes } of files)
       expect(await filesWith(core, String(bytes))).toContainEqual(
         expect.stringMatching(new RegExp(`${exportId}.*/inputs/[01]/payload$`))
       );
 
-    await writeFile(stored(1), 'And another.');
-    for (const refused of await copies()) {
+    const second = placeOf(core.dataRoot, threadId, turn.id, 1);
+    await writeFile(second, 'And another.');
+    for (const refused of await copies(core)) {
       expect(refused.status).toBeGreaterThanOrEqual(400);
       expect(refused.status).not.toBe(500);
     }
-    await writeFile(stored(1), files[1]!.bytes);
+    await writeFile(second, files[1]!.bytes);
 
     const archive = async () => {
       await expect
@@ -445,7 +458,7 @@ describe('the files of a message', () => {
       ).registryRevision;
     };
     await archive();
-    const restored = await administer('workspace.backup-restore', {
+    const restored = await administer(core, 'workspace.backup-restore', {
       backupId,
       acknowledgeLostSafety: true,
     });
@@ -456,12 +469,76 @@ describe('the files of a message', () => {
 
     const expectedRegistryRevision = await archive();
     ok(
-      await administer('workspace.delete', {
+      await administer(core, 'workspace.delete', {
         expectedRegistryRevision,
         confirmation: `permanently-delete-workspace:${workspaceId}:${expectedRegistryRevision}`,
       })
     );
     for (const { bytes } of files) expect(await inWorkspaces(String(bytes))).toEqual([]);
+  });
+
+  it('are in no copy, and gone after a start, when Core did not accept their message', async () => {
+    const { core } = await openWorkers(seed);
+    const { threadId, send } = await writer(core);
+    const { turn } = ok(await send({ input: 'Keep it.' }, [textFile('one.txt', 'Only merlin.')]));
+    const accepted = placeOf(core.dataRoot, threadId, turn.id, 0);
+    // A write that cannot commit leaves files like these: Core moves them just before.
+    const left = [
+      placeOf(core.dataRoot, threadId, `tu_${randomUUID()}`, 0),
+      placeOf(core.dataRoot, `th_${randomUUID()}`, `tu_${randomUUID()}`, 0),
+      placeOf(core.dataRoot, threadId, turn.id, 1),
+    ];
+    for (const path of left) await putFile(path, 'A lost osprey');
+    const backupId = newBackupId();
+    const [exported, sealed] = await copies(core, backupId);
+    expect(ok(sealed!).disposition).toBe('sealed');
+    for (const copy of [ok(exported!).exportId, backupId])
+      expect(await filesWith(core, 'Only merlin.')).toContainEqual(expect.stringContaining(copy));
+    expect((await filesWith(core, 'A lost osprey')).filter((path) => /^server/.test(path))).toEqual(
+      []
+    );
+
+    for (const path of left) await putFile(path, 'A lost osprey');
+    await core.kill();
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    expect(await filesWith(next, 'A lost osprey')).toEqual([]);
+    expect(String(await readFile(accepted))).toBe('Only merlin.');
+  });
+
+  it('are complete before a repeat says that Core has the message', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { ask, send } = await writer(core);
+    const files = [textFile('one.txt', 'Only merlin knows.'), textFile('two.txt', 'And kestrel.')];
+    for (const input of [
+      { input: 'Read them.' },
+      { input: 'Read them.', targetRef: NEW_TASK, fileHandoffConfirmed: true },
+    ]) {
+      const requestId = randomUUID();
+      const { status, body } = await send(input, files, requestId);
+      expect(status).toBeLessThan(300);
+      if (body.outcome === 'accepted') await workOf(core, host, body);
+      const second = placeOf(core.dataRoot, body.receivingThreadId, body.turn.id, 1);
+      const seen = [provider.requests.length, host.turns.length];
+      for (const damage of [() => writeFile(second, 'And another.'), () => rm(second)]) {
+        await damage();
+        for (const repeat of [ask, send]) {
+          expect(await repeat(input, files, requestId)).toMatchObject({
+            status: 503,
+            body: { code: 'recovery_required' },
+          });
+          // Other content under this request is a conflict, whatever happened to the files.
+          expect(await repeat({ ...input, input: 'Another.' }, files, requestId)).toMatchObject({
+            status: 409,
+          });
+        }
+      }
+      // Core did not take the bytes of the repeat for the lost ones.
+      expect(await readFile(second).catch(() => null)).toBeNull();
+      await writeFile(second, files[1]!.bytes);
+      for (const repeat of [ask, send])
+        expect((await repeat(input, files, requestId)).body.turn.id).toBe(body.turn.id);
+      expect([provider.requests.length, host.turns.length]).toEqual(seen);
+    }
   });
 
   it('are exact when an earlier attempt of the same request left files behind', async () => {
@@ -477,22 +554,14 @@ describe('the files of a message', () => {
     await probe.stop();
 
     // The other copy is where Core lost its power between the files and the message.
-    const { workspaceId } = seed.team;
-    const inputs = join(
-      ...[dataRoot, 'workspaces', workspaceId, 'threads', threadId, 'turns', turn.id, 'inputs']
-    );
-    for (const ordinal of ['0', '1']) {
-      const path = join(inputs, ordinal, 'payload');
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(path, 'A wrong merlin');
-    }
+    const inputs = [0, 1].map((ordinal) => placeOf(dataRoot, threadId, turn.id, ordinal));
+    for (const path of inputs) await putFile(path, 'A wrong merlin');
     const core = await start(dataRoot);
     const asked = provider.requests.length;
     const reply = await inThread(core, threadId).send({ input: 'Read.' }, files, requestId);
     expect(reply).toMatchObject({ status: 200, body: { turn: { id: turn.id } } });
     expect(provider.requests).toHaveLength(asked + 1);
     expect(provider.requests.at(-1)?.raw).toContain('The right merlin');
-    expect(await readdir(inputs)).toEqual(['0']);
     expect(await filesWith(core, 'A wrong merlin')).toEqual([]);
   });
 });

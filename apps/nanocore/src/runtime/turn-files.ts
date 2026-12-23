@@ -1,13 +1,17 @@
-import { renameSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readdirSync, renameSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import type { Turn, TurnFileInput } from '@openkit/protocol';
 import {
   ensureCanonicalDirectory,
   removePrivateTreeSync,
   syncCanonicalDirectory,
 } from '@openkit/storage';
+import { OperationError } from '../operation-error.js';
 import { openVerifiedPayload } from '../storage/artifacts/file-payload.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import { fileWorkerMeasureFiles } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { WorkspaceHistoryScope } from './work-history.js';
 
@@ -27,8 +31,8 @@ export const turnFilePath = (turn: Pick<Turn, 'id' | 'threadId'>, ordinal: numbe
 /**
  * Gives an upload to the Turn that a write creates. Call it last in that write.
  *
- * The files are durable already, so this moves one directory. When Core stops before the commit, the
- * files stay without a Turn. Only the same request can have this Turn ID again, and it replaces them.
+ * The files are durable already, so this moves one directory. When the write does not commit, the
+ * files stay without a Turn. The same request replaces them, and `removeFilesWithoutTurn` removes them.
  */
 export function publishTurnFiles(
   {
@@ -48,22 +52,81 @@ export function publishTurnFiles(
   syncCanonicalDirectory(staging);
 }
 
+/**
+ * Removes the files of messages that Core did not accept: no Turn names them. Nobody writes to the
+ * Workspace meanwhile. The files of a Turn that cannot be read stay.
+ */
+export function removeFilesWithoutTurn(tx: StorageReadTx, workspaceRoot: string): void {
+  // It follows no link.
+  const directoriesIn = (path: string) =>
+    existsSync(path)
+      ? readdirSync(path, { withFileTypes: true }).flatMap((entry) =>
+          entry.isDirectory() ? [entry.name] : []
+        )
+      : [];
+  for (const threadId of directoriesIn(join(workspaceRoot, 'threads')))
+    for (const turnId of directoriesIn(join(workspaceRoot, 'threads', threadId, 'turns'))) {
+      const directory = join(workspaceRoot, directoryOf(threadId, turnId));
+      if (!directoriesIn(dirname(directory)).includes(basename(directory))) continue;
+      const turn = tx.get<{ readonly files: number | null }>(
+        `SELECT CASE WHEN json_valid(record_json)
+           THEN coalesce(json_array_length(record_json, '$.fileInputs'), 0) END AS files
+         FROM control_turns WHERE id = ? AND thread_id = ?`,
+        turnId,
+        threadId
+      );
+      if (!turn) removePrivateTreeSync(directory);
+      else if (turn.files !== null)
+        for (const ordinal of readdirSync(directory))
+          if (!(Number(ordinal) < turn.files)) removePrivateTreeSync(join(directory, ordinal));
+    }
+}
+
+type FilesOfTurn = Pick<Turn, 'id' | 'threadId' | 'fileInputs'>;
+
+const placeOf = (
+  { dataRoot, owner }: WorkspaceHistoryScope,
+  turn: FilesOfTurn,
+  ordinal: number
+): string =>
+  resolveDataRootPath(
+    dataRoot,
+    'workspaces',
+    owner.workspaceId,
+    ...turnFilePath(turn, ordinal).split('/')
+  );
+
+/** Refuses a Turn whose message lost a file, or holds other bytes than the person sent. */
+export async function requireTurnFiles(
+  scope: WorkspaceHistoryScope,
+  turn: FilesOfTurn,
+  sent: readonly TurnFileInput[] = []
+): Promise<void> {
+  const { fileInputs: files = [] } = turn;
+  const refuse = (cause?: unknown): never => {
+    scope.signal?.throwIfAborted();
+    throw new OperationError(
+      'recovery_required',
+      'Core accepted this message, but its files are not complete any more.',
+      503,
+      { cause }
+    );
+  };
+  if (!isDeepStrictEqual(files, sent)) refuse();
+  if (files.length === 0) return;
+  const paths = files.map((_, ordinal) => placeOf(scope, turn, ordinal));
+  const stored = await fileWorkerMeasureFiles(paths, scope.signal).catch(refuse);
+  for (const [ordinal, { sizeBytes, contentDigest }] of files.entries())
+    if (!isDeepStrictEqual(stored[ordinal], { byteLength: sizeBytes, contentDigest })) refuse();
+}
+
 /** Opens one file of a Turn for whoever works on this Turn. The caller proves that right. */
 export function openTurnFile(
-  { dataRoot, owner }: WorkspaceHistoryScope,
-  turn: Pick<Turn, 'id' | 'threadId'>,
+  scope: WorkspaceHistoryScope,
+  turn: FilesOfTurn,
   ordinal: number,
   { sizeBytes: byteLength, contentDigest }: TurnFileInput,
   signal?: AbortSignal
 ): Promise<Readable> {
-  return openVerifiedPayload(
-    resolveDataRootPath(
-      dataRoot,
-      'workspaces',
-      owner.workspaceId,
-      ...turnFilePath(turn, ordinal).split('/')
-    ),
-    { byteLength, contentDigest },
-    signal
-  );
+  return openVerifiedPayload(placeOf(scope, turn, ordinal), { byteLength, contentDigest }, signal);
 }

@@ -55,6 +55,7 @@ import {
 import {
   type LostWorkerFile,
   leftOutOfCopies,
+  removeUnacceptedFiles,
   UnreadableWorkspaceRecordsError,
   verifyWorkspaceCopy,
   WorkspaceCopy,
@@ -81,6 +82,21 @@ export interface WalkedWorkspaceBackupSource {
   readonly omissions: readonly ServerWorkspaceBackupOmission[];
   readonly totalBytes: number;
   readonly maxFileBytes: number;
+}
+
+/**
+ * Reads the place of a Workspace for a copy, once what nobody accepted is gone. Nobody writes to it.
+ *
+ * The first walk refuses links and other filesystems, so the removal stays inside this place.
+ */
+export async function walkClosedWorkspace(
+  input: Parameters<typeof walkWorkspaceSourceForBackupSync>[0]
+): Promise<WalkedWorkspaceBackupSource> {
+  const { workspaceRoot, selectedWorkspaceDbPath } = walkWorkspaceSourceForBackupSync(input);
+  await readWorkspaceCopyDatabase(selectedWorkspaceDbPath, async (tx) =>
+    removeUnacceptedFiles(WORKSPACE_RECORDS, tx, workspaceRoot)
+  );
+  return walkWorkspaceSourceForBackupSync(input);
 }
 
 export function walkWorkspaceSourceForBackupSync(input: {
@@ -646,7 +662,7 @@ export async function captureWorkspaceBackupAsync(
         expectedRequest: request,
       });
   }
-  const walked = walkWorkspaceSourceForBackupSync({ dataRoot, workspaceId, sourceGeneration });
+  const walked = await walkClosedWorkspace({ dataRoot, workspaceId, sourceGeneration });
 
   const verified = await publishWorkspaceBackup(
     input,

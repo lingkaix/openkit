@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { UPLOAD_PREFIX } from './artifacts/file-payload.js';
 import {
   assertSqliteIntegrity,
@@ -12,7 +13,7 @@ import {
   openUserDb,
   verifyExistingCoreBaseline,
 } from './db.js';
-import { serverStoragePath, userDbPath, workspaceDbPath } from './fs-layout.js';
+import { serverStoragePath, userDbPath, workspaceDbPath, workspaceLiveDir } from './fs-layout.js';
 import {
   applyMigrations,
   applyNativeScopeMigrations,
@@ -20,6 +21,7 @@ import {
   assertCurrentServerOwnerSchema,
   listAppliedMigrationIds,
   readServerOwnerJournal,
+  readWorkspaceCopyDatabase,
   ServerOwnerAdmissionError,
 } from './migrate.js';
 import { removeTree } from './stored-trees.js';
@@ -30,6 +32,7 @@ import {
   recordUserDatabase,
   userDatabaseState,
 } from './user-database.js';
+import { removeUnacceptedFiles } from './workspace-copy.js';
 
 /**
  * Checks and migrates every database of the data root.
@@ -57,10 +60,13 @@ export async function prepareDatabases(
       recordUserDatabase(core.sqlite, userId);
       prepareScope(dataRoot, 'user', userId, () => openUserDb(dataRoot, userId));
     }
-    for (const { workspaceId } of registeredWorkspaces(core))
+    for (const { workspaceId } of registeredWorkspaces(core)) {
       prepareScope(dataRoot, 'workspace', workspaceId, () =>
         openBootVerifiedWorkspaceDb(dataRoot, workspaceId)
       );
+      if (isScopeAdmitted(dataRoot, 'workspace', workspaceId))
+        await removeUnacceptedOf(dataRoot, workspaceId);
+    }
     return { migrationIds: listAppliedMigrationIds(core) };
   } finally {
     core.sqlite.close();
@@ -255,6 +261,17 @@ function reapInterruptedWorkspaceCopies(dataRoot: string): void {
         removeTree(join(wsBackupsDir, entry.name));
       }
     }
+  }
+}
+
+/** Removes the files that a crash left at the place of a Workspace. A copy of it does this again. */
+async function removeUnacceptedOf(dataRoot: string, workspaceId: string): Promise<void> {
+  try {
+    await readWorkspaceCopyDatabase(workspaceDbPath(dataRoot, workspaceId), async (tx) =>
+      removeUnacceptedFiles(WORKSPACE_RECORDS, tx, workspaceLiveDir(dataRoot, workspaceId))
+    );
+  } catch (error) {
+    console.warn(`Workspace ${workspaceId}: files that nobody accepted are still there.`, error);
   }
 }
 

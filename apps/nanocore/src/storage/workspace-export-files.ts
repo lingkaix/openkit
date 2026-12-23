@@ -59,7 +59,7 @@ import {
   copyWorkspaceTree,
   readClosedCopy,
   requireReadableCopy,
-  walkWorkspaceSourceForBackupSync,
+  walkClosedWorkspace,
 } from './workspace-backup-files.js';
 import { exportWorkspaceRecords, type WorkspaceExportWriter } from './workspace-copy.js';
 
@@ -106,7 +106,7 @@ export async function copyWorkspaceForExport(
   }
 ): Promise<{ readonly bytes: number }> {
   const { dataRoot, workspaceId, exportId } = input;
-  const walked = walkWorkspaceSourceForBackupSync(input);
+  const walked = await walkClosedWorkspace(input);
   makeDirectory(dataRoot, '.staging', 'workspaces', workspaceId, exportId, 'source');
   const { files } = await copyWorkspaceTree(walked, stagedPlaces(input).source);
   const bytes = files.reduce((total, file) => total + file.bytes, 0);

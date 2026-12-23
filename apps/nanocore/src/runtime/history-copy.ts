@@ -46,7 +46,7 @@ import {
 } from './history-records.js';
 import { expectWorkerFile } from './kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
-import { turnFilePath } from './turn-files.js';
+import { removeFilesWithoutTurn, turnFilePath } from './turn-files.js';
 import { OBSERVATION_RECORDS, type ObservationRow } from './turn-observation-records.js';
 import { readKeptObservation, readObservationCutoff } from './turn-observations.js';
 import { settleRestoredWork } from './workspace-drain.js';
@@ -168,6 +168,7 @@ const conversations: WorkspaceRecords = {
   ],
   // Texts that are too long for their rows.
   paths: [`${EVIDENCE}/sha256`],
+  removeUnaccepted: removeFilesWithoutTurn,
   // Nothing that ran when the backup was made still runs. What it did outside stays unknown.
   restore: ({ copy, now, restoredBy, interruptedTurnIds }) => {
     const writer = { ...historyOf(copy), tx: copy.tx, now, requestId: null };
