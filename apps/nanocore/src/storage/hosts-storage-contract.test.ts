@@ -12,6 +12,20 @@ import {
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
+import {
+  getNanoHostTransportDeliveryOffMain,
+  getNanoHostTransportIdentityOffMain,
+  getNanoHostTransportTokenOffMain,
+  isNanoHostStorageAvailableOffMain,
+  listNanoHostTransportTokensOffMain,
+  mutateNanoHostTransportOffMain,
+  recordNanoHostTransportAuditOffMain,
+  verifyCurrentDeploymentAdminOffMain,
+} from '../auth/nanohost-transport-native.js';
+import {
+  createOpenKitAccessTokenSecret,
+  hashOpenKitAccessTokenSecret,
+} from '../auth/nanohost-transport-token.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createHostsModule } from '../composition/hosts.js';
 import { createModules } from '../composition/modules.js';
@@ -24,9 +38,9 @@ import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
 } from '../runtime/worker-contract-check.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { coreDbPath, serverStoragePath } from '../storage/fs-layout.js';
-import { applyServerOwnerJournal } from '../storage/migrate.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import { applyServerOwnerJournal } from './migrate.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
   readNanoHostDesiredObjectOffMain,
@@ -35,22 +49,8 @@ import {
   readWorkerImageSettlementOffMain,
   reconcileNanoHostHandoffOutboxOffMain,
   recordWorkerImageSettlementOffMain,
-} from '../storage/nanohost-desired-objects-storage-ops.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import {
-  getNanoHostTransportDeliveryOffMain,
-  getNanoHostTransportIdentityOffMain,
-  getNanoHostTransportTokenOffMain,
-  isNanoHostStorageAvailableOffMain,
-  listNanoHostTransportTokensOffMain,
-  mutateNanoHostTransportOffMain,
-  recordNanoHostTransportAuditOffMain,
-  verifyCurrentDeploymentAdminOffMain,
-} from './nanohost-transport-native.js';
-import {
-  createOpenKitAccessTokenSecret,
-  hashOpenKitAccessTokenSecret,
-} from './nanohost-transport-token.js';
+} from './nanohost-desired-objects-storage-ops.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 const roots: string[] = [];
 
