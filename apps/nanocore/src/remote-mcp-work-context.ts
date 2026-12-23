@@ -80,17 +80,16 @@ export type WorkContext = (
 export function createWorkContext({ admission, invoke }: CoreServices): WorkContext {
   const { dataRoot } = admission;
 
-  /** The list of the notebook with nothing but its overview, and only while a model may read it. */
+  /** The list of the notebook with nothing but its overview, and only when it is a valid index. */
   const invokeOverview = createOperationEngine(
     {
       'knowledge.notebook.list': async ({ workspaceId }, { caller, signal }) => {
         const scope = { ...workspaceHistory(dataRoot, workspaceId, caller), signal };
         const { knowledgeBaseId, overview, revision } = await readNotebookPages(scope, null);
-        const isShown = overview?.isOpen && !overview.isSensitive;
         return {
           knowledgeBaseId,
           notebookRevision: revision,
-          pages: isShown
+          pages: overview?.isOpen
             ? [
                 {
                   id: overview.id,

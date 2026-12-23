@@ -32,12 +32,8 @@ export async function importSkill(
     path,
     contentBase64: Buffer.from(text).toString('base64'),
   }));
-  ok(
-    await core.call(
-      'catalog.skill-import',
-      { workspaceId, id, displayName: name, expectedRevision: 0, tree },
-      operator
-    )
-  );
+  const { revision } = ok(await core.call('catalog.read', { workspaceId }, operator));
+  const input = { workspaceId, id, displayName: name, expectedRevision: revision, tree };
+  ok(await core.call('catalog.skill-import', input, operator));
   return document;
 }

@@ -2,7 +2,10 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import {
+  arrangeActionRules,
+  arrangeConversationPolicy,
+} from '../test-support/conversation-policy.js';
 import {
   type Core,
   copyRoot,
@@ -79,27 +82,26 @@ async function guide(agent: OutsideAgent, workspaceId?: string) {
   return { text: context, ...JSON.parse(context) };
 }
 
-/** The administrator writes the overview of the notebook of a Workspace. */
-async function writeOverview(
+const overviewPage = (body: string) => `---\nokf_version: "0.2"\n---\n# Overview\n\n${body}\n`;
+
+/** The administrator writes pages into the notebook of a Workspace. */
+async function writePages(
   at: Core,
   workspaceId: string,
-  body: string,
-  sensitivity = 'normal'
+  ...changes: readonly { readonly path: string; readonly content: string }[]
 ): Promise<void> {
   const call = async (operation: string, input: object) =>
     ok(await at.call(operation, { workspaceId, ...input }, team.administrator.session));
   const { notebookRevision } = await call('knowledge.notebook.list', {});
-  const content = page('Overview', body, { kind: 'workspace', workspaceId }).replace(
-    'sensitivity: "normal"',
-    `sensitivity: "${sensitivity}"`
-  );
-  const changes = [{ path: 'index.md', content }];
   await call('knowledge.notebook.update', {
     baseRevision: notebookRevision,
-    summary: 'Write the overview.',
+    summary: 'Write the notebook.',
     changes,
   });
 }
+
+const writeOverview = (at: Core, workspaceId: string, body: string) =>
+  writePages(at, workspaceId, { path: 'index.md', content: overviewPage(body) });
 
 /** Waits until the work of a Thread runs, and gives the Thread. The model does not answer. */
 async function running(at: Core, workspaceId: string, person: Person, threadId: string) {
@@ -125,12 +127,10 @@ describe('the guide of an outside agent', () => {
         description: `When to use ${id}.`,
         body: 'The body of the Skill.',
       });
-    const { skills } = ok(
+    const { revision, skills } = ok(
       await core.call('catalog.read', { workspaceId: harbor }, administrator.session)
     );
-    const { currentDigest: digest, revision } = skills.find(
-      ({ id }: { id: string }) => id === 'harbor-log'
-    );
+    const { currentDigest: digest } = skills.find(({ id }: { id: string }) => id === 'harbor-log');
     ok(
       await core.call(
         'catalog.skill-pin',
@@ -233,12 +233,7 @@ describe('the guide of an outside agent', () => {
       {
         name: 'knowledge_notebook_edit',
         arguments: {
-          changes: [
-            {
-              path: 'index.md',
-              content: page('Server', 'Only for the server.', { kind: 'server' }),
-            },
-          ],
+          changes: [{ path: 'index.md', content: overviewPage('Only for the server.') }],
         },
       },
       { name: 'knowledge_notebook_update', arguments: { summary: 'Write the overview.' } },
@@ -263,28 +258,39 @@ describe('the guide of an outside agent', () => {
     expect(seen!.text).not.toContain('Only for the server.');
   });
 
-  it('leaves out a notebook that no model may read, and one that cannot be read', async () => {
-    let own = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+  it('leaves out the Knowledge that its person may not read, and a notebook that is damaged', async () => {
+    const { administrator, member, owner } = team;
+    const dataRoot = await copyRoot(team.dataRoot);
+    let own = await startCore({ dataRoot, mode: 'server' });
     const pier = await openWorkspace(own, 'Pier');
-    const { token } = await issueToken(own, team.administrator, team.member, {
-      scope: 'workspace',
-      workspaceIds: [pier],
-    });
-    await writeOverview(own, pier, 'Only for people.', 'restricted');
-    const closed = await guide(await connectAgent(own, token));
-    expect(closed!.workspace.name).toBe('Pier');
-    expect(closed).not.toHaveProperty('knowledge');
-    expect(closed!.text).not.toContain('Only for people.');
-
-    await writeOverview(own, pier, 'For everybody.');
-    expect((await guide(await connectAgent(own, token)))!.knowledge.content).toContain(
-      'For everybody.'
+    const confidential = page('Rates', 'The rates of the pier.', {
+      kind: 'workspace',
+      workspaceId: pier,
+    }).replace('sensitivity: "normal"', 'sensitivity: "confidential"');
+    await writePages(
+      own,
+      pier,
+      { path: 'index.md', content: overviewPage('Start at the pier.') },
+      { path: 'rates.md', content: confidential }
     );
+    const scope = { scope: 'workspace', workspaceIds: [pier] };
+    const { token } = await issueToken(own, administrator, owner, scope);
+    const { token: closed } = await issueToken(own, administrator, member, scope);
     await own.stop();
-    await rm(join(own.dataRoot, 'workspaces', pier, 'knowledge', 'notebook.git'), {
-      recursive: true,
-    });
-    own = await startCore({ dataRoot: own.dataRoot, mode: 'server' });
+    const rule = { workspaceId: pier, userId: member.userId, right: 'knowledge.read' } as const;
+    await arrangeActionRules(dataRoot, administrator.userId, [{ ...rule, effect: 'prohibit' }]);
+
+    own = await startCore({ dataRoot, mode: 'server' });
+    const seen = await guide(await connectAgent(own, token));
+    expect(seen!.knowledge.content).toContain('Start at the pier.');
+    expect(seen!.text).not.toContain('The rates of the pier.');
+    const without = await guide(await connectAgent(own, closed));
+    expect(without!.workspace.name).toBe('Pier');
+    expect(without).not.toHaveProperty('knowledge');
+    await own.stop();
+
+    await rm(join(dataRoot, 'workspaces', pier, 'knowledge', 'notebook.git'), { recursive: true });
+    own = await startCore({ dataRoot, mode: 'server' });
     const damaged = await guide(await connectAgent(own, token));
     expect(damaged!.workspace.name).toBe('Pier');
     expect(damaged).not.toHaveProperty('knowledge');
@@ -301,7 +307,7 @@ describe('the guide of an outside agent', () => {
     const agent = await agentOf(own, member, [dock]);
     const { knowledge, text, workspace } = (await guide(agent))!;
     expect(knowledge.truncated).toBe(true);
-    expect(wide).toContain(knowledge.content.split('---\n').at(-1).trim());
+    expect(wide).toContain(knowledge.content.split('# Overview\n').at(-1).trim());
     expect(Buffer.byteLength(JSON.stringify(knowledge.content))).toBeLessThanOrEqual(4096);
     expect(name.startsWith(workspace.name)).toBe(true);
     expect(text).not.toContain('�');
