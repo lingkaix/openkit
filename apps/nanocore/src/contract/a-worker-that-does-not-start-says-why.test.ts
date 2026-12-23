@@ -74,6 +74,17 @@ describe('a Worker that could not fetch its repository', () => {
         await later.call('turn.read', { workspaceId, threadId, turnId }, owner.session)
       );
       expect(read.error).toEqual(error);
+      // Whoever watched the Turn learns the same from its last event.
+      const events = await later.send(
+        `/api/workspaces/${workspaceId}/threads/${threadId}/events?turnId=${turnId}&since=0`,
+        { method: 'GET' },
+        owner.session
+      );
+      const last = (await events.text()).trim().split('\n').at(-1) ?? '';
+      expect(JSON.parse(last.replace(/^data: /, ''))).toMatchObject({
+        event: 'turn.completed',
+        data: { turn: { id: turnId, error: { code, message: error.message, explanation } } },
+      });
       await later.stop();
     },
     120_000

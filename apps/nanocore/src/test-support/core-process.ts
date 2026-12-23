@@ -193,7 +193,12 @@ export async function startCore(options: {
       output += String(chunk);
     });
   try {
-    onTestFailed(() => console.error(`Core wrote before the case failed:\n${output.slice(-6000)}`));
+    onTestFailed(() => {
+      // Only the records whose text `logRedactedErrorCause` chose. A case can look for secrets in the rest.
+      const records = output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
+      const causes = records.filter((record) => /\bcauses: /.test(record)).slice(-10);
+      if (causes.length > 0) console.error(`Causes that Core recorded:\n${causes.join('\n')}`);
+    });
   } catch {
     // A Core that a hook starts belongs to no single case.
   }
