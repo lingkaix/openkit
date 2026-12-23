@@ -488,8 +488,10 @@ export async function signInStandInOwner(stack: IsolatedWebStack, page: Page): P
   if (!owner) throw new Error('The server stack created no owner session.');
   await page.goto(stack.webUrl);
   const workspace = page.getByRole('main', { name: 'Workspace' });
+  const email = page.getByRole('textbox', { name: 'Email' });
+  await Promise.race([workspace.waitFor(), email.waitFor()]);
   if (await workspace.isVisible()) return;
-  await page.getByRole('textbox', { name: 'Email' }).fill(owner.email);
+  await email.fill(owner.email);
   await page.getByLabel('Password').fill(owner.password);
   await page.getByRole('button', { name: 'Sign in' }).last().click();
   await workspace.waitFor();
