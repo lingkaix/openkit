@@ -20,12 +20,13 @@ import {
   onThreadSettled,
   type SettledThread,
 } from '../runtime/gate-delivery.js';
-import { createdGoalIds } from '../runtime/goal-commands.js';
+import { createdGoalIds, goalOperations } from '../runtime/goal-commands.js';
 import type { TurnAdmission } from '../runtime/turn-admission.js';
 import type { WorkerTurnFacts } from '../runtime/turn-command-operations.js';
-import { getThread, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { getThread, getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 
 /** Refusals of a server that starts no work now. Nothing was stored, so the person can ask again. */
 const NOT_NOW = ['scheduler_unavailable', 'agent_work_paused'];
@@ -94,6 +95,66 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
   }
 
   /**
+   * Whether the work of this request exists, by the evidence of its owner: the Goal with the
+   * confirmed intent for this person, or the Task Turn of this handoff with the confirmed words.
+   *
+   * @returns `gone` when the receiving Workspace cannot be read any more, `other` when something else
+   * holds the place of the work. An unknown failure is thrown.
+   */
+  async function proofOf(
+    { handoff, requestId }: ConfirmedHandoff,
+    actor: Actor
+  ): Promise<'ours' | 'absent' | 'other' | 'gone'> {
+    const receiving = { ...workspaceHistory(dataRoot, handoff.targetWorkspaceId, CORE_CALLER) };
+    const known = <T>(read: () => Promise<T>) =>
+      read().catch((error: unknown) => {
+        if (error instanceof StoreRecordNotFoundError) return null;
+        if (projectOperationError(error)?.status === 404) return null;
+        throw error;
+      });
+    try {
+      await workspaceTarget(dataRoot, handoff.targetWorkspaceId, { access: 'read' });
+    } catch (error) {
+      const refusal = projectOperationError(error);
+      if (refusal && refusal.status < 500) return 'gone';
+      throw error;
+    }
+    if (handoff.kind === 'goal') {
+      const { goalId, threadId } = createdGoalIds(requestId);
+      if (!(await known(() => getThread(receiving, threadId)))) return 'absent';
+      const view = await known(() => readGoalAsCore(handoff.targetWorkspaceId, threadId, goalId));
+      const goal = view?.goal;
+      return goal &&
+        goal.responsibleUserId === actor.userId &&
+        goal.intentHistory[0]?.intent === handoff.intent
+        ? 'ours'
+        : 'other';
+    }
+    const { taskTurnId } = handoffIds(requestId);
+    const turn = await known(() => getTurn(receiving, taskTurnId));
+    if (!turn) return 'absent';
+    const words = turn.items.find((item) => item.type === 'user-message');
+    return turn.triggerActor.kind === 'user' &&
+      turn.triggerActor.id === actor.userId &&
+      turn.triggerSource?.kind === 'handoff' &&
+      words?.type === 'user-message' &&
+      words.text === handoff.input
+      ? 'ours'
+      : 'other';
+  }
+
+  /** Reads a Goal as Core, to compare it with the work that a person confirmed. */
+  async function readGoalAsCore(workspaceId: string, threadId: string, goalId: string) {
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+    return getCoreStorageClient(dataRoot).read(target, goalOperations.ops.read, {
+      workspaceId,
+      threadId,
+      goalId,
+      caller: CORE_CALLER,
+    });
+  }
+
+  /**
    * Starts confirmed work, unless it started before.
    *
    * @returns What the conversation shows. An error means that nobody knows yet: the next event of the
@@ -103,27 +164,30 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
     const { handoff, requestId } = work;
     const { targetWorkspaceId } = handoff;
     const actor = deciderOf(work);
-    const receiving = workspaceHistory(dataRoot, targetWorkspaceId, CORE_CALLER);
+    const refused = (reason: string): HandoffOutcome => ({
+      kind: 'refused',
+      summary: `The confirmed work did not start. ${reason}`,
+    });
+    const GONE = 'Its Workspace cannot receive work any more.';
+    const OTHER = 'Other work holds its place, so it is not this work.';
+    const before = await proofOf(work, actor);
+    if (before === 'gone') return refused(GONE);
+    if (before === 'other') return refused(OTHER);
+    if (before === 'absent') {
+      try {
+        await create(thread, work, actor);
+      } catch (error) {
+        const refusal = projectOperationError(error);
+        if (!refusal || (refusal.status >= 500 && !NOT_NOW.includes(refusal.code))) throw error;
+        // Another start of the same request can have won in the meantime.
+        if ((await proofOf(work, actor)) !== 'ours') return refused(refusal.message);
+      }
+      const after = await proofOf(work, actor);
+      if (after !== 'ours') return refused(after === 'gone' ? GONE : OTHER);
+    }
     const { taskThreadId, taskTurnId } = handoffIds(requestId);
     const goal = createdGoalIds(requestId);
     const receivingThreadId = handoff.kind === 'task' ? taskThreadId : goal.threadId;
-    const exists = () =>
-      getThread(receiving, receivingThreadId).then(
-        () => true,
-        (error: unknown) => {
-          if (error instanceof StoreRecordNotFoundError) return false;
-          throw error;
-        }
-      );
-    try {
-      if (!(await exists())) await create(thread, work, actor);
-    } catch (error) {
-      const refusal = projectOperationError(error);
-      if (!refusal || (refusal.status >= 500 && !NOT_NOW.includes(refusal.code))) throw error;
-      // Another start of the same request can have won in the meantime.
-      if (!(await exists()))
-        return { kind: 'refused', summary: `The confirmed work did not start. ${refusal.message}` };
-    }
     const place =
       targetWorkspaceId === thread.workspaceId
         ? `Thread ${receivingThreadId}`
@@ -134,6 +198,7 @@ export function createAssistantHandoffs(services: CoreServices, turnAdmission: T
         causationId: goal.goalId,
         summary: `Confirmed Goal ${goal.goalId} works in ${place}.`,
       };
+    const receiving = workspaceHistory(dataRoot, targetWorkspaceId, CORE_CALLER);
     const { status } = await getTurnMetadata(receiving, taskTurnId);
     // An earlier start could store the Turn and not hand it over. Execution knows any other one.
     if (status === 'pending')

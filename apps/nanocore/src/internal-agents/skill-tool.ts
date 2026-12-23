@@ -96,34 +96,33 @@ const answer = (value: unknown): AgentToolResult => ({
 export function createSkillReadTool(scope: SkillToolScope): AgentTool {
   const { workspaceId, skillIds, invoke } = scope;
   const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
-  let selection: Promise<readonly SelectedSkill[]> | null = null;
+  /** The version of each selected Skill, fixed at the first read of this run. */
+  let versions: ReadonlyMap<string, string | null> | null = null;
 
-  /** The selected Skills as the catalog has them at the first read of this run. */
-  const selected = (signal: AbortSignal): Promise<readonly SelectedSkill[]> => {
-    selection ??= invoke('catalog.read', { workspaceId }, signal).then(({ skills }) =>
-      skillIds.flatMap((skillId) => {
-        const entry = skills.find(({ id }) => id === skillId);
-        if (!entry) return [];
-        const chosen =
-          entry.pinDigest ?? (entry.availability === 'available' ? entry.currentDigest : null);
-        const retained = entry.versions.some(
-          ({ digest, contentState }) => digest === chosen && contentState === 'retained'
-        );
-        return [
-          {
-            skillId,
-            name: entry.displayName,
-            description: entry.description,
-            digest: retained ? chosen : null,
-          },
-        ];
-      })
-    );
-    // A failed read is not kept, so that a later call can try again.
-    selection.catch(() => {
-      selection = null;
+  /**
+   * The selected Skills as the catalog has them now. The catalog is asked on each call, so that a
+   * person who lost access to it reads nothing more; the versions stay those of the first read.
+   */
+  const selected = async (signal: AbortSignal): Promise<readonly SelectedSkill[]> => {
+    const { skills } = await invoke('catalog.read', { workspaceId }, signal);
+    const chosen = skillIds.flatMap((skillId) => {
+      const entry = skills.find(({ id }) => id === skillId);
+      if (!entry) return [];
+      const digest =
+        entry.pinDigest ?? (entry.availability === 'available' ? entry.currentDigest : null);
+      const retained = entry.versions.some(
+        (version) => version.digest === digest && version.contentState === 'retained'
+      );
+      return [{ entry, digest: retained ? digest : null }];
     });
-    return selection;
+    versions ??= new Map(chosen.map(({ entry, digest }) => [entry.id, digest]));
+    const fixed = versions;
+    return chosen.map(({ entry }) => ({
+      skillId: entry.id,
+      name: entry.displayName,
+      description: entry.description,
+      digest: fixed.get(entry.id) ?? null,
+    }));
   };
 
   async function read(

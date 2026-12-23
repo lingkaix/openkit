@@ -10,6 +10,7 @@ import {
   type MessageAudience,
   type MessagePage,
 } from '../runtime/history-message-search.js';
+import { readOpenSources } from '../runtime/source-lineage-read.js';
 import {
   connectHistory,
   getThread,
@@ -28,8 +29,10 @@ import { internalContextItems, readConversationTurns } from './rolling-context.j
 
 /** Most text of one page, in its JSON form. The whole result stays below what a Tool may show. */
 const PAGE_BYTES = 32 * 1024;
-/** Most text of one found message. The model reads the rest through its range. */
-const FOUND_BYTES = 4 * 1024;
+/** Most found messages of one page. */
+const MAX_FOUND = 20;
+/** Most text of one found message, so that a full page of them stays within the page. */
+const FOUND_BYTES = Math.floor(PAGE_BYTES / MAX_FOUND);
 /** Most pages of the stored search that one call looks at, so that a call stays short. */
 const SEARCH_PAGES = 8;
 
@@ -58,7 +61,13 @@ const input = z
       .max(512)
       .optional()
       .describe('The next value of the page before, to read on with the same query or range.'),
-    limit: z.number().int().positive().max(20).optional().describe('Most Items of one page.'),
+    limit: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_FOUND)
+      .optional()
+      .describe('Most Items of one page.'),
   })
   .strict();
 
@@ -66,6 +75,8 @@ const input = z
 export interface HistoryToolScope {
   /** The running Turn. What it holds is in the context of the model already. */
   readonly turnId: string;
+  /** The conversation that receives the answer. Everybody who reads it may read what it shows. */
+  readonly outputThreadId: string;
   /** Who reads the answer of the run: in a private conversation its person alone. */
   readonly audience: MessageAudience;
   /** Runs `use` with the history of this Workspace as the person may read it now. */
@@ -122,7 +133,25 @@ const result = (items: readonly ShownItem[], next: string | null): AgentToolResu
  * that the readers of this conversation may be shown. Pages are bounded; a cursor goes on.
  */
 export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
-  const { turnId, audience, readAs } = scope;
+  const { turnId, outputThreadId, audience, readAs } = scope;
+
+  /**
+   * The Threads of these Items whose text this answer may use: the person may read them, and so may
+   * everybody who reads the conversation (`readOpenSources`).
+   */
+  async function openThreads(
+    history: WorkspaceHistoryScope,
+    items: readonly Item[]
+  ): Promise<ReadonlySet<string>> {
+    const threadIds = [...new Set(items.map((item) => item.threadId))];
+    if (threadIds.length === 0) return new Set();
+    const open = await readOpenSources(history, outputThreadId, {
+      threadIds,
+      turnIds: [],
+      itemIds: [],
+    });
+    return new Set(open.threadIds);
+  }
   const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
 
   /**
@@ -147,6 +176,7 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
   ): Promise<AgentToolResult> {
     const { client, target, request, options } = await connectHistory(history);
     const found: ShownItem[] = [];
+    const sources: Item[] = [];
     let next: number | null = after;
     for (let pages = 0; pages < SEARCH_PAGES && next !== null && found.length < limit; pages++) {
       const page: MessagePage = await client.read(
@@ -155,15 +185,21 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
         { ...request, query, after: next, limit: limit - found.length, audience },
         options
       );
+      const matching: Item[] = [];
       for (const entry of page.found) {
         const item = await loadItem(history, entry);
-        if (item.turnId === turnId || !isMatchingMessage(item, query)) continue;
+        if (item.turnId !== turnId && isMatchingMessage(item, query)) matching.push(item);
+      }
+      const open = await openThreads(history, matching);
+      for (const item of matching) {
+        if (!open.has(item.threadId)) continue;
         const { part, next: rest } = takeBounded(textOf(item), 0, FOUND_BYTES);
         found.push(shown(item, part, rest !== null));
+        sources.push(item);
       }
       next = page.next;
     }
-    const turnIds = new Set(found.map((item) => item.turnId));
+    const turnIds = new Set(sources.map((item) => item.turnId));
     await passOnInfluence(
       history,
       await Promise.all([...turnIds].map((id) => getTurnMetadata(history, id)))
@@ -183,7 +219,10 @@ export function createHistoryReadTool(scope: HistoryToolScope): AgentTool {
   ): Promise<AgentToolResult> {
     if (!isForAudience(await getThread(history, threadId), audience)) return unavailable();
     const turns = await readConversationTurns(history, threadId);
-    const items = internalContextItems(turns, turnId);
+    const all = internalContextItems(turns, turnId);
+    const open = await openThreads(history, all);
+    if (!open.has(threadId)) return unavailable();
+    const items = all.filter((item) => open.has(item.threadId));
     const first = items.findIndex(({ id }) => id === firstItemId);
     const last = items.findIndex(({ id }) => id === lastItemId);
     if (first < 0 || last < first)

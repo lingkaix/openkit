@@ -151,6 +151,7 @@ export function createAssistantReplies(
         invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
         history: createHistoryReadTool({
           turnId: turn.id,
+          outputThreadId: thread.id,
           // What the Assistant reads, everybody who reads this conversation may read.
           audience: { userId: actor.userId, includesPrivate: privateConversation },
           readAs: (use, callSignal) => {

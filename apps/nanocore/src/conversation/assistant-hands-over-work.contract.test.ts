@@ -295,6 +295,52 @@ describe('a confirmed proposal', () => {
     expect(ok(await core.call('thread.list', input, owner.session)).items).toEqual([]);
   });
 
+  it('refuses, once, a Goal whose Workspace was deleted meanwhile, and the next one starts', async () => {
+    const { core } = await openWorkers(seed);
+    const { owner } = seed.team;
+    const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
+    const talking = await talk(core);
+    propose([goal({ intent: INTENT, targetWorkspaceId: receiver })]);
+    const item = await talking.ask();
+    const archive = { workspaceId: receiver, deleteAfter: true };
+    ok(await core.call('workspace.archive', archive, owner.session));
+    ok(await talking.answer(item, CONFIRM));
+    await expect
+      .poll(async () => titled(await talking.items(), 'Handoff refused'), { timeout: 20_000 })
+      .toMatchObject([{ level: 'warning' }]);
+    // The refused one does not stand in the way of the next confirmed work.
+    propose([goal()]);
+    ok(await talking.answer(await talking.ask(), CONFIRM));
+    await expect
+      .poll(async () => titled(await talking.items(), 'Goal Mode handoff').length, {
+        timeout: 20_000,
+      })
+      .toBe(1);
+    expect(titled(await talking.items(), 'Handoff refused')).toHaveLength(1);
+  });
+
+  it('does not take a Goal that the person made with the same request for the confirmed one', async () => {
+    const { core } = await openWorkers(seed);
+    const talking = await talk(core);
+    propose([goal()]);
+    const item = await talking.ask();
+    const other = ok(
+      await talking.call('goal.create', {
+        intent: 'Other work',
+        requestId: item.userInputRequestId,
+      })
+    );
+    ok(await talking.answer(item, CONFIRM));
+    await expect
+      .poll(async () => titled(await talking.items(), 'Handoff refused'), { timeout: 20_000 })
+      .toMatchObject([{ level: 'warning' }]);
+    expect(titled(await talking.items(), 'Goal Mode handoff')).toEqual([]);
+    const { goal: kept } = ok(
+      await talking.call('goal.read', { threadId: other.goal.threadId, goalId: other.goal.goalId })
+    );
+    expect(kept.intent).toBe('Other work');
+  });
+
   it('starts after Core stopped between the answer and the start', async () => {
     const { core, host } = await openWorkers(seed);
     const talking = await talk(core);
