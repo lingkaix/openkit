@@ -1123,4 +1123,101 @@ describe('knowledge package off-Main export and import', () => {
     verifyFormatSpy.mockRestore();
     await importStage.remove();
   });
+
+  it('holds back an imported page that contains a credential, names the page, and publishes nothing', async () => {
+    // docs/core/knowledge.md:197. An edit already refuses such a page; import uses the same check.
+    const ownerId = allocateEntityId('usr');
+    const ownerCtx = makeContext(ownerId);
+    const fixtureA = createStorageFixture([ownerId]);
+    fixtures.push(fixtureA);
+    const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
+    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    const listedA = await opsA['knowledge.notebook.list'](
+      { workspaceId: fixtureA.workspaceId },
+      ownerCtx as never
+    );
+    await opsA['knowledge.notebook.create'](
+      {
+        workspaceId: fixtureA.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: listedA.notebookRevision,
+        path: 'launch.md',
+        summary: 'Add launch page',
+        content: knowledgePage(fixtureA.workspaceId, 'Launch', 'Launch page body.'),
+      },
+      ownerCtx as never
+    );
+    const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);
+    const exportDir = join(exportStage.root, 'package');
+    const exported = await exportKnowledgePackageOffMain({
+      dataRoot: fixtureA.dataRoot,
+      workspaceId: fixtureA.workspaceId,
+      caller: ownerCtx.caller,
+      directory: exportDir,
+      fileAdmission: fileAdmissionA,
+    });
+    const held = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const pagePath = join(exportDir, 'pages', 'launch.md');
+    const tainted = `${readFileSync(pagePath, 'utf8')}${held}\n`;
+    writeFileSync(pagePath, tainted);
+    const manifestPath = join(exportDir, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      contentInventory: { path: string; contentDigest: string; byteLength: number }[];
+    };
+    const entry = manifest.contentInventory.find((item) => item.path === 'pages/launch.md');
+    expect(entry).toBeDefined();
+    entry!.contentDigest = `sha256:${sha256Hex(tainted)}`;
+    entry!.byteLength = Buffer.byteLength(tainted);
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const chunks: Buffer[] = [];
+    for await (const chunk of knowledgePackageArchive(exportDir, exported.manifest)) {
+      chunks.push(Buffer.from(chunk));
+    }
+    const tarBytes = Buffer.concat(chunks);
+    await exportStage.remove();
+
+    const fixtureB = createStorageFixture([ownerId]);
+    fixtures.push(fixtureB);
+    const fileAdmissionB = new FileStorageAdmission(fixtureB.dataRoot, () => 0n);
+    fixtureB.core
+      .prepare(
+        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
+      )
+      .run(ownerId);
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixtureB.dataRoot });
+    const app = new Hono<{ Variables: { actor: Actor } }>();
+    app.use('*', async (c, next) => {
+      c.set('actor', { kind: 'local', userId: ownerId });
+      await next();
+    });
+    registerKnowledgePackageRoutesOffMain(app as never, {
+      admission: { dataRoot: fixtureB.dataRoot, runtimeConfig, readers: {} },
+      dataRoot: fixtureB.dataRoot,
+      fileAdmission: fileAdmissionB,
+    });
+    const routeDef = getAppApiRouteDefinition('knowledge.package.import');
+    const url = `http://local${routeDef.path}?workspaceId=${encodeURIComponent(fixtureB.workspaceId)}`;
+    const refused = await app.request(
+      new Request(url, {
+        method: 'POST',
+        headers: {
+          'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+          'x-openkit-request-id': randomUUID(),
+        },
+        body: tarBytes,
+      })
+    );
+    const body = (await refused.json()) as { code?: string; message?: string };
+    expect(refused.status).toBe(409);
+    expect(body.code).toBe('review_required');
+    expect(body.message).toContain('launch.md');
+    expect(JSON.stringify(body)).not.toContain(held);
+
+    const opsB = createKnowledgeOperationImplementations({ dataRoot: fixtureB.dataRoot });
+    const listedB = await opsB['knowledge.notebook.list'](
+      { workspaceId: fixtureB.workspaceId },
+      ownerCtx as never
+    );
+    expect(listedB.pages.find((page) => page.path === 'launch.md')).toBeUndefined();
+  });
 });

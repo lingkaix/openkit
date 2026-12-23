@@ -66,6 +66,7 @@ import { remintKnowledgeMarkdown } from '../storage/knowledge-package/markdown.j
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { knowledgeStorageOperations } from '../storage-operations/knowledge.js';
+import { pageBytesContainCredentialPattern } from './credential-review.js';
 import type { ControlKnowledgeHead } from './knowledge-records.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
@@ -125,6 +126,17 @@ function mapKnowledgePackageError(error: unknown): never {
   }
   if (error instanceof KnowledgePackageClientError) {
     throw new OperationError('invalid_request', error.message, 400, { cause: error });
+  }
+  if (error instanceof NotebookError && error.code === 'review_required') {
+    const page = error.diagnostics?.[0];
+    throw new OperationError(
+      'review_required',
+      page
+        ? `Knowledge package page ${page} was held back because it contains a credential.`
+        : 'Knowledge package import requires human review.',
+      409,
+      page ? { cause: error, details: { diagnostics: error.diagnostics } } : { cause: error }
+    );
   }
   mapKnowledgeError(error);
 }
@@ -1051,6 +1063,10 @@ export async function importKnowledgePackageOffMain(input: {
         undefined,
         validation.errors.map(({ code }) => code)
       );
+    }
+    for (const [path, text] of Object.entries(finalFiles)) {
+      if (pageBytesContainCredentialPattern(text))
+        throw new NotebookError('review_required', undefined, [path]);
     }
 
     const replacementMounts = manifest.mounts.map((mount) => ({
