@@ -7,8 +7,6 @@ import {
   recordConfigApplyStartOffMain,
   recordPermissionDecisionOffMain,
 } from '../policy/policy-storage.js';
-import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   type Core,
   copyRoot,
@@ -25,6 +23,8 @@ import {
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let provider: ModelProvider;

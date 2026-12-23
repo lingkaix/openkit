@@ -6,8 +6,6 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { coreDbPath } from '../storage/fs-layout.js';
 import {
   type Core,
   disposeCores,
@@ -30,7 +28,9 @@ import {
   startTask,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { startWorkerEnvironmentActivateOffMain } from './worker-environment-storage-ops.js';
+import { startWorkerEnvironmentActivateOffMain } from '../worker-environments/worker-environment-storage-ops.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath } from './fs-layout.js';
 
 afterAll(async () => {
   await disposeCores();

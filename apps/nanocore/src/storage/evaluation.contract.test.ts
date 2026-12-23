@@ -4,11 +4,11 @@ import { chmodSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
-import { artifactFilePayloadPath } from '../storage/artifacts/file-records.js';
-import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { eventually } from '../test-support/outside-host.js';
 import { importFile } from '../test-support/workspace-content.js';
+import { artifactFilePayloadPath } from './artifacts/file-records.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(async () => {
   await disposeCores();
