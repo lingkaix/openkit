@@ -178,12 +178,22 @@ describe('a new Task', () => {
 
   it('takes nothing out of a private conversation before the person confirms it', async () => {
     const { core, host } = await openWorkers(seed);
-    const { submit, threads } = await writer(core, 'private');
+    const { submit, targets, threads } = await writer(core, 'private');
     const count = (await threads()).length;
-    expect(await submit({ input: 'Tell everybody.' })).toMatchObject({
-      status: 403,
-      body: { code: 'file_handoff_confirmation_required' },
-    });
+    const toOthers = (await targets()).filter(
+      (target: { requiresFileHandoffConfirmation?: boolean }) =>
+        target.requiresFileHandoffConfirmation
+    );
+    expect(toOthers.map(({ kind }: { kind: string }) => kind).sort()).toEqual([
+      'new-task-worker',
+      'warm-worker',
+      'warm-worker',
+    ]);
+    for (const { targetRef } of toOthers)
+      expect(await submit({ input: 'Tell everybody.', targetRef }), targetRef).toMatchObject({
+        status: 403,
+        body: { code: 'file_handoff_confirmation_required' },
+      });
     expect(await threads()).toHaveLength(count);
     expect(host.turns).toEqual([]);
 

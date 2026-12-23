@@ -143,6 +143,8 @@ export function listConversationTargets(
         ...facts,
         targetRef: `${WORKSPACE_WORKER}:${encodeURIComponent(agentId)}:${encodeURIComponent(facts.profileId ?? '')}`,
         kind: 'warm-worker',
+        // It starts a new Task, which the whole Workspace can see, as the target New Task does.
+        requiresFileHandoffConfirmation: true,
         label: manifest.displayName,
         description: 'Reusable Worker supply configured for this Workspace.',
       },
