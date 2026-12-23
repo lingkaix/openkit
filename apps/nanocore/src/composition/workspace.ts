@@ -24,7 +24,12 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
         ensurePersonalWorkspace(dataRoot, userId, { publishWorkspaceConfiguration }),
     },
     recover: async () => {
-      await recoverRestoringWorkspaces(dataRoot, { publishWorkspaceConfiguration });
+      await recoverRestoringWorkspaces(dataRoot, {
+        publishWorkspaceConfiguration,
+        reloadRecoveredWorkspace: (workspaceId, files) => {
+          runtimeConfig.reloadRecoveredWorkspaceFromFiles(workspaceId, files, () => undefined);
+        },
+      });
       await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown, { fileAdmission });
     },
     start: dailyBackups.start,

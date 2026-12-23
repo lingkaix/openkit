@@ -895,6 +895,7 @@ export async function restoreWorkspaceBackupOffMain(
                     workspaceId: input.workspaceId,
                     w7Revision: inspection.w7.toRevision,
                     predecessorGeneration: inspection.w7.fromGeneration,
+                    reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
                   }).catch(() => undefined);
                 }
                 // If inspection.w7 is null, W7 never committed -> nothing to reverse.

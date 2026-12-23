@@ -422,7 +422,10 @@ async function settle(dataRoot: string, workspaceId: string): Promise<void> {
 /** Abandons the selected restore: the Workspace is Archived again, as it was before the restore. */
 export async function abandonWorkspaceRecovery(
   dataRoot: string,
-  input: RecoveryInput & { readonly requestId: string }
+  input: RecoveryInput & {
+    readonly requestId: string;
+    readonly reloadRecoveredWorkspace: ReloadRestoredWorkspace | undefined;
+  }
 ): Promise<WorkspaceRecoveryReport> {
   requireAdministratorCaller(input.caller);
   const { caller, workspaceId, selection, requestId, signal } = input;
@@ -450,6 +453,7 @@ export async function abandonWorkspaceRecovery(
               caller,
               requestId,
               predecessorGeneration: restore.w7.fromGeneration,
+              reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
             });
             restore = await readRestore(dataRoot, {
               ...input,

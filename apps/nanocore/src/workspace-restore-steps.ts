@@ -36,7 +36,7 @@ import {
 const DEFAULT_WORKSPACE_RESTORE_BUDGET_MS = 120_000;
 const RESTORABLE_PURPOSES = ['backup', 'preservation'] as const;
 
-/** Loads the configuration of the restored Workspace into the running Core. */
+/** Loads the configuration of a Workspace whose files a restore moved into the running Core. */
 export type ReloadRestoredWorkspace = (
   workspaceId: string,
   configFiles: RawWorkspaceConfigFiles
@@ -267,8 +267,7 @@ export async function openRestored(
   });
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
   try {
-    const configFiles = await fileWorkerReadWorkspaceConfigFiles({ dataRoot, workspaceId });
-    await input.reloadRecoveredWorkspace?.(workspaceId, configFiles);
+    await loadConfiguration(dataRoot, workspaceId, input.reloadRecoveredWorkspace);
   } catch (cause) {
     refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery', cause });
     throw new OperationError(
@@ -280,9 +279,21 @@ export async function openRestored(
   }
 }
 
+async function loadConfiguration(
+  dataRoot: string,
+  workspaceId: string,
+  reload: ReloadRestoredWorkspace | undefined
+): Promise<void> {
+  const configFiles = await fileWorkerReadWorkspaceConfigFiles({ dataRoot, workspaceId });
+  await reload?.(workspaceId, configFiles);
+}
+
 /**
  * Puts back the Workspace as it was before a restore that did not commit: first its files, then its
  * registry row (W2), and only then it removes the copy that the restore built.
+ *
+ * Core can have started while the copy, or nothing, was at the place of the Workspace. So it loads the
+ * configuration again. A Workspace whose own configuration cannot be read stays closed, as after a start.
  */
 export async function reverseRestore(
   dataRoot: string,
@@ -292,6 +303,7 @@ export async function reverseRestore(
     readonly workspaceId: string;
     readonly w7Revision: number;
     readonly predecessorGeneration: number;
+    readonly reloadRecoveredWorkspace: ReloadRestoredWorkspace | undefined;
   }
 ): Promise<CoreWorkspaceRegistryRecord> {
   const { workspaceId, w7Revision, predecessorGeneration } = input;
@@ -316,6 +328,9 @@ export async function reverseRestore(
     }
   );
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
+  await loadConfiguration(dataRoot, workspaceId, input.reloadRecoveredWorkspace).catch((cause) =>
+    refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'records', cause })
+  );
   // The Workspace is back. A copy that stays is removed at the next start.
   await fileWorkerRetireWorkspaceRestoreSlot({
     dataRoot,

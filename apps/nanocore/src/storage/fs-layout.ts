@@ -665,6 +665,20 @@ function verifyNoLegacyOwnershipViolations(root: string): void {
 }
 
 /**
+ * Reads a path inside a Workspace that a restore keeps beside its place.
+ *
+ * @param reportPath Path below the data root.
+ * @returns The Workspace and the path inside it, or null for every other path.
+ */
+function workspaceSetAside(reportPath: string): { workspaceId: string; path: string } | null {
+  const [, workspaceId, path] =
+    /^workspaces\/\.restore\/([^/]+)\/[1-9]\d*\/(?:candidate|predecessor)\/(.+)$/.exec(
+      reportPath
+    ) ?? [];
+  return path && isEntityId('ws', workspaceId) ? { workspaceId: workspaceId!, path } : null;
+}
+
+/**
  * Fails closed when canonical SQLite filenames appear outside their owner scope.
  *
  * @param root Data root directory.
@@ -672,17 +686,21 @@ function verifyNoLegacyOwnershipViolations(root: string): void {
  */
 function verifyCanonicalDatabaseOwnership(root: string): void {
   for (const path of listDescendantFiles(root)) {
-    const reportPath = toDataRootReportPath(root, path);
+    const placed = toDataRootReportPath(root, path);
+    // A restore that a stop of Core interrupted leaves whole Workspaces beside their place. Each
+    // follows the layout of its own Workspace; the recovery of the start puts one of them back.
+    const set = workspaceSetAside(placed);
+    const reportPath = set ? `workspaces/${set.workspaceId}/${set.path}` : placed;
 
     if (path.endsWith(`${sep}core.sqlite`) && reportPath !== 'server/db/core.sqlite') {
-      throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
+      throw new Error(`DATA_ROOT database ownership violation: ${placed}`);
     }
 
     if (
       path.endsWith(`${sep}user.sqlite`) &&
       !/^users\/[^/]+\/db\/user\.sqlite$/.test(reportPath)
     ) {
-      throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
+      throw new Error(`DATA_ROOT database ownership violation: ${placed}`);
     }
 
     const generation = /(?:^|\/)ws_(ws_[^/]+)\.gen_([1-9]\d*)\.sqlite$/.exec(reportPath);
@@ -691,7 +709,7 @@ function verifyCanonicalDatabaseOwnership(root: string): void {
       reportPath !==
         `workspaces/${generation[1]}/db/ws_${generation[1]}.gen_${generation[2]}.sqlite`
     )
-      throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
+      throw new Error(`DATA_ROOT database ownership violation: ${placed}`);
 
     if (path.endsWith(`${sep}workspace.sqlite`)) {
       const snapshot =
@@ -703,7 +721,7 @@ function verifyCanonicalDatabaseOwnership(root: string): void {
         /^server\/backups\/workspaces\/([^/]+)\/workspace-capture-[^/]+\//.exec(reportPath);
       if (interruptedStaging && isEntityId('ws', interruptedStaging[1])) continue;
       if (!/^workspaces\/[^/]+\/db\/workspace\.sqlite$/.test(reportPath))
-        throw new Error(`DATA_ROOT database ownership violation: ${reportPath}`);
+        throw new Error(`DATA_ROOT database ownership violation: ${placed}`);
     }
   }
 }
@@ -721,6 +739,8 @@ function verifyCanonicalRecordEnvelopeSupport(root: string): void {
     if (!reportPath.endsWith('.json')) {
       continue;
     }
+    // A copy that a restore did not finish can hold half a record. It is not the Workspace.
+    if (workspaceSetAside(reportPath)) continue;
 
     const record = readJsonRecord(path);
     const turnHome = /^workspaces\/([^/]+)\/threads\/[^/]+\/turns\/[^/]+\/turn\.json$/.exec(

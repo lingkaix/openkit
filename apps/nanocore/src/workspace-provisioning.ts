@@ -37,7 +37,11 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
-import { removeReplacedWorkspace, reverseRestore } from './workspace-restore-steps.js';
+import {
+  type ReloadRestoredWorkspace,
+  removeReplacedWorkspace,
+  reverseRestore,
+} from './workspace-restore-steps.js';
 
 const DEFAULT_PERSONAL_WORKSPACE_NAME = 'Personal';
 
@@ -454,6 +458,7 @@ export async function recoverRestoringWorkspaces(
   dataRoot: string,
   options?: {
     readonly publishWorkspaceConfiguration?: (workspaceId: string, name: string) => Promise<void>;
+    readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace;
   }
 ): Promise<void> {
   const client = getCoreStorageClient(dataRoot);
@@ -468,6 +473,7 @@ export async function recoverRestoringWorkspaces(
             workspaceId: row.workspaceId,
             w7Revision: row.registryRevision,
             predecessorGeneration: row.activeDbGeneration,
+            reloadRecoveredWorkspace: options?.reloadRecoveredWorkspace,
           });
         } catch (error) {
           // Contradictory, missing, or unreadable layout: keep ALL remaining bytes intact and

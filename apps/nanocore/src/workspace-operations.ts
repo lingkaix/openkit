@@ -1763,6 +1763,7 @@ export function createWorkspaceOperations(
           workspaceId: value.workspaceId,
           selection: value.selection,
           requestId: lifecycleRequestId(context),
+          reloadRecoveredWorkspace,
           signal: context.signal,
         });
       } catch (error) {

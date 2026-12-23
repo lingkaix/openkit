@@ -1,6 +1,16 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -19,6 +29,7 @@ import {
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 const BACKUP = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
 const LATER = 'Written after the backup';
+const LATER_AGENT = 'agent_chosen_after_the_backup';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 /** A stopped deployment with an archived Workspace and a backup of it. */
@@ -106,6 +117,16 @@ async function threadNames(core: Core): Promise<string[]> {
   return items.map((item: { name: string }) => item.name);
 }
 
+/** What Core uses of the Workspace is what it had after the backup: its records and its settings. */
+async function expectAsBefore(core: Core): Promise<void> {
+  const { workspaceId, owner } = team;
+  expect(await threadNames(core)).toContain(LATER);
+  const { defaultContext } = ok(
+    await call(core, 'workspace.dashboard', { workspaceId }, owner.session)
+  );
+  expect(defaultContext).toEqual({ agentId: LATER_AGENT });
+}
+
 async function auditOf(core: Core, action: string) {
   const { auditEvents } = ok(await call(core, 'audit.server-list', { limit: 100 }));
   return auditEvents.filter((item: { action: string }) => item.action === action);
@@ -113,6 +134,27 @@ async function auditOf(core: Core, action: string) {
 
 /** The moments of a restore: its copy is being built, or it has just taken the live place. */
 type Moment = 'candidate' | 'predecessor';
+
+/** Where the crash left the copy that the restore built, after it had moved the Workspace away. */
+const COPY_PLACES = ['beside the Workspace', 'at the place of the Workspace'] as const;
+
+/** Puts the copy where a crash a moment earlier or later would have left it. */
+async function placeCopy(dataRoot: string, slot: string, place: (typeof COPY_PLACES)[number]) {
+  const live = join(dataRoot, 'workspaces', team.workspaceId);
+  const copy = join(slot, 'candidate');
+  const [from, to] = place === COPY_PLACES[0] ? [live, copy] : [copy, live];
+  if (await stat(from).catch(() => undefined)) await rename(from, to);
+}
+
+/** The copy that the restore made of the Workspace. The source can have a daily backup too. */
+async function keptCopy(dataRoot: string): Promise<string> {
+  const backupsOf = (root: string) =>
+    join(root, 'server', 'backups', 'workspaces', team.workspaceId);
+  const earlier = await readdir(backupsOf(archived));
+  const added = (await readdir(backupsOf(dataRoot))).filter((name) => !earlier.includes(name));
+  expect(added).toHaveLength(1);
+  return join(backupsOf(dataRoot), added[0]!);
+}
 
 /** Ends Core at one moment of a restore, so that the Workspace stays in the restore. */
 async function interruptRestore(moment: Moment, source = archived) {
@@ -146,8 +188,13 @@ async function interruptRestore(moment: Moment, source = archived) {
 }
 
 /** The start of Core cannot read what the interrupted restore left, so it cannot undo it. */
-async function stopRestore(moment: Moment = 'candidate', source?: string) {
+async function stopRestore(
+  moment: Moment = 'candidate',
+  source?: string,
+  copyPlace?: (typeof COPY_PLACES)[number]
+) {
   const { dataRoot, requestId, slot } = await interruptRestore(moment, source);
+  if (copyPlace) await placeCopy(dataRoot, slot, copyPlace);
   closedPaths.push(slot);
   await chmod(slot, 0o000);
   const core = await start(dataRoot);
@@ -172,6 +219,10 @@ beforeAll(async () => {
   ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
   await core.stop();
   archived = core.dataRoot;
+  const settings = join(archived, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
+  const written = JSON.parse(await readFile(settings, 'utf8'));
+  written.workspace.defaultAgentId = LATER_AGENT;
+  await writeFile(settings, JSON.stringify(written));
 });
 
 afterEach(async () => {
@@ -230,28 +281,47 @@ describe('a restore that stopped', () => {
     expect(await auditOf(core, 'workspace.recovery-finish')).toHaveLength(1);
   });
 
-  it('leaves the Workspace as it was when a person abandons it', async () => {
+  it.each(COPY_PLACES)('is undone by the next start when its copy is %s', async (copyPlace) => {
     // A-FLT-57
-    const { core, requestId, repair } = await stopRestore('predecessor');
-    await repair();
-    const done = { disposition: 'abandoned', nextAction: 'none' };
-    for (let round = 0; round < 2; round += 1)
-      expect(ok(await recover(core, 'abandon', requestId))).toMatchObject(done);
-    expect(ok(await recover(core, 'inspect', requestId))).toMatchObject(done);
-    expect((await recover(core, 'finish', requestId)).status).toBe(409);
-    expect(await auditOf(core, 'workspace.recovery-abandon')).toHaveLength(1);
-    expect(await readdir(slots(core.dataRoot)).catch(() => [])).toEqual([]);
-
+    const { dataRoot, slot } = await interruptRestore('predecessor');
+    await placeCopy(dataRoot, slot, copyPlace);
+    if (copyPlace === COPY_PLACES[0]) {
+      // The crash can also end the copy in the middle of a record.
+      const turn = join(slot, 'candidate', 'threads', 'thread_half', 'turns', 'turn_half');
+      await mkdir(turn, { recursive: true });
+      await writeFile(join(turn, 'turn.json'), '{"id":');
+    }
+    const core = await start(dataRoot);
     const { workspaceId, owner } = team;
     ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
-    expect(await threadNames(core)).toContain(LATER);
-    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
-    const again = await call(core, 'workspace.backup-restore', {
-      ...restoreInput(),
-      requestId: randomUUID(),
-    });
-    expect(ok(again).disposition).toBe('restored');
+    await expectAsBefore(core);
   });
+
+  it.each(COPY_PLACES)(
+    'leaves the Workspace as it was when a person abandons it, also when its copy is %s',
+    async (copyPlace) => {
+      // A-FLT-57
+      const { core, requestId, repair } = await stopRestore('predecessor', archived, copyPlace);
+      await repair();
+      const done = { disposition: 'abandoned', nextAction: 'none' };
+      for (let round = 0; round < 2; round += 1)
+        expect(ok(await recover(core, 'abandon', requestId))).toMatchObject(done);
+      expect(ok(await recover(core, 'inspect', requestId))).toMatchObject(done);
+      expect((await recover(core, 'finish', requestId)).status).toBe(409);
+      expect(await auditOf(core, 'workspace.recovery-abandon')).toHaveLength(1);
+      expect(await readdir(slots(core.dataRoot)).catch(() => [])).toEqual([]);
+
+      const { workspaceId, owner } = team;
+      ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+      await expectAsBefore(core);
+      ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+      const again = await call(core, 'workspace.backup-restore', {
+        ...restoreInput(),
+        requestId: randomUUID(),
+      });
+      expect(ok(again).disposition).toBe('restored');
+    }
+  );
 
   it('stays the restore of its requester when another administrator finishes it', async () => {
     // A-PRT-103, A-FLT-57
@@ -378,9 +448,7 @@ describe('a restore that stopped', () => {
     // A-FLT-64, A-STO-37
     const { core, requestId, slot, repair } = await stopRestore('predecessor');
     await repair();
-    const backups = join(core.dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
-    const [kept] = (await readdir(backups)).filter((name) => name !== BACKUP);
-    const database = join(backups, kept!, 'db', 'workspace.sqlite');
+    const database = join(await keptCopy(core.dataRoot), 'db', 'workspace.sqlite');
     const aside = join(core.dataRoot, 'aside.sqlite');
     await rename(database, aside);
     expect(ok(await recover(core, 'inspect', requestId))).toMatchObject({
@@ -404,9 +472,7 @@ describe('a restore that stopped', () => {
     await core.stop();
     const left = join(slots(core.dataRoot), String(currentRevision - 1), 'predecessor');
     await mkdir(left, { recursive: true, mode: 0o700 });
-    const backups = join(core.dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
-    const [kept] = (await readdir(backups)).filter((name) => name !== BACKUP);
-    const database = join(backups, kept!, 'db', 'workspace.sqlite');
+    const database = join(await keptCopy(core.dataRoot), 'db', 'workspace.sqlite');
     const aside = join(core.dataRoot, 'aside.sqlite');
     await rename(database, aside);
     core = await start(core.dataRoot);
