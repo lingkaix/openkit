@@ -371,11 +371,13 @@ export async function checkWorkerProof() {
       assert.AssertionError,
       `A wrong result must stop the run: ${Object.keys(wrong)}`
     );
+  const noConnection = (reason) =>
+    `echo '== Info: connect to 198.18.0.9 port 443 from 0.0.0.0 port 0 failed: ${reason}' >&2; echo 'fatal: Failed to connect' >&2; exit 128`;
   const ends = {
     secret: proof.secret,
     granted: 'exit 0',
     'other-path': `echo '<= Recv header: X-OpenShell-Policy: golden-repository' >&2; echo 'fatal: The requested URL returned error: 403' >&2; exit 128`,
-    'other-host': `echo 'fatal: CONNECT tunnel failed, response 403' >&2; exit 128`,
+    'other-host': noConnection('Permission denied'),
   };
   const firstEnd = async (wrong) =>
     proof.answer('worker-first', 2, told(await runFirstCommand({ ...ends, ...wrong })));
@@ -385,6 +387,10 @@ export async function checkWorkerProof() {
     [{ 'other-path': 'exit 124' }, /must refuse other-path: 124/],
     [{ 'other-host': 'exit 124' }, /must refuse other-host: 124/],
     [{ 'other-host': 'exit 0' }, /must refuse other-host: 0/],
+    [
+      { 'other-host': noConnection('Connection refused') },
+      /must refuse other-host: 128 .*Connection refused/,
+    ],
     [
       { 'other-host': `echo 'fatal: Could not resolve host' >&2; exit 128` },
       /must refuse other-host: 128 fatal: Could not resolve host/,
