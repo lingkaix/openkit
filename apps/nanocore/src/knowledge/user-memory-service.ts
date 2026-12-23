@@ -58,6 +58,7 @@ import {
   FileWorkerError,
   fileWorkerAppendTextDurable,
   fileWorkerExists,
+  fileWorkerParseScopeSchema,
   fileWorkerReadJsonlDir,
   fileWorkerReadText,
   fileWorkerReadVerifiedText,
@@ -95,7 +96,6 @@ import {
   createDefaultScopeKnowledgeSchemaText,
   KnowledgePageValidationError,
   parseOkfDocument,
-  parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
   stringListFrontmatterField,
@@ -517,7 +517,9 @@ async function readUserScopeSchemaAsync(
   try {
     const res = await fileWorkerReadText(schemaPath, { signal });
     if (!res.exists || res.text === null) throw new NotebookError('recovery_required');
-    const parsed = parseScopeKnowledgeSchema(res.text);
+    // The YAML parse of the Scope Schema takes Main too long.
+    // The file worker already parses it for pages.
+    const parsed = await fileWorkerParseScopeSchema(res.text, signal);
     if (!parsed.ok) throw new NotebookError('recovery_required');
     return res.text;
   } catch (error) {
@@ -585,14 +587,16 @@ async function verifyCapturedUserSources(
   }
 }
 
-export function decodeUserSourcePointers(input: {
+export async function decodeUserSourcePointers(input: {
   readonly userId: string;
   readonly knowledgeBaseId: string;
   readonly scopeSchemaText: string;
   readonly rawSources: Readonly<Record<string, string>>;
-}): Map<string, SourcePointer> {
+}): Promise<Map<string, SourcePointer>> {
   const ownerScope = { kind: 'user' as const, userId: input.userId };
   const result = new Map<string, SourcePointer>();
+  // One parse of the Scope Schema serves every Source of this read.
+  const parsedSchema = await fileWorkerParseScopeSchema(input.scopeSchemaText);
   for (const [id, content] of Object.entries(input.rawSources)) {
     result.set(
       id,
@@ -600,6 +604,7 @@ export function decodeUserSourcePointers(input: {
         ownerScope,
         knowledgeBaseId: input.knowledgeBaseId,
         scopeSchemaText: input.scopeSchemaText,
+        parsedSchema,
         id,
         content,
       })
@@ -1087,7 +1092,7 @@ export function checkMemoryForgetCommandIntent(dependencies: {
       );
     }
     const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-    const pointers = decodeUserSourcePointers({
+    const pointers = await decodeUserSourcePointers({
       userId: actor.userId,
       knowledgeBaseId: loaded.knowledgeBaseId,
       scopeSchemaText: loaded.scopeSchemaText,
@@ -1386,7 +1391,7 @@ async function validateUserProposalCandidateAsync(input: {
   }
 
   const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
-  const pointers = decodeUserSourcePointers({
+  const pointers = await decodeUserSourcePointers({
     userId,
     knowledgeBaseId: loaded.knowledgeBaseId,
     scopeSchemaText: loaded.scopeSchemaText,
@@ -1858,7 +1863,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
 
     const baseFiles = (await loaded.notebook.readRevisionAsync(baseRevision)).files;
     const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
-    const pointers = decodeUserSourcePointers({
+    const pointers = await decodeUserSourcePointers({
       userId,
       knowledgeBaseId: loaded.knowledgeBaseId,
       scopeSchemaText: loaded.scopeSchemaText,
@@ -2082,7 +2087,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
     signal?: AbortSignal
   ): Promise<Readonly<Record<string, string>>> {
     await assertPagesNotSuppressedAsync(loaded.memoryRoot, userId, paths, signal);
-    const schema = parseScopeKnowledgeSchema(loaded.scopeSchemaText);
+    const schema = await fileWorkerParseScopeSchema(loaded.scopeSchemaText, signal);
     if (!schema.ok) throw new NotebookError('recovery_required');
     const selected = await loaded.notebook.readRevisionAsync(revision, paths);
     validateNotebookFiles(selected.files, true);
@@ -2107,7 +2112,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
       }
     }
     const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-    const pointers = decodeUserSourcePointers({
+    const pointers = await decodeUserSourcePointers({
       userId,
       knowledgeBaseId: loaded.knowledgeBaseId,
       scopeSchemaText: loaded.scopeSchemaText,
@@ -2259,7 +2264,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
     if (status !== 'accepted')
       await assertPagesNotSuppressedAsync(memoryRoot, userId, Object.keys(baseFiles), signal);
     const rawSources = await notebook.readSourcePointersAsync(proposal.candidateRevision);
-    const pointers = decodeUserSourcePointers({
+    const pointers = await decodeUserSourcePointers({
       userId,
       knowledgeBaseId,
       scopeSchemaText,
@@ -2283,7 +2288,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
         );
         const files = await loaded.notebook.readContentAsync(loaded.notebookRevision);
         const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-        const pointers = decodeUserSourcePointers({
+        const pointers = await decodeUserSourcePointers({
           userId,
           knowledgeBaseId: loaded.knowledgeBaseId,
           scopeSchemaText: loaded.scopeSchemaText,
@@ -2347,7 +2352,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
           return MEMORY_OPERATION_DEFINITIONS['memory.read'].outputSchema.parse({ page: null });
         }
         const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-        const pointers = decodeUserSourcePointers({
+        const pointers = await decodeUserSourcePointers({
           userId,
           knowledgeBaseId: loaded.knowledgeBaseId,
           scopeSchemaText: loaded.scopeSchemaText,
@@ -2697,6 +2702,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
               ownerScope,
               knowledgeBaseId: loaded.knowledgeBaseId,
               scopeSchemaText: loaded.scopeSchemaText,
+              parsedSchema: await fileWorkerParseScopeSchema(loaded.scopeSchemaText),
               id: replay.value.responseId,
               content: existingRaw,
             });
@@ -2858,7 +2864,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
           });
         }
         const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-        const pointers = decodeUserSourcePointers({
+        const pointers = await decodeUserSourcePointers({
           userId,
           knowledgeBaseId: loaded.knowledgeBaseId,
           scopeSchemaText: loaded.scopeSchemaText,
@@ -2912,6 +2918,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
           ownerScope,
           knowledgeBaseId: loaded.knowledgeBaseId,
           scopeSchemaText: loaded.scopeSchemaText,
+          parsedSchema: await fileWorkerParseScopeSchema(loaded.scopeSchemaText),
           id: input.sourceId,
           content: rawPointer,
         });
@@ -3420,7 +3427,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
           );
         }
         const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-        const pointers = decodeUserSourcePointers({
+        const pointers = await decodeUserSourcePointers({
           userId,
           knowledgeBaseId: loaded.knowledgeBaseId,
           scopeSchemaText: loaded.scopeSchemaText,
