@@ -34,11 +34,11 @@ import {
   shown,
 } from './knowledge-reading.js';
 import {
-  type KnowledgeAsker,
   knowledgeAsker,
   pageLanguage,
   pageTitle,
   receiveNotebookInfluence,
+  type WorkspaceKnowledgeAsker,
 } from './knowledge-retrieval.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import { type NotebookPage, type NotebookPages, readNotebookPages } from './notebook-pages.js';
@@ -87,7 +87,7 @@ async function answersQuestion(
 
 /** Lets a model read for one question and hand in its answer. */
 function openQuestion(
-  asker: KnowledgeAsker,
+  asker: WorkspaceKnowledgeAsker,
   notebook: NotebookPages,
   question: string,
   maxPages: number
@@ -170,7 +170,7 @@ export function createKnowledgeQuestionOperations(
     name: 'Knowledge question',
     read: readNotebookPages,
     unavailableSources: async (signal) =>
-      (await fileWorkerExists(`${serverKnowledgeRoot(dataRoot)}/notebook`, signal))
+      (await fileWorkerExists(`${serverKnowledgeRoot(dataRoot)}/notebook.git`, signal))
         ? ['server']
         : [],
   };
@@ -212,7 +212,7 @@ export function createKnowledgeQuestionOperations(
     let isUnavailable = false;
     async function answer(run: AssistantRun) {
       // The question of running work also belongs to that work: its readers and its record count.
-      const asker: KnowledgeAsker = {
+      const asker: WorkspaceKnowledgeAsker = {
         ...direct,
         scope: { ...direct.scope, signal: run.signal },
         work: direct.work ?? { threadId, turnId },

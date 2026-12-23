@@ -64,7 +64,6 @@ import {
   fileWorkerSyncTree,
   fileWorkerUserKnowledgeConfig,
   fileWorkerWriteAtomic,
-  withTrackedFileWork,
 } from '../storage/file-worker-client.js';
 import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
@@ -89,6 +88,7 @@ import {
   NotebookError,
   validateNotebookFiles,
 } from './notebook.js';
+import { withNotebookGate } from './notebook-gate.js';
 import { validateNotebookCandidate } from './notebook-validation.js';
 import {
   attributedNotebookPageBytes,
@@ -205,32 +205,12 @@ interface UserMemoryWriteAdmission {
   readonly userId: string;
 }
 
-const userMemoryGates = new Map<string, Promise<void>>();
-
-/** Serializes in-process User Memory mutations for one `(dataRoot, userId)` pair. */
-async function withUserMemoryGate<T>(
+/** Runs the changes of the Memory of one person one after the other. */
+const withUserMemoryGate = <T>(
   dataRoot: string,
   userId: string,
   fn: (admission: UserMemoryWriteAdmission) => Promise<T>
-): Promise<T> {
-  const key = `${resolve(dataRoot)}\0user:${userId}`;
-  const prior = userMemoryGates.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((res) => {
-    release = res;
-  });
-  const chained = prior.then(() => current);
-  userMemoryGates.set(key, chained);
-  await prior;
-  try {
-    return await withTrackedFileWork(() => fn({ userId }));
-  } finally {
-    release();
-    if (userMemoryGates.get(key) === chained) {
-      userMemoryGates.delete(key);
-    }
-  }
-}
+): Promise<T> => withNotebookGate(dataRoot, { kind: 'user', userId }, () => fn({ userId }));
 
 function sha256Digest(bytes: Uint8Array | string): string {
   return `sha256:${sha256Hex(bytes)}`;
@@ -2782,7 +2762,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
             updatedAt: now,
           };
           const pointerContent = serializeSourcePointer({
-            owner: { dataRoot, ownerScope },
+            ownerScope,
+            knowledgeBaseId: loaded.knowledgeBaseId,
+            scopeSchemaText: loaded.scopeSchemaText,
             source: sourceMetadata,
             fields: {
               contentRef,

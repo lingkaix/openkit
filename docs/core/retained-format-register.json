@@ -578,7 +578,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0002_observation_content; J(workspace): 0000_baseline..0003_observation_content; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0003_server_knowledge; J(workspace): 0000_baseline..0003_observation_content; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
@@ -618,6 +618,18 @@
       "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts verify owner scope, immutable Proposal identity, append-only Review sequence, exact ctx.now timestamp parity with Audit and receipt, and Git ancestry; post-commit Review files and refs/heads/published are rebuildable projections only.",
       "fixtureSources": "C/knowledge/user-memory-service.test.ts; C/knowledge/user-memory-decision.contract.test.ts",
       "gapOrLimit": "Unregistered pre-migration Proposal or isolated Review files without matching user_memory_proposals and Audit rows refuse with recovery_required instead of inferring state."
+    }
+  ],
+  "serverKnowledgeControl": [
+    {
+      "family": "Server Knowledge published head, immutable Proposals and ordered Reviews",
+      "predecessorLocation": "Core SQLite: `server_knowledge_heads`, `server_knowledge_proposals` (`0003_server_knowledge`); files `server/knowledge/notebook.git`, `server/knowledge/schema/scope-schema.yaml` and `server/knowledge/raw/sources/<sourceId>/original`; Knowledge Base id in `server/config/server.jsonc`",
+      "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
+      "class": "additive canonical Server Knowledge publication pointer and append-only Proposal/Review control state",
+      "versionMarkerOrIdentity": "J(core) `0003_server_knowledge`; `schema_version = 1`; `record_json` schemaVersion 1 with `requiredFeatures`; `proposal_digest` is the SHA-256 of the stored `record_json` text; ordered `reviews_json` entries that name that digest",
+      "readerBoundary": "C/storage-operations/server-knowledge.ts reads the head and the Proposals, compares each stored digest and refuses an unknown required feature; the head moves only in the transaction that keeps its admission Audit. C/knowledge/server-knowledge-service.ts reads the exact commit of the head and compares the digest of the schema file. `refs/heads/published` is a projection.",
+      "fixtureSources": "C/knowledge/server-knowledge.contract.test.ts",
+      "gapOrLimit": "A notebook that an earlier release published gets its head from the published ref, and only when an admission Audit names that revision as candidate and none names it as base; otherwise `recovery_required`. Proposals of an earlier release that no person had decided have no row here and are asked for again."
     }
   ]
 }

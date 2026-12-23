@@ -12,6 +12,7 @@ import { identityStorageBundles } from './storage-operations/identity.js';
 import { knowledgeStorageBundles } from './storage-operations/knowledge.js';
 import { lightAppsStorageBundles } from './storage-operations/light-apps.js';
 import { policyStorageBundles } from './storage-operations/policy.js';
+import { serverKnowledgeStorageOperations } from './storage-operations/server-knowledge.js';
 import { supplyStorageBundles } from './storage-operations/supply.js';
 import { vaultStorageBundles } from './storage-operations/vault.js';
 import { workspaceStorageBundles } from './storage-operations/workspace.js';
@@ -37,6 +38,7 @@ const storageOperationRegistry = createStorageOperationRegistry([
   ...channelsStorageBundles,
   ...supplyStorageBundles,
   ...knowledgeStorageBundles,
+  serverKnowledgeStorageOperations,
   ...lightAppsStorageBundles,
   ...entryStorageBundles,
 ]);

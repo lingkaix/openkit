@@ -7,16 +7,11 @@ import {
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
   type KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS,
   type KNOWLEDGE_OPERATION_DEFINITIONS,
-  KNOWLEDGE_PROPOSAL_PREVIEW_CHUNK_UNITS,
-  KNOWLEDGE_PROPOSAL_PREVIEW_RESPONSE_BYTES,
   KnowledgeManagerDraftProposalResponseSchema,
   KnowledgeNotebookDiffResponseSchema,
   KnowledgeNotebookHistoryResponseSchema,
   ListKnowledgeNotebookResponseSchema,
   ListKnowledgeSourcesResponseSchema,
-  type ReadKnowledgeProposalRequest,
-  type ReadKnowledgeProposalResponse,
-  ReadKnowledgeProposalResponseSchema,
   ReadKnowledgeSourceResponseSchema,
   RegisterKnowledgeSourceResponseSchema,
   RestoreKnowledgeNotebookResponseSchema,
@@ -29,7 +24,6 @@ import {
   compareCodeUnits,
   KnowledgeContentReferenceSchema,
   type KnowledgeNotebookAdmission,
-  parseReferenceUri,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
@@ -53,18 +47,15 @@ import {
   fileWorkerSyncTree,
   fileWorkerWriteAtomic,
   fileWorkerWriteContentVerified,
-  withTrackedFileWork,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
-  type KnowledgeItemVisibility,
   type KnowledgeThreadVisibility,
   type KnowledgeTurnVisibility,
   knowledgeStorageOperations,
 } from '../storage-operations/knowledge.js';
-import { pageBytesContainCredentialPattern } from './credential-review.js';
 import {
   type ControlKnowledgeHead,
   type ControlKnowledgeProposal,
@@ -83,18 +74,22 @@ import {
   NotebookError,
 } from './notebook.js';
 import {
-  pageDigest,
-  pinnedNotebookPage,
-  validateNotebookCandidate,
-} from './notebook-validation.js';
+  type CheckedNotebookEdit,
+  checkNotebookEdit,
+  extractPageSourceRefs,
+  type ReadableWork,
+  resolveReferenceChecks,
+} from './notebook-edit.js';
+import { withNotebookGate } from './notebook-gate.js';
+import { pageDigest, validateNotebookCandidate } from './notebook-validation.js';
 import {
   attributedNotebookPageBytes,
   createDefaultScopeKnowledgeSchemaText,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
 } from './okf.js';
+import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
-  assertSourcePointerEdit,
   decodeSourcePointer,
   type SourcePointer,
   serializeSourcePointer,
@@ -122,33 +117,6 @@ type CoreKnowledgeHandlers = Pick<
     | 'knowledge.notebook.restore'
   >;
 
-const workspaceKnowledgeGates = new Map<string, Promise<void>>();
-
-/** Serializes in-process Knowledge mutations for one `(dataRoot, workspaceId)` pair. */
-export async function withWorkspaceKnowledgeGate<T>(
-  dataRoot: string,
-  workspaceId: string,
-  fn: () => Promise<T>
-): Promise<T> {
-  const key = `${resolve(dataRoot)}\0${workspaceId}`;
-  const prior = workspaceKnowledgeGates.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((res) => {
-    release = res;
-  });
-  const chained = prior.then(() => current);
-  workspaceKnowledgeGates.set(key, chained);
-  await prior;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (workspaceKnowledgeGates.get(key) === chained) {
-      workspaceKnowledgeGates.delete(key);
-    }
-  }
-}
-
 /** Proof token showing the caller already joined `enterWorkspace` and the Knowledge write gate. */
 export interface WorkspaceKnowledgeWriteAdmission {
   readonly workspaceId: string;
@@ -165,8 +133,8 @@ export async function withWorkspaceKnowledgeWrite<T>(
 ): Promise<T> {
   const leave = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
   try {
-    return await withWorkspaceKnowledgeGate(dataRoot, workspaceId, () =>
-      withTrackedFileWork(() => fn({ workspaceId }))
+    return await withNotebookGate(dataRoot, { kind: 'workspace', workspaceId }, () =>
+      fn({ workspaceId })
     );
   } finally {
     leave();
@@ -235,52 +203,6 @@ function boundedNotebookDiff(
         }))
       : changes,
   };
-}
-
-function projectKnowledgeProposalPreview(
-  tuple: Pick<
-    ReadKnowledgeProposalResponse,
-    'proposalId' | 'proposalDigest' | 'baseRevision' | 'candidateRevision' | 'paths'
-  >,
-  before: Readonly<Record<string, string>>,
-  after: Readonly<Record<string, string>>,
-  input: Pick<ReadKnowledgeProposalRequest, 'path' | 'offset'>
-): ReadKnowledgeProposalResponse {
-  const paths = tuple.paths;
-  if (input.path === undefined) return ReadKnowledgeProposalResponseSchema.parse(tuple);
-  if (!paths.includes(input.path)) {
-    throw new OperationError('invalid_request', 'Path is not in the saved Proposal.', 400);
-  }
-  const oldText = before[input.path] === undefined ? null : Array.from(before[input.path]!);
-  const newText = after[input.path] === undefined ? null : Array.from(after[input.path]!);
-  const offset = input.offset;
-  const maximum = Math.max(oldText?.length ?? 0, newText?.length ?? 0);
-  if (offset > maximum) {
-    throw new OperationError('invalid_request', 'Proposal offset exceeds both versions.', 400);
-  }
-  let end = offset + Math.min(KNOWLEDGE_PROPOSAL_PREVIEW_CHUNK_UNITS / 2, maximum - offset);
-  let response: ReadKnowledgeProposalResponse;
-  do {
-    response = {
-      ...tuple,
-      path: input.path,
-      before: oldText === null ? null : oldText.slice(offset, end).join(''),
-      after: newText === null ? null : newText.slice(offset, end).join(''),
-      nextOffset: end < maximum ? end : null,
-    };
-    if (Buffer.byteLength(JSON.stringify(response)) < KNOWLEDGE_PROPOSAL_PREVIEW_RESPONSE_BYTES) {
-      break;
-    }
-    end = offset + Math.floor((end - offset) / 2);
-    if (end === offset) {
-      throw new OperationError(
-        'invalid_request',
-        'Proposal inventory exceeds the preview response bound.',
-        400
-      );
-    }
-  } while (end > offset);
-  return ReadKnowledgeProposalResponseSchema.parse(response);
 }
 
 export function mapKnowledgeError(error: unknown): never {
@@ -803,107 +725,6 @@ function projectPublicSource(workspaceId: string, pointer: SourcePointer) {
   };
 }
 
-export function extractPageSourceRefs(path: string, content: string): readonly string[] {
-  const parsed = parseOkfDocument({ path, content });
-  if (!parsed.ok) return [];
-  const refs = parsed.document.frontmatter.source_refs;
-  if (!Array.isArray(refs)) return [];
-  return refs.filter((entry): entry is string => typeof entry === 'string');
-}
-
-async function resolveReferenceChecks(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly pageScopeId: string;
-  readonly filesForPins: Readonly<Record<string, string>>;
-  readonly readableSources: ReadonlyMap<string, string>;
-  readonly referencesByPage: ReadonlyMap<string, readonly string[]>;
-  readonly signal?: AbortSignal | undefined;
-}): Promise<{
-  readonly resolvedReferences: Map<string, ReadonlySet<string>>;
-  readonly hasWorkHistoryRefs: boolean;
-  readonly invalidReferences: string[];
-}> {
-  const turnIds = new Set<string>();
-  const itemIds = new Set<string>();
-  for (const refs of input.referencesByPage.values()) {
-    for (const ref of refs) {
-      if (ref.startsWith('turn:')) turnIds.add(ref.slice('turn:'.length));
-      else if (ref.startsWith('item:')) itemIds.add(ref.slice('item:'.length));
-    }
-  }
-  let turns: Readonly<Record<string, KnowledgeTurnVisibility>> = {};
-  let items: Readonly<Record<string, KnowledgeItemVisibility>> = {};
-  if (turnIds.size > 0 || itemIds.size > 0) {
-    const checked = await readHeadOffMain(input.dataRoot, input.workspaceId, input.caller, {
-      checkTurnIds: [...turnIds],
-      checkItemIds: [...itemIds],
-      signal: input.signal,
-    });
-    turns = checked.turns;
-    items = checked.items;
-  }
-
-  const resolvedReferences = new Map<string, ReadonlySet<string>>();
-  const invalidReferences: string[] = [];
-  let hasWorkHistoryRefs = false;
-
-  for (const [pageId, refs] of input.referencesByPage) {
-    const resolved = new Set<string>();
-    for (const ref of refs) {
-      if (ref.startsWith('source:')) {
-        const match = /^source:([^@]+)@(sha256:[a-f0-9]{64})$/.exec(ref);
-        if (!match || input.readableSources.get(match[1]!) !== match[2]) {
-          invalidReferences.push(ref);
-        }
-        continue;
-      }
-      if (ref.startsWith('turn:')) {
-        const id = ref.slice('turn:'.length);
-        const t = turns[id];
-        if (t?.exists && t.readable) {
-          resolved.add(ref);
-          hasWorkHistoryRefs = true;
-        } else {
-          invalidReferences.push(ref);
-        }
-        continue;
-      }
-      if (ref.startsWith('item:')) {
-        const id = ref.slice('item:'.length);
-        const item = items[id];
-        if (item?.exists && item.readable) {
-          resolved.add(ref);
-          hasWorkHistoryRefs = true;
-        } else {
-          invalidReferences.push(ref);
-        }
-        continue;
-      }
-      if (ref.startsWith('context-package:')) {
-        resolved.add(ref);
-        hasWorkHistoryRefs = true;
-        continue;
-      }
-      const parsedUri = parseReferenceUri(ref);
-      if (parsedUri) {
-        try {
-          if (pinnedNotebookPage(ref, input.filesForPins, input.pageScopeId) !== null) {
-            resolved.add(ref);
-          } else {
-            invalidReferences.push(ref);
-          }
-        } catch {
-          invalidReferences.push(ref);
-        }
-      }
-    }
-    resolvedReferences.set(pageId, resolved);
-  }
-  return { resolvedReferences, hasWorkHistoryRefs, invalidReferences };
-}
-
 async function projectCommittedNotebookPublication(input: {
   readonly notebook: KnowledgeNotebook;
   readonly workspaceId: string;
@@ -971,11 +792,27 @@ interface NotebookEdit {
 }
 
 /** One checked edit of the current notebook. Nothing of it is stored yet. */
-interface PreparedNotebookEdit {
+interface PreparedNotebookEdit extends CheckedNotebookEdit {
   readonly loaded: LoadedWorkspaceNotebook;
-  readonly changes: Readonly<Record<string, string | null>>;
-  readonly sourceReferences: readonly string[];
 }
+
+/** Tells which of the Turns and Items that pages cite the caller may read. */
+const workReadableIn =
+  (
+    dataRoot: string,
+    workspaceId: string,
+    { caller, signal }: Pick<AdmittedOperationContext, 'caller' | 'signal'>
+  ): ReadableWork =>
+  async (turnIds, itemIds) => {
+    const { turns, items } = await readHeadOffMain(dataRoot, workspaceId, caller, {
+      checkTurnIds: turnIds,
+      checkItemIds: itemIds,
+      signal,
+    });
+    const readable = (found: Readonly<Record<string, { exists: boolean; readable: boolean }>>) =>
+      Object.keys(found).filter((id) => found[id]?.exists && found[id].readable);
+    return { turnIds: readable(turns), itemIds: readable(items) };
+  };
 
 /** Checks an edit against the current notebook and against everything that its pages refer to. */
 async function prepareNotebookEdit(
@@ -986,7 +823,6 @@ async function prepareNotebookEdit(
   }
 ): Promise<PreparedNotebookEdit> {
   const { workspaceId, baseRevision, context, reviewState, target } = input;
-  const ownerScope = { kind: 'workspace' as const, workspaceId };
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
   const readRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
     target,
@@ -1013,95 +849,29 @@ async function prepareNotebookEdit(
     context.signal
   );
   const readablePointers = new Map<string, SourcePointer>();
-  const readableSourceDigests = new Map<string, string>();
   for (const [id, pointer] of allPointers) {
     if (isSourceLineageReadable(pointer, lineage.threads, lineage.turns)) {
       readablePointers.set(id, pointer);
-      readableSourceDigests.set(id, pointer.source.contentDigest);
     }
   }
 
-  const rawChanges = await input.computeChanges({
-    head: loaded.head,
+  const checked = await checkNotebookEdit({
+    ownerScope: { kind: 'workspace', workspaceId },
+    knowledgeBaseId: loaded.head.knowledgeBaseId,
     scopeSchemaText: loaded.scopeSchemaText,
-    notebook: loaded.notebook,
     baseFiles,
-    readableSourcePointers: readablePointers,
+    changes: await input.computeChanges({
+      head: loaded.head,
+      scopeSchemaText: loaded.scopeSchemaText,
+      notebook: loaded.notebook,
+      baseFiles,
+      readableSourcePointers: readablePointers,
+    }),
+    sources: readablePointers,
+    reviewState,
+    readableWork: workReadableIn(dataRoot, workspaceId, context),
   });
-
-  const normalizedChanges: Record<string, string | null> = Object.create(null);
-  const candidateFiles: Record<string, string> = { ...baseFiles };
-  const referencesByPage = new Map<string, readonly string[]>();
-
-  for (const [path, content] of Object.entries(rawChanges)) {
-    if (content === null) {
-      normalizedChanges[path] = null;
-      delete candidateFiles[path];
-      continue;
-    }
-    if (path.startsWith('@sources/')) {
-      const sourceId = path.slice('@sources/'.length, -3);
-      if (!readablePointers.has(sourceId) || baseFiles[path] === undefined) {
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          'Knowledge Source is unavailable.',
-          WORKSPACE_ACCESS_DENIED.status
-        );
-      }
-      assertSourcePointerEdit(baseFiles[path]!, content);
-      normalizedChanges[path] = content;
-      candidateFiles[path] = content;
-      continue;
-    }
-    const normalized = attributedNotebookPageBytes(path, content, ownerScope, reviewState);
-    normalizedChanges[path] = normalized;
-    candidateFiles[path] = normalized;
-    referencesByPage.set(path.slice(0, -3), extractPageSourceRefs(path, normalized));
-  }
-
-  const pageScopeId = `page/workspace/${workspaceId}/${loaded.head.knowledgeBaseId}`;
-  const refCheck = await resolveReferenceChecks({
-    dataRoot,
-    workspaceId,
-    caller: context.caller,
-    pageScopeId,
-    filesForPins: candidateFiles,
-    readableSources: readableSourceDigests,
-    referencesByPage,
-    signal: context.signal,
-  });
-  if (refCheck.invalidReferences.length > 0) {
-    throw new NotebookError('invalid_request', undefined, ['unresolved_reference']);
-  }
-
-  const validation = validateNotebookCandidate({
-    ownerScope,
-    pageScopeId,
-    base: { files: baseFiles },
-    candidate: { files: candidateFiles },
-    scopeSchemaText: loaded.scopeSchemaText,
-    registeredSources: readableSourceDigests,
-    resolvedReferences: refCheck.resolvedReferences,
-  });
-  if (validation.errors.length > 0) {
-    throw new NotebookError(
-      'invalid_request',
-      undefined,
-      validation.errors.map(({ code }) => code)
-    );
-  }
-
-  for (const path of validation.changedPaths) {
-    const text = candidateFiles[path];
-    if (text !== undefined && pageBytesContainCredentialPattern(text)) {
-      throw new NotebookError('review_required');
-    }
-  }
-  return {
-    loaded,
-    changes: normalizedChanges,
-    sourceReferences: [...validation.sourceReferences],
-  };
+  return { loaded, ...checked };
 }
 
 async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
@@ -1618,28 +1388,10 @@ export function createKnowledgeOperationImplementations(dependencies: {
             updatedAt: now,
           };
           const pointerContent = serializeSourcePointer({
-            owner: { dataRoot, ownerScope },
+            ownerScope,
+            knowledgeBaseId: loaded.head.knowledgeBaseId,
+            scopeSchemaText: loaded.scopeSchemaText,
             source: sourceMetadata,
-            workspaceSelection: {
-              workspaceRoot,
-              head: loaded.head,
-              notebook: loaded.notebook,
-              scopeSchemaText: loaded.scopeSchemaText,
-              scopeSchema: parseScopeKnowledgeSchema(loaded.scopeSchemaText).ok
-                ? (
-                    parseScopeKnowledgeSchema(loaded.scopeSchemaText) as {
-                      ok: true;
-                      schema: ReturnType<typeof parseScopeKnowledgeSchema> extends infer R
-                        ? R extends { ok: true; schema: infer S }
-                          ? S
-                          : never
-                        : never;
-                    }
-                  ).schema
-                : (() => {
-                    throw new NotebookError('recovery_required');
-                  })(),
-            },
             fields: {
               contentRef,
               byteLength: rawBytes.byteLength,
@@ -2449,14 +2201,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
             ]),
           ];
           const refCheck = await resolveReferenceChecks({
-            dataRoot,
-            workspaceId,
-            caller: context.caller,
             pageScopeId,
             filesForPins: baseFiles,
             readableSources: readableSourceDigests,
             referencesByPage: new Map([[input.knowledgePageId, pageSourceRefs]]),
-            signal: context.signal,
+            readableWork: workReadableIn(dataRoot, workspaceId, context),
           });
           if (refCheck.invalidReferences.length > 0) {
             throw new OperationError(
@@ -3100,9 +2849,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
           }
           const pageScopeId = `page/workspace/${workspaceId}/${loaded.head.knowledgeBaseId}`;
           const refCheck = await resolveReferenceChecks({
-            dataRoot,
-            workspaceId,
-            caller: context.caller,
             pageScopeId,
             filesForPins: candidateFiles,
             readableSources: readableSourceDigests,
@@ -3112,7 +2858,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
                 : new Map([
                     [input.knowledgePageId, extractPageSourceRefs(pagePath, normalizedAfter)],
                   ]),
-            signal: context.signal,
+            readableWork: workReadableIn(dataRoot, workspaceId, context),
           });
           if (refCheck.invalidReferences.length > 0) {
             throw new NotebookError('invalid_request');

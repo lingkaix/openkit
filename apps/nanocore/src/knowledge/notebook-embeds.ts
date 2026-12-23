@@ -5,7 +5,6 @@ import { LocalStorage, type StorageAccess, type StorageContent } from '@openkit/
 import MarkdownIt from 'markdown-it';
 import { readKnowledgeMounts } from '../config/knowledge-base.js';
 import { NotebookError } from './notebook-error.js';
-import type { WorkspaceNotebookSelection } from './notebook-workspace-selection.js';
 import { parseOkfDocument, updateOkfFrontmatter } from './okf.js';
 import {
   decodeSourcePointer,
@@ -117,7 +116,6 @@ export async function prepareNotebookEmbeds(input: {
   readonly files: Readonly<Record<string, string>>;
   readonly pointers: Readonly<Record<string, string>>;
   readonly operation: string;
-  readonly workspaceSelection?: WorkspaceNotebookSelection;
   readonly revalidate: () => NotebookEmbedAdmission;
   readonly revalidateAsync?: () => Promise<NotebookEmbedAdmission>;
   readonly clearPreparedRevalidate?: () => void;
@@ -242,8 +240,9 @@ export async function prepareNotebookEmbeds(input: {
       if (input.pointers[id] !== undefined) throw new NotebookError('invalid_request');
       const now = new Date().toISOString();
       sourcePointers[id] = serializeSourcePointer({
-        owner,
-        ...(input.workspaceSelection ? { workspaceSelection: input.workspaceSelection } : {}),
+        ownerScope: input.ownerScope,
+        knowledgeBaseId: input.knowledgeBaseId,
+        scopeSchemaText: input.scopeSchemaText,
         source: {
           id,
           kind: 'document',

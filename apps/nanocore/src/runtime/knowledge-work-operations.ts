@@ -10,6 +10,7 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
+import type { ContentOwner } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
   onlyReceiptTells,
@@ -57,24 +58,31 @@ export interface StartKnowledgeWorkInput extends KnowledgeWorkRequest {
   readonly turnId: string;
 }
 
+/** Who reads a Thread. */
+type Audience = Pick<Thread, 'visibility' | 'privateOwnerUserId'>;
+
 /** Whose notebook a maintenance command changes. */
 const maintenanceCommands = {
   'knowledge.tell': 'workspace',
   'knowledge.maintain': 'workspace',
   'memory.tell': 'person',
   'memory.maintain': 'person',
+  'knowledge.server.tell': 'server',
+  'knowledge.server.maintain': 'server',
 } as const;
 export type MaintenanceCommand = keyof typeof maintenanceCommands;
 
 /**
- * One request to maintain a notebook: that of the Workspace, or the Memory of the person who asks.
+ * One request to maintain a notebook: that of the Workspace, the Memory of the person who asks, or
+ * that of the server.
  *
- * The runs for a person have one private Thread in their personal Workspace. The work that asks can be
- * in another Workspace, so what must be known of it comes with the request.
+ * The runs for a person have one private Thread in their personal Workspace, and those for the server
+ * have one among its own Threads. The work that asks can be in another Workspace, so what must be
+ * known of it comes with the request.
  */
 export interface StartKnowledgeMaintenanceInput extends KnowledgeWorkRequest {
   readonly command: MaintenanceCommand;
-  /** The work that asks for the maintenance of a person's Memory. */
+  /** The work that asks for the maintenance of a notebook that is not of its own Workspace. */
   readonly askingElsewhere?:
     | { readonly id: string; readonly externallyInfluenced: boolean }
     | undefined;
@@ -88,6 +96,7 @@ export interface StartKnowledgeMaintenanceInput extends KnowledgeWorkRequest {
 /** The name of the maintenance Thread. It also finds the Thread of an earlier release. */
 export const KNOWLEDGE_MAINTENANCE = 'Knowledge maintenance';
 export const MEMORY_MAINTENANCE = 'Memory maintenance';
+export const SERVER_KNOWLEDGE_MAINTENANCE = 'Server Knowledge maintenance';
 
 /** The Turn of one maintenance request. */
 export function maintenanceTurnId({
@@ -112,10 +121,15 @@ export const MAINTENANCE_ADMITTED = 'knowledge.maintenance.admit';
  * It holds the history of the maintenance, so nothing takes its place: while it is archived, or when
  * more than one fits, a person has to settle that first.
  */
-function maintenanceThreadId(tx: StorageReadTx, workspaceId: string, userId: string | null) {
+function maintenanceThreadId(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  { visibility, privateOwnerUserId: userId }: Audience
+): string {
+  const key = owner.kind === 'workspace' ? owner.workspaceId : 'server';
   const id = deriveEntityId(
     'th',
-    userId ? ['memory-maintenance', workspaceId, userId] : ['knowledge-maintenance', workspaceId]
+    userId ? ['memory-maintenance', key, userId] : ['knowledge-maintenance', key]
   );
   const threads = tx.all<{ readonly id: string; readonly status: string }>(
     `SELECT id, status FROM control_threads
@@ -123,10 +137,14 @@ function maintenanceThreadId(tx: StorageReadTx, workspaceId: string, userId: str
        AND json_extract(record_json, '$.visibility') = ?
        AND json_extract(record_json, '$.privateOwnerUserId') IS ?
        AND (id = ? OR json_extract(record_json, '$.name') = ?)`,
-    userId ? 'private' : 'workspace',
-    userId,
+    visibility,
+    userId ?? null,
     id,
-    userId ? MEMORY_MAINTENANCE : KNOWLEDGE_MAINTENANCE
+    userId
+      ? MEMORY_MAINTENANCE
+      : visibility === 'server'
+        ? SERVER_KNOWLEDGE_MAINTENANCE
+        : KNOWLEDGE_MAINTENANCE
   );
   const [thread] = threads;
   if (!thread) return id;
@@ -145,7 +163,9 @@ const requestOf = z.looseObject({
 });
 const inputOf = requestOf.extend({ threadId: ThreadIdSchema, turnId: TurnIdSchema });
 const maintenanceOf = requestOf.extend({
-  command: z.enum(['knowledge.tell', 'knowledge.maintain', 'memory.tell', 'memory.maintain']),
+  command: z.enum(
+    Object.keys(maintenanceCommands) as [MaintenanceCommand, ...MaintenanceCommand[]]
+  ),
   askingElsewhere: z
     .object({ id: z.string().min(1), externallyInfluenced: z.boolean() })
     .optional(),
@@ -158,7 +178,7 @@ const maintenanceOf = requestOf.extend({
 function inherited(
   tx: StorageReadTx,
   input: KnowledgeWorkRequest
-): Pick<Thread, 'visibility' | 'privateOwnerUserId'> & { readonly externallyInfluenced: boolean } {
+): Audience & { readonly externallyInfluenced: boolean } {
   const { asking, caller, owner } = input;
   if (caller.kind !== 'user') return refuse('invalid_request', 'user');
   const asks = asking && visibleThread(tx, input, asking.threadId).thread;
@@ -174,8 +194,24 @@ function inherited(
   };
 }
 
-const workspaceOf = ({ owner }: Pick<HistoryRequest, 'owner'>): string =>
-  owner.kind === 'workspace' ? owner.workspaceId : refuse('invalid_request', 'workspace');
+/**
+ * Who reads the runs for one notebook. A request is refused when it does not come from where the
+ * notebook belongs, or when it would carry a private conversation to other readers.
+ */
+function maintenanceAudience(input: StartKnowledgeMaintenanceInput, asks: Audience): Audience {
+  const { asking, caller, command, owner } = input;
+  const whose = maintenanceCommands[command];
+  if ((owner.kind === 'server') !== (whose === 'server')) return refuse('invalid_request', 'owner');
+  // What a private conversation holds stays there, also when its own Agent passes it on.
+  if (whose === 'workspace')
+    return asking && asks.visibility === 'private'
+      ? refuse('shared_conversation_required', 'asking-thread')
+      : { visibility: 'workspace' };
+  if (asking || caller.kind !== 'user') return refuse('invalid_request', 'asking-elsewhere');
+  return whose === 'server'
+    ? { visibility: 'server' }
+    : { visibility: 'private', privateOwnerUserId: caller.userId };
+}
 
 const askingId = ({ asking }: KnowledgeWorkRequest) => asking?.turnId ?? asking?.threadId ?? null;
 
@@ -191,7 +227,7 @@ function begin(
   place: {
     readonly threadId: string;
     readonly turnId: string;
-    readonly audience: Pick<Thread, 'visibility' | 'privateOwnerUserId'>;
+    readonly audience: Audience;
     readonly externallyInfluenced: boolean;
     /** The work that asked. */
     readonly causationId: string | null;
@@ -296,7 +332,7 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
   maintain: {
     kind: 'write',
     op: 'history.knowledge-work.maintain',
-    families: ['workspace'],
+    families: ['workspace', 'core'],
     lifecycleObjects: ['Turn', 'Item'],
     bindSubject: (input: StartKnowledgeMaintenanceInput) => historyDbKey(input.owner),
     authorize: authorizeHistoryCaller,
@@ -322,7 +358,7 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
         scope: {
           actorId: input.actor.id,
           command: input.command,
-          workspaceId: workspaceOf(input),
+          ...(input.owner.kind === 'workspace' ? { workspaceId: input.owner.workspaceId } : {}),
         },
         semanticInput: input.conditions,
         responseKind: 'turn',
@@ -341,21 +377,15 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
       },
     },
     handler: (ctx: StorageWriteContext, input: StartKnowledgeMaintenanceInput) => {
-      const isMemory = maintenanceCommands[input.command] === 'person';
-      const { visibility, externallyInfluenced } = inherited(ctx.tx, input);
-      const person =
-        isMemory && input.caller.kind === 'user' && !input.asking ? input.caller.userId : null;
-      if (isMemory && !person) refuse('invalid_request', 'asking-elsewhere');
-      // What a private conversation holds stays there, also when its own Agent passes it on.
-      if (input.asking && visibility === 'private')
-        refuse('shared_conversation_required', 'asking-thread');
-      const workspaceId = workspaceOf(input);
-      const threadId = maintenanceThreadId(ctx.tx, workspaceId, person);
+      const { externallyInfluenced, ...asks } = inherited(ctx.tx, input);
+      const audience = maintenanceAudience(input, asks);
+      const { owner } = input;
+      const threadId = maintenanceThreadId(ctx.tx, owner, audience);
       const turnId = maintenanceTurnId(input);
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
-          workspaceId,
+          workspaceId: owner.kind === 'workspace' ? owner.workspaceId : null,
           threadId,
           turnId,
           requestId: maintenanceEffectRequestId(turnId),
@@ -370,9 +400,7 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
       begin(ctx, input, {
         threadId,
         turnId,
-        audience: person
-          ? { visibility: 'private', privateOwnerUserId: person }
-          : { visibility: 'workspace' },
+        audience,
         externallyInfluenced:
           externallyInfluenced || input.askingElsewhere?.externallyInfluenced === true,
         causationId: askingId(input) ?? input.askingElsewhere?.id ?? null,

@@ -116,17 +116,18 @@ export function selectRoleModel(
   role: {
     readonly roleId: string;
     readonly userId: string;
-    readonly workspaceId: string;
+    /** Missing for work of the server itself. */
+    readonly workspaceId?: string | undefined;
     readonly logicalModelId?: string | null | undefined;
   }
 ): ResolvedInternalRoleProfile | null {
   const { roleId, userId, workspaceId, logicalModelId } = role;
   const snapshot = runtimeConfig.current();
-  const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+  const workspaceConfig = workspaceId && findWorkspaceConfig(snapshot, workspaceId)?.config;
   const userConfig = snapshot.userConfigs.find((entry) => entry.userId === userId)?.config;
   return resolveInternalRoleProfile({
     roleId,
-    workspaceId,
+    ...(workspaceId ? { workspaceId } : {}),
     gatewayConfig: snapshot.gatewayConfig,
     profilesConfig: snapshot.internalRoleProfiles,
     providerRegistry: snapshot.providerRegistry,
@@ -152,7 +153,8 @@ export async function answerWithModel(
 ): Promise<AssistantOutcome> {
   const { history, turn, signal } = run;
   const { name, selection, systemPrompt, tools, assertCurrent, usage } = question;
-  const { workspaceId } = history.owner;
+  const { dataRoot, owner } = history;
+  const place = owner.kind === 'workspace' ? { workspaceId: owner.workspaceId } : { owner };
   const assertNotPaused = () =>
     assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
   let answering = false;
@@ -188,7 +190,10 @@ export async function answerWithModel(
     const callModel = createInternalAgentGatewayProvider({
       assertExecutionAvailable: assertNotPaused,
       capture: {
-        owner: { scope: 'workspace', dataRoot: history.dataRoot, workspaceId },
+        owner:
+          owner.kind === 'workspace'
+            ? { scope: 'workspace', dataRoot, workspaceId: owner.workspaceId }
+            : { scope: 'core', dataRoot },
         threadId: turn.threadId,
         turnId: turn.id,
       },
@@ -204,13 +209,16 @@ export async function answerWithModel(
       dispatcher,
       resolveGatewayProvider,
       providerSubscriptionAccountManager,
-      promptCacheScope: { sessionId: `${usage.operation}:${turn.threadId}`, workspaceId },
+      promptCacheScope: {
+        sessionId: `${usage.operation}:${turn.threadId}`,
+        ...(owner.kind === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+      },
       usageEndpoint: usage.endpoint,
       callContext: {
         authorityActor: question.actorRef,
         ...(question.authentication ? { authentication: question.authentication } : {}),
         agentId: usage.agentId,
-        workspaceId,
+        ...place,
         family: 'llm',
         operation: usage.operation,
         capabilityId: `inference.local.${usage.operation}`,

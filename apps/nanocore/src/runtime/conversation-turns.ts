@@ -7,7 +7,7 @@ import {
   type SubmitConversationInput,
 } from './conversation-turn-operations.js';
 import type { TurnMetadata } from './history-records.js';
-import { historyTarget, type WorkspaceHistoryScope } from './work-history.js';
+import { type HistoryScope, historyTarget, type WorkspaceHistoryScope } from './work-history.js';
 
 /** One message as its sender gives it; the History scope adds where it goes. */
 export type ConversationMessage = Omit<
@@ -56,11 +56,11 @@ async function submission(scope: WorkspaceHistoryScope, message: ConversationMes
 
 /** Turns that Core runs itself and that have not ended. Only Core asks, when no run of this process has them. */
 export async function listUnfinishedCoreTurns(
-  scope: WorkspaceHistoryScope
+  scope: HistoryScope
 ): Promise<readonly TurnMetadata[]> {
   const { owner, caller, dataRoot, signal } = scope;
   return getCoreStorageClient(dataRoot).read(
-    (await historyTarget(scope, 'read')) as StorageDbTarget<'workspace'>,
+    await historyTarget(scope, 'read'),
     conversationTurnOperations.ops.unfinished,
     { owner, caller },
     { signal }

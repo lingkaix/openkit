@@ -17,6 +17,8 @@ import type { TurnMetadata } from '../runtime/history-records.js';
 import {
   getTurn,
   getTurnMetadata,
+  type HistoryScope,
+  serverHistory,
   type WorkspaceHistoryScope,
   workspaceHistory,
 } from '../runtime/work-history.js';
@@ -29,7 +31,7 @@ import { redactInternalAgentText } from './redaction.js';
 export interface AssistantRun {
   readonly turn: TurnMetadata;
   /** History of the conversation, on the authority of the person who asked. */
-  readonly history: WorkspaceHistoryScope;
+  readonly history: HistoryScope;
   /** Aborts when the person stops the Turn, or when the server stops. */
   readonly signal: AbortSignal;
 }
@@ -105,7 +107,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     outcome: AssistantOutcome,
     status: 'failed' | 'interrupted' | 'cancelled'
   ): Promise<void> {
-    const history = workspaceHistory(dataRoot, workspaceOf(turn), CORE_CALLER);
+    const history: HistoryScope = { dataRoot, owner: turn.owner, caller: CORE_CALLER };
     const at = new Date().toISOString();
     const base = {
       owner: turn.owner,
@@ -202,11 +204,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
    *
    * @returns When the run has ended. How it ended shows only in the stored Turn.
    */
-  function start(
-    turn: TurnMetadata,
-    history: WorkspaceHistoryScope,
-    role: AssistantRole
-  ): Promise<void> {
+  function start(turn: TurnMetadata, history: HistoryScope, role: AssistantRole): Promise<void> {
     const stop: Stop = { controller: new AbortController(), as: 'interrupted' };
     const ended = run(role, { turn, history }, stop)
       .catch((error) => logRedactedErrorCause('assistant_turn_not_ended', error))
@@ -266,8 +264,10 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     cancel: (turnId: string): Promise<boolean> => stopRun(turnId, 'cancelled'),
     /** Ends the Turns that an earlier process left. Their answers are lost; no model is asked again. */
     recover: async (): Promise<void> => {
-      for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
-        const history = workspaceHistory(dataRoot, dbKey.slice('workspace:'.length), CORE_CALLER);
+      const workspaces = (await activeWorkspaceTargets(dataRoot)).map(({ dbKey }) =>
+        workspaceHistory(dataRoot, dbKey.slice('workspace:'.length), CORE_CALLER)
+      );
+      for (const history of [serverHistory(dataRoot, CORE_CALLER), ...workspaces]) {
         for (const turn of await listUnfinishedCoreTurns(history)) {
           await end(
             turn,
@@ -287,11 +287,6 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       await Promise.allSettled([...runs.values()].map(({ ended }) => ended));
     },
   };
-}
-
-function workspaceOf({ owner }: TurnMetadata): string {
-  if (owner.kind !== 'workspace') throw new Error('An Assistant Turn belongs to a Workspace.');
-  return owner.workspaceId;
 }
 
 function isEnded({ status }: TurnMetadata): boolean {

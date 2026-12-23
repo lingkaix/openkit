@@ -73,6 +73,7 @@ import {
   type NotebookCommitMetadata,
   NotebookError,
 } from './notebook.js';
+import { extractPageSourceRefs } from './notebook-edit.js';
 import {
   importedWorkspaceNotebookReferences,
   pageDigest,
@@ -92,7 +93,6 @@ import {
   checkSourcesLineageVisibility,
   decodeWorkspaceSourcePointers,
   ensureWorkspaceKnowledgeInitialized,
-  extractPageSourceRefs,
   isSourceLineageReadable,
   loadNotebookForHead,
   mapKnowledgeError,

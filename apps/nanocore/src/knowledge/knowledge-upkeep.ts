@@ -29,10 +29,10 @@ import {
   SCHEMA_REPORT_RESOURCE,
 } from '../storage-operations/knowledge.js';
 import {
-  type KnowledgeAsker,
   knowledgeAsker,
   pageTitle,
   receiveNotebookInfluence,
+  type WorkspaceKnowledgeAsker,
 } from './knowledge-retrieval.js';
 import { NotebookError } from './notebook-error.js';
 import {
@@ -103,7 +103,7 @@ function visiblePart(notebook: NotebookPages, toModel: boolean): VisibleNotebook
 
 /** Computes an answer from the notebook, and gives it out only while the asker may still have it. */
 async function inspectNotebook<T>(
-  asker: KnowledgeAsker,
+  asker: WorkspaceKnowledgeAsker,
   inspect: (notebook: NotebookPages) => Promise<T>
 ): Promise<T> {
   const { scope, toModel, work } = asker;
@@ -160,7 +160,7 @@ const digestOf = (text: string) => `sha256:${sha256Hex(text)}`;
 
 /** Checks a candidate schema against everything in the current notebook that depends on a schema. */
 async function reportOnSchema(
-  asker: KnowledgeAsker,
+  asker: WorkspaceKnowledgeAsker,
   notebook: NotebookPages,
   schemaText: string
 ): Promise<SchemaReport> {

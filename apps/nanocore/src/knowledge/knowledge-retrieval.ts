@@ -27,7 +27,11 @@ import {
   type RetrievalResult,
   RetrievalServiceError,
 } from '../retrieval-service.js';
-import { type WorkspaceHistoryScope, workspaceHistory } from '../runtime/work-history.js';
+import {
+  type HistoryScope,
+  type WorkspaceHistoryScope,
+  workspaceHistory,
+} from '../runtime/work-history.js';
 import { recordTurn } from '../runtime/work-history-writes.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -42,6 +46,7 @@ import {
   readNotebookPages,
 } from './notebook-pages.js';
 import { stringFrontmatterField, stringListFrontmatterField } from './okf.js';
+import { readServerNotebookPages } from './server-knowledge-service.js';
 import { mapKnowledgeError } from './workspace-knowledge-service.js';
 
 /*
@@ -57,9 +62,9 @@ const MAX_MATCHES = 1000;
 /** Default number of pages that a caller gets as context. */
 const CONTEXT_PAGES = 5;
 
-/** Who asks, in which Workspace, and what receives the result. */
+/** Who asks, for whose work, and what receives the result. */
 export interface KnowledgeAsker {
-  readonly scope: WorkspaceHistoryScope;
+  readonly scope: HistoryScope;
   readonly actor: ActorRef;
   /** The deployment, for the record of the retrieval. */
   readonly serverId: string;
@@ -72,17 +77,32 @@ export interface KnowledgeAsker {
   readonly assertCurrent: () => Promise<void>;
 }
 
-/** Describes the caller of one admitted operation. */
+/** Somebody who asks in a Workspace. */
+export type WorkspaceKnowledgeAsker = KnowledgeAsker & { readonly scope: WorkspaceHistoryScope };
+
+const isInWorkspace = (asker: KnowledgeAsker): asker is WorkspaceKnowledgeAsker =>
+  asker.scope.owner.kind === 'workspace';
+
+/** Describes the caller of one admitted operation in a Workspace. */
 export function knowledgeAsker(
   dataRoot: string,
   serverId: string,
   workspaceId: string,
   context: AdmittedOperationContext
-): KnowledgeAsker {
+): WorkspaceKnowledgeAsker {
+  return askerIn(workspaceHistory(dataRoot, workspaceId, context.caller), serverId, context);
+}
+
+/** Describes the caller of one admitted operation, wherever its work belongs. */
+export function askerIn<S extends HistoryScope>(
+  scope: S,
+  serverId: string,
+  context: AdmittedOperationContext
+): KnowledgeAsker & { readonly scope: S } {
   const work = callingWork(context);
-  const { actorRef, caller, delivery, kind, signal } = context;
+  const { actorRef, delivery, kind, signal } = context;
   return {
-    scope: { ...workspaceHistory(dataRoot, workspaceId, caller), signal },
+    scope: { ...scope, signal },
     actor: actorRef,
     serverId,
     caller:
@@ -231,10 +251,10 @@ const cursorSchema = z.tuple([
   z.string().min(1),
 ]);
 
-function encodeCursor(workspaceId: string, { pinned, score, pageId }: Position): string {
+function encodeCursor(pageScopeId: string, { pinned, score, pageId }: Position): string {
   const position: z.infer<typeof cursorSchema> = [
     'knowledge.retrieval',
-    workspaceId,
+    pageScopeId,
     pinned,
     score,
     pageId,
@@ -242,21 +262,21 @@ function encodeCursor(workspaceId: string, { pinned, score, pageId }: Position):
   return Buffer.from(JSON.stringify(position)).toString('base64url');
 }
 
-function decodeCursor(cursor: string, workspaceId: string): Position {
+function decodeCursor(cursor: string, pageScopeId: string): Position {
   try {
     const [, owner, pinned, score, pageId] = cursorSchema.parse(
       JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
     );
-    if (owner === workspaceId) return { pinned, score, pageId };
+    if (owner === pageScopeId) return { pinned, score, pageId };
   } catch {
-    // Reported below, like a cursor of another Workspace.
+    // Reported below, like a cursor of another notebook.
   }
   throw invalid('Invalid retrieval continuation.');
 }
 
 const invalid = (message: string) => new OperationError('invalid_request', message, 400);
 
-const inOrder = (values: readonly string[]) =>
+const inOrder = <T extends string>(values: readonly T[]): T[] =>
   [...new Set(values)].sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
 
 /**
@@ -265,7 +285,7 @@ const inOrder = (values: readonly string[]) =>
  * It must be stored before the work can use what it reads.
  */
 export async function receiveNotebookInfluence(
-  scope: WorkspaceHistoryScope,
+  scope: HistoryScope,
   turnId: string | undefined,
   { metadata }: NotebookPages
 ): Promise<void> {
@@ -287,28 +307,21 @@ export function assertPagesUnchanged(
   }
 }
 
-/**
- * Selects pages of a notebook for a query, and records the selection for running work.
- *
- * @param notebook The notebook that the caller works with already. Without it, the current one of the Workspace.
- */
-export async function retrieveKnowledge(
+/** The pages of one notebook that were chosen for a query, and why others were not. */
+type Selection = Pick<KnowledgeRetrievalResponse, 'selected' | 'excluded' | 'nextCursor'>;
+
+/** Selects pages of a notebook for a query. */
+async function selectPages(
   asker: KnowledgeAsker,
   given: RetrieveKnowledgeRequest,
-  notebook?: NotebookPages
-): Promise<KnowledgeRetrievalResponse> {
-  const { scope, actor, caller, serverId, work, toModel } = asker;
-  const { workspaceId } = scope.owner;
+  pinned: NotebookPages
+): Promise<Selection> {
+  const { scope, actor, work, toModel } = asker;
+  const { pageScopeId, revision } = pinned;
   const request = RetrieveKnowledgeRequestSchema.parse(given);
   const { limit, query } = request;
-  const states = inOrder(request.states) as PageState[];
-  const after = request.cursor === undefined ? null : decodeCursor(request.cursor, workspaceId);
-  if (request.sourceScope === 'server')
-    throw new OperationError(
-      'knowledge_unavailable',
-      'Server Knowledge is not available now.',
-      503
-    );
+  const states = inOrder<PageState>(request.states);
+  const after = request.cursor === undefined ? null : decodeCursor(request.cursor, pageScopeId);
   if (work && states.some((state) => state !== 'active'))
     throw invalid('Work that runs can only use active Knowledge.');
   if (
@@ -318,8 +331,6 @@ export async function retrieveKnowledge(
   )
     throw invalid('This caller must name the Thread that it works in.');
 
-  const pinned = notebook ?? (await readNotebookPages(scope, work?.threadId ?? null));
-  const { pageScopeId, revision } = pinned;
   if (request.pinnedReferences.some(({ scopeId }) => scopeId !== pageScopeId))
     throw invalid('A pinned page is outside this notebook.');
   const pins = inOrder(request.pinnedReferences.map(({ objectId }) => objectId));
@@ -382,40 +393,6 @@ export async function retrieveKnowledge(
     reference: { scopeId: pageScopeId, objectId },
     revision,
   });
-  const queryContext = {
-    serverId,
-    workspaceId,
-    actor,
-    ...(work ? { threadId: work.threadId, ...(work.turnId ? { turnId: work.turnId } : {}) } : {}),
-  };
-  const retrievalParameters = {
-    limit,
-    states,
-    pinnedReferences: pins.map((id) => refer(id).reference),
-    sourceScope: pinned.ownerScope.kind,
-    ...(request.types ? { types: inOrder(request.types) } : {}),
-    ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
-  };
-  const asked = {
-    queryContext,
-    sourceScope: pageScopeId,
-    caller,
-    request: { query, ...retrievalParameters },
-  };
-  const facts = {
-    queryContext,
-    sourceScope: pageScopeId,
-    notebookRevision: revision,
-    caller,
-    requestDigest: `sha256:${sha256Hex(canonicalJsonText(asked))}`,
-    retrievalParameters,
-    createdAt: new Date().toISOString(),
-    excluded: excluded.map(({ pageId, ...exclusion }) => ({
-      ...refer(pageId),
-      ...exclusion,
-      sourceReferences: exclusion.contentDigest ? [...pageOf(pageId).sourceReferences] : [],
-    })),
-  };
   const chosen = selected.map(({ pageId, score }) => ({
     ...refer(pageId),
     contentDigest: pageOf(pageId).contentDigest,
@@ -427,17 +404,98 @@ export async function retrieveKnowledge(
   assertPagesUnchanged(await pinned.refresh(), known);
   if (chosen.length > 0 && toModel) await receiveNotebookInfluence(scope, work?.turnId, pinned);
   const last = selected.at(-1);
-  const response = {
-    ...facts,
-    workspaceId,
+  return {
     selected: chosen,
-    nextCursor: more && last ? encodeCursor(workspaceId, last) : null,
+    excluded: excluded.map(({ pageId, ...exclusion }) => ({
+      ...refer(pageId),
+      ...exclusion,
+      sourceReferences: exclusion.contentDigest ? [...pageOf(pageId).sourceReferences] : [],
+    })),
+    nextCursor: more && last ? encodeCursor(pageScopeId, last) : null,
   };
+}
+
+/**
+ * Selects pages for the model of a run.
+ *
+ * A Workspace keeps a record of each selection for its work. For work of the server, the captured
+ * observations of the Turn hold what its Tools returned.
+ */
+export const searchForModel = (
+  asker: KnowledgeAsker,
+  request: RetrieveKnowledgeRequest,
+  notebook: NotebookPages
+): Promise<Selection> =>
+  isInWorkspace(asker)
+    ? retrieveKnowledge(asker, request, notebook)
+    : selectPages(asker, request, notebook);
+
+/** Reads the notebook that a request in a Workspace names. */
+async function requestedNotebook(
+  { scope, work }: WorkspaceKnowledgeAsker,
+  { sourceScope }: RetrieveKnowledgeRequest
+): Promise<NotebookPages> {
+  return sourceScope === 'server'
+    ? readServerNotebookPages(scope)
+    : readNotebookPages(scope, work?.threadId ?? null);
+}
+
+/**
+ * Selects pages of a notebook for a query in a Workspace, and records the selection for running work.
+ *
+ * @param notebook The notebook that the caller works with already. Without it, the current one that the request names.
+ */
+export async function retrieveKnowledge(
+  asker: WorkspaceKnowledgeAsker,
+  given: RetrieveKnowledgeRequest,
+  notebook?: NotebookPages
+): Promise<KnowledgeRetrievalResponse> {
+  const { scope, actor, caller, serverId, work } = asker;
+  const { workspaceId } = scope.owner;
+  const request = RetrieveKnowledgeRequestSchema.parse(given);
+  if (notebook && request.sourceScope === 'server')
+    throw invalid('This operation searches one notebook. It has no other source.');
+  const pinned = notebook ?? (await requestedNotebook(asker, request));
+  const { pageScopeId, revision } = pinned;
+  const { selected, excluded, nextCursor } = await selectPages(asker, request, pinned);
+  const queryContext = {
+    serverId,
+    workspaceId,
+    actor,
+    ...(work ? { threadId: work.threadId, ...(work.turnId ? { turnId: work.turnId } : {}) } : {}),
+  };
+  const retrievalParameters = {
+    limit: request.limit,
+    states: inOrder(request.states),
+    pinnedReferences: inOrder(request.pinnedReferences.map(({ objectId }) => objectId)).map(
+      (objectId) => ({ scopeId: pageScopeId, objectId })
+    ),
+    sourceScope: pinned.ownerScope.kind,
+    ...(request.types ? { types: inOrder(request.types) } : {}),
+    ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
+  };
+  const asked = {
+    queryContext,
+    sourceScope: pageScopeId,
+    caller,
+    request: { query: request.query, ...retrievalParameters },
+  };
+  const facts = {
+    queryContext,
+    sourceScope: pageScopeId,
+    notebookRevision: revision,
+    caller,
+    requestDigest: `sha256:${sha256Hex(canonicalJsonText(asked))}`,
+    retrievalParameters,
+    createdAt: new Date().toISOString(),
+    excluded,
+  };
+  const response = { ...facts, workspaceId, selected, nextCursor };
   if (!work) return KnowledgeRetrievalResponseSchema.parse(response);
   const reference = await writeRetrievalTrace(scope.dataRoot, {
     ...facts,
     traceId: allocateEntityId('krt'),
-    selected: chosen.map(({ score: _score, ...page }) => page),
+    selected: selected.map(({ score: _score, ...page }) => page),
   });
   return KnowledgeRetrievalResponseSchema.parse({
     ...response,

@@ -90,29 +90,39 @@ export function readDefaultKnowledgeBaseId(input: KnowledgeBaseOwner): string {
   }
 }
 
-/** Reads the exact established default ID asynchronously via a no-follow regular-file descriptor (MT-04). */
-export async function readDefaultKnowledgeBaseIdAsync(input: KnowledgeBaseOwner): Promise<string> {
+/**
+ * Finds the established default ID without following a link, or null when the configuration names none.
+ *
+ * @throws NotebookError `recovery_required` when the configuration cannot be read.
+ */
+export async function findDefaultKnowledgeBaseIdAsync(
+  input: KnowledgeBaseOwner
+): Promise<string | null> {
   try {
     const owner = configurationOwner(input);
-    const canonicalPath = resolve(owner.path);
     const handle = await open(
-      canonicalPath,
+      resolve(owner.path),
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
     );
     try {
-      const fileStat = await handle.stat();
-      if (!fileStat.isFile()) {
-        throw new NotebookError('recovery_required');
-      }
-      const source = await handle.readFile('utf8');
-      return KnowledgeBaseIdSchema.parse(readBinding(owner, source));
+      if (!(await handle.stat()).isFile()) throw new NotebookError('recovery_required');
+      const id = readBinding(owner, await handle.readFile('utf8'));
+      return id === undefined ? null : KnowledgeBaseIdSchema.parse(id);
     } finally {
       await handle.close();
     }
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     if (error instanceof NotebookError) throw error;
     throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause: error });
   }
+}
+
+/** Reads the exact established default ID (MT-04). */
+export async function readDefaultKnowledgeBaseIdAsync(input: KnowledgeBaseOwner): Promise<string> {
+  const id = await findDefaultKnowledgeBaseIdAsync(input);
+  if (id === null) throw new NotebookError('recovery_required');
+  return id;
 }
 
 /** Reads explicit same-base mount declarations; lookup never creates a default or activates an unknown backend. */

@@ -3,7 +3,7 @@ import type { Item, Thread, Turn } from '@openkit/protocol';
 import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
 import type { PiAiFailure } from '../llm/pi-ai-failure.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
-import { getThread, listThreadTurns, type WorkspaceHistoryScope } from '../runtime/work-history.js';
+import { getThread, type HistoryScope, listThreadTurns } from '../runtime/work-history.js';
 import { recordTurn } from '../runtime/work-history-writes.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -32,7 +32,7 @@ const SUMMARY_LIMIT_BYTES = 65_536;
 /** What one run needs to build the messages that its model sees. */
 export interface InternalAgentContextInput {
   /** History as the person of this run may read it. */
-  readonly history: WorkspaceHistoryScope;
+  readonly history: HistoryScope;
   /** The running Turn. It is the only unfinished one of its Thread. */
   readonly turn: TurnMetadata;
   readonly systemPrompt: string;
@@ -77,7 +77,7 @@ export function internalContextDigest(value: unknown): string {
 
 /** Reads the Turns of a conversation, with the earlier segments that it continues, oldest first. */
 export async function readConversationTurns(
-  history: WorkspaceHistoryScope,
+  history: HistoryScope,
   threadId: string
 ): Promise<Turn[]> {
   const threads = new Map<string, Thread>();

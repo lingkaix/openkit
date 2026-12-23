@@ -122,9 +122,9 @@ Select **Review configuration**, then **Apply configuration**. Application calls
 
 Read the saved revision and `reload` separately. Only `reload: "applied"` makes the presets effective. A saved file is not an active Policy. Explicit removal is a later reviewed candidate that omits the presets while they are loaded. A proposal made after that removal includes the three presets in the candidate again. They stay inactive until that candidate is applied. Do not insert the statements by hand.
 
-### Server Overview Is Optional On A Fresh Installation
+### Server Knowledge Is Optional On A Fresh Installation
 
-A fresh installation has no published Server notebook. When Server Knowledge read is admitted, the scope overview then includes an unavailable Server entry beside a Workspace index that can still be verified. Workspace `knowledge.ask` can answer from that Workspace notebook with Workspace citations. The model-facing unavailable entry is only `{ "scope": "server", "unavailable": true }`. It has no reason, path, digest or content. Do not publish a Server index, and do not call `knowledge.server.maintain` or `knowledge.server.tell`, merely to replace that notice. Those operations create or change Server Knowledge. [Inspect Server Knowledge maintenance](nanocore-operations.en.md#inspect-server-knowledge-maintenance) distinguishes an absent notebook from a failed delivery of an existing index. Server overview content stays out of a portable Workspace export. The value-free unavailable notice can travel with that export.
+A fresh installation has no Server notebook, and nothing depends on it. Workspace `knowledge.ask` answers from the Workspace notebook with Workspace citations. Create a Server notebook when there is information to share across Workspaces: [Inspect Server Knowledge maintenance](nanocore-operations.en.md#inspect-server-knowledge-maintenance).
 
 ### Prepare A Worker And Verify Useful Work
 
@@ -161,7 +161,7 @@ For source-based initial NanoHost setup, separately establish the exact required
 
 Choose local mode only for an intended implicit local-user deployment. For shared or remote use, configure server mode, its exact public origin and protected authentication secret, then use the normal first-login/bootstrap flow. Browser sign-in or protected credential storage supplies access; never paste raw tokens into Agent context.
 
-Use [configuration](nanocore-data-root-config.en.md) for separate Server, Workspace and User settings. Confirm the context presets in [Confirm Context Presets Before Private Assistant Replies](#confirm-context-presets-before-private-assistant-replies) before expecting a private Assistant reply. A fresh installation does not need a published Server notebook; see [Server Overview Is Optional On A Fresh Installation](#server-overview-is-optional-on-a-fresh-installation). Supply a Provider through its supported credential mechanism, one logical model and an Agent default. Every model needs a sourced or explicitly authored positive context limit; prices and other optional metadata need not be invented. Use the public Skill's discovery and configuration operations when the service is running.
+Use [configuration](nanocore-data-root-config.en.md) for separate Server, Workspace and User settings. Confirm the context presets in [Confirm Context Presets Before Private Assistant Replies](#confirm-context-presets-before-private-assistant-replies) before expecting a private Assistant reply. A fresh installation does not need a published Server notebook; see [Server Knowledge Is Optional On A Fresh Installation](#server-knowledge-is-optional-on-a-fresh-installation). Supply a Provider through its supported credential mechanism, one logical model and an Agent default. Every model needs a sourced or explicitly authored positive context limit; prices and other optional metadata need not be invented. Use the public Skill's discovery and configuration operations when the service is running.
 
 ## Verify Useful Work
 

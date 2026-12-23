@@ -22,7 +22,11 @@ import type {
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
-import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
+import {
+  type AdmittedOperationContext,
+  callingWork,
+  type OperationImplementations,
+} from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { conversationAnswerId, KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import {
@@ -33,11 +37,13 @@ import {
 } from '../runtime/knowledge-work-operations.js';
 import {
   getTurn,
+  type HistoryScope,
+  historyTarget,
   listThreadTurnMetadata,
-  type WorkspaceHistoryScope,
+  workspaceHistory,
 } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
-import { contentMount } from '../storage/content-body.js';
+import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -54,8 +60,8 @@ import {
   shown,
 } from './knowledge-reading.js';
 import {
+  askerIn,
   type KnowledgeAsker,
-  knowledgeAsker,
   pageTitle,
   receiveNotebookInfluence,
 } from './knowledge-retrieval.js';
@@ -86,7 +92,8 @@ import {
  * notebook gave that authority in advance; otherwise a person decides the exact change. What the run
  * says about itself never counts: the result tells what is stored.
  *
- * `MaintainedNotebook` is what differs between the notebook of a Workspace and the Memory of a person.
+ * `MaintainedNotebook` is what differs between the notebook of a Workspace, the Memory of a person and
+ * the notebook of the server.
  */
 
 /** How many pages the model gets by name. It finds the others with a search. */
@@ -97,10 +104,15 @@ const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 type Tell = Parameters<OperationImplementations['knowledge.tell']>[0];
 type Maintain = Parameters<OperationImplementations['knowledge.maintain']>[0];
 
+/** The input of a request. A request for the notebook of the server names no Workspace. */
+type AskedIn<T extends { workspaceId: string }> = Omit<T, 'workspaceId'> & {
+  readonly workspaceId?: string | undefined;
+};
+
 /** What one request asks for: to work information in, or to do a task. */
 export type MaintenanceTask =
-  | { readonly kind: 'tell'; readonly input: Tell }
-  | { readonly kind: 'maintain'; readonly input: Maintain };
+  | { readonly kind: 'tell'; readonly input: AskedIn<Tell> }
+  | { readonly kind: 'maintain'; readonly input: AskedIn<Maintain> };
 
 /** The Turn or Thread that asks for the maintenance. */
 export interface MaintenanceAsking {
@@ -115,8 +127,8 @@ export type NotebookCopy = Omit<MaintainedNotebookEdit, 'workspaceId'>;
 /** A notebook that the Knowledge Manager maintains, for one request. */
 export interface MaintainedNotebook {
   readonly ownerScope: KnowledgeOwnerScope;
-  /** The Workspace that keeps the runs. */
-  readonly workspaceId: string;
+  /** Whose History keeps the runs. */
+  readonly runsIn: ContentOwner;
   /** The name of the Thread of its runs. */
   readonly threadName: string;
   readonly commands: Readonly<Record<MaintenanceTask['kind'], MaintenanceCommand>>;
@@ -124,7 +136,7 @@ export interface MaintainedNotebook {
   readonly readers: string;
   readonly currentRevision: () => Promise<string>;
   /** Reads what is open for whoever can read the Thread of the run. */
-  readonly read: (scope: WorkspaceHistoryScope, threadId: string) => Promise<NotebookPages>;
+  readonly read: (threadId: string, signal: AbortSignal) => Promise<NotebookPages>;
   /** The setting of its owner for maintenance, as it is now. */
   readonly setting: () => KnowledgeMaintenance | null | undefined;
   /** Keeps information that a run was told as a Source. */
@@ -217,6 +229,9 @@ function changePage(
   else copy.set(path, text);
   return null;
 }
+
+const workspaceIdOf = (owner: ContentOwner): string | undefined =>
+  owner.kind === 'workspace' ? owner.workspaceId : undefined;
 
 /** Gives the Knowledge Manager work on a notebook, and answers what became of it. */
 export type MaintainNotebook = (
@@ -381,7 +396,7 @@ export function createNotebookMaintenance(
 
   /** What people changed in the notebook since the last run that ended with a result. */
   async function changesSinceLastRun(
-    history: WorkspaceHistoryScope,
+    history: HistoryScope,
     { id, threadId }: AssistantRun['turn'],
     { notebook, ownerScope, pages, overview, revision }: NotebookPages
   ) {
@@ -424,13 +439,12 @@ export function createNotebookMaintenance(
     asking: MaintenanceAsking | null,
     given: AdmittedOperationContext
   ): Promise<AssistantOutcome> {
-    const { ownerScope, workspaceId } = home;
+    const { ownerScope, runsIn } = home;
     const { turn, signal } = run;
     // The run goes on without the caller who asked for it.
     const context: AdmittedOperationContext = { ...given, signal };
-    const direct = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
     const asker: KnowledgeAsker = {
-      ...direct,
+      ...askerIn({ dataRoot, owner: runsIn, caller: context.caller }, deploymentId, context),
       work: { threadId: turn.threadId, turnId: turn.id },
       toModel: true,
     };
@@ -463,7 +477,7 @@ export function createNotebookMaintenance(
         };
       }
       // Whoever reads this Thread reads what the run says, so nothing else than they may read comes in.
-      const notebook = await home.read(asker.scope, turn.threadId);
+      const notebook = await home.read(turn.threadId, signal);
       await receiveNotebookInfluence(asker.scope, turn.id, notebook);
       const reading = openReading(asker, notebook, KNOWLEDGE_MANAGER_LIMITS.maxToolCalls);
 
@@ -520,7 +534,7 @@ export function createNotebookMaintenance(
         selection: selectRoleModel(services, gateway, {
           roleId: KNOWLEDGE_MANAGER_AGENT_ID,
           userId: person,
-          workspaceId,
+          workspaceId: workspaceIdOf(runsIn),
         }),
         systemPrompt: assembleBuiltInSystemPrompt('knowledge-manager'),
         text: JSON.stringify({
@@ -584,7 +598,7 @@ export function createNotebookMaintenance(
   /** What became of one request, by what is stored now. */
   async function resultOf(
     home: MaintainedNotebook,
-    history: WorkspaceHistoryScope,
+    history: HistoryScope,
     turnId: string
   ): Promise<MaintenanceOutcome> {
     const turn = await getTurn(history, turnId);
@@ -632,21 +646,21 @@ export function createNotebookMaintenance(
 
   return async (home, task, asking, context) => {
     assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
-    const { workspaceId } = home;
+    const { runsIn: owner } = home;
     const { requestId, workspaceId: askedIn, ...conditions } = task.input;
     const { caller, actorRef, signal } = context;
-    const { scope } = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
-    const owner = { kind: 'workspace' as const, workspaceId };
+    // The run and its result outlive the caller's connection.
+    const history: HistoryScope = { dataRoot, owner, caller };
     const isAskedHere = home.ownerScope.kind === 'workspace';
     const { value: turn, replayed } = await getCoreStorageClient(dataRoot).write(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+      await historyTarget({ ...history, signal }, 'write'),
       knowledgeWorkOperations.ops.maintain,
       {
         owner,
         caller,
         command: home.commands[task.kind],
         requestId,
-        conditions: isAskedHere ? conditions : { ...conditions, askedIn },
+        conditions: isAskedHere || !askedIn ? conditions : { ...conditions, askedIn },
         notebookRevision: await home.currentRevision(),
         contentRoot: contentMount(dataRoot, owner).root,
         actor: actorRef,
@@ -662,12 +676,10 @@ export function createNotebookMaintenance(
               },
             }
           : {}),
-        captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
+        captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceIdOf(owner)),
       },
       { signal }
     );
-    // The run and its result outlive the caller's connection.
-    const { signal: _connection, ...history } = scope;
     // Nothing may be awaited before this: a repeat gets its reply later and must find the run.
     if (!replayed)
       void turns.start(turn, history, {
@@ -681,17 +693,16 @@ export function createNotebookMaintenance(
 
 /** The operations that give the Knowledge Manager work on the notebook of a Workspace. */
 export function createKnowledgeMaintenanceOperations(
-  { dataRoot, deploymentId, runtimeConfig }: CoreServices,
+  { dataRoot, runtimeConfig }: CoreServices,
   maintain: MaintainNotebook,
   registerSource: OperationImplementations['knowledge.source.register']
 ): Pick<OperationImplementations, 'knowledge.tell' | 'knowledge.maintain'> {
-  function request(task: MaintenanceTask, context: AdmittedOperationContext) {
-    const { workspaceId } = task.input;
+  function request(workspaceId: string, task: MaintenanceTask, context: AdmittedOperationContext) {
     const { caller, signal } = context;
-    const { work } = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
+    const history = workspaceHistory(dataRoot, workspaceId, caller);
     const home: MaintainedNotebook = {
       ownerScope: { kind: 'workspace', workspaceId },
-      workspaceId,
+      runsIn: history.owner,
       threadName: KNOWLEDGE_MAINTENANCE,
       commands: { tell: 'knowledge.tell', maintain: 'knowledge.maintain' },
       readers: 'the people of the Workspace',
@@ -710,7 +721,7 @@ export function createKnowledgeMaintenanceOperations(
           ))
         ).notebookCommit;
       },
-      read: readNotebookPages,
+      read: (threadId, during) => readNotebookPages({ ...history, signal: during }, threadId),
       setting: () =>
         findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
           .knowledgeMaintenance,
@@ -739,12 +750,14 @@ export function createKnowledgeMaintenanceOperations(
         ),
       mapError: mapKnowledgeError,
     };
-    return maintain(home, task, work, context);
+    return maintain(home, task, callingWork(context), context);
   }
 
   return {
-    'knowledge.tell': (input, context) => request({ kind: 'tell', input }, context),
-    'knowledge.maintain': (input, context) => request({ kind: 'maintain', input }, context),
+    'knowledge.tell': (input, context) =>
+      request(input.workspaceId, { kind: 'tell', input }, context),
+    'knowledge.maintain': (input, context) =>
+      request(input.workspaceId, { kind: 'maintain', input }, context),
   };
 }
 

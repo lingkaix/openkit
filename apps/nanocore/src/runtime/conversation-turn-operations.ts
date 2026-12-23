@@ -336,7 +336,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
   unfinished: {
     kind: 'read',
     op: 'history.conversation.unfinished',
-    families: ['workspace'],
+    families: ['workspace', 'core'],
     bindSubject: (input: HistoryRequest) => historyDbKey(input.owner),
     authorize: (_ctx: StorageReadContext, { caller }: HistoryRequest) =>
       caller.kind === 'core'

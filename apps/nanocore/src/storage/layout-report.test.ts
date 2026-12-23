@@ -55,6 +55,7 @@ describe('storage layout report', () => {
         'core_0000_baseline',
         'core_0001_supply_publication_audit',
         'core_0002_observation_content',
+        'core_0003_server_knowledge',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
@@ -82,6 +83,7 @@ describe('storage layout report', () => {
         'core_0000_baseline',
         'core_0001_supply_publication_audit',
         'core_0002_observation_content',
+        'core_0003_server_knowledge',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([

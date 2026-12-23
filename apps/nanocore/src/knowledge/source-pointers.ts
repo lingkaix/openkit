@@ -137,15 +137,17 @@ export function decodeSourcePointer(input: {
 
 /** Serializes native captured facts; descriptions and summary never choose owner, digest or channel. */
 export function serializeSourcePointer(input: {
-  readonly owner: SourcePointerOwner;
+  readonly ownerScope: KnowledgeOwnerScope;
+  readonly knowledgeBaseId: string;
+  /** The Scope Schema of the notebook that gets the pointer. */
+  readonly scopeSchemaText: string;
   readonly source: z.infer<typeof SourceMetadataSchema>;
   readonly fields: z.infer<typeof SourcePointerFieldsSchema>;
   readonly summary?: string;
   readonly description?: string;
   readonly tags?: readonly string[];
-  /** Exact SQL-selected head; required for a Workspace owner. */
-  readonly workspaceSelection?: WorkspaceNotebookSelection;
 }): string {
+  const { knowledgeBaseId, ownerScope, scopeSchemaText } = input;
   const source = SourceMetadataSchema.parse(input.source);
   const fields = SourcePointerFieldsSchema.parse(input.fields);
   if (
@@ -158,11 +160,6 @@ export function serializeSourcePointer(input: {
     fields.originatingFileId !== source.originatingFileId
   )
     throw new NotebookError('invalid_request');
-  if (input.owner.ownerScope.kind === 'workspace' && input.workspaceSelection === undefined)
-    throw new NotebookError('recovery_required');
-  const scopeSchemaText =
-    input.workspaceSelection?.scopeSchemaText ??
-    readCanonicalTextFile(join(sourceNotebookRoot(input.owner), 'schema', 'scope-schema.yaml'));
   const schema = parseScopeKnowledgeSchema(scopeSchemaText);
   if (!schema.ok) throw new NotebookError('recovery_required');
   const content = `---\n${stringify({
@@ -171,11 +168,11 @@ export function serializeSourcePointer(input: {
     title: source.title,
     schema_version: schema.schema.schemaVersion,
     openkit_status: 'active',
-    scope: input.owner.ownerScope,
+    scope: ownerScope,
     required_features: [...REQUIRED_SCOPED_KNOWLEDGE_FEATURES],
     source_refs: [],
     review_state: 'user-authored',
-    sensitivity: input.owner.ownerScope.kind === 'user' ? 'confidential' : 'internal',
+    sensitivity: ownerScope.kind === 'user' ? 'confidential' : 'internal',
     freshness: 'current',
     created_at: source.createdAt,
     updated_at: source.updatedAt,
@@ -185,14 +182,10 @@ export function serializeSourcePointer(input: {
   })}---\n${input.summary ?? ''}`;
   const parsed = parseOkfDocument({ path: `sources/${source.id}.md`, content });
   if (!parsed.ok) throw new NotebookError('invalid_request');
-  const profile = validateScopeKnowledgeSchema(
-    parsed.document,
-    schema.schema,
-    input.owner.ownerScope
-  );
+  const profile = validateScopeKnowledgeSchema(parsed.document, schema.schema, ownerScope);
   if (profile.conformance !== 'scope-schema-valid' || profile.errors.length)
     throw new NotebookError('invalid_request');
-  parseSourcePointer(input.owner, source.id, content, input.workspaceSelection);
+  decodeSourcePointer({ ownerScope, knowledgeBaseId, scopeSchemaText, id: source.id, content });
   return content;
 }
 

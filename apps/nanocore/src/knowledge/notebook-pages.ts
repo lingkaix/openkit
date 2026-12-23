@@ -10,6 +10,7 @@ import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
 import type { ControlKnowledgeHead } from './knowledge-records.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
+import { pageScopeOf } from './notebook-edit.js';
 import {
   type OkfDocument,
   parseKnowledgePageSourceReference,
@@ -239,16 +240,6 @@ export async function readStoredNotebook(
     pointers,
     pointerTexts,
   };
-}
-
-function pageScopeOf(owner: KnowledgeOwnerScope, knowledgeBaseId: string): string {
-  const key =
-    owner.kind === 'workspace'
-      ? `workspace/${owner.workspaceId}`
-      : owner.kind === 'user'
-        ? `user/${owner.userId}`
-        : 'server';
-  return `page/${key}/${knowledgeBaseId}`;
 }
 
 /**

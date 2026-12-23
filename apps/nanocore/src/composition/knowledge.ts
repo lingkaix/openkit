@@ -9,6 +9,7 @@ import { createKnowledgeRetrievalOperations } from '../knowledge/knowledge-retri
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
 import { createMemoryMaintenanceOperations } from '../knowledge/memory-maintenance.js';
+import { createServerKnowledgeOperations } from '../knowledge/server-knowledge.js';
 import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
@@ -22,7 +23,7 @@ import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 
-/** Knowledge: Workspace Notebook, Sources, Proposals, packages, search, retrieval, care for the notebook, review attention, and self User Memory. */
+/** Knowledge: Workspace Notebook, Sources, Proposals, packages, search, retrieval, care for the notebook, Server Knowledge, review attention, and self User Memory. */
 export function createKnowledgeModule(
   services: CoreServices,
   gateway: GatewayModule,
@@ -46,6 +47,7 @@ export function createKnowledgeModule(
         notebook['knowledge.source.register']
       ),
       ...createMemoryMaintenanceOperations(services, maintain, memory['memory.source.register']),
+      ...createServerKnowledgeOperations(services, turns, maintain),
       ...createKnowledgeRetrievalOperations({
         dataRoot: services.dataRoot,
         serverId: services.deploymentId,

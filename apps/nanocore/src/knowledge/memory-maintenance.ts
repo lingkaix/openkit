@@ -92,16 +92,20 @@ export function createMemoryMaintenanceOperations(
     return { threadId, turnId, externallyInfluenced };
   }
 
-  async function request(task: MaintenanceTask, context: AdmittedOperationContext) {
-    const { caller, userId } = await admitMemoryUse(dataRoot, task.input.workspaceId, context);
-    const asking = await askingOf(task.input.workspaceId, context);
+  async function request(
+    askedIn: string,
+    task: MaintenanceTask,
+    context: AdmittedOperationContext
+  ) {
+    const { caller, userId } = await admitMemoryUse(dataRoot, askedIn, context);
+    const asking = await askingOf(askedIn, context);
     const { personalWorkspace } = admission.readers;
     if (!personalWorkspace) throw new Error('No owner tells the personal Workspace of a person.');
     const workspaceId = await personalWorkspace(userId);
     const ownerScope = { kind: 'user' as const, userId };
     const home: MaintainedNotebook = {
       ownerScope,
-      workspaceId,
+      runsIn: { kind: 'workspace', workspaceId },
       threadName: MEMORY_MAINTENANCE,
       commands: { tell: 'memory.tell', maintain: 'memory.maintain' },
       readers: 'this person',
@@ -115,7 +119,7 @@ export function createMemoryMaintenanceOperations(
             context.signal
           )
         ).notebookRevision,
-      read: ({ signal }) => readMemoryPages({ dataRoot, userId, caller, signal }),
+      read: (_threadId, signal) => readMemoryPages({ dataRoot, userId, caller, signal }),
       setting: () =>
         runtimeConfig.current().userConfigs.find((user) => user.userId === userId)?.config
           .knowledgeMaintenance,
@@ -149,7 +153,9 @@ export function createMemoryMaintenanceOperations(
     work.catch(mapMemoryError);
 
   return {
-    'memory.tell': (input, context) => refused(request({ kind: 'tell', input }, context)),
-    'memory.maintain': (input, context) => refused(request({ kind: 'maintain', input }, context)),
+    'memory.tell': (input, context) =>
+      refused(request(input.workspaceId, { kind: 'tell', input }, context)),
+    'memory.maintain': (input, context) =>
+      refused(request(input.workspaceId, { kind: 'maintain', input }, context)),
   };
 }

@@ -1,0 +1,196 @@
+import { type KnowledgeOwnerScope, parseReferenceUri } from '@openkit/protocol';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { pageBytesContainCredentialPattern } from './credential-review.js';
+import { NotebookError } from './notebook-error.js';
+import { pinnedNotebookPage, validateNotebookCandidate } from './notebook-validation.js';
+import { attributedNotebookPageBytes, parseOkfDocument } from './okf.js';
+import { assertSourcePointerEdit, type SourcePointer } from './source-pointers.js';
+
+/*
+ * The check of an edit before it is stored, for the notebook of any owner: what its pages say about
+ * themselves, what they refer to, and what they hold.
+ */
+
+/** Tells which of these Turns and Items the person who is responsible for an edit may read. */
+export type ReadableWork = (
+  turnIds: readonly string[],
+  itemIds: readonly string[]
+) => Promise<{ readonly turnIds: readonly string[]; readonly itemIds: readonly string[] }>;
+
+/** The scope that references name for the pages of one notebook. */
+export function pageScopeOf(owner: KnowledgeOwnerScope, knowledgeBaseId: string): string {
+  const key =
+    owner.kind === 'workspace'
+      ? `workspace/${owner.workspaceId}`
+      : owner.kind === 'user'
+        ? `user/${owner.userId}`
+        : 'server';
+  return `page/${key}/${knowledgeBaseId}`;
+}
+
+/** What a page says that it was made from. */
+export function extractPageSourceRefs(path: string, content: string): readonly string[] {
+  const parsed = parseOkfDocument({ path, content });
+  if (!parsed.ok) return [];
+  const refs = parsed.document.frontmatter.source_refs;
+  if (!Array.isArray(refs)) return [];
+  return refs.filter((entry): entry is string => typeof entry === 'string');
+}
+
+const digestsOf = (sources: ReadonlyMap<string, SourcePointer>): ReadonlyMap<string, string> =>
+  new Map([...sources].map(([id, { source }]) => [id, source.contentDigest]));
+
+/** Resolves everything that these pages refer to. */
+export async function resolveReferenceChecks(input: {
+  readonly pageScopeId: string;
+  /** The pages that a pinned reference can name. */
+  readonly filesForPins: Readonly<Record<string, string>>;
+  /** The Sources that may be cited, with the digest of each. */
+  readonly readableSources: ReadonlyMap<string, string>;
+  readonly referencesByPage: ReadonlyMap<string, readonly string[]>;
+  /** Null for a notebook whose pages cite no work. */
+  readonly readableWork: ReadableWork | null;
+}): Promise<{
+  readonly resolvedReferences: Map<string, ReadonlySet<string>>;
+  readonly hasWorkHistoryRefs: boolean;
+  readonly invalidReferences: string[];
+}> {
+  const { filesForPins, pageScopeId, readableSources, readableWork, referencesByPage } = input;
+  const named = (prefix: string) => [
+    ...new Set(
+      [...referencesByPage.values()]
+        .flat()
+        .flatMap((ref) => (ref.startsWith(prefix) ? [ref.slice(prefix.length)] : []))
+    ),
+  ];
+  const turnIds = named('turn:');
+  const itemIds = named('item:');
+  const readable =
+    readableWork && turnIds.length + itemIds.length > 0
+      ? await readableWork(turnIds, itemIds)
+      : { turnIds: [], itemIds: [] };
+  const work = new Set([
+    ...readable.turnIds.map((id) => `turn:${id}`),
+    ...readable.itemIds.map((id) => `item:${id}`),
+  ]);
+
+  const isPinned = (ref: string): boolean => {
+    try {
+      return pinnedNotebookPage(ref, filesForPins, pageScopeId) !== null;
+    } catch {
+      return false;
+    }
+  };
+  const resolvedReferences = new Map<string, ReadonlySet<string>>();
+  const invalidReferences: string[] = [];
+  let hasWorkHistoryRefs = false;
+  for (const [pageId, refs] of referencesByPage) {
+    const resolved = new Set<string>();
+    for (const ref of refs) {
+      if (ref.startsWith('source:')) {
+        const [, id, digest] = /^source:([^@]+)@(sha256:[a-f0-9]{64})$/.exec(ref) ?? [];
+        if (!id || readableSources.get(id) !== digest) invalidReferences.push(ref);
+      } else if (/^(turn|item|context-package):/.test(ref)) {
+        const isReadable = ref.startsWith('context-package:')
+          ? readableWork !== null
+          : work.has(ref);
+        if (isReadable) {
+          resolved.add(ref);
+          hasWorkHistoryRefs = true;
+        } else invalidReferences.push(ref);
+      } else if (parseReferenceUri(ref)) {
+        if (isPinned(ref)) resolved.add(ref);
+        else invalidReferences.push(ref);
+      }
+    }
+    resolvedReferences.set(pageId, resolved);
+  }
+  return { resolvedReferences, hasWorkHistoryRefs, invalidReferences };
+}
+
+/** An edit that may be stored. */
+export interface CheckedNotebookEdit {
+  /** The changed files, each with its true attribution. */
+  readonly changes: Readonly<Record<string, string | null>>;
+  readonly sourceReferences: readonly string[];
+}
+
+/**
+ * Checks an edit of one notebook.
+ *
+ * @throws NotebookError `invalid_request` with the reasons, or `review_required` when an edited page seems to hold a credential.
+ */
+export async function checkNotebookEdit(input: {
+  readonly ownerScope: KnowledgeOwnerScope;
+  readonly knowledgeBaseId: string;
+  readonly scopeSchemaText: string;
+  readonly baseFiles: Readonly<Record<string, string>>;
+  /** The new text of each changed file, or null for one that is removed. */
+  readonly changes: Readonly<Record<string, string | null>>;
+  /** The Sources that the person who is responsible for the edit may use. */
+  readonly sources: ReadonlyMap<string, SourcePointer>;
+  readonly reviewState: 'user-authored' | 'delegated';
+  readonly readableWork: ReadableWork | null;
+}): Promise<CheckedNotebookEdit> {
+  const { baseFiles, ownerScope, reviewState, scopeSchemaText, sources } = input;
+  const pageScopeId = pageScopeOf(ownerScope, input.knowledgeBaseId);
+  const changes: Record<string, string | null> = Object.create(null);
+  const candidateFiles: Record<string, string> = { ...baseFiles };
+  const referencesByPage = new Map<string, readonly string[]>();
+  for (const [path, content] of Object.entries(input.changes)) {
+    if (content === null) {
+      changes[path] = null;
+      delete candidateFiles[path];
+      continue;
+    }
+    if (path.startsWith('@sources/')) {
+      const before = baseFiles[path];
+      if (!sources.has(path.slice('@sources/'.length, -'.md'.length)) || before === undefined)
+        throw new OperationError(
+          WORKSPACE_ACCESS_DENIED.code,
+          'Knowledge Source is unavailable.',
+          WORKSPACE_ACCESS_DENIED.status
+        );
+      assertSourcePointerEdit(before, content);
+      changes[path] = content;
+      candidateFiles[path] = content;
+      continue;
+    }
+    const attributed = attributedNotebookPageBytes(path, content, ownerScope, reviewState);
+    changes[path] = attributed;
+    candidateFiles[path] = attributed;
+    referencesByPage.set(path.slice(0, -'.md'.length), extractPageSourceRefs(path, attributed));
+  }
+
+  const registeredSources = digestsOf(sources);
+  const { invalidReferences, resolvedReferences } = await resolveReferenceChecks({
+    pageScopeId,
+    filesForPins: candidateFiles,
+    readableSources: registeredSources,
+    referencesByPage,
+    readableWork: input.readableWork,
+  });
+  if (invalidReferences.length > 0)
+    throw new NotebookError('invalid_request', undefined, ['unresolved_reference']);
+  const validation = validateNotebookCandidate({
+    ownerScope,
+    pageScopeId,
+    base: { files: baseFiles },
+    candidate: { files: candidateFiles },
+    scopeSchemaText,
+    registeredSources,
+    resolvedReferences,
+  });
+  if (validation.errors.length > 0)
+    throw new NotebookError(
+      'invalid_request',
+      undefined,
+      validation.errors.map(({ code }) => code)
+    );
+  for (const path of validation.changedPaths) {
+    const text = candidateFiles[path];
+    if (text !== undefined && pageBytesContainCredentialPattern(text))
+      throw new NotebookError('review_required');
+  }
+  return { changes, sourceReferences: [...validation.sourceReferences] };
+}

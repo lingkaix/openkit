@@ -9,7 +9,7 @@ import {
   assertPagesUnchanged,
   type KnowledgeAsker,
   pageTitle,
-  retrieveKnowledge,
+  searchForModel,
 } from './knowledge-retrieval.js';
 import type { NotebookPage, NotebookPages } from './notebook-pages.js';
 
@@ -132,7 +132,7 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
           return guidance(
             'types and appliesTo match exact values and have no wildcard. Nothing was searched. Leave them out for an unfiltered search.'
           );
-        const { selected, excluded, nextCursor } = await retrieveKnowledge(
+        const { selected, excluded, nextCursor } = await searchForModel(
           asker,
           { ...request, limit: Math.min(limit ?? 5, maxPages) },
           notebook
