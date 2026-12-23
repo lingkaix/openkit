@@ -102,6 +102,7 @@ import { endTurn, startWorkerTurn } from './work-history-writes.js';
 import {
   createWorkerCheckValueReader,
   keepWorkerCheckValues,
+  readEarlierSecrets,
   type WorkerCheckValues,
 } from './worker-check-values.js';
 import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
@@ -155,11 +156,7 @@ import {
   selectWorkerPlace,
   type WorkerWorkPlace,
 } from './worker-work-place.js';
-import {
-  collectWorkerFiles,
-  confirmCollectedFiles,
-  recordFilesUnavailable,
-} from './workspace-collection.js';
+import { createWorkerFiles, type FilesSettlement } from './workspace-collection.js';
 
 function createDeferred<T>(): {
   readonly promise: Promise<T>;
@@ -177,6 +174,7 @@ function createDeferred<T>(): {
 
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
+const HOST_WATCH_INTERVAL_MS = 1_000;
 const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
@@ -184,6 +182,8 @@ const ALLOC_DEADLINE_MS = 300_000;
 const STOP_DEADLINE_MS = 120_000;
 const DEFAULT_STARTUP_BUDGET_MS = 1_500_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 30_000;
+/** How long Core tries to collect the files of one Worker before it records that it could not. */
+const DEFAULT_COLLECT_MS = 300_000;
 /** How long an instruction waits for a Worker that asks for its next command about once a second. */
 const STEER_SEND_MS = 20_000;
 /** How long the whole delivery may take. The Worker itself gives its Agent runtime eight seconds. */
@@ -197,6 +197,7 @@ export interface WorkerTurnBudgets {
   readonly executionMs?: number | undefined;
   readonly interruptGraceMs?: number | undefined;
   readonly stopWaitMs?: number | undefined;
+  readonly collectMs?: number | undefined;
 }
 
 /** Whether the Worker of a Sandbox is done while its files are still mounted, so Core can ask for them. */
@@ -328,10 +329,12 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 
 type SandboxMutation = Parameters<typeof mutateExecutionSandboxLifecycleOffMain>[1];
 
-/** One Worker whose files Core has a record of, in this generation of its Workspace. */
-interface SettledFiles {
+type CompleteStop = Omit<Extract<SandboxMutation, { readonly kind: 'complete-stop' }>, 'kind'>;
+
+/** One Worker that may have changed files, in this generation of its Workspace. */
+interface WorkerWithFiles {
   readonly worker: CollectedWorker;
-  readonly expectedDbGeneration: number;
+  readonly expectedDbGeneration?: number | undefined;
 }
 
 function isTurnTerminalStatus(status: Turn['status']): boolean {
@@ -582,6 +585,7 @@ export function createWorkerTurnRunner(deps: {
   const executionBudgetMs = budgets?.executionMs ?? EXECUTION_ATTEMPT_BUDGET_MS;
   const interruptGraceMs = budgets?.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
   const stopWaitMs = budgets?.stopWaitMs ?? STOP_DEADLINE_MS;
+  const workerFiles = createWorkerFiles(dataRoot, budgets?.collectMs ?? DEFAULT_COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
   const activeRuns = new Map<string, ActiveWorkerRun>();
@@ -917,21 +921,30 @@ export function createWorkerTurnRunner(deps: {
   }
 
   /**
-   * Gives a stopped Sandbox back. The stop can take long, so the record of every Worker is read again
-   * now: files that are no longer in their Workspace keep the claim.
+   * Gives a Sandbox back that ended. Each Worker that may have changed files has its record first, also
+   * when its files were not collected.
+   *
+   * @returns The record of the last Worker, or null when none of them worked.
    */
   async function releaseSandbox(
-    files: readonly SettledFiles[],
-    stop: Omit<Extract<SandboxMutation, { readonly kind: 'complete-stop' }>, 'kind'>,
+    workers: readonly WorkerWithFiles[],
+    originPhysicalEpoch: string,
+    stop: CompleteStop,
     signal: AbortSignal
-  ): Promise<void> {
-    for (const { worker, expectedDbGeneration } of files)
-      await confirmCollectedFiles(dataRoot, worker, { expectedDbGeneration, signal });
+  ): Promise<SandboxReleaseHandoffRecord | null> {
+    const { stopProof } = stop;
+    const successorPhysicalEpoch =
+      stopProof.kind === 'epoch-replacement' ? stopProof.successorPhysicalEpoch : null;
+    const sandboxEnd = { originPhysicalEpoch, successorPhysicalEpoch };
+    let last: SandboxReleaseHandoffRecord | null = null;
+    for (const { worker, expectedDbGeneration } of workers)
+      last = await workerFiles.recordAtEnd(worker, { sandboxEnd, expectedDbGeneration, signal });
     await mutateExecutionSandboxLifecycleOffMain(
       dataRoot,
       { kind: 'complete-stop', ...stop },
       signal
     );
+    return last;
   }
 
   async function reconcileOneSandboxInner(
@@ -978,15 +991,12 @@ export function createWorkerTurnRunner(deps: {
     const requiredMembers = sandbox.members.filter((m) => m.requiresCollection);
     const workerMayHaveRun = requiredMembers.length > 0;
     const isHeld = isHeldForItsFiles(sandbox);
-    const recorded = new Set(sandbox.handoffCoveredKeys);
-    let lastCollection: {
-      readonly collectionId: string;
-      readonly outcome: SandboxReleaseHandoffRecord['outcome'];
-    } | null = null;
+    let lastCollection: Pick<SandboxReleaseHandoffRecord, 'collectionId' | 'outcome'> | null = null;
     let problem: unknown = null;
-    const missing: OpenExecutionSandboxMember[] = [];
+    let waitsForFiles = false;
+    const workers: WorkerWithFiles[] = [];
 
-    // 1. The files of every Worker of this Sandbox are in their Workspace, proved again in each pass.
+    // 1. Collect the files of every Worker of this Sandbox, or decide that they are not collected.
     for (const member of requiredMembers) {
       try {
         const worker = collectedWorkerOf(sandbox, member);
@@ -997,26 +1007,25 @@ export function createWorkerTurnRunner(deps: {
             409
           );
         const { dbGeneration: expectedDbGeneration } = member;
-        const collected = recorded.has(`${member.attemptId}:${member.packageSnapshotId}`)
-          ? await confirmCollectedFiles(dataRoot, worker, { expectedDbGeneration, signal })
-          : await collectWorkerFiles(dataRoot, worker, {
-              askHost:
-                isHeld && isHostReady()
-                  ? {
-                      exchange: hosts.objectExchange,
-                      deadlineUnixMs: Date.now() + executionBudgetMs,
-                      checkValues: () => readCheckValues(worker, signal),
-                    }
-                  : null,
-              expectedDbGeneration,
-              signal,
-            });
-        if (collected)
-          lastCollection = { collectionId: collected.collectionId, outcome: collected.outcome };
-        else missing.push(member);
+        workers.push({ worker, expectedDbGeneration });
+        const settled = await workerFiles.settle(worker, {
+          askHost: isHeld
+            ? {
+                exchange: isHostReady() ? hosts.objectExchange : null,
+                checkValues: (earlier) => readCheckValues(worker, earlier, signal),
+              }
+            : null,
+          expectedDbGeneration,
+          signal,
+        });
+        lastCollection = settled.record ?? lastCollection;
+        if (!settled.canCollectLater) continue;
+        waitsForFiles = true;
+        if (settled.problem)
+          problem ??= new OperationError(settled.problem.code, settled.problem.message, 409);
       } catch (error) {
         if (signal.aborted) throw error;
-        missing.push(member);
+        waitsForFiles = true;
         problem ??= error;
       }
     }
@@ -1027,11 +1036,11 @@ export function createWorkerTurnRunner(deps: {
       return { settled: false, stillOpen: true, collection: lastCollection };
     };
 
-    // The mount stays while only the Host can still give the files.
-    if (missing.length > 0 && isHeld)
+    // The mount stays while the Host can still give the files inside their bound.
+    if (waitsForFiles && isHeld)
       return keepClaim('The files of this held Sandbox are not collected yet.');
 
-    // 2. Drive physical stop whenever collection is complete OR Sandbox is not a clean collection hold.
+    // 2. Drive the physical stop. The files of each Worker are settled or can only be recorded after it.
     const backendSessionId = sandbox.backendSessionId ?? sandbox.sandboxRuntimeId;
     const packageSnapshotId = sandbox.packageSnapshotId ?? sandbox.sandboxRuntimeId;
     const attemptId = sandbox.attemptId ?? sandbox.sandboxRuntimeId;
@@ -1069,11 +1078,20 @@ export function createWorkerTurnRunner(deps: {
       });
     }
 
-    let stopProof:
-      | { readonly kind: 'exact-stop'; readonly stopRequestId: string }
-      | { readonly kind: 'never-admitted' }
-      | null = null;
-    if (!workerMayHaveRun && sandbox.desiredNeverContacted) {
+    // Another process of the Host took the place of the one that ran this Sandbox, which ended with it.
+    const readiness = hosts.readCurrentReadiness();
+    const isReplaced =
+      sandbox.lifecycleState === 'lost' &&
+      readiness?.targetId === sandbox.runtimeTargetId &&
+      readiness.physicalEpoch !== sandbox.originPhysicalEpoch;
+    let stopProof: CompleteStop['stopProof'] | null = null;
+    if (isReplaced) {
+      stopProof = {
+        kind: 'epoch-replacement',
+        successorPhysicalEpoch: readiness.physicalEpoch,
+        highestCarriedGeneration: readiness.connectionGeneration - 1,
+      };
+    } else if (!workerMayHaveRun && sandbox.desiredNeverContacted) {
       stopProof = { kind: 'never-admitted' };
     } else if (sandbox.desiredExactStopProved) {
       stopProof = { kind: 'exact-stop', stopRequestId };
@@ -1121,45 +1139,26 @@ export function createWorkerTurnRunner(deps: {
       }
     }
 
-    // The Sandbox ended before Core could collect, so its files are recorded as unavailable.
-    if (stopProof?.kind === 'exact-stop' && !sandbox.isWorkerDone && !problem) {
-      for (const member of [...missing]) {
-        const worker = collectedWorkerOf(sandbox, member);
-        if (!worker) continue;
-        const { collectionId, outcome } = await recordFilesUnavailable(dataRoot, worker, {
-          physicalEpoch: sandbox.originPhysicalEpoch,
-          expectedDbGeneration: member.dbGeneration,
-          signal,
-        });
-        lastCollection = { collectionId, outcome };
-        missing.splice(missing.indexOf(member), 1);
-      }
-    }
+    // 3. Commit the final release (J2 + coverage + S12/S13 + V2/V3) only with the proof of the end.
+    if (waitsForFiles || !stopProof)
+      return keepClaim('Held Sandbox has no proof yet that it ended, or its files are still open.');
+    const observer = hosts.readCurrentReadiness();
+    const observingEpoch = isReplaced ? readiness.physicalEpoch : sandbox.originPhysicalEpoch;
+    if (observer?.targetId !== sandbox.runtimeTargetId || observer.physicalEpoch !== observingEpoch)
+      return keepClaim('The Host that proves the end of the Sandbox is not online.');
 
-    // 3. Commit final release (J2 + coverage + S12/S13 + V2/V3) ONLY when BOTH stop AND Files proof exist!
-    if (missing.length > 0 || !stopProof)
-      return keepClaim(
-        'Held Sandbox lacks both verified Files collection and physical stop proof for release.'
-      );
-    const postReadiness = hosts.readCurrentReadiness();
-    if (!postReadiness || !isHostReady())
-      return keepClaim(
-        'Host is not online on the origin physical Epoch to commit Sandbox release.'
-      );
-
-    await releaseSandbox(
-      requiredMembers.flatMap((member) => {
-        const worker = collectedWorkerOf(sandbox, member);
-        return worker ? [{ worker, expectedDbGeneration: member.dbGeneration }] : [];
-      }),
-      {
-        sandboxRuntimeId: sandbox.sandboxRuntimeId,
-        physicalEpoch: postReadiness.physicalEpoch,
-        receiptStoreId: postReadiness.receiptStoreId,
-        stopProof,
-      },
-      signal
-    );
+    lastCollection =
+      (await releaseSandbox(
+        workers,
+        sandbox.originPhysicalEpoch,
+        {
+          sandboxRuntimeId: sandbox.sandboxRuntimeId,
+          physicalEpoch: observer.physicalEpoch,
+          receiptStoreId: observer.receiptStoreId,
+          stopProof,
+        },
+        signal
+      )) ?? lastCollection;
 
     // 4. Settle backend session(s) and close scheduler attempt(s) — NEVER swallow errors before returning success (B1).
     const settledAttempts = new Set<string>();
@@ -1837,6 +1836,37 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
+    // 4c. The Host must be able to look for the secrets of earlier Workers whose files are still in the
+    //     directory. Decide that now, so that no Worker works for files that nobody can publish.
+    let earlierSecrets: readonly string[] = [];
+    try {
+      if (place.storage)
+        earlierSecrets = await readEarlierSecrets(
+          { dataRoot, vault },
+          { workspaceId, storageRef: place.storage.storageRef, workSlot: place.workSlotRef },
+          storedTurn.triggerActor.kind === 'automation' ? 'Automation' : 'Task',
+          shutdown
+        );
+    } catch (error) {
+      if (shutdown.aborted) return;
+      logRedactedErrorCause('worker_directory_closed', error, { workspaceId, turnId, launchId });
+      await updateWorkerAttemptOffMain(dataRoot, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'work_place_refused',
+      }).catch(() => {});
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
+          message: errorMessageOf(error, 'The directory of this Thread could not be checked.'),
+        },
+        requestId: start.requestId,
+      });
+      return;
+    }
+
     // 5. Begin checkpoint + reserve Volume and Sandbox(Allocating) atomically in nanohost.sqlite.
     await beginWorkerCheckpointOffMain(dataRoot, {
       workspaceId,
@@ -1929,8 +1959,8 @@ export function createWorkerTurnRunner(deps: {
     let turnStartDispatched = false;
     let turnStartAcknowledged = false;
     let finalStatusAccepted = false;
-    let workspaceCleanupVerified = false;
     let timedOutByBudget = false;
+    let isHostReplaced = false;
     let cleanupNeedsReconcile = false;
     let runWaitController: AbortController | null = null;
     let onShutdownRun: (() => void) | null = null;
@@ -1947,10 +1977,10 @@ export function createWorkerTurnRunner(deps: {
     };
     let activeRunRecord: ActiveWorkerRun | null = null;
     const runDone = createDeferred<void>();
-    let workSlot: string | null = null;
+    const workSlot = place.workSlotRef;
     let checkValues: WorkerCheckValues | null = null;
-    /** The files of this Worker, once Core has the record of them. */
-    const files: SettledFiles[] = [];
+    /** What became of the files of this Worker, or null while Core did not try to take them. */
+    let settledFiles: FilesSettlement | null = null;
     let isConversationKept = false;
     /** Keeps the proof of the native conversation, once the Worker gave one. */
     const keepConversation = async (digest: string | null) => {
@@ -1959,64 +1989,53 @@ export function createWorkerTurnRunner(deps: {
       isConversationKept = true;
     };
 
-    const collectPublishAndPinWorkspace = async (
-      collectSignal: AbortSignal,
-      deliveryDeadlineUnixMs: number
-    ): Promise<
-      | { readonly ok: true }
-      | {
-          readonly ok: false;
-          readonly failure: { readonly code: string; readonly message: string };
-        }
-    > => {
-      const problem = (code: string, message: string) =>
-        ({ ok: false, failure: { code, message } }) as const;
-      if (!workSlot)
-        return problem(
-          'workspace_collection_failed',
-          'Workspace collection baseline was not initialized.'
-        );
-      if (collectSignal.aborted)
-        return problem(
-          'workspace_collection_failed',
-          'Workspace collection exceeded the Turn budget.'
-        );
-      const { storageRef, scopeDigest, attachmentGeneration } = binding;
+    // The Sandbox ends with the process of its Host, so nobody waits for its Worker any longer.
+    const placementController = new AbortController();
+    const hostWatch = setInterval(() => {
+      const readiness = hosts.readCurrentReadiness();
+      if (readiness?.targetId !== slot.targetId || readiness.physicalEpoch === slot.physicalEpoch)
+        return;
+      clearInterval(hostWatch);
+      isHostReplaced = true;
+      placementController.abort();
+      runWaitController?.abort();
+    }, HOST_WATCH_INTERVAL_MS);
+
+    const collectedWorker: CollectedWorker = {
+      ...{ sandboxRuntimeId: incarnationId, sandboxBindingRef, runtimeTargetId: slot.targetId },
+      ...{ workspaceId, threadId, turnId, attemptId, launchId, packageSnapshotId, workSlot },
+      storageRef: binding.storageRef,
+      scopeDigest: binding.scopeDigest,
+      attachmentGeneration: binding.attachmentGeneration,
+    };
+    /** Takes the files of this Worker once, after it is proved that it changes them no more. */
+    const settleFiles = async (signal: AbortSignal): Promise<FilesSettlement> => {
       try {
-        const worker = {
-          ...{ sandboxRuntimeId: incarnationId, sandboxBindingRef },
-          ...{ runtimeTargetId: slot.targetId, workspaceId, threadId, turnId },
-          ...{ attemptId, launchId, packageSnapshotId },
-          ...{ storageRef, scopeDigest, attachmentGeneration, workSlot },
-        };
-        const collected = await collectWorkerFiles(dataRoot, worker, {
-          askHost: {
-            exchange: hosts.objectExchange,
-            deadlineUnixMs: deliveryDeadlineUnixMs,
-            checkValues: async () => checkValues,
-          },
-          signal: collectSignal,
+        settledFiles = await workerFiles.settle(collectedWorker, {
+          // The secrets of earlier Workers are in these values already.
+          askHost: { exchange: hosts.objectExchange, checkValues: async () => checkValues },
+          signal,
         });
-        if (collected) files.push({ worker, expectedDbGeneration: collected.dbGeneration });
-        return { ok: true };
       } catch (error) {
-        const isUncollected =
-          timedOutByBudget ||
-          (error instanceof OperationError && error.code === 'workspace_collection_failed');
-        return problem(
-          isUncollected ? 'workspace_collection_failed' : 'workspace_publication_failed',
-          errorMessageOf(
-            error,
-            'Workspace file changes could not be published to the Workspace owner.'
-          )
-        );
+        const problem = signal.aborted
+          ? {
+              code: 'workspace_collection_failed',
+              message: isHostReplaced
+                ? 'The Host restarted before it sent the files of the Worker. They stay in the directory of the Thread.'
+                : 'Workspace collection exceeded the Turn budget. Core tries it again.',
+            }
+          : {
+              code: 'workspace_publication_failed',
+              message: errorMessageOf(error, 'The files of the Worker could not be stored.'),
+            };
+        settledFiles = { record: null, problem, canCollectLater: true };
       }
+      return settledFiles;
     };
 
     try {
       // Recheck durable Turn cancellation immediately before the first Host Sandbox effect.
       if (await closeIfTurnAlreadyEnded()) {
-        workspaceCleanupVerified = true;
         finalOutcome = 'interrupted';
         return;
       }
@@ -2052,7 +2071,6 @@ export function createWorkerTurnRunner(deps: {
 
       // Single placement & launch allowance covering sandbox.create through turn.start (A3).
       const placementDeadlineAt = Date.now() + startupBudgetMs;
-      const placementController = new AbortController();
       const onShutdownPlacement = () => placementController.abort();
       shutdown.addEventListener('abort', onShutdownPlacement, { once: true });
       const placementTimer = setTimeout(() => {
@@ -2228,6 +2246,7 @@ export function createWorkerTurnRunner(deps: {
           capabilityLoopbackCredential,
           inferenceLoopbackCredential,
           ...Object.values(workerSecrets.environment),
+          ...earlierSecrets,
         ];
 
         checkValues = await keepWorkerCheckValues(
@@ -2237,7 +2256,8 @@ export function createWorkerTurnRunner(deps: {
             capabilityLoopbackCredential,
             inferenceLoopbackCredential,
             environment: workerSecrets.environment,
-          }
+          },
+          earlierSecrets
         );
 
         activeRunRecord = {
@@ -2330,7 +2350,6 @@ export function createWorkerTurnRunner(deps: {
         }
 
         // 10a. Know the files with which the directory begins, before the Worker can change any.
-        workSlot = place.workSlotRef;
         const baselineCollectionId = allocateEntityId('col');
         const baselineIdentity = {
           workspaceId,
@@ -2692,15 +2711,7 @@ export function createWorkerTurnRunner(deps: {
             message: 'Workspace collection exceeded the Turn execution budget.',
           };
         } else {
-          const collected = await collectPublishAndPinWorkspace(
-            runWaitController.signal,
-            executionDeadlineAt
-          );
-          if (collected.ok) {
-            workspaceCleanupVerified = true;
-          } else {
-            collectionFailure = collected.failure;
-          }
+          collectionFailure = (await settleFiles(runWaitController.signal)).problem;
         }
       } finally {
         cancelMonotonicTimer(runTimer);
@@ -2796,19 +2807,24 @@ export function createWorkerTurnRunner(deps: {
         // has an unknown execution result: report interrupted, mark attempt unknown, and NEVER
         // claim Workspace cleanup without verified collection (A2).
         finalOutcome = 'interrupted';
-        finalError = timedOutByBudget
+        finalError = isHostReplaced
           ? {
-              code: 'worker_deadline_exceeded',
-              message:
-                'Worker Harness did not respond within its execution budget; outcome is unknown.',
-            }
-          : {
               code: 'worker_outcome_unknown',
-              message: errorMessageOf(
-                error,
-                'Worker execution outcome could not be confirmed after turn.start was dispatched.'
-              ),
-            };
+              message: 'The Host restarted while the Worker was running; its outcome is unknown.',
+            }
+          : timedOutByBudget
+            ? {
+                code: 'worker_deadline_exceeded',
+                message:
+                  'Worker Harness did not respond within its execution budget; outcome is unknown.',
+              }
+            : {
+                code: 'worker_outcome_unknown',
+                message: errorMessageOf(
+                  error,
+                  'Worker execution outcome could not be confirmed after turn.start was dispatched.'
+                ),
+              };
         await updateWorkerAttemptOffMain(
           dataRoot,
           {
@@ -2822,18 +2838,18 @@ export function createWorkerTurnRunner(deps: {
       } else if (error instanceof OperationError && error.code === 'turn_interrupted') {
         finalOutcome = 'interrupted';
         finalError = { code: 'turn_interrupted', message: error.message };
-        if (!participantJoined && backendSessionState !== 'launching') {
-          workspaceCleanupVerified = true;
-        }
+      } else if (isHostReplaced) {
+        finalOutcome = 'failed';
+        finalError = {
+          code: 'worker_host_restarted',
+          message: 'The Host restarted before the Worker started. Send the request again.',
+        };
       } else if (timedOutByBudget) {
         finalOutcome = 'failed';
         finalError = {
           code: 'worker_deadline_exceeded',
           message: 'Worker startup did not complete within its placement budget.',
         };
-        if (!participantJoined && backendSessionState !== 'launching') {
-          workspaceCleanupVerified = true;
-        }
       } else if (error instanceof WorkerReleaseIncompatibleError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
@@ -2848,6 +2864,7 @@ export function createWorkerTurnRunner(deps: {
         };
       }
     } finally {
+      clearInterval(hostWatch);
       cancelMonotonicTimer(runTimer);
       runTimer = undefined;
       cancelMonotonicTimer(interruptTimer);
@@ -2866,34 +2883,15 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    // 15. Stop Sandbox on Host (ALWAYS requires exact_stop proof once sandbox.create was admitted!)
-    //     and atomically commit J2 + S12 + V2 + Attempt close ONLY with verified stop & cleanup proof.
-    let preStartPreparedCollectFailed = false;
-    if (!turnStartDispatched && !workspaceCleanupVerified) {
-      if (participantJoined || backendSessionState === 'launching') {
-        // Stop arrived after participant join / launching state yet before turn.start was submitted (B1):
-        // collect & pin Files handoff cleanly on the untouched quiescent mount so complete-stop has proof!
-        const collectSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
-        const collected = await collectPublishAndPinWorkspace(
-          collectSignal,
-          Date.now() + stopWaitMs
-        );
-        if (collected.ok) {
-          workspaceCleanupVerified = true;
-        } else {
-          preStartPreparedCollectFailed = true;
-        }
-      } else {
-        workspaceCleanupVerified = true;
-      }
-    }
+    // 15. Settle the files of the Worker, stop the Sandbox on its Host and give it back. The Turn ends
+    //     with its own outcome, whatever becomes of the files. A Worker that never got its Turn left none.
     const stopRequestId = deriveNanoHostSandboxDeleteRequestId(identity, attemptId, incarnationId);
     // CR-PLACE-RELEASE-1222 §2.3: When no final_status arrived after turn.start was acknowledged,
     // first ask Harness to quiesce (turn.interrupt + session.close). If Harness proves childState='absent'
     // and privateState='absent' while the Sandbox mount is still intact, perform read-only workspace.collect
     // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to whole stop.
     let noFinalQuiescedCleanly = false;
-    if (turnStartDispatched && !workspaceCleanupVerified && !finalStatusAccepted) {
+    if (turnStartDispatched && !finalStatusAccepted && !isHostReplaced) {
       const bestEffortStopMs = Math.min(120, Math.max(30, Math.floor(stopWaitMs / 3)));
       let interruptProvedStopped = Boolean(activeRunRecord?.interruptSent);
       let harnessResponsive = true;
@@ -2941,113 +2939,37 @@ export function createWorkerTurnRunner(deps: {
           noFinalQuiescedCleanly = true;
         }
       }
+      // One that did not answer gets no second request to close.
+      sessionOpened = false;
       if (noFinalQuiescedCleanly) {
-        const collectSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
-        const collected = await collectPublishAndPinWorkspace(
-          collectSignal,
-          Date.now() + stopWaitMs
+        const { problem } = await settleFiles(
+          AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)])
         );
-        if (collected.ok) {
-          workspaceCleanupVerified = true;
-        }
+        if (problem && finalError)
+          finalError = { ...finalError, message: `${finalError.message} ${problem.message}` };
       }
     }
 
-    if ((turnStartDispatched || preStartPreparedCollectFailed) && !workspaceCleanupVerified) {
+    // Core repeats a collection that failed only while the Worker is proved to be done and its files are
+    // mounted. The files of any other Worker get their record when the Sandbox is proved to have ended.
+    const waitsForFiles =
+      turnStartDispatched &&
+      (finalStatusAccepted || noFinalQuiescedCleanly) &&
+      ((settledFiles as FilesSettlement | null)?.canCollectLater ?? true);
+    // The next look at the unreleased Sandboxes also gives back the one of a Host process that is gone.
+    if (waitsForFiles || isHostReplaced) {
       cleanupNeedsReconcile = true;
-      if (!finalStatusAccepted && !noFinalQuiescedCleanly && !preStartPreparedCollectFailed) {
-        // Silent/uncontrollable Worker or lost turn.start ack (A2/A3): immediately persist
-        // begin-stop (S7 + J1) and withdraw host_desired_objects to want='absent', then drive
-        // sandbox.delete promptly within stopWaitMs. DO NOT commit complete-stop (J2 + S12 + V2):
-        // Sandbox and Volume stay held until verified Files collection.
-        try {
-          await mutateExecutionSandboxLifecycleOffMain(
-            dataRoot,
-            {
-              kind: 'begin-stop',
-              sandboxRuntimeId: incarnationId,
-              stopRequestId,
-              stopDeadlineAt: new Date(Date.now() + stopWaitMs).toISOString(),
-            },
-            shutdown
-          ).catch(() => {});
-          await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, slot.targetId, {
-            signal: shutdown,
-          }).catch(() => {});
-          if (
-            backendSessionState === 'materializing' ||
-            backendSessionState === 'materialized' ||
-            backendSessionState === 'launching'
-          ) {
-            try {
-              await mutateWorkerBackendSessionOffMain(dataRoot, {
-                kind: 'transition',
-                attemptId,
-                fromState: backendSessionState,
-                toState: 'cleanup-pending',
-              });
-              backendSessionState = 'cleanup-pending';
-            } catch {
-              // Continue physical stop; incomplete backend state stays non-cleaned.
-            }
-          }
-          if (sandboxCreateAdmitted) {
-            const stopSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
-            const deleteResult = await executeTurnSandboxObject(
-              hosts.objectExchange,
-              NANOHOST_SANDBOX_DELETE_OPERATION,
-              {
-                identity,
-                attemptId,
-                originPhysicalEpoch: slot.physicalEpoch,
-                requestId: stopRequestId,
-                carriage: { sandboxId: incarnationId },
-                signal: stopSignal,
-              }
-            );
-            if (
-              isVerifiedExactSandboxStop(deleteResult, slot.physicalEpoch, incarnationId) &&
-              backendSessionState === 'cleanup-pending'
-            ) {
-              try {
-                await mutateWorkerBackendSessionOffMain(dataRoot, {
-                  kind: 'transition',
-                  attemptId,
-                  fromState: 'cleanup-pending',
-                  toState: 'physical-cleaned',
-                });
-                backendSessionState = 'physical-cleaned';
-              } catch {
-                // Keep cleanup-pending if backend transition fails.
-              }
-            }
-          }
-        } catch (error) {
-          if (!shutdown.aborted) {
-            logRedactedErrorCause('worker_turn_process_stop_failed', error, {
-              workspaceId,
-              turnId,
-              attemptId,
-              sandboxRuntimeId: incarnationId,
-            });
-          }
-        } finally {
-          broker.unregisterHarness(sandboxBindingRef);
-        }
-      } else {
-        // Collection or publication failed while Sandbox is safely quiesced (A1): preserve live
-        // Sandbox, Volume attachment, and staged material on disk; hold attempt closing for recovery.
-        await updateWorkerAttemptOffMain(
-          dataRoot,
-          {
-            kind: 'closing',
-            attemptId,
-            terminalCause: finalError?.code ?? 'workspace_publication_failed',
-          },
-          shutdown
-        ).catch(() => {});
-        broker.unregisterHarness(sandboxBindingRef);
-      }
+      await updateWorkerAttemptOffMain(
+        dataRoot,
+        {
+          kind: 'closing',
+          attemptId,
+          ...(turnStartDispatched ? {} : { disposition: 'not_accepted' }),
+          terminalCause: finalError?.code ?? 'workspace_publication_failed',
+        },
+        shutdown
+      ).catch(() => {});
+      broker.unregisterHarness(sandboxBindingRef);
     } else {
       try {
         if (sessionOpened) {
@@ -3065,6 +2987,18 @@ export function createWorkerTurnRunner(deps: {
             .catch(() => {});
           sessionOpened = false;
         }
+        // The attempt was accepted before the start was sent. Without the start there are no files.
+        if (participantJoined && !turnStartDispatched)
+          await updateWorkerAttemptOffMain(
+            dataRoot,
+            {
+              kind: 'closing',
+              attemptId,
+              disposition: 'not_accepted',
+              terminalCause: finalError?.code ?? finalOutcome,
+            },
+            shutdown
+          );
         await mutateExecutionSandboxLifecycleOffMain(
           dataRoot,
           {
@@ -3121,7 +3055,8 @@ export function createWorkerTurnRunner(deps: {
         const stopEpoch = postReadiness?.physicalEpoch ?? slot.physicalEpoch;
         const stopStoreId = postReadiness?.receiptStoreId ?? slot.receiptStoreId;
         await releaseSandbox(
-          files,
+          turnStartDispatched ? [{ worker: collectedWorker }] : [],
+          slot.physicalEpoch,
           {
             sandboxRuntimeId: incarnationId,
             physicalEpoch: stopEpoch,
@@ -3172,7 +3107,7 @@ export function createWorkerTurnRunner(deps: {
           {
             kind: 'closing',
             attemptId,
-            ...(turnStartDispatched ? { disposition: 'unknown' as const } : {}),
+            disposition: turnStartDispatched ? 'unknown' : 'not_accepted',
             terminalCause: finalError?.code ?? 'sandbox_stop_unconfirmed',
           },
           shutdown
@@ -3671,7 +3606,26 @@ export function createWorkerTurnRunner(deps: {
             row.status !== 'Queued' ||
             attempt?.disposition === 'accepted' ||
             sandboxTurnIds.has(row.turnId);
-          if (launched) {
+          if (launched && attempt?.disposition === 'not_accepted') {
+            // Core prepared a Sandbox, but the Worker never got its Turn, so nothing is unknown.
+            await updateWorkerAttemptOffMain(
+              dataRoot,
+              {
+                kind: 'closing',
+                attemptId: attempt.attemptId,
+                terminalCause: 'core_restarted_before_launch',
+              },
+              shutdown
+            ).catch(() => {});
+            await safeEndTurn(row.workspaceId, row.turnId, {
+              outcome: 'failed',
+              completedAt: new Date().toISOString(),
+              error: {
+                code: 'core_restarted_before_launch',
+                message: 'Core restarted before the Worker started. Send the request again.',
+              },
+            });
+          } else if (launched) {
             // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!
             if (attempt && attempt.phase === 'open') {
               await updateWorkerAttemptOffMain(
@@ -3825,8 +3779,9 @@ export function createWorkerTurnRunner(deps: {
             {
               kind: 'closing',
               attemptId: sandbox.attemptId,
-              disposition: 'unknown',
-              terminalCause: 'core_restarted_during_execution',
+              ...(sandbox.attemptDisposition === 'not_accepted'
+                ? { terminalCause: 'core_restarted_before_launch' }
+                : { disposition: 'unknown', terminalCause: 'core_restarted_during_execution' }),
             },
             shutdown
           ).catch(() => {});

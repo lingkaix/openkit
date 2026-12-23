@@ -907,6 +907,17 @@ function mutateHostRuntimeTargetInTx(
     existing.target_id,
     input.physicalEpoch
   );
+  // This report says that nothing of an earlier process of the Host still runs, and it comes over a newer
+  // connection than any that such a process had. So the connections of those processes are closed.
+  tx.run(
+    `UPDATE nanohost_physical_epochs
+     SET closed_up_to_generation = MAX(closed_up_to_generation, ?)
+     WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch <> ?`,
+    input.connectionGeneration - 1,
+    existing.deployment_id,
+    existing.target_id,
+    input.physicalEpoch
+  );
 }
 
 /**

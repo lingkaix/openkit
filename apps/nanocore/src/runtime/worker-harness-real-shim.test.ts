@@ -30,10 +30,7 @@ import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
-import {
-  listOpenExecutionSandboxesOffMain,
-  listOpenWorkerAttemptsOffMain,
-} from '../storage/execution-turn-storage-ops.js';
+import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
 import { serverStoragePath } from '../storage/fs-layout.js';
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -2370,8 +2367,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
 
     // Part 2: Hold the real Harness turn.start reply BEYOND interruptGraceMs (do NOT release early!).
     // stop() MUST start the grace clock immediately at the request so the run aborts right at interruptGraceMs
-    // (well below startupMs=10s / executionMs=10s) and keeps the uncertain dispatch held (attempt=unknown,
-    // Sandbox=closing, Volume=attached).
+    // (well below startupMs=10s / executionMs=10s).
     let enteredTurnStartReply!: () => void;
     const turnStartReplyWaiting = new Promise<void>((resolve) => {
       enteredTurnStartReply = resolve;
@@ -2416,19 +2412,15 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     expect(heldFinished.status, JSON.stringify(heldFinished.error)).toBe('interrupted');
     expect(heldFinished.error).toMatchObject({ code: 'worker_deadline_exceeded' });
     expect(elapsedMs).toBeLessThan(2_500);
-    // Uncertain dispatch MUST remain distinct from a proved stop: attempt unknown, Sandbox closing, Volume attached.
-    const openAttempts = await listOpenWorkerAttemptsOffMain(envHeldReply.fixture.dataRoot);
-    expect(
-      openAttempts.some((a) => a.turnId === heldTask.turnId && a.disposition === 'unknown')
-    ).toBe(true);
-    const heldSandboxes = await listOpenExecutionSandboxesOffMain(envHeldReply.fixture.dataRoot);
-    expect(heldSandboxes).toHaveLength(1);
-    expect(heldSandboxes[0]?.lifecycleState).toBe('closing');
+    // The outcome stays unknown, but the Host proved the end of the Sandbox, so nothing stays held for it.
+    await expect
+      .poll(() => listOpenExecutionSandboxesOffMain(envHeldReply.fixture.dataRoot))
+      .toEqual([]);
     const heldBindings = await listWorkerStorageBindingsOffMain(
       envHeldReply.fixture.dataRoot,
       envHeldReply.fixture.workspaceId
     );
-    expect(heldBindings[0]?.state).toBe('attached');
+    expect(heldBindings[0]?.state).toBe('idle');
     await envHeldReply.stopEnv();
   });
 });

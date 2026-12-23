@@ -53,14 +53,28 @@ afterAll(async () => {
   await provider?.close();
 });
 
+// biome-ignore lint/suspicious/noExplicitAny: Authored configuration in the form of its file.
+async function edit(path: string, change: (config: any) => void): Promise<void> {
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  change(config);
+  await writeFile(path, JSON.stringify(config));
+}
+
+/** Lets the Agent work without the stored secret. Core reads this when it starts. */
+async function takeSecretFromAgent({ dataRoot }: Core): Promise<void> {
+  await edit(join(dataRoot, 'config', 'agents/codex.agent.jsonc'), (agent) => {
+    agent.sandbox.credentialDeclarations = [];
+  });
+  await edit(
+    join(dataRoot, 'workspaces', seed.team.workspaceId, 'config', 'workspace.jsonc'),
+    ({ workspace }) => {
+      workspace.agents = [{ agentId: WORKER_AGENT }];
+    }
+  );
+}
+
 /** Starts Core with an Agent whose Workers get the stored secret. */
 function openWorkersWithSecret(): Promise<{ core: Core; host: OutsideHost }> {
-  // biome-ignore lint/suspicious/noExplicitAny: Authored configuration in the form of its file.
-  const edit = async (path: string, change: (config: any) => void) => {
-    const config = JSON.parse(await readFile(path, 'utf8'));
-    change(config);
-    await writeFile(path, JSON.stringify(config));
-  };
   const requirementId = 'github-token';
   return openWorkers(seed, async (dataRoot) => {
     await edit(join(dataRoot, 'config', 'agents/codex.agent.jsonc'), (agent) => {
@@ -108,10 +122,11 @@ async function heldSandboxes(core: Core): Promise<number> {
   return items.filter(({ source }: { source: string }) => source === 'sandbox-runtime').length;
 }
 const released = (core: Core) => expect.poll(() => heldSandboxes(core), PATIENCE).toBe(0);
-/** Core looks at a held Sandbox at least twice each second, so a release would follow in this time. */
-const staysHeld = async (core: Core) => {
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
-  expect(await heldSandboxes(core)).toBe(1);
+/** Runs one Task to its end. Without a Thread it gets a new one. */
+const runTask = async (core: Core, host: OutsideHost, threadId?: string) => {
+  const { workspaceId, owner } = seed.team;
+  const task = await startTask(core, workspaceId, owner, threadId);
+  return { task, end: await endOfTask(core, host, task, owner) };
 };
 
 /** Every byte that Core stores under its Data Root. */
@@ -148,13 +163,11 @@ it.each([
   ['the credential for tools', (turn: WorkerTurn) => receivedBy(turn).loopback[0]],
   ['the credential for models', (turn: WorkerTurn) => receivedBy(turn).loopback[1]],
 ])(
-  'does not take files that contain %s, and keeps the Sandbox that has them',
+  'takes the changes only after somebody removed %s from the files, and holds no Sandbox for them',
   async (_name, credential) => {
     const { core, host } = await openWorkersWithSecret();
-    const { workspaceId, owner } = seed.team;
     leaves(host, (turn) => Buffer.from(`content:export GH_TOKEN=${credential(turn)}\n`));
-    const task = await startTask(core, workspaceId, owner);
-    const end = await endOfTask(core, host, task, owner);
+    const { task, end } = await runTask(core, host);
     expect(end).toMatchObject({
       status: 'failed',
       error: {
@@ -162,12 +175,59 @@ it.each([
         message: expect.stringContaining('contain one of its credentials'),
       },
     });
-    await staysHeld(core);
+    await released(core);
     // The answer is final, so Core did not ask for the same files again.
     expect(host.checks).toHaveLength(2);
     expect((await storedBytes(core)).includes('export GH_TOKEN')).toBe(false);
-  }
+
+    // The next Worker of the Thread works in the same directory and repairs the file.
+    leaves(host, () => CLEAN);
+    expect((await runTask(core, host, task.threadId)).end).toMatchObject({ status: 'completed' });
+    const stored = await storedBytes(core);
+    expect([stored.includes(CLEAN), stored.includes('export GH_TOKEN')]).toEqual([true, false]);
+  },
+  120_000
 );
+
+it('refuses a directory again while it still has the secret of an earlier Worker', async () => {
+  const { core, host } = await openWorkersWithSecret();
+  leaves(host, () => Buffer.from(`content:export GH_TOKEN=${SECRET}\n`));
+  const { task } = await runTask(core, host);
+  await released(core);
+
+  // The next Worker does not get this secret, and changes nothing.
+  await host.disconnect();
+  await core.stop();
+  await takeSecretFromAgent(core);
+  const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  await host.connect();
+  host.worker = completeTurn;
+  expect((await runTask(again, host, task.threadId)).end).toMatchObject({
+    status: 'failed',
+    error: { message: expect.stringContaining('contain one of its credentials') },
+  });
+  expect(host.checks.at(-1)?.runtimeEnv).toEqual([SECRET]);
+  expect((await storedBytes(again)).includes('export GH_TOKEN')).toBe(false);
+}, 120_000);
+
+it('closes a directory with the secret of an earlier Worker when that secret was rotated', async () => {
+  const { core, host } = await openWorkersWithSecret();
+  const { workspaceId, administrator } = seed.team;
+  leaves(host, () => Buffer.from(`content:export GH_TOKEN=${SECRET}\n`));
+  const { task } = await runTask(core, host);
+  await released(core);
+  const secret = { workspaceId, referenceId, material: 'value-after-the-rotation-91d3' };
+  ok(await core.call('vault.secret-rotate', secret, administrator.session));
+
+  // The Vault does not give the earlier value any more, so nobody can look for it.
+  host.worker = completeTurn;
+  expect((await runTask(core, host, task.threadId)).end).toMatchObject({
+    status: 'failed',
+    error: { message: expect.stringMatching(new RegExp(`${referenceId}.*Make a new Task`)) },
+  });
+  expect(host.turns).toHaveLength(1);
+  expect((await runTask(core, host)).end).toMatchObject({ status: 'completed' });
+}, 120_000);
 
 it('asks the Host again when it could not send the files', async () => {
   const { core, host } = await openWorkersWithSecret();
@@ -186,7 +246,7 @@ it('asks the Host again when it could not send the files', async () => {
   expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
 });
 
-it('keeps the reason of the Host when it cannot read the files, and does not ask again', async () => {
+it('gives the reason of the Host when it cannot read the files, and holds nothing for them', async () => {
   const { core, host } = await openWorkersWithSecret();
   const { workspaceId, owner } = seed.team;
   const refusal = { outcome: 'recovery_required', cause: 'snapshot_unavailable' };
@@ -199,10 +259,13 @@ it('keeps the reason of the Host when it cannot read the files, and does not ask
       message: expect.stringContaining('snapshot_unavailable'),
     },
   });
-  await staysHeld(core);
-  // The stored answer gives the same reason to the operator as the first reply gave to the person.
+  await released(core);
+  // The operator gets the same reason as the person.
   expect(core.output()).toContain('Its reason is snapshot_unavailable.');
   expect(host.checks).toHaveLength(2);
+
+  host.collected = () => undefined;
+  expect((await runTask(core, host, task.threadId)).end).toMatchObject({ status: 'completed' });
 });
 
 it('does not start a Worker whose repository contains a secret that it would get', async () => {
@@ -250,27 +313,62 @@ it('looks for the same credentials after Core started again, and then takes the 
   expect((await readTask(core, task, seed.team.owner)).status).toBe('interrupted');
 }, 120_000);
 
-it.each([
-  ['a secret of the Worker was revoked', 'vault.secret-revoke', 'vault.reference-list'],
-  ['the grant of a secret was revoked', 'vault.grant-revoke', 'vault.grant-list'],
-])(
-  'does not take files that it cannot check, because %s',
-  async (_name, end, list) => {
-    const { host, task, restart } = await goneBeforeTheChecks();
-    const { workspaceId, administrator, owner } = seed.team;
-    const core = await restart();
-    const id = end === 'vault.secret-revoke' ? { referenceId } : { grantId };
-    // The reply asks for an inspection while a Sandbox still has the secret. The Vault gives it no more.
-    await core.call(end, { workspaceId, ...id }, administrator.session);
-    const { items } = ok(await core.call(list, { workspaceId }, administrator.session));
-    expect(items).toContainEqual(expect.objectContaining({ ...id, status: 'revoked' }));
-    await host.connect();
-    await expect.poll(() => core.output(), PATIENCE).toContain('no longer has a credential');
-    await staysHeld(core);
-    // Only the first directory was checked; nobody asked the Host for files that Core cannot check.
-    expect(host.checks).toHaveLength(1);
-    expect((await storedBytes(core)).includes(CLEAN)).toBe(false);
-    expect((await readTask(core, task, owner)).status).toBe('interrupted');
-  },
-  120_000
-);
+/** Core records the files of the Worker as not collected, because it cannot check them any more. */
+async function filesWithoutChecks(end: 'vault.secret-revoke' | 'vault.grant-revoke') {
+  const { host, task, restart } = await goneBeforeTheChecks();
+  const { workspaceId, administrator, owner } = seed.team;
+  let core = await restart();
+  const id = end === 'vault.secret-revoke' ? { referenceId } : { grantId };
+  // The reply asks for an inspection while a Sandbox still has the secret. The Vault gives it no more.
+  await core.call(end, { workspaceId, ...id }, administrator.session);
+  const list = end === 'vault.secret-revoke' ? 'vault.reference-list' : 'vault.grant-list';
+  const { items } = ok(await core.call(list, { workspaceId }, administrator.session));
+  expect(items).toContainEqual(expect.objectContaining({ ...id, status: 'revoked' }));
+  await host.connect();
+  await released(core);
+  expect(core.output()).toContain('no longer has a credential');
+  // Only the first directory was checked; nobody asked the Host for files that Core cannot check.
+  expect(host.checks).toHaveLength(1);
+  expect((await storedBytes(core)).includes(CLEAN)).toBe(false);
+  expect((await readTask(core, task, owner)).status).toBe('interrupted');
+
+  // From now on the Agent works without this secret.
+  await host.disconnect();
+  await core.stop();
+  await takeSecretFromAgent(core);
+  core = await restart();
+  await host.connect();
+  host.worker = completeTurn;
+  return { core, host, task };
+}
+
+it('starts no Worker in a directory that nobody can check, and works in a new one', async () => {
+  const { core, host, task } = await filesWithoutChecks('vault.secret-revoke');
+  const { end } = await runTask(core, host, task.threadId);
+  expect(end).toMatchObject({
+    status: 'failed',
+    error: {
+      code: 'worker-secret-unavailable',
+      message: expect.stringMatching(new RegExp(`${referenceId}.*Make a new Task`)),
+    },
+  });
+  expect(end.error.message).not.toContain('Give a grant');
+  expect(host.turns).toHaveLength(1);
+  expect((await runTask(core, host)).end).toMatchObject({ status: 'completed' });
+}, 180_000);
+
+it('works again in a directory when a new grant gives Core the secret back, and brings its files', async () => {
+  const { core, host, task } = await filesWithoutChecks('vault.grant-revoke');
+  expect((await runTask(core, host, task.threadId)).end).toMatchObject({
+    status: 'failed',
+    error: {
+      message: expect.stringMatching(new RegExp(`${grantId}.*Give a grant for this secret`)),
+    },
+  });
+  const { workspaceId, administrator } = seed.team;
+  const grant = { workspaceId, referenceId, injectionPath: 'runtime-env' };
+  ok(await core.call('vault.grant-create', grant, administrator.session));
+  expect((await runTask(core, host, task.threadId)).end).toMatchObject({ status: 'completed' });
+  expect(host.checks.at(-1)?.runtimeEnv).toEqual([SECRET]);
+  expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
+}, 180_000);

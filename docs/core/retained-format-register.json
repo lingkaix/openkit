@@ -529,7 +529,7 @@
       "predecessorOwner": "pre-reset Workspace synchronization owner",
       "class": "canonical operational/evidence graph",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); revision/tree/manifest digests",
-      "readerBoundary": "Shared marker check before JSON decode; C/runtime/workspace-sync-records.ts and C/storage/workspace-apply-result-records.ts have descriptive retained readers and closed lineage/effect semantics. C/runtime/workspace-snapshot-chain.ts reads each row of `workspace_snapshot_collections` together with the Audit event that committed with it; without that event the row proves nothing. The outcome is candidate, empty or no_new_head for collected files, or unavailable with cause sandbox_ended_before_collection and recordedAt; the reader of collected files refuses an unavailable row",
+      "readerBoundary": "Shared marker check before JSON decode; C/runtime/workspace-sync-records.ts and C/storage/workspace-apply-result-records.ts have descriptive retained readers and closed lineage/effect semantics. C/runtime/workspace-snapshot-chain.ts reads each row of `workspace_snapshot_collections` together with the Audit event that committed with it; without that event the row proves nothing. The outcome is candidate, empty or no_new_head for collected files, or unavailable with recordedAt and one cause: sandbox_ended_before_collection, credential_in_files, check_values_unavailable, host_could_not_read or files_not_stored; the reader of collected files refuses an unavailable row",
       "fixtureSources": "C/runtime/workspace-apply-results.test.ts; C/runtime/workspace-capture-receipt.test.ts; C/runtime/worker-files-release.contract.test.ts",
       "gapOrLimit": "Attachment/cursor evidence is not an imported live grant; no release pair is qualified."
     },
@@ -599,7 +599,7 @@
       "predecessorOwner": "C/storage/execution-turn-storage-ops.ts",
       "class": "canonical proof that Files settled the files of one Worker",
       "versionMarkerOrIdentity": "SQL schema_version 1 and JSON schemaVersion 1; the key follows from the Sandbox, the attempt and the package",
-      "readerBoundary": "Shared marker check before JSON decode, then one closed record: the lineage, the storage place, the ID and digest of the Files record, and the outcome candidate, empty, no_new_head or unavailable. Each release reads the Files record again and compares the digest. An unavailable outcome does not release the Sandbox of a Worker whose final status Core accepted.",
+      "readerBoundary": "Shared marker check before JSON decode, then one closed record: the lineage, the storage place, the ID and digest of the Files record, and the outcome candidate, empty, no_new_head or unavailable. Each release reads the Files record again and compares the digest. An unavailable outcome says that the files were not collected; it releases the Sandbox and says nothing about the outcome of the Turn.",
       "fixtureSources": "C/runtime/worker-files-release.contract.test.ts; C/runtime/cr-place-release-1222.test.ts",
       "gapOrLimit": "Fresh-install v0.2.0 format; no migration path."
     },

@@ -22,8 +22,9 @@ import {
 } from '../test-support/outside-host.js';
 
 /*
- * A Sandbox ends only after the files of its Worker are in the Workspace. The anchors are in
- * docs/core/runtime-model.md (collection and release) and docs/core/fault-tolerance.md.
+ * A Turn and its Sandbox end separately, and each Worker that may have changed files ends with one
+ * record of them. The anchors are in docs/core/runtime-model.md (Turn Closeout And Sandbox Release) and
+ * A-FLT-50 in docs/core/fault-tolerance.md.
  */
 
 const ARCHIVE = Buffer.from(
@@ -305,4 +306,84 @@ it('records that the files of a lost Worker were not collected, gives the Sandbo
     outcome: 'succeeded',
     turnId: next.turnId,
   });
+}, 120_000);
+
+it('ends a Turn whose Worker never got its start without a collection, although the Host was away', async () => {
+  const { core, host } = await openWorkers(seed);
+  const { workspaceId, owner } = seed.team;
+  // The Harness opens the session and then asks for nothing more.
+  host.collected = () => {
+    host.harnessAsks = false;
+    return undefined;
+  };
+  const task = await startTask(core, workspaceId, owner);
+  await expect
+    .poll(async () => (await readTask(core, task, owner)).status, PATIENCE)
+    .toBe('running');
+  await host.disconnect();
+  const { threadId, turnId } = task;
+  ok(await core.call('turn.interrupt', { workspaceId, threadId, turnId }, owner.session));
+  const modes: string[] = [];
+  host.collected = (mode) => {
+    modes.push(mode);
+    return undefined;
+  };
+  await host.connect();
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({
+    status: 'interrupted',
+    error: { code: 'turn_interrupted' },
+  });
+  await released(core);
+  expect([host.turns, modes, fileRecords(core)]).toEqual([[], [], []]);
+
+  host.harnessAsks = true;
+  const next = await startTask(core, workspaceId, owner, threadId);
+  expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+}, 120_000);
+
+it('holds only the directory while the Host gives no answer, until another process of the Host takes its place', async () => {
+  const { core, host, task, begin } = await taskWithFiles();
+  const { workspaceId, owner } = seed.team;
+  host.reads = false;
+  begin();
+  await expect
+    .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
+    .toBe('open');
+  await core.kill();
+  const again = await restart(core);
+  // The request to read the directory is still open, and nobody proved that its reader ended.
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  expect(await heldSandboxes(again)).toHaveLength(1);
+  expect(fileRecords(again)).toEqual([]);
+
+  await host.restart();
+  await released(again);
+  expect(fileRecords(again)).toEqual([
+    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
+  ]);
+  host.reads = true;
+  host.worker = completeTurn;
+  const next = await startTask(again, workspaceId, owner, task.threadId);
+  expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
+  expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
+}, 120_000);
+
+it('ends the Turn of a Worker whose Host started again, and brings its files with the next Worker of the Thread', async () => {
+  const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
+  const { workspaceId, owner } = seed.team;
+  begin();
+  await eventually('the changed file', async () => host.turns[0], host);
+  await host.restart();
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({
+    status: 'interrupted',
+    error: { message: expect.stringContaining('The Host restarted while the Worker was running') },
+  });
+  await released(core);
+  expect(fileRecords(core)).toEqual([
+    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
+  ]);
+  host.worker = completeTurn;
+  const next = await startTask(core, workspaceId, owner, task.threadId);
+  expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+  expect(storedFiles(core)).toEqual([{ candidate: ARCHIVE }]);
 }, 120_000);

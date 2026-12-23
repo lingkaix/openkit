@@ -371,11 +371,15 @@ export class OutsideHost {
   conversesAtStart = true;
   /** Whether the Host proves the end of a Sandbox that Core no longer wants. */
   stops = true;
+  /** Whether the Host reads the files of a Worker when Core asks for them. Otherwise it gives no answer. */
+  reads = true;
+  /** Whether the Harness of a Sandbox asks Core for its next command. */
+  harnessAsks = true;
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
   failure: unknown;
 
   readonly #place: HostPlace;
-  readonly #epoch: string;
+  #epoch: string;
   readonly #receiptStoreId: string;
   readonly #inventory = new Map<string, HostObjectStatus>();
   readonly #sandboxes = new Map<string, Sandbox>();
@@ -474,15 +478,31 @@ export class OutsideHost {
     await this.#loop;
   }
 
+  /** Starts the process of the Host again after a crash. Its Sandboxes ended, and its volumes stay. */
+  async restart(): Promise<void> {
+    await this.disconnect();
+    this.#epoch = allocateEntityId('hepoch');
+    this.#applied = 0;
+    this.#sandboxes.clear();
+    this.#inventory.clear();
+    this.#answered.clear();
+    await this.connect();
+  }
+
   async #work(): Promise<void> {
     while (!this.#stopped) {
       for (const object of await this.#exchange()) {
+        const { kind, spec } = object;
+        const isCapture =
+          kind === 'transfer' && spec.operation === 'collect' && spec.mode === 'capture';
+        if (isCapture && !this.reads) continue;
         const key = `${object.id}\u0000${object.want}\u0000${this.#sandboxes.has(object.id)}`;
         if (this.#answered.has(key) || (object.want === 'absent' && !this.stops)) continue;
         this.#answered.add(key);
         await this.#answer(object);
       }
-      for (const sandbox of this.#sandboxes.values()) await this.#harness(sandbox);
+      if (this.harnessAsks)
+        for (const sandbox of this.#sandboxes.values()) await this.#harness(sandbox);
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
   }
@@ -538,10 +558,15 @@ export class OutsideHost {
       wanted.objects.filter(({ want }) => want !== 'forget').map(({ id }) => id)
     );
     for (const id of [...this.#inventory.keys()]) if (!named.has(id)) this.#inventory.delete(id);
-    for (const { id, kind, want } of wanted.objects)
-      if (want === 'run' && !this.#inventory.has(id))
+    for (const object of wanted.objects) {
+      const { id, kind, want } = object;
+      if (want === 'forget' || this.#inventory.has(id)) continue;
+      const known = this.#statusWithoutWork(object);
+      if (known) this.#inventory.set(id, known);
+      else if (want === 'run')
         this.#inventory.set(id, { id, kind, phase: 'queued', waitsFor: [] } as HostObjectStatus);
-    return wanted.objects;
+    }
+    return wanted.objects.filter((object) => !this.#statusWithoutWork(object));
   }
 
   async #answer(object: HostDesiredObject): Promise<void> {
@@ -564,6 +589,19 @@ export class OutsideHost {
       if (result) await done(result);
       else await this.#fail(object);
     } else throw new Error(`The stand-in Host has no answer for ${object.kind}.`);
+  }
+
+  /** What this process reports about an object for which it does nothing, or null when it has to work. */
+  #statusWithoutWork({ id, kind, want, spec }: HostDesiredObject): HostObjectStatus | null {
+    // This process has no proof for a Sandbox of an earlier one. Core decides from the new Epoch.
+    if (kind === 'sandbox' && spec.originPhysicalEpoch !== this.#epoch)
+      return {
+        ...{ id, kind, phase: 'unknown', attempt: 1 },
+        ...{ what: 'prior_epoch_absence_unproved', inspection: 'epoch_replacement_required' },
+      };
+    if (kind !== 'sandbox' && want === 'absent')
+      return { id, kind, phase: 'absent', proof: { kind: 'never_started' } };
+    return null;
   }
 
   /** Reports for good that one request brought nothing, now or when the connection is there again. */

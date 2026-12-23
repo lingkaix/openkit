@@ -233,11 +233,15 @@ A Worker Shim report is evidence; it does not grant admission or release capacit
 
 Core-mediated MCP configuration, Gateway permissions, and resolved resource authority are not process-static Harness inputs. The native adapter and executable configuration remain part of the Harness key. Warm turnover can start a successor only after the exact predecessor member has no live child and no private state. This proof does not establish physical Sandbox retirement.
 
-### One-Slot Closeout And Admission
+### Turn Closeout And Sandbox Release
 
-An interrupted Turn with no accepted final can retain a terminal record of unavailable outputs after its original Sandbox is proved cleaned. This record MUST NOT assert successful collection or change the Turn's terminal outcome. It applies only to missing collection. A collect step with an unknown, failed or cancelled outcome still holds its scope. [T13 and I2](lifecycle-contract.json) name the Workspace Runtime settlement rules and exact proof requirements.
+A Turn and the Sandbox that it used end separately. The end of a Turn, with any outcome, MUST NOT end a Sandbox and MUST NOT hold one. A Sandbox ends for its own causes: its idle limit, a withdrawal of access, an exposure, a drain or a loss.
 
-At capacity one, the [S12 and S13](lifecycle-contract.json) release acknowledgement can request another ordinary FIFO pass. The scheduler MUST preserve queue identities and recheck current eligibility. A fence, cleanup, or a terminal Turn alone MUST NOT admit the next request. The enforcers are the ordinary release owner and scheduler admission. [S5 Original Turn Closeout](../decisions/20261206-s5_original_turn_closeout.md) records the ruling.
+Each Worker that could change files ends with one terminal record of its files: collected, or not collected with a cause. A record of files that were not collected MUST NOT claim a collection or change the outcome of the Turn. A collection that is refused for good gets this record at once. Any other failed collection is repeated inside one bound and then gets it. The files stay in the storage of the Thread, and the next collection there compares with the last files that the Workspace accepted.
+
+While the outcome of a collection request is unknown, only the writer claim on that directory stays held, because another writer could change the files that are being read. The answer to the request, or proof that its reader ended, releases the claim.
+
+A release of capacity can request another ordinary FIFO pass. The scheduler MUST preserve queue identities and recheck current eligibility. A fence, a cleanup or the end of a Turn alone MUST NOT admit the next request.
 
 NanoCore fences mediated route and helper authority without waiting for a Sandbox Stop. A for-cause cleanup of exposed direct material can join the exact Delete already carried by its original Turn. It requires the linked consumption; an unresolved Delete does not authorize a second first send. Neither the authority fence nor physical cleanup decides the held Turn's outcome or ordinary release obligation. A warm member close does not return the physical writer or Host slot. When the incarnation does retire, the Native owner uses the exact creator pin and retains a disposition for each member of the frozen set.
 

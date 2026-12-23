@@ -115,10 +115,31 @@ export const StoredCollectionResultSchema = StoredCaptureObservationV1Schema.and
     })
     .passthrough()
 );
-/** The files of a Worker that ended before Core could collect them. It says nothing about what they were. */
+/** Why Core did not collect the files of a Worker, as one sentence of the Audit record says it. */
+const UNAVAILABLE_SUMMARY = {
+  sandbox_ended_before_collection:
+    'The files of a Worker were not collected before its Sandbox ended',
+  credential_in_files:
+    'The files of a Worker were not collected, because they contain one of its credentials',
+  check_values_unavailable:
+    'The files of a Worker were not collected, because Core cannot look for its credentials in them',
+  host_could_not_read:
+    'The files of a Worker were not collected, because the Host could not read or send them',
+  files_not_stored:
+    'The files of a Worker were not collected, because Core could not store what the Host sent',
+} as const;
+/** Why the files of one Worker were not collected. */
+export const UnavailableFilesCauseSchema = z.enum(
+  Object.keys(UNAVAILABLE_SUMMARY) as [
+    keyof typeof UNAVAILABLE_SUMMARY,
+    ...(keyof typeof UNAVAILABLE_SUMMARY)[],
+  ]
+);
+export type UnavailableFilesCause = z.output<typeof UnavailableFilesCauseSchema>;
+/** The files of a Worker that Core did not collect. It says nothing about what they were. */
 const StoredUnavailableFilesSchema = z.looseObject({
   outcome: z.literal('unavailable'),
-  cause: z.literal('sandbox_ended_before_collection'),
+  cause: UnavailableFilesCauseSchema,
   recordedAt: TimestampSchema.pipe(z.iso.datetime({ offset: true })),
 });
 /** The terminal record that takes the place of a receipt, under the same key. */
@@ -182,7 +203,7 @@ function collectionAudit(
       ? {
           action: 'files.capture.unavailable',
           outcome: 'failed' as const,
-          summary: `The files of a Worker were not collected before its Sandbox ended (sha256:${digest}).`,
+          summary: `${UNAVAILABLE_SUMMARY[UnavailableFilesCauseSchema.parse(result.cause)]} (sha256:${digest}).`,
           now: new Date(result.recordedAt),
         }
       : {
@@ -281,10 +302,11 @@ export function readUnavailableWorkerFiles(
   return { identity: row.identity, result };
 }
 
-/** Records for good that nobody can collect the files of one Worker. The caller proved why. */
+/** Records for good that the files of one Worker are not collected. The caller proved why. */
 export function recordUnavailableWorkerFiles(
   tx: StorageWriteTx,
   identity: WorkspaceCollectionIdentity,
+  cause: UnavailableFilesCause,
   now: string
 ): UnavailableWorkerFiles {
   const known = readUnavailableWorkerFiles(tx, identity);
@@ -297,11 +319,46 @@ export function recordUnavailableWorkerFiles(
     );
   const result = StoredUnavailableFilesSchema.parse({
     outcome: 'unavailable',
-    cause: 'sandbox_ended_before_collection',
+    cause,
     recordedAt: now,
   });
   insertCollection(tx, identity, result, null, false);
   return { identity, result };
+}
+
+/** A Worker by the launch and the package that it had. */
+export interface UncollectedWorker {
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+}
+
+/**
+ * The Workers that worked in this directory after its last accepted files, and whose files were not
+ * collected. What they left is still there, so the next collection can bring it.
+ */
+export function readUncollectedWorkers(
+  tx: StorageReadTx,
+  place: Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'storageRef' | 'workSlot'>
+): readonly UncollectedWorker[] {
+  const rows = tx.all<{ schemaVersion: unknown; identity: string; outcome: string }>(
+    `SELECT schema_version AS schemaVersion, identity_json AS identity,
+            json_extract(result_json, '$.outcome') AS outcome
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?
+     ORDER BY rowid DESC`,
+    place.workspaceId,
+    place.storageRef,
+    place.workSlot
+  );
+  const last = rows.findIndex(({ outcome }) => outcome !== 'unavailable');
+  return (last < 0 ? rows : rows.slice(0, last)).map((row) =>
+    readRetainedV1(row, () => {
+      const { launchId, packageSnapshotId } = WorkspaceCollectionIdentitySchema.parse(
+        JSON.parse(row.identity)
+      );
+      return { launchId, packageSnapshotId };
+    })
+  );
 }
 
 /** Writes one record under the key of a collection, together with its Audit event. */

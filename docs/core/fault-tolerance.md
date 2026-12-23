@@ -135,7 +135,7 @@ The following recovery rules apply to NanoHost, the OpenKit execution host.
 
 - Reconnecting NanoHost MUST NOT replay an accepted effect. A live Host finishes an accepted local effect and reports its exact status in its full inventory under the same object identity and attempt on an authoritative connection. An open standing Sandbox keeps its existing Harness monitor and bridge without another create, launch or open. (`A-FLT-34`; tier 2; enforced by: review)
 - An unproved bridge start or an uncertain transfer MUST NOT authorize a rerun or an inferred launch. Sandbox withdrawal MUST use exact withdrawal and absence proof, and when a deletion is uncertain the unknown outcome MUST hold until the Host fence or a qualified successor proof covers it. (`A-FLT-35`; tier 3; enforced by: review)
-- Export MUST wait for acceptance of the final status of the Turn. Process exit alone does not permit export. The ordinary release rules in [One-Slot Closeout And Admission](runtime-model.md#one-slot-closeout-and-admission) decide collection. (`A-FLT-36`; tier 2; enforced by: review)
+- Export MUST wait for acceptance of the final status of the Turn. Process exit alone does not permit export. The ordinary release rules in [Turn Closeout And Sandbox Release](runtime-model.md#turn-closeout-and-sandbox-release) decide collection. (`A-FLT-36`; tier 2; enforced by: review)
 - An image or slot failure alone MUST NOT invalidate a healthy Epoch. Gateway, backend or containment uncertainty MUST invalidate the Epoch. (`A-FLT-37`; tier 2; enforced by: review)
 - Core MUST refuse a changed or ambiguous duplicate and MUST require a new owner-authorized request for any later logical retry. (`A-FLT-38`; tier 2; enforced by: review)
 

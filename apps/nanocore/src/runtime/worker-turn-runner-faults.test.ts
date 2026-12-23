@@ -1160,7 +1160,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // Part 1: a silent Harness after turn.start -> interrupted + worker_deadline_exceeded, one stop, the
     // files recorded as unavailable, and the next Task gets the place.
     const h = createFaultHarness({
-      startupMs: 400,
+      startupMs: 2_000,
       executionMs: 350,
       interruptGraceMs: 250,
       stopWaitMs: 250,
@@ -1198,7 +1198,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // Part 2: lost acknowledgement of turn.start (reply dropped after crossing Harness boundary) ->
     // reports interrupted + worker_deadline_exceeded, and ends in the same way.
     const h2 = createFaultHarness({
-      startupMs: 350,
+      startupMs: 2_000,
       executionMs: 500,
       interruptGraceMs: 200,
       stopWaitMs: 250,
@@ -1398,48 +1398,39 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(await listOpenExecutionSandboxesOffMain(h2.fixture.dataRoot)).toHaveLength(1);
   });
 
-  it('carries one remaining execution allowance through capture transfer so a hung Host transfer aborts promptly and preserves held resources (review2-n2-8670372b8 A3)', async () => {
-    const h = createFaultHarness({
-      startupMs: 500,
-      executionMs: 400,
-      interruptGraceMs: 250,
-      stopWaitMs: 300,
-    });
+  it('ends the Turn, records its files as not collected and gives the Sandbox back when the Host does not send them inside the bound', async () => {
+    const h = createFaultHarness({ stopWaitMs: 1_000, collectMs: 3_000 });
     harnesses.push(h);
-    let captureAborted = false;
-    h.state.collectCapture = (req) =>
-      new Promise((_resolve, reject) => {
-        if (req.signal?.aborted) {
-          captureAborted = true;
-          reject(new OperationError('worker_deadline_exceeded', 'Capture aborted.', 409));
-          return;
-        }
-        req.signal?.addEventListener(
-          'abort',
-          () => {
-            captureAborted = true;
-            reject(new OperationError('worker_deadline_exceeded', 'Capture aborted.', 409));
-          },
-          { once: true }
-        );
-      });
+    let requests = 0;
+    h.state.collectCapture = () => {
+      requests += 1;
+      throw new OperationError('worker_deadline_exceeded', 'The Host gave no answer.', 409);
+    };
+    const options = {
+      ...{ modelId: 'smart', storageChoice: null, credential: null, serverAdminTokenId: null },
+    };
+    const first = await h.admitTask('The Host does not send the files');
+    await h.runner.turnExecution.begin(first, { ...options, requestId: first.requestId });
+    const ended = await h.waitForTurnTerminal(first.turnId);
+    expect(ended.status).toBe('failed');
+    expect(ended.error?.code).toBe('workspace_collection_failed');
+    expect(ended.error?.message).toContain('The Host did not send the files of the Worker.');
 
-    const first = await h.admitTask('Hung capture transfer');
-    await h.runner.turnExecution.begin(first, {
-      requestId: first.requestId,
-      modelId: 'smart',
-      storageChoice: null,
-      credential: null,
-      serverAdminTokenId: null,
-    });
-    const firstEnded = await h.waitForTurnTerminal(first.turnId, 2_000);
-    expect(firstEnded.status).toBe('failed');
-    expect(firstEnded.error?.code).toBe('workspace_collection_failed');
-    expect(captureAborted).toBe(true);
-    expect(typeof h.state.lastCaptureIdentity.deliveryDeadlineUnixMs).toBe('number');
-    // Unproved Sandbox & Volume remain held after capture timeout.
-    expect(h.state.deleteCalls).toBe(0);
-    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
+    await expect
+      .poll(() => listOpenExecutionSandboxesOffMain(h.fixture.dataRoot), { timeout: 20_000 })
+      .toEqual([]);
+    expect(requests).toBeGreaterThan(1);
+    expect(
+      readStoredCollectionResult(
+        h.fixture.workspace,
+        String(h.state.lastCaptureIdentity.collectionId)
+      )
+    ).toMatchObject({ outcome: 'unavailable', cause: 'host_could_not_read' });
+
+    h.state.collectCapture = () => ({ outcome: 'no_new_head', unstable: false });
+    const next = await h.admitTask('The next Worker');
+    await h.runner.turnExecution.begin(next, { ...options, requestId: next.requestId });
+    expect((await h.waitForTurnTerminal(next.turnId)).status).toBe('completed');
   });
 
   it('refuses launch before turn.start when backend handoff or launching persistence fails (review2-n2-a29b30f79 A1)', async () => {
@@ -1532,13 +1523,13 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     });
     const missingEnded = await h.waitForTurnTerminal(missingFlag.turnId);
     expect(missingEnded.status).toBe('failed');
-    expect(missingEnded.error?.code).toBe('workspace_publication_failed');
+    expect(missingEnded.error?.code).toBe('workspace_collection_failed');
     expect(
       readStoredCollectionResult(
         h.fixture.workspace,
         String(h.state.lastCaptureIdentity.collectionId)
       )
-    ).toBeNull();
+    ).toMatchObject({ outcome: 'unavailable', cause: 'host_could_not_read' });
     harnesses.pop();
     await h.cleanup();
 
@@ -1561,13 +1552,13 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     });
     const badTypeEnded = await h2.waitForTurnTerminal(badType.turnId);
     expect(badTypeEnded.status).toBe('failed');
-    expect(badTypeEnded.error?.code).toBe('workspace_publication_failed');
+    expect(badTypeEnded.error?.code).toBe('workspace_collection_failed');
     expect(
       readStoredCollectionResult(
         h2.fixture.workspace,
         String(h2.state.lastCaptureIdentity.collectionId)
       )
-    ).toBeNull();
+    ).toMatchObject({ outcome: 'unavailable', cause: 'host_could_not_read' });
     harnesses.pop();
     await h2.cleanup();
 

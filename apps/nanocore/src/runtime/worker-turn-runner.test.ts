@@ -202,7 +202,10 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     };
     const partial = await startWorkerTask(core, workspaceId, owner);
     const partialEnded = await endOfTask(core, host, partial, owner);
-    expect(partialEnded.status).toBe('failed');
+    expect(partialEnded).toMatchObject({
+      status: 'failed',
+      error: { code: 'workspace_collection_failed' },
+    });
     // The transcript itself was right, whatever happened to the files of the Workspace.
     expect(await evidenceOf(partial.turnId)).toMatchObject([
       { threadId: partial.threadId, importStatus: 'verified', rawEvidenceRefs: [] },

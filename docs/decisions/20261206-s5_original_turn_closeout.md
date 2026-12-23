@@ -25,7 +25,7 @@ Preserve genuine proofs, the original outcome, accepted input and all exclusions
 
 ## Choice
 
-Use the original proof path. See the [lifecycle contract](../core/lifecycle-contract.json), [One-Slot Closeout And Admission](../core/runtime-model.md#one-slot-closeout-and-admission), and [Original Cleanup Readback](../core/fault-tolerance.md#original-cleanup-readback).
+Use the original proof path. See the [lifecycle contract](../core/lifecycle-contract.json), [One-Slot Closeout And Admission](../core/runtime-model.md#turn-closeout-and-sandbox-release), and [Original Cleanup Readback](../core/fault-tolerance.md#original-cleanup-readback).
 
 ## Premises
 
@@ -42,7 +42,7 @@ Use the original proof path. See the [lifecycle contract](../core/lifecycle-cont
 
 | Archived clause | Current owner |
 |---|---|
-| [Durable Scheduler, Scheduling Rules](legacy:docs/specs/20260703-durable_scheduler_design.md#scheduling-rules): blanket successful collection before release | `S5-7-NO-FINAL-EXIT`, `S5-ORDINARY-RELEASE`, and [One-Slot Closeout And Admission](../core/runtime-model.md#one-slot-closeout-and-admission) |
+| [Durable Scheduler, Scheduling Rules](legacy:docs/specs/20260703-durable_scheduler_design.md#scheduling-rules): blanket successful collection before release | `S5-7-NO-FINAL-EXIT`, `S5-ORDINARY-RELEASE`, and [One-Slot Closeout And Admission](../core/runtime-model.md#turn-closeout-and-sandbox-release) |
 | [Persistent Worker Volumes, Association And Lifecycle](legacy:docs/specs/20260910-persistent_worker_volumes.md#association-and-lifecycle): predecessor absence as successor-writer release condition | `S12/S13`, `V2/V3`, `S5-M6-REP`, and [Original Cleanup Readback](../core/fault-tolerance.md#original-cleanup-readback) |
 | [NanoHost Transport, Effect Result Failures](legacy:docs/specs/20261116-nanohost_transport.md#effect-result-failures-filebuild-refusals-and-closed-diagnostics): blanket next-Turn collection condition, not the export wire guard | `S5-7-NO-FINAL-EXIT` and `S5-ORDINARY-RELEASE`; the transport still owns export and no-replay on the wire |
 
