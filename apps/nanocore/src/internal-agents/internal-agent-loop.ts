@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import { isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { Ajv2020 } from 'ajv/dist/2020.js';
+import type { z } from 'zod';
 import { redactInternalAgentText } from './redaction.js';
 
 /**
- * Administration and other internal Tool schemas are fixed for the life of the process.
- * Compiling them again on every Assistant run held Main for 150 to 350 ms.
+ * AJV stays for a Tool whose schema comes from outside and has no Zod owner.
+ * Internal Tools already own their input with Zod, so the loop does not compile a second validator.
  */
 const schemaValidator = new Ajv2020({ allErrors: false, strict: false });
 const compiledToolSchemas = new Map<string, ReturnType<typeof schemaValidator.compile>>();
@@ -18,6 +19,14 @@ function compileToolSchema(schema: JsonSchema) {
   const compiled = schemaValidator.compile(schema);
   compiledToolSchemas.set(key, compiled);
   return compiled;
+}
+
+function toolArgumentCheck(tool: AgentTool): (value: unknown) => boolean {
+  if (tool.input) {
+    const schema = tool.input;
+    return (value) => schema.safeParse(value).success;
+  }
+  return compileToolSchema(tool.inputSchema);
 }
 
 /** JSON Schema supplied to a model-visible internal Tool. */
@@ -76,6 +85,8 @@ export interface AgentTool<TInput = unknown> {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: JsonSchema;
+  /** Zod owner of the same input. When it is present, the loop does not compile the JSON Schema. */
+  readonly input?: z.ZodType;
   execute(input: TInput, context: ToolExecutionContext): Promise<AgentToolResult>;
 }
 
@@ -165,12 +176,10 @@ export async function runInternalAgentLoop(
   callProvider: InternalAgentProviderCall
 ): Promise<InternalAgentLoopExit> {
   const messages = Array.isArray(input.messages) ? [...input.messages] : [];
-  let validators: ReadonlyMap<string, ReturnType<typeof schemaValidator.compile>>;
+  let validators: ReadonlyMap<string, (value: unknown) => boolean>;
   try {
     assertInput(input);
-    validators = new Map(
-      input.tools.map((tool) => [tool.name, compileToolSchema(tool.inputSchema)])
-    );
+    validators = new Map(input.tools.map((tool) => [tool.name, toolArgumentCheck(tool)]));
   } catch {
     return { kind: 'failed', messages, code: 'internal_agent_input_invalid' };
   }

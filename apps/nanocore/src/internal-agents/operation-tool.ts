@@ -39,6 +39,7 @@ export function createOperationTool(
     name: id,
     description: definition.description,
     inputSchema,
+    input: schema,
     async execute(value, { signal, toolOccurrence }) {
       signal.throwIfAborted();
       const parsed = schema.safeParse(value);

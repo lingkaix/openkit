@@ -60,6 +60,7 @@ export function createAssistantGenerativeTools(invoke: AssistantGenerativeInvoca
       name,
       description: definition.description,
       inputSchema,
+      input: schema,
       async execute(input: unknown, context: ToolExecutionContext) {
         context.signal.throwIfAborted();
         try {

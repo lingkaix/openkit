@@ -75,6 +75,7 @@ export function agentTool<T extends z.ZodType>(
     name,
     description,
     inputSchema,
+    input: schema,
     execute: (value, { signal }) => execute(schema.parse(value), signal),
   };
 }

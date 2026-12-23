@@ -35,6 +35,16 @@ export interface CreateAdministrationEnvironmentToolsInput {
   readonly candidateTools: readonly [AgentTool, AgentTool];
 }
 
+const LIST_INPUT = z.strictObject({
+  workspaceId: z.string().min(1),
+  after: z.string().regex(entityIdPattern('wst')).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+const STATUS_INPUT = z.strictObject({
+  workspaceId: z.string().min(1),
+  storageRef: z.string().regex(entityIdPattern('wst')),
+});
+
 /** Creates the exact list, status, and owner-supplied preparation and recovery Tool sequence. */
 export function createAdministrationEnvironmentTools(
   input: CreateAdministrationEnvironmentToolsInput
@@ -60,6 +70,7 @@ export function createAdministrationEnvironmentTools(
         },
         required: ['workspaceId'],
       },
+      input: LIST_INPUT,
       execute: async (value) =>
         operationResult(() => {
           const args = value as { workspaceId: string; after?: string; limit?: number };
@@ -82,6 +93,7 @@ export function createAdministrationEnvironmentTools(
         },
         required: ['workspaceId', 'storageRef'],
       },
+      input: STATUS_INPUT,
       execute: async (value) =>
         operationResult(() => {
           const args = value as { workspaceId: string; storageRef: string };
@@ -124,6 +136,7 @@ export function createAdministrationEnvironmentCandidateTools(input: {
       name: `worker-environment.${mode}`,
       description: definition.description,
       inputSchema: mode === 'prepare' ? PREPARE_INPUT_SCHEMA : RECOVER_INPUT_SCHEMA,
+      input: schema,
       execute: async (value, context) =>
         operationResult(async () => {
           const parsed = schema.safeParse(value);

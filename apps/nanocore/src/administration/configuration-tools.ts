@@ -38,6 +38,14 @@ export interface AdministrationConfigurationOwner extends ConfigurationCandidate
   readonly publish: (text: string) => Promise<PublishedCandidate>;
 }
 
+const CONFIGURATION_FAMILY = z.enum(['agent', 'provider', 'gateway', 'policy']);
+const CONFIGURATION_READ_INPUT = z.strictObject({
+  targetFamily: CONFIGURATION_FAMILY,
+  targetId: z.string().min(1).optional(),
+  agentId: z.string().min(1).optional(),
+});
+const SCHEMA_READ_INPUT = z.strictObject({ targetFamily: CONFIGURATION_FAMILY });
+
 // These JSON Schemas are the published Tool contract. They do not read the Turn snapshot.
 const GIT_READ_CORRECTION_SCHEMA = z.toJSONSchema(WorkerGitReadConfigurationProposalSchema);
 const PROPOSE_INPUT_SCHEMA = z.toJSONSchema(ProposeAdministrationConfigurationRequestSchema, {
@@ -70,6 +78,7 @@ export function createAdministrationConfigurationTools(
         },
         required: ['targetFamily'],
       },
+      input: CONFIGURATION_READ_INPUT,
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
         if (args.targetFamily === 'agent') return await readAgentConfiguration(owner, value);
@@ -94,6 +103,7 @@ export function createAdministrationConfigurationTools(
         properties: { targetFamily: { enum: ['agent', 'provider', 'gateway', 'policy'] } },
         required: ['targetFamily'],
       },
+      input: SCHEMA_READ_INPUT,
       execute: async (value) => {
         const family = (value as { targetFamily: string }).targetFamily;
         if (family !== 'agent') {
@@ -116,6 +126,7 @@ export function createAdministrationConfigurationTools(
       description:
         'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. Include the exact failed Turn for a Worker correction. This Tool never writes configuration.',
       inputSchema: PROPOSE_INPUT_SCHEMA,
+      input: ProposeAdministrationConfigurationRequestSchema,
       execute: async (value) =>
         catalogResult(() => proposeConfiguration(owner, value, owner.publish)),
     },
@@ -124,6 +135,7 @@ export function createAdministrationConfigurationTools(
       description:
         'Apply an exact Worker Git-read candidate only under the current finite Server Policy assignment. Provider, Gateway and Policy candidates require human confirmation through their public command. Inspect the receipt and source after an unknown outcome; do not regenerate a request to retry.',
       inputSchema: DISPATCH_INPUT_SCHEMA,
+      input: ApplyDelegatedAdministrationConfigurationRequestSchema,
       // The delegated apply is not offered yet, so nothing changes and the model is told that.
       execute: async () => configurationFailure('configuration_apply_unavailable'),
     },

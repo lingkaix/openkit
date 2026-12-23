@@ -33,6 +33,7 @@ export function createAdministrationNanoHostRuntimeTargetTool(
     name: id,
     description: definition.description,
     inputSchema: RUNTIME_TARGET_INPUT_SCHEMA,
+    input: definition.inputSchema,
     execute: async (value): Promise<AgentToolResult> => {
       try {
         const output = await input.invoke(id, value as never, {
