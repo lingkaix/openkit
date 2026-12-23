@@ -8,6 +8,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
+import type { z } from 'zod';
 import { BootConfigError } from '../config/mode.js';
 import {
   asReadOnlyTx,
@@ -55,6 +56,39 @@ export interface StoredIdempotencyReceipt {
   readonly responseId: string;
   readonly createdAt: string;
   readonly expiresAt: string | null;
+  /** What the receipt keeps of its first attempt. Read it with `readKeptFacts`. */
+  readonly keptJson: string | null;
+}
+
+/**
+ * The only commands whose receipts keep more than their identity. Each has a clause that names the
+ * exact members: A-PRT-116 for the preparation, and the record of the first decision (A-PRT-105) for
+ * the deletion, because a later settlement changes the Volume.
+ */
+const RECEIPTS_WITH_FACTS: ReadonlySet<string> = new Set([
+  'worker_environment.prepare',
+  'worker_environment.purge',
+]);
+
+/** Reads what a receipt keeps. A receipt without it, or with something else, proves nothing. */
+export function readKeptFacts<T>(
+  schema: z.ZodType<T>,
+  { keptJson }: { readonly keptJson: string | null },
+  owner?: CoreOwnerModuleId
+): T {
+  let kept: unknown;
+  try {
+    kept = JSON.parse(keptJson ?? 'null');
+  } catch {
+    kept = null;
+  }
+  const parsed = schema.safeParse(kept);
+  if (parsed.success) return parsed.data;
+  throw new StorageOperationRefusalError('recovery_required', {
+    owner,
+    check: 'receipt-facts',
+    stage: 'replay',
+  });
 }
 
 /** Authoritative receipt identity derived from a validated operation payload. */
@@ -170,6 +204,13 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
        */
       readonly ttlMs?: number | null | undefined;
       readonly keyFromInput: RejectAsync<(payload: TPayload) => SyncValue<ReceiptDescriptor>>;
+      /**
+       * Facts of the first attempt that its receipt keeps, for the few commands with a clause that
+       * allows it. Never content, a credential or an answer.
+       */
+      readonly kept?:
+        | { readonly schema: z.ZodType; readonly of: (payload: TPayload) => unknown }
+        | undefined;
       /**
        * Mandatory current replay read-authority decision (distinct from mutation permission, A2).
        * Runs inside the read-only view BEFORE revealing `idempotency_key_conflict` or projecting data.
@@ -435,6 +476,9 @@ export type AnyStorageOperationSpec =
             readonly commandName: string;
             readonly ttlMs?: number | null | undefined;
             readonly keyFromInput: (payload: never) => ReceiptDescriptor;
+            readonly kept?:
+              | { readonly schema: z.ZodType; readonly of: (payload: never) => unknown }
+              | undefined;
             readonly allocatedIdField?: string | undefined;
             readonly authorizeReplay: (
               ctx: StorageReadContext,
@@ -735,6 +779,9 @@ export function defineOwnerStorageOperations<
         if (!spec.receipt.commandName || spec.receipt.commandName.trim().length === 0) {
           throw new Error(`Storage write "${spec.op}" receipt requires a commandName.`);
         }
+        if (spec.receipt.kept && !RECEIPTS_WITH_FACTS.has(spec.receipt.commandName)) {
+          throw new Error(`The receipt of storage write "${spec.op}" may keep no facts.`);
+        }
         assertSyncFunction(spec.receipt.keyFromInput, `"${spec.op}" receipt.keyFromInput`);
         assertSyncFunction(spec.receipt.authorizeReplay, `"${spec.op}" receipt.authorizeReplay`);
         assertSyncFunction(
@@ -910,6 +957,7 @@ interface DerivedReceiptMetadata {
   readonly responseKind: string;
   readonly responseId: string;
   readonly ttlMs: number | null;
+  readonly keptJson: string | null;
 }
 
 /** Pre-validated write invocation produced BEFORE opening any SQLite file (CR-STORAGE-INV-1222 #2). */
@@ -974,7 +1022,8 @@ function validateAndDeriveReceipt(
   const requestKey = storageIdempotencyKey(commandName, descriptor.requestId, descriptor.scope);
   const inputHash = hashRequestInput(entry.owner, descriptor.semanticInput);
   const scopeJson = JSON.stringify(descriptor.scope);
-  const { ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS } = entry.receipt;
+  const { kept, ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS } = entry.receipt;
+  const keptJson = kept ? JSON.stringify(kept.schema.parse(kept.of(validatedPayload))) : null;
 
   return {
     commandName,
@@ -986,6 +1035,7 @@ function validateAndDeriveReceipt(
     responseKind: descriptor.responseKind,
     responseId: descriptor.responseId,
     ttlMs,
+    keptJson,
   };
 }
 
@@ -1228,7 +1278,8 @@ function readStoredReceipt(
   return tx.get<StoredIdempotencyReceipt>(
     `SELECT request_key AS requestKey, command_name AS commandName, request_id AS requestId,
             scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
-            response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
+            response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt,
+            response_json AS keptJson
      FROM idempotency_requests
      WHERE request_key = ?`,
     requestKey
@@ -1299,7 +1350,7 @@ function runWriteHandler(
  *   before any mutation, conflict disclosure, or data disclosure (A2)
  * - confined `StorageWriteTx` / `StorageReadTx` participant views (zero raw DB/tx control)
  * - mandatory `idempotency_requests` presence (zero silent skip), identity/locator/expiry checks
- *   (A6), closed metadata only (`response_json = NULL`), and 7-day expiry
+ *   (A6), closed metadata only (`response_json` holds declared facts or NULL), and 7-day expiry
  * - current-owner replay projection and prior-effect check on miss/expiry
  * - synchronous output validation and pre-commit structured-clone verification.
  */
@@ -1392,6 +1443,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
                 stage: 'replay',
               });
             }
+            const { kept } = entry.receipt;
+            if (kept) readKeptFacts(kept.schema, existing, entry.owner);
             const value = buildAnswer(
               entry,
               readTx,
@@ -1463,7 +1516,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
             [{ table: 'idempotency_requests', action: 'UPDATE' }],
             `UPDATE OR ABORT idempotency_requests
              SET command_name = ?, request_id = ?, scope_json = ?, input_hash = ?,
-                 response_kind = ?, response_id = ?, response_json = NULL,
+                 response_kind = ?, response_id = ?, response_json = ?,
                  created_at = ?, expires_at = ?
              WHERE request_key = ?`,
             [
@@ -1473,13 +1526,14 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
               derived.inputHash,
               derived.responseKind,
               derived.responseId,
+              derived.keptJson,
               now,
               expiresAt,
               derived.requestKey,
             ]
           ).changes;
         } else {
-          // Store ONLY closed receipt metadata (`response_json = NULL`); never raw snapshots or secrets.
+          // Store ONLY closed receipt metadata, with the declared facts; never raw snapshots or secrets.
           // The receipt table of an app has no format column; where one exists, its default is this format.
           writtenChanges = executeRunnerStatement(
             tx,
@@ -1487,7 +1541,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
             `INSERT OR ABORT INTO idempotency_requests (
                request_key, command_name, request_id, scope_json, input_hash,
                response_kind, response_id, response_json, created_at, expires_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               derived.requestKey,
               derived.commandName,
@@ -1496,6 +1550,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
               derived.inputHash,
               derived.responseKind,
               derived.responseId,
+              derived.keptJson,
               now,
               expiresAt,
             ]

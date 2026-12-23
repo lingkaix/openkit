@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentResponse,
@@ -13,12 +14,10 @@ import {
   AccessTokenIdSchema,
   ArtifactIdSchema,
   type ArtifactVersionRecord,
-  AuditAuthenticationSchema,
   AuthenticationSessionIdSchema,
   compareCodeUnits,
   deriveEntityId,
   type Item,
-  isEntityId,
   isSealedTurnTerminal,
   RequestIdSchema,
   ThreadIdSchema,
@@ -43,6 +42,7 @@ import {
   type TurnRow,
 } from '../runtime/history-records.js';
 import { createTurn, endTurn, endTurnEffects, isEndedTurn } from '../runtime/history-turns.js';
+import { SchedulerCredentialRefSchema } from '../scheduler-records.js';
 import {
   contentDigestOf,
   currentArtifactVersion,
@@ -55,6 +55,9 @@ import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type EarlierRequest,
+  onlyReceiptTells,
+  readKeptFacts,
+  type StorageAnswerSource,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -94,9 +97,21 @@ export const PreparationCredentialRefSchema = z.discriminatedUnion('kind', [
 ]);
 export type PreparationCredentialRef = z.infer<typeof PreparationCredentialRefSchema>;
 
-/** Closed purge outcome persisted alongside the command receipt through expiry. */
-export const PurgeOutcomeSchema = z.enum(['purged', 'retained', 'unknown']);
-export type PurgeOutcome = z.infer<typeof PurgeOutcomeSchema>;
+/** The only fact that the receipt of a direct preparation keeps. Null means local mode (A-PRT-116). */
+const PreparationReceiptFactsSchema = z.strictObject({
+  credentialRef: SchedulerCredentialRefSchema.nullable(),
+});
+
+/** What one deletion request decided, and the state in which it left the environment. */
+export const PurgeResultSchema = z.strictObject({
+  outcome: z.enum(['purged', 'retained', 'unknown']),
+  state: z.enum(['purge-pending', 'purged', 'unknown']),
+  revision: z.number().int().positive(),
+  updatedAt: z.string().min(1),
+});
+export type PurgeResult = z.infer<typeof PurgeResultSchema>;
+/** What the receipt of a deletion keeps, because a later settlement changes the environment. */
+const PurgeReceiptFactsSchema = z.strictObject({ purgeResult: PurgeResultSchema });
 
 /** Resumable facts for an in-progress direct preparation Turn. */
 export interface PendingWorkerEnvironmentPreparation {
@@ -401,6 +416,7 @@ interface StoredReceiptRow {
   readonly responseKind: string;
   readonly responseId: string;
   readonly expiresAt: string | null;
+  readonly keptJson: string | null;
 }
 
 function readIdempotencyReceipt(
@@ -413,7 +429,8 @@ function readIdempotencyReceipt(
   return (
     tx.get<StoredReceiptRow>(
       `SELECT input_hash AS inputHash, response_kind AS responseKind,
-              response_id AS responseId, expires_at AS expiresAt
+              response_id AS responseId, expires_at AS expiresAt,
+              response_json AS keptJson
        FROM idempotency_requests
        WHERE request_key = ?`,
       requestKey
@@ -565,62 +582,13 @@ function readDirectPreparationAcceptanceInTx(
   if (receipt.inputHash !== sha256CanonicalJson(canonicalRequest)) {
     return null;
   }
-  const auditRow = tx.get<{
-    readonly authenticationJson: string | null;
-    readonly requestId: string | null;
-    readonly resource: string | null;
-  }>(
-    `SELECT authentication_json AS authenticationJson, request_id AS requestId, resource
-     FROM audit_events
-     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-       AND action = 'worker_environment.prepare.accepted'
-       AND outcome = 'succeeded'
-     ORDER BY created_at ASC, audit_event_id ASC
-     LIMIT 1`,
-    input.workspaceId,
-    input.threadId,
-    input.turnId
-  );
-  if (
-    !auditRow ||
-    auditRow.requestId !== input.requestId ||
-    auditRow.resource !== input.authoredArtifactId ||
-    !auditRow.authenticationJson
-  ) {
-    return null;
-  }
-  let parsedAuthJson: unknown;
-  try {
-    parsedAuthJson = JSON.parse(auditRow.authenticationJson);
-  } catch {
-    return null;
-  }
-  const parsedAuth = AuditAuthenticationSchema.safeParse(parsedAuthJson);
-  if (!parsedAuth.success) return null;
-  const auth = parsedAuth.data;
-  if (auth.credentialKind === 'local' && auth.credentialId === null) {
-    return { originalAuth: { kind: 'local' }, receipt };
-  }
-  if (
-    auth.credentialKind === 'session' &&
-    auth.credentialId !== null &&
-    isEntityId('auth', auth.credentialId)
-  ) {
-    return { originalAuth: { kind: 'session', id: auth.credentialId }, receipt };
-  }
-  if (
-    auth.credentialKind === 'token' &&
-    auth.credentialId !== null &&
-    isEntityId('tok', auth.credentialId)
-  ) {
-    return { originalAuth: { kind: 'token', id: auth.credentialId }, receipt };
-  }
-  return null;
+  const { credentialRef } = readKeptFacts(PreparationReceiptFactsSchema, receipt, 'History');
+  return { originalAuth: credentialRef ?? { kind: 'local' }, receipt };
 }
 
 const StoredPurgeDecisionSchema = z.strictObject({
   inputHash: z.string().regex(/^[0-9a-f]{64}$/),
-  outcome: PurgeOutcomeSchema,
+  purgeResult: PurgeResultSchema,
   storageRef: z.string().min(1),
 });
 
@@ -632,11 +600,7 @@ function readPriorPurgeDecisionInTx(
     readonly storageRef: string;
     readonly requestId: string;
   }
-): {
-  readonly inputHash: string;
-  readonly outcome: PurgeOutcome;
-  readonly storageRef: string;
-} | null {
+): z.infer<typeof StoredPurgeDecisionSchema> | null {
   const rows = tx.all<{
     readonly actorJson: string | null;
     readonly resource: string | null;
@@ -954,7 +918,7 @@ const RecordPurgeReceiptInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
   storageRef: z.string().min(1),
   requestId: RequestIdSchema,
-  outcome: PurgeOutcomeSchema,
+  purgeResult: PurgeResultSchema,
   semanticInput: z.record(z.string(), z.unknown()),
 });
 type RecordPurgeReceiptInput = z.output<typeof RecordPurgeReceiptInputSchema>;
@@ -1260,6 +1224,8 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
             authoredArtifactId: authoredId,
             authoredBodyJson: authored.artifact.content.body,
           });
+          if (!acceptance)
+            refuseWorkerEnv('recovery_required', 'accept-prepare-acceptance', 'execute');
           const authoredRef = workerEnvCandidateRef(authored.artifact);
           const resolvedId = workerEnvResolvedArtifactId(authoredRef);
           const hasResolvedArtifact = currentArtifactVersion(tx, resolvedId) !== null;
@@ -1276,7 +1242,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
               authoredCandidate: authoredRef,
               authoredBodyJson: authored.artifact.content.body,
               hasResolvedArtifact,
-              originalAuth: acceptance?.originalAuth ?? input.credentialRef,
+              originalAuth: acceptance.originalAuth,
             },
           };
         }
@@ -1301,6 +1267,12 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           responseKind: 'artifact',
           responseId: acceptPrepareAuthoredId(input),
         };
+      },
+      kept: {
+        schema: PreparationReceiptFactsSchema,
+        of: ({ credentialRef }: AcceptPrepareInput) => ({
+          credentialRef: credentialRef.kind === 'local' ? null : credentialRef,
+        }),
       },
       authorizeReplay: (ctx, input: AcceptPrepareInput) =>
         authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
@@ -2718,7 +2690,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     authorize: (ctx, input: z.output<typeof CheckPurgeReceiptInputSchema>) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
-      value as { readonly storageRef: string; readonly outcome: PurgeOutcome | null } | null,
+      value as { readonly storageRef: string; readonly purgeResult: PurgeResult } | null,
     handler: (ctx, input: z.output<typeof CheckPurgeReceiptInputSchema>) => {
       if (input.caller.kind !== 'user') return null;
       const incomingHash = sha256CanonicalJson(input.semanticInput);
@@ -2739,27 +2711,32 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         storageRef: input.storageRef,
         requestId: input.requestId,
       });
+      if (receipt && receipt.inputHash !== incomingHash) {
+        refuseWorkerEnv('idempotency_key_conflict', 'purge-replay-input', 'load');
+      }
       if (receipt && isReceiptLive(receipt, Date.now())) {
-        if (receipt.inputHash !== incomingHash) {
-          refuseWorkerEnv('idempotency_key_conflict', 'purge-replay-input', 'load');
-        }
         if (receipt.responseKind !== 'worker_environment') {
           refuseWorkerEnv('recovery_required', 'purge-replay-kind', 'load');
         }
+        const { purgeResult } = readKeptFacts(PurgeReceiptFactsSchema, receipt, 'History');
         if (
           prior &&
-          (prior.inputHash !== incomingHash || prior.storageRef !== receipt.responseId)
+          (prior.inputHash !== incomingHash ||
+            prior.storageRef !== receipt.responseId ||
+            !isDeepStrictEqual(prior.purgeResult, purgeResult))
         ) {
           refuseWorkerEnv('recovery_required', 'purge-replay-prior-mismatch', 'load');
         }
-        return { storageRef: receipt.responseId, outcome: prior?.outcome ?? null };
+        return { storageRef: receipt.responseId, purgeResult };
       }
       if (prior) {
         if (prior.inputHash !== incomingHash) {
           refuseWorkerEnv('idempotency_key_conflict', 'purge-expired-replay-input', 'load');
         }
-        return { storageRef: prior.storageRef, outcome: prior.outcome };
+        return { storageRef: prior.storageRef, purgeResult: prior.purgeResult };
       }
+      // The expired receipt shows that the request was here, and nothing shows what it decided.
+      if (receipt) refuseWorkerEnv('recovery_required', 'purge-decision-missing', 'load');
       return null;
     },
   },
@@ -2774,21 +2751,28 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     authorize: (ctx, input: RecordPurgeReceiptInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     validateOutput: (value: unknown) =>
-      value as { readonly storageRef: string; readonly outcome: PurgeOutcome },
+      value as { readonly storageRef: string; readonly purgeResult: PurgeResult },
     answer: {
       requested: (_ctx, input: RecordPurgeReceiptInput) => input.storageRef,
       key: (value: { readonly storageRef: string }) => value.storageRef,
-      project: (tx: StorageReadTx, input: RecordPurgeReceiptInput) => {
+      project: (
+        tx: StorageReadTx,
+        input: RecordPurgeReceiptInput,
+        { receipt }: StorageAnswerSource
+      ) => {
         if (input.caller.kind !== 'user') {
           refuseWorkerEnv('deployment_admin_required', 'record-purge-project', 'authorize');
         }
-        const prior = readPriorPurgeDecisionInTx(tx, {
-          workspaceId: input.workspaceId,
-          actorId: input.caller.userId,
-          storageRef: input.storageRef,
-          requestId: input.requestId,
-        });
-        return { storageRef: input.storageRef, outcome: prior?.outcome ?? input.outcome };
+        const kept = receipt
+          ? readKeptFacts(PurgeReceiptFactsSchema, receipt, 'History')
+          : readPriorPurgeDecisionInTx(tx, {
+              workspaceId: input.workspaceId,
+              actorId: input.caller.userId,
+              storageRef: input.storageRef,
+              requestId: input.requestId,
+            });
+        if (!kept) refuseWorkerEnv('recovery_required', 'record-purge-decision', 'load');
+        return { storageRef: input.storageRef, purgeResult: kept.purgeResult };
       },
     },
     receipt: {
@@ -2810,9 +2794,13 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           responseId: input.storageRef,
         };
       },
+      kept: {
+        schema: PurgeReceiptFactsSchema,
+        of: ({ purgeResult }: RecordPurgeReceiptInput) => ({ purgeResult }),
+      },
       authorizeReplay: (ctx, input: RecordPurgeReceiptInput) =>
         authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: (tx, input: RecordPurgeReceiptInput) => {
+      checkPriorEffectOnMiss: (tx, input: RecordPurgeReceiptInput, expired) => {
         if (input.caller.kind !== 'user') return 'never-happened';
         const prior = readPriorPurgeDecisionInTx(tx, {
           workspaceId: input.workspaceId,
@@ -2820,7 +2808,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           storageRef: input.storageRef,
           requestId: input.requestId,
         });
-        if (!prior) return 'never-happened';
+        if (!prior) return onlyReceiptTells(expired);
         return prior.inputHash === sha256CanonicalJson(input.semanticInput)
           ? { repeats: prior.storageRef }
           : 'key-used';
@@ -2837,10 +2825,10 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           category: 'system',
           action: 'worker_environment.purge.recorded',
           resource: input.storageRef,
-          outcome: input.outcome === 'unknown' ? 'unknown' : 'succeeded',
+          outcome: input.purgeResult.outcome === 'unknown' ? 'unknown' : 'succeeded',
           summary: JSON.stringify({
             inputHash: sha256CanonicalJson(input.semanticInput),
-            outcome: input.outcome,
+            purgeResult: input.purgeResult,
             storageRef: input.storageRef,
           }),
           now: new Date(ctx.now),
@@ -3348,7 +3336,7 @@ export async function checkWorkerEnvironmentPurgeReceiptOffMain(
     readonly semanticInput: Readonly<Record<string, unknown>>;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<{ readonly storageRef: string; readonly outcome: PurgeOutcome | null } | null> {
+): Promise<{ readonly storageRef: string; readonly purgeResult: PurgeResult } | null> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'read',
     signal: input.signal,
@@ -3374,11 +3362,11 @@ export async function recordWorkerEnvironmentPurgeReceiptOffMain(
     readonly caller: StorageCaller;
     readonly storageRef: string;
     readonly requestId: string;
-    readonly outcome: PurgeOutcome;
+    readonly purgeResult: PurgeResult;
     readonly semanticInput: Readonly<Record<string, unknown>>;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<{ readonly storageRef: string; readonly outcome: PurgeOutcome }> {
+): Promise<{ readonly storageRef: string; readonly purgeResult: PurgeResult }> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'write',
     signal: input.signal,
@@ -3391,7 +3379,7 @@ export async function recordWorkerEnvironmentPurgeReceiptOffMain(
       caller: input.caller,
       storageRef: input.storageRef,
       requestId: input.requestId,
-      outcome: input.outcome,
+      purgeResult: input.purgeResult,
       semanticInput: input.semanticInput,
     },
     { signal: input.signal }

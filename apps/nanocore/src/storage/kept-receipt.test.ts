@@ -1,5 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   createStorageOperationRegistry,
@@ -171,6 +172,43 @@ function note(
     options
   );
 }
+
+it('lets no other command keep facts in its receipt', () => {
+  const allowed = () => ({ allowed: true as const, grant: null });
+  expect(() =>
+    defineOwnerStorageOperations('Entry', {
+      other: {
+        kind: 'write' as const,
+        op: 'other',
+        families: ['core'] as const,
+        validateInput: (value: unknown) => value as Delivery,
+        bindSubject: () => 'core',
+        authorize: allowed,
+        validateOutput: (value: unknown) => value as { readonly eventId: string },
+        answer: {
+          requested: (_ctx: StorageReadContext, { eventId }: Delivery) => eventId,
+          key: (result: { readonly eventId: string }) => result.eventId,
+          project: (_tx: StorageReadTx, { eventId }: Delivery) => ({ eventId }),
+        },
+        receipt: {
+          mode: 'required' as const,
+          commandName: 'channel.inbound',
+          keyFromInput: ({ eventId, digest }: Delivery) => ({
+            requestId: eventId,
+            scope: {},
+            semanticInput: { digest },
+            responseKind: 'storage-receipt',
+            responseId: eventId,
+          }),
+          kept: { schema: z.unknown(), of: ({ digest }: Delivery) => digest },
+          authorizeReplay: allowed,
+          checkPriorEffectOnMiss: () => 'never-happened' as const,
+        },
+        handler: () => undefined,
+      },
+    })
+  ).toThrow('may keep no facts');
+});
 
 it('A-PRT-2: answers a repeat with the record of the first attempt, whose id was allocated', () => {
   const first = note('request-1', 'words');

@@ -50,6 +50,8 @@ import {
 } from '../storage/worker-storage-binding-storage-ops.js';
 import {
   checkWorkerEnvironmentPurgeReceiptOffMain,
+  type PurgeResult,
+  PurgeResultSchema,
   readWorkerEnvironmentAudienceAndWorkOffMain,
   recordWorkerEnvironmentPurgeReceiptOffMain,
 } from './worker-environment-storage-ops.js';
@@ -421,7 +423,10 @@ export function createWorkerEnvironmentOperations(
             'Worker environment purge receipt is incomplete.'
           );
         }
-        if (binding.state !== 'purged') {
+        // The request keeps the answer that it got, whatever became of the environment since. Whether
+        // the caller may read who used it is decided now.
+        const { outcome, ...then } = replayed.purgeResult;
+        if (then.state !== 'purged') {
           const { visible } = await visibleThreadsFor(
             context,
             binding.contributors.map((contributor) => contributor.threadId)
@@ -433,15 +438,7 @@ export function createWorkerEnvironmentOperations(
             );
           }
         }
-        const outcome: 'purged' | 'retained' | 'unknown' =
-          binding.state === 'purged'
-            ? 'purged'
-            : binding.state === 'unknown'
-              ? 'unknown'
-              : replayed.outcome === 'retained'
-                ? 'retained'
-                : 'unknown';
-        return purgeResponse(input.requestId, binding, outcome);
+        return purgeResponse(input.requestId, { ...binding, ...then }, outcome);
       }
 
       // A-PRT-106: If this requestId already mutated Volume state (V5/V6/V7/V8) in nanohost.sqlite
@@ -558,7 +555,7 @@ export function createWorkerEnvironmentOperations(
             caller: context.caller,
             storageRef,
             requestId: input.requestId,
-            outcome: 'purged',
+            purgeResult: purgeResultOf(pending, 'purged'),
             semanticInput,
             signal: context.signal,
           });
@@ -845,7 +842,7 @@ export function createWorkerEnvironmentOperations(
           caller: commitContext.caller,
           storageRef,
           requestId: input.requestId,
-          outcome: responseOutcome,
+          purgeResult: purgeResultOf(settled, responseOutcome),
           semanticInput,
           signal: commitContext.signal,
         });
@@ -977,6 +974,12 @@ function classifyPendingPurgeInspection(
     ? { outcome: 'retained', erasureProof: null }
     : { outcome: 'unknown', erasureProof: null };
 }
+
+/** What a deletion request decided, with the state in which it left the environment. */
+const purgeResultOf = (
+  { state, revision, updatedAt }: WorkerStorageBinding,
+  outcome: PurgeResult['outcome']
+): PurgeResult => PurgeResultSchema.parse({ outcome, state, revision, updatedAt });
 
 function purgeResponse(
   requestId: string,

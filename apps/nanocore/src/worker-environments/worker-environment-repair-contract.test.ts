@@ -522,6 +522,15 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
     expect(admitCalls).toBe(1);
     expect(savedBinding).not.toBeNull();
 
+    // A-PRT-116: the receipt itself says who asked, and keeps nothing else.
+    const keptFacts = () =>
+      fixture.workspace
+        .prepare(`SELECT response_json AS kept FROM idempotency_requests WHERE request_id = ?`)
+        .get(requestId) as { readonly kept: string | null };
+    expect(JSON.parse(keptFacts().kept!)).toEqual({
+      credentialRef: { kind: 'session', id: env.sessionId },
+    });
+
     // Nonterminal retention exception: expire the receipt while the Turn is still Running.
     fixture.workspace
       .prepare(`UPDATE idempotency_requests SET expires_at = '2020-01-01T00:00:00.000Z'`)
@@ -546,6 +555,21 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
     );
     expect(listed).toHaveLength(1);
     expect(listed[0]?.originalAuth).toEqual({ kind: 'session', id: env.sessionId });
+
+    // Without that fact, or with a different one, nobody can say who asked. No image is admitted.
+    const kept = keptFacts().kept;
+    for (const damaged of [null, '{}', '{"credentialRef":{"kind":"session","id":"another"}}']) {
+      fixture.workspace
+        .prepare(`UPDATE idempotency_requests SET response_json = ? WHERE request_id = ?`)
+        .run(damaged, requestId);
+      await expect(preparation.accept({ actor, caller }, request)).rejects.toMatchObject({
+        code: 'recovery_required',
+      });
+    }
+    expect(admitCalls).toBe(1);
+    fixture.workspace
+      .prepare(`UPDATE idempotency_requests SET response_json = ? WHERE request_id = ?`)
+      .run(kept, requestId);
 
     // Now the original desire IS present on the Host (proving it had been admitted before the lost reply).
     storedDesires.set(savedBinding!.objectId, {
@@ -839,10 +863,11 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
         targets: [],
       };
     });
+    const bareMissingReqId = randomUUID();
     const bareMissingResult = await operations.purge(opCtx, {
       storageRef: mat2.storageRef,
       expectedRevision: pendingRev,
-      requestId: randomUUID(),
+      requestId: bareMissingReqId,
     });
     expect(bareMissingResult.outcome).toBe('unknown');
     expect(bareMissingResult.environment?.state).toBe('purge-pending');
@@ -850,6 +875,25 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
     expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, mat2.storageRef))?.state).toBe(
       'purge-pending'
     );
+
+    // The whole Volume is still there: this request keeps it.
+    const seen = await readWorkerStorageBindingOffMain(fixture.dataRoot, mat2.storageRef);
+    inspectStorage.mockResolvedValueOnce({
+      attachment: null,
+      capacity: { availableBytes: 100, totalBytes: 100 },
+      layoutDigest: seen!.layoutDigest,
+      scopeDigest: seen!.scopeDigest,
+      state: 'available',
+      storageRef: mat2.storageRef,
+      targets: seen!.targets,
+    });
+    const retainedReqId = randomUUID();
+    const retainedResult = await operations.purge(opCtx, {
+      storageRef: mat2.storageRef,
+      expectedRevision: pendingRev,
+      requestId: retainedReqId,
+    });
+    expect(retainedResult.outcome).toBe('retained');
 
     // NEGATIVE V7 check 2: tombstone with wrong generation or wrong deleteRequestId refuses V7 and preserves purge-pending!
     inspectStorage.mockResolvedValueOnce({
@@ -912,10 +956,58 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
       requestId: inspectReqId,
       storageRef: mat2.storageRef,
     });
-    expect(inspectStorage).toHaveBeenCalledTimes(3);
+    expect(inspectStorage).toHaveBeenCalledTimes(4);
     expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, mat2.storageRef))?.state).toBe(
       'purged'
     );
+
+    // A-PRT-105: each earlier request keeps the answer that it got, with a live receipt and after it.
+    const repeatEarlier = async () => {
+      expect(
+        await operations.purge(opCtx, {
+          storageRef: mat2.storageRef,
+          expectedRevision: mat2.revision,
+          requestId: lostReqId,
+        })
+      ).toEqual(lostFirst);
+      expect(
+        await operations.purge(opCtx, {
+          storageRef: mat2.storageRef,
+          expectedRevision: pendingRev,
+          requestId: bareMissingReqId,
+        })
+      ).toEqual(bareMissingResult);
+      expect(
+        await operations.purge(opCtx, {
+          storageRef: mat2.storageRef,
+          expectedRevision: pendingRev,
+          requestId: retainedReqId,
+        })
+      ).toEqual(retainedResult);
+    };
+    await repeatEarlier();
+    fixture.workspace
+      .prepare(`UPDATE idempotency_requests SET expires_at = '2020-01-01T00:00:00.000Z'`)
+      .run();
+    await repeatEarlier();
+    expect(purgeStorage).toHaveBeenCalledTimes(3);
+    expect(inspectStorage).toHaveBeenCalledTimes(4);
+
+    // A receipt that contradicts the recorded decision decides nothing.
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests SET expires_at = '2999-01-01T00:00:00.000Z',
+           response_json = json_set(response_json, '$.purgeResult.outcome', 'purged')
+         WHERE request_id = ?`
+      )
+      .run(retainedReqId);
+    await expect(
+      operations.purge(opCtx, {
+        storageRef: mat2.storageRef,
+        expectedRevision: pendingRev,
+        requestId: retainedReqId,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
   });
 
   it('A-PRT-106 (review2-n2-923cf46ee A3): crash between Volume mutation (V6, V5, or follow-up V7) and Workspace receipt returns recovery_required instead of not_found or replacement receipt', async () => {

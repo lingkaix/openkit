@@ -329,9 +329,19 @@
       "predecessorOwner": "docs/core/protocol.md, Idempotency",
       "class": "canonical replay authority",
       "versionMarkerOrIdentity": "SQL schema_version 1; worker_environment.prepare scope, requestId and input hash; exact authored Artifact v1 and original publication Turn",
-      "readerBoundary": "C/storage/command-request-codecs.ts accepts only credentialRef for this metadata extension. Explicit null means local. Token and session IDs use SchedulerCredentialRef. Revalidate the original credential; never infer current authority from the receipt. Only the exact open publication Turn pins receipt expiry.",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "readerBoundary": "readKeptFacts in C/storage/core-write-operation-table.ts accepts only credentialRef for this metadata extension, in idempotency_requests.response_json. Explicit null means local. Token and session IDs use SchedulerCredentialRef. Revalidate the original credential; never infer current authority from the receipt. Only the exact open publication Turn pins receipt expiry.",
+      "fixtureSources": "C/worker-environments/worker-environment-repair-contract.test.ts",
       "gapOrLimit": "Fresh installation. No portable authority or migration from a prerelease completed-result receipt."
+    },
+    {
+      "family": "Worker environment deletion receipts",
+      "predecessorLocation": "Workspace database: idempotency_requests, audit_events",
+      "predecessorOwner": "docs/core/protocol.md, Idempotency",
+      "class": "canonical replay authority",
+      "versionMarkerOrIdentity": "SQL schema_version 1; worker_environment.purge scope, requestId and input hash; storage reference",
+      "readerBoundary": "readKeptFacts in C/storage/core-write-operation-table.ts accepts only purgeResult with outcome, state, revision and updatedAt, in idempotency_requests.response_json. The summary of the audit event worker_environment.purge.recorded holds the same purgeResult with the input hash and the storage reference, and answers after the receipt expires. A later settlement never changes the answer. Facts that are missing or that contradict each other are recovery_required.",
+      "fixtureSources": "C/worker-environments/worker-environment-repair-contract.test.ts",
+      "gapOrLimit": "Fresh installation. No migration from a prerelease receipt without purgeResult."
     },
     {
       "family": "User command and Thread read receipts",
