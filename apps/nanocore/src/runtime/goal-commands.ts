@@ -21,7 +21,6 @@ import {
   type GoalRow,
   goalState,
   isOpenGoal,
-  readAgent,
 } from '../storage/lifecycle-bindings-agents.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import {
@@ -29,9 +28,9 @@ import {
   mayReadThreadRecord,
   parseStorageCaller,
 } from '../storage/storage-caller.js';
-import { stopAgentEffects } from './agent-stop.js';
 import { GOAL_COORDINATOR_AGENT_ID, isCoordinatorTurn } from './core-run-turns.js';
 import { selectGateRow } from './gate-records.js';
+import { changeCard, readCard } from './goal-cards.js';
 import {
   completionProposal,
   proposeCompletion,
@@ -44,12 +43,11 @@ import {
   goalIntentOf,
   PLAN_APPROVAL,
   requireApprovableGoalRequest,
-  requireNoChildTask,
 } from './goal-decisions.js';
-import { projectGoal, readCard, visibleGoal } from './goal-owner.js';
+import { projectGoal, visibleGoal } from './goal-owner.js';
 import { planProposal, proposePlan, proposePlanEffects } from './goal-plan.js';
 import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
-import { stopGoal } from './goal-stop.js';
+import { cancelCard, stopCardEffects, stopGoal, stopGoalEffects } from './goal-stop.js';
 import { readActiveTurnRow, readThreadRow } from './history-records.js';
 import { createThread, createTurn, endTurn } from './history-turns.js';
 
@@ -225,22 +223,17 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
       { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Blocked'] },
       ...proposeCompletionEffects(ctx.tx, row, input.requestId),
     ];
-  if (input.operation !== 'goal.cancel')
-    return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: [goalState(row)] }];
-  // A cancellation cannot stand in for a child Task drain.
-  requireNoChildTask(ctx.tx, goalId);
-  const key = agentOf(input, ctx.generation);
-  if (!readAgent(ctx.tx, key)) throw new StorageOperationRefusalError('recovery_required');
   const reader = {
     tx: ctx.tx,
     owner: { kind: 'workspace' as const, workspaceId },
     contentRoot: null,
   };
-  return [
-    { object: 'Goal', subjectKey, expectedVersion, endsIn: ['Stopping', 'Cancelled'] },
-    ...endGoalRequestsEffects(ctx.tx, row),
-    ...stopAgentEffects(reader, key),
-  ];
+  if (input.operation !== 'goal.cancel')
+    return [
+      { object: 'Goal', subjectKey, expectedVersion, endsIn: [goalState(row)] },
+      ...(input.operation === 'goal.card.cancel' ? stopCardEffects(reader, row, input.cardId) : []),
+    ];
+  return [...endGoalRequestsEffects(ctx.tx, row), ...stopGoalEffects(reader, row)];
 }
 function expectRevision(actual: number, expected: number) {
   if (actual !== expected) throw new StorageOperationRefusalError('revision_conflict');
@@ -366,7 +359,6 @@ function cancel(
       generation,
     },
     row,
-    agentOf(input, generation),
     { actorId: actor.userId, reason, target: 'Cancelled', originalKey: original(input) }
   );
 }
@@ -427,31 +419,15 @@ function apply(ctx: StorageWriteContext, input: Change) {
       JSON.stringify(value)
     );
   } else {
-    const { cardId } = input;
-    const { record, payload } = readCard(tx, goalId, cardId);
-    expectRevision(record.revision, input.expectedRevision);
-    if (record.cancelled || record.stopping)
+    const card = readCard(tx, goalId, input.cardId);
+    expectRevision(card.record.revision, input.expectedRevision);
+    if (card.record.cancelled || card.record.stopping)
       throw new StorageOperationRefusalError('card_cancelled');
-    if (
-      input.operation === 'goal.card.cancel' &&
-      tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=? AND card_id=?', goalId, cardId)
-    )
-      throw new StorageOperationRefusalError('goal_drain_unavailable');
-    const update =
-      input.operation === 'goal.card.cancel'
-        ? { cancelled: true, cancellationReason: input.reason }
-        : { description: input.description, priority: input.priority };
-    const after = { ...record, ...update, revision: record.revision + 1, updatedAt: now };
-    if (
-      tx.run(
-        'UPDATE goal_cards SET payload_json=? WHERE goal_id=? AND card_id=? AND payload_json=?',
-        JSON.stringify(after),
-        goalId,
-        cardId,
-        payload
-      ).changes !== 1
-    )
-      throw new StorageOperationRefusalError('revision_conflict');
+    if (input.operation === 'goal.card.cancel') {
+      const owner = { kind: 'workspace' as const, workspaceId };
+      const writer = { tx, now, owner, contentRoot: null, requestId, generation: ctx.generation };
+      cancelCard(writer, row, card, { actorId: input.actor.userId, reason: input.reason });
+    } else changeCard(tx, card, now, { description: input.description, priority: input.priority });
   }
   runObjectFactWrite(tx, {
     kind: 'fact',
@@ -471,7 +447,7 @@ function write<K extends GoalCommand>(operation: K) {
     kind: 'write' as const,
     op: `history.${operation}` as const,
     families: ['workspace'] as const,
-    lifecycleObjects: ['Goal', 'Agent', 'Turn', 'Item', 'Gate'] as const,
+    lifecycleObjects: ['Goal', 'Agent', 'Task', 'Turn', 'Item', 'Gate'] as const,
     bindSubject: (input: Change) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => {
       const p = changes.safeParse(payload);

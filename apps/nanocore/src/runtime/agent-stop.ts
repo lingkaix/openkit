@@ -23,15 +23,20 @@ function subject(reader: HistoryReader, key: AgentKey) {
 }
 
 /** Parent drains declare this Agent once even if A2 and A3 both commit with the cancellation. */
-export function stopAgentEffects(reader: HistoryReader, key: AgentKey): LifecycleEffect[] {
+export function stopAgentEffects(
+  reader: HistoryReader,
+  key: AgentKey,
+  leavesTurn = false
+): LifecycleEffect[] {
   const fact = subject(reader, key);
   if (fact.state !== 'Active') return [];
-  const turn = fact.active_turn_id
-    ? cancelTurnEffects(reader, fact.active_turn_id, 'cancelled')
-    : [];
-  const waits = turn.some(
-    (effect) => effect.object === 'Turn' && effect.endsIn.includes('Cancelling')
-  );
+  const turn =
+    fact.active_turn_id && !leavesTurn
+      ? cancelTurnEffects(reader, fact.active_turn_id, 'cancelled')
+      : [];
+  const waits =
+    leavesTurn ||
+    turn.some((effect) => effect.object === 'Turn' && effect.endsIn.includes('Cancelling'));
   return [
     {
       object: 'Agent',
@@ -43,8 +48,18 @@ export function stopAgentEffects(reader: HistoryReader, key: AgentKey): Lifecycl
   ];
 }
 
-/** Stop one Agent inside the owning drain. An outstanding external effect keeps its Turn slot. */
-export function stopAgent(writer: HistoryWriter, key: AgentKey, abortDeadlineAt: string) {
+/**
+ * Stop one Agent inside the owning drain. An outstanding external effect keeps its Turn slot.
+ *
+ * @param leavesTurn Its executor still works on the Turn. The Agent takes no other one, and it has
+ * stopped when the executor ends this one.
+ */
+export function stopAgent(
+  writer: HistoryWriter,
+  key: AgentKey,
+  abortDeadlineAt: string,
+  leavesTurn = false
+) {
   const fact = subject(writer, key);
   if (fact.state !== 'Active') return;
   const turnId = fact.active_turn_id;
@@ -60,5 +75,5 @@ export function stopAgent(writer: HistoryWriter, key: AgentKey, abortDeadlineAt:
     decide: () => ({ authorized: true, patch: null }),
     intent: () => ({ scopeKey: key.scopeKey, turnId }),
   });
-  if (turnId) cancelTurn(writer, turnId, { outcome: 'cancelled', abortDeadlineAt });
+  if (turnId && !leavesTurn) cancelTurn(writer, turnId, { outcome: 'cancelled', abortDeadlineAt });
 }

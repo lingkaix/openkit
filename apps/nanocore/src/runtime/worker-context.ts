@@ -13,6 +13,7 @@ import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { openArtifactContent, readArtifact, workspaceFilesRoot } from '../artifacts.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { objectiveOf } from '../internal-agents/delegation.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import {
   receiveNotebookInfluence,
@@ -771,7 +772,11 @@ async function selectKnowledge(
     notebook &&
     (await getCoreStorageClient(dataRoot)
       .asFileWriter(() =>
-        retrieveKnowledge(asker, { query: input.text, limit: SELECTED_PAGES }, notebook)
+        retrieveKnowledge(
+          asker,
+          { query: objectiveOf(input.text), limit: SELECTED_PAGES },
+          notebook
+        )
       )
       .catch(missing('worker_context_search_unavailable')));
   if (notebook && isShown) await receiveNotebookInfluence(scope, turnId, notebook);

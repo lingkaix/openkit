@@ -73,13 +73,14 @@ export function createOperationTool(
   };
 }
 
-const failed = (value: { code: string; message?: string }): AgentToolResult => ({
+/** A result that tells the model why a Tool gave nothing. */
+export const failed = (value: { code: string; message?: string }): AgentToolResult => ({
   isError: true,
   content: [{ type: 'text', text: JSON.stringify(value) }],
 });
 
 /** A result that is too large, or that holds something like a credential, is not shown. */
-function succeeded(value: unknown): AgentToolResult {
+export function succeeded(value: unknown): AgentToolResult {
   const text = JSON.stringify(value);
   return Buffer.byteLength(text) > MAX_RESULT_BYTES || redactInternalAgentText(text) !== text
     ? failed({

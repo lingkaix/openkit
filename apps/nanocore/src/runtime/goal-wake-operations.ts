@@ -28,6 +28,7 @@ import {
 } from './core-run-turns.js';
 import { decidedGateEffect } from './gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
+import { openGoalIds } from './goal-cards.js';
 import { putItems } from './history-items.js';
 import { type HistoryRequest, historyDbKey, parseHistoryRequest } from './history-operations.js';
 import { readActiveTurnRow, readThreadRow, readTurnRow, type TurnRow } from './history-records.js';
@@ -38,11 +39,12 @@ import { createTurn, startTurn } from './history-turns.js';
  *
  * Every change of a Goal moves its change revision, and a Turn of the Coordinator moves the
  * considered revision up to it in the write that starts the Turn. A Goal with a newer change is due
- * as soon as its Thread is idle. This one fact survives a restart, so there is no queue and no timer.
+ * as soon as its Thread is idle, and so is one whose Worker ended a Turn since the Coordinator last
+ * started. These facts survive a restart, so there is no queue and no timer.
  */
 
 interface GoalsRequest extends HistoryRequest {
-  /** The Thread of the one Goal that is asked about, or null for every Goal of the Workspace. */
+  /** The Thread of one Goal or of one of its Tasks, or null for every Goal of the Workspace. */
   readonly threadId: string | null;
 }
 
@@ -76,6 +78,20 @@ function lastCoordinatorTurn(
   return found ? readTurnRow(tx, { kind: 'workspace', workspaceId }, found.id) : null;
 }
 
+/** The newest Turn of a Worker of this Goal that ended since the Coordinator last read the Goal. */
+function endedWorkerTurn(tx: StorageReadTx, { goal }: GoalRow, since: string | null | undefined) {
+  return tx.get<{ readonly id: string }>(
+    `SELECT turn.id AS id FROM goal_card_tasks AS task
+     JOIN control_turns AS turn ON turn.thread_id = task.thread_id
+     WHERE task.goal_id = ? AND turn.status IN ('Completed', 'Failed', 'Cancelled')
+       AND json_extract(turn.record_json, '$.agentId') IS NOT NULL
+       AND json_extract(turn.record_json, '$.completedAt') >= ?
+     ORDER BY json_extract(turn.record_json, '$.completedAt') DESC, turn.admission_order DESC LIMIT 1`,
+    goal.goalId,
+    since ?? ''
+  )?.id;
+}
+
 /** The Turn that considers the Goal next, or null while nothing is due. */
 function nextTurnId(tx: StorageReadTx, row: GoalRow): string | null {
   const { goalId, workspaceId, threadId, changeRevision, consideredRevision } = row.goal;
@@ -85,8 +101,11 @@ function nextTurnId(tx: StorageReadTx, row: GoalRow): string | null {
   // A Turn that only the end of the server stopped has not considered the Goal.
   const last = lastCoordinatorTurn(tx, row, false);
   const stopped = last?.turn.error?.code === SERVER_STOPPED ? [last.turn.id] : [];
-  if (changeRevision <= consideredRevision && stopped.length === 0) return null;
-  return deriveEntityId('tu', ['goal-wake', goalId, String(changeRevision), ...stopped]);
+  const endedTurn = endedWorkerTurn(tx, row, last?.turn.startedAt);
+  // The end of a Worker changes no field of the Goal, so the last Turn makes this one another.
+  const ended = last && endedTurn ? [last.turn.id, endedTurn] : [];
+  if (changeRevision <= consideredRevision && stopped.length + ended.length === 0) return null;
+  return deriveEntityId('tu', ['goal-wake', goalId, String(changeRevision), ...stopped, ...ended]);
 }
 
 /**
@@ -148,18 +167,12 @@ export const goalWakeOperations = defineOwnerStorageOperations('History', {
     handler: ({ tx }: StorageReadContext, { owner, threadId }: GoalsRequest): DueGoal[] => {
       if (owner.kind !== 'workspace') return [];
       const { workspaceId } = owner;
-      return tx
-        .all<{ readonly id: string }>(
-          `SELECT goal_id AS id FROM goals WHERE json_extract(payload_json, '$.disposition') IS NULL
-             ${threadId ? 'AND thread_id = ?' : ''} ORDER BY rowid`,
-          ...(threadId ? [threadId] : [])
-        )
-        .flatMap(({ id: goalId }) => {
-          const row = readGoal(tx, { workspaceId, goalId });
-          if (!row || (!nextTurnId(tx, row) && readDecisions(tx, row).length === 0)) return [];
-          const { threadId, responsibleActorContext: responsible } = row.goal;
-          return [{ goalId, threadId, responsible }];
-        });
+      return openGoalIds(tx, threadId).flatMap((goalId) => {
+        const row = readGoal(tx, { workspaceId, goalId });
+        if (!row || (!nextTurnId(tx, row) && readDecisions(tx, row).length === 0)) return [];
+        const { threadId, responsibleActorContext: responsible } = row.goal;
+        return [{ goalId, threadId, responsible }];
+      });
     },
   },
   /** Starts the Turn that considers a Goal, and returns its id. Null means that nothing was due. */
@@ -254,7 +267,13 @@ export const goalWakeOperations = defineOwnerStorageOperations('History', {
           threadId,
           owner,
           triggerActor: { kind: 'user', id: goal.responsibleUserId },
-          triggerSource: { kind: 'system-input', summary: 'The Goal changed.' },
+          triggerSource: {
+            kind: 'system-input',
+            summary:
+              changeRevision > consideredRevision
+                ? 'The Goal changed.'
+                : 'A Worker of the Goal has stopped, or the server started again.',
+          },
           agentId: GOAL_COORDINATOR_AGENT_ID,
           agentProfileId: null,
           error: null,

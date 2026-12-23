@@ -62,7 +62,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createVaultModule(services, gateway, execution),
     history,
     createAgentsModule(services),
-    createGoalsModule(services, gateway, assistant.turns),
+    createGoalsModule(services, gateway, assistant.turns, admission),
     createFilesModule(services),
     createKnowledgeModule(services, gateway, assistant.turns, execution.bindKnowledgeScan),
     hosts,

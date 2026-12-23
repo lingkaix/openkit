@@ -12,6 +12,8 @@ import { evidenceBundleReadOperations } from '../runtime/evidence-bundle-reads.j
 import { gateStorageOperations } from '../runtime/gate.js';
 import { gateDeliveryOperations } from '../runtime/gate-delivery-operations.js';
 import { goalOperations } from '../runtime/goal-commands.js';
+import { goalSettleOperations } from '../runtime/goal-settle-operations.js';
+import { goalTaskOperations } from '../runtime/goal-task-operations.js';
 import { goalWakeOperations } from '../runtime/goal-wake-operations.js';
 import { historySearchOperations } from '../runtime/history-message-search.js';
 import { historyReadOperations } from '../runtime/history-operations.js';
@@ -47,6 +49,8 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   gateDeliveryOperations,
   gateStorageOperations,
   goalOperations,
+  goalSettleOperations,
+  goalTaskOperations,
   goalWakeOperations,
   historyReadOperations,
   historySearchOperations,

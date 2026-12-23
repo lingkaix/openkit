@@ -61,6 +61,7 @@ import {
   TURN_BINDING,
 } from './lifecycle-bindings-history.js';
 import { HOST_BINDING } from './lifecycle-bindings-hosts.js';
+import { TASK_BINDING } from './lifecycle-bindings-tasks.js';
 import { WORKSPACE_BINDING } from './lifecycle-bindings-workspace.js';
 
 export { ControlStoreWorkerError, serverStoragePath, type WorkspaceDb };
@@ -93,6 +94,7 @@ const LIFECYCLE_OBJECT_BINDINGS: Readonly<{
   readonly [K in BoundLifecycleObject]: DeclarativeLifecycleBinding<K>;
 }> = Object.freeze({
   Agent: AGENT_BINDING,
+  Task: TASK_BINDING,
   Goal: GOAL_BINDING,
   Gate: GATE_BINDING,
   Turn: TURN_BINDING,
@@ -1159,7 +1161,7 @@ export function appendControlProductEvent(
  * Threads and Turn events have no lifecycle edge. A History operation on their database writes them,
  * and so does an operation that declares a Turn, because each change of a Turn leaves its events.
  */
-function assertHistoryRecordWriter(tx: StorageWriteTx, object: 'Item' | 'Thread'): void {
+function assertHistoryRecordWriter(tx: StorageWriteTx, object: 'Item' | 'Task' | 'Thread'): void {
   const binding = getStorageTxBinding(tx);
   if (
     binding &&
@@ -1170,7 +1172,7 @@ function assertHistoryRecordWriter(tx: StorageWriteTx, object: 'Item' | 'Thread'
       'History',
       object,
       'owner_mismatch',
-      'Only an operation of History, or one that declares a Turn, may write Threads and Turn events.'
+      'Only an operation of History, or one that declares a Turn, may write Threads, Task links and Turn events.'
     );
   }
 }
@@ -1246,6 +1248,58 @@ export function writeThreadRecord(tx: StorageWriteTx, input: WriteThreadRecordIn
     }
     assertStorageTxAlive(tx);
     return revision;
+  } catch (error) {
+    markStorageTxAborted(tx);
+    throw error;
+  }
+}
+
+/** The card of a Goal for which one Thread works, and what its newest message rests on. */
+export interface WriteTaskLinkRecordInput {
+  readonly threadId: string;
+  readonly goalId: string;
+  readonly cardId: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Records for which card a Thread works, or on what its newest message rests.
+ *
+ * The state of the Task belongs to its own lifecycle object. The Goal and the card of a Thread never
+ * change, so a write that names other ones is refused.
+ */
+export function writeTaskLinkRecord(tx: StorageWriteTx, input: WriteTaskLinkRecordInput): void {
+  if (!isActiveStorageWriteTx(tx)) {
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  try {
+    assertStorageTxAlive(tx);
+    assertHistoryRecordWriter(tx, 'Task');
+    const threadId = requireNonEmptyId(input.threadId, 'History', 'Task', 'threadId');
+    const goalId = requireNonEmptyId(input.goalId, 'History', 'Task', 'goalId');
+    const cardId = requireNonEmptyId(input.cardId, 'History', 'Task', 'cardId');
+    const payload = requirePlainJsonObject(input.payload, 'History', 'Task', 'payload');
+    const result = executeRunnerStatement(
+      tx,
+      [
+        { table: 'goal_card_tasks', action: 'INSERT' },
+        { table: 'goal_card_tasks', action: 'UPDATE' },
+      ],
+      `INSERT INTO goal_card_tasks(thread_id,goal_id,card_id,payload_json,schema_version)
+       VALUES(?,?,?,?,1)
+       ON CONFLICT(thread_id) DO UPDATE SET payload_json=json_patch(payload_json,excluded.payload_json)
+       WHERE goal_id=excluded.goal_id AND card_id=excluded.card_id`,
+      [threadId, goalId, cardId, JSON.stringify(payload)]
+    );
+    if (result.changes !== 1) {
+      throw new LifecycleGateError(
+        'History',
+        'Task',
+        'object_mismatch',
+        'The Thread works for another card.'
+      );
+    }
+    assertStorageTxAlive(tx);
   } catch (error) {
     markStorageTxAborted(tx);
     throw error;

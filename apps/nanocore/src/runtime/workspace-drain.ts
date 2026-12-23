@@ -29,7 +29,8 @@ import {
 } from './gate-closeout.js';
 import { isUnfinished } from './gate-outcomes.js';
 import { endPendingGate, SELECT_GATE_COLUMNS } from './gate-records.js';
-import { stopGoal } from './goal-stop.js';
+import { settleGoal, stopGoal } from './goal-stop.js';
+import { openTasks } from './goal-task-state.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
 import {
   listUnfinishedTurnRows,
@@ -212,13 +213,22 @@ export function archiveWorkEffects(reader: HistoryReader, input: Drain): Lifecyc
             endsIn: ['Denied'],
           });
   }
-  for (const { goal } of goals(reader.tx, input.workspaceId))
+  for (const { goal } of goals(reader.tx, input.workspaceId)) {
     effects.push({
       object: 'Goal',
       subjectKey: { workspaceId: input.workspaceId, goalId: goal.goalId },
       endsIn: ['Stopping', 'Completed', 'Failed', 'Cancelled'],
       optional: !!goal.stopping,
     });
+    // The Turns, the Agents and the requests of a Task are among those above.
+    for (const { fact } of openTasks(reader.tx, goal))
+      effects.push({
+        object: 'Task',
+        subjectKey: fact,
+        endsIn: ['Stopping', 'Failed', 'Cancelled'],
+        optional: fact.state === 'Stopping',
+      });
+  }
   return effects;
 }
 
@@ -267,16 +277,14 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
       closeOutRequests(writer, thread, closed, { turnId, actor });
   }
   for (const row of goals(writer.tx, workspaceId)) {
-    const coordinators = openAgents.filter(
-      ({ fact }) => fact.scope_kind === 'goal' && fact.scope_ref === row.goal.goalId
-    );
-    if (coordinators.length !== 1) unreadable();
-    stopGoal(writer, row, coordinators[0]!, {
+    const { goalId } = row.goal;
+    stopGoal(writer, row, {
       actorId: actorUserId,
       reason: restored ? 'restored_from_snapshot' : 'Workspace archived.',
       target: restored ? 'Failed' : 'Cancelled',
-      originalKey: `${reason}:${row.goal.goalId}`,
+      originalKey: `${reason}:${goalId}`,
     });
+    settleGoal(writer, readGoal(writer.tx, { workspaceId, goalId }) ?? unreadable());
   }
   return turns.map(({ turn }) => turn.id).sort();
 }

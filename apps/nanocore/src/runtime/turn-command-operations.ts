@@ -16,8 +16,9 @@ import {
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
 import { decidedGateEffect, type ShownOutcome } from './gate-outcomes.js';
+import { requireTaskTakesWork, whyNoTaskWork } from './goal-task-state.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
-import { isOpenEffect, putItems, readOpenItems } from './history-items.js';
+import { putItems } from './history-items.js';
 import {
   authorizeHistoryCaller,
   type HistoryRequest,
@@ -31,7 +32,13 @@ import {
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
-import { cancelTurn, cancelTurnEffects, createTurn, isEndedTurn } from './history-turns.js';
+import {
+  cancelTurn,
+  cancelTurnEffects,
+  createTurn,
+  isEndedTurn,
+  stopsAtOnce,
+} from './history-turns.js';
 import {
   audit,
   isCommandRecorded,
@@ -180,6 +187,8 @@ export function admitWorkerTurn(
   const threadId = thread.thread.id;
   // The other kinds of Thread belong to an Assistant that Core runs itself.
   if (thread.thread.entryPath !== 'conversation') refuse('invalid_request', 'thread-entry-path');
+  // A Task Thread takes work only while its Goal gives out work, whoever writes to it.
+  if (owner.kind === 'workspace') requireTaskTakesWork(writer.tx, owner.workspaceId, threadId);
   const outcomes = readyForWorker(
     writer.tx,
     threadId,
@@ -242,16 +251,6 @@ export function visibleTurn(
   visibleThread(tx, input, input.threadId);
   const row = readTurnRow(tx, input.owner, turnId);
   return row?.turn.threadId === input.threadId ? row : refuse('not_found', 'turn');
-}
-
-/** What an interruption changes at once. Without it, the executor of the Turn has to stop first. */
-function stopsAtOnce(tx: StorageReadTx, input: InterruptTurnInput, row: TurnRow): boolean {
-  return (
-    row.state === 'Queued' ||
-    row.state === 'Waiting' ||
-    // The Turn then waits in Cancelling, so that a late result cannot turn it into a success.
-    (row.state === 'Running' && readOpenItems({ ...input, tx }, input.turnId).some(isOpenEffect))
-  );
 }
 
 /** Before its first effect a Turn is cancelled; later its work is interrupted (`A-PRT-27`). */
@@ -376,7 +375,11 @@ type OutcomesInput = HistoryRequest & { readonly threadId: string; readonly turn
 /** The outcomes that this Turn would bring. Without any, or in a busy Thread, no Turn starts. */
 function outcomesToStart(tx: StorageReadTx, input: StartForOutcomesInput): readonly ShownOutcome[] {
   const { thread } = visibleThread(tx, input, input.threadId);
-  return thread.status === 'active' && !readActiveTurnRow(tx, input.owner, input.threadId)
+  return thread.status === 'active' &&
+    !readActiveTurnRow(tx, input.owner, input.threadId) &&
+    !(
+      input.owner.kind === 'workspace' && whyNoTaskWork(tx, input.owner.workspaceId, input.threadId)
+    )
     ? readyForWorker(tx, input.threadId, input.facts.agentId, input.userId)
     : [];
 }
@@ -511,7 +514,7 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     bindSubject: (input: InterruptTurnInput) => historyDbKey(input.owner),
     effects: ({ tx }: StorageReadContext, input: InterruptTurnInput): LifecycleEffect[] => {
       const row = stoppableTurn(tx, input);
-      return stopsAtOnce(tx, input, row)
+      return stopsAtOnce({ ...input, tx }, row)
         ? cancelTurnEffects({ ...input, tx }, input.turnId, stopOutcome(row))
         : [];
     },
@@ -548,8 +551,9 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     },
     handler: (ctx: StorageWriteContext, input: InterruptTurnInput): void => {
       const row = stoppableTurn(ctx.tx, input);
-      if (stopsAtOnce(ctx.tx, input, row))
-        cancelTurn(writerOf(ctx, input), input.turnId, {
+      const writer = writerOf(ctx, input);
+      if (stopsAtOnce(writer, row))
+        cancelTurn(writer, input.turnId, {
           outcome: stopOutcome(row),
           abortDeadlineAt: input.abortDeadlineAt,
         });

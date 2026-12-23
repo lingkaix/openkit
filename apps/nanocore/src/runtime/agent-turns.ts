@@ -11,6 +11,7 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import { isCoordinatorTurn } from './core-run-turns.js';
+import { requireTaskTakesWork, taskAgentKey } from './goal-task-state.js';
 import { type HistoryReader, type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
 
@@ -26,8 +27,15 @@ function initialKey(
   const goalId = isCoordinatorTurn(tx, turn.id)
     ? tx.get<{ id: string }>('SELECT goal_id AS id FROM goals WHERE thread_id=?', threadId)?.id
     : undefined;
-  const [kind, ref] = goalId ? (['goal', goalId] as const) : (['chat', threadId] as const);
-  return { threadId, scopeKey: agentScopeKey(owner.workspaceId, generation, kind, ref) };
+  if (goalId)
+    return { threadId, scopeKey: agentScopeKey(owner.workspaceId, generation, 'goal', goalId) };
+  // The Agent of a Task exists since the Task does, and it stops with the Task.
+  return (
+    taskAgentKey(tx, owner.workspaceId, threadId) ?? {
+      threadId,
+      scopeKey: agentScopeKey(owner.workspaceId, generation, 'chat', threadId),
+    }
+  );
 }
 
 export function claimEffects(
@@ -46,6 +54,9 @@ export function claimAgent(writer: HistoryWriter, row: TurnRow) {
   if (!key) return undefined;
   const { tx, now } = writer;
   const turnId = row.turn.id;
+  // The Goal can have stopped to give out work since the Turn was queued. The Turn then says why.
+  if (row.turn.owner.kind === 'workspace' && !isCoordinatorTurn(tx, turnId))
+    requireTaskTakesWork(tx, row.turn.owner.workspaceId, row.turn.threadId);
   const previous = readAgent(tx, key);
   const common = {
     object: 'Agent' as const,

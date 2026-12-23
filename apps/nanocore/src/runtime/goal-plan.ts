@@ -61,13 +61,15 @@ function requireOwnDomain(tx: StorageReadTx, { goal }: GoalRow, input: Proposal,
   const { workspaceId, goalId } = goal;
   const owner = { kind: 'workspace' as const, workspaceId };
   const { scope, lifetime } = input.goalDomain;
-  const { anchor, notAfter } = lifetime;
+  const { anchor, notAfter, uses } = lifetime;
   if (
     anchor.kind !== 'goal' ||
     anchor.id !== goalId ||
     anchor.owner.kind !== 'workspace' ||
     anchor.owner.workspaceId !== workspaceId ||
-    (notAfter !== undefined && Date.parse(notAfter) <= Date.parse(now))
+    (notAfter !== undefined && Date.parse(notAfter) <= Date.parse(now)) ||
+    // Nothing counts how often a domain is used, so a limit of uses would promise too much.
+    uses !== undefined
   )
     invalidDomain();
   const readable = (threadId: string | undefined) => {

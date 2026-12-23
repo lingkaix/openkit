@@ -8,7 +8,6 @@ import {
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
-  agentScopeKey,
   type GoalRow,
   goalState,
   isOpenGoal,
@@ -20,14 +19,13 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
-import { stopAgentEffects } from './agent-stop.js';
-import { endPendingGate, SELECT_GATE_COLUMNS } from './gate-records.js';
+import { endPendingGate, SELECT_GATE_COLUMNS, selectGateRow } from './gate-records.js';
 import { goalEvidenceDigest } from './goal-evidence.js';
 import {
   StoredGoalCompletionCandidateV1Schema,
   StoredGoalPlanVersionV1Schema,
 } from './goal-retained-v1.js';
-import { stopGoal } from './goal-stop.js';
+import { stopGoal, stopGoalEffects } from './goal-stop.js';
 
 /*
  * What a decision about a request of a Goal changes on the Goal.
@@ -51,6 +49,7 @@ const planApproval = z.object({
   goalDomain: z.unknown(),
 });
 const capturedDomain = z.strictObject({ statement: PolicyDelegationV1Schema, digest: z.string() });
+export type GoalDomainStatement = z.output<typeof PolicyDelegationV1Schema>;
 type PlanApproval = z.output<typeof planApproval>;
 type Candidate = z.output<typeof StoredGoalCompletionCandidateV1Schema>;
 const goalIntent = z.discriminatedUnion('operation', [
@@ -93,6 +92,38 @@ function bindsDomain(gate: StoredGateRow, intent: PlanApproval): boolean {
     source.planDigest === intent.digest &&
     source.approvalRequestId === gate.request_id
   );
+}
+
+/**
+ * What the active Plan of a Goal lets its Coordinator give to a Worker now, or null while it gives
+ * nothing. It is the exact domain that a person approved with this Plan version. A Goal that stops
+ * gives nothing any more, and neither does a Plan whose time is over.
+ */
+export function approvedDomain(
+  tx: StorageReadTx,
+  row: GoalRow,
+  now: number
+): GoalDomainStatement | null {
+  const { goalId, activePlanVersionId } = row.goal;
+  const plan =
+    isOpenGoal(row) && activePlanVersionId
+      ? readPlanVersion(tx, goalId, activePlanVersionId)
+      : null;
+  const gate = plan && selectGateRow(tx, plan.pendingRequestId);
+  const intent = gate && goalIntentOf(gate);
+  if (
+    !gate ||
+    intent?.operation !== PLAN_APPROVAL ||
+    intent.planVersionId !== activePlanVersionId ||
+    gate.resolution !== 'granted' ||
+    !bindsDomain(gate, intent)
+  )
+    return null;
+  const { statement } = capturedDomain.parse(intent.goalDomain);
+  const { notAfter, uses } = statement.lifetime;
+  // Nothing counts how often a domain was used, so one that names a number gives nothing.
+  if (uses !== undefined || (notAfter !== undefined && Date.parse(notAfter) <= now)) return null;
+  return { ...statement, state: 'active' };
 }
 
 /** Reads one immutable Plan version of a Goal. */
@@ -145,12 +176,6 @@ export function matchesGoal(
   );
 }
 
-/** A child Task would have to stop first, and nothing here waits for one. */
-export function requireNoChildTask(tx: StorageReadTx, goalId: string): void {
-  if (tx.get('SELECT 1 FROM goal_card_tasks WHERE goal_id=?', goalId))
-    throw new StorageOperationRefusalError('goal_drain_unavailable');
-}
-
 /**
  * Refuses an approval that the Goal can no longer carry out. The request then stays open, so nothing
  * is approved that does not happen. A later edit of the intent or of a card does not change what the
@@ -166,7 +191,6 @@ export function requireApprovableGoalRequest(
   if (isClosed(row)) throw new StorageOperationRefusalError('goal_closed');
   const { goalId, activePlanVersionId } = row.goal;
   if (intent.operation === COMPLETION_ACCEPTANCE) {
-    requireNoChildTask(tx, goalId);
     if (
       !matchesGoal(row, intent.candidate) ||
       intent.candidate.evidence.some(
@@ -195,40 +219,27 @@ export function requireApprovableGoalRequest(
 export function goalDecisionEffects(
   tx: StorageReadTx,
   gate: StoredGateRow,
-  { approved, generation }: { approved: boolean; generation: number | undefined }
+  approved: boolean
 ): LifecycleEffect[] {
   const intent = goalIntentOf(gate);
   if (!intent) return [];
   const row = requireGoal(tx, gate, intent);
   if (isClosed(row)) return [];
   const { workspaceId, goalId, activePlanVersionId, changeRevision } = row.goal;
-  const subject = {
-    object: 'Goal' as const,
-    subjectKey: { workspaceId, goalId },
-    expectedVersion: changeRevision,
-  };
   const others = openRequests(tx, row).filter(({ request_id }) => request_id !== gate.request_id);
   if (approved && intent.operation === COMPLETION_ACCEPTANCE)
     return [
-      { ...subject, endsIn: ['Stopping', 'Completed'] },
       ...others.map(endedGate),
-      ...stopAgentEffects(
-        { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null },
-        coordinatorAgent(row, generation)
-      ),
+      ...stopGoalEffects({ tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null }, row),
     ];
   return [
     {
-      ...subject,
+      object: 'Goal',
+      subjectKey: { workspaceId, goalId },
+      expectedVersion: changeRevision,
       endsIn: [others.length === 0 && (approved || activePlanVersionId) ? 'Active' : 'Blocked'],
     },
   ];
-}
-
-function coordinatorAgent({ goal }: GoalRow, generation: number | undefined) {
-  const { workspaceId, threadId, goalId } = goal;
-  if (!generation) throw new StorageOperationRefusalError('recovery_required');
-  return { threadId, scopeKey: agentScopeKey(workspaceId, generation, 'goal', goalId) };
 }
 
 /** Applies a stored decision to the Goal, in the transaction that stores the decision. */
@@ -265,7 +276,6 @@ export function applyGoalDecision(
       },
       // An open request blocks the Goal, so its end can change the state that the stop starts from.
       requireGoal(tx, gate, intent),
-      coordinatorAgent(row, generation),
       {
         originalKey,
         actorId: gate.deciding_actor_id,

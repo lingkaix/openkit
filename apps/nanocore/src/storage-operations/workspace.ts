@@ -5842,7 +5842,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'write',
     op: 'workspace.lifecycle.drain-work',
     families: ['workspace'],
-    lifecycleObjects: ['Turn', 'Gate', 'Item', 'Agent', 'Goal'],
+    lifecycleObjects: ['Turn', 'Gate', 'Item', 'Agent', 'Task', 'Goal'],
     readsCore: true,
     whileArchiving: true,
     validateInput: (payload: unknown): DrainInput => ({

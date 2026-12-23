@@ -54,6 +54,7 @@ import type {
   HostTransitionPatch,
   StoredHostRow,
 } from './lifecycle-bindings-hosts.js';
+import type { TaskCreate, TaskKey, TaskPatch, TaskRow } from './lifecycle-bindings-tasks.js';
 import type {
   StoredWorkspaceRow,
   WorkspaceCreateData,
@@ -69,6 +70,7 @@ export type BoundLifecycleObject = keyof LifecycleStoredRowMap;
 export interface LifecycleStoredRowMap {
   readonly Goal: GoalRow;
   readonly Agent: AgentRow;
+  readonly Task: TaskRow;
   readonly Gate: StoredGateRow;
   readonly Turn: StoredTurnRow;
   readonly Item: StoredItemRow;
@@ -82,6 +84,7 @@ export interface LifecycleStoredRowMap {
 export interface LifecycleSubjectKeyMap {
   readonly Goal: GoalKey;
   readonly Agent: AgentKey;
+  readonly Task: TaskKey;
   readonly Gate: { readonly requestId: string };
   readonly Turn: { readonly id: string };
   readonly Item: { readonly id: string };
@@ -95,6 +98,7 @@ export interface LifecycleSubjectKeyMap {
 export interface LifecycleExpectedVersionMap {
   readonly Goal: number;
   readonly Agent: number;
+  readonly Task: number;
   readonly Gate: string;
   readonly Turn: number;
   readonly Item: number;
@@ -108,6 +112,7 @@ export interface LifecycleExpectedVersionMap {
 export interface LifecycleCreateDataMap {
   readonly Goal: GoalFact;
   readonly Agent: AgentCreate;
+  readonly Task: TaskCreate;
   readonly Gate: GateCreateData;
   readonly Turn: TurnCreateData;
   readonly Item: ItemCreateData;
@@ -121,6 +126,7 @@ export interface LifecycleCreateDataMap {
 export interface LifecycleTransitionPatchMap {
   readonly Goal: GoalFact;
   readonly Agent: null;
+  readonly Task: TaskPatch;
   readonly Gate: GateTransitionPatch;
   readonly Turn: TurnTransitionPatch;
   readonly Item: ItemTransitionPatch;
@@ -134,6 +140,7 @@ export interface LifecycleTransitionPatchMap {
 export interface LifecycleFactPatchMap {
   readonly Goal: GoalFact;
   readonly Agent: AgentSlot;
+  readonly Task: never;
   readonly Gate: GateFactPatch;
   readonly Turn: TurnFactPatch;
   readonly Item: ItemFactPatch;
@@ -148,6 +155,7 @@ export interface LifecycleFactPatchMap {
 export interface LifecycleEdgeMap {
   readonly Goal: Extract<LifecycleEdgeId, `G${number}_`>;
   readonly Agent: Extract<LifecycleEdgeId, `A${number}`>;
+  readonly Task: Extract<LifecycleEdgeId, `K${number}`>;
   readonly Gate: Extract<LifecycleEdgeId, `G_${number}`>;
   readonly Turn: Extract<LifecycleEdgeId, `T${number}`>;
   readonly Item: Extract<LifecycleEdgeId, `I${number}`>;
@@ -166,6 +174,7 @@ export interface LifecycleEdgeMap {
 export interface LifecycleEvidenceMap {
   readonly Goal: GoalEvidence;
   readonly Agent: AgentActivation;
+  readonly Task: never;
   readonly Gate: never;
   readonly Turn: { readonly generation: number | undefined };
   readonly Item: never;

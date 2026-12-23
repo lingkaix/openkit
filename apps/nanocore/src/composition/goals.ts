@@ -5,6 +5,7 @@ import type { CommandIntentCheck } from '../pending-request-operations.js';
 import { onThreadSettled } from '../runtime/gate-delivery.js';
 import { goalOperations } from '../runtime/goal-commands.js';
 import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from '../runtime/goal-decisions.js';
+import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -15,10 +16,11 @@ import type { GatewayModule } from './gateway.js';
 export function createGoalsModule(
   services: CoreServices,
   gateway: GatewayModule,
-  turns: AssistantTurns
+  turns: AssistantTurns,
+  admission: TurnAdmission
 ): CoreModule {
   const { dataRoot } = services;
-  const coordinator = createGoalCoordinator(services, gateway, turns);
+  const coordinator = createGoalCoordinator(services, gateway, turns, admission);
   let stopListening = () => {};
   // `approval.respond` has admitted the person; only the Goal decides whether the request still fits.
   const approvable: CommandIntentCheck = async ({ workspaceId, requestId }) => {

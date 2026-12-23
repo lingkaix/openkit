@@ -1178,10 +1178,7 @@ function gateEndingEffects(
       expectedVersion: input.expectedUpdatedAt,
       endsIn: [ending.gate],
     },
-    ...goalDecisionEffects(tx, gate, {
-      approved: ending.gate === 'Approved',
-      generation: input.expectedGeneration,
-    }),
+    ...goalDecisionEffects(tx, gate, ending.gate === 'Approved'),
   ];
   const turn = tx.get<StoredTurnRow>(
     `SELECT id, thread_id, status, schema_version, revision, record_json,
@@ -1828,7 +1825,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.respond',
     readsCore: true,
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Goal'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Task', 'Goal'],
     effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,
@@ -2489,7 +2486,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.withdraw',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Goal'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Task', 'Goal'],
     effects: (ctx, input: WithdrawGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,
@@ -2758,7 +2755,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'gate.expire',
     families: ['workspace'],
-    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Goal'],
+    lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Task', 'Goal'],
     effects: (ctx, input: ExpireGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,

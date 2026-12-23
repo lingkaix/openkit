@@ -231,10 +231,21 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     }
   }
 
+  /**
+   * Asks Execution to stop a Turn that nobody waits for any more. Execution also holds a place in its
+   * queue for a Turn that has ended before it started.
+   */
+  function stopWorker(turn: AdmittedTurn): void {
+    ports.execution
+      ?.stop(turn)
+      .catch((error: unknown) => logRedactedErrorCause('turn_not_stopped', error));
+  }
+
   return {
     checkWorkerTurn,
     checkSetup,
     begin,
+    stopWorker,
 
     /** Starts a Worker in a Thread that exists, and answers before it has finished. */
     start: async (
@@ -303,10 +314,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         requireExecution('Nothing on this server can stop the Turn now. It was not changed.');
       const { replayed } = await recordTurnInterruption(history, command);
       if (replayed || (await ports.assistantTurns.interrupt(turnId))) return;
-      // Execution also holds a place in its queue for a Turn that has ended before it started.
-      ports.execution
-        ?.stop({ workspaceId, threadId, turnId })
-        .catch((error: unknown) => logRedactedErrorCause('turn_not_stopped', error));
+      stopWorker({ workspaceId, threadId, turnId });
     },
   };
 }

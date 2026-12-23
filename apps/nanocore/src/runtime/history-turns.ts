@@ -251,6 +251,19 @@ export function cancelTurn(
   endTurn(writer, turnId, { outcome: input.outcome });
 }
 
+/**
+ * Whether a stop changes a Turn at once. A Worker that works between two effects has to stop first,
+ * and its executor then ends the Turn with what it knows.
+ */
+export function stopsAtOnce(reader: HistoryReader, { state, turn }: TurnRow): boolean {
+  return (
+    state === 'Queued' ||
+    state === 'Waiting' ||
+    // The Turn then waits in Cancelling, so that a late result cannot turn it into a success.
+    (state === 'Running' && readOpenItems(reader, turn.id).some(isOpenEffect))
+  );
+}
+
 /** Lifecycle subjects that recording Items changes: each one that is not stored exactly as given. */
 export function itemEffects(tx: StorageReadTx, items: readonly Item[]): LifecycleEffect[] {
   const last = new Map(items.map((item) => [item.id, item]));

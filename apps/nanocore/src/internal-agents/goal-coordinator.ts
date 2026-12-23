@@ -13,9 +13,12 @@ import { uuidv5 } from '../generative-kernel/uuid.js';
 import { type AdmissionReaders, workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../runtime/core-run-turns.js';
+import { deliverOutcomes } from '../runtime/gate-delivery.js';
 import { goalOperations } from '../runtime/goal-commands.js';
 import { goalActor } from '../runtime/goal-owner.js';
+import { goalSettleOperations } from '../runtime/goal-settle-operations.js';
 import { type DueGoal, goalWakeOperations } from '../runtime/goal-wake-operations.js';
+import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { contentMount } from '../storage/content-body.js';
@@ -25,6 +28,7 @@ import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-ta
 import { answerWithModel, refused, selectRoleModel } from './assistant-answer.js';
 import type { AssistantRun, AssistantTurns } from './assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from './builtin-prompts.js';
+import { createGoalTaskTools, type GoalTurn } from './goal-task-tools.js';
 import type { AgentTool } from './internal-agent-loop.js';
 import { createOperationTool } from './operation-tool.js';
 
@@ -59,7 +63,8 @@ export type GoalCoordinator = ReturnType<typeof createGoalCoordinator>;
 export function createGoalCoordinator(
   services: CoreServices,
   gateway: GatewayModule,
-  turns: AssistantTurns
+  turns: AssistantTurns,
+  turnAdmission: TurnAdmission
 ) {
   const { admission, dataRoot, invoke, runtimeConfig, shutdown } = services;
   /** The Turn that runs in the Thread of each Goal. */
@@ -155,7 +160,17 @@ export function createGoalCoordinator(
       }),
       systemPrompt: assembleBuiltInSystemPrompt('goal-orchestrator'),
       text: JSON.stringify(view),
-      tools: [...GOAL_OPERATIONS.map(goalTool), ...KNOWLEDGE_OPERATIONS.map(knowledgeTool)],
+      tools: [
+        ...GOAL_OPERATIONS.map(goalTool),
+        ...KNOWLEDGE_OPERATIONS.map(knowledgeTool),
+        ...createGoalTaskTools(services, turnAdmission, {
+          goal,
+          actor,
+          requestId,
+          requireAuthority: () => requireAuthority(actor, workspaceId),
+          asCoordinator: (id, end) => asCoordinator(id, {}, requestId(id, 0), end),
+        }),
+      ],
       limits: LIMITS,
       assertCurrent: async () => {
         await requireAuthority(actor, workspaceId);
@@ -224,6 +239,38 @@ export function createGoalCoordinator(
     }
   }
 
+  /**
+   * Carries out what follows from the stop of a Goal, a card or a Task: Execution stops the Workers
+   * that still work, and what nothing works for any more ends. A stopped Goal ends after its Tasks.
+   */
+  async function settle(workspaceId: string, threadId: string | null): Promise<void> {
+    if (shutdown.aborted) return;
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const base = { owner, caller: CORE_CALLER };
+    try {
+      const client = getCoreStorageClient(dataRoot);
+      const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+      const { goalIds, running, waiting } = await client.read(
+        target,
+        goalSettleOperations.ops.unsettled,
+        { ...base, threadId }
+      );
+      for (const turn of running) turnAdmission.stopWorker({ workspaceId, ...turn });
+      const { root: contentRoot } = contentMount(dataRoot, owner);
+      for (const goalId of goalIds)
+        await client.write(target, goalSettleOperations.ops.settle, {
+          ...base,
+          goalId,
+          contentRoot,
+        });
+      for (const waitingThread of waiting)
+        await deliverOutcomes(dataRoot, workspaceId, waitingThread);
+    } catch (error) {
+      if (!shutdown.aborted)
+        console.warn('A stopped Goal has not ended. The next change or start ends it.', error);
+    }
+  }
+
   /** Starts the Coordinator of each due Goal of a Workspace, or of the Goal of one Thread. */
   async function wake(workspaceId: string, threadId: string | null): Promise<void> {
     if (shutdown.aborted) return;
@@ -252,23 +299,23 @@ export function createGoalCoordinator(
   };
   return {
     readers,
-    /** Tells that a Goal may have changed. Without a running Turn it reads the change in a new one. */
+    /**
+     * Tells that a Goal, or a Task of it, may have changed. Without a running Turn the Coordinator
+     * reads the change in a new one.
+     */
     changed: async (workspaceId: string, threadId: string): Promise<void> => {
       const turn = running.get(threadId);
       if (turn) await stopWhenEnded(turn);
+      await settle(workspaceId, threadId);
       await wake(workspaceId, threadId);
     },
-    /** Continues every Goal that changed, or whose Turn a stop of the server cut off. */
+    /** Continues every Goal that changed, that stops, or whose Turn a stop of the server cut off. */
     start: async (): Promise<void> => {
-      for (const { dbKey } of await activeWorkspaceTargets(dataRoot))
-        await wake(dbKey.slice('workspace:'.length), null);
+      for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
+        const workspaceId = dbKey.slice('workspace:'.length);
+        await settle(workspaceId, null);
+        await wake(workspaceId, null);
+      }
     },
   };
-}
-
-interface GoalTurn {
-  readonly workspaceId: string;
-  readonly threadId: string;
-  readonly goalId: string;
-  readonly turnId: string;
 }

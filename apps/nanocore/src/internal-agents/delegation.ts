@@ -258,3 +258,14 @@ export function serializeStructuredWorkerDelegationRequest(
 ): string {
   return JSON.stringify(StructuredWorkerDelegationRequestSchema.parse(request));
 }
+
+/** What a message asks a Worker for: the objective of a structured request, or its own words. */
+export function objectiveOf(text: string): string {
+  if (!text.startsWith('{')) return text;
+  try {
+    return StructuredWorkerDelegationRequestSchema.parse(JSON.parse(text)).objective;
+  } catch {
+    // A person can also write text that begins like this.
+    return text;
+  }
+}

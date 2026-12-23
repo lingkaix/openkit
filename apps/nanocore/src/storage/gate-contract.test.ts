@@ -3065,32 +3065,12 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     }
   });
 
-  it('Inv4-A1: refuses lifecycle registration, invocation, and raw writes for every unbound lifecycle object and missing table', () => {
-    // Part 1: Registration fails closed for every stateful lifecycle object without a registered declarative binding.
-    const unboundByOwner = [{ owner: 'History', object: 'Task' }] as const;
-    for (const { owner, object } of unboundByOwner) {
-      expect(() =>
-        defineOwnerStorageOperations(owner, {
-          unguarded: {
-            kind: 'write',
-            op: `probe.unguarded.${object.toLowerCase()}`,
-            families: ['workspace'],
-            lifecycleObjects: [object],
-            validateInput: (payload) => payload as { readonly workspaceId: string },
-            bindSubject: (payload) => `workspace:${payload.workspaceId}`,
-            authorize: () => ({ allowed: true, grant: 'ok' }),
-            validateOutput: (value) => value as string,
-            answer: ANSWERS_NO_RECORD,
-            receipt: { mode: 'none' },
-            handler: () => 'ok',
-          },
-        })
-      ).toThrow(/enforceable subject binding/i);
-    }
-    // Every bound object must refuse registration when effects are omitted.
+  it('Inv4-A1: refuses lifecycle registration, invocation, and raw writes for every lifecycle object without its effects and missing table', () => {
+    // Part 1: every lifecycle object refuses registration when effects are omitted.
     const boundByOwner = [
       { owner: 'History', object: 'Agent', family: 'workspace' },
       { owner: 'History', object: 'Goal', family: 'workspace' },
+      { owner: 'History', object: 'Task', family: 'workspace' },
       { owner: 'Hosts', object: 'Host', family: 'nanohost' },
       { owner: 'Execution', object: 'Sandbox', family: 'nanohost' },
       { owner: 'Execution', object: 'SandboxParticipant', family: 'nanohost' },

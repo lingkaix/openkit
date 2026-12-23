@@ -8,14 +8,19 @@ export const APPROVED_STORAGE_REFUSALS = {
   // Shared
   invalid_request: { status: 400, message: 'Invalid request.' },
   goal_closed: { status: 409, message: 'The Goal is stopping or has ended.' },
-  goal_drain_unavailable: {
-    status: 503,
-    message: 'The Goal cannot stop its decisions or child Tasks yet.',
+  goal_not_active: {
+    status: 409,
+    message:
+      'The Goal gives out no work now: it waits for a decision of a person, is stopping, or has ended.',
+  },
+  task_ended: {
+    status: 409,
+    message: 'The Task of this Thread is stopping or has ended. New work needs a new Task.',
   },
   goal_domain_invalid: {
     status: 400,
     message:
-      'The Goal domain must end with this Goal and may only name this Goal, its Workspace, or a Thread or Turn that you can read.',
+      'The Goal domain must end with this Goal and may only name this Goal, its Workspace, or a Thread or Turn that you can read. It cannot limit how often it is used.',
   },
   goal_request_open: {
     status: 409,

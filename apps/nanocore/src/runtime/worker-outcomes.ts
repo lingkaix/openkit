@@ -78,6 +78,13 @@ export function readyForWorker(
     .map((gate) => ({ gate, ...unshownParts(tx, gate), unusedBecause: null }));
 }
 
+/** Whether an idle Worker of this Thread can take an outcome now. */
+export const hasOutcomeForWorker = (tx: StorageReadTx, threadId: string): boolean =>
+  !!tx.get(
+    `SELECT 1 FROM pending_requests WHERE thread_id = ? AND ${READY_FOR_WORKER} LIMIT 1`,
+    threadId
+  );
+
 /** Lifecycle subjects of `freezeOutcomes`. */
 export function freezeOutcomesEffects(
   { tx, owner }: HistoryReader,

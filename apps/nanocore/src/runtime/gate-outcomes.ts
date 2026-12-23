@@ -23,7 +23,12 @@ export interface ShownOutcome {
   /** What became of the captured call that it approved. */
   readonly result: boolean;
   /** Reason of an ending that this same write makes. The stored row does not have it yet. */
-  readonly endsBy?: 'thread-archived' | 'workspace-archived' | 'workspace-restored' | undefined;
+  readonly endsBy?:
+    | 'thread-archived'
+    | 'workspace-archived'
+    | 'workspace-restored'
+    | 'task-stopped'
+    | undefined;
   /** Why an approval that nobody used is no longer valid. */
   readonly unusedBecause: string | null;
 }
@@ -86,6 +91,7 @@ const ENDING_TEXT: Readonly<Record<string, string>> = {
   'member-removed': 'The person responsible for it left the Workspace.',
   'goal-cancelled': 'Its Goal was cancelled.',
   'goal-completed': 'The result of its Goal was accepted.',
+  'task-stopped': 'The Task of its Thread was stopped.',
   'plan-superseded': 'A newer Plan was proposed.',
   'completion-superseded': 'A newer result of the Goal was handed in.',
   'responsible-user-lost': 'The person responsible for it left the Workspace.',

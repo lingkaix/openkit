@@ -119,6 +119,10 @@ const ENDINGS = {
     event: 'goal-completed',
     summary: 'Pending request ended because the result of its Goal was accepted.',
   },
+  'task-stopped': {
+    event: 'task-stopped',
+    summary: 'Pending request ended because the Task of its Thread was stopped.',
+  },
   'plan-superseded': {
     event: 'plan-superseded',
     summary: 'Pending request ended because a newer Plan was proposed.',
