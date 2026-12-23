@@ -1,6 +1,13 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
+import { coreDbPath } from '../storage/fs-layout.js';
+import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -13,6 +20,7 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { createStoppedWorkOperations } from './stopped-work.js';
 
 /* The anchors are in docs/core/fault-tolerance.md, docs/core/sandboxes.md and docs/core/policy.md. */
 
@@ -164,4 +172,91 @@ it('frees a Thread from lost work by one decision of an administrator, and keeps
     remainingScopeRefs[0]
   );
   expect(host.turns).toHaveLength(1);
+
+  // The decision names what ended each writer, and what was still held. It stays as it was.
+  const decision = async (of: Core) => {
+    const { auditEvents } = ok(
+      await of.call('audit.server-list', { limit: 200 }, administrator.session)
+    );
+    return auditEvents.filter(
+      (event: { action: string }) => event.action === 'scheduler.scoped-abandonment'
+    );
+  };
+  const kept = await decision(core);
+  expect(kept).toHaveLength(1);
+  expect(kept[0]).toMatchObject({ actor: { id: administrator.userId }, requestId });
+  const record = JSON.parse(kept[0].summary);
+  expect(record).toMatchObject({
+    attemptId: target.attemptId,
+    released: expect.arrayContaining([
+      { ...turnScope, endedBy: 'turn' },
+      { ...threadScope, endedBy: 'attempt' },
+      ...others.map((scope: object) => ({ ...scope, endedBy: 'attempt' })),
+    ]),
+    proof: {
+      turn: { turnId: task.turnId, status: 'interrupted', completedAt: before.completedAt },
+      attempt: { phase: 'closing', disposition: 'unknown' },
+    },
+    remainingScopeRefs,
+  });
+  expect(record.released).toHaveLength(scopes.length);
+  expect(record.proof.attempt.terminalCause).toBeTruthy();
+
+  // Later the owner of the Sandbox records its end. The decision still shows what was held.
+  await host.disconnect();
+  await core.kill();
+  const places = new Database(nanohostTarget(core.dataRoot).dbPath);
+  places.prepare("UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped'").run();
+  places.close();
+  const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  expect((await cleanupView(again)).of('sandbox-runtime')).toEqual([]);
+  expect(await decision(again)).toEqual(kept);
+}, 180_000);
+
+it('takes the decision, and shows it again, only for a person who administers Core at that moment', async () => {
+  // A-FLT-80
+  const { administrator } = seed.team;
+  const { core, task } = await lostWork();
+  await interrupted(core, task);
+  const [{ target, abandonment }] = (await cleanupView(core)).of('execution-attempt');
+  const { expectedRevision, scopes } = abandonment;
+  await core.stop();
+
+  // The request passed its admission, and the authority of the person ends before the decision.
+  const { dataRoot } = core;
+  await getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot));
+  const { operations } = createStoppedWorkOperations(dataRoot, () => null);
+  const database = new Database(coreDbPath(dataRoot));
+  const [token] = database
+    .prepare("SELECT token_id AS id FROM openkit_access_tokens WHERE scope = 'server-admin'")
+    .all() as { id: string }[];
+  const { userId } = administrator;
+  const abandon = (publicRequestId: string) =>
+    operations['administration.attempt-abandon'](
+      { attemptId: target.attemptId, expectedRevision, scopes },
+      {
+        kind: 'app-api',
+        actor: { kind: 'session', userId, adminTokenId: token!.id },
+        actorRef: { kind: 'user', id: userId },
+        caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+        scope: { kind: 'server' },
+        publicRequestId,
+        // biome-ignore lint/suspicious/noExplicitAny: Only these members decide.
+      } as any
+    );
+  const setToken = (status: 'active' | 'revoked') =>
+    database.prepare('UPDATE openkit_access_tokens SET status = ?').run(status);
+  try {
+    const requestId = randomUUID();
+    setToken('revoked');
+    await expect(abandon(requestId)).rejects.toMatchObject({ code: 'forbidden' });
+    setToken('active');
+    const done = await abandon(requestId);
+    expect(await abandon(requestId)).toEqual(done);
+    setToken('revoked');
+    await expect(abandon(requestId)).rejects.toMatchObject({ code: 'forbidden' });
+  } finally {
+    database.close();
+    await shutdownAllCoreStorageClients();
+  }
 }, 120_000);

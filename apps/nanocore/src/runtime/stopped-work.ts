@@ -1,7 +1,7 @@
 import { isSealedTurnTerminal, RequestIdSchema } from '@openkit/protocol';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import type { AdmissionReaders } from '../operation-admission.js';
-import type { OperationImplementations } from '../operation-contract.js';
+import { type OperationImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -37,20 +37,23 @@ export function createStoppedWorkOperations(
     client().read(coreTarget(dataRoot), attemptWorkspace, { caller: CORE_CALLER, attemptId });
 
   /** Only a Turn that has ended leaves something behind. Its Worker may still run before that. */
-  async function requireEndedTurn(attemptId: string): Promise<void> {
+  async function requireEndedTurn(
+    attemptId: string
+  ): Promise<NonNullable<AbandonAttemptInput['endedTurn']>> {
     const attempt = await findAttempt(attemptId);
     if (!attempt) throw new OperationError('not_found', 'Worker attempt not found.', 404);
     const { workspaceId, turnId } = attempt;
-    const turn = await getTurnMetadata(
+    const { status, completedAt } = await getTurnMetadata(
       workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
       turnId
     );
-    if (!isSealedTurnTerminal(turn.status))
+    if (!isSealedTurnTerminal(status))
       throw new OperationError(
         'attempt_not_stopped',
         'The Turn of this attempt still runs. Stop it first.',
         409
       );
+    return { turnId, status, completedAt };
   }
 
   return {
@@ -82,26 +85,29 @@ export function createStoppedWorkOperations(
 
       'administration.attempt-abandon': async (
         { attemptId, expectedRevision, scopes },
-        { caller, actorRef, authentication, publicRequestId }
+        context
       ) => {
+        const { actorRef, authentication, publicRequestId } = context;
+        const { selfMemoryAccess: _notAnAuthority, ...credential } = publicOperationActor(context);
         const requestId = RequestIdSchema.safeParse(publicRequestId);
         if (!requestId.success)
           throw new OperationError('invalid_request', 'Invalid operation input.', 400);
         const input: AbandonAttemptInput = {
-          caller,
+          credential,
           requestId: requestId.data,
           actor: actorRef,
           authentication: authentication ?? null,
           attemptId,
           expectedRevision,
           scopes,
+          endedTurn: null,
         };
         const target = coreTarget(dataRoot);
         const done = await withNanoHostStore(async () => {
           const earlier = await client().findReplay(target, abandon, input);
           if (earlier) return earlier.value;
-          await requireEndedTurn(attemptId);
-          return (await client().write(target, abandon, input)).value;
+          const endedTurn = await requireEndedTurn(attemptId);
+          return (await client().write(target, abandon, { ...input, endedTurn })).value;
         }).catch((error: unknown) => {
           if (error instanceof OperationError && error.code === 'revision_conflict')
             throw new OperationError(
