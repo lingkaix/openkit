@@ -176,7 +176,11 @@ it.each<Change>(['secret-rotate', 'secret-revoke', 'grant-revoke', 'grant-narrow
       expect(await next).toBe('refused');
       expect(received).toEqual(['before']);
 
-      // The advice holds: the same request makes sure of the change.
+      // The advice holds: the same request makes sure of the change. A replaced secret needs an unlock first.
+      if (operation === 'secret-rotate') {
+        await expect(ask()).rejects.toMatchObject({ code: 'vault_unlock_required' });
+        await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+      }
       await expect(ask()).resolves.toBeDefined();
     })
 );

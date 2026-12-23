@@ -65,7 +65,8 @@ import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { isUsableServerMcpReference } from './server-mcp-authority.js';
+import { isServerMcpReference } from './server-mcp-authority.js';
+import { isUsableSecret } from './usable-secret.js';
 import {
   createVaultGrantOffMain,
   findVaultGrantOffMain,
@@ -251,7 +252,7 @@ async function validateCurrentReference(
       409
     );
   if (terms.ownerScope === 'server') {
-    if (!reference || !isUsableServerMcpReference(backend, reference))
+    if (!isServerMcpReference(reference) || !(await isUsableSecret(backend, reference)))
       throw new PendingRequestCommandError(
         'vault_reference_not_active',
         'Current shared-MCP material authority is unavailable.',
@@ -260,26 +261,7 @@ async function validateCurrentReference(
     return reference;
   }
   if (personalLoginReference(reference, terms)) {
-    const [material] = await backend.listReferences({
-      ownerScope: 'user',
-      userId: reference.userId,
-      referenceId: reference.referenceId,
-    });
-    if (
-      reference.status !== 'active' ||
-      !material ||
-      material.revoked ||
-      material.ownerScope !== 'user' ||
-      material.userId !== reference.userId ||
-      material.workspaceId !== undefined ||
-      material.providerSubscriptionAccount !== undefined ||
-      material.currentVersion !== reference.currentVersion ||
-      material.backendKind !== reference.backendKind ||
-      reference.backendKind !== backend.kind ||
-      (reference.backendLocator !== null &&
-        reference.backendLocator !==
-          `${backend.kind}://user/${reference.userId}/vault/${reference.referenceId}`)
-    )
+    if (!(await isUsableSecret(backend, reference)))
       throw new PendingRequestCommandError(
         'vault_reference_not_active',
         'Current personal Login authority is unavailable.',
@@ -299,24 +281,7 @@ async function validateCurrentReference(
       'Current Workspace material authority is unavailable.',
       409
     );
-  const [material] = await backend.listReferences({
-    ownerScope: 'workspace',
-    workspaceId,
-    referenceId: reference.referenceId,
-  });
-  if (
-    !material ||
-    material.revoked ||
-    material.ownerScope !== 'workspace' ||
-    material.workspaceId !== workspaceId ||
-    material.userId !== undefined ||
-    material.providerSubscriptionAccount !== undefined ||
-    material.currentVersion !== reference.currentVersion ||
-    material.backendKind !== reference.backendKind ||
-    reference.backendKind !== backend.kind ||
-    reference.backendLocator !==
-      `${backend.kind}://workspace/${workspaceId}/vault/${reference.referenceId}`
-  )
+  if (!(await isUsableSecret(backend, reference)))
     throw new PendingRequestCommandError(
       'vault_recovery_required',
       'Vault storage requires inspection.',

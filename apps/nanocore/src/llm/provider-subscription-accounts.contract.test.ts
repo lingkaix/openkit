@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -26,6 +26,7 @@ vi.mock('../vault/vault-storage.js', { spy: true });
 
 const CHECK_MS = 5 * 60_000;
 const PROVIDER = 'openai-codex';
+const DAMAGED = `server/files/provider-subscriptions/${PROVIDER}/accounts/a-damaged`;
 const PROVIDER_URL = 'https://chatgpt.com/backend-api/wham/';
 
 /** One call that the stand-in provider got. The provider answers it when the case says so. */
@@ -131,15 +132,7 @@ describe('the use of limit resets that expire soon', () => {
         accountId: accountSlotId,
       }));
     }
-    const damaged = join(
-      'server',
-      'files',
-      'provider-subscriptions',
-      PROVIDER,
-      'accounts',
-      'a-damaged'
-    );
-    writeFileSync(join(dataRoot, damaged, 'account.json'), '{"broken":true}\n');
+    writeFileSync(join(dataRoot, DAMAGED, 'account.json'), '{"broken":true}\n');
   });
   afterEach(async () => {
     vi.useRealTimers();
@@ -239,9 +232,59 @@ describe('the use of limit resets that expire soon', () => {
       ({ action }) => action === 'provider_subscription.credential.rotate'
     );
     expect(rotations).toMatchObject([{ outcome: 'unknown', errorCode: 'recovery_required' }]);
-    // It was stored, so the next use has it.
+    // It was stored, so nobody gets the old one, and the next use after an unlock has it.
+    await expect(credentials.read(PROVIDER)).rejects.toMatchObject({
+      code: 'vault_unlock_required',
+    });
+    await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
     expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-refreshed' });
   });
+
+  // The anchors are A-VLT-7 and A-VLT-15 in docs/core/vault.md.
+  it.each(['store', 'rotate'] as const)(
+    'names the unlock after a credential is made with %s and its files cannot follow',
+    async (kind) => {
+      const accountSlotId = kind === 'store' ? 'd-new' : 'b-first';
+      const pair = { subscriptionProviderId: PROVIDER, accountSlotId } as const;
+      const accounts = gateway.providerSubscriptionAccountManager;
+      if (kind === 'store') {
+        // Core tells nothing about a new account while another one cannot be read.
+        rmSync(join(fixture.dataRoot, DAMAGED), { recursive: true });
+        await accounts.createAccount(pair);
+      }
+      const { credentials } = await accounts.getPairHandle(pair);
+      const { fileWorkerVault: ask } = await vi.importActual<
+        typeof import('../storage/file-worker-client.js')
+      >('../storage/file-worker-client.js');
+      vi.mocked(fileWorkerVault).mockImplementation(async (request, secrets) => {
+        if (request.kind !== 'publish') return ask(request, secrets);
+        throw new FileWorkerError('recovery_required', 'The file cannot be written.');
+      });
+      const waits = { code: 'vault_unlock_required' };
+      const change = credentials.modify(PROVIDER, async () => ({
+        type: 'oauth',
+        access: 'FAKE-new',
+        refresh: 'FAKE-refresh',
+        expires: Date.now() + 60 * 60_000,
+        accountId: accountSlotId,
+      }));
+      await expect(change).rejects.toMatchObject(waits);
+      vi.mocked(fileWorkerVault).mockReset();
+      const changes = (await listServerAuditEvents(fixture.dataRoot, CORE_CALLER)).filter(
+        ({ action, resource }) =>
+          action === `provider_subscription.credential.${kind}` && resource?.endsWith(accountSlotId)
+      );
+      expect(changes).toMatchObject([{ outcome: 'succeeded' }]);
+      await expect(credentials.read(PROVIDER)).rejects.toMatchObject(waits);
+      expect(await accounts.getStatus(pair)).toMatchObject({
+        status: 'unavailable',
+        message: expect.stringContaining('unlocked again'),
+      });
+      await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+      expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-new' });
+      expect(await accounts.getStatus(pair)).toMatchObject({ status: 'logged_in' });
+    }
+  );
 
   // The anchor is A-VLT-13 in docs/core/vault.md.
   it.each(['file', 'record'] as const)(

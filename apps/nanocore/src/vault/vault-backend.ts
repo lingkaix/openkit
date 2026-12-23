@@ -33,6 +33,7 @@ export type VaultBackendErrorCode =
   | 'backend-unavailable'
   | 'reference-not-found'
   | 'reference-revoked'
+  | 'unlock-required'
   | 'vault-locked'
   | 'version-expired';
 
@@ -92,6 +93,13 @@ export interface VaultResolveInput {
   readonly owner?: Pick<VaultListReferencesInput, 'ownerScope' | 'workspaceId' | 'userId'>;
 }
 
+/** Whose secret a reference is, as its files say it. */
+export const vaultOwnerOf = ({ ownerScope, workspaceId, userId }: VaultReferenceRecord) => ({
+  ownerScope,
+  ...(workspaceId === null ? {} : { workspaceId }),
+  ...(userId === null ? {} : { userId }),
+});
+
 /** Input used to store initial secret material. */
 export interface VaultStoreInput {
   /** Stable vault reference id. */
@@ -142,8 +150,8 @@ export interface VaultListReferencesInput {
  * Its files are read and written off the main thread. A refusal is a `VaultBackendError`.
  *
  * The metadata of Core decides every change. The files prepare a version that nobody can use before
- * that, and publish or erase afterwards. What a file step leaves is finished at the next unlock, so
- * it never changes the outcome of a change.
+ * that, and publish or erase afterwards. What a file step leaves is finished at the next unlock. Until
+ * then, a version that is stored and not published refuses each use with `unlock-required`.
  */
 export interface VaultBackend {
   /** Concrete backend kind. */
@@ -152,12 +160,16 @@ export interface VaultBackend {
   health(): VaultBackendHealth;
   /** Resolves one secret material version. The caller owns the bytes. */
   resolve(input: VaultResolveInput): Promise<VaultSecretMaterial>;
+  /** Refuses as `resolve` does, and gives nobody the secret. */
+  check(input: VaultResolveInput): Promise<void>;
   /**
    * Stores the material of a new reference, or of an imported one that has none, when `commit` stores
    * the reference. A failure of `commit` is thrown as it is.
+   *
+   * @throws VaultChangeUnpublishedError when the change is made and its files cannot follow.
    */
   store(input: VaultStoreInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
-  /** Gives a reference a new current version when `commit` stores it. */
+  /** Gives a reference a new current version when `commit` stores it, with the same failures. */
   rotate(input: VaultRotateInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
   /** Destroys the material of a reference that Core has withdrawn. It never fails the withdrawal. */
   erase(input: VaultEraseInput): Promise<void>;
@@ -200,6 +212,29 @@ export class VaultChangeUnknownError extends OperationError {
     message = 'Nobody knows whether this change of the Vault was made. Inspect the inventory before a new request.'
   ) {
     super('recovery_required', message, 409, options);
+  }
+}
+
+/** A secret was changed and its files could not follow, so nobody can use it before the next unlock. */
+export class VaultUnlockRequiredError extends OperationError {
+  constructor(options: ErrorOptions, what = 'This secret was changed.') {
+    super(
+      'vault_unlock_required',
+      `${what} The secret can be used after the Vault is unlocked again.`,
+      409,
+      options
+    );
+  }
+}
+
+/** The change that was asked for is made, and its secret waits for the next unlock. */
+export class VaultChangeUnpublishedError extends VaultUnlockRequiredError {
+  constructor(
+    /** The reference as the change stored it. */
+    readonly reference: VaultReferenceRecord,
+    options: ErrorOptions
+  ) {
+    super(options, 'This change of the Vault was made.');
   }
 }
 
@@ -315,6 +350,10 @@ class LockedVaultBackend implements VaultBackend {
   }
 
   public async resolve(): Promise<never> {
+    throw this.lockedError();
+  }
+
+  public async check(): Promise<never> {
     throw this.lockedError();
   }
 

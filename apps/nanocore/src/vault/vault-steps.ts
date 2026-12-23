@@ -36,6 +36,8 @@ export type VaultUse =
   /** Makes the store when there is none, and removes what interrupted writes left. */
   | { readonly kind: 'open' }
   | { readonly kind: 'resolve'; readonly input: VaultResolveInput }
+  /** Refuses as `resolve` does, and gives no secret. */
+  | { readonly kind: 'check'; readonly input: VaultResolveInput }
   | { readonly kind: 'list'; readonly input: VaultListReferencesInput }
   /** Tells what the files of every reference say, for a comparison with what Core knows. */
   | { readonly kind: 'inspect' }
@@ -82,6 +84,7 @@ export const changesVault = ({ kind }: Pick<VaultStep, 'kind'>): boolean =>
   kind !== 'load-key' &&
   kind !== 'check-key' &&
   kind !== 'resolve' &&
+  kind !== 'check' &&
   kind !== 'list' &&
   kind !== 'inspect';
 
@@ -140,6 +143,11 @@ function run(step: VaultStep): VaultStepAnswer {
     }
     case 'resolve':
       return withExpired(files, () => ({ secret: ownBuffer(files.resolve(step.input)) }));
+    case 'check':
+      return withExpired(files, () => {
+        files.check(step.input);
+        return {};
+      });
     case 'list':
       return withExpired(files, () => ({ references: files.listReferences(step.input) }));
     case 'inspect':

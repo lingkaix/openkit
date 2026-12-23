@@ -171,6 +171,18 @@ describe('an unlocked Vault', () => {
     expect(await read(vault)).toBe('second');
   });
 
+  it('gives the new version to a use that comes between the commit and its files', async () => {
+    const vault = await state.unlock({ masterKey: KEY });
+    const reference = await store(vault);
+    let early: Promise<string> | undefined;
+    await vault.rotate({ reference, material: 'second' }, async (currentVersion) => {
+      const stored = await commitNext(reference, currentVersion);
+      early = read(vault, currentVersion);
+      return stored;
+    });
+    expect(await early).toBe('second');
+  });
+
   it('makes one of two changes that expect the same version', async () => {
     const vault = await state.unlock({ masterKey: KEY });
     const reference = await store(vault);
@@ -191,7 +203,8 @@ describe('an unlocked Vault', () => {
       const [stored] = await Promise.allSettled([store(vault), shutdownFileWorker(waitMs)]);
       state.lock();
       const next = await newState().unlock({ masterKey: KEY });
-      const isStored = stored.status === 'fulfilled';
+      const isStored =
+        stored.status === 'fulfilled' || stored.reason.code === 'vault_unlock_required';
       expect(await use(next)).toBe(isStored ? SECRET : 'reference-not-found');
       expect(existsSync(secretDir())).toBe(isStored);
     }

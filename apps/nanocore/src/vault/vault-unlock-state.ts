@@ -9,6 +9,7 @@ import {
   isUnknownVaultEnd,
   type VaultBackend,
   VaultBackendError,
+  VaultChangeUnpublishedError,
   type VaultEntryMetadata,
   type VaultEraseInput,
   type VaultListReferencesInput,
@@ -17,6 +18,7 @@ import {
   type VaultRotateInput,
   type VaultSecretMaterial,
   type VaultStoreInput,
+  vaultOwnerOf,
 } from './vault-backend.js';
 import type { VaultReferenceRecord } from './vault-references.js';
 import {
@@ -112,6 +114,8 @@ class VaultKey {
 }
 
 const LOCKED = 'Vault backend is locked.';
+/** How often a change asks for the publication of its version. */
+const PUBLISH_ATTEMPTS = 3;
 
 class ProcessVaultUnlockState implements VaultUnlockState {
   readonly #input: CreateVaultUnlockStateInput;
@@ -246,7 +250,22 @@ class UnlockedVault implements VaultBackend {
   }
 
   async resolve(input: VaultResolveInput): Promise<Uint8Array> {
-    return (await this.#run({ kind: 'resolve', input })).secret!;
+    return (await this.#use({ kind: 'resolve', input })).secret!;
+  }
+
+  async check(input: VaultResolveInput): Promise<void> {
+    await this.#use({ kind: 'check', input });
+  }
+
+  /** A version that is stored and not published can belong to a change that runs now. */
+  async #use(use: VaultUse): Promise<VaultStepAnswer> {
+    try {
+      return await this.#run(use);
+    } catch (error) {
+      if (!(error instanceof VaultBackendError) || error.code !== 'unlock-required') throw error;
+      await this.#inTurn(async () => {});
+      return this.#run(use);
+    }
   }
 
   async listReferences(
@@ -272,13 +291,19 @@ class UnlockedVault implements VaultBackend {
     { reference, material }: VaultRotateInput,
     commit: CommitVaultVersion
   ): Promise<VaultReferenceRecord> {
-    return this.#change(reference.referenceId, material, ownerOf(reference), commit, (known) => {
-      if (known?.status !== 'active')
-        throw new VaultBackendError('reference-revoked', 'Vault reference is not active.');
-      if (known.currentVersion !== reference.currentVersion)
-        throw new VaultBackendError('version-expired', 'Vault material generation changed.');
-      return known.currentVersion;
-    });
+    return this.#change(
+      reference.referenceId,
+      material,
+      vaultOwnerOf(reference),
+      commit,
+      (known) => {
+        if (known?.status !== 'active')
+          throw new VaultBackendError('reference-revoked', 'Vault reference is not active.');
+        if (known.currentVersion !== reference.currentVersion)
+          throw new VaultBackendError('version-expired', 'Vault material generation changed.');
+        return known.currentVersion;
+      }
+    );
   }
 
   async erase(input: VaultEraseInput): Promise<void> {
@@ -304,7 +329,7 @@ class UnlockedVault implements VaultBackend {
   /**
    * Prepares a version, lets Core commit it, and publishes it. Only the commit decides: when it fails,
    * the version is discarded, and when nobody knows how it ended, the version waits for the next
-   * change or unlock, which reads what Core stored.
+   * unlock, which reads what Core stored.
    *
    * @param requireBase Checks the reference as it is now, and answers with its committed version.
    */
@@ -318,12 +343,6 @@ class UnlockedVault implements VaultBackend {
     // The caller may wipe its material as soon as this returns.
     const bytes = bytesOf(material);
     return this.#inTurn(async () => {
-      const leftover = (kind: 'publish' | 'discard', version: number) =>
-        this.#run({ kind, input: { referenceId, version } }).then(
-          (answer) => this.#learn(answer),
-          // The secret is changed or not, whatever its files say. The next unlock finishes them.
-          (error) => logRedactedErrorCause('vault_files_unsettled', error)
-        );
       try {
         const committedVersion = requireBase(
           await getVaultReferenceOffMain(this.#input.dataRoot, metadata, referenceId)
@@ -337,15 +356,34 @@ class UnlockedVault implements VaultBackend {
         );
         const [committed] = await Promise.allSettled([commit(version!)]);
         if (committed.status === 'rejected') {
-          if (!isUnknownVaultEnd(committed.reason)) await leftover('discard', version!);
+          if (!isUnknownVaultEnd(committed.reason))
+            await this.#run({ kind: 'discard', input: { referenceId, version: version! } }).catch(
+              // Nobody can use it, and the next change or unlock discards it.
+              (error) => logRedactedErrorCause('vault_files_unsettled', error)
+            );
           throw committed.reason;
         }
-        await leftover('publish', version!);
+        await this.#publish(committed.value);
         return committed.value;
       } finally {
         if (bytes.byteLength) bytes.fill(0);
       }
     });
+  }
+
+  /** Makes the version that a change stored the current one in its files. A repetition is harmless. */
+  async #publish(reference: VaultReferenceRecord): Promise<void> {
+    const { referenceId, currentVersion: version } = reference;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        this.#learn(await this.#run({ kind: 'publish', input: { referenceId, version } }));
+        return;
+      } catch (cause) {
+        logRedactedErrorCause('vault_files_unsettled', cause);
+        if (attempt === PUBLISH_ATTEMPTS)
+          throw new VaultChangeUnpublishedError(reference, { cause });
+      }
+    }
   }
 
   async #readAll(): Promise<void> {
@@ -438,13 +476,6 @@ function granted(answer: VaultStepAnswer): VaultStepAnswer {
 /** The bytes of a secret in a buffer that one step owns. */
 const bytesOf = (material: VaultSecretMaterial): Uint8Array<ArrayBuffer> =>
   typeof material === 'string' ? new TextEncoder().encode(material) : new Uint8Array(material);
-
-/** Whose secret a reference is, as its files say it. */
-const ownerOf = ({ ownerScope, workspaceId, userId }: VaultReferenceRecord) => ({
-  ownerScope,
-  ...(workspaceId === null ? {} : { workspaceId }),
-  ...(userId === null ? {} : { userId }),
-});
 
 /** Runs work one after the other, in the order in which it was asked. */
 type InTurn = <T>(work: () => Promise<T>) => Promise<T>;

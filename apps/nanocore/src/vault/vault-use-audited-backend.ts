@@ -5,7 +5,12 @@ import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { VaultUseOwnerScope, VaultUseResolvingPath } from '../storage/schema/index.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
-import { type VaultBackend, VaultBackendError, type VaultSecretMaterial } from './vault-backend.js';
+import {
+  type VaultBackend,
+  VaultBackendError,
+  type VaultSecretMaterial,
+  vaultOwnerOf,
+} from './vault-backend.js';
 import type { VaultReferenceRecord } from './vault-references.js';
 import {
   createVaultUseRecordOffMain,
@@ -103,15 +108,10 @@ class AuditedVaultUse implements VaultUseAuditedBackend {
         use.version
       );
       version = reference.currentVersion;
-      const { ownerScope, workspaceId, userId } = reference;
       material = await this.input.backend.resolve({
         referenceId: use.referenceId,
         version,
-        owner: {
-          ownerScope,
-          ...(workspaceId === null ? {} : { workspaceId }),
-          ...(userId === null ? {} : { userId }),
-        },
+        owner: vaultOwnerOf(reference),
       });
     } catch (error) {
       if (error instanceof VaultBackendError)

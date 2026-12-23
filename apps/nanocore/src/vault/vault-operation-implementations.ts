@@ -67,6 +67,7 @@ import {
   VaultFailureUnrecordedError,
 } from './recorded-vault-change.js';
 import { isServerMcpReference } from './server-mcp-authority.js';
+import { isUsableSecret } from './usable-secret.js';
 import {
   prepareVaultAdminAudit,
   recordVaultAdminAuditEvent,
@@ -1352,29 +1353,6 @@ export function createVaultOperationImplementations(dependencies: {
       // A repeated revocation asks again for the proof that no Worker has the secret any more.
       if (reference.status !== 'active' && !(action === 'revoke' && reference.status === 'revoked'))
         return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
-      /** A grant is for a secret that can be used now. */
-      const requireUsableSecret = async () => {
-        const [inventory] = await backend.listReferences({
-          ownerScope: 'workspace',
-          workspaceId,
-          referenceId,
-        });
-        if (
-          !inventory ||
-          inventory.revoked ||
-          inventory.currentVersion !== reference.currentVersion ||
-          inventory.backendKind !== reference.backendKind ||
-          reference.backendKind !== backend.kind ||
-          inventory.workspaceId !== workspaceId ||
-          inventory.userId !== undefined ||
-          inventory.providerSubscriptionAccount !== undefined ||
-          reference.userId !== null ||
-          reference.backendLocator !==
-            `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`
-        ) {
-          return vaultFailure('Vault storage requires inspection.', 'vault_recovery_required', 409);
-        }
-      };
       if (action === 'revoke') {
         const owner = { ownerScope: 'workspace', workspaceId } as const;
         const result = await withdraw(
@@ -1385,7 +1363,8 @@ export function createVaultOperationImplementations(dependencies: {
         return projectReference(result);
       }
       if (action === 'grant') {
-        await requireUsableSecret();
+        if (!(await isUsableSecret(backend, reference)))
+          return vaultFailure('Vault storage requires inspection.', 'vault_recovery_required', 409);
         if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
           return vaultFailure('Grant expiry must be in the future.', 'invalid_request', 400);
         if (input.injectionPath === 'runtime-env' && reference.secretKind !== 'github-token')
