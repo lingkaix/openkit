@@ -5,6 +5,7 @@
 use std::process::{Child, Command};
 
 use super::*;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 use crate::epoch_runtime::MemberFailureSignal;
 use crate::exec_core::EpochCancelToken;
 use crate::observe::InspectionState;
@@ -20,8 +21,7 @@ fn runs(pid: u32) -> bool {
 
 /// Ends one Epoch through `end` and requires an untouched Epoch at the moment of the signal.
 fn assert_signal_comes_first(name: &str, end: impl FnOnce(EpochMemberMonitor, u32)) {
-    let root = std::env::temp_dir().join(format!("nanohost-order-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&root).expect("create fixture root");
+    let root = FixtureRoot::new(name);
     let (first, second) = (member(), member());
     let (first_pid, second_pid) = (first.id(), second.id());
     let inspection = InspectionState::new(
@@ -38,7 +38,7 @@ fn assert_signal_comes_first(name: &str, end: impl FnOnce(EpochMemberMonitor, u3
     let monitor = EpochMemberMonitor::start_with_signal(
         vec![first, second],
         None,
-        root.join("fence-started"),
+        root.0.join("fence-started"),
         Some(Arc::clone(&inspection)),
         MemberFailureSignal::with_cancel_token(token),
     );
@@ -49,7 +49,6 @@ fn assert_signal_comes_first(name: &str, end: impl FnOnce(EpochMemberMonitor, u3
     assert_eq!(seen, (true, true), "{name}: (inspection open, member runs)");
     assert!(!inspection.is_open(), "{name}: inspection closes");
     assert!(!runs(second_pid), "{name}: member stops");
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

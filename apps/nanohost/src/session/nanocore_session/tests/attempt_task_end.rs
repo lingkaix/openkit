@@ -4,6 +4,7 @@
 //! guard fails its own case. The HTTP/2 driver has its witnesses in the live inspection tests.
 
 use super::*;
+use crate::boundary_tests::session_test_peer::FixtureRoot;
 
 fn failure() -> OuterSessionFailure {
     OuterSessionFailure::reconnect(
@@ -166,7 +167,7 @@ async fn a_failed_readiness_commit_ends_its_session() {
     server.abort();
 }
 
-/// A real receipt store below `root`. Without that directory it cannot record a readiness.
+/// A real receipt store below `root`. Without its directory it cannot record a readiness.
 fn receipts_in(root: &std::path::Path) -> crate::exec_core::SharedReceiptStore {
     let (context, _) = test_outer_credentials();
     let store = crate::exec_core::ReceiptStore::open(
@@ -182,10 +183,8 @@ fn receipts_in(root: &std::path::Path) -> crate::exec_core::SharedReceiptStore {
 
 #[tokio::test]
 async fn a_failed_handshake_or_readiness_write_ends_its_session() {
-    let root = std::env::temp_dir().join(format!("nanohost-task-end-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("create fixture root");
-    let receipts = receipts_in(&root);
+    let root = FixtureRoot::new("task-end");
+    let receipts = receipts_in(&root.0);
 
     let member_failure = MemberFailureSignal::new();
     let mut attempt = SessionAttempt::new(&member_failure, &receipts, None, |_| {});
@@ -196,7 +195,7 @@ async fn a_failed_handshake_or_readiness_write_ends_its_session() {
     assert!(result.is_err());
     assert!(attempt.liveness.is_closed());
 
-    std::fs::remove_dir_all(&root).expect("lose the receipt store");
+    std::fs::remove_dir_all(root.0.join("receipts")).expect("lose the receipt store");
     let liveness = SessionLiveness::new_standalone();
     let (register, registered) = std::sync::mpsc::channel();
     readiness_ack::ReadinessAckRecorder::new(receipts, liveness.clone(), move |slot| {
