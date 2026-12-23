@@ -6,24 +6,25 @@ import { disposeCores, fixtureRoot, ok, seedTeam, startCore } from './test-suppo
 afterAll(disposeCores);
 
 describe('A-EVO-44 retired and unknown operation HTTP boundary', () => {
-  it('omits retired administration.report-prepare from OpenAPI and returns typed ApiError JSON for unmatched operation POSTs while keeping live and non-operation routes intact', async () => {
+  it('omits retired operations from OpenAPI and returns typed ApiError JSON for unmatched operation POSTs while keeping live and non-operation routes intact', async () => {
     const localRoot = await fixtureRoot();
     const localCore = await startCore({ dataRoot: localRoot, mode: 'local' });
 
-    // 1. OpenAPI discovery omits the retired operation and its stability entry.
+    // 1. OpenAPI discovery omits each retired operation and its stability entry.
     const openApiRes = await localCore.send('/api/openapi.json', { method: 'GET' });
     expect(openApiRes.status).toBe(200);
     const openApi = (await openApiRes.json()) as {
       paths: Record<string, unknown>;
       'x-openkit-operation-stability': Record<string, unknown>;
     };
-    expect(openApi.paths['/api/app/operations/administration.report-prepare']).toBeUndefined();
-    expect(
-      openApi['x-openkit-operation-stability']['administration.report-prepare']
-    ).toBeUndefined();
+    const retired = ['administration.report-prepare', 'workspace.deleted-recover'];
+    for (const opId of retired) {
+      expect(openApi.paths[`/api/app/operations/${opId}`]).toBeUndefined();
+      expect(openApi['x-openkit-operation-stability'][opId]).toBeUndefined();
+    }
 
-    // 2. Posting to the retired operation and to any unknown operation returns typed JSON ApiError.
-    for (const opId of ['administration.report-prepare', 'unknown.never-existed']) {
+    // 2. Posting to a retired operation and to any unknown operation returns typed JSON ApiError.
+    for (const opId of [...retired, 'unknown.never-existed']) {
       const response = await localCore.send(`/api/app/operations/${opId}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

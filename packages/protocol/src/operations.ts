@@ -70,7 +70,6 @@ export type OperationTarget =
         | 'automation'
         | 'workspace-deletion'
         | 'workspace-schema'
-        | 'deleted-workspace'
         | 'deployment'
         | 'configured-runtime-target';
     }
@@ -2014,20 +2013,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.lifecycle',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'workspace',
-      group: 'workspace',
-    },
-  },
-  'workspace.deleted-recover': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: true,
-    policyOperation: 'workspace.write',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',

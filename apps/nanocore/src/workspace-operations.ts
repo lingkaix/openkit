@@ -102,7 +102,6 @@ import {
   abandonWorkspaceRecovery,
   finishWorkspaceRecovery,
   inspectWorkspaceRecovery,
-  refuseDeletedWorkspaceRecovery,
   retireQuarantinedWorkspace,
 } from './workspace-recovery-service.js';
 import type { ReloadRestoredWorkspace } from './workspace-restore-steps.js';
@@ -1780,19 +1779,6 @@ export function createWorkspaceOperations(
         return await retireQuarantinedWorkspace(dataRoot, {
           caller: userCaller(actor, context),
           request: value,
-        });
-      } catch (error) {
-        throwWorkspaceError(error);
-      }
-    },
-
-    'workspace.deleted-recover': async (value, context) => {
-      try {
-        const actor = publicOperationActor(context);
-        await context.recheckAdmission?.();
-        return await refuseDeletedWorkspaceRecovery(dataRoot, {
-          caller: userCaller(actor, context),
-          workspaceId: value.workspaceId,
         });
       } catch (error) {
         throwWorkspaceError(error);

@@ -72,15 +72,13 @@ describe('operation disposition guard', () => {
     }
   });
 
-  it.each(['workspace.delete', 'workspace.deleted-recover'])(
-    'publishes %s through selected Workspace settings',
-    (key) => {
-      expect(OPERATION_DISPOSITIONS.find((row) => row.key === key)).toEqual({
-        key,
-        disposition: { kind: 'live', surface: 'settings' },
-      });
-    }
-  );
+  it('publishes workspace.delete through selected Workspace settings', () => {
+    const key = 'workspace.delete';
+    expect(OPERATION_DISPOSITIONS.find((row) => row.key === key)).toEqual({
+      key,
+      disposition: { kind: 'live', surface: 'settings' },
+    });
+  });
 
   it('fails a missing key, a duplicate key, and an unknown disposition', () => {
     const [sample, ...rest] = OPERATION_DISPOSITIONS;

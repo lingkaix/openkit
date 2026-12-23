@@ -23,8 +23,6 @@ import type { OperationDefinition } from './operation-contract.js';
 import {
   ListWorkspaceInvitationsResponseSchema,
   ListWorkspaceMembersResponseSchema,
-  RecoverDeletedWorkspaceRequestSchema,
-  RecoverDeletedWorkspaceResponseSchema,
   WorkspaceAccessRecoveryResponseSchema,
   WorkspaceDeletionResponseSchema,
   WorkspaceInvitationMutationResponseSchema,
@@ -319,22 +317,6 @@ export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = {
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace-deletion' },
     policyOperation: 'workspace.lifecycle',
-    mutating: true,
-  },
-  'workspace.deleted-recover': {
-    stability: 'settled',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    description: 'Restore the original deleted Workspace from its final operational backup.',
-    inputSchema: RecoverDeletedWorkspaceRequestSchema.safeExtend({
-      workspaceId: WorkspaceIdSchema,
-    }),
-    outputSchema: RecoverDeletedWorkspaceResponseSchema,
-    credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'user' },
-    target: { kind: 'deleted-workspace' },
-    policyOperation: 'workspace.write',
     mutating: true,
   },
 } as const satisfies Record<string, OperationDefinition>;

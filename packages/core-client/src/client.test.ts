@@ -1199,20 +1199,6 @@ function serverVaultUseRecordsResponse() {
   };
 }
 
-/** Returns one safe deleted-Workspace recovery projection. */
-function deletedWorkspaceRecoveryResponse() {
-  return {
-    command: 'restore',
-    disposition: 'restored',
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    currentRevision: 2,
-    selection: { kind: 'admission', requestId },
-    droppedSourceMemberIds: [],
-    restrictedRecovery: false,
-    nextAction: 'none',
-  };
-}
-
 /** Returns one interrupted worker recovery row. */
 function interruptedWorkerState() {
   return {
@@ -2791,22 +2777,6 @@ describe('createCoreClient', () => {
         methodPath: 'POST /api/app/operations/workspace.delete',
         response: workspaceDeletionResponse(),
         status: 202,
-      },
-      {
-        body: {
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          deletionRequestId: '00000000-0000-4000-8000-000000000002',
-        },
-        invoke: (client) =>
-          client.operations['workspace.deleted-recover']({
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            ...{
-              deletionRequestId: '00000000-0000-4000-8000-000000000002',
-              requestId,
-            },
-          }),
-        methodPath: 'POST /api/app/operations/workspace.deleted-recover',
-        response: deletedWorkspaceRecoveryResponse(),
       },
     ];
     const routes = Object.fromEntries(

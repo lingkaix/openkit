@@ -36,7 +36,7 @@ The record of the restore in the Core database decides what happened, never the 
 
 These operations and the backup operations are decided by the authority over the server alone. Core reads no member of the named Workspace for them, because its database can be the thing that is broken.
 
-`workspace.deleted-recover` refuses before any effect: an administrator and the owner that the registry names get `deleted_workspace_final`, and everybody else is denied. Deleted is a final state in the lifecycle contract. Whether a deleted Workspace can come back is an open question for the engineer.
+Deleted is a final state in the lifecycle contract, and this record does not change it. `20261223-retire_workspace_deleted_recover.md` retires `workspace.deleted-recover`.
 
 ## Premises
 
@@ -48,7 +48,7 @@ These operations and the backup operations are decided by the authority over the
 - `workspace.recovery-inspect`, `workspace.recovery-finish` and `workspace.recovery-abandon`: the optional output `reason`.
 - `WorkspaceFactPatch` in `apps/nanocore/src/storage/lifecycle-bindings-workspace.ts`: the fact `retired`, which sets the existing status of an Active Workspace.
 - The recorded intent of W7: the additive optional member `acceptDamagedState`. The recorded intent of W1: the additive optional member `finishedBy`. The recorded intent of W2 names the person and the request when a person abandons a restore.
-- The refusals `workspace_not_quarantined` and `deleted_workspace_final`.
+- The refusal `workspace_not_quarantined`.
 - `apps/nanocore/src/workspace-recovery.test.ts`: owns the cases.
 
 ## Reasoning

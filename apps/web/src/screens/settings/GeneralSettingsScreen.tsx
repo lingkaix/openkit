@@ -5,7 +5,6 @@ import {
   parseWorkspaceSharingError,
   type WorkspaceRecord,
 } from '@openkit/core-client';
-import type { WorkspaceSnapshotReport } from '@openkit/protocol/retained';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
@@ -28,7 +27,6 @@ import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../wor
 import {
   useCurrentWorkspaceId,
   useDeleteWorkspace,
-  useRecoverDeletedWorkspace,
   useRefreshWorkspaceDiscovery,
   useSettingsWorkspace,
   useUpdateWorkspaceName,
@@ -47,7 +45,6 @@ export function GeneralSettingsScreen() {
   const workspace = useSettingsWorkspace(workspaceId);
   const updateName = useUpdateWorkspaceName(workspaceId);
   const deleteWorkspace = useDeleteWorkspace();
-  const recoverWorkspace = useRecoverDeletedWorkspace();
   const summaries = useWorkspaceSummaries();
   const { failed: disconnected } = useConnection();
 
@@ -77,7 +74,6 @@ export function GeneralSettingsScreen() {
 
   function closeLifecycleOutcome() {
     deleteWorkspace.reset();
-    recoverWorkspace.reset();
   }
 
   const dirty = Boolean(workspace.data && displayName.trim() !== workspace.data.name);
@@ -100,8 +96,6 @@ export function GeneralSettingsScreen() {
         <WorkspaceDeletionOutcome
           deletion={deletionOutcome}
           deleteVariables={deletionVariables}
-          disconnected={disconnected}
-          recoverWorkspace={recoverWorkspace}
           onDone={closeLifecycleOutcome}
         />
       ) : loading ? (
@@ -250,7 +244,7 @@ function WorkspaceLifecycleSection({
           <p className="mt-1 text-xs text-fg-muted">
             {personal
               ? 'A personal home cannot be deleted.'
-              : 'Deleting removes this Workspace for every member. The server keeps a final operational backup for governed recovery.'}
+              : 'Deleting removes this Workspace for every member. This cannot be undone.'}
           </p>
         </div>
         {personal ? (
@@ -358,8 +352,7 @@ function DeleteWorkspaceDialog({
         closeLabel={deleteWorkspace.isPending ? undefined : 'Close delete confirmation'}
       >
         <p>
-          Delete {workspace.name}? This removes the Workspace for every member. The server keeps a
-          final operational backup for governed recovery.
+          Delete {workspace.name}? This removes the Workspace for every member and cannot be undone.
         </p>
         <TextField
           label="Type the Workspace name"
@@ -369,11 +362,7 @@ function DeleteWorkspaceDialog({
           description={`Enter ${workspace.name} exactly.`}
         />
         {errorForWorkspace ? (
-          <LifecycleFailure
-            error={errorForWorkspace}
-            operation="delete"
-            onRefresh={refreshAfterConflict}
-          />
+          <LifecycleFailure error={errorForWorkspace} onRefresh={refreshAfterConflict} />
         ) : null}
         <DialogFooter>
           <Button slot="close" variant="secondary" isDisabled={deleteWorkspace.isPending}>
@@ -388,12 +377,10 @@ function DeleteWorkspaceDialog({
   );
 }
 
-/** Result and exact recovery entry for one deletion command issued from this screen. */
+/** Result of one deletion command issued from this screen. */
 function WorkspaceDeletionOutcome({
   deletion,
   deleteVariables,
-  disconnected,
-  recoverWorkspace,
   onDone,
 }: {
   deletion: WorkspaceDeletionState;
@@ -401,59 +388,21 @@ function WorkspaceDeletionOutcome({
     workspaceId: string;
     workspaceName: string;
   };
-  disconnected: boolean;
-  recoverWorkspace: ReturnType<typeof useRecoverDeletedWorkspace>;
   onDone: () => void;
 }) {
-  const recovery: WorkspaceSnapshotReport | null =
-    recoverWorkspace.data?.workspaceId === deletion.workspaceId ? recoverWorkspace.data : null;
-  const recovered =
-    recovery?.disposition === 'restored' &&
-    recovery.nextAction === 'none' &&
-    !recoverWorkspace.isError;
   const blocked = deletion.status === 'active' && deletion.phase === 'blocked';
   const deleted = deletion.status === 'deleted';
 
-  const recoverInFlight = useRef(false);
-
-  function recover() {
-    if (disconnected || recoverWorkspace.isPending || recoverInFlight.current) return;
-    recoverInFlight.current = true;
-    const prior = recoverWorkspace.variables;
-    const sameRequest =
-      prior?.workspaceId === deletion.workspaceId && prior.deletionRequestId === deletion.requestId;
-    recoverWorkspace.mutate(
-      {
-        workspaceId: deletion.workspaceId,
-        deletionRequestId: deletion.requestId,
-        requestId: sameRequest ? prior.requestId : createRequestId(),
-      },
-      {
-        onSettled: () => {
-          recoverInFlight.current = false;
-        },
-      }
-    );
-  }
-
-  const title = recovered
-    ? 'Workspace recovered'
-    : blocked
-      ? 'Deletion blocked'
-      : deleted
-        ? recovery?.nextAction === 'finish'
-          ? 'Recovery pending'
-          : 'Workspace deleted'
-        : 'Deletion in progress';
-  const message = recovered
-    ? `${deleteVariables.workspaceName} is available again.`
-    : blocked
-      ? `${deleteVariables.workspaceName} was not deleted. Resolve the blocker before starting a new deletion request.`
-      : deleted
-        ? recovery?.nextAction === 'finish'
-          ? 'The server proved the recovery candidate but has not finished activation. Finish the exact recovery request.'
-          : `${deleteVariables.workspaceName} was deleted. The final operational backup can restore the original Workspace.`
-        : `${deleteVariables.workspaceName} has a recorded deletion request in phase ${deletion.phase}.`;
+  const title = blocked
+    ? 'Deletion blocked'
+    : deleted
+      ? 'Workspace deleted'
+      : 'Deletion in progress';
+  const message = blocked
+    ? `${deleteVariables.workspaceName} was not deleted. Resolve the blocker before starting a new deletion request.`
+    : deleted
+      ? `${deleteVariables.workspaceName} was deleted.`
+      : `${deleteVariables.workspaceName} has a recorded deletion request in phase ${deletion.phase}.`;
 
   return (
     <section className="flex flex-col gap-3" aria-labelledby="workspace-deletion-outcome">
@@ -472,18 +421,10 @@ function WorkspaceDeletionOutcome({
             {deletion.phase}
           </p>
         </div>
-        {recoverWorkspace.isError ? (
-          <LifecycleFailure error={recoverWorkspace.error} operation="recover" onRetry={recover} />
-        ) : null}
         <div className="flex flex-wrap justify-end gap-2">
           <Button variant="secondary" onPress={onDone}>
             Done
           </Button>
-          {!recovered && deleted ? (
-            <Button isDisabled={disconnected || recoverWorkspace.isPending} onPress={recover}>
-              {recovery?.nextAction === 'finish' ? 'Finish recovery' : 'Recover Workspace'}
-            </Button>
-          ) : null}
         </div>
       </Card>
     </section>
@@ -501,12 +442,10 @@ function isTerminalDeleteRefusal(error: unknown): boolean {
 /** Safe lifecycle failure projection; raw transport and server text never render. */
 function LifecycleFailure({
   error,
-  operation,
   onRefresh,
   onRetry,
 }: {
   error: unknown;
-  operation: 'delete' | 'recover';
   onRefresh?: () => void;
   onRetry?: () => void;
 }) {
@@ -564,24 +503,7 @@ function LifecycleFailure({
     return <InlineAlert message="Recovery requires operator inspection." />;
   }
   if (error instanceof ApiCallError && error.status === 409) {
-    return (
-      <InlineAlert
-        message={
-          operation === 'delete'
-            ? 'Deletion conflicts with the current Workspace state.'
-            : 'Recovery conflicts with the current Workspace state.'
-        }
-      />
-    );
+    return <InlineAlert message="Deletion conflicts with the current Workspace state." />;
   }
-  return (
-    <InlineAlert
-      message={
-        operation === 'delete'
-          ? "Couldn't delete that Workspace."
-          : "Couldn't recover that Workspace."
-      }
-      onRetry={onRetry}
-    />
-  );
+  return <InlineAlert message="Couldn't delete that Workspace." onRetry={onRetry} />;
 }

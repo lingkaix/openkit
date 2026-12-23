@@ -392,35 +392,3 @@ describe('a Workspace that Core cannot trust', () => {
     }
   });
 });
-
-describe('a deleted Workspace', () => {
-  it('stays deleted, and Core says that it cannot bring it back', async () => {
-    const core = await start(await copyRoot(archived));
-    const { workspaceId, owner, member, outsider } = team;
-    const { items } = ok(await call(core, 'workspace.list', {}, owner.session));
-    const { registryRevision } = items.find(
-      ({ workspace }: { workspace: { id: string } }) => workspace.id === workspaceId
-    );
-    ok(
-      await call(core, 'workspace.delete', {
-        workspaceId,
-        expectedRegistryRevision: registryRevision,
-        confirmation: `permanently-delete-workspace:${workspaceId}:${registryRevision}`,
-      })
-    );
-    const recover = (caller?: Caller) =>
-      call(
-        core,
-        'workspace.deleted-recover',
-        { workspaceId, requestId: randomUUID(), deletionRequestId: randomUUID() },
-        caller
-      );
-    for (const caller of [owner.session, undefined]) {
-      const reply = await recover(caller);
-      expect([reply.status, reply.body.code]).toEqual([409, 'deleted_workspace_final']);
-    }
-    for (const caller of [member.session, outsider.session])
-      expect((await recover(caller)).status).toBe(403);
-    expect(core.output()).not.toMatch(/have no owner.*workspace\./);
-  });
-});

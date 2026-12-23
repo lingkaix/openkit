@@ -722,7 +722,6 @@ export function evaluateProductAuthorization(
     | {
         readonly kind: 'workspace';
         readonly workspaceId: string;
-        readonly deletedRecovery?: true;
         readonly deletionAccess?: true;
       },
   operation: string,
@@ -887,7 +886,6 @@ function readProductAuthorizationInput(
     | {
         readonly kind: 'workspace';
         readonly workspaceId: string;
-        readonly deletedRecovery?: true;
         readonly deletionAccess?: true;
       },
   operation: string,
@@ -925,20 +923,6 @@ function readProductAuthorizationInput(
                       isUserActiveFromAuthority(authority, row.ownerUserId),
                     owner: row?.ownerUserId === actor.userId,
                     pending,
-                  };
-                })(),
-              }
-            : {}),
-          ...(target.deletedRecovery
-            ? {
-                deletedRecovery: (() => {
-                  const row = workspaceRegistryRowFromAuthority(authority, target.workspaceId);
-                  return {
-                    ownerActive:
-                      !!row &&
-                      ['deleted', 'active'].includes(row.status) &&
-                      isUserActiveFromAuthority(authority, row.ownerUserId),
-                    originalOwner: row?.ownerUserId === actor.userId,
                   };
                 })(),
               }

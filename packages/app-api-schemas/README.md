@@ -353,7 +353,7 @@ Authorized Workspace summaries are closed projections. Obsolete access-tier fiel
 
 Knowledge Manager answer citations require exact page revision/contentDigest, authorized pinned-read observedAt, and structured sourceCitations with existing ownerScope/sourceId/contentDigest. Observation time describes the read, not Notebook publication; unresolved proof strings supply no exact Source citation.
 
-`workspace.deleted-recover` keeps its definition, and this version of Core refuses it with `deleted_workspace_final`, because Deleted is a final state. Deletion progress names `recoveryBackupId`; no private capture inventory or filesystem path is exposed.
+Deletion progress names `recoveryBackupId`; no private capture inventory or filesystem path is exposed.
 
 Workspace credential grant inputs admit the explicit high-risk `runtime-file` injection choice alongside existing Gateway-only and runtime-environment choices. Worker-visible grant requests cannot target a Gateway capability, and Server shared-MCP requests remain Gateway-only. These are exact terms on the existing grant operations and Pending Request flow; the schema supplies no secret material, mount source or independent delivery authority.
 

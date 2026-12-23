@@ -1158,10 +1158,6 @@ test('the catalog projects the bearer-reachable Workspace sharing subset', async
       'operations.workspace.access-recovery-read',
     ],
     'workspace.delete': ['workspace.delete', 'operations.workspace.delete'],
-    'workspace.deleted-recover': [
-      'workspace.deleted-recover',
-      'operations.workspace.deleted-recover',
-    ],
     'workspace.invitation-create': [
       'workspace.invitation-create',
       'operations.workspace.invitation-create',

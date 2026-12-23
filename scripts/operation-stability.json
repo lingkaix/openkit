@@ -1559,7 +1559,7 @@
     },
     "workspace.deleted-recover": {
       "stability": "settled",
-      "state": "active",
+      "state": "retired",
       "digest": "sha256:f56fa3609059439993a9de1f2fb79294916e564cbf2ac84253d32c48dc10417d"
     },
     "workspace.export": {

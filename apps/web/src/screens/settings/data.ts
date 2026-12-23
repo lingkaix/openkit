@@ -1303,13 +1303,6 @@ export interface DeleteWorkspaceVariables {
   workspaceName: string;
 }
 
-/** Exact original-identity deleted Workspace recovery command. */
-export interface RecoverDeletedWorkspaceVariables {
-  workspaceId: string;
-  deletionRequestId: string;
-  requestId: string;
-}
-
 /** Refreshes admission and detail projections whose registry lifecycle changed but remains active. */
 async function invalidateWorkspaceLifecycleQueries(
   queryClient: QueryClient,
@@ -1365,18 +1358,6 @@ async function settleWorkspaceDeletion(
   await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
 }
 
-/** Refreshes discovery before the recovered Workspace becomes the explicit selection. */
-async function settleWorkspaceRecovery(
-  queryClient: QueryClient,
-  workspaceId: string
-): Promise<void> {
-  await cancelWorkspaceLifecycleReads(queryClient, workspaceId);
-  await queryClient.invalidateQueries({ exact: true, queryKey: accountAdmissionKey });
-  queryClient.removeQueries({ exact: true, queryKey: settingsKeys.workspace(workspaceId) });
-  await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
-  useWorkspaceStore.getState().setCurrentWorkspaceId(workspaceId);
-}
-
 /** Refreshes the Workspace discovery read that owns registry revisions for lifecycle confirmation. */
 export function useRefreshWorkspaceDiscovery() {
   const queryClient = useQueryClient();
@@ -1390,8 +1371,7 @@ export function useRefreshWorkspaceDiscovery() {
  * Starts or resumes the exact confirmed deletion recorded in the mutation variables.
  *
  * Workspace discovery has no tombstone projection, so the outcome stays in this mutation
- * while discovery refreshes. The Settings surface keeps the deletion request identity from
- * the same variables for the only Web recovery entry point.
+ * while discovery refreshes.
  */
 export function useDeleteWorkspace() {
   const client = useCoreClient();
@@ -1405,22 +1385,6 @@ export function useDeleteWorkspace() {
         void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
       } else {
         void settleWorkspaceDeletion(queryClient, variables.workspaceId);
-      }
-    },
-  });
-}
-
-/** Restores the original deleted Workspace through its exact deletion request identity. */
-export function useRecoverDeletedWorkspace() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    retry: false,
-    mutationFn: (request: RecoverDeletedWorkspaceVariables) =>
-      client.operations['workspace.deleted-recover'](request),
-    onSuccess: (report, variables) => {
-      if (report.disposition === 'restored' && report.nextAction === 'none') {
-        void settleWorkspaceRecovery(queryClient, variables.workspaceId);
       }
     },
   });

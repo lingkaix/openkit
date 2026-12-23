@@ -8,7 +8,7 @@ import {
   scopeAuthorityFailure,
   settleWorkspaceRecoveryScope,
 } from './bootstrap/readiness.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import { OperationError } from './operation-error.js';
 import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
@@ -18,7 +18,7 @@ import {
   fileWorkerRetireWorkspaceRestoreSlot,
   fileWorkerVerifyWorkspaceBackup,
 } from './storage/file-worker-client.js';
-import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
+import type { UserStorageCaller } from './storage/storage-caller.js';
 import { coreTarget } from './storage/workspace-target.js';
 import { workspaceStorageOperations } from './storage-operations/workspace.js';
 import { withWorkspaceMembershipGate } from './workspace-provisioning.js';
@@ -436,30 +436,4 @@ export async function retireQuarantinedWorkspace(
       },
     };
   });
-}
-
-/**
- * Deleted is a final state, so this version of Core refuses before any effect. Only an administrator
- * and the owner that the registry names learn it.
- */
-export async function refuseDeletedWorkspaceRecovery(
-  dataRoot: string,
-  { caller, workspaceId }: Pick<RecoveryInput, 'caller' | 'workspaceId'>
-): Promise<never> {
-  if (!caller.isDeploymentAdministrator) {
-    const found = await getCoreStorageClient(dataRoot).read(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.coreRegistryRead,
-      { caller: CORE_CALLER, query: { kind: 'registry', workspaceId } }
-    );
-    if (found.kind !== 'registry' || found.record?.ownerUserId !== caller.userId) {
-      const { code, message, status } = WORKSPACE_ACCESS_DENIED;
-      throw new OperationError(code, message, status);
-    }
-  }
-  throw new OperationError(
-    'deleted_workspace_final',
-    'This version of Core cannot bring a deleted Workspace back. Nothing was changed.',
-    409
-  );
 }

@@ -270,8 +270,6 @@ export type ProductAccessTarget =
       readonly workspaceId: string;
       readonly active: boolean;
       readonly membership: 'owner' | 'member' | null;
-      /** Exact current registry/owner facts for original-identity recovery only. */
-      readonly deletedRecovery?: { readonly ownerActive: boolean; readonly originalOwner: boolean };
       readonly deletionAccess?: {
         readonly eligible: boolean;
         readonly owner: boolean;
@@ -1033,13 +1031,6 @@ export function compilePolicyGraph(
             if (owner) bind(member, rights, 'assoc:workspace-deletion-owner');
             if (facts.administrator)
               bind(administrator, rights, 'assoc:workspace-deletion-administrator');
-          }
-        } else if (current.deletedRecovery) {
-          if (current.deletedRecovery.ownerActive) {
-            if (current.deletedRecovery.originalOwner)
-              bind(member, ['workspace.write'], 'assoc:workspace-recovery-owner');
-            if (facts.administrator)
-              bind(administrator, ['workspace.write'], 'assoc:workspace-recovery-administrator');
           }
         } else if (current.active && current.workspaceId) {
           if (current.membership)

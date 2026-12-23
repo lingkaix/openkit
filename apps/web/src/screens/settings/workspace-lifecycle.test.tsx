@@ -64,19 +64,6 @@ function deletionState(requestId: string, phase: 'cleaned' | 'blocked' = 'cleane
   };
 }
 
-function recoveryReport(requestId: string) {
-  return {
-    command: 'restore' as const,
-    disposition: 'restored' as const,
-    workspaceId: WORKSPACE_ID,
-    currentRevision: 4,
-    selection: { kind: 'admission' as const, requestId },
-    droppedSourceMemberIds: [],
-    restrictedRecovery: false,
-    nextAction: 'none' as const,
-  };
-}
-
 function makeClient(operations: Record<string, unknown> = {}): CoreClient {
   return {
     core: { meta: vi.fn().mockResolvedValue(META) },
@@ -93,7 +80,6 @@ function makeClient(operations: Record<string, unknown> = {}): CoreClient {
       'workspace.read': vi.fn().mockResolvedValue(WORKSPACE),
       'workspace.update': vi.fn().mockResolvedValue(WORKSPACE),
       'workspace.delete': vi.fn(),
-      'workspace.deleted-recover': vi.fn(),
       ...operations,
     },
   } as unknown as CoreClient;
@@ -183,7 +169,7 @@ describe('Workspace lifecycle settings', () => {
     expect(input.requestId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
     );
-    expect(outcome.getByRole('button', { name: 'Recover Workspace' })).toBeEnabled();
+    expect(outcome.queryByRole('button', { name: /recover/i })).toBeNull();
     await waitFor(() => expect(listWorkspaces).toHaveBeenCalledTimes(2));
     expect(readWorkspace).toHaveBeenCalledTimes(1);
     expect(useWorkspaceStore.getState().currentWorkspaceId).toBeNull();
@@ -403,61 +389,5 @@ describe('Workspace lifecycle settings', () => {
     expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
     await act(async () => settleDelete?.({ deletion: deletionState(REQUEST_ID) }));
     expect(await screen.findByText('Workspace deleted')).toBeInTheDocument();
-  });
-
-  it('recovers with exact deletion identity after discovery settles and sends one recovery for double activation', async () => {
-    const user = userEvent.setup();
-    let deleted = false;
-    let recovered = false;
-    let deleteRequestId = REQUEST_ID;
-    let settleRecoveredList:
-      | ((value: { items: ReturnType<typeof workspaceSummary>[] }) => void)
-      | undefined;
-    const listWorkspaces = vi.fn().mockImplementation(() => {
-      if (!deleted) return Promise.resolve({ items: [workspaceSummary()] });
-      if (!recovered) return Promise.resolve({ items: [] });
-      return new Promise((resolve) => {
-        settleRecoveredList = resolve;
-      });
-    });
-    const deleteWorkspace = vi.fn().mockImplementation((input: { requestId?: string }) => {
-      deleted = true;
-      deleteRequestId = input.requestId ?? REQUEST_ID;
-      return Promise.resolve({ deletion: deletionState(deleteRequestId) });
-    });
-    let settleRecover: (() => void) | undefined;
-    const recoverWorkspace = vi.fn().mockImplementation((input: { requestId?: string }) => {
-      recovered = true;
-      return new Promise((resolve) => {
-        settleRecover = () => resolve(recoveryReport(input.requestId ?? REQUEST_ID_2));
-      });
-    });
-    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
-    renderSettings(
-      makeClient({
-        'workspace.delete': deleteWorkspace,
-        'workspace.deleted-recover': recoverWorkspace,
-        'workspace.list': listWorkspaces,
-      })
-    );
-
-    await confirmDelete(user);
-    const outcome = within(await screen.findByRole('region', { name: 'Workspace lifecycle' }));
-    const recoverButton = outcome.getByRole('button', { name: 'Recover Workspace' });
-    const firstPress = user.click(recoverButton);
-    const secondPress = user.click(recoverButton);
-    await Promise.all([firstPress, secondPress]);
-
-    expect(recoverWorkspace).toHaveBeenCalledTimes(1);
-    expect(recoverWorkspace.mock.calls[0]?.[0]).toMatchObject({
-      workspaceId: WORKSPACE_ID,
-      deletionRequestId: deleteRequestId,
-    });
-    await act(async () => settleRecover?.());
-    await waitFor(() => expect(settleRecoveredList).toBeTypeOf('function'));
-    expect(useWorkspaceStore.getState().currentWorkspaceId).not.toBe(WORKSPACE_ID);
-    await act(async () => settleRecoveredList?.({ items: [workspaceSummary()] }));
-    await waitFor(() => expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(WORKSPACE_ID));
-    expect(outcome.getByText('Workspace recovered')).toBeInTheDocument();
   });
 });

@@ -5542,17 +5542,6 @@ describe('WP5 Workspace sharing schemas', () => {
   });
 
   it('accepts only the bounded Workspace deletion and recovery contracts', () => {
-    const deletedWorkspaceRecovery = {
-      command: 'restore',
-      disposition: 'restored',
-      workspaceId: workspace.id,
-      currentRevision: 5,
-      selection: { kind: 'admission', requestId },
-      droppedSourceMemberIds: [],
-      restrictedRecovery: false,
-      nextAction: 'none',
-    } as const;
-
     expect(
       protocolRetained.DeleteWorkspaceRequestSchema.parse({
         requestId,
@@ -5572,16 +5561,6 @@ describe('WP5 Workspace sharing schemas', () => {
     expect(
       appApiSchemas.WorkspaceDeletionResponseSchema.parse({ deletion: workspaceDeletion }).deletion
     ).toEqual(workspaceDeletion);
-    expect(
-      appApiSchemas.RecoverDeletedWorkspaceRequestSchema.parse({
-        requestId,
-        deletionRequestId: '00000000-0000-4000-8000-000000000002',
-      }).deletionRequestId
-    ).toBe('00000000-0000-4000-8000-000000000002');
-    expect(
-      appApiSchemas.RecoverDeletedWorkspaceResponseSchema.parse(deletedWorkspaceRecovery).selection
-        ?.requestId
-    ).toBe(requestId);
     for (const invalidDeletion of [
       { ...workspaceDeletion, path: '/private/workspace' },
       { ...workspaceDeletion, status: 'deleted' },
@@ -5590,19 +5569,6 @@ describe('WP5 Workspace sharing schemas', () => {
       expect(appApiSchemas.WorkspaceDeletionStateSchema.safeParse(invalidDeletion).success).toBe(
         false
       );
-    }
-    for (const privateLineage of [
-      { sourceWorkspaceId: workspace.id },
-      { recoveryBackupId: 'wsbak_00000000-0000-727e-90ff-47fb691fffd7' },
-      { closureId: 'closure_recovery' },
-      { import: { mode: 'imported' } },
-    ]) {
-      expect(
-        appApiSchemas.RecoverDeletedWorkspaceResponseSchema.safeParse({
-          ...deletedWorkspaceRecovery,
-          ...privateLineage,
-        }).success
-      ).toBe(false);
     }
   });
 

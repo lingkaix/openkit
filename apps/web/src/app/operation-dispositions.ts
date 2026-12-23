@@ -266,7 +266,6 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'workspace.create', disposition: { kind: 'live', surface: 'new-workspace' } },
   { key: 'workspace.dashboard', disposition: { kind: 'live', surface: 'needs-you' } },
   { key: 'workspace.delete', disposition: { kind: 'live', surface: 'settings' } },
-  { key: 'workspace.deleted-recover', disposition: { kind: 'live', surface: 'settings' } },
   { key: 'workspace.export', disposition: { kind: 'live', surface: 'portability' } },
   { key: 'workspace.invitation-create', disposition: { kind: 'live', surface: 'account' } },
   { key: 'workspace.invitation-list', disposition: { kind: 'live', surface: 'account' } },

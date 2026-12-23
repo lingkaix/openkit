@@ -15,7 +15,6 @@ import {
   WorkspaceMemberSchema,
   WorkspaceMembershipStatusSchema,
   WorkspaceRevisionSchema,
-  WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { workspaceRepositorySupplySchema } from './workspace-repository-operations.js';
@@ -51,14 +50,6 @@ export const WorkspaceDeletionStateSchema = z.discriminatedUnion('status', [
     phase: z.enum(['deleted', 'cleaned']),
   }).strict(),
 ]);
-
-/** Request that restores the original deleted Workspace from its final operational backup. */
-export const RecoverDeletedWorkspaceRequestSchema = z
-  .object({
-    requestId: RequestIdSchema,
-    deletionRequestId: RequestIdSchema,
-  })
-  .strict();
 
 /** Response listing every Workspace authorized for the current caller. */
 export const ListAuthorizedWorkspacesResponseSchema = z
@@ -115,9 +106,6 @@ export const WorkspaceAccessRecoveryResponseSchema = z
 export const WorkspaceDeletionResponseSchema = z
   .object({ deletion: WorkspaceDeletionStateSchema })
   .strict();
-
-/** Response returned after recovering one deleted Workspace. */
-export const RecoverDeletedWorkspaceResponseSchema = WorkspaceSnapshotReportSchema;
 
 /** Safe current record returned by one Workspace sharing revision conflict. */
 export const WorkspaceRevisionConflictDetailsSchema = z.discriminatedUnion('resource', [
@@ -193,8 +181,6 @@ export const WorkspaceSharingErrorSchema = z.union([
 
 /** Safe progress projection for one Workspace deletion request. */
 export type WorkspaceDeletionState = z.infer<typeof WorkspaceDeletionStateSchema>;
-/** Request that restores the original deleted Workspace from its final operational backup. */
-export type RecoverDeletedWorkspaceRequest = z.infer<typeof RecoverDeletedWorkspaceRequestSchema>;
 /** Response listing every Workspace authorized for the current caller. */
 export type ListAuthorizedWorkspacesResponse = z.infer<
   typeof ListAuthorizedWorkspacesResponseSchema
@@ -219,8 +205,6 @@ export type WorkspaceOwnershipMutationResponse = z.infer<
 export type WorkspaceAccessRecoveryResponse = z.infer<typeof WorkspaceAccessRecoveryResponseSchema>;
 /** Response returned while or after one Workspace deletion advances. */
 export type WorkspaceDeletionResponse = z.infer<typeof WorkspaceDeletionResponseSchema>;
-/** Response returned after recovering one deleted Workspace. */
-export type RecoverDeletedWorkspaceResponse = z.infer<typeof RecoverDeletedWorkspaceResponseSchema>;
 /** Safe current record returned by one Workspace sharing revision conflict. */
 export type WorkspaceRevisionConflictDetails = z.infer<
   typeof WorkspaceRevisionConflictDetailsSchema
