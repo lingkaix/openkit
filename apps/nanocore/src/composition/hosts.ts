@@ -80,6 +80,18 @@ export interface HostsCoreModule extends CoreModule {
   ) => () => void;
 }
 
+/**
+ * The Host of the current configuration. An operator does not have to name the deployment there: the
+ * Data Root says which one it is.
+ */
+export function configuredHost({
+  deploymentId,
+  runtimeConfig,
+}: Pick<CoreServices, 'deploymentId' | 'runtimeConfig'>) {
+  const authored = runtimeConfig.current().openKitConfig.nanohost;
+  return authored && { ...authored, deploymentId: authored.deploymentId ?? deploymentId };
+}
+
 /** Hosts: NanoHost enrollment, transport credentials, session admission, and RuntimeTarget status. */
 export function createHostsModule(services: CoreServices): HostsCoreModule {
   const { dataRoot, fileAdmission, mode, runtimeConfig } = services;
@@ -93,7 +105,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       readonly observedAt: string;
     }) => void | Promise<void>
   >();
-  const nanoHostConfig = runtimeConfig.current().openKitConfig.nanohost;
+  const nanoHostConfig = configuredHost(services);
   sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
   const owner: AdmittedNanoHostTransportStorage['owner'] = {

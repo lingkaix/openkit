@@ -311,9 +311,6 @@ async function configureHost(
     secretPath: join(slots, `${name}.token`),
     companionPath: join(slots, `${name}.meta`),
   });
-  const { deploymentId } = JSON.parse(
-    await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
-  );
   const path = join(dataRoot, 'config', 'server.jsonc');
   const authored = JSON.parse(await readFile(path, 'utf8'));
   await writeFile(
@@ -324,7 +321,6 @@ async function configureHost(
         bind: { host: '127.0.0.1', port },
         credentialRef: 'nanohost-transport:stand-in',
         credentialSlots: { A: slot('A'), B: slot('B') },
-        deploymentId,
         identityId: 'stand-in-host',
         rendezvousUrl: `http://127.0.0.1:${port}`,
       },

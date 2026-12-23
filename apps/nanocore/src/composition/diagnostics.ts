@@ -2,7 +2,7 @@ import { createDiagnosticsOperationImplementations } from '../diagnostics/diagno
 import type { AppUpdateModule } from './app-update.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
-import type { HostsCoreModule } from './hosts.js';
+import { configuredHost, type HostsCoreModule } from './hosts.js';
 
 /** Diagnostics: redacted application runtime and setup observations for deployment administrators. */
 export function createDiagnosticsModule(
@@ -27,7 +27,7 @@ export function createDiagnosticsModule(
       supportedRequiredFeatures: () => [],
       readinessPorts: () => ({
         mode,
-        nanoHostConfig: runtimeConfig.current().openKitConfig.nanohost,
+        nanoHostConfig: configuredHost(services),
         readNanoHostTargetAsync: hosts.readNanoHostTargetAsync,
         appUpdateTransport: appUpdate.transport,
         observeAppUpdatePreflight: appUpdate.observePreflight,
