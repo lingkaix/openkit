@@ -54,6 +54,7 @@ import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin } from '../runtime/worker-login.js';
 import { createWorkerObservationKeeper } from '../runtime/worker-observations.js';
 import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
+import { admitWorkerSource } from '../runtime/worker-sources.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
@@ -797,6 +798,13 @@ export function createExecutionModule(
       modelId: targetModelId ?? null,
       captureCoverage: captureCoverageOf(snapshot, occurrence.workspaceId),
       backendId: 'openshell',
+      readSource: () =>
+        admitWorkerSource(
+          runtimeConfig.current(),
+          agent.id,
+          workspaceHistory(dataRoot, occurrence.workspaceId, CORE_CALLER),
+          { workspaceId: occurrence.workspaceId, threadId: occurrence.snapshot.threadId }
+        ),
     };
   };
 

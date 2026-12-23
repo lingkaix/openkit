@@ -114,6 +114,8 @@ import {
 import { planWorkerLogin, type WorkerLoginPorts } from './worker-login.js';
 import { buildWorkerEnvironmentPackage } from './worker-package.js';
 import {
+  admitWorkerSource,
+  assertAdmittedSource,
   assertSameSource,
   assertSourceFitsFiles,
   readWorkerSource,
@@ -1938,6 +1940,7 @@ export function createWorkerTurnRunner(deps: {
     let source: WorkerSource | null;
     try {
       source = await readSource();
+      assertAdmittedSource(claim.workspaceRootsJson, source);
       place = await selectWorkerPlace(
         dataRoot,
         {
@@ -1951,11 +1954,6 @@ export function createWorkerTurnRunner(deps: {
           },
           // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
           choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
-          host: {
-            runtimeTargetId: slot.targetId,
-            layoutDigest: workerStorageLayoutDigest(storageLayout),
-            receiptStoreId: slot.receiptStoreId,
-          },
         },
         shutdown
       );
@@ -3623,6 +3621,12 @@ export function createWorkerTurnRunner(deps: {
           modelId: start.modelId,
           reasoningEffort: storedTurn.reasoningEffort ?? null,
           workerStorageChoice: start.storageChoice,
+          workspaceRoots: await admitWorkerSource(
+            runtimeConfig.current(),
+            storedTurn.agentId ?? null,
+            history,
+            turn
+          ),
           credentialRef: start.credential,
           serverAdminTokenId: start.serverAdminTokenId,
         },
@@ -3829,6 +3833,7 @@ export function createWorkerTurnRunner(deps: {
           taskId: null,
         },
         credentialRef: null,
+        workspaceRoots: reservation.workspaceRoots,
         serverAdminTokenId: null,
       },
       shutdown
@@ -4091,6 +4096,7 @@ export function createWorkerTurnRunner(deps: {
                 packageSnapshotId: attempt.inputRef,
                 phase: attempt.phase,
                 disposition: attempt.disposition,
+                workspaceRootsJson: attempt.workspaceRootsJson,
               };
               queue.push({
                 turn: {

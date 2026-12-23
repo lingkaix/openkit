@@ -6,6 +6,7 @@ import {
   type WorkspaceDataSource,
 } from '@openkit/config-schema';
 import type { Thread } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { AgentManifest } from '../agents/manifest.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { OperationError } from '../operation-error.js';
@@ -31,8 +32,15 @@ export type WorkerSource = Omit<
   AgentEnvironmentPackage['workspace']['inputs'][number],
   'target'
 > & {
-  readonly source: { readonly url: string; readonly commit: string };
+  readonly source: {
+    readonly url: string;
+    readonly commit: string;
+    readonly catalogEntryDigest: string;
+  };
 };
+
+/** Where a Worker finds its repository, in the terms of the queue. Its package names the exact place. */
+const WORKER_DIRECTORY = '/workspace/openkit';
 
 const REMOVE_THE_ATTACHMENT =
   'An operator can remove the attached repository entry in Settings → Configuration and reload configuration. Then start a new Task.';
@@ -128,20 +136,75 @@ export async function readWorkerSource(
   }
 }
 
-/** Requires that a directory which already has files began with the repository that is asked for now. */
+/**
+ * Reads the source that a Task is accepted with, as its entry in the queue keeps it: one, or none.
+ *
+ * A Task can wait for its Worker, and the source may change in that time. A source that Core cannot use
+ * is kept as none. The start of the Worker reads it again and then tells the reason to the person.
+ */
+export async function admitWorkerSource(
+  config: Parameters<typeof readWorkerSource>[0] & Pick<RuntimeConfigSnapshot, 'agentManifests'>,
+  agentId: string | null,
+  history: HistoryScope,
+  place: Parameters<typeof readWorkerSource>[3]
+): Promise<AdmittedRoot[]> {
+  const agent = config.agentManifests.find(({ id }) => id === agentId);
+  if (!agent) return [];
+  try {
+    const source = await readWorkerSource(config, agent, history, place);
+    return source ? [rootOf(source)] : [];
+  } catch (error) {
+    if (error instanceof OperationError && error.code === 'workspace_data_source_blocked')
+      return [];
+    throw error;
+  }
+}
+
+type AdmittedRoot = Extract<MaterializedWorkspaceRoot, { sourceKind: 'remote-git' }> & {
+  readonly catalogEntryDigest: string;
+};
+
+const rootOf = ({ id, source }: WorkerSource): AdmittedRoot => ({
+  id,
+  sourceKind: 'remote-git',
+  sourceCommit: source.commit,
+  catalogEntryDigest: source.catalogEntryDigest,
+  workerPath: WORKER_DIRECTORY,
+  access: 'read-write',
+});
+
+/** Requires that a Task works on the source that it was accepted with, or on none if it had none. */
+export function assertAdmittedSource(admittedJson: string, source: WorkerSource | null): void {
+  if (!isDeepStrictEqual(JSON.parse(admittedJson), source ? [rootOf(source)] : []))
+    blocked(
+      'The repository of this Task changed after the Task was accepted.',
+      'Send the Task again to work with the current one.'
+    );
+}
+
+/**
+ * Requires that a directory which already has files began with the commit that is asked for now.
+ *
+ * It keeps the work of the Thread, so it cannot move to another commit or leave its repository, and a
+ * Worker must not be told that it works on something else than what is there.
+ */
 export function assertSourceFitsFiles(
   source: WorkerSource | null,
   cursor: WorkspaceSnapshotCursor | null
 ): void {
-  if (source && cursor && cursor.acceptedCommit === null)
-    blocked(
-      'This Thread began its files without this repository, and Core does not mix the two.',
-      'Start a new Task to work on the repository.'
-    );
+  if (!cursor || cursor.acceptedCommit === (source?.source.commit ?? null)) return;
+  blocked(
+    cursor.acceptedCommit === null
+      ? 'This Thread began its files without this repository, and Core does not mix the two.'
+      : 'This Thread began its files with another commit of the repository than the attached one.',
+    source
+      ? 'Start a new Task to work on the attached commit.'
+      : 'Start a new Task to work without a repository.'
+  );
 }
 
 /** Requires that the configuration still names the source that the package carries. */
 export function assertSameSource(planned: WorkerSource | null, current: WorkerSource | null): void {
   if (!isDeepStrictEqual(planned, current))
-    blocked('The source of this Task changed while the Worker started.', 'Start the Task again.');
+    blocked('The source of this Task changed while the Worker started.', 'Send the Task again.');
 }

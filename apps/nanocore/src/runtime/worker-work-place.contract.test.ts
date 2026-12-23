@@ -41,6 +41,14 @@ afterAll(async () => {
   await provider?.close();
 });
 
+const NO_CONVERSATION = {
+  nativeHandleDigest: null,
+  nativeHandleState: 'pending',
+  childState: 'absent',
+  cleanupState: 'clean',
+  state: 'open',
+};
+
 /** The repository that a person attached to the Workspace. */
 const attached = {
   id: 'workspace-repository',
@@ -171,6 +179,20 @@ describe('the conversation of a Thread', () => {
     expect(host.turns).toHaveLength(1);
   });
 
+  it('is not there after a Worker that left none, so the next one gets new storage', async () => {
+    const { core, host } = await openWorkers(seed);
+    host.answer = ({ operation }) =>
+      operation === 'session.inspect'
+        ? { body: NO_CONVERSATION, disposition: 'succeeded' }
+        : undefined;
+    host.conversesAtStart = false;
+    const first = await work(core, host);
+    const second = await work(core, host, first.threadId);
+    expect(second.end.status).toBe('completed');
+    expect(resumeOf(second.turn)).toBeNull();
+    expect(storageOf(second.turn)).not.toBe(storageOf(first.turn));
+  });
+
   it('starts anew with another Agent', async () => {
     const { core, host } = await openWorkers(seed);
     const { threadId } = await work(core, host);
@@ -250,19 +272,46 @@ describe('the repository of a Workspace', () => {
     expect(host.commands).toEqual([]);
   });
 
-  it('does not come into a Thread that began without it', async () => {
-    const { core, host } = await openWorkers(seed);
-    const { threadId } = await work(core, host);
+  /** Starts Core again after an operator changed the sources of the Workspace. */
+  async function withOtherSources(core: Core, host: OutsideHost, ...sources: unknown[]) {
     await core.stop();
     await host.disconnect();
-    await withSources(attached)(core.dataRoot);
-    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await withSources(...sources)(core.dataRoot);
+    return startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  }
+
+  const other = { ...attached, locator: { url: REPOSITORY, commit: 'b'.repeat(40) } };
+  const blocked = { status: 'failed', error: { code: 'workspace_data_source_blocked' } };
+
+  it.each([
+    ['came', [], [attached]],
+    ['changed', [attached], [other]],
+    ['went', [attached], []],
+  ])('cannot replace what a Thread works on when it %s', async (_, before, after) => {
+    const { core, host } = await openWorkers(seed, withSources(...before));
+    const { threadId } = await work(core, host);
+    const next = await withOtherSources(core, host, ...after);
     await host.connect();
-    const { end } = await work(next, host, threadId);
-    expect(end).toMatchObject({
-      status: 'failed',
-      error: { code: 'workspace_data_source_blocked' },
-    });
+    expect((await work(next, host, threadId)).end).toMatchObject(blocked);
+    expect(host.turns).toHaveLength(1);
     expect((await work(next, host)).end.status).toBe('completed');
   });
+
+  it.each([
+    ['came', [], [attached]],
+    ['changed', [attached], [other]],
+    ['went', [attached], []],
+  ])(
+    'is the one that a waiting Task was accepted with, also when it %s',
+    async (_, before, after) => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed, withSources(...before));
+      await host.disconnect();
+      const task = await startTask(core, workspaceId, owner);
+      const next = await withOtherSources(core, host, ...after);
+      await host.connect();
+      expect(await endOfTask(next, host, task, owner)).toMatchObject(blocked);
+      expect(host.turns).toEqual([]);
+    }
+  );
 });

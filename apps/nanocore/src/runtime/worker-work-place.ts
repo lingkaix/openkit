@@ -30,7 +30,8 @@ import type { WorkspaceSnapshotCursor } from './workspace-snapshot-chain.js';
  *
  * A Thread keeps its conversation with one Agent in the storage where that conversation was written. A
  * later Task opens exactly that conversation, in the same storage and directory, or it does not start.
- * It never begins a new one in its place. Another Agent, and a Thread without a conversation, begin anew.
+ * It never begins a new one in its place. Another Agent, and a Thread without a conversation, begin anew
+ * in new storage, unless a person chooses other storage.
  */
 
 function refuse(code: ApprovedStorageRefusalCode, check: string, stage: string): never {
@@ -45,7 +46,7 @@ function parse<T extends z.ZodType>(schema: T, payload: unknown, check: string):
 const id = z.string().min(1);
 const storageCaller = z.unknown().transform(parseStorageCaller);
 
-const EarlierPlacesInputSchema = z.object({ workspaceId: id, threadId: id, caller: storageCaller });
+const EarlierPlaceInputSchema = z.object({ workspaceId: id, threadId: id, caller: storageCaller });
 const ConversationInputSchema = z.object({
   harnessHandleId: id,
   launchId: id,
@@ -64,15 +65,8 @@ interface EarlierPlace extends WorkerSoftware {
   readonly launchId: string;
   readonly storageRef: string;
   readonly workSlotRef: string;
-  /** Proves the conversation that this Worker left behind, or null when none is known. */
-  readonly digest: string | null;
-}
-
-interface EarlierPlaces {
-  /** Where the last Worker of the Thread worked. */
-  readonly last: EarlierPlace | null;
-  /** The last one that left a conversation. A later Worker that failed before that changes nothing. */
-  readonly conversation: EarlierPlace | null;
+  /** Proves the conversation that this Worker left behind. */
+  readonly digest: string;
 }
 
 const EARLIER_PLACE = `SELECT p.agent_id AS agentId, i.adapter_id AS adapterId,
@@ -82,8 +76,9 @@ const EARLIER_PLACE = `SELECT p.agent_id AS agentId, i.adapter_id AS adapterId,
   JOIN harness_handles h ON h.harness_handle_id = p.harness_handle_id
   JOIN harness_instance_records i ON i.harness_instance_id = h.harness_instance_id
   WHERE p.workspace_id = ? AND p.db_generation = ? AND p.thread_id = ? AND p.storage_ref IS NOT NULL
-    AND p.work_slot_ref IS NOT NULL`;
-const NEWEST_FIRST = 'ORDER BY h.created_at DESC, h.rowid DESC LIMIT 1';
+    AND p.work_slot_ref IS NOT NULL
+    AND h.native_handle_state = 'ready' AND h.native_handle_digest IS NOT NULL
+  ORDER BY h.created_at DESC, h.rowid DESC LIMIT 1`;
 
 /** A Workspace that was restored has a new generation; the storage of the old one is not its own. */
 function workspaceGeneration(ctx: StorageReadContext, workspaceId: string): number {
@@ -94,30 +89,26 @@ function workspaceGeneration(ctx: StorageReadContext, workspaceId: string): numb
   return row ? row.generation : refuse('recovery_required', 'worker-place.generation', 'load');
 }
 
-/** Where the Workers of a Thread worked, and the proof of the conversation that each left behind. */
+/**
+ * Where the last conversation of a Thread is, and its proof. A later Worker that failed before it had
+ * one changes nothing.
+ */
 export const workerPlaceStorageOperations = defineOwnerStorageOperations('Execution', {
-  readEarlierPlaces: {
+  readEarlierPlace: {
     kind: 'read',
     op: 'execution.worker-place.read-earlier',
     families: ['nanohost'],
     readsCore: true,
     validateInput: (payload: unknown) =>
-      parse(EarlierPlacesInputSchema, payload, 'worker-place.read-earlier'),
+      parse(EarlierPlaceInputSchema, payload, 'worker-place.read-earlier'),
     bindSubject: () => 'nanohost',
-    authorize: (_ctx, { caller }: z.output<typeof EarlierPlacesInputSchema>) =>
+    authorize: (_ctx, { caller }: z.output<typeof EarlierPlaceInputSchema>) =>
       authorizeServerCaller(caller),
-    validateOutput: (value: unknown) => value as EarlierPlaces,
-    handler: (ctx, input: z.output<typeof EarlierPlacesInputSchema>): EarlierPlaces => {
+    validateOutput: (value: unknown) => value as EarlierPlace | null,
+    handler: (ctx, input: z.output<typeof EarlierPlaceInputSchema>): EarlierPlace | null => {
       const { workspaceId, threadId } = input;
-      const key = [workspaceId, workspaceGeneration(ctx, workspaceId), threadId] as const;
-      return {
-        last: ctx.tx.get<EarlierPlace>(`${EARLIER_PLACE} ${NEWEST_FIRST}`, ...key) ?? null,
-        conversation:
-          ctx.tx.get<EarlierPlace>(
-            `${EARLIER_PLACE} AND h.native_handle_state = 'ready' ${NEWEST_FIRST}`,
-            ...key
-          ) ?? null,
-      };
+      const generation = workspaceGeneration(ctx, workspaceId);
+      return ctx.tx.get<EarlierPlace>(EARLIER_PLACE, workspaceId, generation, threadId) ?? null;
     },
   },
   recordConversation: {
@@ -212,17 +203,13 @@ export async function selectWorkerPlace(
     readonly responsibleUserId: string;
     readonly software: WorkerSoftware;
     readonly choice: PlaceChoice | null;
-    /** The Host and the layout of the image that this Worker gets. */
-    readonly host: Pick<WorkerStorageBinding, 'runtimeTargetId' | 'layoutDigest'> & {
-      readonly receiptStoreId: string;
-    };
   },
   signal?: AbortSignal
 ): Promise<WorkerWorkPlace> {
-  const { workspaceId, threadId, software, choice, host } = input;
-  const earlier = await getCoreStorageClient(dataRoot).read(
+  const { workspaceId, threadId, software, choice } = input;
+  const conversation = await getCoreStorageClient(dataRoot).read(
     nanohostTarget(dataRoot),
-    workerPlaceStorageOperations.ops.readEarlierPlaces,
+    workerPlaceStorageOperations.ops.readEarlierPlace,
     { workspaceId, threadId, caller: CORE_CALLER },
     { signal }
   );
@@ -253,8 +240,7 @@ export async function selectWorkerPlace(
     };
   };
 
-  const { conversation, last } = earlier;
-  if (conversation?.digest && isSame(conversation, software)) {
+  if (conversation && isSame(conversation, software)) {
     const { storageRef, workSlotRef, launchId, digest } = conversation;
     if (
       choice &&
@@ -288,17 +274,7 @@ export async function selectWorkerPlace(
     );
   }
 
-  // The files of a Worker that ended before it had a conversation are still the files of this Thread.
-  if (!choice && last && isSame(last, software)) {
-    const binding = await bindingOf(last.storageRef);
-    if (
-      binding?.state === 'idle' &&
-      binding.runtimeTargetId === host.runtimeTargetId &&
-      binding.layoutDigest === host.layoutDigest &&
-      (!binding.hostStoreId || binding.hostStoreId === host.receiptStoreId)
-    )
-      return existing(binding, last.workSlotRef, null);
-  }
+  // Without a conversation to go on with, only a person decides that a Worker gets earlier storage.
   const workSlotRef = workerStorageDefaultWorkSlotRef(workspaceId, threadId);
   return { storage: null, workSlotRef, resume: null, cursor: null };
 }

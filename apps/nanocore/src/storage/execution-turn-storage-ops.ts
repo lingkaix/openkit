@@ -29,6 +29,7 @@ import {
 import {
   parseSchedulerWorkerStorageChoice,
   SchedulerCredentialRefSchema,
+  StoredSchedulerWorkspaceRootV1Schema,
   schedulerAdmissionInputHash,
 } from '../scheduler-records.js';
 import { getCoreStorageClient } from './core-write-entry.js';
@@ -254,6 +255,8 @@ const ClaimTurnInputSchema = z.strictObject({
   modelId: z.string().min(1).nullable().optional(),
   reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   workerStorageChoice: z.unknown().nullable().optional(),
+  /** The source of the Task at this moment. The first claim of a Turn pins it, also when it is none. */
+  workspaceRoots: z.array(StoredSchedulerWorkspaceRootV1Schema).default([]),
   credentialRef: SchedulerCredentialRefSchema.nullable().optional(),
   serverAdminTokenId: z.string().min(1).nullable().optional(),
   attemptId: z.string().min(1),
@@ -271,6 +274,8 @@ export interface WorkerTurnClaimResult {
   readonly packageSnapshotId: string;
   readonly phase: 'open' | 'closing' | 'closed';
   readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
+  /** The source that the Turn was accepted with, as stored. */
+  readonly workspaceRootsJson: string;
 }
 
 const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
@@ -338,6 +343,7 @@ export interface OpenWorkerAttemptSummary {
   readonly workerStorageChoiceJson: string | null;
   readonly serverAdminTokenId: string | null;
   readonly credentialRefJson: string | null;
+  readonly workspaceRootsJson: string;
   readonly createdAt: string;
 }
 
@@ -947,13 +953,15 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly workspaceId: string;
         readonly threadId: string;
         readonly status: string;
+        readonly workspaceRootsJson: string;
       }>(
         `SELECT queue_entry_id AS queueEntryId,
                 request_id AS requestId,
                 input_hash AS inputHash,
                 workspace_id AS workspaceId,
                 thread_id AS threadId,
-                status
+                status,
+                workspace_roots_json AS workspaceRootsJson
          FROM scheduler_admission_entries
          WHERE turn_id = ?
          ORDER BY enqueued_at ASC, queue_entry_id ASC
@@ -989,6 +997,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             packageSnapshotId: existingAttempt.inputRef,
             phase: existingAttempt.phase,
             disposition: existingAttempt.disposition,
+            workspaceRootsJson: existingAdmission.workspaceRootsJson,
           };
         }
         if (input.triggerActor.kind === 'automation' && existingAdmission.status === 'queued') {
@@ -1035,6 +1044,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             packageSnapshotId: input.packageSnapshotId,
             phase: 'open',
             disposition: 'not_accepted',
+            workspaceRootsJson: existingAdmission.workspaceRootsJson,
           };
         }
         refuseExecution('recovery_required', 'turn-claim-attempt-missing', 'execute');
@@ -1054,6 +1064,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         refuseExecution('recovery_required', 'turn-claim-live-attempt', 'execute');
       }
 
+      const workspaceRootsJson = JSON.stringify(input.workspaceRoots);
       ctx.tx.run(
         `INSERT INTO scheduler_admission_entries (
            queue_entry_id, backend_id, input_hash, request_id, workspace_id, thread_id, turn_id,
@@ -1061,7 +1072,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
            worker_storage_choice_json, requested_agent_id, profile_ref, model_id, reasoning_effort,
            enqueued_at, status, denial_reason, trigger_actor_json,
            server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json, schema_version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', NULL, ?, ?, ?, NULL, '[]', ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', NULL, ?, ?, ?, NULL, ?, ?)`,
         input.queueEntryId,
         input.backendId,
         inputHash,
@@ -1080,6 +1091,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         JSON.stringify(input.triggerActor),
         input.serverAdminTokenId ?? null,
         input.credentialRef ? JSON.stringify(input.credentialRef) : null,
+        workspaceRootsJson,
         writeRetainedV1({}).schemaVersion
       );
       ctx.tx.run(
@@ -1106,6 +1118,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         packageSnapshotId: input.packageSnapshotId,
         phase: 'open',
         disposition: 'not_accepted',
+        workspaceRootsJson,
       };
     },
   },
@@ -1371,6 +1384,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 e.worker_storage_choice_json AS workerStorageChoiceJson,
                 e.server_admin_token_id AS serverAdminTokenId,
                 e.credential_ref_json AS credentialRefJson,
+                e.workspace_roots_json AS workspaceRootsJson,
                 a.created_at AS createdAt
          FROM scheduler_execution_attempts a
          JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id

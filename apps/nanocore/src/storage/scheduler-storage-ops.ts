@@ -404,6 +404,8 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
         : null;
       const inputHash = schedulerAdmissionInputHash({
         ...input,
+        // The first request pins the source. A repeat may read another one by then and changes nothing.
+        workspaceRoots: [],
         triggerActor,
         workerStorageChoice: storageChoice,
       });

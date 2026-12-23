@@ -56,7 +56,7 @@ const StoredSchedulerActorV1Schema = z.union([
     .strip(),
 ]);
 
-const StoredSchedulerWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', [
+export const StoredSchedulerWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', [
   z
     .object({
       id: z.string().min(1),
@@ -73,6 +73,11 @@ const StoredSchedulerWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', 
       sourceKind: z.literal('remote-git'),
       // The native remote locator producer admits this exact immutable commit form.
       sourceCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+      /** Names the whole entry of the source, so that no other change of it goes unnoticed. */
+      catalogEntryDigest: z
+        .string()
+        .regex(/^sha256:[0-9a-f]{64}$/)
+        .optional(),
       workerPath: z.string().min(1),
       access: z.enum(['read-only', 'read-write']),
     })

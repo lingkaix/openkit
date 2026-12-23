@@ -5,6 +5,7 @@ import {
   deriveEntityId,
   type ReasoningEffort,
 } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
@@ -48,6 +49,8 @@ export type AutomationSelectionOutcome =
       readonly reasoningEffort?: ReasoningEffort | undefined;
       readonly captureCoverage: NewAutomationTurn['captureCoverage'];
       readonly backendId?: string | undefined;
+      /** Reads the source of the work at the moment when the occurrence is reserved. */
+      readonly readSource?: (() => Promise<MaterializedWorkspaceRoot[]>) | undefined;
     }
   | {
       readonly kind: 'refused';
@@ -460,6 +463,7 @@ async function publishOccurrenceSerialized(
             ? { reasoningEffort: selection.reasoningEffort }
             : {}),
           triggerActor: occurrence.snapshot.actor,
+          ...(selection.readSource ? { workspaceRoots: await selection.readSource() } : {}),
           now,
         },
         CORE_CALLER
