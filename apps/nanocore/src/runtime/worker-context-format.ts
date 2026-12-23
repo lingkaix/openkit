@@ -97,6 +97,8 @@ export interface KeptContext {
     readonly contentDigest: string | undefined;
   } | null;
   readonly digest: string;
+  /** The Material revisions that the package holds. */
+  readonly materials: readonly { readonly materialId: string; readonly revisionId: string }[];
 }
 
 /** Reads a record with its index. Null when they do not name one and the same package. */
@@ -115,6 +117,7 @@ export function readKeptContext(recordText: string, manifestText: string): KeptC
       ? { reference: search.retrievalTraceRef, contentDigest: search.retrievalTraceDigest }
       : null,
     digest,
+    materials: manifest.materialSelections ?? [],
   };
 }
 
@@ -163,6 +166,8 @@ export function readContextRemains(
 function parsedIndex(text: string): {
   readonly fileInventory: readonly FileEntry[];
   readonly sourceFiles?: readonly OriginalEntry[];
+  /** Read only after the digest of the package proved the text. */
+  readonly materialSelections?: KeptContext['materials'];
 } | null {
   const manifest = parsed(text);
   const { fileInventory, sourceFiles = [] } = manifest ?? {};

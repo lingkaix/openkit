@@ -3,15 +3,24 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
 import type { WorkspaceMaterializationRecord } from '@openkit/protocol/retained';
 import { workspaceFilesRoot } from '../artifacts.js';
+import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerReadText } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { findTakenContextOffMain } from '../storage/worker-checkpoint-storage-ops.js';
+import {
+  findTakenContextOffMain,
+  listTakenContextsOffMain,
+} from '../storage/worker-checkpoint-storage-ops.js';
 import type { WorkspaceHandoff } from '../storage/workspace-handoff-read.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import type { WorkspaceHistoryScope } from './work-history.js';
-import { contextPathRef, digestOf, readKeptContext } from './worker-context-format.js';
+import {
+  contextPathRef,
+  digestOf,
+  type KeptContext,
+  readKeptContext,
+} from './worker-context-format.js';
 
 /*
  * What one Worker got to read. Before its start, Core keeps the files, two records of Files that name
@@ -128,16 +137,51 @@ export async function readTakenContext(
   if (taken?.threadId !== threadId) return null;
   if (taken.digest) return taken.digest;
   // The start is not on record: an earlier release, or a crash around it. The record of what was placed names the package.
+  const context = await readPlaced(scope, taken);
+  // An imported record tells what another deployment did.
+  return context && !isImported(context) ? context.digest : null;
+}
+
+/**
+ * Names the revisions of one Material that the Workers of a Thread got: the last one, and the one of
+ * the Worker that works now. It keeps no fact of its own; the packages that the Workers took say it.
+ */
+export async function readGivenMaterial(
+  scope: WorkspaceHistoryScope,
+  threadId: string,
+  materialId: string
+): Promise<{ readonly last: string | null; readonly current: string | null }> {
+  const { dataRoot, signal } = scope;
+  const { workspaceId } = scope.owner;
+  for (const taken of await listTakenContextsOffMain(dataRoot, { workspaceId, threadId }, signal)) {
+    const context = await readPlaced(scope, taken);
+    // Another revision, or none, would be a guess when the package that the Worker took is lost.
+    if (taken.digest && context?.digest !== taken.digest)
+      throw new OperationError(
+        'recovery_required',
+        'What a Worker of this Thread got to read cannot be read any more.',
+        409
+      );
+    const given = context?.materials.find((one) => one.materialId === materialId)?.revisionId;
+    if (given)
+      return { last: given, current: taken.isUnfinished && !isImported(context!) ? given : null };
+  }
+  return { last: null, current: null };
+}
+
+const isImported = ({ record }: KeptContext) =>
+  String(record.requestId).startsWith('import-lineage:');
+
+/** Reads the package that Core placed for the Worker of one Turn. Null when it is not complete. */
+async function readPlaced(
+  scope: WorkspaceHistoryScope,
+  { threadId, turnId }: { readonly threadId: string; readonly turnId: string }
+): Promise<KeptContext | null> {
   const directory = join(workspaceFilesRoot(scope), contextPathRef(threadId, turnId));
   const [record, index] = await Promise.all(
     [`${directory}.json`, join(directory, 'package.json')].map((path) =>
-      fileWorkerReadText(path, { optional: true, signal })
+      fileWorkerReadText(path, { optional: true, signal: scope.signal })
     )
   );
-  if (!record?.text || !index?.text) return null;
-  const context = readKeptContext(record.text, index.text);
-  // An imported record tells what another deployment did.
-  return context && !String(context.record.requestId).startsWith('import-lineage:')
-    ? context.digest
-    : null;
+  return record?.text && index?.text ? readKeptContext(record.text, index.text) : null;
 }

@@ -965,7 +965,7 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
     bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as ThreadMaterialView | null,
+    validateOutput: (value: unknown) => value as BoundThreadMaterial | null,
     handler: (
       ctx,
       input: {
@@ -1245,7 +1245,7 @@ export async function getThreadMaterialAsync(
   workspaceId: string,
   threadId: string,
   caller: StorageCaller
-): Promise<ThreadMaterialView | null> {
+): Promise<BoundThreadMaterial | null> {
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
   return await getCoreStorageClient(dataRoot).read(
     target,
@@ -1386,11 +1386,17 @@ export function getWorkspaceMaterialRevision(
   return toRevisionView(row);
 }
 
+/** What this owner keeps of the Material of a Thread. What its Workers got is on record with them. */
+export type BoundThreadMaterial = Omit<
+  ThreadMaterialView,
+  'lastWorkerSeenRevisionId' | 'currentTurnRevisionId'
+>;
+
 /** Reads a Thread's singular Material. @param workspaceDb Workspace database. @param threadId Thread id. @returns Closed projection or null. @throws A recovery error for invalid binding lineage. */
 export function getThreadMaterial(
   workspaceDb: MaterialReadDb,
   threadId: string
-): ThreadMaterialView | null {
+): BoundThreadMaterial | null {
   const binding = materialTxGet<BindingRow>(
     workspaceDb,
     `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
@@ -1421,8 +1427,6 @@ export function getThreadMaterial(
     currentRevision: currentRevision ? toRevisionSummary(currentRevision) : null,
     inclusionState: binding.inclusionState,
     latestQueuedRevisionId: binding.latestQueuedRevisionId,
-    lastWorkerSeenRevisionId: null,
-    currentTurnRevisionId: null,
   };
 }
 

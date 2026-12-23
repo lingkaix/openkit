@@ -8,6 +8,8 @@ import { isCurrentDeploymentAdministrator } from './auth/operation-authorizer.js
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from './operation-error.js';
+import { workspaceHistory } from './runtime/work-history.js';
+import { readGivenMaterial } from './runtime/worker-context-record.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import {
   ControlMaterialCommandInputSchema,
@@ -296,14 +298,29 @@ export function createMaterialOperationImplementations({
         };
       }),
     'material.thread-read': (input, context) =>
-      withMaterialBoundary(async () => ({
-        material: await getThreadMaterialAsync(
+      withMaterialBoundary(async () => {
+        const caller = callerFromContext(authorityOwner, context);
+        const { workspaceId, threadId } = input;
+        const material = await getThreadMaterialAsync(
           resolveDataRoot(),
-          input.workspaceId,
-          input.threadId,
-          callerFromContext(authorityOwner, context)
-        ),
-      })),
+          workspaceId,
+          threadId,
+          caller
+        );
+        if (!material) return { material };
+        const given = await readGivenMaterial(
+          { ...workspaceHistory(resolveDataRoot(), workspaceId, caller), signal: context.signal },
+          threadId,
+          material.resource.materialId
+        );
+        return {
+          material: {
+            ...material,
+            lastWorkerSeenRevisionId: given.last,
+            currentTurnRevisionId: given.current,
+          },
+        };
+      }),
     'material.bind': (input, context) =>
       binding(
         input,

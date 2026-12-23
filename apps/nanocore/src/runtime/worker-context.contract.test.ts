@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -233,6 +233,52 @@ describe('the Material of a Thread', () => {
     expect(given.original(source.originalDigest)).toBe(text);
     expect(given.text('instructions.md')).toBe(message);
     expect(worker.input.startsWith(message)).toBe(true);
+  });
+
+  it('is shown to the person as the revision that the last Worker got, and that the one at work has', async () => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    const { call, threadId, workspaceId } = conversation;
+    const { save, revisionId } = await attach(conversation, 'Use walnut oil.');
+    const shown = async () => {
+      const { material } = await call('material.thread-read', { threadId });
+      return [material.lastWorkerSeenRevisionId, material.currentTurnRevisionId];
+    };
+    expect(await shown()).toEqual([null, null]);
+    const ordinary = host.worker;
+    const during: unknown[] = [];
+    host.worker = async (turn) => {
+      during.push(await shown());
+      await ordinary(turn);
+    };
+    const first = await conversation.work('Do the plan.');
+    expect(during).toEqual([[revisionId, revisionId]]);
+    expect(await shown()).toEqual([revisionId, null]);
+
+    // A Worker that starts without a new revision changes nothing, and a saved one only waits.
+    await conversation.work('Go on.');
+    const next = await save('Use linseed oil.');
+    expect(await shown()).toEqual([revisionId, null]);
+    await conversation.work('Do it again.');
+    expect(during).toEqual([
+      [revisionId, revisionId],
+      [revisionId, null],
+      [next, next],
+    ]);
+    expect(await shown()).toEqual([next, null]);
+
+    // Core does not fall back to an earlier Worker when it lost what the last one got.
+    const { turnId } = await conversation.work('And now?');
+    expect(turnId).not.toBe(first.turnId);
+    await rm(
+      join(
+        ...[core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, 'turns', turnId],
+        'context-package.json'
+      )
+    );
+    expect(
+      await core.call('material.thread-read', { workspaceId, threadId }, seed.team.owner.session)
+    ).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
   });
 
   it.each(['restricted', 'excluded'])('stays out and keeps waiting when it is %s', async (why) => {
