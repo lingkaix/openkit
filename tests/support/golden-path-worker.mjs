@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -176,6 +176,7 @@ export function createWorkerProof() {
     await operation(
       'catalog.skill-import',
       {
+        requestId: randomUUID(),
         workspaceId,
         id: SKILL,
         displayName: 'Golden house rules',

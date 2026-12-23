@@ -259,6 +259,12 @@ function operationCredentials(id) {
   return bearer ? { authorization: `Bearer ${bearer}` } : {};
 }
 
+/** What Core says about a refusal, with the fields that it names and without any secret. */
+function refusalOf({ message, details }) {
+  const fields = details?.fields ? ` [${details.fields.join(', ')}]` : '';
+  return secrets.reduce((text, secret) => text.replaceAll(secret, '***'), `${message}${fields}`);
+}
+
 /** Invokes one logical JSON operation and retains its public response. */
 async function operation(id, input = {}, retain = true, credentials = operationCredentials(id)) {
   const evidenceNumber = retain ? ++calls : null;
@@ -285,10 +291,10 @@ async function operation(id, input = {}, retain = true, credentials = operationC
       secrets
     );
   if (!response.ok)
-    throw Object.assign(new Error(`${id}: HTTP ${response.status} (${data.code ?? 'unknown'})`), {
-      status: response.status,
-      code: data.code,
-    });
+    throw Object.assign(
+      new Error(`${id}: HTTP ${response.status} (${data.code ?? 'unknown'}): ${refusalOf(data)}`),
+      { status: response.status, code: data.code }
+    );
   if (id === 'worker-environment.prepare') assert.equal(response.status, 202);
   return data;
 }
