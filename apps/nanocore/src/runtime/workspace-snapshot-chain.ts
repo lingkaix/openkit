@@ -21,7 +21,6 @@ import { assertCanonicalDirectoryAsync, readCanonicalFileAsync } from '@openkit/
 import { z } from 'zod';
 import { appendAuditEvent, type PreparedAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { OperationError } from '../operation-error-core.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 
 import {
@@ -757,39 +756,4 @@ async function captureDigest(bytes: Buffer): Promise<string> {
     if (offset + 65_536 < bytes.length) await yieldToIo();
   }
   return `sha256:${hash.digest('hex')}`;
-}
-
-type CaptureAnchor = Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'packageSnapshotId'>;
-
-/** Tracks only live observers and writers of the exact package in the admitted Data Root. */
-const captureActivity = new Map<string, { revision: number; writers: number; users: number }>();
-
-function retainCaptureActivity(dataRoot: string, anchor: CaptureAnchor) {
-  const key = JSON.stringify([dataRoot, anchor.workspaceId, anchor.packageSnapshotId]);
-  const activity = captureActivity.get(key) ?? { revision: 0, writers: 0, users: 0 };
-  activity.users += 1;
-  captureActivity.set(key, activity);
-  return {
-    activity,
-    release: () => {
-      activity.users -= 1;
-      if (activity.users === 0) captureActivity.delete(key);
-    },
-  };
-}
-
-/** Orders physical cleanup delivery and Workspace freezes against capture work from admission through publication. */
-export function beginWorkspaceCaptureWrite(dataRoot: string, anchor: CaptureAnchor): () => void {
-  const leaveWorkspace = getCoreStorageClient(dataRoot).enterWorkspace(anchor.workspaceId);
-  const { activity, release } = retainCaptureActivity(dataRoot, anchor);
-  activity.revision += 1;
-  activity.writers += 1;
-  let ended = false;
-  return () => {
-    if (ended) return;
-    ended = true;
-    activity.writers -= 1;
-    release();
-    leaveWorkspace();
-  };
 }

@@ -49,7 +49,6 @@ import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
-import { beginWorkspaceCaptureWrite } from '../runtime/workspace-snapshot-chain.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceRestoreW7OriginalKey,
@@ -1469,7 +1468,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
   });
 
-  it('fences raw evidence capture against Workspace freeze and keeps Main-loop latency inside budget during capture, verify, and download (Commit 2A)', async () => {
+  it('keeps Main-loop latency inside budget during capture, verify, and download (Commit 2A)', async () => {
     const { dataRoot, seedUser } = createTestRoot();
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'admin-2a-latency@example.com');
@@ -1482,26 +1481,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       name: 'Freeze & Latency Workspace',
     });
     const workspaceId = ws.id;
-    const client = getCoreStorageClient(dataRoot);
-    const anchor = { workspaceId, packageSnapshotId: 'pkg_01a29bf6-0000-7000-8000-000000000001' };
-
-    // Snapshot-chain raw evidence write is refused during withWorkspaceFreeze and drains before freeze enters.
-    await client.withWorkspaceFreeze(workspaceId, async () => {
-      expect(() => beginWorkspaceCaptureWrite(dataRoot, anchor)).toThrowError(
-        expect.objectContaining({ code: 'workspace_frozen' })
-      );
-    });
-
-    const releaseEvidence = beginWorkspaceCaptureWrite(dataRoot, anchor);
-    let freezeEntered = false;
-    const freezeDone = client.withWorkspaceFreeze(workspaceId, async () => {
-      freezeEntered = true;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    expect(freezeEntered).toBe(false);
-    releaseEvidence();
-    await freezeDone;
-    expect(freezeEntered).toBe(true);
 
     // Seed ~8 MiB of incompressible user files to measure Main-loop delay under off-Main capture, verify, and streaming download.
     const wsRoot = join(dataRoot, 'workspaces', workspaceId);
