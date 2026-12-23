@@ -2296,10 +2296,7 @@ export function registerWorkerInferenceRoutes({
               observer.pending === 0 &&
               (observer.locallyRefused ||
                 (observer.started > 0 && observer.events > 0) ||
-                (status !== 'succeeded' &&
-                  !activeExecution?.outputBegan &&
-                  observer.started === 0 &&
-                  observer.events === 0))
+                (status !== 'succeeded' && !activeExecution?.outputBegan && observer.events === 0))
           );
         let persisted = false;
         try {

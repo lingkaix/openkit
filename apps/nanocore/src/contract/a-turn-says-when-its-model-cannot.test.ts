@@ -1,0 +1,89 @@
+// openkit-test-platform: posix
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { disposeCores } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  endOfTask,
+  openWorkers,
+  seedWorkers,
+  startTask,
+  type WorkerScript,
+  type WorkerSeed,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+/*
+ * A Worker that ends without success after its last model call failed because the model route
+ * cannot do what was asked leaves a Turn that says this reason with the fixed advice, so that a
+ * person does not repeat the same failure. The anchors are in docs/core/runtime-model.md
+ * (Turn Closeout And Sandbox Release). The text never carries request or provider detail.
+ */
+
+const PROVIDER_DETAIL = 'unsupported_parameter: reasoning effort xhigh-detail-9917';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider(() => ({ text: 'unused' }));
+  seed = await seedWorkers(provider);
+}, 120_000);
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+function failedAfterInfer(host: { worker: WorkerScript }): void {
+  host.worker = async (turn) => {
+    await turn.start();
+    await turn.infer('Do the work.').catch(() => undefined);
+    await turn.finish({ status: 'failed', stopReason: 'model_error' });
+  };
+}
+
+it('the end of a Turn names the unsupported feature, and never the provider text', async () => {
+  provider.answer = () => ({ status: 400, message: PROVIDER_DETAIL });
+  const { core, host } = await openWorkers(seed);
+  failedAfterInfer(host);
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await workerTurn(host, task);
+  const end = await endOfTask(core, host, task, seed.team.owner);
+  expect(end).toMatchObject({ status: 'failed' });
+  expect(end.error?.code).toBe('unsupported_gateway_feature');
+  expect(end.error?.message).toContain('compatible model route');
+  expect(end.error?.message).not.toContain('9917');
+  expect(end.error?.message).not.toContain('unsupported_parameter');
+}, 120_000);
+
+it('the end of a Turn after another provider failure keeps its ordinary reason', async () => {
+  provider.answer = () => ({ status: 500, message: 'internal provider error' });
+  const { core, host } = await openWorkers(seed);
+  failedAfterInfer(host);
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await workerTurn(host, task);
+  const end = await endOfTask(core, host, task, seed.team.owner);
+  expect(end.error?.code).not.toBe('unsupported_gateway_feature');
+}, 120_000);
+
+it('the end of a Turn after a successful model call keeps its ordinary reason', async () => {
+  provider.answer = () => ({ text: 'ordinary answer' });
+  const { core, host } = await openWorkers(seed);
+  failedAfterInfer(host);
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await workerTurn(host, task);
+  const end = await endOfTask(core, host, task, seed.team.owner);
+  expect(end).toMatchObject({ status: 'failed' });
+  expect(end.error?.code).toBe('worker_turn_failed');
+}, 120_000);
+
+it('the end of a Turn after the answer broke off keeps its ordinary reason', async () => {
+  provider.answer = () => ({ text: 'a partial answer', drop: true });
+  const { core, host } = await openWorkers(seed);
+  failedAfterInfer(host);
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await workerTurn(host, task);
+  const end = await endOfTask(core, host, task, seed.team.owner);
+  expect(end).toMatchObject({ status: 'failed' });
+  expect(end.error?.code).not.toBe('unsupported_gateway_feature');
+}, 120_000);

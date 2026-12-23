@@ -18,6 +18,7 @@ import {
 } from '@openkit/worker-protocol';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
+import { listCapabilityCallsOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
@@ -224,6 +225,17 @@ const WITHDRAWAL_POLL_MS = 250;
 const CREDENTIAL_WITHDRAWN = {
   code: 'credential_withdrawn',
   message: 'A credential of the Worker was withdrawn, so OpenKit asked the Worker to stop.',
+} as const;
+
+/*
+ * The end of a Turn whose Worker's last model call failed because the model route cannot do what
+ * was asked. The person reads only the fixed category and what to do, never request or provider
+ * text, so that the same failure is not repeated.
+ */
+const UNSUPPORTED_GATEWAY_FEATURE = {
+  code: 'unsupported_gateway_feature',
+  message:
+    'The Gateway cannot preserve the requested features for the selected model route. Choose a compatible model route and start a new Task in the same Thread to continue its native conversation. If you need a fresh native conversation, start the Task in a new Thread.',
 } as const;
 
 /** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
@@ -2847,6 +2859,26 @@ export function createWorkerTurnRunner(deps: {
         .catch(() => {});
       sessionOpened = false;
 
+      // The last model call of the Worker can say why the work could not be done: the model route
+      // cannot do what was asked. Read it off-Main; a read that fails keeps the ordinary endings.
+      const unsupportedGatewayFeature = await listCapabilityCallsOffMain(
+        { scope: 'workspace', dataRoot, workspaceId },
+        { threadId, turnId, family: 'llm' }
+      )
+        .then((calls) => {
+          const lastInference = calls.findLast(
+            (call) =>
+              call.serviceRef === 'worker-inference-gateway' &&
+              call.launchId === launchId &&
+              call.packageSnapshotId === packageSnapshotId
+          );
+          return (
+            lastInference?.status === 'failed' &&
+            lastInference.errorCode === 'unsupported_gateway_feature'
+          );
+        })
+        .catch(() => false);
+
       const wasInterrupted =
         activeRunRecord.interruptedByStop ||
         interruptRequested.has(turnId) ||
@@ -2862,19 +2894,27 @@ export function createWorkerTurnRunner(deps: {
         finalOutcome = 'failed';
         finalError = transcriptProblem;
       } else if (wasInterrupted) {
-        finalOutcome = 'interrupted';
-        finalError = isCredentialWithdrawn()
-          ? CREDENTIAL_WITHDRAWN
-          : { code: 'turn_interrupted', message: 'Turn was interrupted by request.' };
+        if (isCredentialWithdrawn()) {
+          finalOutcome = 'interrupted';
+          finalError = CREDENTIAL_WITHDRAWN;
+        } else if (unsupportedGatewayFeature) {
+          finalOutcome = 'failed';
+          finalError = UNSUPPORTED_GATEWAY_FEATURE;
+        } else {
+          finalOutcome = 'interrupted';
+          finalError = { code: 'turn_interrupted', message: 'Turn was interrupted by request.' };
+        }
       } else if (finalStatus.status === 'completed') {
         finalError = notKept.shift() ?? null;
         finalOutcome = finalError ? 'failed' : 'completed';
       } else {
         finalOutcome = 'failed';
-        finalError = {
-          code: 'worker_turn_failed',
-          message: `Worker ended with status ${finalStatus.status} (${finalStatus.stopReason}).`,
-        };
+        finalError = unsupportedGatewayFeature
+          ? UNSUPPORTED_GATEWAY_FEATURE
+          : {
+              code: 'worker_turn_failed',
+              message: `Worker ended with status ${finalStatus.status} (${finalStatus.stopReason}).`,
+            };
       }
       if (finalError)
         finalError = {
