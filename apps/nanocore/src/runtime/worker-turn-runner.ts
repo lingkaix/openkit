@@ -38,6 +38,7 @@ import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorize
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
+  type AbsoluteMonotonicDeadline,
   cancelMonotonicTimer,
   deadlineFromTimeoutMs,
   remainingTimeMs,
@@ -285,6 +286,8 @@ interface ActiveWorkerRun {
   readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
   /** The credentials that this process gave to the Worker. */
   readonly secrets: string[];
+  /** When the Turn has no time left. It is unset until the Turn is about to start. */
+  executionDeadline?: AbsoluteMonotonicDeadline | undefined;
   /** What the Turn may use of its tool servers, from the write that started it. */
   toolGrants?: ToolGrants | undefined;
   turnStartSubmitted: boolean;
@@ -2993,6 +2996,7 @@ export function createWorkerTurnRunner(deps: {
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
         // Bounds turn.start reply wait, final-status wait, transcript export, keepTranscript, workspace.collect, and capturePublish.
         executionDeadline = deadlineFromTimeoutMs(executionBudgetMs);
+        activeRunRecord.executionDeadline = executionDeadline;
         executionDeadlineAt = Date.now() + executionBudgetMs;
         const deadline = new Date(executionDeadlineAt).toISOString();
         runWaitController = new AbortController();
@@ -4118,7 +4122,12 @@ export function createWorkerTurnRunner(deps: {
 
     loginRunOf(turnId) {
       const run = activeRuns.get(turnId);
-      return run ? { ...run, keepSecret: (secret) => void run.secrets.push(secret) } : null;
+      if (!run?.executionDeadline) return null;
+      return {
+        ...run,
+        deadline: run.executionDeadline,
+        keepSecret: (secret) => void run.secrets.push(secret),
+      };
     },
 
     toolGrantOf({ scope: { turnId, launchId }, snapshotId }, serverId) {

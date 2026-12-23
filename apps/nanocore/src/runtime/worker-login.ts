@@ -12,6 +12,7 @@ import {
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { type AbsoluteMonotonicDeadline, hasRemainingTime } from '../storage/core-write-time.js';
 import { HarnessLoginObservationsSchema } from '../storage/vault-native-codecs.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
@@ -35,9 +36,18 @@ const REFUSED = {
   code: 'worker_login_unavailable',
   message: 'This Worker cannot use a login now.',
 } as const;
+const UNKNOWN_CODE = 'worker_login_outcome_unknown';
+/** What a Worker does after an unknown record. Only the receipt answers a repeated request the same. */
 const UNKNOWN = {
-  code: 'worker_login_outcome_unknown',
-  message: 'It is not known whether this was recorded. Send the same request again.',
+  complete: {
+    code: UNKNOWN_CODE,
+    message: 'It is not known whether the delivery was recorded. Send the same request again.',
+  },
+  observe: {
+    code: UNKNOWN_CODE,
+    message:
+      'It is not known whether the report was recorded. Do not send it again: a newer report can exist. Read the usage again and report that.',
+  },
 } as const;
 
 const runFields = {
@@ -85,6 +95,8 @@ export interface WorkerLoginRun {
   readonly launchId: string;
   readonly harnessHandleId: string;
   readonly turnSequence: number;
+  /** The original time limit of the Turn. No login goes out after it. */
+  readonly deadline: AbsoluteMonotonicDeadline;
   /** Adds a credential to those that may not appear in anything that the run leaves behind. */
   readonly keepSecret: (secret: string) => void;
 }
@@ -282,6 +294,7 @@ export function createWorkerLogin(
   async function acquire(c: Context, request: LoginRequest) {
     const caller = await callerOf(c, request);
     const { environment, run, declared, version } = caller;
+    requireTime(run);
     const { workspaceId, triggerActor, launchId } = environment.scope;
     const { login, material } = await whileAuthorized(caller, async () => ({
       ...(await plannedLogin(caller)),
@@ -307,6 +320,7 @@ export function createWorkerLogin(
     // The run, the person, the grant or the login can have ended while the material was opened.
     const later = await callerOf(c, request);
     await whileAuthorized(later, () => plannedLogin(later));
+    requireTime(later.run);
     return {
       accessToken: material.access_token,
       accountId: login.accountId,
@@ -398,13 +412,17 @@ export function createWorkerLogin(
           } catch (error) {
             logRedactedErrorCause('worker.login.refused', error, { kind: request.kind });
             return request.kind !== 'acquire' && isUnknown(error)
-              ? c.json(UNKNOWN, 503)
+              ? c.json(UNKNOWN[request.kind], 503)
               : refuse(c);
           }
         }
       );
     },
   };
+}
+
+function requireTime({ deadline }: WorkerLoginRun): void {
+  if (!hasRemainingTime(deadline)) throw new Error('The Turn of a login has no time left.');
 }
 
 function isUnknown(error: unknown): boolean {

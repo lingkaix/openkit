@@ -22,6 +22,7 @@ import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { createStorageFixture } from '../test-support/storage-fixture.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
@@ -113,6 +114,7 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
   await planWorkerLogin(dataRoot, environment);
 
   let hasOpenAttempt = true;
+  let deadline = deadlineFromTimeoutMs(60_000);
   const triggerActor = { kind: 'user', id: ownerId } as const;
   const readWorkerAdmission = async () =>
     hasOpenAttempt
@@ -156,6 +158,7 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
               launchId,
               harnessHandleId,
               turnSequence: 0,
+              deadline,
               keepSecret: (secret) => void secrets.push(secret),
             }
           : null,
@@ -214,6 +217,10 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
     ...{ ownerId, workspaceId, referenceId, grantId, attemptId, harnessHandleId, receipts, uses },
     endAttempt: () => {
       hasOpenAttempt = false;
+    },
+    /** Uses up the time of the Turn. Its attempt stays open, as it does while the Turn settles. */
+    endTime: () => {
+      deadline = deadlineFromTimeoutMs(0);
     },
   };
 }
@@ -372,6 +379,10 @@ const callers: Record<
     endAttempt();
     return [requests.acquire];
   },
+  'a Turn that has no time left': ({ requests, endTime }) => {
+    endTime();
+    return [requests.acquire];
+  },
   'a Worker that Core closed': ({ requests, broker, environment }) => {
     broker.unregisterWorkerSession(environment.snapshotId);
     return [requests.acquire];
@@ -442,13 +453,48 @@ it('refuses a login that its owner withdraws while Core opens it', async () => {
   expectNoCredentialLeft(worker);
 });
 
+// A-VLT-19
+it('refuses a login when the time of the Turn ends while Core opens it', async () => {
+  const worker = await runningWorker();
+  const record = vaultStorage.createVaultUseRecordOffMain;
+  vi.spyOn(vaultStorage, 'createVaultUseRecordOffMain').mockImplementationOnce(async (...input) => {
+    const use = await record(...input);
+    worker.endTime();
+    return use;
+  });
+  expect(await worker.send(worker.requests.acquire)).toEqual(refused);
+  expect(await worker.uses()).toMatchObject([{ outcome: 'succeeded' }]);
+  expect(await worker.receipts()).toEqual([]);
+  expectNoCredentialLeft(worker);
+});
+
+// A-FLT-60
+it('asks for a new reading when it is unknown whether an observation was recorded', async () => {
+  const worker = await runningWorker();
+  await worker.send(worker.requests.acquire);
+  await worker.send(worker.requests.complete);
+  const record = vaultStorage.observeVaultLoginOffMain;
+  vi.spyOn(vaultStorage, 'observeVaultLoginOffMain').mockImplementationOnce(async (...input) => {
+    await record(...input);
+    throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+  });
+  // The same reading again would count as a newer one and could cover a later report.
+  expect(await worker.send(worker.requests.observe)).toMatchObject({
+    status: 503,
+    body: {
+      code: 'worker_login_outcome_unknown',
+      message: expect.stringContaining('Do not send it again'),
+    },
+  });
+});
+
 // A-VLT-11
 it('says that a record is unknown and settles it when the Worker asks again', async () => {
   const worker = await runningWorker();
   expect((await worker.send(worker.requests.acquire)).status).toBe(200);
   const lost = vi
     .spyOn(vaultStorage, 'createVaultInjectionReceiptOffMain')
-    .mockRejectedValueOnce(new ControlStoreWorkerError('worker-lost' as never, 'unknown'));
+    .mockRejectedValueOnce(new ControlStoreWorkerError('commit-unknown', 'unknown'));
   expect(await worker.send(worker.requests.complete)).toMatchObject({
     status: 503,
     body: { code: 'worker_login_outcome_unknown' },
