@@ -1,4 +1,5 @@
 import type { AttentionSource } from '../attention.js';
+import { createAssistantHandoffs } from '../conversation/assistant-handoffs.js';
 import { createConversationOperations } from '../conversation/conversation-operations.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import type { TurnAdmission } from '../runtime/turn-admission.js';
@@ -15,8 +16,19 @@ export function createConversationsModule(
   admission: TurnAdmission,
   attention: AttentionSource
 ): CoreModule {
+  const handoffs = createAssistantHandoffs(services, admission);
   return {
     owner: 'Conversations',
-    ...createConversationOperations(services, gateway, turns, execution, admission, attention),
+    ...createConversationOperations(
+      services,
+      gateway,
+      turns,
+      execution,
+      admission,
+      handoffs,
+      attention
+    ),
+    start: handoffs.start,
+    stop: handoffs.stop,
   };
 }

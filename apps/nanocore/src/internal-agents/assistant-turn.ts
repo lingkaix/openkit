@@ -1,6 +1,9 @@
 import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { OperationError } from '../operation-error.js';
+import { handoffIds, handoffRequestId } from '../runtime/assistant-handoff.js';
+import type { ProposedHandoff } from '../runtime/assistant-handoff-operations.js';
+import { askForHandoff } from '../runtime/assistant-handoffs.js';
 import { conversationTurnId } from '../runtime/conversation-turn-operations.js';
 import {
   type ConversationMessage,
@@ -23,6 +26,7 @@ import {
   workspaceHistory,
 } from '../runtime/work-history.js';
 import { endTurn } from '../runtime/work-history-writes.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { redactInternalAgentText } from './redaction.js';
@@ -48,6 +52,8 @@ export type AssistantOutcome =
       readonly text: string;
       /** What a maintenance run did to a notebook. Its text is the summary of that. */
       readonly maintenance?: MaintenanceOutcome;
+      /** Work that the person has to confirm. The answer and this question are one write. */
+      readonly proposal?: ProposedHandoff | null;
     }
   | {
       readonly kind: 'refused';
@@ -70,10 +76,14 @@ interface Stop {
   as: 'interrupted' | 'cancelled';
 }
 
-/** The Item that ended an Assistant Turn. */
+/** The Item that ended an Assistant Turn. A question to the person comes before the answer beside it. */
 export function assistantResultItem(turn: Turn): Item | undefined {
-  const ids = [conversationAnswerId(turn.id), refusalItemId(turn.id)];
-  return turn.items.find((item) => ids.includes(item.id));
+  const itemOf = (id: string) => turn.items.find((item) => item.id === id);
+  return (
+    itemOf(handoffIds(handoffRequestId(turn.id)).requestItemId) ??
+    itemOf(conversationAnswerId(turn.id)) ??
+    itemOf(refusalItemId(turn.id))
+  );
 }
 
 function refusalItemId(turnId: string): string {
@@ -117,32 +127,54 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       createdAt: at,
       completedAt: at,
     } as const;
-    try {
-      if (outcome.kind === 'answered') {
-        const { maintenance, text } = outcome;
-        const id = conversationAnswerId(turn.id);
-        const answer: Item = maintenance
-          ? {
-              ...base,
-              id,
-              type: 'status',
-              ingress: 'core',
-              level: 'info',
-              title: 'Knowledge maintenance completed',
-              summary: maintenance.summary,
-              knowledgeMaintenanceResult: maintenance,
-            }
-          : {
-              ...base,
-              id,
-              type: 'assistant-message',
-              ingress: 'provider',
-              text: redactInternalAgentText(text),
-            };
-        await endTurn(history, turn.id, { outcome: 'completed', completedAt: at, items: [answer] });
-        return;
+    /** Ends the Turn with an answer. A question that cannot be asked leaves no answer either. */
+    const answered = async ({
+      maintenance,
+      proposal,
+      text,
+    }: Extract<AssistantOutcome, { kind: 'answered' }>): Promise<Extract<
+      AssistantOutcome,
+      { kind: 'refused' }
+    > | null> => {
+      const id = conversationAnswerId(turn.id);
+      const answer: Item = maintenance
+        ? {
+            ...base,
+            id,
+            type: 'status',
+            ingress: 'core',
+            level: 'info',
+            title: 'Knowledge maintenance completed',
+            summary: maintenance.summary,
+            knowledgeMaintenanceResult: maintenance,
+          }
+        : {
+            ...base,
+            id,
+            type: 'assistant-message',
+            ingress: 'provider',
+            text: redactInternalAgentText(text),
+          };
+      const ending = { outcome: 'completed', completedAt: at, items: [answer] } as const;
+      if (!proposal || turn.owner.kind !== 'workspace') {
+        await endTurn(history, turn.id, ending);
+        return null;
       }
-      const { code, explanation } = outcome;
+      try {
+        const conversation = workspaceHistory(dataRoot, turn.owner.workspaceId, CORE_CALLER);
+        await askForHandoff(conversation, turn, ending, proposal);
+        return null;
+      } catch (error) {
+        if (!(error instanceof StorageOperationRefusalError)) throw error;
+        const { code, message } = error;
+        const explanation = `${name} proposed work but could not ask for it. ${message}`;
+        return { kind: 'refused', code, explanation };
+      }
+    };
+    try {
+      const refused = outcome.kind === 'answered' ? await answered(outcome) : outcome;
+      if (!refused) return;
+      const { code, explanation } = refused;
       const refusal: Item = {
         ...base,
         id: refusalItemId(turn.id),

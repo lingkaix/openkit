@@ -11,6 +11,7 @@ import {
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
+import { CONFIRMED_HANDOFF } from './assistant-handoff.js';
 import {
   decidedGateEffect,
   hasUnshownInvalidation,
@@ -36,17 +37,19 @@ import {
  * Delivery of outcomes that no agent receives (`A-PRT-65`, `A-PRT-66`, `A-PRT-69`, `A-PRT-70`).
  *
  * The requester is a person or an Automation, or a Worker that cannot run any more, or an approval of
- * anybody lost its ground before it was used. A Core-local Turn shows them, and its completion in the
+ * anybody lost its ground before it was used. Or the Assistant proposed work that does not start. A Core-local Turn shows them, and its completion in the
  * same write is the proof of delivery. Any other outcome for an agent stays undelivered here: a Turn
  * of that agent takes it as input.
  */
 
 /**
  * Rows that may owe their Thread an Item. A decision that a waiting Turn received itself is not one of
- * them: it is input of that Turn. `readyOutcomes` decides what is really missing.
+ * them: it is input of that Turn. Work that a person confirmed is shown by its start, never here.
+ * `readyOutcomes` decides what is really missing.
  */
 const CANDIDATE = `(
-  (state <> 'pending' AND delivery = 'undelivered' AND requester_kind IN ('person', 'automation')
+  (state <> 'pending' AND delivery = 'undelivered'
+    AND requester_kind IN ('person', 'automation', 'assistant') AND NOT ${CONFIRMED_HANDOFF}
     AND (publication_turn_id IS NULL OR (server_id IS NOT NULL AND resolution = 'granted'))
     AND NOT (claim = 'claimed' AND disposition IS NULL))
   OR (kind = 'approval' AND server_id IS NULL AND governed_intent_json IS NOT NULL
@@ -123,7 +126,7 @@ function readyOutcomes(tx: StorageReadTx, input: DeliverRequest): ReadyOutcome[]
         gate.delivery === 'undelivered' &&
         gate.agent_id === lost.agentId &&
         gate.responsible_user_id === lost.userId;
-      const forPerson = gate.requester_kind === 'person' || gate.requester_kind === 'automation';
+      const forPerson = ['person', 'automation', 'assistant'].includes(gate.requester_kind);
       const open = isLost || (forPerson && gate.delivery === 'undelivered' && !isUnfinished(gate));
       const parts = open ? unshownParts(tx, gate) : { outcome: false, result: false };
       const unusedBecause = hasUnshownInvalidation(gate) ? (gate.disposition_reason ?? '') : null;
@@ -237,7 +240,8 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
       ctx.tx
         .all<{ readonly thread_id: string }>(
           `SELECT DISTINCT thread_id FROM pending_requests
-           WHERE ${CANDIDATE} OR ${READY_FOR_WORKER} OR delivery = 'frozen'`
+           WHERE ${CANDIDATE} OR ${CONFIRMED_HANDOFF} OR ${READY_FOR_WORKER}
+             OR delivery = 'frozen'`
         )
         .map((row) => row.thread_id),
   },

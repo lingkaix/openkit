@@ -259,7 +259,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
         });
         createThread(
           writer,
-          taskThread(input, messageTitle(input, artifacts), written.thread, threadId, now)
+          taskThread(owner, messageTitle(input, artifacts), written.thread.id, threadId, now)
         );
       }
 
@@ -283,10 +283,11 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
 });
 
 /** The Thread of a new Task. The whole Workspace sees it, whoever started it (`A-POL-53`). */
-function taskThread(
-  { owner }: GiveToWorkerInput,
+export function taskThread(
+  owner: GiveToWorkerInput['owner'],
+  /** The words of the work, or what names it when there are none. */
   title: string | undefined,
-  from: Thread,
+  parentThreadId: string | null,
   id: string,
   now: string
 ): Thread {
@@ -299,7 +300,7 @@ function taskThread(
     status: 'active',
     entryPath: 'conversation',
     threadSource: 'worker',
-    parentThreadId: from.id,
+    ...(parentThreadId ? { parentThreadId } : {}),
     visibility: 'workspace',
     segment: 0,
     segmentation: DEFAULT_THREAD_SEGMENTATION,

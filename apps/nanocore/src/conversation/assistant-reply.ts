@@ -1,4 +1,4 @@
-import type { SubmitConversationRequest } from '@openkit/app-api-schemas';
+import { OPERATION_DEFINITIONS, type SubmitConversationRequest } from '@openkit/app-api-schemas';
 import type { ActorRef, Thread, Turn } from '@openkit/protocol';
 import { openArtifactContent, readArtifact } from '../artifacts.js';
 import type { Actor } from '../auth/identity.js';
@@ -7,11 +7,19 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { answerWithModel, refused, selectRoleModel } from '../internal-agents/assistant-answer.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import {
+  answerWithModel,
+  lastAnswerText,
+  refused,
+  selectRoleModel,
+} from '../internal-agents/assistant-answer.js';
 import { createAssistantTools } from '../internal-agents/assistant-tools.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
-import { workspaceAuthority } from '../operation-admission.js';
+import { createHistoryReadTool } from '../internal-agents/history-tool.js';
+import { createSkillReadTool } from '../internal-agents/skill-tool.js';
+import { admitRequest, workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
@@ -20,7 +28,12 @@ import {
   isConversationTurnSubmitted,
 } from '../runtime/conversation-turns.js';
 import { openTurnFile } from '../runtime/turn-files.js';
-import { getThread, type WorkspaceHistoryScope } from '../runtime/work-history.js';
+import {
+  getThread,
+  type WorkspaceHistoryScope,
+  workspaceHistory,
+} from '../runtime/work-history.js';
+import type { AssistantHandoffs } from './assistant-handoffs.js';
 import type { ReceivedFiles } from './message-files.js';
 
 export const ASSISTANT_TARGET_REF = 'internal-role:assistant';
@@ -66,9 +79,10 @@ export const conditionsOf = ({
 export function createAssistantReplies(
   services: CoreServices,
   gateway: GatewayModule,
-  turns: AssistantTurns
+  turns: AssistantTurns,
+  handoffs: AssistantHandoffs
 ) {
-  const { admission, invoke, runtimeConfig } = services;
+  const { admission, dataRoot, invoke, runtimeConfig } = services;
 
   /** Throws unless the person may talk to the Assistant in this Thread by the facts of this moment. */
   const requireConversation = (actor: Actor, thread: Thread): Promise<void> => {
@@ -106,7 +120,16 @@ export function createAssistantReplies(
     const { actor, actorRef, authentication, history, request, thread } = message;
     const { workspaceId } = history.owner;
     const { turn, signal } = run;
-    return answerWithModel(services, gateway, run, {
+    const work = handoffs.toolsFor(actor, workspaceId);
+    const privateConversation = thread.visibility === 'private';
+    const asPerson = (callSignal: AbortSignal) => ({
+      kind: 'public' as const,
+      actor,
+      delivery: 'model' as const,
+      signal: callSignal,
+      queryContext: { threadId: thread.id, turnId: turn.id },
+    });
+    const outcome = await answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef,
       authentication,
@@ -123,17 +146,34 @@ export function createAssistantReplies(
         workspaceId,
         threadId: thread.id,
         turnId: turn.id,
-        privateConversation: thread.visibility === 'private',
+        privateConversation,
         // Each call is admitted again, and never counts as one that a person made.
-        invoke: (id, value, callSignal) =>
-          invoke(id, value, {
-            kind: 'public',
-            actor,
-            delivery: 'model',
-            signal: callSignal,
-            queryContext: { threadId: thread.id, turnId: turn.id },
-          }),
+        invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
+        history: createHistoryReadTool({
+          turnId: turn.id,
+          // What the Assistant reads, everybody who reads this conversation may read.
+          audience: { userId: actor.userId, includesPrivate: privateConversation },
+          readAs: (use, callSignal) => {
+            const { policyOperation, mutating } = OPERATION_DEFINITIONS['thread.items'];
+            const access = { workspaceId, policyOperation, mutating };
+            return admitRequest(admission, actor, access, (caller) =>
+              use({ ...workspaceHistory(dataRoot, workspaceId, caller), signal: callSignal })
+            );
+          },
+        }),
+        handoff: work.tools,
+        skill: createSkillReadTool({
+          workspaceId,
+          skillIds:
+            findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.assistant
+              ?.resources?.skillIds ?? [],
+          invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
+        }),
       }),
+      // The question says it all when the model adds nothing to its proposal.
+      readAnswer: (messages) =>
+        lastAnswerText(messages) ||
+        (work.proposed() ? 'I propose this work. It starts when you confirm it.' : ''),
       assertCurrent: async () => requireConversation(actor, await getThread(history, thread.id)),
       refusalOf: (error) =>
         error instanceof OperationError && error.code === 'context_permission_denied'
@@ -146,6 +186,7 @@ export function createAssistantReplies(
         endpoint: 'quick_chat',
       },
     });
+    return outcome.kind === 'answered' ? { ...outcome, proposal: work.proposed() } : outcome;
   }
 
   /** What a message stores, and what a repeat of it must name again. */

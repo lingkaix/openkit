@@ -1,5 +1,6 @@
 import {
   ApprovalRequestSchema,
+  type AssistantHandoff,
   deriveEntityId,
   type Item,
   LifecycleGateError,
@@ -251,6 +252,10 @@ export interface CreateGateInput {
   /** Why the questions are asked. Without it, lists show the first question. */
   readonly prompt?: string | undefined;
   readonly questions?: readonly unknown[] | undefined;
+  /** The exact work that the Assistant asks a person to confirm. */
+  readonly assistantHandoff?: AssistantHandoff | undefined;
+  /** The directory for a request Item that is too large for its row. */
+  readonly contentRoot?: string | undefined;
   readonly governedIntent?: Readonly<Record<string, unknown>> | undefined;
   readonly now?: string | undefined;
 }
@@ -1246,14 +1251,15 @@ function appendGateItem(
   gate: Pick<StoredGateRow, 'workspace_id' | 'thread_id' | 'raising_turn_id'>,
   now: string,
   itemId: string,
-  fields: GateItemFields
+  fields: GateItemFields,
+  contentRoot: string | null = null
 ): void {
   const turn = tx.get<{ status: string }>(
     'SELECT status FROM control_turns WHERE id = ?',
     gate.raising_turn_id
   );
   if (turn && isEndedTurn(turn.status as TurnState)) return;
-  const writer = gateWriter(tx, gate.workspace_id, now);
+  const writer = { ...gateWriter(tx, gate.workspace_id, now), contentRoot };
   const { owner } = writer;
   putItem(writer, {
     ingress: 'core',
@@ -1624,6 +1630,9 @@ export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput)
           authorizationContextJson: authContextJson,
           governedIntentJson: input.governedIntent ? JSON.stringify(input.governedIntent) : null,
           questionsJson: input.questions ? JSON.stringify(input.questions) : null,
+          assistantHandoffJson: input.assistantHandoff
+            ? JSON.stringify(input.assistantHandoff)
+            : null,
           approvalKind: input.approval?.kind ?? null,
           title: input.approval?.title ?? null,
           description: input.approval?.description ?? null,
@@ -1666,7 +1675,9 @@ export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput)
             userInputRequestId: input.requestId,
             prompt: input.prompt ?? promptOfQuestions(input.questions),
             questions: input.questions ?? [],
-          }
+            ...(input.assistantHandoff ? { assistantHandoff: input.assistantHandoff } : {}),
+          },
+      input.contentRoot
     );
 
     // Step 3 (T4): Transition blocking parent Turn Running -> Waiting via runner in same tx.
@@ -3305,6 +3316,12 @@ export async function createGate(
 ): Promise<GateRecord> {
   const client = getCoreStorageClient(dataRoot);
   const { value } = await client.write(target, gateStorageOps.create, input, options);
+  announcePendingRequest(dataRoot);
+  return value;
+}
+
+/** Wakes those who tell people about new requests. Call it after the write that raised one. */
+export function announcePendingRequest(dataRoot: string): void {
   for (const wake of pendingWatches.get(dataRoot) ?? []) {
     try {
       wake();
@@ -3312,7 +3329,6 @@ export async function createGate(
       // A failed notification never changes an acknowledged command.
     }
   }
-  return value;
 }
 
 /** Transitions an approval Gate (`G_1` Approved or `G_2` Denied) + bound effects atomically off-Main. */

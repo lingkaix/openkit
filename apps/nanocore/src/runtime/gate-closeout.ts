@@ -3,6 +3,7 @@ import { deriveEntityId } from '@openkit/protocol';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
+import { CONFIRMED_HANDOFF } from './assistant-handoff.js';
 import {
   hasUnshownInvalidation,
   type ShownOutcome,
@@ -46,12 +47,13 @@ export function closeoutTurnId(input: {
   ]);
 }
 
-/** Whether an approved call of this Thread runs and has no result yet. */
+/** Whether an approved call of this Thread runs and has no result yet, or confirmed work has to start. */
 export function hasExecutingRequest(tx: StorageReadTx, threadId: string): boolean {
   return (
     tx.get(
       `SELECT 1 FROM pending_requests
-       WHERE thread_id = ? AND claim = 'claimed' AND disposition IS NULL LIMIT 1`,
+       WHERE thread_id = ?
+         AND ((claim = 'claimed' AND disposition IS NULL) OR ${CONFIRMED_HANDOFF}) LIMIT 1`,
       threadId
     ) !== undefined
   );

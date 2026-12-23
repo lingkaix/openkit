@@ -20,6 +20,7 @@ import type { TurnAdmission } from '../runtime/turn-admission.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import type { AssistantHandoffs } from './assistant-handoffs.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
 import { type CheckMessage, createMessageFileBody, sendWithoutBytes } from './message-files.js';
 import { readConversationNavigation } from './navigation.js';
@@ -38,6 +39,7 @@ export function createConversationOperations(
   turns: AssistantTurns,
   execution: TurnExecution | undefined,
   admission: TurnAdmission,
+  handoffs: AssistantHandoffs,
   attention: AttentionSource
 ): Pick<CoreModule, 'fileBodies'> & {
   readonly operations: Pick<
@@ -46,7 +48,7 @@ export function createConversationOperations(
   >;
 } {
   const { dataRoot, runtimeConfig } = services;
-  const assistant = createAssistantReplies(services, gateway, turns);
+  const assistant = createAssistantReplies(services, gateway, turns, handoffs);
   const workers = createWorkerMessages(admission);
 
   const historyOf = (workspaceId: string, { caller, signal }: AdmittedOperationContext) => ({
@@ -170,8 +172,8 @@ function requireTarget(
 }
 
 /**
- * Tells the person what became of the message. Only an answer is a success: a Turn that ended
- * without one is reported with its stored reason, on each repeat of the request too.
+ * Tells the person what became of the message. Only an answer is a success, also when it asks the
+ * person to confirm work, which has not started then. A Turn that ended without an answer is reported with its stored reason, on each repeat of the request too.
  */
 function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
   const item = assistantResultItem(turn);
@@ -185,8 +187,12 @@ function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitCon
     );
   }
   return {
-    outcome: 'answered',
-    explanation: 'The Assistant answered directly.',
+    ...(item.type === 'user-input-request'
+      ? {
+          outcome: 'clarification-needed',
+          explanation: 'Confirm the exact work before it starts.',
+        }
+      : { outcome: 'answered', explanation: 'The Assistant answered directly.' }),
     turn,
     item,
     handoff: null,

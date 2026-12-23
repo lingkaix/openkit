@@ -1,4 +1,4 @@
-import type { Item } from '@openkit/protocol';
+import type { Item, Thread } from '@openkit/protocol';
 import { containsQuery } from '../search-text.js';
 import {
   defineOwnerStorageOperations,
@@ -17,6 +17,19 @@ import { type HistoryEntry, readItemEntry, readThreadRow } from './history-recor
 interface MessageSearch extends HistoryRequest {
   readonly query: string;
   readonly after: number;
+  /** Stops after this many found messages, so that a page stays small. */
+  readonly limit?: number | undefined;
+  /** Narrows the readers further, for a reader whose answer others may see. */
+  readonly audience?: MessageAudience | undefined;
+}
+
+/**
+ * Who reads what a search finds. A Thread that only one person sees counts only when this is that
+ * person and private Threads may be shown, also for a caller who could read more.
+ */
+export interface MessageAudience {
+  readonly userId: string;
+  readonly includesPrivate: boolean;
 }
 
 export interface MessagePage {
@@ -36,14 +49,29 @@ export const historySearchOperations = defineOwnerStorageOperations('History', {
     bindSubject: (request: MessageSearch) => historyDbKey(request.owner),
     authorize: authorizeHistoryCaller,
     validateInput: (payload: unknown): MessageSearch => {
-      const { query, after } = (payload ?? {}) as Partial<MessageSearch>;
-      if (typeof query !== 'string' || query === '' || !Number.isSafeInteger(after))
+      const { query, after, limit, audience } = (payload ?? {}) as Partial<MessageSearch>;
+      if (
+        typeof query !== 'string' ||
+        query === '' ||
+        !Number.isSafeInteger(after) ||
+        (limit !== undefined && !(Number.isSafeInteger(limit) && limit > 0)) ||
+        (audience !== undefined &&
+          (typeof audience?.userId !== 'string' || typeof audience.includesPrivate !== 'boolean'))
+      )
         throw new StorageOperationRefusalError('invalid_request', {
           owner: 'History',
           check: 'message-search',
           stage: 'validate',
         });
-      return { ...parseHistoryRequest(payload), query, after: after! };
+      return {
+        ...parseHistoryRequest(payload),
+        query,
+        after: after!,
+        ...(limit === undefined ? {} : { limit }),
+        ...(audience === undefined
+          ? {}
+          : { audience: { userId: audience.userId, includesPrivate: audience.includesPrivate } }),
+      };
     },
     validateOutput: (value: unknown) => value as MessagePage,
     handler: ({ tx }: StorageReadContext, input: MessageSearch): MessagePage => {
@@ -67,7 +95,10 @@ export const historySearchOperations = defineOwnerStorageOperations('History', {
         const known = visible.get(threadId);
         if (known !== undefined) return known;
         const thread = readThreadRow(tx, input.owner, threadId)?.thread;
-        const answer = thread !== undefined && mayReadThreadRecord(thread, input.caller);
+        const answer =
+          thread !== undefined &&
+          mayReadThreadRecord(thread, input.caller) &&
+          isForAudience(thread, input.audience);
         visible.set(threadId, answer);
         return answer;
       };
@@ -82,11 +113,25 @@ export const historySearchOperations = defineOwnerStorageOperations('History', {
         const entry = readItemEntry(tx, input.owner, row.id)?.entry;
         if (entry && ('file' in entry || isMatchingMessage(entry.value, input.query)))
           found.push(entry);
+        if (input.limit !== undefined && found.length >= input.limit)
+          return { found, next: row.position };
       }
       return { found, next: rows.length === PAGE.rows ? last : null };
     },
   },
 });
+
+/** Whether a Thread is one that this audience may be shown. Without an audience, every one is. */
+export function isForAudience(
+  thread: Pick<Thread, 'visibility' | 'privateOwnerUserId'>,
+  audience: MessageAudience | undefined
+): boolean {
+  return (
+    !audience ||
+    thread.visibility !== 'private' ||
+    (audience.includesPrivate && thread.privateOwnerUserId === audience.userId)
+  );
+}
 
 export function isMatchingMessage(
   item: Item,

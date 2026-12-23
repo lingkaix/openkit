@@ -12,6 +12,14 @@ This directory owns the deterministic Workflow Coordinator, Internal Role Execut
 
 - Resolve internal-role profile preference User first, then Workspace, then Server, and admit only logical models whose derived capabilities satisfy the profile. Production callers pass the Gateway's live subscription and API-key presence dependencies for current route availability. Each Provider invocation resolves that pinned logical ID again from the current runtime snapshot and live dependencies, then restarts logical dispatch from the first available member that satisfies the admitted capabilities and known coherent context/output minimums. Required capabilities and known coherent limits stay pinned; current known member limits below those minimums are skipped through the existing pinned-capability selection path. Physical input admission still requires a known usable context limit from effective member metadata. An unavailable route is skipped, and an ID that no longer resolves returns the existing unavailable outcome.
 
+- `assistant-tools.ts` orders the fixed Tools of the Personal Assistant as the accepted Tool set does: `workspace.dashboard`, `thread.history.read`, `knowledge.ask`, `workspace.create`, the two proposals, the Goal operations, Memory or `knowledge.tell`, `skill.read`, then the Kernel/UI Tools.
+
+- `handoff-tools.ts` offers `task.start` and `goal.create` as proposals. They start nothing: each run may propose one piece of work, which `../runtime/assistant-handoff-operations.ts` turns into a question to the person in the same write that ends the Turn. `../conversation/assistant-handoffs.ts` starts confirmed work and checks the person again.
+
+- `history-tool.ts` owns `thread.history.read`. It finds earlier messages through `history.message.search`, or reads the Items of a range that a context summary names, admits the person again on each call, shows a private Thread only in that person's private conversation (also to an administrator), and returns bounded pages with a cursor. A result from externally influenced work marks the running Turn.
+
+- `skill-tool.ts` owns `skill.read`. It reads only the Skills of `assistant.resources.skillIds` in the authored Workspace configuration, at the pinned version or else the current one, fixed at the first read of a run, through `catalog.read`, `catalog.skill-version-read` and `catalog.skill-content-read` as the person. It shows only regular UTF-8 files under relative paths without hidden segments, redacted and in bounded pages.
+
 - Keep worker delegation schemas here because they are the concrete handoff from mode decisions to worker execution.
 
 - Configured product and worker agents belong to `../agents/`; governed worker execution and recovery belong to `../runtime/`.

@@ -312,7 +312,8 @@ function calledTool(gate: StoredGateRow, disposition: NonNullable<StoredGateRow[
 export function showOutcomesEffects(
   reader: Pick<HistoryReader, 'tx' | 'owner'>,
   turnId: string,
-  shown: readonly ShownOutcome[]
+  shown: readonly ShownOutcome[],
+  added: readonly Item[] = []
 ): LifecycleEffect[] {
   // The effects name the Items and their states. Who acts, and when, does not matter here.
   const place = { owner: reader.owner, now: '' };
@@ -320,7 +321,7 @@ export function showOutcomesEffects(
     id: turnId,
     actor: { kind: 'system', id: 'core', responsibleUserId: null },
   } as const;
-  const items = shown.flatMap((one) => outcomeItems(place, turn, one));
+  const items = [...shown.flatMap((one) => outcomeItems(place, turn, one)), ...added];
   return items.length === 0
     ? []
     : [
@@ -338,9 +339,11 @@ export function showOutcomes(
     readonly actor: ActorRef;
     readonly source: NonNullable<Turn['triggerSource']>;
   },
-  shown: readonly ShownOutcome[]
+  shown: readonly ShownOutcome[],
+  /** What the owner of the requests adds after them. */
+  added: readonly Item[] = []
 ): void {
-  const items = shown.flatMap((one) => outcomeItems(writer, turn, one));
+  const items = [...shown.flatMap((one) => outcomeItems(writer, turn, one)), ...added];
   if (items.length === 0) return;
   createTurn(writer, thread, {
     turn: {

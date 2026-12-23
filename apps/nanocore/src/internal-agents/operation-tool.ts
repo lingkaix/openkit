@@ -74,7 +74,7 @@ export function createOperationTool(
   };
 }
 
-/** A result that tells the model why a Tool gave nothing. */
+/** A result that tells the model by its code why a call did nothing. */
 export const failed = (value: { code: string; message?: string }): AgentToolResult => ({
   isError: true,
   content: [{ type: 'text', text: JSON.stringify(value) }],

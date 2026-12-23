@@ -124,10 +124,14 @@ const changes = z.discriminatedUnion('operation', [
 ]);
 export type Change = z.output<typeof changes>;
 export type GoalCommand = Change['operation'];
+/** The Goal that a request creates, and its Thread. */
+export function createdGoalIds(requestId: string) {
+  return { goalId: `g_${requestId}`, threadId: deriveEntityId('th', ['goal', requestId]) };
+}
 function addressOf(input: Change) {
   const { workspaceId, requestId } = input;
   return input.operation === 'goal.create'
-    ? { workspaceId, goalId: `g_${requestId}`, threadId: deriveEntityId('th', ['goal', requestId]) }
+    ? { workspaceId, ...createdGoalIds(requestId) }
     : { workspaceId, goalId: input.goalId, threadId: input.threadId };
 }
 function agentOf(input: Change, generation: number | undefined) {
