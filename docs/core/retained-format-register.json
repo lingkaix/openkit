@@ -448,8 +448,8 @@
       "predecessorLocation": "Existing Workspace Pending Request owner",
       "predecessorOwner": "docs/core/protocol.md: optional `governedIntent` variant `action.call`",
       "class": "Exact captured call and the conditions of its approval; not a grant",
-      "versionMarkerOrIdentity": "Existing Pending schema_version 1; `serverId` `openkit-actions`; the approval identity follows from Workspace, App and request ID",
-      "readerBoundary": "C/action-calls.ts prepares and reads the closed shape: the one who asked, without a Token value or a session, and the identity and digest of each Policy statement that asked",
+      "versionMarkerOrIdentity": "Existing Pending schema_version 1; `serverId` `openkit-actions`; the approval identity follows from Workspace, App and request ID. The App keeps the result in its existing receipt form under the command `action.call`",
+      "readerBoundary": "C/action-calls.ts prepares and reads the closed shape: the one who asked, without a Token value or a session, the number of Policy writes recorded then, and the identity and digest of each Policy statement that asked",
       "fixtureSources": "C/contract/app-actions-run-once.test.ts",
       "gapOrLimit": "A Core without this variant runs nothing and records the approved call as failed."
     },

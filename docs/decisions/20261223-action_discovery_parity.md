@@ -32,16 +32,18 @@ Engineering Doctrine D-P5, D-P6, D-P13 and D-P15. [Policy](../core/policy.md), [
 - The admission of an operation also answers whether the caller could call it now. The Tool list, the search with its counts and the contracts of `/mcp`, and `action.search` and `action.describe`, show only what passes. Everything else looks like something that does not exist. An Action whose call a person can approve is shown to the caller of that person, and not to a Worker, which cannot ask.
 - An ordinary human Policy statement can prohibit `action.discover`, `action.read` or `action.execute`, or ask for an approval of `action.execute`, for people in one exact Workspace. The same check as for Tools reads it. `prohibit` wins.
 - `action.call` runs the pinned Action through the ordinary record write of its App. The request ID is bound to the App, its first input and its first caller.
-- A call that needs an approval checks its values first, so nobody is asked about a call that cannot run. It is then stored whole as an approval in a private Thread of the person. The answer of the person in OpenKit runs it once. Core admits the one who asked again and compares the identity and digest of each statement that asked for the approval. A change of a rule, also back to the same text, ends the approval without an effect.
+- A call that needs an approval checks its values first, so nobody is asked about a call that cannot run. It is then stored whole as an approval in a private Thread of the person. The answer of the person in OpenKit runs it once. Core admits the one who asked again and compares the statements that asked for the approval, and the number of Policy writes recorded then (A-POL-105). Each change of the Policy, also one that is taken back, ends the approval without an effect. The person or the agent then asks again with a new request ID.
+- The record of the App decides who has a request ID. A call looks for it first, so that somebody who runs the Action while another person asks under the same ID keeps the result.
 - While a statement restricts Actions for a caller, `kernel.records.create` and `kernel.records.batch` refuse to create records in a collection that the App exports as an Action, and name `action.call`.
 - `thread.message-append` records one message of a person or their agent as a finished Turn without an Agent, in an idle Thread. `artifact.import-inline` stores a small file with the command identity and the checks of `artifact.import`. `artifact.file-read` answers with the exact bytes of one named version.
 - `openkit_guide` adds what the Workspace of the work holds: the overview of its Knowledge, its running Tasks and its pinned Skills. Each part is an ordinary read of the person at that moment, a part that fails is left out, and the whole has at most 8,192 bytes.
+- `/mcp` writes the Audit record of a call before the reply leaves. Everything that the call read is admitted once more after that record, so that access which ended meanwhile discloses nothing. The guide then answers with its fixed text only. The outcome of a change is told as it is.
 
 The nearest examples in the repository are the captured call of a Worker (`runtime/worker-tools.ts`), whose approval, claim and outcome are adopted as they are, and `artifact.import`, whose writer is used as it is. The bound launch of a Worker is not adopted for the approval: an outside agent has no launch, so the credential of the request takes its place.
 
 ## Premises
 
-1. A changed Policy statement gets a new authoring time from its publisher, so its digest changes also when its text returns to an earlier form.
+1. A Policy revision in this repository is a digest of the content, so it is the same again after a change that is taken back. The recorded Policy writes only grow in number. An operator can load an older admitted file by hand without a new record, so the statements are compared too.
 2. The record of an App write and the approval live in two databases. A claimed call without a recorded end is unknown, never repeated, and the App tells whether the record exists.
 3. A Light App exports creates only, so `action.read` has nothing to read.
 
@@ -49,7 +51,7 @@ The nearest examples in the repository are the captured call of a Worker (`runti
 
 - Operations: `thread.message-append`, `artifact.import-inline` and `artifact.file-read` are new and `release-coupled`. `action.call` runs. `action.search` and `action.describe` also need the present ability to call. `openkit_guide` takes an optional `workspaceId`.
 - `operation-admission.ts` owns `callableOperations` and `mayAlsoCall`. `policy/action-conditions.ts` reads the human statements about Action rights, and `policy/statements.ts` accepts them.
-- Stored data, additive under DA-2, no table, column or migration: the Pending Request variant `action.call` in `governed_intent_json`, Policy statements about Action rights, and command receipts named `thread.message-append`. [Retained formats](../core/retained-format-register.json) has a row for each.
+- Stored data, additive under DA-2, no table, column or migration: the Pending Request variant `action.call` in `governed_intent_json`, Policy statements about Action rights, command receipts named `thread.message-append`, and receipts named `action.call` in the database of an App. [Retained formats](../core/retained-format-register.json) has a row for each.
 - An older Core refuses both new forms. With such a Policy statement it refuses the whole Policy document, so the exposure check of a product operation ends as HTTP 500, and the log names the reason. An approval of an Action that is answered there runs nothing, and the Thread shows the call as failed. A deployment that stored such a statement cannot go back to an older Core. This is accepted while release candidate data is disposable.
 - The guides of NanoCore, of its source and of the App API schemas.
 

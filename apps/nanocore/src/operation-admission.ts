@@ -42,6 +42,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
 import { actionConditions } from './policy/action-conditions.js';
+import { admittedPolicyWrites } from './policy/admitted-document.js';
 import { PolicyInterception } from './policy/interception.js';
 import { isActionConditionRight } from './policy/statements.js';
 import { readGateLineage } from './runtime/gate.js';
@@ -931,10 +932,13 @@ async function permitWorkspace(
     ? permission
     : {
         ...permission,
-        approvalRequirement: conditions.map((condition) => ({
-          id: condition.id,
-          digest: policyDigest(condition),
-        })),
+        approvalRequirement: {
+          policyWrites: admittedPolicyWrites(owner),
+          conditions: conditions.map((condition) => ({
+            id: condition.id,
+            digest: policyDigest(condition),
+          })),
+        },
       };
 }
 

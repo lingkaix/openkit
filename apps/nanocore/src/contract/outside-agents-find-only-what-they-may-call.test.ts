@@ -167,6 +167,7 @@ describe('the Actions that an outside agent finds', () => {
       properties: {
         kind: expect.objectContaining({ type: 'string' }),
         seen: expect.objectContaining({ type: 'number' }),
+        place: expect.objectContaining({ type: 'string', maxLength: 36 }),
       },
       required: ['kind'],
     });

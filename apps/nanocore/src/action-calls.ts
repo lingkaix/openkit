@@ -51,7 +51,10 @@ const IntentSchema = z.strictObject({
     actorRef: ActorRefSchema,
     credential: CredentialSchema,
   }),
-  requirement: z.array(z.strictObject({ id: z.string(), digest: z.string() })).min(1),
+  requirement: z.strictObject({
+    policyWrites: z.int().nonnegative(),
+    conditions: z.array(z.strictObject({ id: z.string(), digest: z.string() })).min(1),
+  }),
 });
 
 /** Tells whether an approval is about an Action that this owner runs, and not a call of a Worker. */
@@ -141,7 +144,7 @@ function withoutResult(approval: GateRecord): OperationError {
   if (approval.resolution === 'granted' && approval.disposition === null)
     return because(
       'approval_running',
-      'OpenKit runs the approved call now. Send the same call again to read what became of it.'
+      'OpenKit started the approved call and has no end of it yet. Send the same call again to read it. If this does not change, look at the App before you send a new call.'
     );
   const reason = approval.dispositionReason ?? approval.invalidatingEvent;
   return approval.disposition === 'outcome-unknown'
@@ -266,10 +269,11 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
 
   async function call(input: CallInput, context: AdmittedOperationContext): Promise<CallOutput> {
     const named = appCall(input);
-    const asked = await findApproval(named);
-    if (asked) return await resultOf(asked, input, context);
+    // The record decides who has the request id. Someone else could ask while it was written.
     const earlier = await findActionResult(accessOf(named, context), context, named);
     if (earlier) return { result: earlier };
+    const asked = await findApproval(named);
+    if (asked) return await resultOf(asked, input, context);
     const requirement = context.approvalRequirement;
     const current = underRequirement(context, requirement);
     const { purpose } = await describeNamedAction(dataRoot, input, current);

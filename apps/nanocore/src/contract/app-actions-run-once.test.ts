@@ -138,9 +138,18 @@ describe('an Action of an App', () => {
     await refuse({ ...heron, key: { ...key, appId: randomUUID() } }, 'not_found');
     expect(await birds.records()).toEqual([]);
 
+    // A place has to be there.
+    const pond = ok(await birds.add('places', { name: 'pond' })).id as string;
+    const nowhere = pond.replace(/.$/, (last) => (last === '0' ? '1' : '0'));
+    await refuse(call({ kind: 'heron', place: nowhere }), 'validation_failed');
+    expect(await birds.records()).toEqual([]);
+    expect((await agent.call('action.call', call({ kind: 'snipe', place: pond }))).refused).toBe(
+      false
+    );
+
     // A refused call used no request id.
     expect((await agent.call('action.call', heron)).refused).toBe(false);
-    expect(await birds.records()).toHaveLength(1);
+    expect(await birds.records()).toHaveLength(2);
   });
 
   it('is there only for a caller who may change the Workspace', async () => {
@@ -158,7 +167,7 @@ describe('an Action of an App', () => {
 });
 
 describe('an Action that a person has to approve', () => {
-  type Rule = { readonly scope?: { readonly actions?: readonly string[] } };
+  type Rule = { readonly id?: string; readonly scope?: { readonly actions?: readonly string[] } };
 
   const approval = (person: Person): ActionRule => ({
     workspaceId: team.workspaceId,
@@ -302,6 +311,10 @@ describe('an Action that a person has to approve', () => {
       agent.call('action.call', call({ kind: 'heron', checked: true })),
       'validation_failed'
     );
+    await expectRefused(
+      agent.call('action.call', call({ kind: 'heron', place: randomUUID() })),
+      'validation_failed'
+    );
     expect(await waiting(core, team.member)).toEqual([]);
     const { workspaceId } = team;
     const threads = ok(await core.call('thread.list', { workspaceId }, team.member.session));
@@ -324,62 +337,120 @@ describe('an Action that a person has to approve', () => {
     expect(result.refused, result.texts[0]).toBe(false);
   });
 
-  it('does not run under a rule that changed after the call, also not when it changed back', async () => {
+  it('does not run under rules that changed after the call, also not when they changed back', async () => {
     const { core, birds, agent, call } = await arrange(approval(team.member));
-    const inputs = ['heron', 'curlew', 'snipe'].map((kind) => call({ kind }));
-    const asked: Asked[] = [];
-    for (const input of inputs) asked.push(await ask(agent, input));
+    /** Asks for a call, changes the rules, and lets the person approve what was asked before. */
+    async function approveAfter(
+      kind: string,
+      code: string,
+      ...changes: ((now: readonly Rule[]) => readonly Rule[])[]
+    ) {
+      const input = call({ kind });
+      const asked = await ask(agent, input);
+      for (const change of changes) await (await prepare(core, change))();
+      await answer(core, asked, team.member);
+      await expectRefused(agent.call('action.call', input), code);
+    }
+    const another = (rule: Rule): Rule => ({ ...rule, id: 'action-rule-another' });
+    // Another rule comes and goes. The first one stays as it is.
+    await approveAfter(
+      'heron',
+      'action_not_run',
+      (now) => [...now, another(now[0]!)],
+      (now) => now.slice(0, 1)
+    );
+    // The same rule goes and comes back.
     let first: readonly Rule[] = [];
-
-    // The rule is gone. The approval was for a call under the rule.
-    const remove = await prepare(core, (rules) => {
-      first = rules;
-      return [];
-    });
-    await remove();
-    await answer(core, asked[0]!, team.member);
-    await expectRefused(agent.call('action.call', inputs[0]!), 'action_not_run');
-    // The same rule is back, as a new decision of the administrator.
-    await (await prepare(core, () => first))();
-    await answer(core, asked[1]!, team.member);
-    await expectRefused(agent.call('action.call', inputs[1]!), 'action_not_run');
-    // A prohibition also wins over an approval that already waits.
-    const again = await ask(agent, call({ kind: 'plover' }));
-    await (
-      await prepare(core, (rules) => rules.map((rule) => ({ ...rule, effect: 'prohibit' })))
-    )();
-    for (const request of [asked[2]!, again]) await answer(core, request, team.member);
-    expect((await agent.call('action.call', inputs[2]!)).refused).toBe(true);
+    await approveAfter(
+      'curlew',
+      'action_not_run',
+      (now) => {
+        first = now;
+        return [];
+      },
+      () => first
+    );
+    // A prohibition wins over an approval that already waits.
+    await approveAfter('plover', 'workspace_access_denied', (now) =>
+      now.map((rule) => ({ ...rule, effect: 'prohibit' }))
+    );
     expect(await birds.records()).toEqual([]);
   });
 
-  it('ends in one way when the rule changes at the same moment', async () => {
+  it('belongs to one of two people who use the same request id at the same moment', async () => {
     const { core, birds, agent, call } = await arrange(approval(team.member));
+    const free = await agentOf(core, team.owner);
+    for (let round = 0; round < 6; round += 1) {
+      const kind = `heron ${round}`;
+      const input = call({ kind });
+      const stored = async () =>
+        (await birds.records()).filter(({ data }) => data.kind === kind).length;
+      const send = (one: Pick<Agent, 'call'>) => one.call('action.call', input);
+      const pair = round % 2 ? [free, agent] : [agent, free];
+      const sent = await Promise.all(pair.map(send));
+      const [asking, running] = round % 2 ? sent.reverse() : sent;
+      if (running!.refused) {
+        expect(running!.answer.code).toBe('idempotency_key_conflict');
+        await answer(core, await ask(agent, input), team.member);
+        expect((await send(agent)).refused).toBe(false);
+      } else {
+        // The one who has the record reads it again. The other one can never add a second.
+        expect((await send(free)).texts).toEqual(running!.texts);
+        await expectRefused(send(agent), 'idempotency_key_conflict');
+        if (asking!.answer.code === 'approval_required')
+          await answer(core, asking!.answer.details, team.member);
+        expect((await send(free)).texts).toEqual(running!.texts);
+      }
+      expect(await stored()).toBe(1);
+    }
+  });
+
+  it('ends in one way when the rules change at the same moment', async () => {
+    const { core, birds, agent, call } = await arrange(approval(team.member));
+    const pause = (time: number) => new Promise((resolve) => setTimeout(resolve, time));
+    const change = async (id: string) =>
+      await prepare(core, (rules) => rules.map((rule) => ({ ...rule, id })));
     /** The repeat of a call tells the same as its App. */
     const settled = async (kind: string, input: Issue) => {
-      const { refused, texts } = await agent.call('action.call', input);
+      const result = await agent.call('action.call', input);
       const stored = (await birds.records()).filter(({ data }) => data.kind === kind);
-      expect(stored, texts[0]).toHaveLength(refused ? 0 : 1);
+      expect(stored, result.texts[0]).toHaveLength(result.refused ? 0 : 1);
+      return result;
     };
-    for (const wait of [0, 5, 25]) {
-      const answered = call({ kind: `answered ${wait}` });
-      const asked = await ask(agent, answered);
-      const raised = call({ kind: `raised ${wait}` });
-      // The rule stays a rule, but it is another one.
-      const apply = await prepare(core, (rules) =>
-        rules.map((rule) => ({ ...rule, id: `action-rule-${wait}-changed` }))
-      );
-      const change = apply();
-      await new Promise((resolve) => setTimeout(resolve, wait));
-      await Promise.all([
-        change,
-        answer(core, asked, team.member),
-        agent.call('action.call', raised),
-      ]);
-      await settled(`answered ${wait}`, answered);
-      await settled(`raised ${wait}`, raised);
-      await answer(core, asked, team.member);
-      await settled(`answered ${wait}`, answered);
+    const stale = {
+      refused: true,
+      answer: { code: 'action_not_run', details: { reason: 'policy_changed' } },
+    };
+    for (const lead of ['change', 0, 5, 25, 'answer'] as const) {
+      const input = call({ kind: `answered ${lead}` });
+      const asked = await ask(agent, input);
+      const apply = await change(`action-rule-a-${lead}`);
+      if (lead === 'answer') ok(await answer(core, asked, team.member));
+      const applied = apply();
+      if (lead === 'change') await applied;
+      if (typeof lead === 'number') await pause(lead);
+      if (lead !== 'answer') await answer(core, asked, team.member);
+      await applied;
+      const result = await settled(`answered ${lead}`, input);
+      // Who was first has the result. In between, both ends are right, and nothing else is.
+      if (lead === 'change' || (lead !== 'answer' && result.refused))
+        expect(result).toMatchObject(stale);
+      else expect(result.refused, result.texts[0]).toBe(false);
+    }
+    for (const lead of [0, 5, 25]) {
+      const input = call({ kind: `raised ${lead}` });
+      const apply = await change(`action-rule-b-${lead}`);
+      const applied = apply();
+      await pause(lead);
+      const raised = await agent.call('action.call', input);
+      await applied;
+      const code = raised.answer.code;
+      expect(['approval_required', 'policy_changed']).toContain(code);
+      if (code !== 'approval_required') continue;
+      // The person can answer. The call runs only when it was asked under the rules of now.
+      await answer(core, raised.answer.details, team.member);
+      const result = await settled(`raised ${lead}`, input);
+      if (result.refused) expect(result).toMatchObject(stale);
     }
   });
 

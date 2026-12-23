@@ -96,9 +96,12 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       { capabilities: { tools: {} }, instructions: REMOTE_MCP_INSTRUCTIONS }
     );
     const entry = entryOf(actor, c.req.raw.signal);
-    server.setRequestHandler('tools/list', async () => ({
-      tools: toolsFor(await callableNow(entry)),
-    }));
+    server.setRequestHandler('tools/list', async () => {
+      calls += 1;
+      // Written first, so that nothing waits between what the person may call and the reply.
+      await record({ outcome: 'succeeded' });
+      return { tools: toolsFor(await callableNow(entry)) };
+    });
     server.setRequestHandler('tools/call', async ({ params }) => {
       calls += 1;
       return await answerCall(params, entry, record);
@@ -141,9 +144,17 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       name,
       arguments: args = {},
     }: { name: string; arguments?: Record<string, unknown> | undefined },
-    entry: ModelEntry,
+    caller: ModelEntry,
     record: (facts: RemoteMcpRequestRecord) => Promise<void>
   ): Promise<CallToolResult> {
+    /** The last check of everything that this call read. */
+    const rechecks: (() => Promise<void>)[] = [];
+    const entry = {
+      ...caller,
+      observeRead: (recheck: () => Promise<void>) => void rechecks.push(recheck),
+    };
+    /** What the reply can say without anything that was read. */
+    let general: CallToolResult['content'] | undefined;
     /** Only an id of the catalog and a UUID go to the Audit, never what the agent wrote. */
     const target: { operationId?: string; requestId?: string } = {};
 
@@ -190,11 +201,10 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
         }
         case 'openkit_guide': {
           const { workspaceId } = guideInput.parse(args);
+          const guide = { type: 'text' as const, text: REMOTE_MCP_GUIDE };
+          general = [guide];
           const context = await workContext(entry, workspaceId);
-          return [REMOTE_MCP_GUIDE, ...(context ? [context] : [])].map((text) => ({
-            type: 'text' as const,
-            text,
-          }));
+          return context ? [guide, { type: 'text', text: context }] : general;
         }
         case 'openkit_describe': {
           const operation = knownOperation(describeInput.parse(args).operation);
@@ -247,11 +257,15 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       await isRecorded({ outcome, errorCode: refusal.code });
       return { isError: true, content: [asText(refusal)] };
     }
-    return {
-      content: (await isRecorded({ outcome: 'succeeded' }))
-        ? content
-        : [...content, asText(RECORD_UNKNOWN)],
-    };
+    const hasRecord = await isRecorded({ outcome: 'succeeded' });
+    try {
+      await Promise.all(rechecks.map((recheck) => recheck()));
+    } catch (error) {
+      // The access ended while the record was written. What was read stays here.
+      if (!general) return { isError: true, content: [asText(refusalOf(error))] };
+      content = general;
+    }
+    return { content: hasRecord ? content : [...content, asText(RECORD_UNKNOWN)] };
   }
 
   type SkillContent = OperationOutput<'catalog.skill-content-read'>;

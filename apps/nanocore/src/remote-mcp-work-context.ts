@@ -188,11 +188,10 @@ export function createWorkContext({ admission, invoke }: CoreServices): WorkCont
       part('tasks', tasks(id, entry)),
       part('skills', skills(id, entry)),
     ]);
-    // A person who lost the Workspace meanwhile gets nothing of what was read before.
-    await invoke('workspace.read', { workspaceId: id }, entry);
+    const title = shorten(name);
     const context = {
       note: UNTRUSTED,
-      workspace: { workspaceId: id, name: shorten(name).text },
+      workspace: { workspaceId: id, name: title.text, ...(title.isCut && { truncated: true }) },
       ...(overview && { knowledge: overview }),
     };
     return withRows(

@@ -11,7 +11,8 @@ import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from './statements.js';
 export interface PolicyAdmissionSnapshot {
   readonly dataRoot: string;
   readonly admittedRevisions: ReadonlySet<string>;
-  readonly hasPriorPolicyWrite: boolean;
+  /** How many Policy writes are recorded. It only grows, also when a write brings old content back. */
+  readonly writes: number;
 }
 
 const policyAdmissionStorage = new AsyncLocalStorage<PolicyAdmissionSnapshot>();
@@ -53,7 +54,7 @@ export async function readAdmittedPolicyRevisionsOffMain(
   return {
     dataRoot,
     admittedRevisions,
-    hasPriorPolicyWrite: decisions.length > 0,
+    writes: decisions.length,
   };
 }
 
@@ -65,6 +66,22 @@ export async function withAdmittedPolicySnapshot<T>(
   const snapshot = await readAdmittedPolicyRevisionsOffMain(dataRoot);
   return policyAdmissionStorage.run(snapshot, fn);
 }
+
+/** @throws OperationError when the caller runs outside an admission, where nothing was loaded. */
+function requireSnapshot({ dataRoot }: AuthorityDataRoot): PolicyAdmissionSnapshot {
+  const snapshot = resolveAdmittedPolicySnapshot(dataRoot);
+  if (!snapshot)
+    throw new OperationError(
+      'policy_admission_unavailable',
+      'Admitted Policy revision snapshot is unavailable.',
+      503
+    );
+  return snapshot;
+}
+
+/** Counts the recorded Policy writes, as the current admission loaded them. */
+export const admittedPolicyWrites = (owner: AuthorityDataRoot): number =>
+  requireSnapshot(owner).writes;
 
 /**
  * Verifies loaded Policy bytes against the bound off-Main Policy admission snapshot.
@@ -78,16 +95,8 @@ export function readAdmittedPolicyDocument(
 ): PolicyDocumentV1 {
   const document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
   if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
-  const snapshot = resolveAdmittedPolicySnapshot(owner.dataRoot);
-  if (!snapshot) {
-    throw new OperationError(
-      'policy_admission_unavailable',
-      'Admitted Policy revision snapshot is unavailable.',
-      503
-    );
-  }
-  const revision = policyDigest(document);
-  if (snapshot.admittedRevisions.has(revision)) {
+  const { admittedRevisions } = requireSnapshot(owner);
+  if (admittedRevisions.has(policyDigest(document))) {
     return document;
   }
   throw new Error('Loaded Policy revision has no admitted native Policy change.');

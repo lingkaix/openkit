@@ -286,19 +286,60 @@ describe('the guide of an outside agent', () => {
     await own.stop();
   });
 
+  it('tells nothing after its person left, also in an answer that was on its way', async () => {
+    const { administrator, member } = team;
+    const dock = await openWorkspace(core, 'Secret Dock');
+    const scope = { scope: 'workspace', workspaceIds: [dock] };
+    const { token } = await issueToken(core, administrator, member, scope);
+    const read = { operation: 'workspace.read', input: { workspaceId: dock } };
+    const tools = [['openkit_guide', {}] as const, ['openkit_read', read] as const];
+    let left = Number.POSITIVE_INFINITY;
+    let told = 0;
+    const late: string[] = [];
+    // So many calls at once wait for each other, and each of them for its Audit record.
+    const calls = Array.from({ length: 60 }, async (_, index) => {
+      const [name, input] = tools[index % tools.length]!;
+      const { raw } = await core.request('/mcp', {
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: index,
+          method: 'tools/call',
+          params: { name, arguments: input },
+        }),
+      });
+      if (!raw.includes('Secret Dock')) return;
+      told += 1;
+      if (performance.now() > left) late.push(name);
+    });
+    await expect.poll(() => told, { interval: 1 }).toBeGreaterThan(0);
+    await removeMember(core, dock, administrator, member);
+    left = performance.now();
+    await Promise.all(calls);
+    expect(late).toEqual([]);
+  });
+
   it('stays short, whatever people wrote, and tells what it cut', async () => {
     const own = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
     const { administrator, member } = team;
     const wide = '"\\\u0001界🚢\n'.repeat(20_000);
     const name = '"界'.repeat(60);
     const dock = await openWorkspace(own, name);
-    await writeOverview(own, dock, wide);
     const agent = await agentOf(own, member, [dock]);
+    const named = (await guide(agent))!;
+    expect(named.workspace.truncated).toBe(true);
+    expect(named.knowledge?.truncated).toBeUndefined();
+    await writeOverview(own, dock, wide);
     const { knowledge, text, workspace } = (await guide(agent))!;
     expect(knowledge.truncated).toBe(true);
     expect(wide).toContain(knowledge.content.split('# Overview\n').at(-1).trim());
     expect(Buffer.byteLength(JSON.stringify(knowledge.content))).toBeLessThanOrEqual(4096);
     expect(name.startsWith(workspace.name)).toBe(true);
+    expect(workspace.truncated).toBe(true);
     expect(text).not.toContain('�');
 
     const ids: string[] = [];

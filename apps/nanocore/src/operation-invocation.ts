@@ -18,7 +18,7 @@ import type {
   OperationImplementations,
   OperationInvocationContext,
 } from './operation-contract.js';
-import { OperationError } from './operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 
 /** Runs one JSON operation in the context of a trusted entry. */
 export type OperationInvoker<Ids extends JsonOperationId = JsonOperationId> = <K extends Ids>(
@@ -86,14 +86,25 @@ export function createOperationEngine<const T extends Partial<OperationImplement
             }
           });
         if (admitted.kind !== 'bootstrap') Object.assign(context, { recheckAdmission });
-        const readsWorkspace = !definition.mutating && context.scope?.kind === 'workspace';
+        const reads = !definition.mutating;
+        const readScope = context.scope;
+        /** Admits a finished read again. What it read from a set of Workspaces needs each of them. */
+        const recheckRead = async () => {
+          await recheckAdmission();
+          if (readScope?.kind !== 'authorized-workspace-set') return;
+          const { workspaceIds } = context.scope as typeof readScope;
+          if (readScope.workspaceIds.every((read) => workspaceIds.includes(read))) return;
+          const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+          throw new OperationError(code, message, status);
+        };
         const execute = async () =>
           (await runDefined(definition, async () => {
             const output = await implementation(
               input as OperationInput<K>,
               context as Parameters<OperationImplementations[K]>[1]
             );
-            if (readsWorkspace) await recheckAdmission();
+            if (reads && readScope?.kind === 'workspace') await recheckAdmission();
+            if (reads) entry.observeRead?.(recheckRead);
             return output;
           })) as OperationOutput<K>;
         return definition.mutating && options?.trackMutating

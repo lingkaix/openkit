@@ -19,6 +19,7 @@ const COUNT_BIRDS = {
   fields: [
     { field: 'kind', dataClass: 'workspace' },
     { field: 'seen', dataClass: 'workspace' },
+    { field: 'place', dataClass: 'workspace' },
   ],
 };
 
@@ -32,7 +33,7 @@ const DEFINITION = {
 type Agent = Awaited<ReturnType<typeof connectAgent>>;
 
 /**
- * One App of a Workspace that exports the Action `count_birds`. Its field `checked` belongs to the
+ * One App of a Workspace that exports the Action `count_birds`, which can name a place. Its field `checked` belongs to the
  * exported collection but not to the Action, and its collection `places` is not exported at all.
  */
 export class BirdApp {
@@ -68,6 +69,7 @@ export class BirdApp {
               field('kind', 'text', true),
               field('seen', 'number', false),
               field('checked', 'bool', false),
+              { ...field('place', 'relation', false), options: { collection: 'places' } },
             ]),
             collection('places', [field('name', 'text', true)]),
           ],

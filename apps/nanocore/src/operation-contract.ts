@@ -30,6 +30,11 @@ export interface OperationRequestFacts {
    */
   readonly ingress?: 'remote-mcp';
   readonly observeSuccessStatus?: (status: 200 | 201 | 202 | 204) => void;
+  /**
+   * Gets the last check of each finished read. An entry that still waits before its reply leaves runs
+   * them again, because access that ended meanwhile discloses nothing.
+   */
+  readonly observeRead?: (recheck: () => Promise<void>) => void;
 }
 /** Trusted entry context, constructed by authentication or Worker supply assembly. */
 export type OperationInvocationContext = OperationRequestFacts &
@@ -61,8 +66,13 @@ export type AdmittedOperationScope =
   | { readonly kind: 'server' | 'user' }
   | { readonly kind: 'workspace'; readonly workspaceId: string }
   | { readonly kind: 'authorized-workspace-set'; readonly workspaceIds: readonly string[] };
-/** The exact conditions that ask for an approval. A condition that changed has another digest. */
-export type ApprovalRequirement = readonly { readonly id: string; readonly digest: string }[];
+/** What asks for an approval. A changed Policy makes another requirement, also when it changed back. */
+export interface ApprovalRequirement {
+  /** How many Policy writes were recorded. The loaded rules can still be older than the last one. */
+  readonly policyWrites: number;
+  /** The exact conditions that apply. A condition that changed has another digest. */
+  readonly conditions: readonly { readonly id: string; readonly digest: string }[];
+}
 /** Internal admission result, never a caller-supplied authorization token. */
 export type AdmittedOperationContext = Exclude<
   OperationInvocationContext,
