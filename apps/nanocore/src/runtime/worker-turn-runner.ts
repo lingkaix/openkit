@@ -53,6 +53,7 @@ import {
   type OpenExecutionSandboxMember,
   type OpenExecutionSandboxSummary,
   readEffectiveLaunchOffMain,
+  type SandboxReleaseHandoffRecord,
   updateWorkerAttemptOffMain,
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
@@ -141,7 +142,11 @@ import {
   selectWorkerPlace,
   type WorkerWorkPlace,
 } from './worker-work-place.js';
-import { collectWorkerFiles, confirmCollectedFiles } from './workspace-collection.js';
+import {
+  collectWorkerFiles,
+  confirmCollectedFiles,
+  recordFilesUnavailable,
+} from './workspace-collection.js';
 
 function createDeferred<T>(): {
   readonly promise: Promise<T>;
@@ -278,7 +283,7 @@ export interface WorkerTurnRunner {
     options?: { readonly signal?: AbortSignal | undefined }
   ): Promise<{
     readonly collectionId: string;
-    readonly outcome: 'candidate' | 'no_new_head' | 'empty';
+    readonly outcome: SandboxReleaseHandoffRecord['outcome'];
   }>;
   recover(): Promise<void>;
   start(): void;
@@ -899,7 +904,7 @@ export function createWorkerTurnRunner(deps: {
     readonly stillOpen: boolean;
     readonly collection: {
       readonly collectionId: string;
-      readonly outcome: 'candidate' | 'no_new_head' | 'empty';
+      readonly outcome: SandboxReleaseHandoffRecord['outcome'];
     } | null;
   }> {
     const { explicit, signal } = options;
@@ -935,10 +940,10 @@ export function createWorkerTurnRunner(deps: {
     const recorded = new Set(sandbox.handoffCoveredKeys);
     let lastCollection: {
       readonly collectionId: string;
-      readonly outcome: 'candidate' | 'no_new_head' | 'empty';
+      readonly outcome: SandboxReleaseHandoffRecord['outcome'];
     } | null = null;
     let problem: unknown = null;
-    let missing = 0;
+    const missing: OpenExecutionSandboxMember[] = [];
 
     // 1. The files of every Worker of this Sandbox are in their Workspace, proved again in each pass.
     for (const member of requiredMembers) {
@@ -966,14 +971,13 @@ export function createWorkerTurnRunner(deps: {
             });
         if (collected)
           lastCollection = { collectionId: collected.collectionId, outcome: collected.outcome };
-        else missing += 1;
+        else missing.push(member);
       } catch (error) {
         if (signal.aborted) throw error;
-        missing += 1;
+        missing.push(member);
         problem ??= error;
       }
     }
-    const allMembersCovered = missing === 0;
     /** Ends this pass with the Sandbox still claimed. */
     const keepClaim = (reason: string) => {
       if (problem) throw problem;
@@ -982,7 +986,7 @@ export function createWorkerTurnRunner(deps: {
     };
 
     // The mount stays while only the Host can still give the files.
-    if (!allMembersCovered && isHeld)
+    if (missing.length > 0 && isHeld)
       return keepClaim('The files of this held Sandbox are not collected yet.');
 
     // 2. Drive physical stop whenever collection is complete OR Sandbox is not a clean collection hold.
@@ -1075,8 +1079,23 @@ export function createWorkerTurnRunner(deps: {
       }
     }
 
+    // The Sandbox ended before Core could collect, so its files are recorded as unavailable.
+    if (stopProof?.kind === 'exact-stop' && !sandbox.isWorkerDone && !problem) {
+      for (const member of [...missing]) {
+        const worker = collectedWorkerOf(sandbox, member);
+        if (!worker) continue;
+        const { collectionId, outcome } = await recordFilesUnavailable(dataRoot, worker, {
+          physicalEpoch: sandbox.originPhysicalEpoch,
+          expectedDbGeneration: member.dbGeneration,
+          signal,
+        });
+        lastCollection = { collectionId, outcome };
+        missing.splice(missing.indexOf(member), 1);
+      }
+    }
+
     // 3. Commit final release (J2 + coverage + S12/S13 + V2/V3) ONLY when BOTH stop AND Files proof exist!
-    if (!allMembersCovered || !stopProof)
+    if (missing.length > 0 || !stopProof)
       return keepClaim(
         'Held Sandbox lacks both verified Files collection and physical stop proof for release.'
       );
@@ -1138,6 +1157,7 @@ export function createWorkerTurnRunner(deps: {
         );
       }
     }
+    loggedProblems.delete(sandboxRuntimeId);
     notifyPump();
     return { settled: true, stillOpen: false, collection: lastCollection };
   }
@@ -1153,7 +1173,7 @@ export function createWorkerTurnRunner(deps: {
     readonly stillOpen: boolean;
     readonly collection: {
       readonly collectionId: string;
-      readonly outcome: 'candidate' | 'no_new_head' | 'empty';
+      readonly outcome: SandboxReleaseHandoffRecord['outcome'];
     } | null;
   }> {
     const prior = reconcilingSandboxes.get(sandboxRuntimeId);
@@ -1178,6 +1198,7 @@ export function createWorkerTurnRunner(deps: {
     }
   }
 
+  const loggedProblems = new Map<string, string>();
   async function triggerReconcileUnreleasedSandboxes(): Promise<void> {
     if (shutdown.aborted) return;
     if (reconcileAllInFlight) return reconcileAllInFlight;
@@ -1196,10 +1217,12 @@ export function createWorkerTurnRunner(deps: {
             if (res.stillOpen) hasPending = true;
           } catch (error) {
             hasPending = true;
-            if (!shutdown.aborted) {
-              logRedactedErrorCause('worker_sandbox_reconcile_retry', error, {
-                sandboxRuntimeId: sandbox.sandboxRuntimeId,
-              });
+            // A Sandbox can stay held for long; the log names each reason once.
+            const { sandboxRuntimeId } = sandbox;
+            const reason = errorMessageOf(error, 'unknown');
+            if (!shutdown.aborted && loggedProblems.get(sandboxRuntimeId) !== reason) {
+              loggedProblems.set(sandboxRuntimeId, reason);
+              logRedactedErrorCause('worker_sandbox_reconcile_retry', error, { sandboxRuntimeId });
             }
           }
         }

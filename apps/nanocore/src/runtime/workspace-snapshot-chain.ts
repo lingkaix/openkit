@@ -115,6 +115,17 @@ export const StoredCollectionResultSchema = StoredCaptureObservationV1Schema.and
     })
     .passthrough()
 );
+/** The files of a Worker that ended before Core could collect them. It says nothing about what they were. */
+const StoredUnavailableFilesSchema = z.looseObject({
+  outcome: z.literal('unavailable'),
+  cause: z.literal('sandbox_ended_before_collection'),
+  recordedAt: TimestampSchema.pipe(z.iso.datetime({ offset: true })),
+});
+/** The terminal record that takes the place of a receipt, under the same key. */
+export interface UnavailableWorkerFiles {
+  readonly identity: WorkspaceCollectionIdentity;
+  readonly result: z.output<typeof StoredUnavailableFilesSchema>;
+}
 /** Reads both durable snapshot components without substituting a review commit. */
 export function readWorkspaceSnapshotCursor(
   tx: StorageReadTx,
@@ -166,11 +177,20 @@ function collectionAudit(
     threadId,
     turnId,
     launchId,
-    action: 'files.capture.published',
     resource: collectionId,
-    outcome: 'succeeded',
-    summary: `Published the files of a Worker (${result.outcome}, sha256:${digest}).`,
-    now: new Date(result.collectedAt),
+    ...(result.outcome === 'unavailable'
+      ? {
+          action: 'files.capture.unavailable',
+          outcome: 'failed' as const,
+          summary: `The files of a Worker were not collected before its Sandbox ended (sha256:${digest}).`,
+          now: new Date(result.recordedAt),
+        }
+      : {
+          action: 'files.capture.published',
+          outcome: 'succeeded' as const,
+          summary: `Published the files of a Worker (${result.outcome}, sha256:${digest}).`,
+          now: new Date(result.collectedAt),
+        }),
   });
 }
 
@@ -196,11 +216,19 @@ function requireCollectionAudit(tx: StorageReadTx, expected: PreparedAuditEvent)
     );
 }
 
-/** Reads the exact committed collection identity for restart without another scan. */
-export function readWorkspaceCollection(
+interface StoredCollection {
+  readonly identity: WorkspaceCollectionIdentity;
+  readonly result: { readonly outcome?: unknown };
+  readonly candidate: Buffer | null;
+  readonly isLink: number;
+  readonly audit: PreparedAuditEvent;
+}
+
+/** One record under the key of a collection. The caller still checks what it says. */
+function readStoredCollection(
   tx: StorageReadTx,
   identity: WorkspaceCollectionIdentity
-): WorkspaceCollectionOutcome | null {
+): StoredCollection | null {
   const row = tx.get<{
     schemaVersion: unknown;
     identity_json: string;
@@ -225,8 +253,101 @@ export function readWorkspaceCollection(
         path: [],
       },
     ]);
-  const result = StoredCollectionResultSchema.parse(JSON.parse(row.result_json));
-  if (row.is_link !== (result.outcome === 'no_new_head' && result.unstable === false ? 0 : 1))
+  return {
+    identity: stored,
+    result: JSON.parse(row.result_json),
+    candidate: row.candidate,
+    isLink: row.is_link,
+    audit: collectionAudit(stored, {
+      identityJson: row.identity_json,
+      resultJson: row.result_json,
+    }),
+  };
+}
+
+/** Reads the record that the files of one Worker are not available, or null when there is none. */
+export function readUnavailableWorkerFiles(
+  tx: StorageReadTx,
+  identity: WorkspaceCollectionIdentity
+): UnavailableWorkerFiles | null {
+  const row = readStoredCollection(tx, identity);
+  if (row?.result.outcome !== 'unavailable') return null;
+  const result = StoredUnavailableFilesSchema.parse(row.result);
+  if (row.candidate !== null || row.isLink !== 0)
+    throw new z.ZodError([
+      { code: 'custom', message: 'A record of unavailable files names files.', path: [] },
+    ]);
+  requireCollectionAudit(tx, row.audit);
+  return { identity: row.identity, result };
+}
+
+/** Records for good that nobody can collect the files of one Worker. The caller proved why. */
+export function recordUnavailableWorkerFiles(
+  tx: StorageWriteTx,
+  identity: WorkspaceCollectionIdentity,
+  now: string
+): UnavailableWorkerFiles {
+  const known = readUnavailableWorkerFiles(tx, identity);
+  if (known) return known;
+  if (readWorkspaceCollection(tx, identity))
+    throw new OperationError(
+      'recovery_required',
+      'The files of this Worker are already in the Workspace.',
+      409
+    );
+  const result = StoredUnavailableFilesSchema.parse({
+    outcome: 'unavailable',
+    cause: 'sandbox_ended_before_collection',
+    recordedAt: now,
+  });
+  insertCollection(tx, identity, result, null, false);
+  return { identity, result };
+}
+
+/** Writes one record under the key of a collection, together with its Audit event. */
+function insertCollection(
+  tx: StorageWriteTx,
+  identity: WorkspaceCollectionIdentity,
+  result: Record<string, unknown>,
+  candidate: Buffer | null,
+  isLink: boolean
+): void {
+  const identityJson = JSON.stringify(identity);
+  const resultJson = JSON.stringify(result);
+  tx.run(
+    'INSERT INTO workspace_snapshot_collections (workspace_id, storage_ref, work_slot, collection_id, identity_json, result_json, candidate, is_link, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    identity.workspaceId,
+    identity.storageRef,
+    identity.workSlot,
+    identity.collectionId,
+    identityJson,
+    resultJson,
+    candidate,
+    isLink ? 1 : 0,
+    writeRetainedV1({}).schemaVersion
+  );
+  appendAuditEvent(tx, collectionAudit(identity, { identityJson, resultJson }));
+}
+
+/**
+ * Reads the exact committed collection identity for restart without another scan. It refuses files
+ * that are recorded as unavailable; a caller that can go on without files asks for that record.
+ */
+export function readWorkspaceCollection(
+  tx: StorageReadTx,
+  identity: WorkspaceCollectionIdentity
+): WorkspaceCollectionOutcome | null {
+  const row = readStoredCollection(tx, identity);
+  if (!row) return null;
+  if (row.result.outcome === 'unavailable')
+    throw new OperationError(
+      'recovery_required',
+      'The files of this Worker are recorded as unavailable.',
+      409
+    );
+  const { identity: stored } = row;
+  const result = StoredCollectionResultSchema.parse(row.result);
+  if (row.isLink !== (result.outcome === 'no_new_head' && result.unstable === false ? 0 : 1))
     throw new z.ZodError([
       { code: 'custom', message: 'Workspace collection link evidence is invalid.', path: [] },
     ]);
@@ -248,15 +369,12 @@ export function readWorkspaceCollection(
         path: [],
       },
     ]);
-  requireCollectionAudit(
-    tx,
-    collectionAudit(stored, { identityJson: row.identity_json, resultJson: row.result_json })
-  );
+  requireCollectionAudit(tx, row.audit);
   return {
     identity: stored,
     result,
     candidate: row.candidate,
-    isLink: row.is_link === 1,
+    isLink: row.isLink === 1,
     credentialCheck: 'passed',
   };
 }
@@ -485,21 +603,7 @@ export function acceptWorkspaceCapture(
     isLink: changed || observation,
     credentialCheck: 'passed' as const,
   };
-  const identityJson = JSON.stringify(identity);
-  const resultJson = JSON.stringify(storedResult);
-  tx.run(
-    'INSERT INTO workspace_snapshot_collections (workspace_id, storage_ref, work_slot, collection_id, identity_json, result_json, candidate, is_link, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    identity.workspaceId,
-    identity.storageRef,
-    identity.workSlot,
-    identity.collectionId,
-    identityJson,
-    resultJson,
-    candidate,
-    receipt.isLink ? 1 : 0,
-    writeRetainedV1({}).schemaVersion
-  );
-  appendAuditEvent(tx, collectionAudit(identity, { identityJson, resultJson }));
+  insertCollection(tx, identity, storedResult, candidate, receipt.isLink);
   if (changed)
     tx.run(
       'UPDATE workspace_snapshot_cursors SET head_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',

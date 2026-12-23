@@ -8,6 +8,7 @@ import {
   executionCaptureKey,
   readSandboxCaptureStateOffMain,
   recordSandboxReleaseHandoffOffMain,
+  recordUnavailableFilesOffMain,
   type SandboxReleaseHandoffRecord,
 } from '../storage/execution-turn-storage-ops.js';
 import { fileWorkerReadVerifiedBytes } from '../storage/file-worker-client.js';
@@ -184,7 +185,26 @@ export async function collectWorkerFiles(
   return handoff;
 }
 
-/** Reads the receipt of one collection again and proves that the record in Core still agrees with it. */
+/**
+ * Records that nobody can collect the files of one Worker: its Turn was interrupted, Core never began
+ * to collect, and the Host proved that the Sandbox ended. The storage owner checks all of that. The
+ * directory itself stays in the storage of the Thread, where the next Worker finds it.
+ */
+export async function recordFilesUnavailable(
+  dataRoot: string,
+  worker: CollectedWorker,
+  options: {
+    readonly physicalEpoch: string;
+    readonly expectedDbGeneration: number;
+    readonly signal: AbortSignal;
+  }
+): Promise<SandboxReleaseHandoffRecord> {
+  const { physicalEpoch, ...rest } = options;
+  await recordUnavailableFilesOffMain(dataRoot, { worker, physicalEpoch }, options.signal);
+  return confirmCollectedFiles(dataRoot, worker, rest);
+}
+
+/** Reads the record of one collection again and proves that the record in Core still agrees with it. */
 export async function confirmCollectedFiles(
   dataRoot: string,
   worker: CollectedWorker,

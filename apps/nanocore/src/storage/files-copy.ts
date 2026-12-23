@@ -8,6 +8,7 @@ import { createFilesystemStagingPayloadFromJson } from '../runtime/workspace-fil
 import { listWorkspaceQuarantineRecords } from '../runtime/workspace-quarantine-records.js';
 import {
   readRawWorkspaceCaptureAt,
+  readUnavailableWorkerFiles,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
   WorkspaceCollectionIdentitySchema,
@@ -103,11 +104,11 @@ const changes: WorkspaceRecords = {
     for (const { identity_json } of copy.rows<{ readonly identity_json: string }>(
       'workspace_snapshot_collections',
       'identity_json'
-    ))
-      readWorkspaceCollection(
-        copy.tx,
-        WorkspaceCollectionIdentitySchema.parse(JSON.parse(identity_json))
-      );
+    )) {
+      const identity = WorkspaceCollectionIdentitySchema.parse(JSON.parse(identity_json));
+      if (!readUnavailableWorkerFiles(copy.tx, identity))
+        readWorkspaceCollection(copy.tx, identity);
+    }
     // A capture whose acceptance is not known yet has its bytes in files, and a record names them.
     for (const row of copy.rows<StoredPayload>('workspace_reconciliation_records')) {
       const record = readPayload(row, StoredWorkspaceReconciliationRecordV1Schema);

@@ -850,6 +850,14 @@ function onWrite(
   return restore;
 }
 
+/** The Turns whose files Core recorded as unavailable. */
+const unavailableFiles = (h: FaultHarness) =>
+  h.fixture.workspace
+    .prepare(
+      "SELECT turn_id AS turnId FROM audit_events WHERE action = 'files.capture.unavailable'"
+    )
+    .all();
+
 async function startTask(h: FaultHarness) {
   const task = await h.admitTask('Write something.');
   await h.runner.turnExecution.begin(task, {
@@ -1146,10 +1154,9 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     expect(h.state.createCalls).toBe(1);
   });
 
-  it('bounds silent Harness waits and lost turn.start acknowledgements, reports interrupted, stops process, and holds uncollected Workspace data (review2-n2-8670372b8 A2)', async () => {
-    // Part 1: silent Harness after turn.start acceptance EVEN WITH exact_stop available ->
-    // reports interrupted + worker_deadline_exceeded, stops process, preserves attempt unknown,
-    // and keeps Sandbox + Volume held without releasing to a second Task.
+  it('bounds silent Harness waits and lost turn.start acknowledgements, reports interrupted, and gives the Sandbox back once its end is proved', async () => {
+    // Part 1: a silent Harness after turn.start -> interrupted + worker_deadline_exceeded, one stop, the
+    // files recorded as unavailable, and the next Task gets the place.
     const h = createFaultHarness({
       startupMs: 400,
       executionMs: 350,
@@ -1171,24 +1178,8 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     const hungEnded = await h.waitForTurnTerminal(hung.turnId);
     expect(hungEnded.status).toBe('interrupted');
     expect(hungEnded.error).toMatchObject({ code: 'worker_deadline_exceeded' });
-    const openAttempts = await listOpenWorkerAttemptsOffMain(h.fixture.dataRoot);
-    expect(openAttempts.some((a) => a.turnId === hung.turnId && a.disposition === 'unknown')).toBe(
-      true
-    );
-    // Process was stopped separately from Workspace release: Sandbox stays held in closing and Volume stays attached.
-    expect(h.state.deleteCalls).toBe(1);
-    const heldSandboxes = await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot);
-    expect(heldSandboxes).toHaveLength(1);
-    expect(heldSandboxes[0]?.lifecycleState).toBe('closing');
-    const bindingsAfterSilence = await listWorkerStorageBindingsOffMain(
-      h.fixture.dataRoot,
-      h.fixture.workspaceId
-    );
-    expect(bindingsAfterSilence[0]?.state).toBe('attached');
-
-    // Submitting a second Task must NOT release the held Sandbox/Volume without verified collection.
     h.state.silentAfterStart = false;
-    const second = await h.admitTask('Blocked behind silent worker hold');
+    const second = await h.admitTask('Runs after the silent Worker');
     await h.runner.turnExecution.begin(second, {
       requestId: second.requestId,
       modelId: 'smart',
@@ -1196,14 +1187,14 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       credential: null,
       serverAdminTokenId: null,
     });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(h.state.createCalls).toBe(1);
-    expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
+    expect((await h.waitForTurnTerminal(second.turnId)).status).toBe('completed');
+    expect(h.state.deleteCalls).toBe(2);
+    expect(unavailableFiles(h)).toEqual([{ turnId: hung.turnId }]);
     harnesses.pop();
     await h.cleanup();
 
     // Part 2: lost acknowledgement of turn.start (reply dropped after crossing Harness boundary) ->
-    // reports interrupted + worker_deadline_exceeded, keeps attempt unknown and Sandbox + Volume held!
+    // reports interrupted + worker_deadline_exceeded, and ends in the same way.
     const h2 = createFaultHarness({
       startupMs: 350,
       executionMs: 500,
@@ -1225,16 +1216,16 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     const lostAckEnded = await h2.waitForTurnTerminal(lostAck.turnId);
     expect(lostAckEnded.status).toBe('interrupted');
     expect(lostAckEnded.error).toMatchObject({ code: 'worker_deadline_exceeded' });
-    const lostAttempts = await listOpenWorkerAttemptsOffMain(h2.fixture.dataRoot);
-    expect(
-      lostAttempts.some((a) => a.turnId === lostAck.turnId && a.disposition === 'unknown')
-    ).toBe(true);
-    expect(await listOpenExecutionSandboxesOffMain(h2.fixture.dataRoot)).toHaveLength(1);
-    const bindingsAfterLostAck = await listWorkerStorageBindingsOffMain(
+    await waitFor(
+      async () => (await listOpenExecutionSandboxesOffMain(h2.fixture.dataRoot)).length === 0,
+      'the release of the Sandbox'
+    );
+    expect(unavailableFiles(h2)).toEqual([{ turnId: lostAck.turnId }]);
+    const [storage] = await listWorkerStorageBindingsOffMain(
       h2.fixture.dataRoot,
       h2.fixture.workspaceId
     );
-    expect(bindingsAfterLostAck[0]?.state).toBe('attached');
+    expect(storage?.state).toBe('idle');
   });
 
   it('preserves held Sandbox across next Task and boot after failed capture transfer or publication until recovered bytes are committed (review2-n2-8670372b8 A1)', async () => {

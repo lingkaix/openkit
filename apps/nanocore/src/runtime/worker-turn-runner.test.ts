@@ -499,11 +499,13 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     expect(crashedRetry.status).toBe(409);
     expect(crashedRetry.body).toMatchObject({ code: 'recovery_required' });
 
-    // Reconnect the same Host: a crashed running Worker's Sandbox MUST stay held without verified
-    // Workspace collection (A-STO-44 / review2-n2-8670372b8 A1-A2) and no second Worker launches.
+    // Reconnect the same Host: its proof gives the Sandbox back, and the crashed Turn does not run again.
     await host.connect();
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toHaveLength(1);
+    await expect
+      .poll(async () => (await listOpenExecutionSandboxesOffMain(dataRoot)).length, {
+        timeout: 20_000,
+      })
+      .toBe(0);
     expect(host.turns).toHaveLength(3);
     await host.disconnect();
     await restarted.stop();

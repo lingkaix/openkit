@@ -17,12 +17,16 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
+import { readTurnRow } from '../runtime/history-records.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { carriesOutcomes } from '../runtime/worker-outcomes.js';
 import {
+  readUnavailableWorkerFiles,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
+  recordUnavailableWorkerFiles,
+  type UnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
   type WorkspaceCollectionOutcome,
   type WorkspaceSnapshotCursor,
@@ -35,6 +39,7 @@ import {
 } from '../scheduler-records.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
@@ -140,7 +145,7 @@ const SandboxReleaseHandoffRecordSchema = z.strictObject({
   attachmentGeneration: z.number().int().positive(),
   workSlot: z.string().min(1),
   collectionId: z.string().min(1),
-  outcome: z.enum(['candidate', 'empty', 'no_new_head']),
+  outcome: z.enum(['candidate', 'empty', 'no_new_head', 'unavailable']),
   unstable: z.boolean(),
   collectionDigest: sha256Schema,
   candidateSha256: sha256Schema.nullable(),
@@ -177,6 +182,14 @@ const CollectedWorkerSchema = RecordSandboxReleaseHandoffInputSchema.omit({
 /** One Worker whose files Core collects, by the facts of its original occupation. */
 export type CollectedWorker = z.output<typeof CollectedWorkerSchema>;
 
+const UnavailableFilesInputSchema = z.strictObject({
+  caller: z.unknown().transform(parseStorageCaller),
+  worker: CollectedWorkerSchema,
+  /** The physical epoch of the Host in which this Sandbox began and must have ended. */
+  physicalEpoch: z.string().min(1),
+});
+type UnavailableFilesInput = z.output<typeof UnavailableFilesInputSchema>;
+
 const ReadSandboxCaptureStateInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
   workspaceId: WorkspaceIdSchema,
@@ -192,7 +205,7 @@ export interface SandboxCaptureStateResult {
   readonly capture: {
     readonly collectionId: string;
     readonly transferId: string;
-    /** Whether Files committed the receipt. */
+    /** Whether the Workspace has the files, or the record that they are not available. */
     readonly isCommitted: boolean;
     /** The original transfer. Core asks the Host for it only after it proved that the Worker is done. */
     readonly transfer: StoredNanoHostDesiredObject | null;
@@ -852,6 +865,46 @@ function collectionOf(
   };
 }
 
+/** Refuses a Worker that is not the one of this execution attempt. */
+function requireAttemptOf(
+  coreTx: StorageReadTx,
+  worker: Omit<CollectedWorker, 'runtimeTargetId'>
+): void {
+  const attempt = coreTx.get<{
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string | null;
+    readonly inputRef: string | null;
+  }>(
+    `SELECT workspace_id AS workspaceId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            launch_id AS launchId,
+            input_ref AS inputRef
+     FROM scheduler_execution_attempts
+     WHERE attempt_id = ?`,
+    worker.attemptId
+  );
+  if (
+    !attempt ||
+    attempt.workspaceId !== worker.workspaceId ||
+    attempt.threadId !== worker.threadId ||
+    attempt.turnId !== worker.turnId ||
+    attempt.launchId !== worker.launchId ||
+    attempt.inputRef !== worker.packageSnapshotId
+  ) {
+    refuseExecution('recovery_required', 'sandbox-release-attempt-lineage-mismatch', 'execute');
+  }
+}
+
+/** What the Workspace knows for good about the files of one Worker, or null while that is open. */
+const readFilesOutcome = (
+  tx: StorageReadTx,
+  identity: WorkspaceCollectionIdentity
+): UnavailableWorkerFiles | WorkspaceCollectionOutcome | null =>
+  readUnavailableWorkerFiles(tx, identity) ?? readWorkspaceCollection(tx, identity);
+
 function readCoreReleaseHandoffsForSandbox(
   coreTx: StorageReadTx,
   sandboxRuntimeId: string
@@ -898,7 +951,7 @@ export function hasSandboxReleaseHandoff(
   attemptId: string
 ): boolean {
   return [...readCoreReleaseHandoffsForSandbox(coreTx, sandboxRuntimeId).values()].some(
-    (handoff) => handoff.attemptId === attemptId
+    ({ attemptId: of, outcome }) => of === attemptId && outcome !== 'unavailable'
   );
 }
 
@@ -1574,13 +1627,59 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           refuseExecution('invalid_request', 'sandbox-capture-state-worker', 'load');
         const { collectionId, transferId } = executionCaptureKey(worker);
         const collection = collectionOf(worker, collectionId);
-        const isCommitted = readWorkspaceCollection(ctx.ownerTx, collection) !== null;
+        const isCommitted = readFilesOutcome(ctx.ownerTx, collection) !== null;
         const transfer = readNanoHostDesiredObject(ctx.tx, worker.runtimeTargetId, transferId);
         return { cursor, capture: { collectionId, transferId, isCommitted, transfer } };
       } catch (error) {
         if (error instanceof StorageOperationRefusalError) throw error;
         refuseExecution('recovery_required', 'sandbox-capture-state-invalid', 'load');
       }
+    },
+  },
+
+  recordUnavailableFiles: {
+    kind: 'write',
+    op: 'execution.sandbox.record-unavailable-files',
+    families: ['workspace'],
+    readsCore: true,
+    validateInput: (payload: unknown): UnavailableFilesInput =>
+      parseInput(
+        UnavailableFilesInputSchema,
+        payload,
+        'execution.sandbox.record-unavailable-files'
+      ),
+    bindSubject: ({ worker }: UnavailableFilesInput) => `workspace:${worker.workspaceId}`,
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as { readonly ok: true },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, { worker, physicalEpoch }: UnavailableFilesInput) => {
+      const { coreTx } = ctx;
+      if (!coreTx) refuseExecution('recovery_required', 'unavailable-files-core', 'load');
+      requireAttemptOf(coreTx, worker);
+      const { workspaceId, turnId, runtimeTargetId, sandboxRuntimeId } = worker;
+      const turn = readTurnRow(ctx.readTx, { kind: 'workspace', workspaceId }, turnId);
+      if (turn?.turn.status !== 'interrupted')
+        refuseExecution('recovery_required', 'unavailable-files-turn', 'execute');
+      // A collection that began holds the Sandbox until it has its files, whatever its outcome was.
+      const { collectionId, transferId } = executionCaptureKey(worker);
+      if (readNanoHostDesiredObject(coreTx, runtimeTargetId, transferId))
+        refuseExecution('recovery_required', 'unavailable-files-collection-began', 'execute');
+      const { exactStopProved } = inspectDesiredSandboxInTx(
+        coreTx,
+        runtimeTargetId,
+        sandboxRuntimeId,
+        physicalEpoch,
+        physicalEpoch
+      );
+      if (!exactStopProved)
+        refuseExecution('recovery_required', 'unavailable-files-stop-unproved', 'execute');
+      try {
+        recordUnavailableWorkerFiles(ctx.tx, collectionOf(worker, collectionId), ctx.now);
+      } catch {
+        refuseExecution('recovery_required', 'unavailable-files-record', 'execute');
+      }
+      return { ok: true as const };
     },
   },
 
@@ -1621,32 +1720,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           'execute'
         );
       }
-      const attempt = ctx.readTx.get<{
-        readonly workspaceId: string;
-        readonly threadId: string;
-        readonly turnId: string;
-        readonly launchId: string | null;
-        readonly inputRef: string | null;
-      }>(
-        `SELECT workspace_id AS workspaceId,
-                thread_id AS threadId,
-                turn_id AS turnId,
-                launch_id AS launchId,
-                input_ref AS inputRef
-         FROM scheduler_execution_attempts
-         WHERE attempt_id = ?`,
-        input.attemptId
-      );
-      if (
-        !attempt ||
-        attempt.workspaceId !== input.workspaceId ||
-        attempt.threadId !== input.threadId ||
-        attempt.turnId !== input.turnId ||
-        attempt.launchId !== input.launchId ||
-        attempt.inputRef !== input.packageSnapshotId
-      ) {
-        refuseExecution('recovery_required', 'sandbox-release-attempt-lineage-mismatch', 'execute');
-      }
+      requireAttemptOf(ctx.readTx, input);
       const turnExists = ctx.ownerTx.get(
         `SELECT 1 FROM control_turns WHERE id = ? AND thread_id = ? LIMIT 1`,
         input.turnId,
@@ -1656,9 +1730,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         refuseExecution('recovery_required', 'sandbox-release-turn-missing', 'execute');
       }
       const collectionIdentity = collectionOf(input, input.collectionId);
-      let receipt: WorkspaceCollectionOutcome | null;
+      let receipt: ReturnType<typeof readFilesOutcome>;
       try {
-        receipt = readWorkspaceCollection(ctx.ownerTx, collectionIdentity);
+        receipt = readFilesOutcome(ctx.ownerTx, collectionIdentity);
       } catch {
         refuseExecution('recovery_required', 'sandbox-release-collection-corrupt', 'execute');
       }
@@ -1747,7 +1821,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             action: 'execution.sandbox.release_handoff_verified',
             resource: input.sandboxRuntimeId,
             outcome: 'succeeded',
-            summary: `Verified committed Files collection ${input.collectionId} (${record.outcome}) for Sandbox ${input.sandboxRuntimeId}.`,
+            summary: `Verified the Files record ${input.collectionId} (${record.outcome}) for Sandbox ${input.sandboxRuntimeId}.`,
             now: new Date(ctx.now),
           })
         );
@@ -2430,6 +2504,13 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               'execute'
             );
           }
+          // A Worker that reported its end was done, so its files must be collected.
+          if (handoff.outcome === 'unavailable' && hasFinalStatus(ctx.readTx, member))
+            refuseExecution(
+              'recovery_required',
+              'sandbox-complete-stop-files-of-finished-worker',
+              'execute'
+            );
           verifiedHandoffs.push(handoff);
         }
       }
@@ -3272,6 +3353,21 @@ export async function recordSandboxReleaseHandoffOffMain(
     { signal }
   );
   return value;
+}
+
+/** Records in the Workspace that nobody can collect the files of one interrupted Worker any more. */
+export async function recordUnavailableFilesOffMain(
+  dataRoot: string,
+  input: Omit<UnavailableFilesInput, 'caller'>,
+  signal?: AbortSignal
+): Promise<void> {
+  const { workspaceId } = input.worker;
+  await getCoreStorageClient(dataRoot).write(
+    await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+    ops.recordUnavailableFiles,
+    { ...input, caller: CORE_CALLER },
+    { signal }
+  );
 }
 
 /** Drives coupled Sandbox, SandboxParticipant, and Volume lifecycle transitions in `nanohost.sqlite`. */

@@ -24,7 +24,6 @@ import {
 import {
   deriveExecutionCaptureCollectionId,
   listOpenExecutionSandboxesOffMain,
-  listOpenWorkerAttemptsOffMain,
   listUnsettledStoppedSandboxesOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   recordSandboxReleaseHandoffOffMain,
@@ -210,6 +209,8 @@ interface CrHarness {
       inference?: string;
     };
     capturedTurnStartEnvelope: {
+      launchId: string;
+      packageSnapshotId: string;
       harnessInstanceId: string;
       operationId: string;
       sequence: number;
@@ -441,6 +442,8 @@ function createCrHarness(budgets?: WorkerTurnBudgets): CrHarness {
                 inference: String(cmd.body.inferenceToken ?? ''),
               };
               state.capturedTurnStartEnvelope = {
+                launchId: String(cmd.body.launchId),
+                packageSnapshotId: String(cmd.body.packageSnapshotId),
                 harnessInstanceId: cmd.harnessInstanceId,
                 operationId: cmd.operationId,
                 sequence: cmd.sequence,
@@ -1288,8 +1291,7 @@ describe('CR-PLACE-RELEASE-1222 contract suite (design-place-release-1222.md §4
     // Late control token submission after timeout MUST NOT be accepted as a live completion (replay-only refuses new records with 409).
     const controlToken = h.state.capturedTokens.control!;
     expect(controlToken.length).toBeGreaterThan(10);
-    const heldAfterTimeout = await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot);
-    expect(heldAfterTimeout).toHaveLength(1);
+    const env = h.state.capturedTurnStartEnvelope!;
     const lateFinal = await h.hono.request(
       new Request('http://local/worker-control/final-status', {
         method: 'POST',
@@ -1305,8 +1307,8 @@ describe('CR-PLACE-RELEASE-1222 contract suite (design-place-release-1222.md §4
             workspaceId: h.fixture.workspaceId,
             threadId: ended.threadId,
             turnId,
-            launchId: heldAfterTimeout[0]!.launchId!,
-            packageSnapshotId: heldAfterTimeout[0]!.packageSnapshotId!,
+            launchId: env.launchId,
+            packageSnapshotId: env.packageSnapshotId,
             requestId,
           },
           body: {
@@ -1321,7 +1323,6 @@ describe('CR-PLACE-RELEASE-1222 contract suite (design-place-release-1222.md §4
     expect((await getTurn(coreHistory, turnId)).status).toBe('interrupted');
 
     // Late /worker-control/harness/result for dropped turn.start MUST be rejected (401/409, never 204).
-    const env = h.state.capturedTurnStartEnvelope!;
     const lateResult = await h.hono.request(
       new Request('http://local/worker-control/harness/result', {
         method: 'POST',
@@ -1337,18 +1338,6 @@ describe('CR-PLACE-RELEASE-1222 contract suite (design-place-release-1222.md §4
       })
     );
     expect([401, 409]).toContain(lateResult.status);
-
-    // Attempt stays open/closing unknown, Sandbox stays closing, Volume stays attached.
-    const openAttempts = await listOpenWorkerAttemptsOffMain(h.fixture.dataRoot);
-    expect(openAttempts.some((a) => a.turnId === turnId && a.disposition === 'unknown')).toBe(true);
-    const held = await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot);
-    expect(held).toHaveLength(1);
-    expect(held[0]?.lifecycleState).toBe('closing');
-    const bindings = await listWorkerStorageBindingsOffMain(
-      h.fixture.dataRoot,
-      h.fixture.workspaceId
-    );
-    expect(bindings[0]?.state).toBe('attached');
   });
 
   it('Case 4: No-final-but-readable collects before unmount (0 file.export), uncontrollable stops timely, and collection failure recovers automatically without Task 2', async () => {

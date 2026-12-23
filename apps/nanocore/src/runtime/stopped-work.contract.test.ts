@@ -2,16 +2,13 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
 import { DEFAULT_IDEMPOTENCY_TTL_MS } from '../storage/core-write-operation-table.js';
 import { coreDbPath } from '../storage/fs-layout.js';
-import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  completeTurn,
+  endOfTask,
   type OutsideHost,
   openWorkers,
   readTask,
@@ -164,7 +161,8 @@ it('frees a Thread from lost work by one decision of an administrator, and keeps
 
   // The outcome stays unknown, and the Thread takes the request that it refused before.
   expect(await readTask(core, task, owner)).toEqual(before);
-  ok(await startNext());
+  host.worker = completeTurn;
+  const started = ok(await startNext());
   const { of } = await cleanupView(core);
   expect(of('execution-attempt').filter((item) => item.target.turnId === task.turnId)).toEqual([]);
   // The decision frees no place on the Host.
@@ -202,14 +200,17 @@ it('frees a Thread from lost work by one decision of an administrator, and keeps
   expect(record.released).toHaveLength(scopes.length);
   expect(record.proof.attempt.terminalCause).toBeTruthy();
 
-  // Later the owner of the Sandbox records its end. The decision still shows what was held.
+  // Later the Host proves the end of the Sandbox, and the next Turn gets its place.
+  host.stops = true;
+  const following = await endOfTask(core, host, { ...task, turnId: started.turn.id }, owner);
+  expect(following.status).toBe('completed');
+  await expect
+    .poll(async () => (await cleanupView(core)).of('sandbox-runtime'), { timeout: 30_000 })
+    .toEqual([]);
+  // The decision still shows what was held, also after a restart.
   await host.disconnect();
   await core.kill();
-  const places = new Database(nanohostTarget(core.dataRoot).dbPath);
-  places.prepare("UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped'").run();
-  places.close();
   const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-  expect((await cleanupView(again)).of('sandbox-runtime')).toEqual([]);
   expect(await decision(again)).toEqual(kept);
   const repeat = () =>
     again.call(

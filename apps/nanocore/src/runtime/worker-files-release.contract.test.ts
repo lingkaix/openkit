@@ -9,8 +9,10 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   completeTurn,
   endOfTask,
+  eventually,
   type OutsideHost,
   openWorkers,
+  readTask,
   seedWorkers,
   startTask,
   type WorkerScript,
@@ -66,6 +68,17 @@ const storedFiles = (core: Core) =>
       .prepare('SELECT candidate FROM workspace_snapshot_collections WHERE candidate IS NOT NULL')
       .all()
   ) as { readonly candidate: Buffer }[];
+
+/** What the Audit records of the Workspace say about the files of its Workers. */
+const fileRecords = (core: Core) =>
+  inWorkspace(core, (db) =>
+    db
+      .prepare(
+        `SELECT action, outcome, turn_id AS turnId FROM audit_events
+         WHERE action LIKE 'files.capture.%' ORDER BY rowid`
+      )
+      .all()
+  );
 
 /** Makes the Workspace refuse the files of a Worker, as a full disk does. */
 const refuseFiles = (core: Core) =>
@@ -224,4 +237,39 @@ it('keeps the claim on a Sandbox while the proof of its files is missing from th
       .run(...Object.values(receipt))
   );
   await released(again);
+}, 120_000);
+
+it('records that the files of a lost Worker were not collected, gives the Sandbox back, and collects them with the next Worker of the Thread', async () => {
+  const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
+  begin();
+  const { workspaceId, owner } = seed.team;
+  await eventually('the first report of the Worker', async () => host.turns[0], host);
+  await core.kill();
+  await host.disconnect();
+  const again = await restart(core);
+  await expect
+    .poll(async () => (await readTask(again, task, owner)).status, PATIENCE)
+    .toBe('interrupted');
+  // Nobody proved that the Sandbox ended, so nothing is given up.
+  expect(await heldSandboxes(again)).toHaveLength(1);
+  expect(fileRecords(again)).toEqual([]);
+
+  host.worker = completeTurn;
+  await host.connect();
+  await released(again);
+  expect(fileRecords(again)).toEqual([
+    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
+  ]);
+  // The record changes nothing about the Turn, and stores no files.
+  expect(await readTask(again, task, owner)).toMatchObject({ status: 'interrupted' });
+  expect(storedFiles(again)).toEqual([]);
+
+  const next = await startTask(again, workspaceId, owner, task.threadId);
+  expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
+  expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
+  expect(fileRecords(again)).toContainEqual({
+    action: 'files.capture.published',
+    outcome: 'succeeded',
+    turnId: next.turnId,
+  });
 }, 120_000);
