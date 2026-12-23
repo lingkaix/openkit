@@ -854,6 +854,10 @@ async function loadExistingUserMemoryAsync(
     return null;
   }
   const repoPath = userNotebookRepoPath(dataRoot, userId);
+  const isEmpty = !evidence.head && !evidence.initialized && evidence.captures.length === 0;
+  // The first start stopped before the database knew of it, so this person has no Memory yet.
+  if (isEmpty && (await new KnowledgeNotebook({ repositoryPath: repoPath }).isUnfinishedStart()))
+    return null;
   if (!(await pathExists(repoPath, signal))) {
     throw new NotebookError('recovery_required');
   }
@@ -893,8 +897,7 @@ async function initializeUserMemoryInsideGate(
   const evidence = await readUserEvidenceOffMain(dataRoot, userId, caller, { signal });
   if (existingDir) {
     const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
-    if (!loaded) throw new NotebookError('recovery_required');
-    return loaded;
+    if (loaded) return loaded;
   }
   if (evidence.initialized || evidence.captures.length > 0) {
     throw new NotebookError('recovery_required');
@@ -2474,12 +2477,11 @@ export function createUserMemoryOperationImplementations(dependencies: {
           const evidence = await readUserEvidenceOffMain(dataRoot, userId, context.caller, {
             signal: context.signal,
           });
-          if (dirExists) {
-            throw new NotebookError(evidence.initialized ? 'conflict' : 'recovery_required');
-          }
-          if (evidence.initialized) {
-            throw new NotebookError('recovery_required');
-          }
+          if (evidence.initialized)
+            throw new NotebookError(dirExists ? 'conflict' : 'recovery_required');
+          const repoPath = userNotebookRepoPath(dataRoot, userId);
+          const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
+          if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
 
           // A fresh User scope has no registered Sources yet; refuse dangling source_refs before init.
           const { registeredSources } = admitUserPageSources({ [path]: normalized }, new Map());
@@ -2510,8 +2512,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
           const schemaPath = userScopeSchemaPath(dataRoot, userId);
           await fileWorkerWriteAtomic(schemaPath, scopeSchemaText, { signal: context.signal });
 
-          const repoPath = userNotebookRepoPath(dataRoot, userId);
-          const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
           const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
           const authority: NotebookCommitMetadata['authority'] = {
             kind: 'direct',

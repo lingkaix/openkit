@@ -14,7 +14,6 @@ import { OperationError } from '../operation-error.js';
 import type { HistoryScope } from '../runtime/work-history.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
-  fileWorkerExists,
   fileWorkerReadText,
   fileWorkerSyncTree,
   fileWorkerWriteAtomic,
@@ -100,13 +99,12 @@ async function start(scope: ServerKnowledgeScope): Promise<ServerKnowledgeHead> 
   const { caller, client, options, target } = connect(scope);
   const repositoryPath = repositoryOf(dataRoot);
   const known = await findDefaultKnowledgeBaseIdAsync({ dataRoot, scope: SERVER_SCOPE });
-  if (await fileWorkerExists(repositoryPath, signal)) {
+  const existing = new KnowledgeNotebook({ repositoryPath });
+  if (!(await existing.isUnfinishedStart())) {
     if (!known) throw new NotebookError('recovery_required');
-    const publishedEarlier = await new KnowledgeNotebook({ repositoryPath })
-      .publishedRevisionAsync()
-      .catch((cause: unknown) => {
-        throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-      });
+    const publishedEarlier = await existing.publishedRevisionAsync().catch((cause: unknown) => {
+      throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
+    });
     const scopeSchemaDigest = digestOf(await readScopeSchema(scope));
     const input = {
       caller,
@@ -129,7 +127,7 @@ async function start(scope: ServerKnowledgeScope): Promise<ServerKnowledgeHead> 
     sourceReferences: [],
   };
   const inputDigest = `sha256:${sha256CanonicalJson({ ownerScope: SERVER_SCOPE, files })}`;
-  const candidateRevision = await new KnowledgeNotebook({ repositoryPath }).prepareInitialRevision(
+  const candidateRevision = await existing.prepareInitialRevision(
     {
       files,
       metadata: {

@@ -484,10 +484,9 @@ async function initializeWorkspaceKnowledgeInsideWrite(
 ): Promise<ControlKnowledgeHead> {
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
   const repoPath = notebookRepoPath(workspaceRoot);
-  if (await fileWorkerExists(repoPath, signal)) {
-    // Orphaned Git repository without a SQLite head row fails closed (never reconstructed silently).
-    throw new NotebookError('recovery_required');
-  }
+  const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
+  // A repository that was in use needs its head. Without one, nobody can say what is published.
+  if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
   const target =
     writeTarget ?? (await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }));
   const { knowledgeBaseId } = await fileWorkerEnsureWorkspaceKnowledgeConfig(
@@ -524,7 +523,6 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   };
   const files = { 'index.md': DEFAULT_NOTEBOOK_INDEX };
   const inputDigest = `sha256:${sha256CanonicalJson({ ownerScope, files, sourcePointers: {}, authority })}`;
-  const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
   const initialRevision = await notebook.prepareInitialRevision(
     {
       files,
@@ -592,8 +590,8 @@ async function initializeWorkspaceKnowledgeInsideWrite(
 }
 
 /**
- * Lazily initializes a Workspace's Knowledge Base and empty Git Notebook ONLY when SQLite confirms
- * no head exists AND no orphaned `notebook.git` directory exists on disk.
+ * Creates the empty notebook of a Workspace when the database has no head. A repository that was in
+ * use is never replaced; one whose start did not finish is made again.
  */
 export async function ensureWorkspaceKnowledgeInitialized(
   dataRoot: string,

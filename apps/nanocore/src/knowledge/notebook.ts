@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync } from 'node:fs';
-import { lstat, mkdir } from 'node:fs/promises';
+import { lstat, mkdir, rename, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
@@ -394,12 +394,18 @@ export class KnowledgeNotebook {
     validateNotebookFiles(files);
     if (mode === 'async') {
       return (async () => {
-        const existing = await lstat(this.repositoryPath).catch(() => null);
-        if (existing) throw new NotebookError('recovery_required');
+        if (!(await this.isUnfinishedStart())) throw new NotebookError('recovery_required');
+        // The repository gets its name when its commit is complete, so a stop leaves no part of one.
+        const path = `${this.repositoryPath}.new`;
+        const building = new KnowledgeNotebook({ repositoryPath: path });
         await mkdir(dirname(this.repositoryPath), { recursive: true });
-        return this.finishPlumbingAsync(
-          this.initialRevisionSteps(files, input.sourcePointers, metadata.data)
+        await rm(path, { recursive: true, force: true });
+        const revision = await building.finishPlumbingAsync(
+          building.initialRevisionSteps(files, input.sourcePointers, metadata.data)
         );
+        await rm(this.repositoryPath, { recursive: true, force: true });
+        await rename(path, this.repositoryPath);
+        return revision;
       })();
     }
     if (lstatSync(this.repositoryPath, { throwIfNoEntry: false }))
@@ -407,6 +413,23 @@ export class KnowledgeNotebook {
     mkdirSync(dirname(this.repositoryPath), { recursive: true });
     const steps = this.initialRevisionSteps(files, input.sourcePointers, metadata.data);
     return this.finishPlumbing(steps);
+  }
+
+  /**
+   * Whether a start of this notebook stopped before the database named its first revision, or never
+   * began. Then nothing refers to what is here. Ask only when the database has no head.
+   *
+   * @returns False when a branch, a Proposal or a second commit shows that the notebook was in use.
+   */
+  async isUnfinishedStart(): Promise<boolean> {
+    if (!(await lstat(this.repositoryPath).catch(() => null))) return true;
+    const refs = await this.gitAsync(['for-each-ref', '--format=%(refname)']);
+    const objects = await this.gitAsync([
+      'cat-file',
+      '--batch-all-objects',
+      '--batch-check=%(objecttype)',
+    ]);
+    return refs === '' && objects.split('\n').filter((type) => type === 'commit').length <= 1;
   }
 
   private *initialRevisionSteps(
