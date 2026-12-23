@@ -125,6 +125,7 @@ async function running(from = seed) {
     host,
     task,
     worker,
+    owner,
     start,
     /** What Core recorded about the calls of a server, without the lists that it read for itself. */
     calls: async () => {
@@ -343,6 +344,67 @@ it('shows each call of the server once in the Thread, with how it ended', async 
   accepted(await worker.finish());
   await endOfTask(core, host, task, owner);
   expect(await shownIn(core, task)).toEqual(shown);
+});
+
+it('permission.workspace-list: each decided call to a team server leaves one record, and a repeat adds none', async () => {
+  const listed = async (core: Core, session: string, callId: string) => {
+    const { permissionDecisions } = ok(
+      await core.call('permission.workspace-list', { workspaceId: seed.team.workspaceId }, session)
+    );
+    return permissionDecisions.filter(
+      (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
+        decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === callId
+    );
+  };
+  const callIdOf = async (core: Core, session: string) => {
+    const { capabilityCalls } = ok(
+      await core.call('usage.read', { workspaceId: seed.team.workspaceId }, session)
+    );
+    const calls = capabilityCalls.filter(
+      ({ operation }: { operation: string }) => operation === 'tools/call'
+    );
+    expect(calls).toHaveLength(1);
+    return calls[0].id as string;
+  };
+
+  const allowed = await running();
+  expect(await call(allowed.worker, 'listed', 'allow-once')).toEqual({
+    content: [{ type: 'text', text: 'listed' }],
+  });
+  const allowedId = await callIdOf(allowed.core, allowed.owner.session);
+  const allowedRows = await listed(allowed.core, allowed.owner.session, allowedId);
+  expect(allowedRows).toMatchObject([
+    {
+      action: 'tool.use',
+      result: 'allow',
+      reasonCode: 'workspace_role_allows_tool_use',
+      enforcementPoint: 'worker.tool-call',
+      resourceSummary: { serverId: SERVER, toolName: 'echo' },
+      contextSummary: { capabilityCallId: allowedId },
+    },
+  ]);
+  expect(JSON.stringify(allowedRows)).not.toContain(SECRET);
+  expect(JSON.stringify(allowedRows)).not.toContain('listed');
+  expect(await call(allowed.worker, 'listed', 'allow-once')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'already_ran' },
+  });
+  expect(await listed(allowed.core, allowed.owner.session, allowedId)).toHaveLength(1);
+
+  const refusingSeed = await restrictTool(seed, 'echo', 'prohibit', SERVER);
+  const refusing = await running(refusingSeed);
+  await call(refusing.worker, 'no', 'deny-once');
+  const refusedId = await callIdOf(refusing.core, refusing.owner.session);
+  expect(await listed(refusing.core, refusing.owner.session, refusedId)).toMatchObject([
+    {
+      action: 'tool.use',
+      result: 'deny',
+      reasonCode: 'tool_unavailable',
+      enforcementPoint: 'worker.tool-call',
+      resourceSummary: { serverId: SERVER, toolName: 'echo' },
+      contextSummary: { capabilityCallId: refusedId, refusalReason: 'tool_unavailable' },
+    },
+  ]);
 });
 
 it('shows a call that Policy refuses as declined, and one that waits for a person only as its request', async () => {

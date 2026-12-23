@@ -407,7 +407,8 @@ export function createWorkerTools(
    * also to find the Tool, and only the call that stored it goes on.
    *
    * @param approval The request in which a person approved this exact call, or null. Everything else
-   * is still checked, and what these checks decide is stored with the start of the call.
+   * is still checked. An approved call stores that approval decision with its start. A call to a
+   * server of the team stores what this check decided, unless it waits for a person.
    */
   async function callTool(
     environment: AgentEnvironmentPackage,
@@ -540,9 +541,49 @@ export function createWorkerTools(
       policySnapshotId: policyRevision,
       now: new Date().toISOString(),
     });
+    const responsibleUserId = responsibleUserIdForActor(triggerActor);
+    /** What Policy decided about a call to a server of the team, without arguments or a secret. */
+    const decidedOf = (
+      { policyRevision, refusal }: Checked<unknown>,
+      isFirst: boolean
+    ): PreparedControlPermissionDecision => ({
+      decisionId: isFirst ? deriveEntityId('pd', ['tool_call', id]) : allocateEntityId('pd'),
+      action: 'tool.use',
+      result: refusal ? 'deny' : 'allow',
+      reasonCode: refusal ? (refusal.code ?? 'mcp_call_denied') : 'workspace_role_allows_tool_use',
+      auditActor: triggerActor,
+      subjectSummary: { responsibleUserId, agentId },
+      resourceSummary: { serverId: server.id, toolName },
+      contextSummary: {
+        capabilityCallId: id,
+        threadId,
+        turnId,
+        packageSnapshotId: environment.snapshotId,
+        ...(refusal
+          ? { upstreamContacted: false, refusalReason: refusal.code ?? 'mcp_call_denied' }
+          : {}),
+      },
+      enforcementPoint: 'worker.tool-call',
+      policyEngineVersion: APPROVED_CALL_ENGINE,
+      policySnapshotId: policyRevision,
+      now: new Date().toISOString(),
+    });
+    const storeLater = async (decision: PreparedControlPermissionDecision) =>
+      recordPermissionDecisionOffMain(
+        dataRoot,
+        await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+        { ownerScope: 'workspace', workspaceId, decision }
+      );
+    const recordsTeamDecision = !server.needsRunningTurn && !approval;
     // The decision about an approved call is stored with its start, and finding its Tool contacts nobody.
     const approved = approval && (await check());
     const first = approved ?? (await admit());
+    const waitsForPerson = !first.refusal && first.needsApproval;
+    const startDecision = approval
+      ? decisionOf(first, approval, true)
+      : recordsTeamDecision && !waitsForPerson
+        ? decidedOf(first, true)
+        : undefined;
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
       context: {
@@ -561,7 +602,7 @@ export function createWorkerTools(
         schemaSnapshotId: approved && !approved.refusal ? approved.schemaSnapshotId : null,
         redactionClass: 'metadata-only',
       },
-      ...(approval ? { decision: decisionOf(first, approval, true) } : {}),
+      ...(startDecision ? { decision: startDecision } : {}),
     });
     if (!started.inserted)
       return (
@@ -586,17 +627,27 @@ export function createWorkerTools(
         // What allowed the call can have changed while its start was written.
         const now = await check();
         if (now.refusal) {
-          if (approval)
-            await recordPermissionDecisionOffMain(
-              dataRoot,
-              await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
-              { ownerScope: 'workspace', workspaceId, decision: decisionOf(now, approval, false) }
-            );
+          if (approval) await storeLater(decisionOf(now, approval, false));
+          else if (recordsTeamDecision) await storeLater(decidedOf(now, false));
           return now.refusal;
         }
         const { worker, call, needsApproval } = now;
         schemaSnapshotId = now.schemaSnapshotId;
         if (needsApproval && !approval) {
+          if (recordsTeamDecision && startDecision?.result === 'allow')
+            await storeLater(
+              decidedOf(
+                {
+                  policyRevision: now.policyRevision,
+                  refusal: ended(
+                    'denied',
+                    'approval_required',
+                    'This call waits for a person, so it did not run.'
+                  ),
+                },
+                false
+              )
+            );
           const result = await requestApproval(
             worker,
             server,
@@ -606,6 +657,7 @@ export function createWorkerTools(
           );
           return { status: 'denied', code: 'approval_required', result };
         }
+        if (recordsTeamDecision && !startDecision) await storeLater(decidedOf(now, true));
         try {
           isSending = true;
           const result = await call.run(id);

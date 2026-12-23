@@ -1976,11 +1976,38 @@ async function assertPublicDurableOutcome(
   );
   assert.deepEqual(
     permission.map((decision) => ({
-      operation: decision.mediation?.operation,
-      stage: decision.mediation?.stage,
+      action: decision.action,
       result: decision.result,
+      reasonCode: decision.reasonCode,
+      enforcementPoint: decision.enforcementPoint,
+      serverId: (decision.resourceSummary as { serverId?: string } | null)?.serverId,
+      toolName: (decision.resourceSummary as { toolName?: string } | null)?.toolName,
+      capabilityCallId: (decision.contextSummary as { capabilityCallId?: string } | null)
+        ?.capabilityCallId,
+      responsibleUserId: (decision.subjectSummary as { responsibleUserId?: string } | null)
+        ?.responsibleUserId,
+      hasPolicyRevision:
+        typeof decision.policySnapshotId === 'string' && decision.policySnapshotId !== '',
     })),
-    [{ operation: 'mcp.call-tool', stage: 'decide', result: 'allow' }]
+    [
+      {
+        action: 'tool.use',
+        result: 'allow',
+        reasonCode: 'workspace_role_allows_tool_use',
+        enforcementPoint: 'worker.tool-call',
+        serverId: 'echo',
+        toolName: 'echo',
+        capabilityCallId: call.id,
+        responsibleUserId: (
+          permission[0]?.subjectSummary as { responsibleUserId?: string } | undefined
+        )?.responsibleUserId,
+        hasPolicyRevision: true,
+      },
+    ]
+  );
+  assert.equal(typeof permission[0]?.subjectSummary, 'object');
+  assert.ok(
+    (permission[0]?.subjectSummary as { responsibleUserId?: string } | null)?.responsibleUserId
   );
   const cleanup = await publicOperation<AdministratorCleanupReadResponse>(
     app,
