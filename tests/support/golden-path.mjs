@@ -15,6 +15,7 @@ import {
 import { PROTOCOL_VERSION } from '../../packages/protocol/src/common/version.ts';
 import { loopbackAppServer } from '../../scripts/docker/loopback-app-server.mjs';
 import { execute, redact, save, scan } from '../../scripts/release-safety.mjs';
+import { checkWorkerProof, createWorkerProof, VAULT_KEY_PATH } from './golden-path-worker.mjs';
 
 const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
 const evidence = `${root}-evidence`;
@@ -24,7 +25,9 @@ const appOrigin = appServer.publicBaseUrl;
 const hostOrigin = 'http://127.0.0.1:18081';
 const filename = 'golden-path.txt';
 const marker = 'golden-path-persistent-file-v1';
-const secrets = [];
+const ownerUserId = 'usr_0190f4c8-0000-7000-8000-000000000603';
+const worker = createWorkerProof();
+const secrets = [worker.secret];
 let bearer;
 let ownerCookie;
 let selector;
@@ -257,7 +260,7 @@ function operationCredentials(id) {
 }
 
 /** Invokes one logical JSON operation and retains its public response. */
-async function operation(id, input = {}, retain = true) {
+async function operation(id, input = {}, retain = true, credentials = operationCredentials(id)) {
   const evidenceNumber = retain ? ++calls : null;
   const url = `${appOrigin}/api/app/operations/${id}`;
   const request = {
@@ -265,7 +268,7 @@ async function operation(id, input = {}, retain = true) {
     signal: AbortSignal.timeout(120_000),
     headers: {
       'content-type': 'application/json',
-      ...operationCredentials(id),
+      ...credentials,
       ...(input.requestId ? { 'x-openkit-request-id': input.requestId } : {}),
     },
     body: JSON.stringify(input),
@@ -335,7 +338,9 @@ async function stub() {
       let text;
       let toolResult;
       if (phase === 'administration') text = 'Golden path setup ready.';
-      else {
+      else if (worker.isMine(phase)) {
+        ({ tool, text, toolResult } = worker.answer(phase, step, body));
+      } else {
         const result = body.messages.findLast((message) => message.role === 'tool');
         if (step > 0) {
           assert.ok(result, 'A real tool result must precede the next step');
@@ -394,11 +399,11 @@ async function stub() {
           );
           text = 'GOLDEN FIRST OK';
         }
-        if (tool) {
-          assert.ok(tools.includes(tool.name), `Real Pi ${tool.name} tool must be advertised`);
-          step++;
-        } else step = 0;
       }
+      if (tool) {
+        assert.ok(tools.includes(tool.name), `Real Pi ${tool.name} tool must be advertised`);
+        step++;
+      } else step = 0;
       await save(
         path.join(evidence, `stub-${randomUUID()}.json`),
         { phase, tools, tool: tool?.name, toolResult, text },
@@ -464,6 +469,8 @@ async function install(providerPort) {
   await command('install', 'sh', [path.join(root, 'bundle/install.sh')]);
   const data = path.join(root, 'data');
   const slots = path.join(root, 'slots');
+  const vaultKey = path.join(root, 'vault.key');
+  await fs.writeFile(vaultKey, randomBytes(32), { mode: 0o600 });
   await fs.mkdir(path.join(data, 'config/providers'), { recursive: true });
   await fs.mkdir(slots, { mode: 0o700 });
   const slot = (name) => ({
@@ -475,6 +482,7 @@ async function install(providerPort) {
     mode: 'server',
     server: appServer,
     defaults: { defaultAgentId: 'agent_pi' },
+    vault: { encryptedFile: { keyFilePath: VAULT_KEY_PATH } },
     nanohost: {
       bind: { host: '127.0.0.1', port: 18081 },
       credentialRef: 'nanohost-transport:golden-path',
@@ -535,6 +543,8 @@ async function install(providerPort) {
       `type=bind,src=${data},dst=/data/openkit`,
       '--mount',
       `type=bind,src=${slots},dst=${slots}`,
+      '--mount',
+      `type=bind,src=${vaultKey},dst=${VAULT_KEY_PATH},readonly`,
       '--env',
       'OPENKIT_CORE_MODE=server',
       '--env',
@@ -586,7 +596,7 @@ async function install(providerPort) {
     'bootstrap.consume',
     {
       token,
-      ownerUserId: 'usr_0190f4c8-0000-7000-8000-000000000603',
+      ownerUserId,
       displayName: 'Golden path operator',
       email,
       password,
@@ -650,16 +660,18 @@ async function readiness() {
   );
 }
 
+const fileMessage = (label) =>
+  label === 'first-turn'
+    ? `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`
+    : `Read the existing ${filename} without rewriting it, then answer.`;
+
 /** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
-async function turn(label, expected) {
+async function turn(label, expected, input = fileMessage(label)) {
   phase = label;
   const admitted = await operation('turn.start', {
     ...selector,
     requestId: randomUUID(),
-    input:
-      label === 'first-turn'
-        ? `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`
-        : `Read the existing ${filename} without rewriting it, then answer.`,
+    input,
   });
   const observed = { ...selector, turnId: admitted.id };
   observedTurns.push(observed);
@@ -750,100 +762,33 @@ async function fileObservation(turn) {
   assert.equal(artifact.origin.turnId, turn.id);
 }
 
-/** Reads attempt evidence using the exact readers packaged in this run's App image. */
-async function captureAttemptRecords() {
-  if (observedTurns.length === 0) return;
-  const script = `
-import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { acquireDataRootLock } from './dist/bootstrap/lock.js';
-import { listSchedulerExecutionAttemptsForTurn } from './dist/runtime/execution-attempt-records.js';
-import { readAdmittedNanoHostAttempt } from './dist/storage/nanohost-recovery-native.js';
-import {
-  inspectServerOwnerFile, openCoreReadDb, serverStoragePath, withStoppedServerOwnerReadConnection,
-} from './dist/storage/db.js';
-
-const source = process.argv[1];
-const turns = JSON.parse(process.argv[2]);
-const scratch = await mkdtemp('/tmp/openkit-attempts-');
-try {
-  // Both processes have stopped. Preserve committed WAL but recreate SHM only in scratch.
-  for (const owner of ['control-kernel', 'nanohost']) {
-    if (!(await inspectServerOwnerFile(source, owner))) continue;
-    const from = serverStoragePath(source, owner);
-    const to = serverStoragePath(scratch, owner);
-    await mkdir(dirname(to), { recursive: true });
-    await copyFile(from, to);
-    await copyFile(from + '-wal', to + '-wal').catch((error) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
+/** Prove what a Worker with the whole setup of its Agent gets, does and leaves behind. */
+async function workerSetup() {
+  for (const url of worker.destinations)
+    await command('destination', 'git', ['ls-remote', url, 'HEAD']);
+  selector = await workspace('Golden path W3 with a whole setup');
+  const place = { data: path.join(root, 'data'), workspaceId: selector.workspaceId };
+  await worker.setUp({
+    ...place,
+    ownerUserId,
+    operation,
+    ownerCredentials: { cookie: ownerCookie, origin: appOrigin },
+    hide: (value) => secrets.push(value),
+  });
+  const turnIds = [];
+  for (const label of ['worker-first', 'worker-second'])
+    turnIds.push((await turn(label, worker.answerOf(label), worker.messageOf(label))).id);
+  const logs = [];
+  for (const [executable, ...args] of [
+    ['docker', 'logs', 'golden-path-app'],
+    ['journalctl', '-u', 'openkit-nanohost.service', '--no-pager', '-o', 'short-iso'],
+  ]) {
+    const { exitCode, stdout, stderr } = await execute(executable, args, { timeout: 180_000 });
+    assert.equal(exitCode, 0, 'The logs of both processes must be readable');
+    logs.push(stdout, stderr);
   }
-  await mkdir(join(scratch, 'server/runtime'), { recursive: true });
-  const lock = acquireDataRootLock(scratch, { bootId: randomUUID() });
-  try {
-    const core = openCoreReadDb(scratch);
-    try {
-      const attempts = turns.flatMap(({ workspaceId, threadId, turnId, turnError }) =>
-        listSchedulerExecutionAttemptsForTurn(core, { workspaceId, threadId, turnId })
-          .map((attempt) => ({ ...attempt, turnError })));
-      const native = new Map();
-      let nanoHost = 'unavailable';
-      try {
-        await withStoppedServerOwnerReadConnection(scratch, 'nanohost', lock, (sqlite) => {
-          nanoHost = 'ready';
-          for (const attempt of attempts) {
-            if (attempt.backendId !== 'nanohost' || !attempt.deadline) continue;
-            try {
-              const { session, proof } = readAdmittedNanoHostAttempt(core, sqlite, attempt);
-              native.set(attempt.attemptId, {
-                state: session.state,
-                recoveryState: proof.recoveryState,
-                recoveryDeadline: proof.recoveryDeadline,
-                heartbeatDeadline: proof.heartbeatDeadline,
-              });
-            } catch {
-              native.set(attempt.attemptId, { state: 'unavailable' });
-            }
-          }
-        });
-      } catch { /* Keep the Core evidence when the optional owner is unavailable. */ }
-      console.log(JSON.stringify({ nanoHost, attempts: attempts.map(({
-        attemptId, workspaceId, threadId, turnId, phase, disposition, terminalCause, createdAt,
-        updatedAt, deadline, turnError,
-      }) => ({
-        attemptId, workspaceId, threadId, turnId, phase, disposition, terminalCause, createdAt,
-        updatedAt, deadline, turnError, native: native.get(attemptId) ?? null,
-      })) }));
-    } finally {
-      core.sqlite.close();
-    }
-  } finally {
-    lock.release();
-  }
-} finally {
-  await rm(scratch, { recursive: true, force: true });
-}
-`;
-  await command('attempt-records', 'docker', [
-    'run',
-    '--rm',
-    '--network=none',
-    '--pull=never',
-    '--read-only',
-    '--tmpfs',
-    '/tmp:rw,nosuid,nodev,mode=0700',
-    '--mount',
-    `type=bind,src=${path.join(root, 'data')},dst=/data/openkit,readonly`,
-    '--entrypoint',
-    'node',
-    goldenAppImage(),
-    '--input-type=module',
-    '-e',
-    script,
-    '/data/openkit',
-    JSON.stringify(redact(observedTurns, secrets)),
-  ]);
+  const proof = await worker.prove({ ...place, turnIds, logs });
+  await save(path.join(evidence, 'worker-setup.json'), { status: 'passed', ...proof }, secrets);
 }
 
 /** Prove the fresh path and then real retained association reuse across both process restarts. */
@@ -922,6 +867,7 @@ async function run() {
       before[0].storageRef,
       'Restart must reuse the same association'
     );
+    await workerSetup();
     await save(
       path.join(evidence, 'result.json'),
       { status: 'passed', before: before[0].storageRef, after: after[0].storageRef },
@@ -953,15 +899,16 @@ async function run() {
       ['cleanup-app', 'docker', ['rm', '-f', 'golden-path-app']],
     ])
       await command(name, exe, args).catch(() => {});
-    // Diagnostic-only read after App shutdown; never use attempt evidence as a verdict oracle.
-    await captureAttemptRecords().catch(() => {});
+    await save(path.join(evidence, 'observed-turns.json'), observedTurns, secrets);
     await new Promise((resolve) => server.close(resolve));
     await scan(evidence, secrets);
     await fs.chmod(evidence, 0o755);
     for (const name of await fs.readdir(evidence)) await fs.chmod(path.join(evidence, name), 0o644);
   }
   if (failure) throw failure;
-  console.log('Golden path: fresh Worker Turn and same-association restart Turn PASS');
+  console.log(
+    'Golden path PASS: fresh Worker Turn, same-association restart Turn, Worker with a whole setup'
+  );
 }
 
 /** Prove the release download retry policy against a scripted fetch, without waiting on real backoff. */
@@ -1343,6 +1290,7 @@ if (mode === 'self-check') {
   await checkPreparationObservation();
   await checkTurnCaptureRetry();
   await checkDownloadRetry();
+  checkWorkerProof();
   await selfCheck();
 } else {
   validate();
