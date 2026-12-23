@@ -2,8 +2,6 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { DEFAULT_IDEMPOTENCY_TTL_MS } from '../storage/core-write-operation-table.js';
-import { coreDbPath } from '../storage/fs-layout.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -18,6 +16,8 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { DEFAULT_IDEMPOTENCY_TTL_MS } from './core-write-operation-table.js';
+import { coreDbPath } from './fs-layout.js';
 
 /* The anchors are in docs/core/fault-tolerance.md, docs/core/sandboxes.md and docs/core/policy.md. */
 

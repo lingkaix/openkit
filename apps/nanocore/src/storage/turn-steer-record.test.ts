@@ -2,22 +2,22 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { contentMount } from '../storage/content-body.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { DEFAULT_IDEMPOTENCY_TTL_MS } from '../storage/core-write-operation-table.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { openThread } from './thread-commands.js';
+import { openThread } from '../runtime/thread-commands.js';
 import {
   type SteerInput,
   type SteerReport,
   type SteerResult,
   steerItemId,
   turnSteerOperations,
-} from './turn-steer-operations.js';
-import { workspaceHistory } from './work-history.js';
-import { createTurn, endTurn } from './work-history-writes.js';
+} from '../runtime/turn-steer-operations.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { contentMount } from './content-body.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { DEFAULT_IDEMPOTENCY_TTL_MS } from './core-write-operation-table.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 /*
  * The one record of an instruction to a running Worker, through its owner interface. The anchors are
