@@ -80,6 +80,7 @@ import {
   recordAgentEnvironmentPackageSnapshotOffMain,
 } from './aep-snapshot-store.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
+import type { TurnEnding } from './history-turns.js';
 import {
   createNanoHostEffectRequest,
   deriveNanoHostSandboxDeleteRequestId,
@@ -136,7 +137,7 @@ import {
   readWorkerSource,
   type WorkerSource,
 } from './worker-sources.js';
-import { describeStartupRefusal } from './worker-startup-refusal.js';
+import { WorkerStartRefusedError } from './worker-startup-refusal.js';
 import {
   type WorkerStorageBinding,
   type WorkerStorageLayout,
@@ -1979,7 +1980,7 @@ export function createWorkerTurnRunner(deps: {
     let runTimer: ReturnType<typeof setTimeout> | undefined;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     let finalOutcome: 'completed' | 'failed' | 'interrupted' = 'failed';
-    let finalError: { readonly code: string; readonly message: string } | null = null;
+    let finalError: NonNullable<TurnEnding['error']> | null = null;
     let finalItems: readonly Item[] = [];
     let transcriptCheck: WorkerTranscriptCheck | undefined;
     const transcriptIdentity = {
@@ -2333,23 +2334,17 @@ export function createWorkerTurnRunner(deps: {
         );
         if (sessionOpen.disposition !== 'succeeded') {
           throw place.resume
-            ? new OperationError(
+            ? new WorkerStartRefusedError(
                 'recovery_required',
-                describeStartupRefusal(
-                  'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
-                  sessionOpen.body.startupFailure
-                ),
-                409
+                'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
+                sessionOpen.body.startupFailure
               )
-            : new OperationError(
+            : new WorkerStartRefusedError(
                 'harness_session_open_failed',
-                describeStartupRefusal(
-                  source
-                    ? 'The Worker could not check out its repository or open a session.'
-                    : 'Worker Harness refused to open a session.',
-                  sessionOpen.body.startupFailure
-                ),
-                409
+                source
+                  ? 'The Worker could not check out its repository or open a session.'
+                  : 'Worker Harness refused to open a session.',
+                sessionOpen.body.startupFailure
               );
         }
         sessionOpened = true;
@@ -2598,13 +2593,10 @@ export function createWorkerTurnRunner(deps: {
         if (turnStartResult.disposition !== 'succeeded') {
           // A Harness refuses before its Worker runs, so nothing ran and the outcome is known.
           if (turnStartResult.disposition === 'refused') turnStartDispatched = false;
-          throw new OperationError(
+          throw new WorkerStartRefusedError(
             'harness_turn_start_failed',
-            describeStartupRefusal(
-              'Worker Harness refused to start the Turn.',
-              turnStartResult.body.startupFailure
-            ),
-            409
+            'Worker Harness refused to start the Turn.',
+            turnStartResult.body.startupFailure
           );
         }
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
@@ -2886,6 +2878,10 @@ export function createWorkerTurnRunner(deps: {
       } else if (error instanceof WorkerReleaseIncompatibleError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
+      } else if (error instanceof WorkerStartRefusedError) {
+        const { code, message, explanation } = error;
+        finalOutcome = 'failed';
+        finalError = { code, message, ...(explanation ? { explanation } : {}) };
       } else if (error instanceof OperationError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };

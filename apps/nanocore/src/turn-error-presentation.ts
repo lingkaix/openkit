@@ -84,9 +84,9 @@ export function projectTurnErrorPresentation(
     error.code !== null && Object.hasOwn(TURN_ERROR_CODE_CLASSES, error.code)
       ? TURN_ERROR_CODE_CLASSES[error.code]!
       : 'unclassified';
-  // Only the original typed observation refines an ambiguous worker category.
+  // Only the original typed observation refines an error without a class of its own.
   // An unknown effect outcome always keeps precedence over a failure origin.
-  if (error.code === 'worker_governance_turn_failed') {
+  if (classification === 'unclassified') {
     const observation = GitFailureExplanationSchema.safeParse(error.explanation);
     if (observation.success) classification = TURN_ERROR_CODE_CLASSES[observation.data.code]!;
   }

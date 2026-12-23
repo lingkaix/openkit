@@ -1,4 +1,9 @@
-import { type WorkerStartupFailure, WorkerStartupFailureSchema } from '@openkit/worker-protocol';
+import {
+  type GitFailureExplanation,
+  type WorkerStartupFailure,
+  WorkerStartupFailureSchema,
+} from '@openkit/worker-protocol';
+import { OperationError } from '../operation-error.js';
 
 /** What a person can do about work that could not be prepared for a Worker. */
 function adviceOf({ stage, reason, explanation }: WorkerStartupFailure): string {
@@ -9,23 +14,31 @@ function adviceOf({ stage, reason, explanation }: WorkerStartupFailure): string 
     case 'git_fetch_commit_unavailable':
       return ' The Git remote does not have the commit that was asked for. Publish it, or choose one that the remote has, and start a new Task.';
     case 'git_fetch_http_refused':
-      return ` The Git remote answered with HTTP ${explanation?.httpStatus}. Ask an operator to check the network rules of the Sandbox and the access to the remote, and start a new Task.`;
+      return ` Git got HTTP ${explanation?.httpStatus}. Who refused is not known: it can be the network rules of the Sandbox or the Git remote. Ask an operator to look at both, and start a new Task.`;
     case 'git_fetch_tls_failed':
-      return ' The Worker does not trust the certificate of the Git remote. Ask an operator to check the certificates of the Sandbox, and start a new Task.';
+      return ' The Worker did not trust the certificate that Git got. Ask an operator to check the certificates of the Sandbox, and start a new Task.';
     case 'git_fetch_transport_failed':
-      return ' The connection to the Git remote failed. This does not mean that the commit is missing there. Try again with a new Task.';
+      return ' Git got no complete answer. This does not mean that the commit is missing at the remote. Try again with a new Task.';
     default:
       return '';
   }
 }
 
-/**
- * Says why a Harness refused to start its Worker, as far as the refusal names a reason.
- *
- * @param refused What did not happen, as one sentence.
- * @param failure The part of the refusal that names the step and the reason.
- */
-export function describeStartupRefusal(refused: string, failure: unknown): string {
-  const { data } = WorkerStartupFailureSchema.safeParse(failure);
-  return data ? `${refused} (${data.stage}: ${data.reason})${adviceOf(data)}` : refused;
+/** A Harness refused before its Worker ran. It keeps what the Worker saw when its fetch failed. */
+export class WorkerStartRefusedError extends OperationError {
+  readonly explanation: GitFailureExplanation | undefined;
+
+  /**
+   * @param refused What did not happen, as one sentence.
+   * @param failure The part of the refusal that names the step and the reason, when it has one.
+   */
+  constructor(code: string, refused: string, failure: unknown) {
+    const { data } = WorkerStartupFailureSchema.safeParse(failure);
+    super(
+      code,
+      data ? `${refused} (${data.stage}: ${data.reason})${adviceOf(data)}` : refused,
+      409
+    );
+    this.explanation = data?.explanation;
+  }
 }
