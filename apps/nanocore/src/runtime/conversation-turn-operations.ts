@@ -30,6 +30,7 @@ import {
   parseHistoryRequest,
 } from './history-operations.js';
 import {
+  listThreadTurnRows,
   listTurnRowsBefore,
   listUnfinishedTurnRows,
   readActiveTurnRow,
@@ -214,7 +215,10 @@ function conversationThread(tx: StorageReadTx, input: SubmitConversationInput): 
   }
   if (entryPath !== input.entryPath) return refuse('invalid_request', 'thread-entry-path');
   // Nobody opens a shared conversation with the Assistant. One that exists can continue.
-  if (visibility === 'workspace' && !hasAssistantAnswer(tx, row.thread.id))
+  if (
+    visibility === 'workspace' &&
+    !hasAssistantAnswer(tx, listThreadTurnRows(tx, input.owner, row.thread.id))
+  )
     return refuse('invalid_request', 'private-conversation');
   return row;
 }
@@ -321,7 +325,8 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       project: (tx: StorageReadTx, input: SubmitConversationInput) => {
         conversationThread(tx, input);
         const row = readTurnRow(tx, input.owner, conversationTurnId(input));
-        return row ? row.turn : refuse('not_found', 'turn');
+        // A receipt names this Turn. A missing row is lost evidence, not an unknown Turn.
+        return row ? row.turn : refuse('recovery_required', 'turn-receipt');
       },
     },
     receipt: {
@@ -419,7 +424,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       const { thread } = visibleThread(tx, input, input.threadId);
       return {
         thread,
-        assistantAnswered: hasAssistantAnswer(tx, thread.id),
+        assistantAnswered: hasAssistantAnswer(tx, listThreadTurnRows(tx, input.owner, thread.id)),
         activeTurn: readActiveTurnRow(tx, input.owner, thread.id)?.turn ?? null,
         workerTurn: lastWorkerTurn(tx, input.owner, thread.id),
       };

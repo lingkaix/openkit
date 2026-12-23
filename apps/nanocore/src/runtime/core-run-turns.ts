@@ -1,6 +1,7 @@
 import { deriveEntityId } from '@openkit/protocol';
 import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import type { TurnRow } from '../storage/turn-record.js';
 
 /*
  * Turns that this process runs itself, without a scheduler or a Worker.
@@ -39,20 +40,16 @@ export function conversationAnswerId(turnId: string): string {
 }
 
 /** Whether the Personal Assistant has answered in a Thread before. */
-export function hasAssistantAnswer(tx: StorageReadTx, threadId: string): boolean {
-  return tx
-    .all<{ readonly id: string }>(
-      `SELECT id FROM control_turns WHERE thread_id = ? AND status = 'Completed'
-         AND json_extract(record_json, '$.agentId') = ?`,
-      threadId,
-      QUICK_CHAT_AGENT_ID
-    )
-    .some(({ id }) =>
+export function hasAssistantAnswer(tx: StorageReadTx, turns: readonly TurnRow[]): boolean {
+  return turns.some(
+    ({ state, turn }) =>
+      state === 'Completed' &&
+      turn.agentId === QUICK_CHAT_AGENT_ID &&
       // Answers of earlier releases have the second identity.
-      [conversationAnswerId(id), deriveEntityId('it', ['chat-answer', id])].some((answerId) =>
-        hasItem(tx, answerId)
+      [conversationAnswerId(turn.id), deriveEntityId('it', ['chat-answer', turn.id])].some(
+        (answerId) => hasItem(tx, answerId)
       )
-    );
+  );
 }
 
 /** Whether a Turn has no Agent of its Thread: Core answers a message or a request for Knowledge. */

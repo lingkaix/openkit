@@ -59,6 +59,7 @@ import {
   listThreadRows,
   listTurnItems,
   listTurnRows,
+  listUnfinishedTurnRows,
   readThreadRow,
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
@@ -5867,9 +5868,15 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       project: (tx, input: DrainInput) => {
         return {
           workspaceId: input.workspaceId,
-          waiting: tx.all<{ turnId: string; deadline: string }>(
-            `SELECT id AS turnId,json_extract(record_json,'$.abort_deadline_at') AS deadline FROM control_turns WHERE status='Cancelling'`
-          ),
+          waiting: listUnfinishedTurnRows(tx, {
+            kind: 'workspace',
+            workspaceId: input.workspaceId,
+          })
+            .filter((row) => row.state === 'Cancelling')
+            .map((row) => ({
+              turnId: row.turn.id,
+              deadline: row.record.abort_deadline_at as string,
+            })),
         };
       },
       key: (result: { workspaceId: string }) => result.workspaceId,

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { type Item, readRetainedV1, type Thread, ThreadSchema, type Turn } from '@openkit/protocol';
+import { type Item, readRetainedV1, type Thread, ThreadSchema } from '@openkit/protocol';
 import {
   type ContentBody,
   ContentBodySchema,
@@ -22,30 +22,27 @@ import {
 } from '../storage/retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from '../storage/retained-work-items-v1.js';
 import {
-  projectTurnStatus,
-  StoredTurnRowV1Schema,
-  type TurnState,
-  TurnStateSchema,
-} from '../storage/retained-work-metadata-v1.js';
+  decodeStoredTurnRow,
+  decodeTurnRow,
+  historyIntegrityError,
+  type StoredTurnColumns,
+  type TurnRow,
+} from '../storage/turn-record.js';
 
-/** Turn without its Items. */
-export type TurnMetadata = Omit<Turn, 'items'>;
+export {
+  decodeStoredTurnRow,
+  decodeTurnRow,
+  historyIntegrityError,
+  type StoredTurnColumns,
+  type TurnMetadata,
+  type TurnRow,
+} from '../storage/turn-record.js';
 
 /** One Thread row. `record` is the stored JSON, including fields that this version does not know. */
 export interface ThreadRow {
   readonly revision: number;
   readonly thread: Thread;
   readonly login: NativeThreadLogin | undefined;
-  readonly record: Readonly<Record<string, unknown>>;
-}
-
-/** One Turn row. `state` is the lifecycle state; `turn.status` is its public projection. */
-export interface TurnRow {
-  readonly revision: number;
-  readonly state: TurnState;
-  readonly admissionOrder: number;
-  readonly turn: TurnMetadata;
-  readonly stored: ReturnType<typeof StoredTurnRowV1Schema.parse>;
   readonly record: Readonly<Record<string, unknown>>;
 }
 
@@ -65,15 +62,6 @@ export type HistoryEntry<T> = { readonly value: T } | { readonly file: FileBacke
 export type RetainedTurnEvent =
   | Omit<ReturnType<typeof StoredEventV1Schema.parse>, 'schemaVersion'>
   | Omit<ReturnType<typeof StoredServerEventV1Schema.parse>, 'schemaVersion'>;
-
-/** Reports a stored record that contradicts its row, its owner or its format. */
-export function historyIntegrityError(check: string): StorageOperationRefusalError {
-  return new StorageOperationRefusalError('recovery_required', {
-    owner: 'History',
-    check,
-    stage: 'read',
-  });
-}
 
 function checked<T>(check: string, read: () => T): T {
   try {
@@ -170,18 +158,13 @@ export function listThreadRows(
     .map((row) => decodeThreadRow(owner, row));
 }
 
-interface StoredTurnColumns {
-  readonly id: string;
-  readonly thread_id: string;
-  readonly status: string;
-  readonly schema_version: number;
-  readonly revision: number;
-  readonly record_json: string;
-  readonly admission_order: number;
-}
-
 const SELECT_TURN = `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
   FROM control_turns`;
+
+/** One Turn of a Thread, with the rank that orders a conversation list. */
+export interface ThreadTurnRow extends TurnRow {
+  readonly threadReadOrder: number;
+}
 
 /** Reads and validates one Turn of the given owner. */
 export function readTurnRow(
@@ -191,6 +174,31 @@ export function readTurnRow(
 ): TurnRow | null {
   const row = tx.get<StoredTurnColumns>(`${SELECT_TURN} WHERE id = ?`, turnId);
   return row ? decodeTurnRow(owner, row) : null;
+}
+
+/**
+ * Reads one Turn and takes its owner from the record. A damaged record is `recovery_required`.
+ * Callers that already know the owner use `readTurnRow`.
+ */
+export function readStoredTurnRow(tx: StorageReadTx, turnId: string): TurnRow | null {
+  const row = tx.get<StoredTurnColumns>(`${SELECT_TURN} WHERE id = ?`, turnId);
+  return row ? decodeStoredTurnRow(row) : null;
+}
+
+/** Reads every Turn of a Thread in admission order. */
+export function listThreadTurnRows(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  threadId: string
+): ThreadTurnRow[] {
+  return tx
+    .all<StoredTurnColumns & { readonly thread_read_order: number }>(
+      `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order,
+         thread_read_order
+       FROM control_turns WHERE thread_id = ? ORDER BY admission_order`,
+      threadId
+    )
+    .map((row) => ({ ...decodeTurnRow(owner, row), threadReadOrder: row.thread_read_order }));
 }
 
 /** Reads the one Turn of a Thread that is not terminal, if any. */
@@ -254,47 +262,6 @@ export function listTurnRowsBefore(
     )
     .reverse()
     .map((row) => decodeTurnRow(owner, row));
-}
-
-export function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): TurnRow {
-  return checked('turn-record', () => {
-    const record = JSON.parse(row.record_json) as Record<string, unknown>;
-    const stored = readRetainedV1(record, (value) => StoredTurnRowV1Schema.parse(value));
-    const state = TurnStateSchema.parse(row.status);
-    if (
-      row.schema_version !== 1 ||
-      stored.id !== row.id ||
-      stored.threadId !== row.thread_id ||
-      !isDeepStrictEqual(stored.owner, owner)
-    ) {
-      throw historyIntegrityError('turn-identity');
-    }
-    const {
-      schemaVersion: _version,
-      items: _items,
-      status: _status,
-      lifecycleState: _state,
-      launchId: _launch,
-      agentScope: _scope,
-      runOccurrenceId: _run,
-      cancel_reason: _cancel,
-      abort_deadline_at: _deadline,
-      effectItemRef: _effect,
-      captureCoverage: _coverage,
-      requiredFeatures: _features,
-      terminalReason,
-      ...metadata
-    } = stored;
-    const turn = { ...metadata, status: projectTurnStatus(state, terminalReason) } as TurnMetadata;
-    return {
-      revision: row.revision,
-      state,
-      admissionOrder: row.admission_order,
-      turn,
-      stored,
-      record,
-    };
-  });
 }
 
 interface StoredEntryColumns {

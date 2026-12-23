@@ -66,6 +66,7 @@ import {
 } from './nanohost-desired-objects-native.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
+import { decodeStoredTurnRow, type StoredTurnColumns } from './turn-record.js';
 import {
   isBusyRefusalAttemptRow,
   readWorkerBackendSessionOffMain,
@@ -3337,51 +3338,47 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     authorize: authorizeCoreOnly,
     validateOutput: (value: unknown) => value as readonly UnfinishedWorkerTurnRow[],
     handler: (ctx, input: ListUnfinishedWorkerTurnsInput): readonly UnfinishedWorkerTurnRow[] => {
-      const rows = ctx.tx.all<{
-        readonly id: string;
-        readonly threadId: string;
-        readonly status: 'Queued' | 'Running' | 'Waiting' | 'Cancelling';
-        readonly recordJson: string;
-      }>(
+      const rows = ctx.tx.all<
+        StoredTurnColumns & {
+          readonly threadId: string;
+          readonly status: 'Queued' | 'Running' | 'Waiting' | 'Cancelling';
+        }
+      >(
         `SELECT id,
+                thread_id,
                 thread_id AS threadId,
                 status,
-                record_json AS recordJson
+                schema_version,
+                revision,
+                record_json,
+                admission_order
          FROM control_turns
          WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
          ORDER BY admission_order ASC, id ASC`
       );
       const result: UnfinishedWorkerTurnRow[] = [];
       for (const row of rows) {
-        try {
-          const parsed = JSON.parse(row.recordJson) as {
-            readonly agentId?: string | null;
-            readonly triggerActor?: unknown;
-            readonly createdAt?: string;
-          };
-          const actor = ActorRefSchema.safeParse(parsed.triggerActor);
-          if (!actor.success) continue;
-          const hasWorkerInput =
-            actor.data.kind === 'automation' ||
-            ctx.tx.get(
-              `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
-              row.id,
-              workerInputId(row.id)
-            ) !== undefined ||
-            carriesOutcomes(ctx.tx, row.id);
-          if (!hasWorkerInput) continue;
-          result.push({
-            workspaceId: input.workspaceId,
-            threadId: row.threadId,
-            turnId: row.id,
-            status: row.status === 'Waiting' ? 'Running' : row.status,
-            agentId: typeof parsed.agentId === 'string' ? parsed.agentId : null,
-            triggerActor: actor.data,
-            createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
-          });
-        } catch {
-          // Malformed rows are skipped during boot scan.
-        }
+        const turn = decodeStoredTurnRow(row);
+        const actor = ActorRefSchema.safeParse(turn.record.triggerActor);
+        if (!actor.success) continue;
+        const hasWorkerInput =
+          actor.data.kind === 'automation' ||
+          ctx.tx.get(
+            `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
+            row.id,
+            workerInputId(row.id)
+          ) !== undefined ||
+          carriesOutcomes(ctx.tx, row.id);
+        if (!hasWorkerInput) continue;
+        result.push({
+          workspaceId: input.workspaceId,
+          threadId: row.threadId,
+          turnId: row.id,
+          status: row.status === 'Waiting' ? 'Running' : row.status,
+          agentId: typeof turn.record.agentId === 'string' ? turn.record.agentId : null,
+          triggerActor: actor.data,
+          createdAt: typeof turn.record.createdAt === 'string' ? turn.record.createdAt : '',
+        });
       }
       return result;
     },

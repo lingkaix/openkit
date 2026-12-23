@@ -36,6 +36,7 @@ import { createTask, createTaskEffects } from './goal-tasks.js';
 import { putItems } from './history-items.js';
 import {
   historyIntegrityError,
+  listThreadTurnRows,
   readActiveTurnRow,
   readItemEntry,
   readThreadRow,
@@ -197,7 +198,7 @@ function givenBefore(tx: StorageReadTx, input: TaskInput): StartedGoalTask | nul
       giver &&
       turn.agentId === input.agentId &&
       requestText(tx, input, turn.id) === input.text &&
-      !hasCompletedSince(tx, input.threadId, giver)
+      !hasCompletedSince(tx, owner, input.threadId, giver)
     )
       return startedTask(turn);
   }
@@ -205,15 +206,22 @@ function givenBefore(tx: StorageReadTx, input: TaskInput): StartedGoalTask | nul
 }
 
 /** Whether this Turn of the Coordinator, or a later one, has completed. */
-const hasCompletedSince = (tx: StorageReadTx, threadId: string, turnId: string): boolean =>
-  tx.get(
-    `SELECT 1 FROM control_turns WHERE thread_id = ? AND status = 'Completed'
-       AND json_extract(record_json, '$.agentId') = ?
-       AND admission_order >= (SELECT admission_order FROM control_turns WHERE id = ?) LIMIT 1`,
-    threadId,
-    GOAL_COORDINATOR_AGENT_ID,
-    turnId
-  ) !== undefined;
+const hasCompletedSince = (
+  tx: StorageReadTx,
+  owner: ReturnType<typeof ownerOf>,
+  threadId: string,
+  turnId: string
+): boolean => {
+  const turns = listThreadTurnRows(tx, owner, threadId);
+  const since = turns.find((row) => row.turn.id === turnId)?.admissionOrder;
+  if (since === undefined) return false;
+  return turns.some(
+    (row) =>
+      row.state === 'Completed' &&
+      row.turn.agentId === GOAL_COORDINATOR_AGENT_ID &&
+      row.admissionOrder >= since
+  );
+};
 
 const refuse = (
   code: 'not_found' | 'revision_conflict' | 'goal_not_active' | 'card_cancelled' | 'forbidden',

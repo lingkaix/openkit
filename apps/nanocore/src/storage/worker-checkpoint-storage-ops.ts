@@ -27,6 +27,7 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from './storage-caller.js';
+import { decodeStoredTurnRow, type StoredTurnColumns } from './turn-record.js';
 import {
   readWorkerRecoveryCloseoutOffMain,
   type WorkerRecoveryCloseoutProof,
@@ -1012,8 +1013,7 @@ export function listTakenContextsInTx(
        OR EXISTS (SELECT 1 FROM runtime_evidence e WHERE e.turn_id = t.id
          AND e.phase = 'transcript-collection' AND e.outcome = 'succeeded')
        OR EXISTS (SELECT 1 FROM capability_calls a WHERE a.turn_id = t.id
-         AND a.package_snapshot_id IS NOT NULL))
-     ORDER BY coalesce(json_extract(t.record_json, '$.startedAt'), '') DESC, t.id DESC`,
+         AND a.package_snapshot_id IS NOT NULL))`,
     ...[turnId, threadId].filter((value) => value !== undefined)
   );
   // Only the identity of the record names the Turn, so all of them are read once, and only when a start is not on record.
@@ -1027,11 +1027,26 @@ export function listTakenContextsInTx(
           .map(({ id }) => id.slice(id.lastIndexOf('_context_') + '_context_'.length))
       : []
   );
-  return rows.map((row) => ({
-    ...row,
-    wasPlaced: row.digest !== null || placed.has(row.turnId),
-    isUnfinished: row.isUnfinished === 1,
-  }));
+  return rows
+    .map((row) => {
+      const stored = tx.get<StoredTurnColumns>(
+        `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
+         FROM control_turns WHERE id = ?`,
+        row.turnId
+      );
+      const turn = stored ? decodeStoredTurnRow(stored) : null;
+      return {
+        ...row,
+        wasPlaced: row.digest !== null || placed.has(row.turnId),
+        isUnfinished: row.isUnfinished === 1,
+        startedAt: turn?.turn.startedAt ?? '',
+      };
+    })
+    .sort((left, right) => {
+      const started = right.startedAt.localeCompare(left.startedAt);
+      return started !== 0 ? started : right.turnId.localeCompare(left.turnId);
+    })
+    .map(({ startedAt: _startedAt, ...row }) => row);
 }
 
 /** Registered Execution storage operations for `worker_turn_checkpoints`. */

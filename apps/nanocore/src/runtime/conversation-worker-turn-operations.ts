@@ -173,7 +173,10 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
         writtenThread(tx, input);
         const { threadId, turnId } = placesOf(input);
         visibleThread(tx, input, threadId);
-        return readTurnRow(tx, input.owner, turnId)?.turn ?? refuse('not_found', 'turn');
+        // A receipt names this Turn. A missing row is lost evidence, not an unknown Turn.
+        return (
+          readTurnRow(tx, input.owner, turnId)?.turn ?? refuse('recovery_required', 'turn-receipt')
+        );
       },
     },
     receipt: {

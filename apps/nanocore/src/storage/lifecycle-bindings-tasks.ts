@@ -10,6 +10,7 @@ import {
   startStateOnly,
 } from './lifecycle-binding.js';
 import { type AgentKey, readAgent } from './lifecycle-bindings-agents.js';
+import { decodeTurnRow, type StoredTurnColumns } from './turn-record.js';
 
 /*
  * The Tasks of a Thread. One Task is the work of one Worker Thread for one card of a Goal. It stays
@@ -97,13 +98,15 @@ export function readTask(tx: StorageReadTx, key: TaskKey): TaskRow | null {
  * then never ends as completed or cancelled.
  */
 export function isOutcomeUnknown(tx: StorageReadTx, { fact }: TaskRow): boolean {
-  return (
-    tx.get<{ code: string | null }>(
-      `SELECT json_extract(record_json,'$.error.code') AS code FROM control_turns
-       WHERE thread_id=? ORDER BY admission_order DESC LIMIT 1`,
-      fact.threadId
-    )?.code === 'worker_outcome_unknown'
+  const stored = tx.get<StoredTurnColumns>(
+    `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
+     FROM control_turns WHERE thread_id = ? ORDER BY admission_order DESC LIMIT 1`,
+    fact.threadId
   );
+  const last = stored
+    ? decodeTurnRow({ kind: 'workspace', workspaceId: fact.workspaceId }, stored)
+    : undefined;
+  return last?.turn.error?.code === 'worker_outcome_unknown';
 }
 
 /** Whether nothing works for a Task any more, so that it can end. */

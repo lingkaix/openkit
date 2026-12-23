@@ -62,6 +62,7 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
+import { decodeTurnRow, type StoredTurnColumns } from '../storage/turn-record.js';
 import {
   listWorkspaceApplyPlans,
   recordWorkspaceApplyPlanInDb,
@@ -1030,19 +1031,22 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           }
           case 'attachment': {
             const query = input.query;
-            const turnRow = ctx.tx.get<{ readonly record_json: string }>(
-              'SELECT record_json FROM control_turns WHERE id = ? AND thread_id = ?',
-              query.turnId,
-              query.threadId
+            const stored = ctx.tx.get<StoredTurnColumns>(
+              `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
+               FROM control_turns WHERE id = ?`,
+              query.turnId
             );
-            if (!turnRow) {
+            const turnRow = stored
+              ? decodeTurnRow({ kind: 'workspace', workspaceId: input.workspaceId }, stored)
+              : null;
+            if (!turnRow || turnRow.turn.threadId !== query.threadId) {
               throw new OperationError(
                 'recovery_required',
                 'Original Turn for Workspace capture attachment is missing.',
                 409
               );
             }
-            const turnRecord = JSON.parse(turnRow.record_json) as Record<string, unknown>;
+            const turnRecord = turnRow.record;
             const commits = ctx.tx.all<{ readonly intent_json: string }>(
               `SELECT intent_json FROM lifecycle_original_commits
                WHERE object_type = 'Turn' AND edge_id = 'T1' AND subject_id = ?`,

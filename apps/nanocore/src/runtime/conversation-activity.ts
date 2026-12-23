@@ -17,6 +17,7 @@ import {
 import {
   historyIntegrityError,
   listThreadRows,
+  listThreadTurnRows,
   readItemEntry,
   readThreadRow,
 } from './history-records.js';
@@ -59,7 +60,7 @@ interface ConversationMessages {
 /** Stored bytes of messages and read receipts that the unread count of one Thread may look at. */
 export const UNREAD_PROOF_BYTES = 65_536;
 
-const UNFINISHED = "'Queued', 'Running', 'Waiting', 'Cancelling'";
+const UNFINISHED = new Set(['Queued', 'Running', 'Waiting', 'Cancelling']);
 const PAGE_THREADS = 64;
 /** More messages than this in one Thread are not counted. */
 const COUNTED_MESSAGES = 64;
@@ -98,39 +99,46 @@ function readActivity(
   request: HistoryRequest,
   thread: Thread
 ): ConversationActivity {
-  // Every endpoint has an index of its own; no history is read.
-  const facts = tx.get<{
-    readonly working: number;
-    readonly agentId: string | null;
-    readonly turnAt: string | null;
-    readonly times: string;
+  // The History owner reads every Turn. SQLite json_extract would fail before that owner.
+  const turns = listThreadTurnRows(tx, request.owner, thread.id);
+  const selected = [...turns].sort((left, right) => {
+    const unfinished = Number(UNFINISHED.has(right.state)) - Number(UNFINISHED.has(left.state));
+    if (unfinished !== 0) return unfinished;
+    const started = (right.turn.startedAt ?? '').localeCompare(left.turn.startedAt ?? '');
+    if (started !== 0) return started;
+    return right.threadReadOrder - left.threadReadOrder;
+  })[0];
+  const itemTimes = tx.get<{
+    readonly createdAt: string | null;
+    readonly completedAt: string | null;
   }>(
-    `WITH selected AS (
-       SELECT record_json AS record, status IN (${UNFINISHED}) AS unfinished
-       FROM control_turns WHERE thread_id = :thread
-       ORDER BY status IN (${UNFINISHED}) DESC,
-         coalesce(json_extract(record_json, '$.startedAt'), '') DESC, thread_read_order DESC
-       LIMIT 1
-     )
-     SELECT
-       coalesce((SELECT unfinished FROM selected), 0) AS working,
-       (SELECT json_extract(record, '$.agentId') FROM selected) AS agentId,
-       (SELECT coalesce(json_extract(record, '$.startedAt'), json_extract(record, '$.completedAt'))
-        FROM selected) AS turnAt,
-       json_array(
-         (SELECT max(json_extract(record_json, '$.startedAt')) FROM control_turns
-          WHERE thread_id = :thread),
-         (SELECT max(json_extract(record_json, '$.completedAt')) FROM control_turns
-          WHERE thread_id = :thread),
-         (SELECT max(json_extract(read_metadata_json, '$.createdAt')) FROM control_product_entries
-          WHERE kind = 'item' AND is_current = 1
-            AND json_extract(identity_json, '$.threadId') = :thread),
-         (SELECT max(json_extract(read_metadata_json, '$.completedAt')) FROM control_product_entries
-          WHERE kind = 'item' AND is_current = 1
-            AND json_extract(identity_json, '$.threadId') = :thread)
-       ) AS times`.replaceAll(':thread', '?'),
-    ...Array.from({ length: 5 }, () => thread.id)
-  )!;
+    `SELECT
+       max(json_extract(read_metadata_json, '$.createdAt')) AS createdAt,
+       max(json_extract(read_metadata_json, '$.completedAt')) AS completedAt
+     FROM control_product_entries
+     WHERE kind = 'item' AND is_current = 1
+       AND json_extract(identity_json, '$.threadId') = ?`,
+    thread.id
+  );
+  const facts = {
+    working: selected !== undefined && UNFINISHED.has(selected.state) ? 1 : 0,
+    agentId: selected?.turn.agentId ?? null,
+    turnAt: selected?.turn.startedAt ?? selected?.turn.completedAt ?? null,
+    times: JSON.stringify([
+      turns
+        .map(({ turn }) => turn.startedAt)
+        .filter((time) => time !== undefined)
+        .sort()
+        .at(-1) ?? null,
+      turns
+        .map(({ turn }) => turn.completedAt)
+        .filter((time) => time !== undefined)
+        .sort()
+        .at(-1) ?? null,
+      itemTimes?.createdAt ?? null,
+      itemTimes?.completedAt ?? null,
+    ]),
+  };
   const goalId = tx.get<{ id: string }>(
     'SELECT goal_id AS id FROM goals WHERE thread_id = ?',
     thread.id
