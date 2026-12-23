@@ -48,6 +48,7 @@ import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-hist
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
+import { createWorkerObservationKeeper } from '../runtime/worker-observations.js';
 import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
@@ -677,6 +678,12 @@ export function createExecutionModule(
       const turn = await getTurn(history, turnId);
       await recordInputConsumed(history, turn, leaseId, { submissionId, inputDigest });
     },
+    observationKeeper: ({ workspaceId, turnId }) =>
+      createWorkerObservationKeeper(
+        { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), signal: shutdown },
+        turnId,
+        turnRunnerRef?.secretsOf(turnId) ?? []
+      ),
   });
   const turnRunner = createWorkerTurnRunner({
     dataRoot,

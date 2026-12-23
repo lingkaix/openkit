@@ -130,7 +130,8 @@ function observationOmissionFingerprint(record: WorkerCanonicalEventRecord): str
   });
 }
 
-function observationOmissionAck(sequence: number): WorkerControlResponseEnvelope {
+/** Tells a Worker that this observation was not kept and that it stops sending them. */
+export function observationOmissionAck(sequence: number): WorkerControlResponseEnvelope {
   return WorkerControlResponseEnvelopeSchema.parse({
     accepted: false,
     diagnostics: [

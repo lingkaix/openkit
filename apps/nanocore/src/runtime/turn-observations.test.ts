@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
@@ -5,6 +6,7 @@ import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   listTurnObservations,
+  recordObservationContent,
   recordTurnObservations,
   TURN_OBSERVATION_LIMITS,
 } from './turn-observations.js';
@@ -286,4 +288,49 @@ it('asks no provider for a Turn that has ended, and fails no work over a lost re
   await expect(call.event(answer('Nowhere to go.'))).resolves.toBeUndefined();
   warn.mockRestore();
   fixture = createStorageFixture([OWNER.userId, OTHER.userId]);
+});
+
+it('takes announced content in order, once, and only when it is what was announced', async () => {
+  const { id } = await runningTurn();
+  const bytes = Buffer.from('The whole content.');
+  const announced = {
+    ...seen('native'),
+    payload: {
+      content: {
+        bytes: bytes.byteLength,
+        sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+        chunkCount: 2,
+      },
+    },
+  };
+  await recordTurnObservations(as(CORE_CALLER), id, [announced]);
+  const part = (index: number, data: Buffer | null) => ({
+    observationId: 'native',
+    index,
+    byteOffset: index * 9,
+    data: data && data.toString('base64'),
+  });
+  const record = (index: number, data: Buffer | null) =>
+    recordObservationContent(as(CORE_CALLER), id, part(index, data));
+  const [first, second] = [bytes.subarray(0, 9), bytes.subarray(9)];
+
+  await expect(record(1, second)).rejects.toMatchObject({ code: 'conflict' });
+  expect(await record(0, first)).toBe('open');
+  // The Worker sends a part again when it lost the answer.
+  expect(await record(0, first)).toBe('open');
+  await expect(record(0, second)).rejects.toMatchObject({ code: 'conflict' });
+  await expect(record(1, Buffer.from('something'))).rejects.toMatchObject({ code: 'conflict' });
+  expect(await record(1, second)).toBe('open');
+  await expect(record(2, second)).rejects.toMatchObject({ code: 'conflict' });
+  await expect(recordObservationContent(as(OWNER), id, part(1, second))).rejects.toMatchObject({
+    code: 'forbidden',
+  });
+  expect((await listTurnObservations(as(OWNER), id))?.map(({ id }) => id)).toEqual([
+    'native',
+    'native/content/0',
+    'native/content/1',
+  ]);
+
+  await endTurn(as(CORE_CALLER), id, { outcome: 'completed' });
+  expect(await record(1, second)).toBe('ended');
 });

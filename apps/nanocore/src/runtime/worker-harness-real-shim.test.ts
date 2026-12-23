@@ -50,9 +50,11 @@ import {
   recordInputConsumed,
   submittedInput,
 } from './turn-commands.js';
+import { listTurnObservations } from './turn-observations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from './work-history-writes.js';
 import { createWorkerHarnessBroker, HarnessCommandUnsentError } from './worker-harness-broker.js';
+import { createWorkerObservationKeeper } from './worker-observations.js';
 import type { WorkerStorageLayout } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
@@ -61,6 +63,8 @@ const EMPTY_HEAD = {
   tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
   manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
 };
+
+const OBSERVED_CREDENTIAL = 'credential-that-this-worker-holds';
 
 const REAL_SHIM_REPORT = {
   contract: 'openkit-worker-v2',
@@ -375,6 +379,12 @@ function setupRealShimEnvironment(options?: {
       const turn = await getTurn(history, turnId);
       await recordInputConsumed(history, turn, leaseId, { submissionId, inputDigest });
     },
+    observationKeeper: ({ workspaceId, turnId }) =>
+      createWorkerObservationKeeper(
+        workspaceHistory(fixture.dataRoot, workspaceId, CORE_CALLER),
+        turnId,
+        [OBSERVED_CREDENTIAL]
+      ),
   });
 
   const inFlightControlFetches = new Set<Promise<unknown>>();
@@ -1771,6 +1781,93 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     expect(replyFinished.status, JSON.stringify(replyFinished.error)).toBe('interrupted');
     expect(elapsedMs).toBeLessThan(4_000);
     await envDuringReply.stopEnv();
+  });
+
+  it('keeps what the Worker observes with its Turn, and only describes it in the control receipt', async () => {
+    // Two parts. The second content holds a credential in its second part.
+    const contents = ['', OBSERVED_CREDENTIAL].map((end) =>
+      Buffer.from(`${'observed '.repeat(6_000)}${end}`)
+    );
+    const env = setupRealShimEnvironment({
+      onInputReceived: ({ runtimeCapture }) => {
+        contents.forEach((body, index) => {
+          void runtimeCapture?.emit(
+            {
+              observationId: `obs-${index}`,
+              sourceRef: 'source-1',
+              sourceSequence: index,
+              observedAt: '2026-12-23T00:00:00.000Z',
+              fact: {
+                kind: 'assistant',
+                runtimeOriginRef: null,
+                phase: 'completed',
+                messageRef: `message-${index}`,
+                representation: 'snapshot',
+              },
+              content: {
+                state: 'expected',
+                mediaType: 'text/plain',
+                boundary: 'assistant-message',
+                bytes: body.byteLength,
+                sha256: `sha256:${createHash('sha256').update(body).digest('hex')}`,
+                chunkCount: 2,
+              },
+            },
+            body
+          );
+        });
+      },
+    });
+    const task = await env.admitTask('Observe this.');
+    await env.runner.turnExecution.begin(task, {
+      requestId: task.requestId,
+      modelId: 'smart',
+      storageChoice: null,
+      credential: null,
+      serverAdminTokenId: null,
+    });
+    const finished = await env.waitForTerminal(task.turnId);
+    expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
+
+    const kept = (await listTurnObservations(env.coreHistory, task.turnId))!.filter(
+      ({ obs }) => obs === 'worker-shim'
+    );
+    const partsOf = (id: string) =>
+      kept
+        .filter(({ parent }) => parent === id)
+        .map(({ body }) =>
+          body && 'representation' in body.reference ? body.reference.body : null
+        );
+    expect(
+      Buffer.concat(partsOf('worker:obs-0').map((part) => Buffer.from(part!, 'base64')))
+    ).toEqual(contents[0]);
+    const [first, second] = partsOf('worker:obs-1');
+    expect(first).toBeTruthy();
+    expect(second).toBeNull();
+    expect(kept.at(-1)?.payload).toMatchObject({ withheld: 'credential-excluded' });
+
+    await env.stopEnv();
+    env.fixture.core.close();
+    env.fixture.workspace.close();
+    await shutdownAllCoreStorageClients();
+    const nanohost = new Database(serverStoragePath(env.fixture.dataRoot, 'nanohost'), {
+      readonly: true,
+    });
+    const receipts = nanohost
+      .prepare(`SELECT record_json AS json FROM worker_control_records`)
+      .all() as { readonly json: string }[];
+    nanohost.close();
+    const parts = receipts
+      .map(({ json }) => JSON.parse(json))
+      .filter(({ event }) => event?.type === 'observation.content.chunk');
+    expect(parts).toHaveLength(4);
+    for (const { event } of parts) {
+      expect(event.data).not.toHaveProperty('data');
+      expect(event.data).toMatchObject({
+        bytes: expect.any(Number),
+        sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+    }
   });
 
   it('ends interrupted when worker-shim stops live events/append delivery on interrupt with diagnostics.transcript=incomplete (review2-n2-d6dd876c6 B2)', async () => {

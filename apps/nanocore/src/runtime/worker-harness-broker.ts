@@ -47,10 +47,12 @@ import {
 } from './worker-contract-check.js';
 import {
   hashWorkerRouteToken,
+  observationOmissionAck,
   WorkerControlGateway,
   type WorkerControlRegistration,
   workerControlEventReceipt,
 } from './worker-control-gateway.js';
+import { isWorkerObservation, type WorkerObservationKeeper } from './worker-observations.js';
 
 const WORKER_CONTROL_REQUEST_MAX_BYTES = 64 * 1024;
 
@@ -196,6 +198,7 @@ interface LiveControlSession {
     reject(error: Error): void;
   }>;
   readonly liveEventSequences: Map<number, string>;
+  keepObservation: WorkerObservationKeeper | null;
 }
 
 /** Live Harness + Worker-Control + Worker-Inference broker mounted on the private NanoHost listener. */
@@ -338,6 +341,10 @@ export function createWorkerHarnessBroker(deps: {
     reason: 'budget_exhausted' | 'error'
   ) => Promise<void>;
   readonly onInputConsumed?: (report: BrokerInputConsumedReport) => Promise<void>;
+  /** Gives the keeper of what one running Worker observes. Observations are refused without it. */
+  readonly observationKeeper?: (
+    scope: Pick<WorkerLineage, 'workspaceId' | 'turnId'>
+  ) => WorkerObservationKeeper;
 }): WorkerHarnessBroker {
   const harnessesByBinding = new Map<string, LiveHarnessSession>();
   const controlBySnapshotId = new Map<string, LiveControlSession>();
@@ -746,6 +753,7 @@ export function createWorkerHarnessBroker(deps: {
         finalStatus: null,
         finalStatusWaiters: [],
         liveEventSequences: new Map(),
+        keepObservation: null,
       });
       return registration;
     },
@@ -1070,9 +1078,12 @@ export function createWorkerHarnessBroker(deps: {
           );
         }
         const replayOnly = auth.mode === 'replay-only' || auth.session.finalStatus !== null;
-        const canonicalRecord = canonicalJsonText(record);
-        const fingerprint = sha256Hex(canonicalJsonText(workerControlEventReceipt(record)));
-        if (record.event.type === 'input.consumed') {
+        // The receipt describes restricted content and never holds it (A-STO-95).
+        const receiptJson = canonicalJsonText(workerControlEventReceipt(record));
+        const fingerprint = sha256Hex(receiptJson);
+        const { event } = record;
+        let isObservationOmitted = false;
+        if (event.type === 'input.consumed' || isWorkerObservation(event)) {
           let precheck: Awaited<ReturnType<typeof inspectWorkerControlSequenceOffMain>>;
           try {
             precheck = await inspectWorkerControlSequenceOffMain(deps.dataRoot, {
@@ -1112,24 +1123,32 @@ export function createWorkerHarnessBroker(deps: {
               403
             );
           }
-          if (!deps.onInputConsumed || !auth.session?.leaseId) {
-            return c.json(
+          const { session, lineage: live } = auth;
+          const unavailable = (what: string) =>
+            c.json(
               {
                 code: 'worker_control_storage_unavailable',
-                message: 'Worker input confirmation handler is unavailable.',
+                message: `Worker ${what} could not be persisted.`,
               },
               503
             );
-          }
+          const what = isWorkerObservation(event) ? 'observation' : 'input confirmation';
           try {
-            await deps.onInputConsumed({
-              workspaceId: auth.lineage.workspaceId,
-              threadId: auth.lineage.threadId,
-              turnId: auth.lineage.turnId,
-              leaseId: auth.session.leaseId,
-              submissionId: record.event.data.submissionId,
-              inputDigest: record.event.data.inputDigest,
-            });
+            if (isWorkerObservation(event)) {
+              if (!session || !deps.observationKeeper) return unavailable(what);
+              session.keepObservation ??= deps.observationKeeper(live);
+              isObservationOmitted = (await session.keepObservation(event)) !== 'open';
+            } else {
+              if (!deps.onInputConsumed || !session?.leaseId) return unavailable(what);
+              await deps.onInputConsumed({
+                workspaceId: live.workspaceId,
+                threadId: live.threadId,
+                turnId: live.turnId,
+                leaseId: session.leaseId,
+                submissionId: event.data.submissionId,
+                inputDigest: event.data.inputDigest,
+              });
+            }
           } catch (error) {
             if (error instanceof OperationError) {
               return c.json(
@@ -1137,13 +1156,7 @@ export function createWorkerHarnessBroker(deps: {
                 error.status as 400 | 403 | 409 | 500 | 503
               );
             }
-            return c.json(
-              {
-                code: 'worker_control_storage_unavailable',
-                message: 'Worker input confirmation could not be persisted.',
-              },
-              503
-            );
+            return unavailable(what);
           }
         }
         const persisted = await persistWorkerControlRecord(c, {
@@ -1152,12 +1165,16 @@ export function createWorkerHarnessBroker(deps: {
           sequence: record.sequence,
           fingerprint,
           recordKey: String(record.sequence),
-          recordJson: canonicalRecord,
+          recordJson: receiptJson,
           acceptedAt: new Date().toISOString(),
           replayOnly,
         });
         if (!persisted.ok) return persisted.response;
-        auth.session?.liveEventSequences.set(record.sequence, canonicalRecord);
+        // The Worker's transcript names the observation and never repeats its content.
+        if (event.type !== 'observation.content.chunk')
+          auth.session?.liveEventSequences.set(record.sequence, receiptJson);
+        // The Turn keeps no more observations. The Worker stops sending them and goes on.
+        if (isObservationOmitted) return c.json(observationOmissionAck(record.sequence), 200);
         return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
       });
 
