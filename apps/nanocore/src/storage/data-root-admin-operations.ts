@@ -15,7 +15,7 @@ import { OperationError } from '../operation-error.js';
 import { FileAdmissionError, type FileStorageAdmission } from './artifacts/file-admission.js';
 import { listScopeIds } from './cold-databases.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { getCoreStorageClient } from './core-write-entry.js';
+import { type CoreStorageClient, getCoreStorageClient } from './core-write-entry.js';
 import type { VerifiedDataRootBackup } from './data-root-backup.js';
 import {
   FileWorkerError,
@@ -24,7 +24,6 @@ import {
   fileWorkerSealDataRootBackup,
   fileWorkerVerifyDataRootBackup,
 } from './file-worker-client.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
 import { createStorageLayoutReport } from './layout-report.js';
 
 /**
@@ -72,13 +71,36 @@ class WorkspaceNotHeldError extends Error {
   }
 }
 
+/** Work that writes files did not end while the backup waited for it. */
+class WritersStillBusyError extends Error {
+  constructor(cause: unknown) {
+    super('Work that writes files did not end in time. Try again later.', { cause });
+  }
+}
+
 /**
- * Closes every database under `dataRoot` clean and keeps all callers waiting while `fn` runs. Core
- * comes first, so that no Workspace or person can be added. Each freeze reads its selection from Core,
- * so Core closes once more at the end.
+ * Lets the work with files come to its end, closes every database under `dataRoot` clean, and keeps
+ * all callers waiting while `fn` runs. Core comes first of the databases, so that no Workspace or
+ * person can be added. Each freeze reads its selection from Core, so Core closes once more at the end.
  */
 async function withDataRootStorageHold<T>(dataRoot: string, fn: () => Promise<T>): Promise<T> {
   const client = getCoreStorageClient(dataRoot);
+  let isQuiet = false;
+  return client
+    .withoutFileWriters(() => {
+      isQuiet = true;
+      return withDatabasesHeld(client, dataRoot, fn);
+    })
+    .catch((cause: unknown) => {
+      throw isQuiet ? cause : new WritersStillBusyError(cause);
+    });
+}
+
+async function withDatabasesHeld<T>(
+  client: CoreStorageClient,
+  dataRoot: string,
+  fn: () => Promise<T>
+): Promise<T> {
   return client.withDatabaseHold('core', async () => {
     const [userIds, workspaceIds] = await Promise.all([
       listScopeIds(join(dataRoot, 'users')),
@@ -143,7 +165,10 @@ export function createDataRootAdminOperationImplementations(
             507,
             { cause: error }
           );
-        if (error instanceof ControlStoreWorkerError && error.code === 'unavailable')
+        if (
+          error instanceof WritersStillBusyError ||
+          (error instanceof ControlStoreWorkerError && error.code === 'unavailable')
+        )
           throw new OperationError(
             'storage_layout_unavailable',
             'Storage layout report is unavailable.',
@@ -179,16 +204,9 @@ export function createDataRootAdminOperationImplementations(
           earlier: null,
           isHeld: false,
         });
-        const captured = await withDataRootStorageHold(dataRoot, () =>
-          fileWorkerCaptureDataRoot({ ...places, earlier, isHeld: true })
-        );
-        const { deploymentId: sourceDeploymentId } = readDataRootLayoutMarker(dataRoot);
-        const sealed = await fileWorkerSealDataRootBackup({
-          backupRoot,
-          backupId,
-          sourceDeploymentId,
-          startedAt,
-          captured,
+        const sealed = await withDataRootStorageHold(dataRoot, async () => {
+          const captured = await fileWorkerCaptureDataRoot({ ...places, earlier, isHeld: true });
+          return fileWorkerSealDataRootBackup({ backupRoot, backupId, startedAt, captured });
         });
         return DataRootBackupCreateResponseSchema.parse(dataRootBackupResponse(sealed));
       } catch (error) {
@@ -196,6 +214,7 @@ export function createDataRootAdminOperationImplementations(
         await fileWorkerRemoveDerivedTree(backupRoot).catch(() => undefined);
         const isExplained =
           error instanceof WorkspaceNotHeldError ||
+          error instanceof WritersStillBusyError ||
           (error instanceof FileWorkerError && error.code === 'recovery_required');
         return failure(
           isExplained ? `Core made no backup. ${error.message}` : 'Core made no backup.',

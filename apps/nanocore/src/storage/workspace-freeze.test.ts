@@ -170,6 +170,29 @@ it('waits for a writer of files inside, and admits no new one', async () => {
   client.enterWorkspace(fixture.workspaceId)();
 });
 
+it('A-STO-34: a copy of the deployment waits for every writer of files, and lets no new one begin', async () => {
+  const leaves = [client.enterWorkspace(fixture.workspaceId), await client.enterServerFiles()];
+  const order: string[] = [];
+  const copy = client.withoutFileWriters(async () => {
+    order.push('copied');
+    await read(workspace());
+  });
+  expect(() => client.enterWorkspace(fixture.workspaceId)).toThrow('temporarily frozen');
+  const next = client.enterServerFiles().then((leave) => {
+    order.push('next change');
+    leave();
+  });
+  // The writers inside can still finish their work in the database.
+  expect(await read(workspace())).toEqual([]);
+  for (const leave of leaves) {
+    order.push('change ended');
+    leave();
+  }
+  await Promise.all([copy, next]);
+  expect(order).toEqual(['change ended', 'change ended', 'copied', 'next change']);
+  client.enterWorkspace(fixture.workspaceId)();
+});
+
 it('lets nested work join only the freeze that is still held for the same Workspace', async () => {
   const id = fixture.workspaceId;
   const ended = await client.withWorkspaceFreeze(id, async (freeze) => {

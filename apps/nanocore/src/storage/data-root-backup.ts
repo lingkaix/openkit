@@ -29,6 +29,7 @@ import {
   verifyServerOwnerRestoreCopy,
 } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
 import {
   assertNativeBaseline,
   SPLIT_STORAGE_JOURNALS,
@@ -52,7 +53,6 @@ export interface VerifiedDataRootBackup {
 export interface SealDataRootBackupInput {
   readonly backupRoot: string;
   readonly backupId: string;
-  readonly sourceDeploymentId: string;
   readonly startedAt: string;
   readonly captured: CapturedDataRoot;
 }
@@ -77,7 +77,6 @@ export async function sealDataRootBackup({
   backupId,
   backupRoot,
   captured,
-  sourceDeploymentId,
   startedAt,
 }: SealDataRootBackupInput): Promise<VerifiedDataRootBackup> {
   const contentInventory = [...captured.files]
@@ -105,7 +104,7 @@ export async function sealDataRootBackup({
     sensitivity: 'internal',
     requiredFeatures: [],
     extensions: {},
-    sourceDeploymentId,
+    sourceDeploymentId: readDataRootLayoutMarker(backupRoot).deploymentId,
     backupStartedAt: startedAt,
     backupCompletedAt: completedAt,
     backupMode: 'hot',

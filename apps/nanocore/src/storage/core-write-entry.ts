@@ -152,6 +152,9 @@ function assertTargetNotHeld(dataRoot: string, target: StorageDbTarget): void {
   assertScopeAdmitted(dataRoot, kind === 'user' ? 'user' : 'workspace', id);
 }
 
+/** Stands for all files outside the Workspaces, beside the ids of the Workspaces. */
+const SERVER_FILES = 'server';
+
 /**
  * Single Main-thread client for the generic off-Main SQLite worker transport.
  *
@@ -173,8 +176,10 @@ export class CoreStorageClient {
   private readonly frozen = new Set<string>();
   /** The freeze that holds each Workspace now. */
   private readonly freezes = new Map<string, WorkspaceFreeze>();
-  /** File work inside each Workspace, and the freezes that wait for it to end or hold. */
+  /** File work inside each Workspace and outside of them, and the freezes that wait for it or hold. */
   private readonly inside = new Map<string, { entries: number; freezes: number }>();
+  /** How many copies of the whole deployment wait for the file work to end, or hold it. */
+  private pauses = 0;
   private readonly turnStreamReaders = new Map<string, Set<() => void>>();
 
   constructor(
@@ -347,7 +352,7 @@ export class CoreStorageClient {
     try {
       while (inside.entries > 0 || this.isHeld(key)) {
         if (this.isHeld(key)) await this.waitForHold(key, deadline, options.signal);
-        else await this.waitForEntries(inside, deadline, options.signal);
+        else await this.waitUntil(() => inside.entries === 0, deadline, options.signal);
       }
       const release = this.hold(key);
       try {
@@ -385,16 +390,51 @@ export class CoreStorageClient {
    * after it entered, never before; the worker compares it with Core at each use.
    */
   enterWorkspace(workspaceId: string): () => void {
-    const inside = this.insideOf(workspaceId);
-    if (inside.freezes > 0)
+    if (this.pauses > 0 || this.insideOf(workspaceId).freezes > 0)
       throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
+    return this.enter(workspaceId);
+  }
+
+  /**
+   * Admits one writer of files that belong to the Server or to a person, and returns the function that
+   * ends its work. It waits while a copy of the whole deployment is made. Work inside a Workspace must
+   * not wait here, because the copy waits for that work.
+   */
+  async enterServerFiles(): Promise<() => void> {
+    await this.waitUntil(
+      () => this.pauses === 0,
+      this.resolveSubmissionDeadline(undefined),
+      undefined
+    );
+    return this.enter(SERVER_FILES);
+  }
+
+  /**
+   * Keeps every writer of files out of the deployment while `fn` runs. It first closes all entrances
+   * and lets the work inside come to its end, while the databases still answer that work. Only then
+   * `fn` may hold them. It refuses when the work does not end in time.
+   */
+  async withoutFileWriters<T>(fn: () => Promise<T>): Promise<T> {
+    const deadline = this.resolveSubmissionDeadline(undefined);
+    this.pauses += 1;
+    try {
+      const isQuiet = () => [...this.inside.values()].every(({ entries }) => entries === 0);
+      await this.waitUntil(isQuiet, deadline, undefined);
+      return await fn();
+    } finally {
+      this.pauses -= 1;
+    }
+  }
+
+  private enter(key: string): () => void {
+    const inside = this.insideOf(key);
     inside.entries += 1;
     let left = false;
     return () => {
       if (left) return;
       left = true;
       inside.entries -= 1;
-      this.dropInside(workspaceId, inside);
+      this.dropInside(key, inside);
     };
   }
 
@@ -575,12 +615,12 @@ export class CoreStorageClient {
     if (inside.entries === 0 && inside.freezes === 0) this.inside.delete(workspaceId);
   }
 
-  private async waitForEntries(
-    inside: { readonly entries: number },
+  private async waitUntil(
+    isDone: () => boolean,
     deadline: AbsoluteMonotonicDeadline,
     signal: AbortSignal | undefined
   ): Promise<void> {
-    while (inside.entries > 0) {
+    while (!isDone()) {
       this.assertPreSendAvailable(signal, deadline);
       await new Promise<void>((resolveWait) => scheduleMonotonicTimer(resolveWait, 5));
     }
