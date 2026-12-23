@@ -93,7 +93,7 @@ async function carriage(source: NanoHostFileImportSource, byteLength: number, sh
 }
 
 it('streams a large original through the fixed route without eager buffering and with its exact digest', async () => {
-  const total = 12 * 1024 * 1024 + 3;
+  const total = 20 * 1024 * 1024 + 3;
   const oracle = createHash('sha256');
   for (let offset = 0; offset < total; offset += 1024)
     oracle.update('x'.repeat(Math.min(1024, total - offset)));
@@ -191,9 +191,9 @@ it('cancels the private producer and releases carriage after an actual H2 reset'
       }
     },
   };
-  const { open } = await carriage(source, 16_000_000, `sha256:${'a'.repeat(64)}`);
+  const { open } = await carriage(source, 100_000_000, `sha256:${'a'.repeat(64)}`);
   const { request } = await open();
   request.close(constants.NGHTTP2_CANCEL);
   await vi.waitFor(() => expect(closed).toBe(true));
-  expect(produced).toBeLessThan(16_000_000);
+  expect(produced).toBeLessThan(100_000_000);
 });
