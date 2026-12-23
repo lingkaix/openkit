@@ -307,6 +307,11 @@ it('Knowledge Manager: a run that a crash cut off stays the same failure, whatev
     notebookRevision,
     summary: expect.stringMatching(/server stopped.*source:ks_/),
   });
+  // The Turn says what Core saw. Only the answer to the request adds where the information is.
+  const { threadId, turnId } = failed;
+  const { error } = ok(await call('turn.read', { threadId, turnId }));
+  expect(error.message).toContain('server stopped');
+  expect(error.message).not.toContain('source:');
   await write('unrelated', 'Unrelated', 'A later edit of a person.');
   expect((await pages()).notebookRevision).not.toBe(notebookRevision);
   expect(ok(await send('knowledge.tell', requestId, input))).toEqual(failed);
