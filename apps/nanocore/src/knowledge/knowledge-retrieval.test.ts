@@ -46,9 +46,13 @@ afterAll(async () => {
 const workspaceRoot = () => join(fixture.dataRoot, 'workspaces', fixture.workspaceId);
 
 /** A notebook of open pages that all say the same. */
-function notebookOf(count: number, text = 'The ferry leaves at nine.'): NotebookPages {
+function notebookOf(
+  count: number,
+  text = 'The ferry leaves at nine.',
+  identity?: { readonly knowledgeBaseId: string; readonly revision: string }
+): NotebookPages {
   const { workspaceId } = fixture;
-  const knowledgeBaseId = allocateEntityId('kb');
+  const knowledgeBaseId = identity?.knowledgeBaseId ?? allocateEntityId('kb');
   const pages = new Map<string, NotebookPage>();
   for (let index = 0; index < count; index++) {
     const id = `page-${index}`;
@@ -69,7 +73,7 @@ function notebookOf(count: number, text = 'The ferry leaves at nine.'): Notebook
   const notebook = {
     ownerRoot: workspaceRoot(),
     ownerScope: { kind: 'workspace', workspaceId },
-    revision: 'a'.repeat(40),
+    revision: identity?.revision ?? 'a'.repeat(40),
     knowledgeBaseId,
     pageScopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`,
     metadata: { externallyInfluenced: false },
@@ -197,8 +201,39 @@ it('publishes the current pages when a failed publication left an earlier index'
     return original.call(this, view, expected, signal);
   };
   try {
-    const found = await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(2));
+    const found = await retrieveKnowledge(
+      asker(),
+      { query: 'ferry' },
+      notebookOf(2, 'The ferry leaves at nine.', {
+        knowledgeBaseId: first.knowledgeBaseId,
+        revision: 'b'.repeat(40),
+      })
+    );
     expect(found.selected).toHaveLength(2);
+    expect(publishes).toBeGreaterThan(1);
+  } finally {
+    RetrievalService.prototype.publish = original;
+  }
+});
+
+it('publishes the edited page when a failed publication left an earlier index', async () => {
+  const first = notebookOf(1);
+  expect((await retrieveKnowledge(asker(), { query: 'ferry' }, first)).selected).toHaveLength(1);
+  const original = RetrievalService.prototype.publish;
+  let publishes = 0;
+  RetrievalService.prototype.publish = async function (view, expected, signal) {
+    publishes += 1;
+    if (publishes === 1) throw new RetrievalServiceError('unavailable', true);
+    return original.call(this, view, expected, signal);
+  };
+  try {
+    const edited = notebookOf(1, 'The ferry leaves at ten.', {
+      knowledgeBaseId: first.knowledgeBaseId,
+      revision: 'b'.repeat(40),
+    });
+    const found = await retrieveKnowledge(asker(), { query: 'ferry' }, edited);
+    expect(found.selected).toHaveLength(1);
+    expect(found.selected[0]?.contentDigest).toBe(edited.pages.get('page-0')?.contentDigest);
     expect(publishes).toBeGreaterThan(1);
   } finally {
     RetrievalService.prototype.publish = original;

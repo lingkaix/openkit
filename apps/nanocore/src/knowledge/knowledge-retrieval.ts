@@ -227,7 +227,7 @@ async function rank(
                 { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
                 signal
               );
-              if (found.coverage.admitted_objects === documents.length) return found;
+              if (found.coverage.stale_revisions === 0) return found;
             }
             await service.publish(view, generation, signal);
             return await service.search(
