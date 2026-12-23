@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs';
 import { posix } from 'node:path';
 import {
+  AdmitExternalTriggerRequestSchema,
   type JsonOperationId,
   KnowledgeAskRequestSchema,
   KnowledgeTellRequestSchema,
@@ -56,6 +57,11 @@ const KnowledgeQuestionArgsSchema = KnowledgeAskRequestSchema.omit({ workspaceId
 const KnowledgeInformationArgsSchema = KnowledgeTellRequestSchema.omit({
   workspaceId: true,
   requestId: true,
+});
+const EventAdmitArgsSchema = AdmitExternalTriggerRequestSchema.omit({
+  workspaceId: true,
+  threadId: true,
+  turnId: true,
 });
 
 /** One finished file that the Host copied out of the Sandbox of a running Worker. */
@@ -227,19 +233,36 @@ export function createOpenkitWorkTools(
     return { run };
   };
 
+  const admitEvent: Tool = ({ environment }, value, use) => {
+    const input = parse(EventAdmitArgsSchema, value);
+    const run = async (callId: string) => {
+      const definition = OPERATION_DEFINITIONS['automation.event-admit'];
+      const entry = workerEntry(environment, definition, requestOfCall(callId), use);
+      return await services.invoke('automation.event-admit', input, entry);
+    };
+    return { run };
+  };
+
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
   const tools: ReadonlyMap<string, Tool> = new Map([
     ['work_input_request', ask],
     ['work_artifact_submit', submit],
     [operationToolName('knowledge.ask'), askKnowledge],
     [operationToolName('knowledge.tell'), tellKnowledge],
+    [operationToolName('automation.event-admit'), admitEvent],
   ]);
 
   /** The Tools that no administrator turned off. */
   async function offered(): Promise<ReadonlySet<string>> {
-    const available = await availableOperations(services, [...KNOWLEDGE_TOOLS.values()]);
+    const available = await availableOperations(services, [
+      ...KNOWLEDGE_TOOLS.values(),
+      'automation.event-admit',
+    ]);
+    const paused = Boolean(services.runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
     return new Set(
       [...tools.keys()].filter((name) => {
+        if (name === operationToolName('automation.event-admit'))
+          return !paused && available.has('automation.event-admit');
         const operation = KNOWLEDGE_TOOLS.get(name);
         return !operation || available.has(operation);
       })
@@ -271,6 +294,11 @@ export function createOpenkitWorkTools(
       );
     },
     find: async (toolName, use) => {
+      if (
+        toolName === operationToolName('automation.event-admit') &&
+        !(await offered()).has(toolName)
+      )
+        return null;
       const tool = tools.get(toolName);
       return tool
         ? { schemaSnapshotId: null, check: (worker, input) => tool(worker, input, use) }
