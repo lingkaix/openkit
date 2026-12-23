@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import { dirname } from 'node:path';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
@@ -33,6 +34,7 @@ import {
   loadRuntimeConfig,
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
+import { clearUnownedSourceStaging } from './context/media-process.js';
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
 import { loadRequestServingApis } from './llm/load-request-apis.js';
 import { OperationError } from './operation-error.js';
@@ -88,6 +90,15 @@ const boot = await runBootPhases({
   bootId,
   signal: stopping.signal,
   phases: [
+    {
+      name: 'source-staging',
+      subsystem: 'storage',
+      critical: true,
+      run: async () => {
+        await clearUnownedSourceStaging(tmpdir());
+        return { status: 'ok' };
+      },
+    },
     {
       name: 'data-root-admission',
       subsystem: 'storage',

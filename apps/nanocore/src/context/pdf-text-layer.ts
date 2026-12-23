@@ -10,6 +10,7 @@ import {
   MediaProcessFailure,
   type MediaResourceProfile,
   type MediaStageReservation,
+  sourceStagingPrefix,
   validMediaSource as validSource,
 } from './media-process.js';
 import {
@@ -217,7 +218,7 @@ export async function processPdfTextLayer(
       input.temporaryRoot,
       reserveEnclosingStaging,
       signal,
-      'pdf-text-layer-',
+      sourceStagingPrefix('pdf-text-layer'),
       async (sourcePath) => {
         const configuration: PdfTextLayerProcessor['configuration'] = {
           ...limits,

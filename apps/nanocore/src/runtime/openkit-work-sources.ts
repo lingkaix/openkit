@@ -339,9 +339,11 @@ export function createWorkSourceTools(services: CoreServices) {
    * be on disk because of the call: what is live, plus the page being made. This function only
    * counts. The processor removes a page file, then `release` gives those written bytes back for
    * the next page. The search text file is written and removed by the file worker. Cleanup that is
-   * not certain keeps its bytes, and the call stops. The next start of Core drops a held reservation
-   * with this process, once staging that nobody owns has been removed. A removal that fails at the
-   * end of the call is not certain either.
+   * not certain keeps its bytes, and the call stops. The next start of Core runs
+   * `clearUnownedSourceStaging` (boot phase `source-staging`) and removes directories in this
+   * temporary place whose process is gone. That is what gives a held reservation back: the
+   * reservation ends with this process, and the files do not. A removal that fails at the end of
+   * the call is not certain either.
    */
   async function withStaging<T>(
     forecast: number,

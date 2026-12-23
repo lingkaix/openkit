@@ -8,6 +8,7 @@ import {
   type MediaByteSource,
   MediaProcessFailure,
   type MediaStageReservation,
+  sourceStagingPrefix,
   validMediaSource,
 } from './media-process.js';
 import { VISION_PDF_OPTIONS } from './vision-view-child.js';
@@ -168,7 +169,7 @@ export async function processVisionView(input: ProcessVisionViewInput): Promise<
       input.temporaryRoot,
       input.reserveTemporaryBytes,
       signal,
-      'vision-view-',
+      sourceStagingPrefix('vision-view'),
       async (sourcePath): Promise<Extract<VisionViewResult, { status: 'available' }>> => {
         const configuration = {
           ...limits,
