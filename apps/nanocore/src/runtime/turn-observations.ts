@@ -53,8 +53,11 @@ export type { StoredTurnObservation } from './turn-observation-records.js';
 const PAGE_ROWS = 200;
 const PAGE_BYTES = 4 * 1024 * 1024;
 
-/** Whether the Turn still takes observations, and if not, why. */
-export type ObservationIntake = 'open' | 'full' | 'ended';
+/**
+ * What became of an observation or of a part: `open` when a row of it was written, `known` when Core
+ * had it already or keeps no more of its content, and otherwise why the Turn takes none.
+ */
+export type ObservationIntake = 'open' | 'known' | 'full' | 'ended';
 
 interface AppendInput extends HistoryRequest {
   readonly contentRoot: string;
@@ -182,7 +185,7 @@ function appendObservation(ctx: StorageWriteContext, input: AppendInput): Observ
       kept !== (text === undefined ? undefined : `sha256:${sha256Hex(text)}`)
     )
       refuse('conflict', 'observation-changed');
-    return 'open';
+    return 'known';
   }
   if (cutoff?.observationId === observation.id) {
     if (cutoff.digest !== digestOf(observation, text)) refuse('conflict', 'observation-changed');
@@ -241,13 +244,13 @@ function appendContent(ctx: StorageWriteContext, input: AppendContentInput): Obs
       kept.byteOffset === byteOffset &&
       kept.bytes === bytes.byteLength &&
       kept.sha256 === `sha256:${sha256Hex(bytes)}`;
-    return isSame ? 'open' : refuse('conflict', 'observation-content-changed');
+    return isSame ? 'known' : refuse('conflict', 'observation-content-changed');
   }
   const open = record.openContent(observationId);
   if (!open) {
     if (record.isPublished(observationId)) return refuse('conflict', 'observation-content-changed');
     // Nothing more is kept of content that is given up as a whole.
-    return hasEnded ? 'ended' : 'open';
+    return hasEnded ? 'ended' : 'known';
   }
   if (hasEnded) return 'ended';
   if (!bytes) {

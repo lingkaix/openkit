@@ -41,6 +41,7 @@ import {
   inspectWorkerControlSequenceOffMain,
   lookupWorkerControlSessionByTokenOffMain,
   type WorkerControlOperation,
+  wasObservationReportedOffMain,
 } from '../storage/worker-control-storage-ops.js';
 import {
   requireCompatibleWorkerContract,
@@ -1208,7 +1209,25 @@ export function createWorkerHarnessBroker(deps: {
             if (isWorkerObservation(event)) {
               if (!session || !deps.observationKeeper) return unavailable(what);
               session.keepObservation ??= deps.observationKeeper(live);
-              isObservationOmitted = (await session.keepObservation(event)) !== 'open';
+              const intake = await session.keepObservation(event);
+              // Core counts one receipt for each row, so a second report of the same is no repeat.
+              if (
+                intake === 'known' &&
+                (await wasObservationReportedOffMain(deps.dataRoot, {
+                  lineage: record.lineage,
+                  sequence: record.sequence,
+                  observationId: event.data.observationId,
+                  part: event.type === 'observation.content.chunk' ? event.data.chunkIndex : null,
+                }))
+              )
+                return c.json(
+                  {
+                    code: 'worker_observation_reported_twice',
+                    message: 'The Worker reported this observation under another sequence.',
+                  },
+                  409
+                );
+              isObservationOmitted = intake === 'full' || intake === 'ended';
             } else {
               if (!deps.onInputConsumed || !session?.leaseId) return unavailable(what);
               await deps.onInputConsumed({

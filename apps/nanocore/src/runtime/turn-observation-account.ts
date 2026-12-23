@@ -47,11 +47,9 @@ const LAST_OBSERVATION_ENVELOPE = OBSERVATION_ROW_BYTES - TURN_OBSERVATION_LIMIT
 
 export const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-/** What one record counts: its stored size, without the text of its body. */
-function metadataOf(record: StoredRecord): number {
-  const { body } = record;
-  if (!body || !('representation' in body.reference)) return sizeOf(record);
-  return sizeOf({ ...record, body: { ...body, reference: { ...body.reference, body: '' } } });
+/** The stored bytes of the text of a body, which count as body and not as metadata. */
+function textIn({ body }: StoredRecord): number {
+  return body && 'representation' in body.reference ? sizeOf(body.reference.body) - 2 : 0;
 }
 
 /** The size of a row that is still to come, without the digits of its sequence. */
@@ -152,13 +150,13 @@ export class ObservationAccount {
       .map(({ observation }) => observation);
   }
 
-  /** Counts the next row. */
-  add(record: StoredRecord): void {
+  /** Counts the next row. `size` is what is stored of it, also what this version does not know. */
+  add(record: StoredRecord, size = sizeOf(record)): void {
     if (record.seq !== this.sequence + 1) throw historyIntegrityError('observation-sequence');
     this.sequence = record.seq;
     this.lastId = record.id;
     this.units += 1 + receiptsOf(record);
-    this.metadata += metadataOf(record);
+    this.metadata += size - textIn(record);
     this.bodies += record.body?.byteLength ?? 0;
     const parent = this.contents.get(record.parent ?? '');
     if (record.type.startsWith('capture.')) {
@@ -324,7 +322,10 @@ export function accountOf(tx: StorageReadTx, turnId: string): ObservationAccount
       turnId,
       account.sequence
     ))
-      account.add(StoredTurnObservationSchema.parse(JSON.parse(record_json)));
+      account.add(
+        StoredTurnObservationSchema.parse(JSON.parse(record_json)),
+        Buffer.byteLength(record_json)
+      );
   accounts.set(turnId, account);
   if (accounts.size > ACCOUNTS) accounts.delete(accounts.keys().next().value!);
   return account;

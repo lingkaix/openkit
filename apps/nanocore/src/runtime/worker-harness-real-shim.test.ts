@@ -1911,14 +1911,16 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
   /** Runs a Turn in which the Worker observes these contents of two parts each. */
   async function observing(
     contents: readonly Buffer[],
-    prepare: (env: ReturnType<typeof setupRealShimEnvironment>, turnId: string) => Promise<void>
+    prepare: (env: ReturnType<typeof setupRealShimEnvironment>, turnId: string) => Promise<void>,
+    nameOf = (index: number) => `obs-${index}`
   ) {
+    const refusals: unknown[] = [];
     const env = setupRealShimEnvironment({
       onInputReceived: ({ runtimeCapture }) => {
         contents.forEach((body, index) => {
-          void runtimeCapture?.emit(
+          const emitted = runtimeCapture?.emit(
             {
-              observationId: `obs-${index}`,
+              observationId: nameOf(index),
               sourceRef: 'source-1',
               sourceSequence: index,
               observedAt: '2026-12-23T00:00:00.000Z',
@@ -1940,6 +1942,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
             },
             body
           );
+          emitted?.catch((refused: unknown) => refusals.push(refused));
         });
       },
     });
@@ -1969,11 +1972,16 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
       credential: null,
       serverAdminTokenId: null,
     });
-    const finished = await env.waitForTerminal(task.turnId);
-    expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
+    // What the Worker refused on the way is for each case to judge.
+    await waitFor(
+      async () => (await getTurnMetadata(env.coreHistory, task.turnId)).completedAt !== null,
+      `turn ${task.turnId} terminal`
+    );
+    const finished = await getTurn(env.coreHistory, task.turnId);
     expect(lost.size).toBeGreaterThan(0);
     const kept = (await listTurnObservations(env.coreHistory, task.turnId))!.observations;
 
+    const problems = env.pollErrors.splice(0);
     await env.stopEnv();
     env.fixture.core.close();
     env.fixture.workspace.close();
@@ -1986,7 +1994,10 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
       .all() as { readonly json: string }[];
     nanohost.close();
     return {
+      finished,
       kept,
+      problems,
+      refusals,
       receipts: receipts
         .map(({ json }) => JSON.parse(json))
         .filter(({ event }) => event?.type.startsWith('observation.')),
@@ -2002,7 +2013,9 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
       Buffer.from(OBSERVED_CREDENTIAL),
       whole.subarray(0, 900),
     ]);
-    const { kept, receipts } = await observing([whole, secret], async () => {});
+    const { finished, kept, problems, receipts } = await observing([whole, secret], async () => {});
+    expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
+    expect(problems).toEqual([]);
     const belowOf = (id: string) => kept.filter(({ parent }) => parent === id);
     const content = belowOf('worker:obs-0');
     const bytesOf = ({ content }: (typeof kept)[number]) => Buffer.from(content ?? '', 'base64');
@@ -2028,18 +2041,22 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const content = Buffer.from('observed '.repeat(6_000));
     // The first content takes seven units: its four rows and three receipts.
     const earlier = TURN_OBSERVATION_LIMITS.units - 7;
-    const { kept, receipts } = await observing([content, content], async (env, turnId) => {
-      const fill = Array.from({ length: earlier }, (_, n) => ({
-        id: `earlier-${n}`,
-        type: 'model.observed',
-        ts: '2026-12-23T00:00:00.000Z',
-        obs: 'nanocore' as const,
-        payload: {},
-      }));
-      await Promise.all(
-        fill.map((observation) => recordTurnObservation(env.coreHistory, turnId, observation))
-      );
-    });
+    const { finished, kept, receipts } = await observing(
+      [content, content],
+      async (env, turnId) => {
+        const fill = Array.from({ length: earlier }, (_, n) => ({
+          id: `earlier-${n}`,
+          type: 'model.observed',
+          ts: '2026-12-23T00:00:00.000Z',
+          obs: 'nanocore' as const,
+          payload: {},
+        }));
+        await Promise.all(
+          fill.map((observation) => recordTurnObservation(env.coreHistory, turnId, observation))
+        );
+      }
+    );
+    expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
     expect(kept.at(-1)).toMatchObject({ parent: 'worker:obs-0', type: 'capture.published' });
     const keptReceipts = receipts.filter(({ observationOmitted }) => !observationOmitted);
     expect(kept.length + keptReceipts.length).toBe(TURN_OBSERVATION_LIMITS.units);
@@ -2047,6 +2064,23 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     expect(receipts.filter((receipt) => !keptReceipts.includes(receipt))).toMatchObject([
       { event: { type: 'observation.recorded', data: { observationId: 'obs-1' } } },
     ]);
+  });
+
+  it('A-FLT-60: writes no second receipt for an observation that the Worker reports twice', async () => {
+    const content = Buffer.from('observed '.repeat(6_000));
+    const { kept, receipts, refusals } = await observing(
+      [content, content],
+      async () => {},
+      () => 'obs-same'
+    );
+    expect(refusals).toMatchObject([{ code: 'conflict' }]);
+    expect(kept.map(({ type }) => type)).toEqual([
+      'runtime.observed',
+      'capture.content',
+      'capture.content',
+      'capture.published',
+    ]);
+    expect(receipts).toHaveLength(3);
   });
 
   it('ends interrupted when worker-shim stops live events/append delivery on interrupt with diagnostics.transcript=incomplete (review2-n2-d6dd876c6 B2)', async () => {

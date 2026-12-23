@@ -127,6 +127,14 @@ const ReadLineageInputSchema = z.strictObject({
 });
 type ReadLineageInput = z.output<typeof ReadLineageInputSchema>;
 
+const ObservationReportInputSchema = ReadLineageInputSchema.extend({
+  observationId: z.string().min(1),
+  /** The number of the part, or null for the observation itself. */
+  part: z.number().int().nonnegative().nullable(),
+  sequence: z.number().int().nonnegative(),
+});
+type ObservationReportInput = z.output<typeof ObservationReportInputSchema>;
+
 /** Retained accepted final-status receipt read back from `worker_control_records`. */
 export interface RetainedWorkerFinalStatusReceipt {
   readonly sequence: number;
@@ -734,6 +742,41 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
     },
   },
 
+  /**
+   * Whether another report of this Turn named the same observation, or the same part of its content.
+   * A Worker reports each of them once, and a report that it repeats keeps its sequence.
+   */
+  wasObservationReported: {
+    kind: 'read',
+    op: 'execution.worker-control.was-observation-reported',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): ObservationReportInput =>
+      parseInput(
+        ObservationReportInputSchema,
+        payload,
+        'execution.worker-control.was-observation-reported'
+      ),
+    bindSubject: () => 'nanohost',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as boolean,
+    handler: (ctx, { lineage, observationId, part, sequence }: ObservationReportInput): boolean =>
+      ctx.tx.get(
+        `SELECT 1 FROM worker_control_records
+         WHERE workspace_id = ? AND turn_id = ? AND operation = 'event_append'
+           AND NOT (launch_id = ? AND package_snapshot_id = ? AND sequence = ?)
+           AND json_extract(record_json, '$.event.data.observationId') = ?
+           AND json_extract(record_json, '$.event.data.chunkIndex') IS ?
+         LIMIT 1`,
+        lineage.workspaceId,
+        lineage.turnId,
+        lineage.launchId,
+        lineage.packageSnapshotId,
+        sequence,
+        observationId,
+        part
+      ) !== undefined,
+  },
+
   readAcceptedEvents: {
     kind: 'read',
     op: 'execution.worker-control.read-accepted-events',
@@ -831,6 +874,20 @@ export async function readAcceptedWorkerFinalStatusOffMain(
     nanohostTarget(dataRoot),
     ops.readAcceptedFinal,
     { caller: CORE_CALLER, lineage },
+    { signal }
+  );
+}
+
+/** Whether a Worker reported this observation, or this part of its content, under another sequence. */
+export async function wasObservationReportedOffMain(
+  dataRoot: string,
+  input: Omit<ObservationReportInput, 'caller'>,
+  signal?: AbortSignal
+): Promise<boolean> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    ops.wasObservationReported,
+    { ...input, caller: CORE_CALLER },
     { signal }
   );
 }
