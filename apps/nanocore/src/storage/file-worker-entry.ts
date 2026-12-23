@@ -86,8 +86,10 @@ import type {
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerNotebookListPage,
+  FileWorkerNotebookValidation,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerStoredNotebook,
   FileWorkerStoredNotebookPage,
   FileWorkerSyncWorkspaceConfigNameResult,
   RawWorkspaceConfigFiles,
@@ -989,7 +991,8 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         });
       }
       pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      return { pages };
+      const answer: { readonly pages: readonly FileWorkerNotebookListPage[] } = { pages };
+      return answer;
     }
 
     case 'read-notebook-pages': {
@@ -1012,13 +1015,13 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       const pages: FileWorkerStoredNotebookPage[] = [];
       for (const id of pageIds)
         pages.push(readNotebookPage(id, snapshot.files[`${id}.md`] as string, request.ownerKind));
-      const { files: _files, sources, ...metadata } = snapshot;
-      return {
+      const answer: FileWorkerStoredNotebook = {
         pages,
-        pointerTexts: sources ?? {},
-        metadata,
+        pointerTexts: snapshot.sources ?? {},
+        metadata: snapshot.metadata,
         navigationIds: allIds.filter(isNavigation),
       };
+      return answer;
     }
 
     case 'validate-notebook-candidate': {
@@ -1029,7 +1032,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       const resolvedReferences = new Map<string, ReadonlySet<string>>();
       for (const [pageId, references] of Object.entries(request.resolvedReferences))
         resolvedReferences.set(pageId, new Set(references));
-      return validateNotebookCandidate({
+      const answer: FileWorkerNotebookValidation = validateNotebookCandidate({
         ownerScope: request.ownerScope,
         ...(request.pageScopeId === undefined ? {} : { pageScopeId: request.pageScopeId }),
         base: { files: request.baseFiles },
@@ -1041,6 +1044,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           ? {}
           : { suppressedPageIds: request.suppressedPageIds }),
       });
+      return answer;
     }
 
     case 'config-list':

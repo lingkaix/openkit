@@ -4,6 +4,7 @@ import type { KnowledgeRetrievalExclusion } from '@openkit/protocol/retained';
 import { readOpenSources, type WorkSources } from '../runtime/source-lineage-read.js';
 import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
 import { fileWorkerReadNotebookPages } from '../storage/file-worker-client.js';
+import type { FileWorkerStoredNotebook } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
 import type { ControlKnowledgeHead } from './knowledge-records.js';
@@ -190,14 +191,20 @@ export async function readStoredNotebook(
 ): Promise<StoredNotebook> {
   const { knowledgeBaseId, notebook, ownerScope, revision } = given;
   // Retrieval used to parse every page on Main; 300 pages still held Main after the second parse stopped.
-  const stored = await fileWorkerReadNotebookPages(
-    {
-      repoPath: notebook.path,
-      revision,
-      ownerKind: ownerScope.kind,
-    },
-    signal
-  );
+  let stored: FileWorkerStoredNotebook;
+  try {
+    stored = await fileWorkerReadNotebookPages(
+      {
+        repoPath: notebook.path,
+        revision,
+        ownerKind: ownerScope.kind,
+      },
+      signal
+    );
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
   const pointers = await decode(stored.pointerTexts);
   signal?.throwIfAborted();
   return {
