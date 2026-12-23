@@ -2454,7 +2454,7 @@ export function createWorkerTurnRunner(deps: {
         }
 
         await workerContext.assertReadable();
-        // The place can take minutes. This is the last moment before the Worker gets the message.
+        // The place can take minutes. A Turn that is refused now has no record that its Worker got anything.
         const refusal = await whyRefused();
         if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
 
@@ -2577,6 +2577,10 @@ export function createWorkerTurnRunner(deps: {
           requestId: start.requestId,
           timestamp: new Date().toISOString(),
         }).catch((error) => logRedactedErrorCause('worker_context_unbound', error));
+
+        // The last moment before the Worker gets the message. A stop that arrives meanwhile still counts.
+        const lastRefusal = await whyRefused();
+        if (lastRefusal) throw new OperationError(lastRefusal.code, lastRefusal.message, 403);
 
         // Final pre-submission stop check right before crossing the Harness boundary (review2-n2-a98d26c4b B1).
         if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
