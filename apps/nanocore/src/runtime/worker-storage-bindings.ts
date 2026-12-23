@@ -10,7 +10,7 @@ import {
 } from '../storage/worker-storage-binding-storage-ops.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
 import {
-  mergeWorkerStorageTargets,
+  nextWorkerStorageTargets,
   normalizeWorkerStorageLayout,
   prepareWorkerStorageContributor,
   type WorkerStorageBinding,
@@ -18,6 +18,7 @@ import {
   type WorkerStorageCarriage,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
+  type WorkerStorageOnHost,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
   workerStorageCarriage,
@@ -44,7 +45,8 @@ function allocationFor(
     WorkerStorageBinding,
     'attachmentGeneration' | 'storageRef' | 'targets' | 'workspaceId'
   >,
-  requestedLayout: WorkerStorageLayout
+  requestedLayout: WorkerStorageLayout,
+  onHost?: WorkerStorageOnHost
 ): VolumeSandboxAllocationInput {
   const layout = normalizeWorkerStorageLayout(requestedLayout);
   const { storageRef } = prior;
@@ -54,7 +56,7 @@ function allocationFor(
       attachmentGeneration: prior.attachmentGeneration + 1,
       scopeDigest: workerStorageScopeDigest(prior.workspaceId),
       layoutDigest: workerStorageLayoutDigest(layout),
-      targets: mergeWorkerStorageTargets(storageRef, prior.targets, layout),
+      targets: nextWorkerStorageTargets(prior, onHost, layout),
     })
   );
   return { ...allocation, createRequestId };
@@ -284,7 +286,7 @@ export async function createAndReserveWorkerStorageAttachment(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   input: Omit<
     Parameters<typeof reserveWorkerStorageAttachment>[1],
-    'storageRef' | 'expectedRevision'
+    'storageRef' | 'expectedRevision' | 'inspect'
   > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
@@ -321,11 +323,12 @@ export async function reserveWorkerStorageAttachment(
     readonly runtimeTargetId: string;
     readonly sandboxBindingRef: string;
     readonly sandboxAllocation: SandboxVolumeAllocationInput;
-    readonly inspectedClean?: boolean;
+    /** Asks the current Host for a storage that it had before. */
+    readonly inspect: (binding: WorkerStorageBinding) => Promise<WorkerStorageOnHost>;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, sandboxAllocation, ...facts } = input;
+  const { authorizeContributors, sandboxAllocation, inspect, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
   const publish = prepareAttachmentPublisher(coreDb, owner);
   const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
@@ -336,9 +339,10 @@ export async function reserveWorkerStorageAttachment(
     now,
     binding.attachmentGeneration + 1
   );
-  const allocation = allocationFor(sandboxAllocation, binding, snapshot.layout);
+  const onHost = binding.hostStoreId ? await inspect(binding) : undefined;
+  const allocation = allocationFor(sandboxAllocation, binding, snapshot.layout, onHost);
   return publish(
-    { ...admitted.input, sandboxAllocation: allocation, kind: 'reserve-existing' },
+    { ...admitted.input, sandboxAllocation: allocation, onHost, kind: 'reserve-existing' },
     binding,
     admitted.contributors,
     admitted.proof

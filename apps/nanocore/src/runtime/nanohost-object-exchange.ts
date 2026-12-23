@@ -1,4 +1,5 @@
 import { addAbortListener } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, isEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -3371,41 +3372,24 @@ export function createNanoHostObjectExchange(
     // S6 (B16 / D27): Evaluate late live Delete against already-retained exact_stop proof using
     // the ONE shared coverage predicate without Host contact or want regression.
     // An idle Delete (`idleDeleteReceiptRequired === true`) MUST NOT bypass occurrence verification.
-    const existingTargetId = entry.targetId;
-    const existing =
-      existingTargetId && !frozen.idleDeleteReceiptRequired
-        ? await readDesiredObject(existingTargetId, frozen.incarnationId, signal)
-        : null;
-    const existingStatus = committedStatusOf(existing);
-    if (
-      existing &&
-      !frozen.idleDeleteReceiptRequired &&
-      doesRetainedExactStopCoverSandboxRequest(existing, {
-        incarnationId: frozen.incarnationId,
-        sandboxId: frozen.sandboxId,
-        originPhysicalEpoch: frozen.originPhysicalEpoch,
-        deleteRequestId: frozen.deleteRequestId,
-      })
-    ) {
-      // RB14: Use lastStatus when absent/exact_stop, or retainedExactStopProof when lastStatus is locked to failed.
-      const stopStatus: HostObjectStatus =
-        existingStatus?.kind === 'sandbox' &&
-        existingStatus.phase === 'absent' &&
-        existingStatus.proof.kind === 'exact_stop'
-          ? existingStatus
-          : ({
-              id: existing.objectId,
-              kind: 'sandbox',
-              phase: 'absent',
-              proof: existing.settlementMeta!.retainedExactStopProof,
-            } as HostObjectStatus);
+    const existing = entry.targetId
+      ? await readDesiredObject(entry.targetId, frozen.incarnationId, signal)
+      : null;
+    const alreadyStopped = frozen.idleDeleteReceiptRequired
+      ? null
+      : retainedSandboxStop(existing, frozen);
+    if (alreadyStopped) {
       return projectSandboxStopStatus(
-        stopStatus,
+        alreadyStopped,
         frozen.originPhysicalEpoch,
         frozen.incarnationId,
         frozen.sandboxId
       );
     }
+    const beforeStop =
+      existing?.want === 'run' && existing.lastStatus?.phase === 'unknown'
+        ? existing.lastStatus
+        : null;
     assertFrozenEntryActive(entry, stopOpLabel, frozen.deleteRequestId);
     const withdrawn = await withdrawSandboxObject(
       {
@@ -3420,22 +3404,37 @@ export function createNanoHostObjectExchange(
       },
       entry
     );
-    return awaitSandboxStop(withdrawn.targetId, rawRequest);
+    return awaitSandboxStop(withdrawn.targetId, rawRequest, beforeStop);
   }
 
+  /**
+   * Waits for the Host's answer to a stop.
+   * @param beforeStop An unknown status that the Host gave before this Sandbox was withdrawn. The
+   *   Host still releases such a Sandbox, so the same status again is not its answer.
+   */
   async function awaitSandboxStop(
     targetId: string,
-    request: HostSandboxStopRequest
+    request: HostSandboxStopRequest,
+    beforeStop: HostObjectStatus | null = null
   ): Promise<Record<string, unknown>> {
+    let stoppedAfterFailure: HostObjectStatus | null = null;
     const status = await waitForObjectStatus(
       targetId,
       request.incarnationId,
-      (observed) =>
-        observed.phase === 'absent' || observed.phase === 'failed' || observed.phase === 'unknown',
+      (observed, record) => {
+        // A failed Create stays the status of the Sandbox. It is not an answer to this stop: the
+        // Host releases the Sandbox after it, and the stop is then kept beside the failure.
+        if (observed.phase === 'failed') {
+          stoppedAfterFailure = retainedSandboxStop(record, request);
+          return stoppedAfterFailure !== null;
+        }
+        if (observed.phase === 'unknown') return !isDeepStrictEqual(observed, beforeStop);
+        return observed.phase === 'absent';
+      },
       request.signal
     );
     return projectSandboxStopStatus(
-      status,
+      stoppedAfterFailure ?? status,
       request.originPhysicalEpoch,
       request.incarnationId,
       request.sandboxId
@@ -4248,6 +4247,38 @@ function sanitizeStorageObjectResult(
   return core;
 }
 
+/**
+ * @returns The exact stop of the Sandbox as the Host proved it for this request, or null. After a
+ *   failed Create the failure stays the status, and the stop is kept beside it.
+ */
+function retainedSandboxStop(
+  record: StoredNanoHostDesiredObject | null,
+  request: Pick<
+    HostSandboxStopRequest,
+    'incarnationId' | 'sandboxId' | 'originPhysicalEpoch' | 'deleteRequestId'
+  >
+): HostObjectStatus | null {
+  if (
+    !record ||
+    !doesRetainedExactStopCoverSandboxRequest(record, {
+      incarnationId: request.incarnationId,
+      sandboxId: request.sandboxId,
+      originPhysicalEpoch: request.originPhysicalEpoch,
+      deleteRequestId: request.deleteRequestId,
+    })
+  ) {
+    return null;
+  }
+  const status = record.lastStatus;
+  if (status?.phase === 'absent' && status.proof.kind === 'exact_stop') return status;
+  return {
+    id: record.objectId,
+    kind: 'sandbox',
+    phase: 'absent',
+    proof: record.settlementMeta!.retainedExactStopProof,
+  } as HostObjectStatus;
+}
+
 function projectSandboxStopStatus(
   status: HostObjectStatus,
   originPhysicalEpoch: string,
@@ -4280,16 +4311,6 @@ function projectSandboxStopStatus(
       409,
       'recovery_required',
       `NanoHost Sandbox ended absent without exact same-Epoch stop proof (${status.proof.kind}, origin ${originPhysicalEpoch}).`
-    );
-  }
-  if (status.phase === 'failed') {
-    if (status.detail?.failureCode === 'effect_failed') {
-      return { failureCode: 'effect_failed' };
-    }
-    throw new NanoHostObjectExchangeError(
-      500,
-      'effect_failed',
-      `NanoHost Sandbox stop failed: ${status.cause}.`
     );
   }
   throw new NanoHostObjectExchangeError(

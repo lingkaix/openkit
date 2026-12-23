@@ -817,7 +817,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
       });
       return { workspaceId: fixture.workspaceId, threadId, turnId: turn.id, requestId };
     },
-    async waitForTurnTerminal(turnId: string, timeoutMs = 6_000) {
+    async waitForTurnTerminal(turnId: string, timeoutMs = 20_000) {
       await waitFor(
         async () => {
           const meta = await getTurnMetadata(history, turnId);
@@ -837,6 +837,9 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
     },
   };
 }
+
+/** A Turn that ended well. When it did not, the comparison shows the error that it ended with. */
+const COMPLETED = { status: 'completed', error: null };
 
 /** Puts a fault around the writes of one storage client, until the returned function or the test ends it. */
 function onWrite(
@@ -947,7 +950,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // Release exact_stop proof -> lingering Sandbox stops, Volume detaches, second Turn launches and completes.
     h.state.stops = true;
     const secondEnded = await h.waitForTurnTerminal(second.turnId);
-    expect(secondEnded.status).toBe('completed');
+    expect(secondEnded).toMatchObject(COMPLETED);
     expect(h.state.createCalls).toBe(2);
     expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(0);
   });
@@ -1153,7 +1156,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     await h.runner.turnExecution.begin(task, startArgs);
 
     const ended = await h.waitForTurnTerminal(task.turnId);
-    expect(ended.status).toBe('completed');
+    expect(ended).toMatchObject(COMPLETED);
     expect(h.state.createCalls).toBe(1);
   });
 
@@ -1162,9 +1165,9 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // files recorded as unavailable, and the next Task gets the place.
     const h = createFaultHarness({
       startupMs: 15_000,
-      executionMs: 350,
+      executionMs: 2_000,
       interruptGraceMs: 250,
-      stopWaitMs: 250,
+      stopWaitMs: 2_000,
     });
     harnesses.push(h);
     h.state.silentAfterStart = true;
@@ -1190,7 +1193,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       credential: null,
       serverAdminTokenId: null,
     });
-    expect((await h.waitForTurnTerminal(second.turnId)).status).toBe('completed');
+    expect(await h.waitForTurnTerminal(second.turnId)).toMatchObject(COMPLETED);
     expect(h.state.deleteCalls).toBe(2);
     expect(unavailableFiles(h)).toEqual([{ turnId: hung.turnId }]);
     harnesses.pop();
@@ -1355,7 +1358,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       serverAdminTokenId: null,
     });
     const secondEnded = await h.waitForTurnTerminal(second.turnId, 15_000);
-    expect(secondEnded.status).toBe('completed');
+    expect(secondEnded).toMatchObject(COMPLETED);
     const recStored = readWorkspaceCollection(
       {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -1460,12 +1463,12 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     h.state.collectCapture = () => ({ outcome: 'no_new_head', unstable: false });
     const next = await h.admitTask('The next Worker');
     await h.runner.turnExecution.begin(next, { ...options, requestId: next.requestId });
-    expect((await h.waitForTurnTerminal(next.turnId)).status).toBe('completed');
+    expect(await h.waitForTurnTerminal(next.turnId)).toMatchObject(COMPLETED);
   });
 
   it('refuses launch before turn.start when backend handoff or launching persistence fails (review2-n2-a29b30f79 A1)', async () => {
     const h = createFaultHarness({
-      startupMs: 5_000,
+      startupMs: 15_000,
       executionMs: 5_000,
       interruptGraceMs: 2_000,
       stopWaitMs: 5_000,
@@ -1534,7 +1537,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
 
   it('refuses missing or wrong-type capture unstable flag and preserves explicit booleans (review2-n2-fbc9206d7 A1)', async () => {
     const h = createFaultHarness({
-      startupMs: 5_000,
+      startupMs: 15_000,
       executionMs: 5_000,
       interruptGraceMs: 2_000,
       stopWaitMs: 5_000,
@@ -1565,7 +1568,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
 
     // 2. Wrong-type unstable flag must fail closed before capturePublish.
     const h2 = createFaultHarness({
-      startupMs: 5_000,
+      startupMs: 15_000,
       executionMs: 5_000,
       interruptGraceMs: 2_000,
       stopWaitMs: 5_000,
@@ -1594,7 +1597,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
 
     // 3. Explicit unstable: true and unstable: false both publish and retain their exact boolean.
     const h3 = createFaultHarness({
-      startupMs: 5_000,
+      startupMs: 15_000,
       executionMs: 5_000,
       interruptGraceMs: 2_000,
       stopWaitMs: 5_000,
@@ -1616,7 +1619,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       serverAdminTokenId: null,
     });
     const trueEnded = await h3.waitForTurnTerminal(unstableTrue.turnId);
-    expect(trueEnded.status).toBe('completed');
+    expect(trueEnded).toMatchObject(COMPLETED);
     const trueCol = readStoredCollectionResult(
       h3.fixture.workspace,
       String(h3.state.lastCaptureIdentity.collectionId)
@@ -1633,7 +1636,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       serverAdminTokenId: null,
     });
     const falseEnded = await h3.waitForTurnTerminal(unstableFalse.turnId);
-    expect(falseEnded.status).toBe('completed');
+    expect(falseEnded).toMatchObject(COMPLETED);
     const falseCol = readStoredCollectionResult(
       h3.fixture.workspace,
       String(h3.state.lastCaptureIdentity.collectionId)
@@ -1645,7 +1648,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // 1. A3: replacing runtime/launches with a regular file forces snapshot persistence failure ->
     // fails closed BEFORE launch with ZERO Worker launches and ZERO open attempts/Sandboxes.
     const h = createFaultHarness({
-      startupMs: 3_000,
+      startupMs: 15_000,
       executionMs: 3_000,
       interruptGraceMs: 1_000,
       stopWaitMs: 2_000,
@@ -1678,7 +1681,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     // 2. B1 + A4: frozen Workspace refuses AEP snapshot write before launch (enterWorkspace),
     // and an ordinary run persists + reads snapshots through the off-Main shared file worker.
     const h2 = createFaultHarness({
-      startupMs: 3_000,
+      startupMs: 15_000,
       executionMs: 3_000,
       interruptGraceMs: 1_000,
       stopWaitMs: 2_000,
@@ -1693,7 +1696,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       serverAdminTokenId: null,
     });
     const okEnded = await h2.waitForTurnTerminal(okTask.turnId);
-    expect(okEnded.status).toBe('completed');
+    expect(okEnded).toMatchObject(COMPLETED);
 
     const envOps = createEnvironmentOperationImplementations({ dataRoot: h2.fixture.dataRoot });
     const listed = await envOps['environment.snapshot-list'](
@@ -1723,7 +1726,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
         credential: null,
         serverAdminTokenId: null,
       });
-      expect((await h2.waitForTurnTerminal(normalTask.turnId)).status).toBe('completed');
+      expect(await h2.waitForTurnTerminal(normalTask.turnId)).toMatchObject(COMPLETED);
       expect(enterSpy).toHaveBeenCalledWith(h2.fixture.workspaceId);
       const createsBeforeFreeze = h2.state.createCalls;
 

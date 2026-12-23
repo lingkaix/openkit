@@ -27,6 +27,7 @@ import {
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
+  workerStorageLayoutDigest,
 } from '../runtime/worker-storage-binding-records.js';
 import { createStorageFixture } from '../test-support/storage-fixture.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -2661,7 +2662,11 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         launchId: 'launch_pinned_b',
         sandboxBindingRef: 'sbx_bind_pinned_b',
         authorizedContributorRefs: [cPinnedB.contributorRef],
-        inspectedClean: true,
+        onHost: {
+          attachmentGeneration: 0,
+          layoutDigest: workerStorageLayoutDigest(layout),
+          targets: [],
+        },
         sandboxAllocation: {
           sandboxRuntimeId: allocateEntityId('sbxi'),
           sandboxBindingRef: 'sbx_bind_pinned_b',
@@ -2801,7 +2806,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     const released1 = await mutateWorkerStorageBindingOffMain(dataRoot, gen1Release);
     expect(released1.state).toBe('idle');
 
-    // Pinned reuse without inspectedClean: true refuses inside V1 guard!
+    // Core uses a pinned Volume again only with an answer of the Host that has the whole Volume.
     const sbx2 = allocateEntityId('sbxi');
     const c2 = mkContrib('vol_pin_a', 2);
     const reuseBase = {
@@ -2830,12 +2835,22 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       },
       now: '2026-12-22T06:00:11.000Z',
     };
-    await expect(mutateWorkerStorageBindingOffMain(dataRoot, reuseBase)).rejects.toThrow(
-      LifecycleGateError
-    );
+    const made = released1.targets.map(({ target, volumeRef }) => ({ target, volumeRef }));
+    const onHost = { attachmentGeneration: 1, layoutDigest: released1.layoutDigest };
+    expect(released1.targets).toEqual([expect.objectContaining({ initialized: true })]);
+    for (const answer of [
+      undefined,
+      { ...onHost, targets: [] },
+      { ...onHost, targets: [{ target: '/workspace', volumeRef: 'wsv_another' }] },
+      { ...onHost, attachmentGeneration: 2, targets: made },
+      { ...onHost, layoutDigest: `sha256:${'0'.repeat(64)}`, targets: made },
+    ])
+      await expect(
+        mutateWorkerStorageBindingOffMain(dataRoot, { ...reuseBase, onHost: answer })
+      ).rejects.toThrow(LifecycleGateError);
     const attached2 = await mutateWorkerStorageBindingOffMain(dataRoot, {
       ...reuseBase,
-      inspectedClean: true,
+      onHost: { ...onHost, targets: made },
     });
     expect(attached2.attachmentGeneration).toBe(2);
     expect(attached2.currentSandboxBindingRef).toBe('sbx_bind_a_2');

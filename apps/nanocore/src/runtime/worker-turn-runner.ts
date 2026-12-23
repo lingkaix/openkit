@@ -160,6 +160,7 @@ import {
   createAndReserveWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
 } from './worker-storage-bindings.js';
+import { inspectWorkerStorageForReuse } from './worker-storage-reuse.js';
 import { readWorkerSupply, type WorkerSupply } from './worker-supply.js';
 import type { WorkerToolPorts } from './worker-tools.js';
 import {
@@ -205,6 +206,8 @@ const DEFAULT_STARTUP_BUDGET_MS = 1_500_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 30_000;
 /** How long Core tries to collect the files of one Worker before it records that it could not. */
 const DEFAULT_COLLECT_MS = 300_000;
+/** The Host reads only its own records to say what it has of a storage. */
+const STORAGE_ANSWER_MS = 60_000;
 /** How long an instruction waits for a Worker that asks for its next command about once a second. */
 const STEER_SEND_MS = 20_000;
 /** How long the whole delivery may take. The Worker itself gives its Agent runtime eight seconds. */
@@ -628,7 +631,7 @@ export function createWorkerTurnRunner(deps: {
   readonly hosts: HostsCoreModule;
   readonly gateway: GatewayModule;
   readonly runtimeConfig: RuntimeConfigManager;
-  readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
+  readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage' | 'inspectStorage'>;
   readonly broker: WorkerHarnessBroker;
   readonly vault: CoreServices['vault'];
   readonly automationStore?: AutomationStore | undefined;
@@ -2093,13 +2096,24 @@ export function createWorkerTurnRunner(deps: {
       binding = place.storage
         ? await reserveWorkerStorageAttachment(
             { dataRoot },
-            { ...reservation, ...place.storage, inspectedClean: true }
+            {
+              ...reservation,
+              ...place.storage,
+              inspect: (stored) =>
+                inspectWorkerStorageForReuse(stored, runtimeEffects.inspectStorage, {
+                  requestId: attemptId,
+                  authorize: () => !shutdown.aborted,
+                  signal: AbortSignal.any([shutdown, AbortSignal.timeout(STORAGE_ANSWER_MS)]),
+                }),
+            }
           )
         : await createAndReserveWorkerStorageAttachment(
             { dataRoot },
             { ...reservation, deploymentId: slot.deploymentId, purpose: 'work' }
           );
     } catch (error) {
+      if (shutdown.aborted) return;
+      logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,

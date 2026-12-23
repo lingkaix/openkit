@@ -1,4 +1,8 @@
 import { type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import type {
+  WorkerStorageOnHost,
+  WorkerStorageTarget,
+} from '../runtime/worker-storage-binding-records.js';
 import type { StorageReadTx } from './control-store.js';
 import {
   type DeclarativeLifecycleBinding,
@@ -19,7 +23,8 @@ export type HostReport =
       readonly physicalEpoch: string;
       readonly receiptStoreId: string;
       readonly expectedAttachmentGeneration: number;
-      readonly inspectedClean?: boolean | undefined;
+      /** What the Host said about a storage that it had before. */
+      readonly onHost?: WorkerStorageOnHost | undefined;
     }
   | {
       readonly kind: 'volume-detach';
@@ -335,6 +340,8 @@ export interface StoredVolumeRow {
   readonly delete_deadline_at: string | null;
   readonly host_store_id: string | null;
   readonly delete_loss_reason: string | null;
+  readonly inspected_generation: number | null;
+  readonly inspected_layout_digest: string | null;
 }
 
 export interface VolumeCreateData {
@@ -375,6 +382,8 @@ export interface VolumeTransitionPatch {
   readonly deleteDeadlineAt?: string | null | undefined;
   readonly hostStoreId?: string | null | undefined;
   readonly deleteLossReason?: string | null | undefined;
+  readonly inspectedGeneration?: number | null | undefined;
+  readonly inspectedLayoutDigest?: string | null | undefined;
   readonly updatedAt: string;
 }
 
@@ -395,7 +404,8 @@ const SELECT_STORED_VOLUME_COLUMNS = `
   owner_uid, owner_gid, working_directory, targets_json, revision,
   attachment_generation, state, current_work_slot_ref, current_sandbox_binding_ref,
   created_at, updated_at, purged_at, schema_version, writer_hold,
-  delete_request_id, delete_deadline_at, host_store_id, delete_loss_reason
+  delete_request_id, delete_deadline_at, host_store_id, delete_loss_reason,
+  inspected_generation, inspected_layout_digest
 `;
 
 function decodeVolumeStateStrict(
@@ -559,6 +569,37 @@ function hasAnyNonStoppedSandboxForVolume(tx: StorageReadTx, volume: StoredVolum
   );
 }
 
+/** Compares the answer of the Host about a storage that it had before with what Core knows of it. */
+function hostHasWholeVolume(
+  current: StoredVolumeRow,
+  patch: VolumeTransitionPatch,
+  onHost: WorkerStorageOnHost | undefined
+): string | null {
+  const isCurrent =
+    onHost?.attachmentGeneration === current.attachment_generation &&
+    onHost.layoutDigest === current.layout_digest;
+  const isEarlier =
+    onHost?.attachmentGeneration === current.inspected_generation &&
+    onHost?.layoutDigest === current.inspected_layout_digest;
+  if (!onHost || (!isCurrent && !isEarlier))
+    return 'a fresh inspection of the Host before it uses a pinned Volume again';
+  const known = JSON.parse(current.targets_json) as readonly WorkerStorageTarget[];
+  const isOnHost = ({ target, volumeRef }: Pick<WorkerStorageTarget, 'target' | 'volumeRef'>) =>
+    onHost.targets.some((made) => made.target === target && made.volumeRef === volumeRef);
+  if (known.some((target) => target.initialized && !isOnHost(target)))
+    return 'every directory of the Volume that Core knows to be made';
+  if (onHost.targets.length === 0) {
+    if (current.inspected_generation !== null) return 'the Volume that the Host had before';
+    return null;
+  }
+  if (
+    patch.inspectedGeneration !== onHost.attachmentGeneration ||
+    patch.inspectedLayoutDigest !== onHost.layoutDigest
+  )
+    return 'the record of what the Host had';
+  return null;
+}
+
 const volumeMayAttach: EdgeGuard<'Volume'> = ({ tx, current, patch, evidence }) => {
   const host = onlineHostSubject(tx, current.runtime_target_id, current.deployment_id);
   if (host === null) return HOST_ONLINE;
@@ -578,9 +619,8 @@ const volumeMayAttach: EdgeGuard<'Volume'> = ({ tx, current, patch, evidence }) 
     if (patch.hostStoreId !== undefined && patch.hostStoreId !== current.host_store_id) {
       return 'an unchanged host_store_id pin on a pinned Volume';
     }
-    if (evidence.inspectedClean !== true) {
-      return 'a fresh clean inspection before reusing a pinned Volume';
-    }
+    const refusal = hostHasWholeVolume(current, patch, evidence.onHost);
+    if (refusal !== null) return refusal;
   } else {
     if (current.attachment_generation !== 0 || targetsHaveInitializedEntry(current.targets_json)) {
       return 'pristine unpinned Volume history before first pin';
@@ -915,6 +955,8 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
                 delete_deadline_at = ?,
                 host_store_id = ?,
                 delete_loss_reason = ?,
+                inspected_generation = ?,
+                inspected_layout_digest = ?,
                 updated_at = ?
             WHERE storage_ref = ?
               AND state = ?
@@ -939,6 +981,12 @@ export const VOLUME_BINDING: DeclarativeLifecycleBinding<'Volume'> = {
         patch.deleteDeadlineAt !== undefined ? patch.deleteDeadlineAt : current.delete_deadline_at,
         patch.hostStoreId !== undefined ? patch.hostStoreId : current.host_store_id,
         patch.deleteLossReason !== undefined ? patch.deleteLossReason : current.delete_loss_reason,
+        patch.inspectedGeneration !== undefined
+          ? patch.inspectedGeneration
+          : current.inspected_generation,
+        patch.inspectedLayoutDigest !== undefined
+          ? patch.inspectedLayoutDigest
+          : current.inspected_layout_digest,
         patch.updatedAt,
         key.storageRef,
         current.state,

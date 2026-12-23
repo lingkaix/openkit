@@ -15,6 +15,13 @@
       "when": 1798060800000,
       "tag": "0001_drop_participant_launches",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798070400000,
+      "tag": "0002_storage_on_host",
+      "breakpoints": true
     }
   ]
 }

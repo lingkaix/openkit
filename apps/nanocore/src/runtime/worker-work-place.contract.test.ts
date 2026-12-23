@@ -205,6 +205,64 @@ describe('the conversation of a Thread', () => {
   });
 });
 
+describe('the storage of a Thread', () => {
+  /** The next image has one more directory that stays, or it is the ordinary image again. */
+  const useImage = (host: OutsideHost, ...more: string[]) => {
+    const { storageLayout } = host.image as { storageLayout: { targets: { target: string }[] } };
+    const ordinary = storageLayout.targets.filter(({ target }) => target !== '/cache');
+    const targets = [...more.map((target) => ({ target })), ...ordinary];
+    host.image = { ...host.image, storageLayout: { ...storageLayout, targets } };
+  };
+  const UNAVAILABLE = { status: 'failed', error: { code: 'worker_storage_unavailable' } };
+
+  it('is not replaced by an empty one when the Host lost it', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { threadId } = await work(core, host);
+    host.loseStorage();
+    for (const _ of [1, 2]) {
+      const { end } = await work(core, host, threadId);
+      expect(end).toMatchObject(UNAVAILABLE);
+      expect(end.error?.message).toContain('does not have the storage of this Thread any more');
+    }
+    expect(host.turns).toHaveLength(1);
+    // Another Thread has nothing to lose.
+    expect((await work(core, host)).end.status).toBe('completed');
+  });
+
+  it('stays usable after a Sandbox with one more directory that the Host did not make', async () => {
+    const { core, host } = await openWorkers(seed);
+    const first = await work(core, host);
+    host.creates = false;
+    useImage(host, '/cache');
+    for (const _ of [1, 2])
+      expect((await work(core, host, first.threadId)).end.status).toBe('failed');
+    expect(host.turns).toHaveLength(1);
+
+    host.creates = true;
+    useImage(host);
+    const { end, turn } = await work(core, host, first.threadId);
+    expect(end).toMatchObject({ status: 'completed', error: null });
+    expect(storageOf(turn)).toBe(storageOf(first.turn));
+    expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
+  });
+
+  it('keeps a directory that a later image does not name', async () => {
+    const { core, host } = await openWorkers(seed);
+    const first = await work(core, host);
+    const targetsOf = ({ place }: WorkerTurn) => place.spec.storage.targets;
+    const used: unknown[] = [];
+    for (const more of [['/cache'], [], ['/cache']]) {
+      useImage(host, ...more);
+      const { end, turn } = await work(core, host, first.threadId);
+      expect(end).toMatchObject({ status: 'completed', error: null });
+      expect(storageOf(turn)).toBe(storageOf(first.turn));
+      used.push(targetsOf(turn));
+    }
+    expect(used).toEqual([used[2], targetsOf(first.turn), used[0]]);
+    expect(used[0]).toContainEqual(expect.objectContaining({ target: '/cache' }));
+  });
+});
+
 describe('the repository of a Workspace', () => {
   it('is checked out in the directory of the Worker at the attached commit', async () => {
     const { core, host } = await openWorkers(seed, withSources(attached));

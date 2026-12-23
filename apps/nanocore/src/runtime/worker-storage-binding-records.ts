@@ -59,6 +59,8 @@ export interface WorkerStorageBinding {
   readonly deploymentId: string;
   readonly hostStoreId?: string;
   readonly layout: WorkerStorageLayout;
+  /** The attachment that the Host had at the last admission of this storage for another Sandbox. */
+  readonly lastOnHost?: { readonly attachmentGeneration: number; readonly layoutDigest: string };
   readonly layoutDigest: string;
   readonly purgedAt: string | null;
   readonly revision: number;
@@ -70,6 +72,15 @@ export interface WorkerStorageBinding {
   readonly updatedAt: string;
   readonly workspaceId: string;
   readonly writerHold?: true;
+}
+
+/** What the Host has of a storage that Core wants to use again. */
+export interface WorkerStorageOnHost {
+  /** The attachment that the Host knows. A Create that did not reach the Host leaves it behind Core. */
+  readonly attachmentGeneration: number;
+  readonly layoutDigest: string;
+  /** The directories that exist there. None when no Create of this storage reached the Host. */
+  readonly targets: readonly { readonly target: string; readonly volumeRef: string }[];
 }
 
 /** Current owner check for one historical or proposed contributor. */
@@ -91,9 +102,10 @@ export type WorkerStorageBindingErrorCode =
 export class WorkerStorageBindingError extends Error {
   public constructor(
     public readonly code: WorkerStorageBindingErrorCode,
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'WorkerStorageBindingError';
   }
 }
@@ -125,6 +137,8 @@ export interface WorkerStorageBindingRow {
   readonly delete_request_id: string | null;
   readonly deployment_id: string;
   readonly host_store_id: string | null;
+  readonly inspected_generation?: number | null;
+  readonly inspected_layout_digest?: string | null;
   readonly layout_digest: string;
   readonly layout_family: string | null;
   readonly layout_version: string | null;
@@ -436,6 +450,14 @@ export function projectWorkerStorageBindingRow(
     ...(row.delete_loss_reason ? { deleteLossReason: row.delete_loss_reason } : {}),
     deploymentId: row.deployment_id,
     ...(row.host_store_id ? { hostStoreId: row.host_store_id } : {}),
+    ...(row.inspected_generation && row.inspected_layout_digest
+      ? {
+          lastOnHost: {
+            attachmentGeneration: row.inspected_generation,
+            layoutDigest: row.inspected_layout_digest,
+          },
+        }
+      : {}),
     layout,
     layoutDigest: row.layout_digest,
     purgedAt: row.purged_at,
@@ -575,7 +597,7 @@ export function workerStorageLayoutsCompatible(
 }
 
 /** Retains removed volume identities and initializes only newly admitted targets. */
-export function mergeWorkerStorageTargets(
+function mergeWorkerStorageTargets(
   storageRef: string,
   current: readonly WorkerStorageTarget[],
   requestedLayout: WorkerStorageLayout
@@ -597,6 +619,19 @@ export function mergeWorkerStorageTargets(
     }
   }
   return merged.sort((left, right) => compareCodeUnits(left.target, right.target));
+}
+
+/**
+ * The directories of the next attachment. What the Host has is made and stays. A directory that Core
+ * asked for and the Host never made is not part of the storage.
+ */
+export function nextWorkerStorageTargets(
+  binding: Pick<WorkerStorageBinding, 'storageRef' | 'targets'>,
+  onHost: WorkerStorageOnHost | undefined,
+  requestedLayout: WorkerStorageLayout
+): WorkerStorageTarget[] {
+  const made = onHost?.targets.map((target) => ({ ...target, active: false, initialized: true }));
+  return mergeWorkerStorageTargets(binding.storageRef, made ?? binding.targets, requestedLayout);
 }
 
 /** The storage of one new Sandbox, as Core names it to the Host. */

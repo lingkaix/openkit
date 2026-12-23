@@ -4,7 +4,7 @@ import {
   assertExactWorkerStorageAttachment,
   assertSelectable,
   assertWorkerStorageAdmission,
-  mergeWorkerStorageTargets,
+  nextWorkerStorageTargets,
   normalizeWorkerStorageLayout,
   prepareWorkerStorageContributor,
   projectWorkerStorageBindingRow,
@@ -18,6 +18,7 @@ import {
   type WorkerStorageContributor,
   type WorkerStorageContributorRow,
   type WorkerStorageLayout,
+  type WorkerStorageOnHost,
   type WorkerStorageTarget,
   workerStorageLayoutDigest,
   workerStorageOpaqueRef,
@@ -145,7 +146,7 @@ export type WorkerStorageBindingCommand =
       readonly adjudicatedThreadIds?: readonly string[] | undefined;
       readonly authorizedContributorRefs: readonly string[];
       readonly sandboxAllocation: VolumeSandboxAllocationInput;
-      readonly inspectedClean?: boolean | undefined;
+      readonly onHost?: WorkerStorageOnHost | undefined;
       readonly now?: string | undefined;
     }
   | {
@@ -945,7 +946,8 @@ function mutateVolumeInTx(
     const generation = binding.attachmentGeneration + 1;
     const workSlotRef = resolveWorkerStorageWorkSlotRef(binding, input);
     const nextLayout = normalizeWorkerStorageLayout(input.layout);
-    const nextTargets = mergeWorkerStorageTargets(binding.storageRef, binding.targets, nextLayout);
+    const { onHost } = input;
+    const nextTargets = nextWorkerStorageTargets(binding, onHost, nextLayout);
     const contributor = prepareWorkerStorageContributor(binding, input, now, generation);
     if (!authorizeContributor(contributor)) {
       throw new WorkerStorageBindingError(
@@ -966,7 +968,7 @@ function mutateVolumeInTx(
         physicalEpoch: attachHost.physicalEpoch,
         receiptStoreId: attachHost.receiptStoreId,
         expectedAttachmentGeneration: binding.attachmentGeneration,
-        ...(binding.hostStoreId ? { inspectedClean: input.inspectedClean } : {}),
+        ...(binding.hostStoreId ? { onHost: input.onHost } : {}),
       },
       committedAt: now,
       decide: () => ({
@@ -983,6 +985,12 @@ function mutateVolumeInTx(
           ownerGid: nextLayout.gid,
           workingDirectory: nextLayout.workingDirectory,
           targetsJson: JSON.stringify(nextTargets),
+          ...(onHost?.targets.length
+            ? {
+                inspectedGeneration: onHost.attachmentGeneration,
+                inspectedLayoutDigest: onHost.layoutDigest,
+              }
+            : {}),
           currentWorkSlotRef: workSlotRef,
           currentSandboxBindingRef: sandboxBindingRef,
           updatedAt: now,
