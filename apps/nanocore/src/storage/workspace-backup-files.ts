@@ -314,7 +314,7 @@ export async function requireReadableCopy(input: {
     if (!(error instanceof UnreadableWorkspaceRecordsError)) throw error;
     // The person who asked learns which records are damaged. Only the operator sees the details.
     console.warn(`Workspace ${input.workspaceId}: ${error.message}`, error.cause);
-    throw new WorkerTaskError('recovery_required', error.message);
+    throw new WorkerTaskError('recovery_required', error.message, { cause: error });
   }
 }
 
@@ -438,7 +438,8 @@ export async function publishWorkspaceBackup<T extends { readonly manifestDigest
     if (error instanceof WorkerTaskError) throw error;
     throw new WorkerTaskError(
       'recovery_required',
-      error instanceof Error ? error.message : 'Workspace backup capture failed.'
+      error instanceof Error ? error.message : 'Workspace backup capture failed.',
+      { cause: error }
     );
   }
 }
@@ -470,7 +471,8 @@ function findBackupOfRequest(
     } catch (error) {
       throw new WorkerTaskError(
         'recovery_required',
-        `Existing backup "${backupId}" failed manifest/seal inspection and requires recovery: ${error instanceof Error ? error.message : 'invalid bundle metadata'}`
+        `Existing backup "${backupId}" failed manifest/seal inspection and requires recovery: ${error instanceof Error ? error.message : 'invalid bundle metadata'}`,
+        { cause: error }
       );
     }
     if (
@@ -644,7 +646,8 @@ export async function verifyWorkspaceBackup(input: {
     if (error instanceof WorkerTaskError) throw error;
     throw new WorkerTaskError(
       'invalid_request',
-      error instanceof Error ? error.message : 'Workspace backup verification failed.'
+      error instanceof Error ? error.message : 'Workspace backup verification failed.',
+      { cause: error }
     );
   }
 }

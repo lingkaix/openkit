@@ -131,11 +131,11 @@ import {
   RECURRING_PORTABLE_PATHS,
 } from './recurring-portable-history.js';
 import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
+import { atomicWrite, listRegularExportFilesSync, syncInstalledFile } from './stored-trees.js';
 import {
   ObservationTruncationSchema,
   WORK_OBSERVATION_TRUNCATION_FEATURE,
 } from './work-observation-collection.js';
-import { atomicWrite, listRegularExportFilesSync, syncInstalledFile } from './stored-trees.js';
 import {
   assertWorkspaceArchiveFilePath,
   SUPPORTED_WORKSPACE_EXPORT_FEATURES,

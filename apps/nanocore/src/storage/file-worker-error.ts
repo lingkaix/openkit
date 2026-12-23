@@ -4,9 +4,10 @@ import type { FileWorkerErrorCode } from './file-worker-protocol.js';
 export class WorkerTaskError extends Error {
   constructor(
     public readonly code: FileWorkerErrorCode,
-    message: string
+    message: string,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
     this.name = 'WorkerTaskError';
   }
 }
