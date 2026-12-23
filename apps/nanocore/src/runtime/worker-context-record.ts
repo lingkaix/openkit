@@ -1,8 +1,8 @@
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
 import type { WorkspaceMaterializationRecord } from '@openkit/protocol/retained';
-import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { workspaceFilesRoot } from '../artifacts.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-worker-client.js';
@@ -10,11 +10,13 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { WorkspaceHandoff } from '../storage/workspace-handoff-read.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
-import type { WorkspaceHistoryScope } from './work-history.js';
+import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
+import { getTurnMetadata, type WorkspaceHistoryScope } from './work-history.js';
 import {
   contextPathRef,
   digestOf,
   digestOfPlaced,
+  type KeptContext,
   placedFiles,
   readKeptContext,
 } from './worker-context-format.js';
@@ -25,97 +27,95 @@ import {
  * one is written last. A reader takes nothing for delivered unless all three still agree.
  */
 
-/** The facts of a record that say which Worker had which package. */
-interface ContextLineage {
-  readonly workspaceId: string;
-  readonly turnId: string;
-  readonly launchId: string;
-  readonly packageSnapshotId: string;
-}
-
 /** Where the Worker has its files. */
-export interface ContextPlace {
+export interface WorkerPlace {
   readonly backendKind: WorkspaceMaterializationRecord['backendKind'];
   readonly backendSessionId: string;
-  readonly requiredCapabilities: readonly string[];
   /** When the Turn of the Worker started. */
   readonly startedAt: string;
 }
 
-export const handoffIds = (packageSnapshotId: string, turnId: string) => ({
-  workspaceInputSnapshotId: `wis_${packageSnapshotId}_context_${turnId}`,
-  workspaceMaterializationRecordId: `wmr_${packageSnapshotId}_context_${turnId}`,
+const inputIds = (packageSnapshotId: string, inputId: string) => ({
+  workspaceInputSnapshotId: `wis_${packageSnapshotId}_${inputId}`,
+  workspaceMaterializationRecordId: `wmr_${packageSnapshotId}_${inputId}`,
 });
 
-/** What the two records of Files say about one package, whatever its Host is. */
-function handoffFacts(
-  { workspaceId, turnId, launchId, packageSnapshotId }: ContextLineage,
-  contentDigest: string
-) {
-  const ids = handoffIds(packageSnapshotId, turnId);
-  const base = { commit: null, contentDigest };
-  return {
-    input: {
-      id: ids.workspaceInputSnapshotId,
+export const handoffIds = (packageSnapshotId: string, turnId: string) =>
+  inputIds(packageSnapshotId, `context_${turnId}`);
+
+/**
+ * What Files keeps of each input of a Worker: what it was, and where the Worker had it. The package of
+ * the launch and the place decide every value, so a reader can work them out again.
+ */
+function handoffsOf(
+  { snapshotId, scope: { workspaceId }, workspace, backend }: AgentEnvironmentPackage,
+  { backendKind, backendSessionId, startedAt }: WorkerPlace
+): WorkspaceHandoff[] {
+  const { requiredCapabilities } = backend;
+  return workspace.inputs.map(({ id, access, source, target, materialization }) => {
+    const ids = inputIds(snapshotId, id);
+    const isRepository = source.kind === 'git';
+    const base = {
+      commit: isRepository && typeof source.commit === 'string' ? source.commit : null,
+      contentDigest:
+        typeof materialization?.contentDigest === 'string' ? materialization.contentDigest : null,
+    };
+    const shared = {
       workspaceId,
-      resourceId: `context_${turnId}`,
-      resourceKind: 'filesystem' as const,
-      strategy: 'filesystem' as const,
-      pathScope: [`context_${turnId}`],
-      writableRoots: [],
-      ignoredPaths: [],
-      generatedFiles: [],
+      strategy: isRepository ? ('git' as const) : ('filesystem' as const),
+      ...(isRepository && typeof source.sourceId === 'string' ? { sourceId: source.sourceId } : {}),
       base,
-    },
-    materialization: {
-      id: ids.workspaceMaterializationRecordId,
-      inputSnapshotId: ids.workspaceInputSnapshotId,
-      workspaceId,
-      packageSnapshotId,
-      strategy: 'filesystem' as const,
-      materializedRootRef: workerSessionInputPaths(launchId).contextRoot,
-      base,
-    },
-  };
+      createdAt: startedAt,
+    };
+    return {
+      input: {
+        ...shared,
+        id: ids.workspaceInputSnapshotId,
+        resourceId: id,
+        resourceKind: isRepository ? 'git_repository' : 'filesystem',
+        pathScope: [id],
+        writableRoots: access === 'read-write' ? [id] : [],
+        ignoredPaths: [],
+        generatedFiles: [],
+        backend: {
+          kind: backendKind,
+          label: `${backendKind} worker backend`,
+          capabilitySummary: [...requiredCapabilities],
+        },
+      },
+      materialization: {
+        ...shared,
+        id: ids.workspaceMaterializationRecordId,
+        inputSnapshotId: ids.workspaceInputSnapshotId,
+        packageSnapshotId: snapshotId,
+        materializedRootRef: target,
+        backendKind,
+        workerSessionId: backendSessionId,
+        policyDigest: digestOf(
+          canonicalJsonText({ backendKind, packageSnapshotId: snapshotId, requiredCapabilities })
+        ),
+        readinessEvidence: [{ kind: 'sandbox.created', ref: backendSessionId }],
+      },
+    };
+  });
 }
 
-/** Records that the files of a package are in the place of the Worker. */
-export async function recordContextHandoff(
+/** Records that the inputs of a Worker are in its place. */
+export async function recordInputHandoff(
   { dataRoot, signal }: WorkspaceHistoryScope,
-  { contentDigest, ...lineage }: ContextLineage & { readonly contentDigest: string },
-  { backendKind, backendSessionId, requiredCapabilities, startedAt }: ContextPlace
+  environmentPackage: AgentEnvironmentPackage,
+  place: WorkerPlace
 ): Promise<void> {
-  const { workspaceId, packageSnapshotId } = lineage;
-  const { input, materialization } = handoffFacts(lineage, contentDigest);
+  const { workspaceId } = environmentPackage.scope;
+  const handoffs = handoffsOf(environmentPackage, place);
   await getCoreStorageClient(dataRoot).write(
     await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
     filesSyncStorageOperations.ops.backendHandoffRecord,
     {
       workspaceId,
       caller: CORE_CALLER,
-      inputSnapshots: [
-        {
-          ...input,
-          backend: {
-            kind: backendKind,
-            label: `${backendKind} worker backend`,
-            capabilitySummary: [...requiredCapabilities],
-          },
-          createdAt: startedAt,
-        },
-      ],
-      materializationRecords: [
-        {
-          ...materialization,
-          backendKind,
-          workerSessionId: backendSessionId,
-          policyDigest: digestOf(
-            canonicalJsonText({ backendKind, packageSnapshotId, requiredCapabilities })
-          ),
-          readinessEvidence: [{ kind: 'sandbox.created', ref: backendSessionId }],
-          createdAt: startedAt,
-        },
-      ],
+      inputSnapshots: handoffs.map(({ input }) => input),
+      materializationRecords: handoffs.map(({ materialization }) => materialization),
     },
     { signal }
   );
@@ -125,6 +125,38 @@ const contains = (stored: object, expected: object) =>
   Object.entries(expected).every(([name, value]) =>
     isDeepStrictEqual((stored as Record<string, unknown>)[name], value)
   );
+
+const isSame = (left: object, right: object) =>
+  canonicalJsonText(left) === canonicalJsonText(right);
+
+/** Whether the launch, the start of the Turn and both records of Files say the same of one package. */
+function agrees(
+  { record, files, sources }: KeptContext,
+  launch: AgentEnvironmentPackage,
+  startedAt: string,
+  stored: WorkspaceHandoff
+): boolean {
+  const { workspaceId, threadId, turnId, launchId, requestId, packageSnapshotId } = record;
+  const { workerSessionId, readinessEvidence, backendKind } = stored.materialization;
+  const [expected] = handoffsOf(launch, {
+    backendKind,
+    backendSessionId: workerSessionId,
+    startedAt,
+  }).filter(({ input }) => input.resourceId === `context_${turnId}`);
+  return (
+    launch.snapshotId === packageSnapshotId &&
+    contains(launch.scope, { workspaceId, threadId, turnId, launchId, requestId }) &&
+    expected !== undefined &&
+    expected.input.base.contentDigest === digestOfPlaced(placedFiles(files, sources)) &&
+    isSame(stored.input, expected.input) &&
+    // A place can have been proved in more than one way. Each proof of a Sandbox names this one.
+    readinessEvidence.length > 0 &&
+    readinessEvidence.every(
+      ({ kind, ref }) => !kind.startsWith('sandbox.') || ref === workerSessionId
+    ) &&
+    isSame(stored.materialization, { ...expected.materialization, readinessEvidence })
+  );
+}
 
 /**
  * Names the package that the Worker of a Turn got, when Core can still prove it.
@@ -145,7 +177,7 @@ export async function readDeliveredContext(
     const index = await fileWorkerReadText(join(directory, 'package.json'), { signal });
     const context = readKeptContext(kept.text, index.text ?? '');
     if (!context || !contains(context.record, { workspaceId, threadId, turnId })) return null;
-    const { record, sources, files, digest } = context;
+    const { record, files, digest } = context;
     // An imported record tells what another deployment did.
     if (String(record.requestId).startsWith('import-lineage:')) return null;
     const found = await fileWorkerMeasureFiles(
@@ -161,26 +193,29 @@ export async function readDeliveredContext(
     )
       return null;
 
-    const handoff = (await getCoreStorageClient(dataRoot).read(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
-      filesSyncStorageOperations.ops.syncList,
-      {
-        workspaceId,
-        caller: CORE_CALLER,
-        query: {
-          kind: 'handoff',
-          materializationRecordId: String(record.workspaceMaterializationRecordId),
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
+    const [handoff, launch, turn] = await Promise.all([
+      getCoreStorageClient(dataRoot).read(
+        target,
+        filesSyncStorageOperations.ops.syncList,
+        {
+          workspaceId,
+          caller: CORE_CALLER,
+          query: {
+            kind: 'handoff',
+            materializationRecordId: String(record.workspaceMaterializationRecordId),
+          },
         },
-      },
-      { signal }
-    )) as WorkspaceHandoff | null;
-    const expected = handoffFacts(
-      record as unknown as ContextLineage,
-      digestOfPlaced(placedFiles(files, sources))
-    );
-    return handoff &&
-      contains(handoff.input, expected.input) &&
-      contains(handoff.materialization, expected.materialization)
+        { signal }
+      ) as Promise<WorkspaceHandoff | null>,
+      findAgentEnvironmentPackageSnapshotOffMain(
+        { workspaceId, databasePath: target.dbPath },
+        { launchId: String(record.launchId), snapshotId: String(record.packageSnapshotId) },
+        signal
+      ),
+      getTurnMetadata(scope, turnId),
+    ]);
+    return handoff && launch && agrees(context, launch.snapshot, turn.startedAt ?? '', handoff)
       ? digest
       : null;
   } catch {

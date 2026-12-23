@@ -178,7 +178,7 @@ function encodeRetryReleasedDiagnostics(requestId: string, userId: string): stri
   });
 }
 
-function readRetryReleasedRecord(
+export function readRetryReleasedRecord(
   diagnosticsSummary: string | null
 ): { readonly requestId: string; readonly userId: string | null } | null {
   if (!diagnosticsSummary) return null;

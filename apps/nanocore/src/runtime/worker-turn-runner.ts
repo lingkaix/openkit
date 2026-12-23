@@ -2510,10 +2510,9 @@ export function createWorkerTurnRunner(deps: {
         );
         activeRunRecord.toolGrants = started.toolGrants;
         // What the Worker can read is on record before it gets the message.
-        await workerContext.record({
+        await workerContext.record(environmentPackage, {
           backendKind: 'openshell',
           backendSessionId,
-          requiredCapabilities: environmentPackage.backend.requiredCapabilities,
           startedAt: started.turn.startedAt ?? now,
         });
         await bindWorkerCheckpointOffMain(dataRoot, {

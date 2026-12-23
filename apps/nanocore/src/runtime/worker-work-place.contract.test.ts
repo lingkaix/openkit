@@ -235,6 +235,43 @@ describe('the repository of a Workspace', () => {
     const second = await work(core, host, first.threadId);
     expect(second.end.status).toBe('completed');
     expect(sourcesOf(second.turn)).toEqual(inputs);
+
+    // A person can see which repository each Worker had, at which commit, and where. Also later.
+    const { workspaceId, owner } = seed.team;
+    const listed = async (from: Core) => {
+      const list = async (operation: string): Promise<any[]> =>
+        ok(await from.call(operation, { workspaceId }, owner.session)).items;
+      return {
+        given: await list('sync.input-snapshot-list'),
+        placed: await list('sync.materialization-list'),
+      };
+    };
+    const told = await listed(core);
+    for (const { turn } of [first, second]) {
+      const { launchId, packageSnapshotId } = turn.lineage;
+      const placed = told.placed.filter((one) => one.packageSnapshotId === packageSnapshotId);
+      expect(placed, launchId).toHaveLength(Number(turn.package.workspace.inputs.length));
+      const checkout = placed.find(({ strategy }) => strategy === 'git');
+      const base = { commit: COMMIT, contentDigest: null };
+      expect(checkout).toMatchObject({
+        base,
+        sourceId: attached.id,
+        materializedRootRef: directoryOf(turn),
+      });
+      expect(told.given).toContainEqual(
+        expect.objectContaining({
+          id: checkout.inputSnapshotId,
+          resourceKind: 'git_repository',
+          resourceId: inputs[0]?.id,
+          writableRoots: [inputs[0]?.id],
+          base,
+        })
+      );
+    }
+    await host.disconnect();
+    await core.stop();
+    const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    expect(await listed(later)).toEqual(told);
   });
 
   it('is not accepted at another commit', async () => {

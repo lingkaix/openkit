@@ -49,7 +49,7 @@ import {
   originalPath,
   placedFiles,
 } from './worker-context-format.js';
-import { type ContextPlace, handoffIds, recordContextHandoff } from './worker-context-record.js';
+import { handoffIds, recordInputHandoff, type WorkerPlace } from './worker-context-record.js';
 
 /*
  * The Context Package: what a Worker can read before it works.
@@ -115,7 +115,10 @@ export interface WorkerContext {
   /** Requires that the Worker may still read all of it. */
   readonly assertReadable: () => Promise<void>;
   /** Records that the Worker has all of it in its place, before it gets the message. */
-  readonly record: (place: ContextPlace) => Promise<void>;
+  readonly record: (
+    environmentPackage: AgentEnvironmentPackage,
+    place: WorkerPlace
+  ) => Promise<void>;
   /** Takes the Material out of the queue, once the Worker has it. */
   readonly settle: () => Promise<void>;
 }
@@ -307,8 +310,8 @@ export async function prepareWorkerContext(
           await readArtifact(now, entry.source.reference.objectId, entry.source.artifactVersion);
       await knowledge.assertReadable(now);
     },
-    record: async (place) => {
-      await recordContextHandoff(scope, { ...record, contentDigest: placeDigest }, place);
+    record: async (environmentPackage, place) => {
+      await recordInputHandoff(scope, environmentPackage, place);
       await inWorkspace(dataRoot, workspaceId, () =>
         fileWorkerWriteAtomic(
           `${directory}.json`,
