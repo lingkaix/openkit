@@ -1,7 +1,17 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { type Core, ok, startCore } from './core-process.js';
-import { type OutsideHost, openWorkers, WORKER_AGENT, type WorkerSeed } from './outside-host.js';
+import { type Core, ok, type Reply, startCore } from './core-process.js';
+import {
+  accepted,
+  CANCELLED,
+  type OutsideHost,
+  openWorkers,
+  startTask,
+  WORKER_AGENT,
+  type WorkerSeed,
+  type WorkerTask,
+  workerTurn,
+} from './outside-host.js';
 
 const REQUIREMENT = 'github-token';
 
@@ -75,3 +85,67 @@ export function openWorkersWithSecret(
 /** Lets the Agent work without the stored secret. Core reads this when it starts. */
 export const takeSecretFromAgent = ({ dataRoot }: Core, { team: { workspaceId } }: WorkerSeed) =>
   author({ dataRoot, workspaceId }, [], []);
+
+export const WORKER_ARCHIVE = Buffer.from(
+  'OPENKIT_ARCHIVE_V1\nfile:report.md\ncontent:what the Worker did so far\n'
+);
+
+/** A Worker that changed files and works until Core interrupts it, or until the case lets it end. */
+export async function workerWithSecretAtWork(
+  seed: WorkerSeed,
+  secret: StoredSecret
+): Promise<{
+  readonly core: Core;
+  readonly host: OutsideHost;
+  readonly task: WorkerTask;
+  readonly complete: () => void;
+}> {
+  const { core, host } = await openWorkersWithSecret(seed, secret);
+  let complete = () => {};
+  const completed = new Promise<'completed'>((resolve) => {
+    complete = () => resolve('completed');
+  });
+  let interrupt = () => {};
+  const interrupted = new Promise<'interrupted'>((resolve) => {
+    interrupt = () => resolve('interrupted');
+  });
+  host.answer = ({ operation }) => {
+    if (operation === 'turn.interrupt') interrupt();
+    return undefined;
+  };
+  const started = new Promise<void>((resolve) => {
+    host.worker = async (turn) => {
+      await turn.start();
+      host.leave(turn, WORKER_ARCHIVE);
+      resolve();
+      if ((await Promise.race([completed, interrupted])) === 'interrupted')
+        accepted(await turn.finish(CANCELLED));
+      else accepted(await turn.finish());
+    };
+  });
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await workerTurn(host, task);
+  await started;
+  return { core, host, task, complete };
+}
+
+export type Withdrawal = 'vault.grant-revoke' | 'vault.secret-revoke';
+
+/** An administrator withdraws the stored secret, or the grant through which Workers get it. */
+export function withdrawSecret(
+  core: Core,
+  { team: { workspaceId, administrator } }: WorkerSeed,
+  { grantId, referenceId }: StoredSecret,
+  operation: Withdrawal
+): Promise<Reply> {
+  const target = operation === 'vault.grant-revoke' ? { grantId } : { referenceId };
+  return core.call(operation, { workspaceId, ...target }, administrator.session);
+}
+
+/** How many Sandboxes the deployment still has. */
+export async function countOpenSandboxes(core: Core, { team }: WorkerSeed): Promise<number> {
+  const { items } = ok(
+    await core.call('administration.cleanup-read', {}, team.administrator.session)
+  );
+  return items.filter(({ source }: { source: string }) => source === 'sandbox-runtime').length;
+}

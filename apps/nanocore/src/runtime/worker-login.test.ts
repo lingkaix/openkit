@@ -480,6 +480,21 @@ it.each(['its owner withdraws', 'its owner quarantines'])(
 );
 
 // A-VLT-22
+it('stops the Worker that a use names, and gives no proof, when the plan of the use cannot be read', async () => {
+  const { dataRoot, grantId, environment, send, requests } = await runningWorker();
+  const { workspaceId, launchId } = environment.scope;
+  expect(await send(requests.acquire)).toMatchObject({ status: 200 });
+  vi.spyOn(vaultStorage, 'getVaultInjectionPlanOffMain').mockRejectedValue(
+    new Error('Unreadable.')
+  );
+  const stopWorkersOf = vi.fn(async () => {});
+  await expect(
+    closeRevokedCredentialBindings({ dataRoot, stopWorkersOf }, { grantId, workspaceId })
+  ).rejects.toMatchObject({ code: 'credential_containment_unresolved' });
+  expect(stopWorkersOf.mock.calls).toEqual([[[launchId]]]);
+});
+
+// A-VLT-22
 it('stops the Workers that it knows, and gives no proof while another Workspace with a Worker cannot be read', async () => {
   const worker = await runningWorker();
   const { dataRoot, referenceId, ownerId, environment } = worker;

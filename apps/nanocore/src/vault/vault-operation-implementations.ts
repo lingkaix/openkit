@@ -106,13 +106,21 @@ const administrationStates = new WeakMap<
   { vaultUnlockFailuresByActor: Map<string, number[]>; providerApiKeyWrites: Set<string> }
 >();
 
+/** What a withdrawal ended. Another grant can still give the same credential to Workers. */
+const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
+  'grantId' in credential
+    ? `The grant ${credential.grantId} is withdrawn, and no Worker ${verb} the credential through it any more.`
+    : `The credential is withdrawn, and no Worker ${verb} it any more.`;
+
 /** Nobody has proved yet that every Worker that got a withdrawn credential is stopped. */
 const UNPROVED = 'credential_containment_unresolved';
+const SAME_REQUEST = 'Send the same request again';
 const isUnproved = (error: unknown): error is OperationError =>
   error instanceof OperationError && error.code === UNPROVED;
 
 /**
- * Stops the Workers of these launches, and returns when they are proved to be stopped. Execution owns it.
+ * Stops the Workers of these launches, and returns when they are proved to be stopped. Execution owns
+ * it. Without the proof it fails, and says what is missing.
  */
 export type StopWorkersOf = (launchIds: readonly string[]) => Promise<void>;
 
@@ -213,7 +221,8 @@ export async function closeRevokedCredentialBindings(
       | ((grantIds: readonly string[]) => Promise<void>)
       | undefined;
   },
-  credential: WithdrawnCredential
+  credential: WithdrawnCredential,
+  askAgain = SAME_REQUEST
 ): Promise<void> {
   const failures: unknown[] = [];
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
@@ -231,8 +240,8 @@ export async function closeRevokedCredentialBindings(
       try {
         plan = planId ? await getVaultInjectionPlanOffMain(dataRoot, planId) : null;
       } catch (error) {
+        // Without its plan, nothing shows that the credential stayed out of the Worker.
         unread.push(error);
-        continue;
       }
       if (plan?.grantId === grantId) {
         if (plan.injectionVisibility === 'gateway-only') {
@@ -275,7 +284,7 @@ export async function closeRevokedCredentialBindings(
       failures.push(
         new OperationError(
           UNPROVED,
-          'The credential is withdrawn, and no Worker gets it any more. OpenKit could not read which Workers already had it, so it has no proof that all of them are stopped. Send the same request again to ask for the proof.',
+          'OpenKit could not read which Workers already had it, so it has no proof that all of them are stopped.',
           409,
           { cause: new AggregateError(unread) }
         )
@@ -284,9 +293,16 @@ export async function closeRevokedCredentialBindings(
   if (failures.length === 0) return;
   const cause = failures.length === 1 ? failures[0] : new AggregateError(failures);
   // A Worker that can still have the credential is what the person has to know first.
-  const refusal = failures.find(isUnproved) ?? cause;
-  if (refusal instanceof OperationError)
-    throw new OperationError(refusal.code, refusal.message, refusal.status, { cause });
+  const unproved = failures.find(isUnproved);
+  if (unproved)
+    throw new OperationError(
+      UNPROVED,
+      `${endedBy(credential, 'gets')} ${unproved.message} ${askAgain} to ask for the proof.`,
+      409,
+      { cause }
+    );
+  if (cause instanceof OperationError)
+    throw new OperationError(cause.code, cause.message, cause.status, { cause });
   throw new OperationError(
     'recovery_required',
     'Vault revocation requires runtime inspection before a new request.',
@@ -338,7 +354,7 @@ export function createVaultOperationImplementations(dependencies: {
     credential: WithdrawnCredential,
     store: () => Promise<T>,
     record: () => Promise<void> = async () => {},
-    askAgain = 'Send the same request again'
+    askAgain = SAME_REQUEST
   ): Promise<T> {
     let stored: { readonly value: T } | null = null;
     const unfinished: unknown[] = [];
@@ -351,7 +367,7 @@ export function createVaultOperationImplementations(dependencies: {
       unfinished.push(error);
     }
     const [containment, recorded] = await Promise.allSettled([
-      closeRevokedCredentialBindings(revocationDeps, credential),
+      closeRevokedCredentialBindings(revocationDeps, credential, askAgain),
       stored ? record() : undefined,
     ]);
     if (recorded.status === 'rejected') unfinished.push(recorded.reason);
@@ -375,7 +391,7 @@ export function createVaultOperationImplementations(dependencies: {
       );
     throw new OperationError(
       'recovery_required',
-      `The credential is withdrawn, and no Worker has it any more. A later step or the record of the withdrawal is missing. ${askAgain} to complete it.`,
+      `${endedBy(credential, 'has')} A later step or the record of the withdrawal is missing. ${askAgain} to complete it.`,
       409,
       { cause }
     );
@@ -2144,18 +2160,11 @@ export function createVaultOperationImplementations(dependencies: {
               audit: evidence.audit,
             }),
           undefined,
+          // It is revoked now, so the same request would be refused.
           `Revoke the earlier grant ${grantId}`
         );
         return result as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {
-        // The earlier grant is revoked now, so the same request would be refused.
-        if (isUnproved(error))
-          throw new OperationError(
-            error.code,
-            `The grant is narrowed, and no Worker gets the credential through the earlier grant any more. OpenKit has no proof yet that every Worker that already had it is stopped. The stop goes on. Revoke the earlier grant ${source.grantId} to ask for the proof.`,
-            409,
-            { cause: error }
-          );
         if (error instanceof OperationError) throw error;
         if (error instanceof VaultGrantNarrowingError)
           return vaultFailure(

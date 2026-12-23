@@ -865,7 +865,7 @@ export function createWorkerTurnRunner(deps: {
       if (isHostGone || remainingTimeMs(deadline) <= 0 || shutdown.aborted)
         throw new OperationError(
           'credential_containment_unresolved',
-          `The credential is withdrawn, and no Worker gets it any more. OpenKit has no proof yet that every Worker that already had it is stopped${isHostGone ? ', because the Host is not connected' : ''}. The stop goes on. Send the same request again to ask for the proof.`,
+          `OpenKit has no proof yet that every Worker that already had it is stopped${isHostGone ? ', because the Host is not connected' : ''}. The stop goes on.`,
           409
         );
       await delay(WITHDRAWAL_POLL_MS, shutdown);
