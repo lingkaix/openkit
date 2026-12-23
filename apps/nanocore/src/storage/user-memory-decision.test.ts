@@ -13,21 +13,15 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
+import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import {
+  createUserMemoryOperationImplementations,
+  draftUserMemoryProposalAsync,
+  listUserMemoryProposalsAsync,
+} from '../knowledge/user-memory-service.js';
+import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import {
-  CoreStorageClient,
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
-import {
-  createStorageOperationRegistry,
-  DEFAULT_IDEMPOTENCY_TTL_MS,
-  executeRegisteredStorageWrite,
-} from '../storage/core-write-operation-table.js';
-import * as fileWorkerClient from '../storage/file-worker-client.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
-import { userTarget } from '../storage/workspace-target.js';
 import {
   knowledgeStorageBundles,
   userMemoryStorageOperations,
@@ -37,14 +31,20 @@ import {
   createStorageFixture,
   type StorageFixture,
 } from '../test-support/storage-fixture.js';
-import { knowledgeProposalId } from './knowledge-records.js';
-import { KnowledgeNotebook } from './notebook.js';
 import {
-  createUserMemoryOperationImplementations,
-  draftUserMemoryProposalAsync,
-  listUserMemoryProposalsAsync,
-} from './user-memory-service.js';
-import { createKnowledgeOperationImplementations } from './workspace-knowledge-service.js';
+  CoreStorageClient,
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from './core-write-entry.js';
+import {
+  createStorageOperationRegistry,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
+  executeRegisteredStorageWrite,
+} from './core-write-operation-table.js';
+import * as fileWorkerClient from './file-worker-client.js';
+import { shutdownFileWorker } from './file-worker-client.js';
+import { userDbPath, userMemoryRoot } from './fs-layout.js';
+import { userTarget } from './workspace-target.js';
 
 function makeUserMemoryPage(userId: string, title: string, body: string): string {
   const authored = '2026-12-01T00:00:00.000Z';
