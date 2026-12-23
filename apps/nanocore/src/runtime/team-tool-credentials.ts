@@ -3,7 +3,7 @@ import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { OperationError } from '../operation-error.js';
-import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { allowsGrantUse } from '../vault/grant-use.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
@@ -194,17 +194,6 @@ function mayUse(
   const isShared = server.scope === 'server';
   const scope = isShared ? 'server' : 'workspace';
   const workspaceId = isShared ? null : environment.scope.workspaceId;
-  const isNamedOr = (target: string | null, value: string) => target === null || target === value;
-  const hasIssuer =
-    grant.issuance === 'target' &&
-    isTargetIssuedEffectAuthority(grant.grantId) &&
-    (grant.approvalId === null ||
-      (isTargetIssuedEffectAuthority(grant.approvalId) && grant.policyDecisionId !== null));
-  const hasTime =
-    grant.expiresAt === null ||
-    // A time in another form is not one that OpenKit wrote.
-    (grant.expiresAt === canonicalTime(grant.expiresAt) &&
-      Date.parse(grant.expiresAt) > Date.now());
   const isServerGrant =
     grant.userId === null &&
     grant.lifetime === 'server' &&
@@ -212,23 +201,17 @@ function mayUse(
     reference.userId === null &&
     reference.secretKind === 'mcp-credential';
   return (
-    hasIssuer &&
-    hasTime &&
-    grant.status === 'active' &&
+    allowsGrantUse(grant, {
+      injectionPath: 'gateway-only',
+      agentId: environment.agent.agentId,
+      launchId: environment.scope.launchId,
+      capabilityId: operation,
+    }) &&
     reference.status === 'active' &&
     grant.ownerScope === scope &&
     reference.ownerScope === scope &&
     grant.workspaceId === workspaceId &&
     reference.workspaceId === workspaceId &&
-    (!isShared || isServerGrant) &&
-    grant.allowedInjectionPaths.includes('gateway-only') &&
-    isNamedOr(grant.targetAgentId, environment.agent.agentId) &&
-    isNamedOr(grant.targetLaunchId, environment.scope.launchId) &&
-    isNamedOr(grant.targetCapabilityId, operation)
+    (!isShared || isServerGrant)
   );
-}
-
-function canonicalTime(time: string): string | null {
-  const date = new Date(time);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }

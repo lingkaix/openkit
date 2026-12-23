@@ -110,7 +110,7 @@ const conversationReport = (digest: string | undefined) => ({
   nativeHandleState: digest ? 'ready' : 'pending',
 });
 
-function makeRuntimeConfigAndGateway() {
+function makeRuntimeConfigAndGateway(workspaceId: string) {
   const runtimeConfig = {
     current: () => ({
       version: 1,
@@ -166,7 +166,7 @@ function makeRuntimeConfigAndGateway() {
           vendor: 'openrouter',
         },
       ]),
-      workspaceConfigs: [],
+      workspaceConfigs: [{ workspaceId, config: { workspace: {} } }],
       workspaceDataSourceCatalogs: [],
       userConfigs: [],
     }),
@@ -288,7 +288,7 @@ function createCrHarness(budgets?: WorkerTurnBudgets): CrHarness {
     nh.close();
   }
 
-  const { runtimeConfig, gateway } = makeRuntimeConfigAndGateway();
+  const { runtimeConfig, gateway } = makeRuntimeConfigAndGateway(fixture.workspaceId);
   const state: CrHarness['state'] = {
     createCalls: 0,
     deleteCalls: 0,

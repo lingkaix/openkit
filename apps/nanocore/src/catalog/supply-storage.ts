@@ -132,6 +132,7 @@ import {
 } from './resource-catalog.js';
 import {
   diffWorkspaceSkillVersions,
+  readWorkerSkill,
   readWorkspaceSkillContent,
   readWorkspaceSkillVersion,
 } from './skill-inspection.js';
@@ -196,6 +197,14 @@ const SupplyCatalogReadPayloadSchema = z.strictObject({
 });
 
 const SupplySkillInspectPayloadSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('worker'),
+    caller: z.unknown(),
+    workspaceId: WorkspaceIdSchema,
+    entryId: ResourceCatalogIdSchema,
+    runDigest: digestSchema.optional(),
+    setupDigest: digestSchema.optional(),
+  }),
   z.strictObject({
     kind: z.literal('version'),
     caller: z.unknown(),
@@ -682,6 +691,10 @@ const objectValue = <T>() => z.custom<T>((value) => value !== null && typeof val
 const CatalogDocumentResultSchema = objectValue<ResourceCatalogDocument>();
 const SkillInspectResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
+    kind: z.literal('worker'),
+    skill: objectValue<ReturnType<typeof readWorkerSkill>>(),
+  }),
+  z.strictObject({
     kind: z.literal('version'),
     version: objectValue<SkillVersionRecord>(),
   }),
@@ -753,6 +766,14 @@ type CatalogReadPayload = {
 };
 
 type SkillInspectPayload =
+  | {
+      readonly kind: 'worker';
+      readonly caller: StorageCaller;
+      readonly workspaceId: string;
+      readonly entryId: string;
+      readonly runDigest?: string | undefined;
+      readonly setupDigest?: string | undefined;
+    }
   | {
       readonly kind: 'version';
       readonly caller: StorageCaller;
@@ -2381,6 +2402,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           check: 'skill-inspect-confirmed',
         });
         switch (payload.kind) {
+          case 'worker':
+            return { kind: 'worker' as const, skill: readWorkerSkill({ ...payload, dataRoot }) };
           case 'version':
             return {
               kind: 'version' as const,
@@ -7604,6 +7627,32 @@ export async function readWorkspaceSkillVersionOffMain(
     throw new OperationError('recovery_required', 'Unexpected Skill version read result.', 409);
   }
   return result.version;
+}
+
+/** Chooses the version of one Skill for a Worker and reads its verified files off Main. */
+export async function readWorkerSkillOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly workspaceId: string;
+    readonly entryId: string;
+    readonly runDigest?: string | undefined;
+    readonly setupDigest?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  const { signal, ...payload } = input;
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal });
+  const result = await getCoreStorageClient(dataRoot).read(
+    target,
+    ops.skillInspect,
+    { kind: 'worker', ...payload },
+    { signal }
+  );
+  if (result.kind !== 'worker') {
+    throw new OperationError('recovery_required', 'Unexpected Skill read result.', 409);
+  }
+  return result.skill;
 }
 
 /** Reads one verified regular file from a retained Skill snapshot off Main. */

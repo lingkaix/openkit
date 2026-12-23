@@ -4,10 +4,11 @@ import {
 } from '@openkit/config-schema';
 import type { Turn } from '@openkit/protocol';
 import { workerSessionInputPaths, workerTurnCapturePaths } from '@openkit/worker-protocol';
-import type { AgentManifest } from '../agents/manifest.js';
+import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { createOpenkitGenerativeMcpSupply } from './openkit-generative-supply.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import type { WorkerSource } from './worker-sources.js';
+import type { WorkerSupply } from './worker-supply.js';
 
 /** Builds the package that a Worker reads at the start of a Turn. */
 export function buildWorkerEnvironmentPackage(input: {
@@ -16,17 +17,15 @@ export function buildWorkerEnvironmentPackage(input: {
   readonly requestId: string;
   readonly turn: Turn;
   readonly inputText: string;
-  readonly agent: AgentManifest;
+  /** The Agent as the Workspace, the person and the profile compose it. */
+  readonly setup: ResolvedAgentSetup;
+  readonly supply: WorkerSupply;
   readonly imageDigest: string;
-  readonly preferredLogicalModelId: string;
-  readonly providerInstanceId: string;
-  readonly adapterKind: string;
   readonly workingDirectory: string;
   /** Names the directory of this Worker in its storage. The Host collects exactly this one. */
   readonly workSlotRef: string;
   /** The repository to check out there, or null for an empty directory. */
   readonly source: WorkerSource | null;
-  readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
   readonly now: string;
 }): AgentEnvironmentPackage {
   const {
@@ -35,26 +34,20 @@ export function buildWorkerEnvironmentPackage(input: {
     requestId,
     turn,
     inputText,
-    agent,
+    setup: { manifest: agent, profileId, logicalModels },
+    supply,
     imageDigest,
-    preferredLogicalModelId,
-    providerInstanceId,
-    adapterKind,
     workingDirectory,
     workSlotRef,
     source,
     now,
-    teamServers,
   } = input;
+  const adapterKind = agent.runtime.adapter;
   const workspaceId = turn.owner.kind === 'workspace' ? turn.owner.workspaceId : '';
   const sessionPaths = workerSessionInputPaths(launchId);
   const capturePaths = workerTurnCapturePaths(turn.threadId, adapterKind, turn.id);
   const workspaceRoot = workingDirectory.replace(/\/+$/, '') || '/';
   const worktreePath = `${workspaceRoot === '/' ? '' : workspaceRoot}/worktrees/${workSlotRef}`;
-  const binaries =
-    agent.runtime.binaries && agent.runtime.binaries.length > 0
-      ? agent.runtime.binaries
-      : [{ id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' }];
   return AgentEnvironmentPackageSchema.parse({
     schemaVersion: 1,
     packageId: `aepkg_${snapshotId}`,
@@ -70,7 +63,7 @@ export function buildWorkerEnvironmentPackage(input: {
     },
     agent: {
       agentId: agent.id,
-      profileId: turn.agentProfileId ?? agent.defaultProfileId ?? null,
+      profileId,
       displayName: agent.displayName,
       runtimeKind: agent.runtime.kind,
       runtimeVersion: agent.runtime.version ?? '1.0.0',
@@ -79,12 +72,13 @@ export function buildWorkerEnvironmentPackage(input: {
       capabilityRequests: ['llm', 'shell', 'filesystem', 'network', 'artifacts'],
     },
     runtime: {
+      environment: supply.environment,
       image: {
         kind: 'reference',
         ref: imageDigest,
         pullPolicy: 'never',
       },
-      binaries,
+      binaries: agent.runtime.binaries,
       command: {
         argv: ['openkit-worker-shim'],
         workingDirectory: worktreePath,
@@ -116,11 +110,11 @@ export function buildWorkerEnvironmentPackage(input: {
       ],
     },
     supply: {
-      skills: [],
+      skills: [...supply.skills.skills],
       mcpServers: [
         createOpenkitWorkMcpSupply(),
         createOpenkitGenerativeMcpSupply(),
-        ...teamServers,
+        ...supply.teamServers,
       ],
       services: [],
     },
@@ -166,12 +160,10 @@ export function buildWorkerEnvironmentPackage(input: {
       mode: 'enabled',
       routes: ['mcp.list-servers', 'mcp.list-tools', 'mcp.call-tool'],
     },
-    credentials: { declarations: [] },
-    vault: { references: [], grants: [] },
+    ...supply.secrets,
     policy: {
       snapshotId: `pol_${snapshotId}`,
-      filesystem: { default: 'deny', rules: [] },
-      network: { default: 'deny', enforcement: 'openshell', rules: [] },
+      ...supply.policy.rules,
       process: { default: 'deny', rules: [] },
       inference: { mode: 'gateway' },
       secrets: { visibility: 'placeholder-only' },
@@ -180,30 +172,26 @@ export function buildWorkerEnvironmentPackage(input: {
     llm: {
       mode: 'gateway',
       ...(turn.reasoningEffort ? { reasoningEffort: turn.reasoningEffort } : {}),
-      preferredLogicalModelId,
-      routes: [
-        {
-          id: `route:${preferredLogicalModelId}`,
-          providerInstanceId,
-          model: preferredLogicalModelId,
-          endpoint: {
-            kind: 'openai-compatible',
-            upstream: { kind: 'nanocore-gateway' },
-          },
-          credentialVisibility: 'placeholder',
+      preferredLogicalModelId: logicalModels.preferredLogicalModelId,
+      routes: logicalModels.allowed.map(({ id, modelParameters, reasoningEffortLevels }) => ({
+        id: `route:${id}`,
+        providerInstanceId: 'openkit-gateway',
+        model: id,
+        endpoint: {
+          kind: 'openai-compatible',
+          upstream: { kind: 'nanocore-gateway' },
         },
-      ],
+        credentialVisibility: 'placeholder',
+        ...(modelParameters ? { modelParameters } : {}),
+        ...(reasoningEffortLevels ? { reasoningEffortLevels } : {}),
+      })),
     },
     resources: {
       cpu: { maxCores: 2 },
       memory: { maxBytes: 4_294_967_296 },
       wallClock: { maxSeconds: 3600 },
     },
-    observability: {
-      captureCoverage: { scope: 'server', value: 'off' },
-      audit: { required: true, formats: { preferred: 'ocsf-json' } },
-      evidence: { collectBackendLogs: true, collectSessionFiles: true },
-    },
+    observability: supply.observability,
     backend: {
       preferred: 'openshell',
       allowedKinds: ['openshell'],

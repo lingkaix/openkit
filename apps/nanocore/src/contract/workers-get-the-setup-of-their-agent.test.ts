@@ -137,9 +137,9 @@ async function workerWith(setup: Setup): Promise<{
 }
 
 /** Starts a Task that cannot begin, and gives the reason that its person reads. */
-async function refusal(core: Core, host: OutsideHost): Promise<string> {
+async function refusal(core: Core, host: OutsideHost, threadId?: string): Promise<string> {
   const { workspaceId, owner } = seed.team;
-  const task = await startTask(core, workspaceId, owner);
+  const task = await startTask(core, workspaceId, owner, threadId);
   const { status, error } = await endOfTask(core, host, task, owner);
   expect(status).toBe('failed');
   expect(host.turns.filter(({ lineage }) => lineage.turnId === task.turnId)).toEqual([]);
@@ -175,6 +175,16 @@ const needsToken = (agent: Json) => {
 const bindsToken = () => ({
   credentialBindings: [{ requirementId: 'github-token', vaultGrantId: grantId }],
 });
+
+/** What a person needs in a Thread to work with a Worker there. */
+const ORDINARY_WORK = [
+  'thread.read',
+  'turn.run',
+  'runtime.launch',
+  'workspace.read',
+  'workspace.write',
+  'llm.gateway.use',
+];
 
 describe('the Sandbox of a Worker', () => {
   it('reaches the destinations and directories that its Agent and its Workspace grant, and no other', async () => {
@@ -220,23 +230,25 @@ describe('the Sandbox of a Worker', () => {
     );
   });
 
-  it('reaches no destination in a Thread whose rules do not give the network to its people', async () => {
+  it('reaches no destination in a Thread whose rules do not give the network to its Agent', async () => {
     const { core, host } = await openWorkers(seed);
     const { workspaceId, owner } = seed.team;
     const threadId = await restrictThread(core, workspaceId, owner, {
       readers: [owner],
-      actions: [
-        'thread.read',
-        'turn.run',
-        'runtime.launch',
-        'workspace.read',
-        'workspace.write',
-        'llm.gateway.use',
-      ],
+      actions: ORDINARY_WORK,
+      agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
     });
     const turn = await workerTurn(host, await startTask(core, workspaceId, owner, threadId));
     expect(turn.place.spec.policyIntent.additionalNetworkEndpoints ?? []).toEqual([]);
     expect(turn.package.policy.network.rules).toEqual([]);
+  });
+
+  it('does not exist for a Thread whose rules do not let its Agent change files', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const terms = { readers: [owner], actions: ORDINARY_WORK };
+    const threadId = await restrictThread(core, workspaceId, owner, terms);
+    expect(await refusal(core, host, threadId)).toContain('change files');
   });
 });
 

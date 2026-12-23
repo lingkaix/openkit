@@ -4,7 +4,6 @@ import {
   type OperationId,
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
-import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { responsibleUserIdForActor, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { accessTokenActor } from './auth/access-token-store.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
@@ -42,7 +41,12 @@ import {
 } from './operation-error.js';
 import { PolicyInterception } from './policy/interception.js';
 import { readGateLineage } from './runtime/gate.js';
-import { closedThreadsOf, requireThreadAccess, type WorkerAgent } from './runtime/thread-access.js';
+import {
+  closedThreadsOf,
+  policyAuthorFacts,
+  requireThreadAccess,
+  type WorkerAgent,
+} from './runtime/thread-access.js';
 import { getTurnMetadata, workspaceHistory } from './runtime/work-history.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
@@ -306,26 +310,6 @@ function requireCredential(
   throw definition.scope.kind === 'server' ? administratorRequired() : denied();
 }
 
-/** Selects the human authors of the loaded Policy: a statement counts only while its author is current. */
-function authorFacts(
-  owner: OperationAdmissionOwner,
-  workspaceId?: string
-): Pick<WorkspaceMembershipQuerySelector, 'extraUserIds' | 'includeAdminTokensForUserIds'> {
-  const loaded = owner.runtimeConfig.current();
-  const documents: (PolicyDocumentV1 | undefined)[] = [
-    loaded.openKitConfig.policy?.mediation,
-    ...loaded.workspaceConfigs
-      .filter((entry) => !workspaceId || entry.workspaceId === workspaceId)
-      .map((entry) => entry.config.workspace.policy?.mediation),
-  ];
-  const authors = documents.flatMap((document) =>
-    (document?.statements ?? []).flatMap((statement) =>
-      statement.author.kind === 'human' ? [statement.author.id] : []
-    )
-  );
-  return authors.length ? { extraUserIds: authors, includeAdminTokensForUserIds: authors } : {};
-}
-
 /** Selects the facts that decide what one person may do, in one Workspace or outside any. */
 export function workspaceAuthority(
   owner: OperationAdmissionOwner,
@@ -335,7 +319,7 @@ export function workspaceAuthority(
   const selection = {
     memberUserIds: [actor.userId],
     actor: authorityActorFromActor(actor),
-    ...authorFacts(owner, workspaceId),
+    ...policyAuthorFacts(owner, workspaceId),
   };
   return workspaceId
     ? { mode: 'workspace', workspaceId, ...selection }
@@ -428,7 +412,7 @@ function selectAuthority(
     ...(id === 'workspace.my-invitation-list' && actorId ? { inviteeUserId: actorId } : {}),
     ...(id === 'workspace.member-list' ? { listMembers: true } : {}),
     ...(id === 'workspace.invitation-list' ? { listInvitations: true } : {}),
-    ...authorFacts(owner, workspaceId),
+    ...policyAuthorFacts(owner, workspaceId),
   };
   const everyWorkspace =
     (definition.scope.kind === 'authorized-workspace-set' && entry.kind !== 'coordinator') ||

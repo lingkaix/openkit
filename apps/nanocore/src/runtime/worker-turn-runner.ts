@@ -22,6 +22,7 @@ import {
 } from '@openkit/worker-protocol';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
+import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -83,7 +84,7 @@ import {
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
 import { executeTurnSandboxObject } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
-import { type ReadToolGrant, readTeamToolSupply } from './team-tools.js';
+import type { ReadToolGrant } from './team-tools.js';
 import type { ToolGrants } from './tool-definition-review.js';
 import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
 import {
@@ -111,6 +112,7 @@ import {
 } from './worker-harness-broker.js';
 import { planWorkerLogin, type WorkerLoginPorts } from './worker-login.js';
 import { buildWorkerEnvironmentPackage } from './worker-package.js';
+import { openWorkerSecrets } from './worker-secrets.js';
 import {
   admitWorkerSource,
   assertAdmittedSource,
@@ -129,6 +131,7 @@ import {
   createAndReserveWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
 } from './worker-storage-bindings.js';
+import { readWorkerSupply, type WorkerSupply } from './worker-supply.js';
 import type { WorkerToolPorts } from './worker-tools.js';
 import {
   collectTranscript,
@@ -540,6 +543,7 @@ export function createWorkerTurnRunner(deps: {
   readonly runtimeConfig: RuntimeConfigManager;
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
   readonly broker: WorkerHarnessBroker;
+  readonly vault: CoreServices['vault'];
   readonly automationStore?: AutomationStore | undefined;
   readonly budgets?: WorkerTurnBudgets | undefined;
   readonly shutdown: AbortSignal;
@@ -551,6 +555,7 @@ export function createWorkerTurnRunner(deps: {
     runtimeConfig,
     runtimeEffects,
     broker,
+    vault,
     automationStore,
     budgets,
     shutdown,
@@ -1626,9 +1631,6 @@ export function createWorkerTurnRunner(deps: {
       { sandboxId: incarnationId, imageDigest }
     ).requestId;
     const identity = { backendSessionId, packageSnapshotId };
-    const preferredLogicalModelId =
-      start.modelId ?? setup.logicalModels.preferredLogicalModelId ?? 'smart';
-    const providerInstanceId = 'openkit-gateway';
     const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
     const workingDirectory = storageLayout.workingDirectory;
     const contributorUserId = responsibleUserId ?? 'usr_system';
@@ -1680,28 +1682,41 @@ export function createWorkerTurnRunner(deps: {
     }
 
     const now = new Date().toISOString();
+    const launchAuthority = {
+      workspaceId,
+      triggerActor: storedTurn.triggerActor,
+      serverAdminTokenId: start.serverAdminTokenId,
+      credentialRef: start.credential,
+    };
     let environmentPackage: AgentEnvironmentPackage;
+    let workerSupply: WorkerSupply;
     try {
+      workerSupply = await readWorkerSupply(
+        { dataRoot, runtimeConfig },
+        {
+          workspaceId,
+          turn: storedTurn,
+          launchId,
+          packageSnapshotId,
+          requestId: start.requestId,
+          authority: launchAuthority,
+        },
+        setup,
+        imageEnv.defaults,
+        shutdown
+      );
       environmentPackage = buildWorkerEnvironmentPackage({
         snapshotId: packageSnapshotId,
         launchId,
         requestId: start.requestId,
         turn: storedTurn,
         inputText: deliveredInputText,
-        agent,
+        setup,
+        supply: workerSupply,
         imageDigest,
-        preferredLogicalModelId,
-        providerInstanceId,
-        adapterKind,
         workingDirectory,
         workSlotRef: place.workSlotRef,
         source,
-        teamServers: await readTeamToolSupply(
-          dataRoot,
-          workspaceId,
-          (agent.mcp ?? []).map(({ id }) => id),
-          shutdown
-        ),
         now,
       });
     } catch (error) {
@@ -2013,7 +2028,7 @@ export function createWorkerTurnRunner(deps: {
             carriage: {
               sandboxId: incarnationId,
               imageDigest,
-              policyIntent: {},
+              policyIntent: workerSupply.policy.intent,
               storage: storageCarriage,
             },
             createBinding: {
@@ -2092,36 +2107,50 @@ export function createWorkerTurnRunner(deps: {
         // 8. Import Agent Environment Package JSON.
         const sessionPaths = workerSessionInputPaths(launchId);
         const packageBytes = Buffer.from(JSON.stringify(environmentPackage), 'utf8');
-        const importRequestId = createNanoHostEffectRequest(
-          identity,
-          attemptId,
-          'reference.import',
-          {
-            slot: 'package-config',
-            relativePath: sessionPaths.packageRelativePath,
-          }
-        ).requestId;
-        await executeTurnTransferObject(hosts.objectExchange, 'reference.import', {
-          identity,
-          attemptId,
-          requestId: importRequestId,
-          carriage: {
-            sandboxId: incarnationId,
-            attachmentGeneration: binding.attachmentGeneration,
-            slot: 'package-config',
-            relativePath: sessionPaths.packageRelativePath,
-            entryKind: 'file',
-            executable: false,
-            byteLength: packageBytes.byteLength,
-            sha256: sha256Text(packageBytes),
-            body: packageBytes,
-          },
-          deliveryDeadlineUnixMs: placementDeadlineAt,
-          signal: placementController.signal,
-        });
+        const importFile = async (
+          slotName: 'package-config' | 'worker-supply',
+          relativePath: string,
+          body: Buffer | null,
+          executable = false
+        ): Promise<void> => {
+          await executeTurnTransferObject(hosts.objectExchange, 'reference.import', {
+            identity,
+            attemptId,
+            requestId: createNanoHostEffectRequest(identity, attemptId, 'reference.import', {
+              slot: slotName,
+              relativePath,
+            }).requestId,
+            carriage: {
+              sandboxId: incarnationId,
+              attachmentGeneration: binding.attachmentGeneration,
+              slot: slotName,
+              relativePath,
+              ...(body === null
+                ? { entryKind: 'directory' }
+                : {
+                    entryKind: 'file',
+                    executable,
+                    byteLength: body.byteLength,
+                    sha256: sha256Text(body),
+                    body,
+                  }),
+            },
+            deliveryDeadlineUnixMs: placementDeadlineAt,
+            signal: placementController.signal,
+          });
+        };
+        await importFile('package-config', sessionPaths.packageRelativePath, packageBytes);
+        for (const { relativePath, body, executable } of workerSupply.skills.files)
+          await importFile('worker-supply', relativePath, body, executable);
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
         await planWorkerLogin(dataRoot, environmentPackage);
+        const workerSecrets = await openWorkerSecrets(
+          { dataRoot, vault },
+          environmentPackage,
+          launchAuthority,
+          attemptId
+        );
         const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef, {
           leaseId: attemptId,
         });
@@ -2136,6 +2165,7 @@ export function createWorkerTurnRunner(deps: {
           registration.workerInferenceToken,
           capabilityLoopbackCredential,
           inferenceLoopbackCredential,
+          ...Object.values(workerSecrets.environment),
         ];
 
         activeRunRecord = {
@@ -2189,6 +2219,10 @@ export function createWorkerTurnRunner(deps: {
             capabilityLoopbackCredential,
             inferenceLoopbackCredential,
             openAllowanceMs,
+            nativeEnvironment: workerSupply.environment.values,
+            ...(Object.keys(workerSecrets.environment).length > 0
+              ? { runtimeEnvironment: workerSecrets.environment }
+              : {}),
           },
           placementController.signal
         );
@@ -2208,6 +2242,7 @@ export function createWorkerTurnRunner(deps: {
               );
         }
         sessionOpened = true;
+        await workerSecrets.delivered();
         const opened = HarnessSuccessBodySchemas['session.open'].parse(sessionOpen.body);
         if (place.resume && opened.nativeHandleDigest !== place.resume.digest) {
           throw new OperationError(

@@ -11,6 +11,7 @@ import {
   readThreadPolicyFacts,
   selectThreadBoundaries,
 } from '../auth/policy-port.js';
+import type { WorkspaceMembershipQuerySelector } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type {
@@ -48,6 +49,26 @@ export function workspaceResourcePolicy(
   const policy = loaded.config.workspace.policy?.mediation;
   if (!policy?.statements.length) return { schemaVersion: 1, statements: [] };
   return readCurrentWorkspacePolicy({ coreDb: owner, workspaceId, policy });
+}
+
+/** Selects the human authors of the loaded Policy: a statement counts only while its author is current. */
+export function policyAuthorFacts(
+  { runtimeConfig }: Pick<ThreadAccessOwner, 'runtimeConfig'>,
+  workspaceId?: string
+): Pick<WorkspaceMembershipQuerySelector, 'extraUserIds' | 'includeAdminTokensForUserIds'> {
+  const loaded = runtimeConfig.current();
+  const documents: (PolicyDocumentV1 | undefined)[] = [
+    loaded.openKitConfig.policy?.mediation,
+    ...loaded.workspaceConfigs
+      .filter((entry) => !workspaceId || entry.workspaceId === workspaceId)
+      .map((entry) => entry.config.workspace.policy?.mediation),
+  ];
+  const authors = documents.flatMap((document) =>
+    (document?.statements ?? []).flatMap((statement) =>
+      statement.author.kind === 'human' ? [statement.author.id] : []
+    )
+  );
+  return authors.length ? { extraUserIds: authors, includeAdminTokensForUserIds: authors } : {};
 }
 
 /**

@@ -1,4 +1,4 @@
-import type { SkillVersionRecord } from '@openkit/config-schema';
+import type { OpenKitTreeEntry, SkillVersionRecord } from '@openkit/config-schema';
 import {
   CatalogInputError,
   CatalogNotFoundError,
@@ -74,5 +74,42 @@ export function diffWorkspaceSkillVersions(
     candidateDigest: candidate.digest,
     changes,
     entryId: input.entryId,
+  };
+}
+
+/**
+ * Chooses the version of a Skill that a Worker gets now, and reads its verified files. The version
+ * that the person of the Turn names comes first, then that of the Agent, a pin, and the current one.
+ */
+export function readWorkerSkill(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly entryId: string;
+  readonly runDigest?: string | undefined;
+  readonly setupDigest?: string | undefined;
+}): {
+  readonly version: SkillVersionRecord;
+  readonly selectionSource: 'run' | 'setup' | 'pin' | 'current';
+  readonly pinAuditRef: string | null;
+  readonly files: readonly OpenKitTreeEntry[];
+} {
+  const { skills } = loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const entry = skills.entries.find(({ id }) => id === input.entryId);
+  const pin = skills.pins.find(({ entryId }) => entryId === input.entryId);
+  const choices = [
+    ['run', input.runDigest],
+    ['setup', input.setupDigest],
+    ['pin', pin?.digest],
+    ['current', entry?.currentDigest],
+  ] as const;
+  const [selectionSource, digest] = choices.find(([, value]) => value) ?? [];
+  if (entry?.availability !== 'available' || !selectionSource || !digest)
+    throw new CatalogNotFoundError(`Skill not available: ${input.entryId}`);
+  const { version, entries } = readWorkspaceSkillSnapshot({ ...input, digest });
+  return {
+    version,
+    selectionSource,
+    pinAuditRef: selectionSource === 'pin' ? (pin?.pinAuditRef ?? null) : null,
+    files: entries,
   };
 }

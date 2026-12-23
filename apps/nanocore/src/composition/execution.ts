@@ -704,6 +704,7 @@ export function createExecutionModule(
     runtimeConfig,
     runtimeEffects: workerEnvironmentRuntimeEffects,
     broker: workerHarnessBroker,
+    vault: services.vault,
     automationStore,
     shutdown,
   });

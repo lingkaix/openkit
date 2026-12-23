@@ -361,7 +361,7 @@ function setupRealShimEnvironment(options?: {
         requiredFeatures: [],
       },
       providerRegistry,
-      workspaceConfigs: [],
+      workspaceConfigs: [{ workspaceId: fixture.workspaceId, config: { workspace: {} } }],
       workspaceDataSourceCatalogs: [],
       userConfigs: [],
     }),

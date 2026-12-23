@@ -1,0 +1,139 @@
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import type { Turn } from '@openkit/protocol';
+import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { readToolServersOffMain } from '../catalog/supply-storage.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { OperationError } from '../operation-error.js';
+import { selectorForSchedulerAdmission } from '../policy/worker-lineage-authorizer.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { type ImageEnvironment, resolveNativeEnvironment } from './native-environment.js';
+import { readTeamToolSupply } from './team-tools.js';
+import { mayUseThread, policyAuthorFacts, type ThreadAccessEntry } from './thread-access.js';
+import { getThreadAudience, getTurnCaptureCoverage, workspaceHistory } from './work-history.js';
+import { type WorkerSandboxPolicy, workerSandboxPolicy } from './worker-sandbox-policy.js';
+import {
+  readWorkerSecretSupply,
+  type WorkerSecretAuthority,
+  type WorkerSecretSupply,
+} from './worker-secrets.js';
+import { readWorkerSkills, type WorkerSkills } from './worker-skills.js';
+
+/** Everything that the setup of an Agent gives the Worker of one Turn, in exact versions. */
+export interface WorkerSupply {
+  readonly environment: ImageEnvironment;
+  readonly skills: WorkerSkills;
+  readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
+  readonly secrets: WorkerSecretSupply;
+  readonly policy: WorkerSandboxPolicy;
+  readonly observability: AgentEnvironmentPackage['observability'];
+}
+
+/**
+ * Resolves the setup of an Agent for one Turn.
+ *
+ * A setting that Core cannot supply ends the start with its reason. A Worker never runs with less
+ * than its Agent asks for, except where the rules of its Thread close something.
+ */
+export async function readWorkerSupply(
+  owner: {
+    readonly dataRoot: string;
+    readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+  },
+  run: {
+    readonly workspaceId: string;
+    readonly turn: Turn;
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+    readonly requestId: string;
+    /** Whose rights the Turn uses. */
+    readonly authority: WorkerSecretAuthority;
+  },
+  { manifest }: ResolvedAgentSetup,
+  image: ImageEnvironment,
+  signal: AbortSignal
+): Promise<WorkerSupply> {
+  const { dataRoot } = owner;
+  const { workspaceId, turn, launchId, packageSnapshotId, requestId } = run;
+  const environment = resolveNativeEnvironment(manifest, image);
+
+  const history = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), signal };
+  const audience = await getThreadAudience(history, turn.threadId);
+  const worker: ThreadAccessEntry = {
+    kind: 'worker',
+    actor: turn.triggerActor,
+    lineage: { workspaceId, threadId: turn.threadId, turnId: turn.id, launchId, packageSnapshotId },
+    requestId,
+    bindings: {},
+  };
+  const person = selectorForSchedulerAdmission(run.authority);
+  const authors = policyAuthorFacts(owner, workspaceId);
+  const may = await withWorkerWorkspaceMembership(
+    { dataRoot },
+    {
+      ...person,
+      ...authors,
+      extraUserIds: [...(person.extraUserIds ?? []), ...(authors.extraUserIds ?? [])],
+    },
+    () => {
+      const uses = (operation: string) =>
+        audience !== null &&
+        mayUseThread(owner, worker, workspaceId, audience, operation, { agentId: manifest.id });
+      return {
+        write: uses('workspace.write'),
+        network: uses('network.egress'),
+        useVault: uses('vault.use'),
+      };
+    }
+  );
+
+  if (!may.write)
+    throw new OperationError(
+      'worker-files-closed',
+      `The rules of this Thread do not let the Agent ${manifest.id} change files, and every Worker works on files.`,
+      403
+    );
+
+  const selected = (manifest.mcp ?? []).map(({ id }) => id);
+  const teamServers = await readTeamToolSupply(dataRoot, workspaceId, selected, signal);
+  const config = owner.runtimeConfig.current();
+  const policy = workerSandboxPolicy(
+    manifest,
+    may.network,
+    config,
+    selected.length > 0
+      ? await readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER, signal)
+      : undefined
+  );
+  const { nativeLogMaxBytes } = config.openKitConfig.policy?.workDataCapture ?? {};
+  return {
+    environment,
+    policy,
+    teamServers,
+    skills: await readWorkerSkills(
+      dataRoot,
+      { workspaceId, launchId, skillSelections: turn.skillSelections },
+      manifest,
+      signal
+    ),
+    secrets: await readWorkerSecretSupply(
+      dataRoot,
+      { workspaceId, launchId },
+      manifest,
+      may.useVault
+    ),
+    observability: {
+      // A Turn without a recorded setting is not observed.
+      captureCoverage: (await getTurnCaptureCoverage(history, turn.id)) ?? {
+        scope: 'server',
+        value: 'off',
+      },
+      audit: { required: true, formats: { preferred: 'ocsf-json' } },
+      evidence: {
+        collectBackendLogs: true,
+        collectSessionFiles: true,
+        ...(nativeLogMaxBytes === undefined ? {} : { nativeLogMaxBytes }),
+      },
+    },
+  };
+}

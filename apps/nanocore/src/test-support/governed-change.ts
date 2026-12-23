@@ -24,13 +24,14 @@ async function sharedThread(
 }
 
 /**
- * The shared Thread that a change restricts, a new one by default, the members that it names, and
- * what they may still do there; reading by default.
+ * The shared Thread that a change restricts, a new one by default, the members that it names, what
+ * they may still do there, reading by default, and what an Agent may do there for them.
  */
 export interface Restriction {
   readonly target?: string;
   readonly readers?: readonly Person[];
   readonly actions?: readonly string[];
+  readonly agent?: { readonly agentId: string; readonly actions: readonly string[] };
 }
 
 /** One person asks, on a shared Thread of its own, to restrict another shared Thread. */
@@ -52,18 +53,21 @@ export async function raiseRestriction(
     state: 'active',
     lifetime: { anchor: { owner, kind: 'workspace', id: workspaceId } },
   };
-  const readers = (restriction.readers ?? []).map(({ userId: id }, index) => ({
-    ...statement,
-    id: `reader-${index}-${target}`,
-    kind: 'permission',
-    scope: {
-      subjects: [{ kind: 'human', id }],
-      actions: restriction.actions ?? ['thread.read'],
-      resources,
-    },
-    effect: 'allow',
-    grant: { kind: 'ordinary' },
-  }));
+  const { readers: members = [], actions = ['thread.read'], agent } = restriction;
+  const readers = members.flatMap(({ userId: id }, index) => {
+    const allow = (name: string, allowed: readonly string[], grant: object) => ({
+      ...statement,
+      id: `${name}-${index}-${target}`,
+      kind: 'permission',
+      scope: { subjects: [{ kind: 'human', id }], actions: allowed, resources },
+      effect: 'allow',
+      grant,
+    });
+    const own = allow('reader', actions, { kind: 'ordinary' });
+    if (!agent) return [own];
+    const { agentId } = agent;
+    return [own, allow('agent', agent.actions, { kind: 'agent-process', agentId })];
+  });
   const request = {
     workspaceId,
     threadId: desk,
