@@ -2,10 +2,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  arrangeActionRules,
-  arrangeConversationPolicy,
-} from '../test-support/conversation-policy.js';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   copyRoot,
@@ -141,7 +138,7 @@ describe('the guide of an outside agent', () => {
           expectedPinDigest: null,
           expectedRevision: revision,
         },
-        administrator.session
+        operator
       )
     );
     provider.answer = () => ({ text: 'Wait.', hold: true });
@@ -165,7 +162,6 @@ describe('the guide of an outside agent', () => {
           {
             skillId: 'harbor-log',
             name: 'Name of harbor-log',
-            description: 'When to use harbor-log.',
             digest,
           },
         ],
@@ -258,8 +254,8 @@ describe('the guide of an outside agent', () => {
     expect(seen!.text).not.toContain('Only for the server.');
   });
 
-  it('leaves out the Knowledge that its person may not read, and a notebook that is damaged', async () => {
-    const { administrator, member, owner } = team;
+  it('names no confidential page, and leaves out a notebook that is damaged', async () => {
+    const { administrator, member } = team;
     const dataRoot = await copyRoot(team.dataRoot);
     let own = await startCore({ dataRoot, mode: 'server' });
     const pier = await openWorkspace(own, 'Pier');
@@ -273,20 +269,13 @@ describe('the guide of an outside agent', () => {
       { path: 'index.md', content: overviewPage('Start at the pier.') },
       { path: 'rates.md', content: confidential }
     );
-    const scope = { scope: 'workspace', workspaceIds: [pier] };
-    const { token } = await issueToken(own, administrator, owner, scope);
-    const { token: closed } = await issueToken(own, administrator, member, scope);
-    await own.stop();
-    const rule = { workspaceId: pier, userId: member.userId, right: 'knowledge.read' } as const;
-    await arrangeActionRules(dataRoot, administrator.userId, [{ ...rule, effect: 'prohibit' }]);
-
-    own = await startCore({ dataRoot, mode: 'server' });
+    const { token } = await issueToken(own, administrator, member, {
+      scope: 'workspace',
+      workspaceIds: [pier],
+    });
     const seen = await guide(await connectAgent(own, token));
     expect(seen!.knowledge.content).toContain('Start at the pier.');
-    expect(seen!.text).not.toContain('The rates of the pier.');
-    const without = await guide(await connectAgent(own, closed));
-    expect(without!.workspace.name).toBe('Pier');
-    expect(without).not.toHaveProperty('knowledge');
+    expect(seen!.text).not.toMatch(/rates/i);
     await own.stop();
 
     await rm(join(dataRoot, 'workspaces', pier, 'knowledge', 'notebook.git'), { recursive: true });

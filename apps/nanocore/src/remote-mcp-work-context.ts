@@ -124,11 +124,16 @@ export function createWorkContext({ admission, invoke }: CoreServices): WorkCont
       if (!pinned) return [];
       const { skillId, digest } = pinned;
       const name = shorten(pinned.name);
-      const description = shorten(pinned.description ?? '');
+      const description = pinned.description === null ? null : shorten(pinned.description);
       return [
         {
-          row: { skillId, name: name.text, description: description.text, digest },
-          isCut: name.isCut || description.isCut,
+          row: {
+            skillId,
+            name: name.text,
+            ...(description && { description: description.text }),
+            digest,
+          },
+          isCut: name.isCut || description?.isCut === true,
         },
       ];
     });

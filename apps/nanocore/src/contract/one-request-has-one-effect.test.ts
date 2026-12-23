@@ -17,7 +17,7 @@ import {
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { importFile } from '../test-support/workspace-content.js';
+import { contentDigest, importFile } from '../test-support/workspace-content.js';
 
 /** One accepted change: how it is requested, and how many times its content exists afterwards. */
 interface Change {
@@ -33,6 +33,7 @@ let core: Core;
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let conversationId: string;
+let threadId: string;
 let appId: string;
 
 const call = (operation: string, input: object, requestId?: string) =>
@@ -67,6 +68,11 @@ const CHANGES: readonly Change[] = [
         requestId
       ),
     count: (text) => occurrences('thread.items', { threadId: conversationId }, text),
+  },
+  {
+    name: 'a message about finished work',
+    send: (requestId, text) => call('thread.message-append', { threadId, text }, requestId),
+    count: (text) => occurrences('thread.items', { threadId }, text),
   },
   {
     name: 'a Light App record',
@@ -112,6 +118,22 @@ const CHANGES: readonly Change[] = [
     count: (text) => occurrences('artifact.list', {}, text),
   },
   {
+    name: 'a file inside a request',
+    send: (requestId, text) =>
+      call(
+        'artifact.import-inline',
+        {
+          title: text,
+          mediaType: 'text/plain',
+          byteLength: Buffer.byteLength(text),
+          contentDigest: contentDigest(text),
+          contentBase64: Buffer.from(text).toString('base64'),
+        },
+        requestId
+      ),
+    count: (text) => occurrences('artifact.list', {}, text),
+  },
+  {
     name: 'a new Workspace',
     send: (requestId, text) =>
       core.call('workspace.create', { name: text }, team.owner.session, requestId),
@@ -127,6 +149,7 @@ beforeAll(async () => {
   provider = await startModelProvider(() => ({ text: 'Noted.' }));
   await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  threadId = ok(await call('thread.create', { name: 'Record', visibility: 'workspace' })).id;
   appId = ok(
     await call('kernel.apps.create', {
       format: 'openkit.light-app',

@@ -25,13 +25,6 @@ export interface AppendThreadMessageInput extends ThreadCommandRequest {
 }
 
 const COMMAND = 'thread.message-append';
-const PREVIEW_CHARACTERS = 120;
-
-/** The beginning of a message, without half a character at its end. */
-const previewOf = (words: string): string =>
-  Array.from(words.slice(0, 2 * PREVIEW_CHARACTERS))
-    .slice(0, PREVIEW_CHARACTERS)
-    .join('');
 
 /** The records of one message. They follow from its sender and request, so it is stored once. */
 function idsOf({ actor, owner, threadId, requestId }: AppendThreadMessageInput) {
@@ -118,7 +111,7 @@ export const threadMessageOperations = defineOwnerStorageOperations('History', {
           completedAt: null,
           durationMs: null,
         },
-        preview: previewOf(words),
+        preview: words.slice(0, 120),
         start: true,
         captureCoverage: null,
       });

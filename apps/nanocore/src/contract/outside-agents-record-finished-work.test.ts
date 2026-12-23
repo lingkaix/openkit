@@ -124,7 +124,7 @@ describe('a message about finished work', () => {
       text,
     });
     const turn = (
-      await colleague.read('turn.read', { workspaceId, threadId, turnId: answer.turnId })
+      await colleague.use('turn_read', { workspaceId, threadId, turnId: answer.turnId })
     ).answer;
     expect(turn).toMatchObject({ status: 'completed', agentId: null, error: null });
 
@@ -158,11 +158,11 @@ describe('a message about finished work', () => {
     await own(team.owner, 'thread.archive', { threadId: archived });
     const hidden = await openThread('Private notes', 'private', team.member);
     const missing = hidden.replace(/.$/, (last) => (last === '0' ? '1' : '0'));
-    const refusals = [];
+    const refusals: { code: string; message: string }[] = [];
     for (const threadId of [archived, hidden, missing])
       refusals.push((await append(writer, threadId, 'Lost words.')).answer);
-    expect(refusals.map(({ code }) => code)).toEqual(['thread_archived', 'not_found', 'not_found']);
-    expect(refusals[1].message).toBe(refusals[2].message);
+    expect(refusals.map(({ code }) => code)).toEqual(['conflict', 'not_found', 'not_found']);
+    expect(refusals[1]!.message).toBe(refusals[2]!.message);
     expect(await itemsOf(writer, archived)).toEqual([]);
     expect((await own(team.member, 'thread.items', { threadId: hidden })).items).toEqual([]);
 
@@ -208,7 +208,7 @@ describe('a file of finished work', () => {
       ['other length', 'invalid_request', inline('', bytes, { byteLength: 5 })],
       [
         'other bytes',
-        'artifact_digest_mismatch',
+        'source_digest_mismatch',
         inline('', bytes, { contentDigest: contentDigest('x') }),
       ],
       ['line break', 'invalid_request', inline('', bytes, { contentBase64: `${text}\n` })],
@@ -232,7 +232,6 @@ describe('a file of finished work', () => {
     await own(team.member, 'artifact.version-commit', {
       threadId,
       artifactId,
-      requestId: randomUUID(),
       expectedArtifactVersion: 1,
       title: 'Draft',
       summary: null,

@@ -196,7 +196,8 @@ describe('an outside agent of a person', () => {
       expect(native.has(operationToolName(id)), id).toBe(false);
     }
     for (const [name] of guide.matchAll(/\b[a-z]+_[a-z-]+\b/g))
-      if (name !== 'recovery_required') expect([...native]).toContain(name);
+      if (!['approval_required', 'recovery_required'].includes(name))
+        expect([...native]).toContain(name);
   });
 
   it('works on a Goal as the guide says, and leaves its decisions to the person', async () => {

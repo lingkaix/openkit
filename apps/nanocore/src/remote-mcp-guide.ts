@@ -8,13 +8,18 @@ You act for the person who owns the Token of this connection. You can do what th
 
 ## Find what to use
 
-1. Call workspace_list to see the Workspaces.
+1. Read what follows this guide: it names the Workspace of your work, its pinned Skills, its running Tasks and the start of its Knowledge. When it lists several Workspaces, choose one and call openkit_guide again with its workspaceId. When nothing follows, call workspace_list to see the Workspaces.
 2. Call openkit_search with kind "skill" and the words of your task. Give workspaceId when you know it. Read a Skill with catalog_skill-content-read: its Workspace, Skill id, exact digest and the path "SKILL.md". Read other files of it only when you need them. Do not install a Skill or run its scripts.
 3. Use a listed Tool when it fits. Otherwise search the operations with openkit_search. Send the exact id and input to openkit_read for a read, or to openkit_call for a change. openkit_describe gives the full contract of one operation.
+4. A Workspace can have Actions of its own apps. Find them with action.search, read the input of one with action.describe, and run it with action.call through openkit_call. Send back the key and the pins that you got; when they are out of date, search again.
+
+You find only what you can use now. What is not there is not available to you, so do not try its name.
 
 ## Make a change once
 
 Give every change a new UUID as requestId: in the input of a listed Tool, or beside input in openkit_call. The same requestId with the same input returns the first result, so repeat a change only that way. A lost connection does not tell whether the change happened: read the record before you try again. When an answer says recovery_required or that an outcome is unknown, report it. Do not repeat the work under a new requestId. When a result is followed by auditRecord "unknown", the call was done and only its record is in doubt: do not repeat it, and tell the person.
+
+When the answer is approval_required, a person has to agree first, and nothing was done yet. Tell the person what waits in OpenKit. OpenKit goes on by itself after the answer of the person: do not send the work again under a new requestId. The same call with the same requestId tells you what became of it.
 
 ## Answer a question about recorded work
 
@@ -22,7 +27,12 @@ Find the Thread with thread_list or app.search, then read it with thread_read an
 
 ## Save work that you did
 
-Create a Material with material_create, then save its text with material.revision-save through openkit_call. Read the revision back with material.revision-read and compare it. A Material without a revision holds nothing yet. To give a fact to the Knowledge of a Workspace, use knowledge.tell and name its source; ask with knowledge.ask. Do not start a Task for work that you did yourself.
+Do not start a Task for work that you did yourself. Leave a record of it that another member can read and check:
+
+- A message says what you did and where the result is. Open a Thread with thread.create and visibility "workspace", or use the one that the work belongs to, and send the text with thread.message-append through openkit_call. No Agent reads it as an order and nobody answers it. A Thread where work runs does not take a message; wait for the end of that Turn.
+- A file of up to 1 MiB goes into the Workspace with artifact.import-inline: its bytes as base64, its exact byteLength and its contentDigest ("sha256:" and the SHA-256 in hex). Read it back with artifact.file-read and compare the digest.
+- A text that people go on editing is a Material. Create it with material_create, then save its text with material.revision-save through openkit_call. Read the revision back with material.revision-read and compare it. A Material without a revision holds nothing yet.
+- A fact for the Knowledge of a Workspace goes to knowledge.tell, with its source. Ask with knowledge.ask.
 
 ## Talk in a Chat
 

@@ -90,11 +90,11 @@ export function arrangeToolRestriction(
   ]);
 }
 
-/** A rule about one right of one person in one Workspace. */
+/** A rule about the Actions of one Workspace for the calls of one person. */
 export interface ActionRule {
   readonly workspaceId: string;
   readonly userId: string;
-  readonly right: 'action.discover' | 'action.execute' | 'knowledge.read';
+  readonly right: 'action.discover' | 'action.execute';
   readonly effect: 'prohibit' | 'require_approval';
 }
 
