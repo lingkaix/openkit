@@ -35,12 +35,10 @@ it.each(['absent', 'empty'] as const)(
     else await writeFile(database, '');
     const databaseFiles = (await readdir(dirname(database))).sort();
     await expect(
-      startNanoCoreHarness({ coreMode: 'server', dataRoot, seedDemoWorkspace: false }).then(
-        (unexpectedlyStarted) => {
-          harness = unexpectedlyStarted;
-          return unexpectedlyStarted;
-        }
-      )
+      startNanoCoreHarness({ coreMode: 'server', dataRoot }).then((unexpectedlyStarted) => {
+        harness = unexpectedlyStarted;
+        return unexpectedlyStarted;
+      })
     ).rejects.toThrow(
       /NanoCore exited before health check passed: [1-9][\s\S]*NanoCore boot failed during critical phase "data-root-admission": [^\n]*Follow the v0\.2\.0 Storage Reinstall procedure in docs\/cookbooks\/persistent-live-acceptance\.md#v020-storage-reinstall\./
     );
@@ -81,7 +79,7 @@ it('quarantines a server-registered Workspace whose entire directory is absent',
   await harness.stop();
   const missingRoot = join(dataRoot, 'workspaces', missing!.id);
   await rm(missingRoot, { recursive: true });
-  harness = await startNanoCoreHarness({ coreMode: 'server', dataRoot, seedDemoWorkspace: false });
+  harness = await startNanoCoreHarness({ coreMode: 'server', dataRoot });
   const healthy = await api('thread.create', {
     workspaceId: sibling!.id,
     name: 'Still usable',
@@ -98,7 +96,7 @@ it('quarantines a server-registered Workspace whose entire directory is absent',
 it.each(['corrupt', 'missing'] as const)(
   'keeps local boot and a healthy sibling usable with %s Personal authority',
   async (fault) => {
-    harness = await startNanoCoreHarness({ seedDemoWorkspace: false });
+    harness = await startNanoCoreHarness();
     const api = (operation: string, input: Record<string, unknown>) =>
       postJson(`${harness!.baseUrl}/api/app/operations/${operation}`, input);
     const listed = await api('workspace.list', {});
@@ -136,7 +134,7 @@ it.each(['corrupt', 'missing'] as const)(
     else await writeFile(databasePath, corruptBytes);
 
     for (let restart = 0; restart < 2; restart += 1) {
-      harness = await startNanoCoreHarness({ dataRoot, seedDemoWorkspace: false });
+      harness = await startNanoCoreHarness({ dataRoot });
       expect((await fetch(`${harness.baseUrl}/api/health`)).status).toBe(200);
       const healthy = await api('thread.create', {
         workspaceId: sibling.id,
@@ -194,7 +192,7 @@ it.each(['corrupt', 'missing'] as const)(
       }
     }
 
-    harness = await startNanoCoreHarness({ dataRoot, seedDemoWorkspace: false });
+    harness = await startNanoCoreHarness({ dataRoot });
     const membersAfter = await api('workspace.member-list', { workspaceId: sibling.id });
     expect(membersAfter.status).toBe(200);
     expect(await membersAfter.json()).toEqual(siblingMembers);

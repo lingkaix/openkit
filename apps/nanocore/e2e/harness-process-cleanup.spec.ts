@@ -137,8 +137,7 @@ test('writes harness output evidence when the owning test fails', async () => {
       import { startNanoCoreHarness } from ${JSON.stringify(harnessModulePath)};
       it('writes harness output evidence after failure', async () => {
         const harness = await startNanoCoreHarness({
-          seedDemoWorkspace: false,
-          env: {
+                    env: {
             NODE_OPTIONS: '--require ' + ${JSON.stringify(preloadPath)},
             SYNTHETIC_EVIDENCE_API_KEY: ${JSON.stringify(envMarker)},
           },
@@ -259,8 +258,7 @@ test('redacts ordinary credential syntax from both failure evidence streams', as
       import { startNanoCoreHarness } from ${JSON.stringify(harnessModulePath)};
       it(${JSON.stringify(testName)}, async () => {
         await startNanoCoreHarness({
-          seedDemoWorkspace: false,
-          env: { NODE_OPTIONS: '--require ' + ${JSON.stringify(preloadPath)} },
+                    env: { NODE_OPTIONS: '--require ' + ${JSON.stringify(preloadPath)} },
         });
       });`
     );
@@ -335,7 +333,7 @@ test.each(['running', 'restart'] as const)(
       import { startNanoCoreHarness } from ${JSON.stringify(harnessModulePath)};
       import { readPosixProcess } from ${JSON.stringify(processObservationModulePath)};
       it('disconnect with a replaced root', async () => {
-        let harness = await startNanoCoreHarness({ seedDemoWorkspace: false });
+        let harness = await startNanoCoreHarness();
         const dataRoot = harness.dataRoot;
         if (${JSON.stringify(boundary)} === 'restart') await harness.stop();
         renameSync(dataRoot, join(${JSON.stringify(fixtureRoot)}, 'original'));
@@ -343,7 +341,7 @@ test.each(['running', 'restart'] as const)(
         const markerPath = join(dataRoot, 'caller-marker');
         writeFileSync(markerPath, 'caller directory must survive');
         if (${JSON.stringify(boundary)} === 'restart') {
-          harness = await startNanoCoreHarness({ dataRoot, seedDemoWorkspace: false });
+          harness = await startNanoCoreHarness({ dataRoot });
         }
         writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
           core: readPosixProcess(harness.corePid), dataRoot, markerPath,
@@ -620,32 +618,30 @@ async function publishRecord(boundary) {
 }
 
 it('success boundary cleanup', async () => {
-  harness = await startNanoCoreHarness({ seedDemoWorkspace: false });
+  harness = await startNanoCoreHarness();
   await publishRecord('success');
 });
 
 it('test failure boundary cleanup', async () => {
-  harness = await startNanoCoreHarness({ seedDemoWorkspace: false });
+  harness = await startNanoCoreHarness();
   await publishRecord('test-failure');
   throw new Error('intentional harness cleanup boundary failure');
 });
 
 it('runner cancellation boundary cleanup', async () => {
-  harness = await startNanoCoreHarness({ seedDemoWorkspace: false });
+  harness = await startNanoCoreHarness();
   const restartDataRoot = harness.dataRoot;
   await harness.stop();
   harness = await startNanoCoreHarness({
     dataRoot: restartDataRoot,
-    seedDemoWorkspace: false,
-  });
+      });
 
   const callerDataRoot = join(process.env.OPENKIT_CLEANUP_RECORD_ROOT, 'caller-data-root');
   mkdirSync(callerDataRoot, { recursive: true });
   writeFileSync(join(callerDataRoot, 'caller-marker'), 'caller data must survive');
   externalHarness = await startNanoCoreHarness({
     dataRoot: callerDataRoot,
-    seedDemoWorkspace: false,
-  });
+      });
 
   await publishRecord('runner-cancellation');
   await new Promise(() => {});

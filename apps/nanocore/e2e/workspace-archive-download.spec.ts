@@ -81,41 +81,13 @@ describe('nanocore e2e workspace archive download', () => {
       const httpTar = zstdDecompressSync(bytes);
       const cliTar = zstdDecompressSync(cliBytes);
       expect(cliTar).toEqual(httpTar);
-      expect(tarEntryNames(cliTar)).toEqual(tarEntryNames(httpTar));
-      expect(tarEntryNames(httpTar).length).toBeGreaterThan(0);
+      expect(cliTar.includes(Buffer.from('openkit-workspace-export.json'))).toBe(true);
       expect((await stat(destinationPath)).mode & 0o777).toBe(0o600);
     } finally {
       await rm(localRoot, { recursive: true, force: true });
     }
   });
 });
-
-/** Names every tar member so a person can see that both downloads unpacked to the same archive. */
-function tarEntryNames(tar: Buffer): string[] {
-  const names: string[] = [];
-  let offset = 0;
-  let paxPath: string | undefined;
-  while (offset + 512 <= tar.byteLength) {
-    const header = tar.subarray(offset, offset + 512);
-    offset += 512;
-    if (header.every((byte) => byte === 0)) break;
-    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
-    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
-    const sizeOctal = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
-    const size = Number.parseInt(sizeOctal || '0', 8);
-    const typeFlag = header[156];
-    const body = tar.subarray(offset, offset + size);
-    offset += Math.ceil(size / 512) * 512;
-    if (typeFlag === 120) {
-      const match = / path=([^\n]+)\n/.exec(body.toString('utf8'));
-      if (match) paxPath = match[1];
-      continue;
-    }
-    names.push(paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName));
-    paxPath = undefined;
-  }
-  return names;
-}
 
 /**
  * Parses one JSON response and asserts a partial object match.

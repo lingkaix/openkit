@@ -93,7 +93,7 @@ describe('nanocore e2e config loading', () => {
   });
 
   it('unlocks encrypted-file vault from config and degrades safely after a wrong-key restart', async () => {
-    harness = await startNanoCoreHarness({ seedDemoWorkspace: false });
+    harness = await startNanoCoreHarness();
     const dataRoot = harness.dataRoot;
 
     await harness.stop();
@@ -108,7 +108,7 @@ describe('nanocore e2e config loading', () => {
       })
     );
 
-    harness = await startNanoCoreHarness({ dataRoot, seedDemoWorkspace: false });
+    harness = await startNanoCoreHarness({ dataRoot });
     const available = await fetch(`${harness.baseUrl}/api/app/operations/vault.status`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -123,7 +123,7 @@ describe('nanocore e2e config loading', () => {
 
     await harness.stop();
     writeFileSync(vaultKeyFilePath, Buffer.alloc(32, 8));
-    harness = await startNanoCoreHarness({ dataRoot, seedDemoWorkspace: false });
+    harness = await startNanoCoreHarness({ dataRoot });
     const locked = await fetch(`${harness.baseUrl}/api/app/operations/vault.status`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

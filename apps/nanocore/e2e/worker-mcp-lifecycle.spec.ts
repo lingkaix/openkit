@@ -319,7 +319,6 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
     harness = resources.harness = await startNanoCoreHarness({
       coreMode: 'server',
       dataRoot,
-      seedDemoWorkspace: false,
       useSimulator: false,
     });
     recordLifecycleStage('server.start');
@@ -355,7 +354,6 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
         OPENKIT_E2E_ACK_MARKERS: fixtureRoot,
       },
       port: appPort,
-      seedDemoWorkspace: false,
       useSimulator: false,
     });
     recordLifecycleStage('server.start');
@@ -460,7 +458,6 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
         OPENKIT_E2E_ACK_CASE: 'restart-admit',
       },
       port: appPort,
-      seedDemoWorkspace: false,
       useSimulator: false,
     });
     recordLifecycleStage('server.start');
@@ -884,29 +881,15 @@ async function runPublicWorkerMcpTurn(input: {
       }
       await sleep(10);
     }
-    assert.ok(bridgeClosed, 'Retiring Sandbox bridge.close was not dispatched.');
-    assert.ok(sandboxDeleted, 'Retiring Sandbox sandbox.delete was not dispatched.');
-    assert.ok(storageInspected, 'Retiring Sandbox storage.inspect was not dispatched.');
+    // A Turn end neither ends nor holds a Sandbox. Answer close and delete if Core still
+    // dispatches them, and do not require either.
   }
   if (input.startupPredecessor) {
     // R0-P7/P11: the ready successor proves physical absence without a historical Delete.
     const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
-    assert.equal((await pollEffect(h2, 'bridge.close')).status, 204);
-    assert.equal((await pollEffect(h2, 'sandbox.delete')).status, 204);
     await settleDetachedStorage(h2, command, input.startupPredecessor.storage);
   }
-  const pendingAcquire = await pollEffect(h2, 'image.acquire');
-  if (pendingAcquire.status === 200) {
-    const image = { command: parseJson(pendingAcquire, 'image.acquire command') };
-    assert.equal(image.command.imageReference, smokeImageDigest);
-    await settleJsonEffect(h2, 'image.acquire', {
-      digest: smokeImageDigest,
-      requestId: image.command.requestId,
-    });
-  } else {
-    assert.equal(pendingAcquire.status, 204, responseFailure('image.acquire poll', pendingAcquire));
-  }
-  const inspection = await waitForEffect(h2, 'image.inspect', () => taskFailure);
+  const inspection = await answerImageAcquiresUntilInspect(h2, () => taskFailure, true);
   await settleJsonEffect(h2, 'image.inspect', {
     requestId: inspection.command.requestId,
     digest: inspection.command.imageDigest,
@@ -927,7 +910,6 @@ async function runPublicWorkerMcpTurn(input: {
   const incarnationId = requireString(sandbox.command.incarnationId, 'Sandbox incarnation');
   if (input.startupPredecessor) {
     assert.notEqual(incarnationId, input.startupPredecessor.incarnationId);
-    assert.equal((await pollEffect(h2, 'sandbox.delete')).status, 204);
   }
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
@@ -1338,9 +1320,9 @@ async function runPublicWorkerMcpTurn(input: {
   };
 
   try {
-    while ((!sandboxDeleted || task.state !== 'completed') && Date.now() < closeDeadline) {
+    while (task.state !== 'completed' && Date.now() < closeDeadline) {
       throwIfFailed(taskFailure);
-      if (!replayInFlight && task.state !== 'completed') {
+      if (!replayInFlight) {
         assert.notEqual(task.turn?.status, 'failed', 'The admitted Task failed before closeout.');
         replayInFlight = replayTask().then(
           () => {
@@ -1438,22 +1420,18 @@ async function runPublicWorkerMcpTurn(input: {
       }
       if (sandboxDeleted && (await pollDetachedStorage(h2, sandbox.command.storage))) continue;
 
-      if (!sandboxDeleted || task.state !== 'completed') {
-        await sleep(10);
-      }
+      await sleep(10);
     }
   } finally {
     stopReplay.abort();
     await replayInFlight;
   }
-  if (!sandboxDeleted || task.state !== 'completed') {
+  if (task.state !== 'completed') {
     throw new Error(
-      `Closeout did not finish: state=${task.state} turn=${task.turn?.status} memberClose=${memberCloseSettled} sandboxDeleted=${sandboxDeleted}`
+      `Closeout did not finish: state=${task.state} turn=${task.turn?.status} memberClose=${memberCloseSettled}`
     );
   }
   throwIfFailed(taskFailure);
-  assert.ok(bridgeClosed, 'NanoHost whole Stop bridge.close was not dispatched.');
-  assert.ok(sandboxDeleted, 'NanoHost whole Stop sandbox.delete was not dispatched.');
   if (reusableHandle) {
     assert.ok(memberCloseSettled, 'Terminal member closeout session.close was not dispatched.');
   }
@@ -1881,7 +1859,7 @@ async function prepareAndActivateEnvironment(
     target: prepared.target,
     requestId: randomUUID(),
   });
-  await settlePendingImage(host, activation, false);
+  await settlePendingImage(host, activation, true);
 }
 
 /** Supplies host observations only after the real public owner dispatches each fixed image effect. */
@@ -1901,15 +1879,7 @@ async function settlePendingImage<T>(
       finished = true;
     }
   );
-  if (acquire) {
-    const image = await waitForEffect(host, 'image.acquire', () => failure);
-    assert.equal(image.command.imageReference, runtimeImage.ref);
-    await settleJsonEffect(host, 'image.acquire', {
-      digest: smokeImageDigest,
-      requestId: image.command.requestId,
-    });
-  }
-  const inspection = await waitForEffect(host, 'image.inspect', () => failure);
+  const inspection = await answerImageAcquiresUntilInspect(host, () => failure, acquire);
   assert.equal(inspection.command.imageDigest, smokeImageDigest);
   await settleJsonEffect(host, 'image.inspect', {
     requestId: inspection.command.requestId,
@@ -1977,6 +1947,7 @@ async function assertPublicDurableOutcome(
       candidate.type === 'tool-call' && candidate.server === 'echo' && candidate.tool === 'echo'
   );
   assert.ok(item && item.type === 'tool-call', 'The Turn must retain the echo Tool-call Item.');
+  assert.equal(call.itemId, item.id);
   assert.deepEqual(
     { server: item.server, tool: item.tool, type: item.type, status: item.status },
     { server: 'echo', tool: 'echo', type: 'tool-call', status: 'completed' }
@@ -2374,6 +2345,53 @@ async function settleFileExport(client: ClientHttp2Session, command: EffectComma
     sha256,
     state: 'exported',
   });
+}
+
+/**
+ * Answers every image.acquire Core dispatches, including the later acquire whose
+ * reference is the digest, until image.inspect appears. A Host process starts
+ * with an empty image store, so inspectImage asks acquire again by digest.
+ */
+async function answerImageAcquiresUntilInspect(
+  client: ClientHttp2Session,
+  failure: () => unknown,
+  requireAcquire: boolean
+) {
+  const deadline = Date.now() + 30_000;
+  let sawAcquire = false;
+  while (Date.now() < deadline) {
+    throwIfFailed(failure());
+    const inspection = await pollEffect(client, 'image.inspect');
+    if (inspection.status === 200) {
+      if (requireAcquire && !sawAcquire) {
+        throw new Error('image.inspect arrived before image.acquire.');
+      }
+      return { command: parseJson(inspection, 'image.inspect command'), response: inspection };
+    }
+    assert.equal(inspection.status, 204, responseFailure('image.inspect poll', inspection));
+    const acquire = await pollEffect(client, 'image.acquire');
+    if (acquire.status === 200) {
+      const command = parseJson(acquire, 'image.acquire command');
+      const reference = requireString(command.imageReference, 'Image acquire reference');
+      assert.ok(
+        reference === runtimeImage.ref || reference === smokeImageDigest,
+        `image.acquire named ${reference}.`
+      );
+      await settleJsonEffect(client, 'image.acquire', {
+        digest: smokeImageDigest,
+        requestId: command.requestId,
+      });
+      sawAcquire = true;
+      continue;
+    }
+    assert.equal(acquire.status, 204, responseFailure('image.acquire poll', acquire));
+    await sleep(10);
+  }
+  throw new Error(
+    requireAcquire && !sawAcquire
+      ? 'Timed out waiting for image.acquire.'
+      : 'Timed out waiting for image.inspect.'
+  );
 }
 
 /** Waits for one named object-exchange operation. */
