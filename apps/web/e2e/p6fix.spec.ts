@@ -11,7 +11,17 @@ import {
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, type Item, ItemSchema, ProductTurnSchema } from '@openkit/protocol';
 import { expect, type Locator, type Page, test } from '@playwright/test';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  accepted,
+  completeTurn,
+  toolResult,
+} from '../../nanocore/src/test-support/outside-host.js';
+import {
+  type IsolatedWebStack,
+  ownerCookie,
+  signInStandInOwner,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 // P6-FIX / U11–U12: preserve a later focus choice and offer useful, identifier-safe history.
 // The simulator owns bootstrap/records; controlled HTTP projections keep UI cases deterministic.
@@ -25,7 +35,8 @@ test.beforeEach(() => {
 });
 
 test.beforeAll(async () => {
-  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  test.setTimeout(180_000);
+  stack = await startWorkerWebStack();
 });
 test.afterEach(async ({ page }) => {
   await page.unrouteAll({ behavior: 'wait' });
@@ -46,10 +57,36 @@ async function fixture(
     padding?: boolean;
   } = {}
 ) {
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
-  const workspace = (await client.operations['workspace.list']({})).items[0]?.workspace;
-  if (!workspace) throw new Error('The disposable simulator must admit a Workspace.');
-  const ws = workspace.id;
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+  const ws = stack.demo?.workspaceId;
+  if (!ws) throw new Error('The server stack created no Demo Workspace.');
+  const host = stack.host;
+  if (!host) throw new Error('The server stack prepared no stand-in Host.');
+  if (options.needs) {
+    host.worker = async (turn) => {
+      await turn.start();
+      toolResult(
+        await turn.tool('openkit-work', 'work_input_request', {
+          requestId: randomUUID(),
+          prompt: 'Which summary tone should the Worker use?',
+          questions: [
+            {
+              id: 'tone',
+              header: 'Tone',
+              question: 'Which summary tone should the Worker use?',
+              options: null,
+              isOther: false,
+              isSecret: false,
+            },
+          ],
+        })
+      );
+      turn.say('The work is done.');
+      accepted(await turn.finish());
+    };
+  } else {
+    host.worker = completeTurn;
+  }
   const thread = await client.operations['thread.create']({
     workspaceId: ws,
     name: 'Release review',
@@ -60,7 +97,7 @@ async function fixture(
     workspaceId: ws,
     threadId: thread.id,
     agentId: 'agent_codex_host',
-    modelId: 'reasoning',
+    modelId: 'smart',
     input: 'Prepare a release note for the acceptance reader.',
   });
   await expect
@@ -68,7 +105,9 @@ async function fixture(
       async () =>
         (
           await client.operations['thread.items']({ workspaceId: ws, threadId: thread.id })
-        ).items.some((item) => item.type === 'command-execution'),
+        ).items.some((item) =>
+          options.needs ? item.type === 'user-input-request' : item.type === 'assistant-message'
+        ),
       { timeout: 30_000 }
     )
     .toBe(true);
@@ -80,8 +119,7 @@ async function fixture(
     await client.operations['thread.items']({ workspaceId: ws, threadId: thread.id })
   ).items;
   const question = nativeItems.find((item) => item.type === 'user-input-request');
-  if (options.needs && !question)
-    throw new Error('The existing simulator must produce its pending question.');
+  if (options.needs && !question) throw new Error('The Worker must produce its pending question.');
   const viewer = admitted.viewerUserId;
   if (!viewer) throw new Error('The admitted response must name the current viewer.');
   const at = new Date(Date.now() - 60_000).toISOString();
@@ -210,6 +248,7 @@ async function fixture(
   const apiTurn = () =>
     ProductTurnSchema.parse({
       ...turn,
+      items: [],
       status: state.status,
       startedAt: at,
       completedAt: state.status === 'running' ? null : at,
@@ -277,7 +316,7 @@ async function fixture(
   const chosen =
     catalog.targets.find((t) => t.kind === 'new-task-worker' || t.kind === 'warm-worker') ??
     catalog.targets[0];
-  if (!chosen) throw new Error('The simulator must supply a conversation target.');
+  if (!chosen) throw new Error('The running Core must supply a conversation target.');
   const methods: OperationId[] = [
     'thread.timeline',
     'thread.dashboard',
@@ -399,6 +438,7 @@ async function fixture(
 
 async function open(page: Page, options: Parameters<typeof fixture>[1] = {}) {
   const f = await fixture(page, options);
+  await signInStandInOwner(stack, page);
   await page.goto(f.url);
   await expect(page.getByText(CLAIM, { exact: true })).toBeVisible({ timeout: 20_000 });
   return f;

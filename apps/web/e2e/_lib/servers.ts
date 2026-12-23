@@ -486,6 +486,16 @@ export function ownerCookie(stack: IsolatedWebStack): { cookie: string } {
 export async function signInStandInOwner(stack: IsolatedWebStack, page: Page): Promise<void> {
   const owner = stack.owner;
   if (!owner) throw new Error('The server stack created no owner session.');
+  const cookie = owner.session.cookie;
+  if (cookie) {
+    await page.context().addCookies(
+      cookie.split('; ').flatMap((part) => {
+        const eq = part.indexOf('=');
+        if (eq <= 0) return [];
+        return [{ name: part.slice(0, eq), value: part.slice(eq + 1), url: stack.webUrl }];
+      })
+    );
+  }
   await page.goto(stack.webUrl);
   const workspace = page.getByRole('main', { name: 'Workspace' });
   const email = page.getByRole('textbox', { name: 'Email' });
