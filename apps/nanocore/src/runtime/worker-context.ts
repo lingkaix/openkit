@@ -339,21 +339,15 @@ export async function prepareWorkerContext(
   };
 }
 
-/** Changes files of a Workspace. It waits while the whole deployment is copied. */
+/** Changes files of a Workspace for a Worker. It waits while a backup of them is made. */
 export function inWorkspace<T>(
   dataRoot: string,
   workspaceId: string,
-  change: () => Promise<T>
+  change: () => Promise<T>,
+  signal?: AbortSignal
 ): Promise<T> {
   const client = getCoreStorageClient(dataRoot);
-  return client.asFileWriter(async () => {
-    const leave = client.enterWorkspace(workspaceId);
-    try {
-      return await change();
-    } finally {
-      leave();
-    }
-  });
+  return client.asFileWriter(() => client.inWorkspace(workspaceId, change, { signal }));
 }
 
 /** The rights that a Worker reads with: those of its person, less what a Policy closes to its Agent. */

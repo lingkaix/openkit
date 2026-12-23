@@ -117,13 +117,13 @@ type CoreKnowledgeHandlers = Pick<
     | 'knowledge.notebook.restore'
   >;
 
-/** Proof token showing the caller already joined `enterWorkspace` and the Knowledge write gate. */
+/** Proof token showing the caller is already in the Workspace and has the Knowledge write gate. */
 export interface WorkspaceKnowledgeWriteAdmission {
   readonly workspaceId: string;
 }
 
 /**
- * Joins the shared Workspace freeze gate (`enterWorkspace`) before resolving any Workspace target
+ * Enters the Workspace, after a backup of it that is being made, before resolving any Workspace target
  * or touching any file/Git object, and serializes in-process Knowledge mutations for that Workspace.
  */
 export async function withWorkspaceKnowledgeWrite<T>(
@@ -131,14 +131,9 @@ export async function withWorkspaceKnowledgeWrite<T>(
   workspaceId: string,
   fn: (admission: WorkspaceKnowledgeWriteAdmission) => Promise<T>
 ): Promise<T> {
-  const leave = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
-  try {
-    return await withNotebookGate(dataRoot, { kind: 'workspace', workspaceId }, () =>
-      fn({ workspaceId })
-    );
-  } finally {
-    leave();
-  }
+  return getCoreStorageClient(dataRoot).inWorkspace(workspaceId, () =>
+    withNotebookGate(dataRoot, { kind: 'workspace', workspaceId }, () => fn({ workspaceId }))
+  );
 }
 
 function sha256Digest(bytes: Uint8Array | string): string {

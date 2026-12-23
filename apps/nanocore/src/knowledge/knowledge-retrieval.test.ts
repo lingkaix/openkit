@@ -271,21 +271,21 @@ it('keeps a good index when the question is cancelled during the search', async 
   }
 });
 
-it('writes no index while the Workspace is frozen', async () => {
+it('waits with its index while the Workspace is frozen, as it is for a backup', async () => {
   const notebook = notebookOf(1);
   // A freeze closes the database, which another open connection would prevent.
   fixture.workspace.close();
   fixture.core.close();
+  const searches: ReturnType<typeof retrieveKnowledge>[] = [];
   await getCoreStorageClient(fixture.dataRoot).withWorkspaceFreeze(
     fixture.workspaceId,
     async () => {
-      await expect(retrieveKnowledge(asker(), { query: 'ferry' }, notebook)).rejects.toMatchObject({
-        code: 'workspace_frozen',
-      });
+      searches.push(retrieveKnowledge(asker(), { query: 'ferry' }, notebook));
+      await new Promise((resolve) => setTimeout(resolve, 200));
       expect(existsSync(indexes())).toBe(false);
     }
   );
-  expect((await retrieveKnowledge(asker(), { query: 'ferry' }, notebook)).selected).toHaveLength(1);
+  expect((await searches[0]!).selected).toHaveLength(1);
 });
 
 it('refuses an index that disagrees with the pages', async () => {

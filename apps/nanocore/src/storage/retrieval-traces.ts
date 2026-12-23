@@ -46,16 +46,13 @@ export async function writeRetrievalTrace(
     resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
     retrievalTraceRelativePath(reference)
   );
-  const leave = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
-  try {
-    await withTrackedFileWork(() =>
+  await getCoreStorageClient(dataRoot).inWorkspace(workspaceId, () =>
+    withTrackedFileWork(() =>
       fileWorkerWriteAtomic(path, JSON.stringify(writeRetainedV1(trace)), {
         createDirs: true,
         createOnly: true,
       })
-    );
-  } finally {
-    leave();
-  }
+    )
+  );
   return reference;
 }

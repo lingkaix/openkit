@@ -395,9 +395,36 @@ export class CoreStorageClient {
    * after it entered, never before; the worker compares it with Core at each use.
    */
   enterWorkspace(workspaceId: string): () => void {
-    if ((this.pauses > 0 && !this.isInFileWriter()) || this.insideOf(workspaceId).freezes > 0)
+    if (!this.isWorkspaceOpen(workspaceId))
       throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
     return this.enter(workspaceId);
+  }
+
+  /**
+   * Runs one change of files as `enterWorkspace` admits it, but waits for the end of a freeze. Every
+   * Workspace is frozen for its daily backup, and work that no person can simply repeat must not fail
+   * from that. A freeze waits for each change inside, so a change must not start another one with this.
+   */
+  async inWorkspace<T>(
+    workspaceId: string,
+    change: () => Promise<T>,
+    options: { readonly signal?: AbortSignal | undefined } = {}
+  ): Promise<T> {
+    const deadline = this.resolveSubmissionDeadline(undefined);
+    const mayEnter = () => this.isWorkspaceOpen(workspaceId) || !hasRemainingTime(deadline);
+    // The last look and the entry are one step, so no freeze can begin between them.
+    while (!mayEnter()) await this.waitUntil(mayEnter, deadline, options.signal);
+    const leave = this.enterWorkspace(workspaceId);
+    try {
+      return await change();
+    } finally {
+      leave();
+    }
+  }
+
+  private isWorkspaceOpen(workspaceId: string): boolean {
+    const isPaused = this.pauses > 0 && !this.isInFileWriter();
+    return !isPaused && !(this.inside.get(workspaceId)?.freezes ?? 0);
   }
 
   /**

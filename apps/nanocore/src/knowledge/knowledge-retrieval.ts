@@ -255,12 +255,9 @@ async function rank(
       };
       if (ownerScope.kind !== 'workspace') return publishAndSearch();
       // The index is stored with the Workspace, so it waits like every other writer of its files.
-      const leave = getCoreStorageClient(dataRoot).enterWorkspace(ownerScope.workspaceId);
-      try {
-        return await publishAndSearch();
-      } finally {
-        leave();
-      }
+      return getCoreStorageClient(dataRoot).inWorkspace(ownerScope.workspaceId, publishAndSearch, {
+        signal,
+      });
     });
   searches.set(key, search);
   try {

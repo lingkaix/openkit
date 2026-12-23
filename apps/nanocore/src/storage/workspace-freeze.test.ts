@@ -171,6 +171,23 @@ it('waits for a writer of files inside, and admits no new one', async () => {
   client.enterWorkspace(fixture.workspaceId)();
 });
 
+it('lets a change that no person can repeat wait for the end of a freeze', async () => {
+  const order: string[] = [];
+  const change = (name: string, signal?: AbortSignal) =>
+    client.inWorkspace(fixture.workspaceId, async () => order.push(name), { signal });
+  let changes: Promise<unknown>[] = [];
+  const stop = new AbortController();
+  await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
+    changes = [change('changed'), change('stopped', stop.signal).catch(() => order.push('left'))];
+    await delay(30);
+    stop.abort();
+    await changes[1];
+    order.push('frozen');
+  });
+  await Promise.all(changes);
+  expect(order).toEqual(['left', 'frozen', 'changed']);
+});
+
 it('A-STO-34: a copy of the deployment waits for every writer of files, and lets no new one begin', async () => {
   const order: string[] = [];
   let finish = () => {};
