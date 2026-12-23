@@ -106,7 +106,8 @@ export const threadMessageOperations = defineOwnerStorageOperations('History', {
           agentId: null,
           agentProfileId: null,
           configVersion: null,
-          externallyInfluenced: ingress === 'remote-mcp',
+          // The Item marks the Turn when it came from outside.
+          externallyInfluenced: false,
           startedAt: now,
           completedAt: null,
           durationMs: null,

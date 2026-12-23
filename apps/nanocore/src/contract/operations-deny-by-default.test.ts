@@ -27,6 +27,7 @@ const DIGEST = `sha256:${'0'.repeat(64)}`;
 
 /** Well-formed members of the inputs whose rules a JSON schema cannot state. */
 const WELL_FORMED: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+  'artifact.import-inline': { contentBase64: '', byteLength: 0 },
   'automation.create': { intervalSeconds: 60 },
   'catalog.skill-candidate-submit': {
     tree: [{ kind: 'file', path: 'SKILL.md', contentBase64: 'IyBTa2lsbA==' }],

@@ -123,10 +123,14 @@ describe('a message about finished work', () => {
       actor: { kind: 'user', id: team.owner.userId },
       text,
     });
-    const turn = (
-      await colleague.use('turn_read', { workspaceId, threadId, turnId: answer.turnId })
-    ).answer;
-    expect(turn).toMatchObject({ status: 'completed', agentId: null, error: null });
+    const turnOf = async (turnId: string) =>
+      (await colleague.use('turn_read', { workspaceId, threadId, turnId })).answer;
+    expect(await turnOf(answer.turnId)).toMatchObject({
+      status: 'completed',
+      agentId: null,
+      error: null,
+      externallyInfluenced: true,
+    });
 
     // The Thread takes the next message at once, also from another person.
     const next = (await append(colleague, threadId, 'I read them.')).answer;
@@ -137,6 +141,9 @@ describe('a message about finished work', () => {
     expect(read.find(({ id }: { id: string }) => id === next.itemId).actor.id).toBe(
       team.member.userId
     );
+    // What a person writes in OpenKit itself does not count as written from outside.
+    const byHand = await own(team.member, 'thread.message-append', { threadId, text: 'So did I.' });
+    expect(await turnOf(byHand.turnId)).toMatchObject({ externallyInfluenced: false });
     expect(provider.requests).toEqual([]);
   });
 

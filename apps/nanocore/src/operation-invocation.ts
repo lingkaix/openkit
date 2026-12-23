@@ -64,12 +64,17 @@ export function createOperationEngine<const T extends Partial<OperationImplement
       : undefined;
     if (definition?.binding !== 'json')
       throw new OperationError('unsupported_operation', 'Unknown operation.', 400);
-    if (!Object.hasOwn(implementations, id))
-      throw new OperationError('operation_unavailable', 'This operation is not available.', 503);
-    const implementation = implementations[id] as OperationImplementations[K];
     return await withMainLoopOperation(id, async () => {
       const admission = await prepareOperation(owner, definition, value, entry);
       return await admission.run(async ({ input, context: admitted }) => {
+        // Only a caller who may use the operation learns that this server does not run it.
+        if (!Object.hasOwn(implementations, id))
+          throw new OperationError(
+            'operation_unavailable',
+            'This operation is not available.',
+            503
+          );
+        const implementation = implementations[id] as OperationImplementations[K];
         const context: { scope?: AdmittedOperationScope } & AdmittedOperation['context'] = {
           ...admitted,
         };
