@@ -50,7 +50,8 @@ import {
   recordInputConsumed,
   submittedInput,
 } from './turn-commands.js';
-import { listTurnObservations } from './turn-observations.js';
+import { TURN_OBSERVATION_LIMITS } from './turn-observation-records.js';
+import { listTurnObservations, recordTurnObservations } from './turn-observations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from './work-history-writes.js';
 import { createWorkerHarnessBroker, HarnessCommandUnsentError } from './worker-harness-broker.js';
@@ -1907,11 +1908,11 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     await envDuringReply.stopEnv();
   });
 
-  it('keeps what the Worker observes with its Turn, and only describes it in the control receipt', async () => {
-    // Two parts. The second content holds a credential in its second part.
-    const contents = ['', OBSERVED_CREDENTIAL].map((end) =>
-      Buffer.from(`${'observed '.repeat(6_000)}${end}`)
-    );
+  /** Runs a Turn in which the Worker observes these contents of two parts each. */
+  async function observing(
+    contents: readonly Buffer[],
+    prepare: (env: ReturnType<typeof setupRealShimEnvironment>, turnId: string) => Promise<void>
+  ) {
     const env = setupRealShimEnvironment({
       onInputReceived: ({ runtimeCapture }) => {
         contents.forEach((body, index) => {
@@ -1943,6 +1944,24 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
       },
     });
     const task = await env.admitTask('Observe this.');
+    await prepare(env, task.turnId);
+
+    // Core stores each receipt of an observation, and the Worker loses the first answer to each.
+    const client = getCoreStorageClient(env.fixture.dataRoot);
+    const write = client.write.bind(client) as (...call: unknown[]) => Promise<unknown>;
+    const lost = new Set<string>();
+    const spy = vi.spyOn(client, 'write').mockImplementation(async (...call: unknown[]) => {
+      const answer = await write(...call);
+      const { op } = call[1] as { readonly op: string };
+      const { recordJson } = call[2] as { readonly recordJson?: string };
+      if (op !== 'execution.worker-control.accept-record' || !recordJson) return answer;
+      const { event, sequence } = JSON.parse(recordJson);
+      if (!event?.type.startsWith('observation.') || lost.has(sequence)) return answer;
+      lost.add(sequence);
+      throw new Error('The answer of the storage was lost.');
+    });
+    stoppers.push(() => spy.mockRestore());
+
     await env.runner.turnExecution.begin(task, {
       requestId: task.requestId,
       modelId: 'smart',
@@ -1952,23 +1971,8 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     });
     const finished = await env.waitForTerminal(task.turnId);
     expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
-
-    const kept = (await listTurnObservations(env.coreHistory, task.turnId))!.filter(
-      ({ obs }) => obs === 'worker-shim'
-    );
-    const partsOf = (id: string) =>
-      kept
-        .filter(({ parent }) => parent === id)
-        .map(({ body }) =>
-          body && 'representation' in body.reference ? body.reference.body : null
-        );
-    expect(
-      Buffer.concat(partsOf('worker:obs-0').map((part) => Buffer.from(part!, 'base64')))
-    ).toEqual(contents[0]);
-    const [first, second] = partsOf('worker:obs-1');
-    expect(first).toBeTruthy();
-    expect(second).toBeNull();
-    expect(kept.at(-1)?.payload).toMatchObject({ withheld: 'credential-excluded' });
+    expect(lost.size).toBeGreaterThan(0);
+    const kept = (await listTurnObservations(env.coreHistory, task.turnId))!;
 
     await env.stopEnv();
     env.fixture.core.close();
@@ -1981,9 +1985,36 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
       .prepare(`SELECT record_json AS json FROM worker_control_records`)
       .all() as { readonly json: string }[];
     nanohost.close();
-    const parts = receipts
-      .map(({ json }) => JSON.parse(json))
-      .filter(({ event }) => event?.type === 'observation.content.chunk');
+    return {
+      kept,
+      receipts: receipts
+        .map(({ json }) => JSON.parse(json))
+        .filter(({ event }) => event?.type.startsWith('observation.')),
+    };
+  }
+
+  it('A-STO-95, A-FLT-60: keeps what the Worker observes with its Turn, also when it loses each answer once', async () => {
+    const part = 48 * 1024;
+    const whole = Buffer.from('observed '.repeat(6_000));
+    // The credential begins in the first part and ends in the second.
+    const secret = Buffer.concat([
+      whole.subarray(0, part - 9),
+      Buffer.from(OBSERVED_CREDENTIAL),
+      whole.subarray(0, 900),
+    ]);
+    const { kept, receipts } = await observing([whole, secret], async () => {});
+    const belowOf = (id: string) => kept.filter(({ parent }) => parent === id);
+    const [first, second, end] = belowOf('worker:obs-0');
+    const bytesOf = ({ body }: (typeof kept)[number] = first!) =>
+      Buffer.from(body && 'representation' in body.reference ? body.reference.body : '', 'base64');
+    expect(Buffer.concat([bytesOf(first), bytesOf(second)])).toEqual(whole);
+    expect(end).toMatchObject({ type: 'capture.published', payload: { chunkCount: 2 } });
+    // Content with a credential is left out as a whole, not only the part that shows it.
+    expect(belowOf('worker:obs-1').map(({ type, body }) => [type, body])).toEqual([
+      ['capture.content', undefined],
+      ['capture.unavailable', undefined],
+    ]);
+    const parts = receipts.filter(({ event }) => event.type === 'observation.content.chunk');
     expect(parts).toHaveLength(4);
     for (const { event } of parts) {
       expect(event.data).not.toHaveProperty('data');
@@ -1992,6 +2023,26 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
         sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
       });
     }
+  });
+
+  it('A-FLT-60: tells the Worker again that a full Turn keeps no more, and the Turn still ends as it should', async () => {
+    const content = Buffer.from('observed '.repeat(6_000));
+    const { kept, receipts } = await observing([content, content], async (env, turnId) => {
+      const fill = Array.from({ length: TURN_OBSERVATION_LIMITS.rows - 2 }, (_, n) => ({
+        id: `earlier-${n}`,
+        type: 'model.observed',
+        ts: '2026-12-23T00:00:00.000Z',
+        obs: 'nanocore' as const,
+        payload: {},
+      }));
+      expect(await recordTurnObservations(env.coreHistory, turnId, fill)).toBe('open');
+    });
+    expect(kept.filter(({ obs }) => obs === 'worker-shim')).toEqual([]);
+    expect(kept.at(-1)).toMatchObject({ payload: { reason: 'truncated' } });
+    // The Worker heard it, and sent nothing of either content.
+    expect(receipts).toMatchObject([
+      { observationOmitted: true, event: { type: 'observation.recorded' } },
+    ]);
   });
 
   it('ends interrupted when worker-shim stops live events/append delivery on interrupt with diagnostics.transcript=incomplete (review2-n2-d6dd876c6 B2)', async () => {

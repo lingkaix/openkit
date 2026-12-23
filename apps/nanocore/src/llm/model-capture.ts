@@ -4,7 +4,8 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
-import { type NewTurnObservation, recordTurnObservations } from '../runtime/turn-observations.js';
+import type { NewTurnObservation } from '../runtime/turn-observation-records.js';
+import { recordTurnObservations } from '../runtime/turn-observations.js';
 import {
   getTurnCaptureCoverage,
   type HistoryScope,

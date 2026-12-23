@@ -4,11 +4,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { TURN_OBSERVATION_LIMITS } from './turn-observation-records.js';
 import {
   listTurnObservations,
   recordObservationContent,
   recordTurnObservations,
-  TURN_OBSERVATION_LIMITS,
 } from './turn-observations.js';
 import { workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn } from './work-history-writes.js';
@@ -290,47 +290,140 @@ it('asks no provider for a Turn that has ended, and fails no work over a lost re
   fixture = createStorageFixture([OWNER.userId, OTHER.userId]);
 });
 
-it('takes announced content in order, once, and only when it is what was announced', async () => {
-  const { id } = await runningTurn();
-  const bytes = Buffer.from('The whole content.');
-  const announced = {
-    ...seen('native'),
-    payload: {
-      content: {
-        bytes: bytes.byteLength,
-        sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-        chunkCount: 2,
-      },
+/** An observation that announces content, and the parts of that content. */
+function announcing(id: string, parts: readonly string[], totalParts = parts.length) {
+  const bytes = Buffer.from(parts.join(''));
+  const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const content = { bytes: bytes.byteLength, sha256, chunkCount: totalParts };
+  return {
+    observation: { ...seen(id), payload: { content } },
+    part: (index: number, change: { data?: string | null; byteOffset?: number } = {}) => {
+      const data = change.data === undefined ? parts[index]! : change.data;
+      const start = Buffer.byteLength(parts.slice(0, index).join(''));
+      return {
+        observationId: id,
+        index,
+        byteOffset: change.byteOffset ?? start,
+        data: data === null ? null : Buffer.from(data).toString('base64'),
+      };
     },
   };
-  await recordTurnObservations(as(CORE_CALLER), id, [announced]);
-  const part = (index: number, data: Buffer | null) => ({
-    observationId: 'native',
-    index,
-    byteOffset: index * 9,
-    data: data && data.toString('base64'),
-  });
-  const record = (index: number, data: Buffer | null) =>
-    recordObservationContent(as(CORE_CALLER), id, part(index, data));
-  const [first, second] = [bytes.subarray(0, 9), bytes.subarray(9)];
+}
+const rowsOf = async (turnId: string) =>
+  (await listTurnObservations(as(OWNER), turnId))!.map(({ id, type, payload, body }) => ({
+    id,
+    type,
+    reason: payload.reason,
+    hasBody: body !== undefined,
+  }));
 
-  await expect(record(1, second)).rejects.toMatchObject({ code: 'conflict' });
-  expect(await record(0, first)).toBe('open');
+it('publishes announced content once, when all of it came in order and is what was announced', async () => {
+  const { id } = await runningTurn();
+  const native = announcing('native', ['The whole', ' content.']);
+  const core = as(CORE_CALLER);
+  expect(await recordTurnObservations(core, id, [native.observation])).toBe('open');
+  const record = (part: ReturnType<typeof native.part>) => recordObservationContent(core, id, part);
+
+  await expect(record(native.part(1))).rejects.toMatchObject({ code: 'conflict' });
+  await expect(record(native.part(0, { byteOffset: 1 }))).rejects.toMatchObject({
+    code: 'conflict',
+  });
+  expect(await record(native.part(0))).toBe('open');
   // The Worker sends a part again when it lost the answer.
-  expect(await record(0, first)).toBe('open');
-  await expect(record(0, second)).rejects.toMatchObject({ code: 'conflict' });
-  await expect(record(1, Buffer.from('something'))).rejects.toMatchObject({ code: 'conflict' });
-  expect(await record(1, second)).toBe('open');
-  await expect(record(2, second)).rejects.toMatchObject({ code: 'conflict' });
-  await expect(recordObservationContent(as(OWNER), id, part(1, second))).rejects.toMatchObject({
+  expect(await record(native.part(0))).toBe('open');
+  for (const wrong of [
+    native.part(0, { data: 'Something' }),
+    native.part(1, { data: ' contents' }),
+    native.part(1, { byteOffset: 8 }),
+  ])
+    await expect(record(wrong)).rejects.toMatchObject({ code: 'conflict' });
+  expect((await rowsOf(id)).map(({ id }) => id)).toEqual(['native', 'native/content/0']);
+  expect(await record(native.part(1))).toBe('open');
+  await expect(record({ ...native.part(1), index: 2 })).rejects.toMatchObject({ code: 'conflict' });
+  await expect(recordObservationContent(as(OWNER), id, native.part(1))).rejects.toMatchObject({
     code: 'forbidden',
   });
-  expect((await listTurnObservations(as(OWNER), id))?.map(({ id }) => id)).toEqual([
-    'native',
-    'native/content/0',
-    'native/content/1',
+
+  await endTurn(core, id, { outcome: 'completed' });
+  // What is kept is answered like the first time, also after the end.
+  expect(await record(native.part(1))).toBe('open');
+  expect(await recordTurnObservations(core, id, [native.observation])).toBe('open');
+  expect(await rowsOf(id)).toMatchObject([
+    { id: 'native' },
+    { id: 'native/content/0', hasBody: true },
+    { id: 'native/content/1', hasBody: true },
+    { id: 'native/content/end', type: 'capture.published' },
+  ]);
+});
+
+it('takes the room for all of the content when it is announced, or for none of it', async () => {
+  const { id } = await runningTurn();
+  const core = as(CORE_CALLER);
+  // The last observation that fits needs four rows. One more row stays free for the note.
+  const many = Array.from({ length: TURN_OBSERVATION_LIMITS.rows - 5 }, (_, n) => seen(`o${n}`));
+  const fits = announcing('fits', ['one', 'two']);
+  const late = announcing('late', ['one', 'two']);
+  expect(await recordTurnObservations(core, id, [...many, fits.observation])).toBe('open');
+  expect(await recordTurnObservations(core, id, [late.observation])).toBe('full');
+  // Another observer has filled the Turn, and what was let in still arrives in full.
+  for (const index of [0, 1, 1])
+    expect(await recordObservationContent(core, id, fits.part(index))).toBe('open');
+  expect(await recordObservationContent(core, id, late.part(0))).toBe('full');
+  expect(await recordTurnObservations(core, id, [fits.observation])).toBe('open');
+  const rows = await rowsOf(id);
+  expect(rows).toHaveLength(TURN_OBSERVATION_LIMITS.rows);
+  expect(rows.slice(-5).map(({ id, reason }) => reason ?? id)).toEqual([
+    'fits',
+    'truncated',
+    'fits/content/0',
+    'fits/content/1',
+    'fits/content/end',
   ]);
 
-  await endTurn(as(CORE_CALLER), id, { outcome: 'completed' });
-  expect(await record(1, second)).toBe('ended');
+  const other = await runningTurn();
+  const huge = announcing('huge', ['x']);
+  huge.observation.payload.content.bytes = TURN_OBSERVATION_LIMITS.bodies + 1;
+  expect(await recordTurnObservations(core, other.id, [huge.observation])).toBe('full');
+  expect(await rowsOf(other.id)).toMatchObject([{ reason: 'truncated' }]);
+});
+
+it('says why announced content is missing, and keeps nothing of it', async () => {
+  const { id } = await runningTurn();
+  const core = as(CORE_CALLER);
+  const [secret, refused, cut, empty] = ['secret', 'refused', 'cut', 'empty'].map((name) =>
+    announcing(name, name === 'empty' ? [] : ['one', 'two', 'three'])
+  );
+  const announced = [secret!, refused!, cut!, empty!];
+  await recordTurnObservations(
+    core,
+    id,
+    announced.map(({ observation }) => observation)
+  );
+  for (const { part } of announced.slice(0, 3))
+    expect(await recordObservationContent(core, id, part(0))).toBe('open');
+  // The second part holds a credential, so the first one can hold the beginning of it.
+  expect(await recordObservationContent(core, id, secret!.part(1, { data: null }))).toBe('open');
+  expect(await recordObservationContent(core, id, secret!.part(2))).toBe('open');
+  const content = { state: 'unavailable', reason: 'truncated' };
+  const report = (expectedObservationId: string) => ({
+    ...seen(`missing-${expectedObservationId}`),
+    parent: expectedObservationId,
+    payload: { content: { ...content, expectedObservationId } },
+  });
+  expect(await recordTurnObservations(core, id, [report('refused')])).toBe('open');
+  await expect(recordTurnObservations(core, id, [report('nobody')])).rejects.toMatchObject({
+    code: 'conflict',
+  });
+  await endTurn(core, id, { outcome: 'interrupted' });
+  expect(await recordObservationContent(core, id, cut!.part(1))).toBe('ended');
+
+  const rows = await rowsOf(id);
+  expect(rows.some(({ hasBody }) => hasBody)).toBe(false);
+  const endings = rows.filter(({ id }) => id.endsWith('/end'));
+  expect(Object.fromEntries(endings.map(({ id, type, reason }) => [id, reason ?? type]))).toEqual({
+    'empty/content/end': 'capture.published',
+    'secret/content/end': 'credential-excluded',
+    'refused/content/end': 'truncated',
+    'cut/content/end': 'capture-failed',
+  });
 });

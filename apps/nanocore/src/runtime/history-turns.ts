@@ -38,6 +38,7 @@ import {
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
+import { closeTurnObservations } from './turn-observation-records.js';
 import { recordTranscriptCheck, type WorkerTranscriptCheck } from './worker-transcript-evidence.js';
 
 /** Facts of a live Turn that its owner may still change. Lifecycle state is not one of them. */
@@ -368,6 +369,8 @@ export function endTurn(
       now: writer.now,
     });
   }
+
+  closeTurnObservations(writer.tx, turnId, writer.now);
 
   const row = requireTurn(writer, turnId);
   const completedAt = ending.completedAt ?? writer.now;

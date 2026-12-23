@@ -62,7 +62,7 @@ import {
   type TurnMetadata,
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
-import type { StoredTurnObservation } from '../runtime/turn-observations.js';
+import type { StoredTurnObservation } from '../runtime/turn-observation-records.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
@@ -7335,9 +7335,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
         const parsed = JSON.parse(row.record_json) as StoredTurnObservation & {
           readonly v?: unknown;
-          readonly keptBytes?: unknown;
+          readonly charged?: unknown;
         };
-        const { v: _v, keptBytes: _keptBytes, ...rest } = parsed;
+        const { v: _v, charged: _charged, ...rest } = parsed;
         return rest;
       });
 

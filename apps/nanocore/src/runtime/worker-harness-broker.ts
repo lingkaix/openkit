@@ -501,6 +501,7 @@ export function createWorkerHarnessBroker(deps: {
         readonly status: 'accepted' | 'replay';
         readonly nextExpectedSequence: number;
         readonly acceptedAt?: string | undefined;
+        readonly isObservationOmitted?: boolean | undefined;
       }
     | { readonly ok: false; readonly response: Response }
   > {
@@ -525,6 +526,9 @@ export function createWorkerHarnessBroker(deps: {
         status: result.status,
         nextExpectedSequence: result.nextExpectedSequence,
         ...(result.acceptedAt ? { acceptedAt: result.acceptedAt } : {}),
+        ...(result.status === 'replay'
+          ? { isObservationOmitted: result.isObservationOmitted }
+          : {}),
       };
     }
     if (result.status === 'conflict') {
@@ -1133,6 +1137,22 @@ export function createWorkerHarnessBroker(deps: {
         const receiptJson = canonicalJsonText(workerControlEventReceipt(record));
         const fingerprint = sha256Hex(receiptJson);
         const { event } = record;
+        /**
+         * Answers an event that is stored, the first time and each time that the Worker asks again
+         * because it lost the answer. The run of this live session then knows the event too.
+         */
+        const answerStored = (nextExpectedSequence: number, isOmitted: boolean) => {
+          // The Worker's transcript names the observation and never repeats its content.
+          if (event.type !== 'observation.content.chunk')
+            auth.session?.liveEventSequences.set(record.sequence, receiptJson);
+          // The Turn keeps no more observations. The Worker stops sending them and goes on.
+          return c.json(
+            isOmitted
+              ? observationOmissionAck(record.sequence)
+              : acceptedControlBody(nextExpectedSequence),
+            200
+          );
+        };
         let isObservationOmitted = false;
         if (event.type === 'input.consumed' || isWorkerObservation(event)) {
           let precheck: Awaited<ReturnType<typeof inspectWorkerControlSequenceOffMain>>;
@@ -1154,7 +1174,7 @@ export function createWorkerHarnessBroker(deps: {
             );
           }
           if (precheck.status === 'replay') {
-            return c.json(acceptedControlBody(precheck.nextExpectedSequence), 200);
+            return answerStored(precheck.nextExpectedSequence, precheck.isObservationOmitted);
           }
           if (precheck.status === 'conflict') {
             return c.json(
@@ -1216,17 +1236,21 @@ export function createWorkerHarnessBroker(deps: {
           sequence: record.sequence,
           fingerprint,
           recordKey: String(record.sequence),
-          recordJson: receiptJson,
+          // The answer is part of the receipt, so a repeat after any cut gets the same one.
+          recordJson: isObservationOmitted
+            ? canonicalJsonText({
+                ...(workerControlEventReceipt(record) as object),
+                observationOmitted: true,
+              })
+            : receiptJson,
           acceptedAt: new Date().toISOString(),
           replayOnly,
         });
         if (!persisted.ok) return persisted.response;
-        // The Worker's transcript names the observation and never repeats its content.
-        if (event.type !== 'observation.content.chunk')
-          auth.session?.liveEventSequences.set(record.sequence, receiptJson);
-        // The Turn keeps no more observations. The Worker stops sending them and goes on.
-        if (isObservationOmitted) return c.json(observationOmissionAck(record.sequence), 200);
-        return c.json(acceptedControlBody(persisted.nextExpectedSequence), 200);
+        return answerStored(
+          persisted.nextExpectedSequence,
+          persisted.isObservationOmitted ?? isObservationOmitted
+        );
       });
 
       app.post('/worker-control/final-status', async (c) => {

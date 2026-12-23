@@ -23,7 +23,7 @@ export type WorkerObservationKeeper = (event: WorkerObservationEvent) => Promise
 
 /**
  * Creates the keeper of one Worker. `secrets` are the credentials that this Worker holds. Content
- * with one of them is not kept, and its place says so.
+ * with one of them is not kept, also not in part, and a gap says so.
  */
 export function createWorkerObservationKeeper(
   history: HistoryScope,
@@ -44,6 +44,10 @@ export function createWorkerObservationKeeper(
           type: 'runtime.observed',
           ts: data.observedAt,
           obs: 'worker-shim',
+          // The content that the Worker announced earlier and does not send.
+          ...('expectedObservationId' in data.content && data.content.expectedObservationId
+            ? { parent: `worker:${data.content.expectedObservationId}` }
+            : {}),
           payload: { ...data },
         },
       ]);

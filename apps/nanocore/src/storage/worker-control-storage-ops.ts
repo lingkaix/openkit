@@ -62,7 +62,12 @@ type InspectSequenceInput = z.output<typeof InspectSequenceInputSchema>;
 /** Durable sequence inspection result returned before side-effecting handlers like `input.consumed`. */
 export type InspectWorkerControlSequenceResult =
   | { readonly status: 'fresh' }
-  | { readonly status: 'replay'; readonly nextExpectedSequence: number }
+  | {
+      readonly status: 'replay';
+      readonly nextExpectedSequence: number;
+      /** The first answer said that the observation was not kept. */
+      readonly isObservationOmitted: boolean;
+    }
   | { readonly status: 'conflict'; readonly code: 'sequence_conflict' | 'final_status_conflict' }
   | { readonly status: 'stale'; readonly code: 'worker_control_sequence_stale' }
   | { readonly status: 'lease_not_live' };
@@ -100,6 +105,8 @@ export type AcceptWorkerControlRecordResult =
       readonly status: 'replay';
       readonly nextExpectedSequence: number;
       readonly acceptedAt?: string | undefined;
+      /** The first answer said that the observation was not kept. */
+      readonly isObservationOmitted?: boolean | undefined;
     }
   | {
       readonly answerKey: string;
@@ -232,6 +239,27 @@ function readExistingFingerprintInTx(
   return row?.fingerprint ?? null;
 }
 
+/** Whether the receipt of an event says that its observation was not kept. */
+function wasObservationOmittedInTx(
+  readTx: {
+    get<Row = unknown>(sql: string, ...params: readonly unknown[]): Row | undefined;
+  },
+  launchId: string,
+  packageSnapshotId: string,
+  sequence: number
+): boolean {
+  return (
+    readTx.get(
+      `SELECT 1 FROM worker_control_records
+       WHERE launch_id = ? AND package_snapshot_id = ? AND operation = 'event_append'
+         AND record_key = ? AND json_extract(record_json, '$.observationOmitted') = 1`,
+      launchId,
+      packageSnapshotId,
+      String(sequence)
+    ) !== undefined
+  );
+}
+
 /** Sealed Execution operations for durable Worker-Control receipts and sequences on `nanohost.sqlite`. */
 export const workerControlStorageOperations = defineOwnerStorageOperations('Execution', {
   lookupSessionByToken: {
@@ -339,6 +367,12 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
             launchId,
             packageSnapshotId,
             streamOperation
+          ),
+          isObservationOmitted: wasObservationOmittedInTx(
+            ctx.tx,
+            launchId,
+            packageSnapshotId,
+            input.sequence
           ),
         };
       }
@@ -576,6 +610,12 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
             launchId,
             packageSnapshotId,
             streamOperation
+          ),
+          isObservationOmitted: wasObservationOmittedInTx(
+            ctx.readTx,
+            launchId,
+            packageSnapshotId,
+            input.sequence
           ),
         };
       }
