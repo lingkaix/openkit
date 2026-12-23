@@ -585,20 +585,6 @@ export function mergeAdapterCostRates(
   };
 }
 
-/**
- * Returns whether all four adapter USD rates are known and finite.
- *
- * @param effective Merged catalog and authored metadata.
- * @param inherited Optional real stock, template, or pair rates.
- * @returns True when input, output, cache read, and cache write are finite nonnegative numbers.
- */
-export function hasCompleteCostRates(
-  effective: EffectiveModelMetadata,
-  inherited?: AdapterCostRates
-): boolean {
-  return mergeAdapterCostRates(inherited, effective).complete;
-}
-
 /** Closed transcription supply reasons. */
 export type TranscriptionUnavailableReason =
   | 'provider_profile_absent'

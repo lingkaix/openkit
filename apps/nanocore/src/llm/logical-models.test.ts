@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import { ProviderRegistry } from '../providers/registry.js';
 import {
   assertConfiguredModelsHaveKnownContext,
-  hasCompleteCostRates,
   mergeAdapterCostRates,
   resolveEffectiveModelMetadata,
   resolveHarnessLogicalModelCatalog,
@@ -852,7 +851,8 @@ describe('resolveLogicalModelCatalog', () => {
       )
     ).not.toThrow();
     expect(
-      hasCompleteCostRates(
+      mergeAdapterCostRates(
+        undefined,
         resolveEffectiveModelMetadata(
           profile({
             id: 'orca-custom',
@@ -863,7 +863,7 @@ describe('resolveLogicalModelCatalog', () => {
           }),
           'handwritten/local-flash'
         )
-      )
+      ).complete
     ).toBe(false);
     expect(
       mergeAdapterCostRates(
