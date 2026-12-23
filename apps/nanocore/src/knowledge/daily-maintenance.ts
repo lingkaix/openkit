@@ -8,7 +8,6 @@ import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import type { WorkspaceAuthorityUserFact } from '../auth/workspace-membership-context.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { selectRoleModel } from '../internal-agents/assistant-answer.js';
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
@@ -198,34 +197,103 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
     return null;
   }
 
+  function workspaceNoted(workspaceId: string) {
+    return {
+      ownerScope: { kind: 'workspace' as const, workspaceId },
+      userId: null,
+      kindLabel: 'Workspace' as const,
+      resource: `workspace:${workspaceId}`,
+      auditWorkspaceId: workspaceId,
+    };
+  }
+
+  function userNoted(userId: string) {
+    return {
+      ownerScope: { kind: 'user' as const, userId },
+      userId,
+      kindLabel: 'User' as const,
+      resource: `user:${userId}`,
+    };
+  }
+
+  function serverNoted() {
+    return {
+      ownerScope: { kind: 'server' as const },
+      userId: null,
+      kindLabel: 'Server' as const,
+      resource: 'server',
+    };
+  }
+
+  /** A failed dependency is visible for each known notebook, and that notebook stays eligible. */
+  async function noteDependencyFailure(
+    notebooks: readonly Pick<
+      Due,
+      'ownerScope' | 'userId' | 'kindLabel' | 'resource' | 'auditWorkspaceId'
+    >[],
+    reason: string,
+    error: unknown
+  ): Promise<void> {
+    if (!shutdown.aborted) logRedactedErrorCause('knowledge_daily_maintenance_failed', error);
+    for (const notebook of notebooks) await audit(notebook, 'failed', reason, codeOf(error));
+  }
+
   /** The notebooks whose schedule is on, and the person Core will ask as. */
   async function collect(): Promise<Due[]> {
     const snapshot = runtimeConfig.current();
-    const workspaceIds = (await activeWorkspaceTargets(dataRoot)).map(({ dbKey }) =>
-      dbKey.slice('workspace:'.length)
-    );
-    const workspaces = workspaceIds.filter(
-      (workspaceId) =>
-        findWorkspaceConfig(snapshot, workspaceId)?.config.workspace.knowledgeMaintenance?.schedule
-          ?.enabled === true
+    const scheduledWorkspaces = snapshot.workspaceConfigs.flatMap((entry) =>
+      entry.config.workspace.knowledgeMaintenance?.schedule?.enabled === true
+        ? [entry.workspaceId]
+        : []
     );
     const usersOn = snapshot.userConfigs.flatMap((entry) =>
       entry.config.knowledgeMaintenance?.schedule?.enabled === true ? [entry.userId] : []
     );
     const serverOn = snapshot.openKitConfig.knowledgeMaintenance?.schedule?.enabled === true;
-    if (workspaces.length === 0 && usersOn.length === 0 && !serverOn) return [];
-    const { owners, users } = await loadUsers(usersOn);
+    if (scheduledWorkspaces.length === 0 && usersOn.length === 0 && !serverOn) return [];
+
+    let workspaces: string[] = [];
+    if (scheduledWorkspaces.length > 0) {
+      try {
+        const active = new Set(
+          (await activeWorkspaceTargets(dataRoot)).map(({ dbKey }) =>
+            dbKey.slice('workspace:'.length)
+          )
+        );
+        workspaces = scheduledWorkspaces.filter((workspaceId) => active.has(workspaceId));
+      } catch (error) {
+        await noteDependencyFailure(
+          scheduledWorkspaces.map(workspaceNoted),
+          'the Workspace list could not be read',
+          error
+        );
+      }
+    }
+
+    let owners: Map<string, string>;
+    let users: Readonly<Record<string, WorkspaceAuthorityUserFact>>;
+    try {
+      ({ owners, users } = await loadUsers(usersOn));
+    } catch (error) {
+      await noteDependencyFailure(
+        [
+          ...workspaces.map(workspaceNoted),
+          ...usersOn.map(userNoted),
+          ...(serverOn ? [serverNoted()] : []),
+        ],
+        'the authority could not be read',
+        error
+      );
+      return [];
+    }
     const due: Due[] = [];
     for (const workspaceId of workspaces) {
       if (shutdown.aborted) return due;
       const ownerUserId = owners.get(workspaceId);
       const owner = ownerUserId ? users[ownerUserId] : undefined;
       const noted = {
-        ownerScope: { kind: 'workspace' as const, workspaceId },
+        ...workspaceNoted(workspaceId),
         userId: ownerUserId ?? null,
-        kindLabel: 'Workspace' as const,
-        resource: `workspace:${workspaceId}`,
-        auditWorkspaceId: workspaceId,
       };
       if (!ownerUserId || !owner?.active) {
         await audit(noted, 'denied', 'there is no authority');
@@ -251,12 +319,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
     for (const userId of usersOn) {
       if (shutdown.aborted) return due;
       const user = users[userId];
-      const noted = {
-        ownerScope: { kind: 'user' as const, userId },
-        userId,
-        kindLabel: 'User' as const,
-        resource: `user:${userId}`,
-      };
+      const noted = userNoted(userId);
       const localId = localUserId(users);
       if (mode !== 'local' || user?.kind !== 'local' || userId !== localId) {
         await audit(noted, 'denied', 'this User is not the local User');
@@ -295,10 +358,8 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
     if (serverOn && !shutdown.aborted) {
       const actor = administrator(users);
       const noted = {
-        ownerScope: { kind: 'server' as const },
+        ...serverNoted(),
         userId: actor?.userId ?? null,
-        kindLabel: 'Server' as const,
-        resource: 'server',
       };
       if (!actor) await audit(noted, 'denied', 'there is no authority');
       else
