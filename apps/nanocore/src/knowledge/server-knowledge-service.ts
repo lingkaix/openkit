@@ -34,7 +34,6 @@ import {
 import { checkNotebookEdit } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
 import { type NotebookPages, openNotebook, readStoredNotebook } from './notebook-pages.js';
-import { pageDigest } from './notebook-validation.js';
 import { createDefaultScopeKnowledgeSchemaText, parseScopeKnowledgeSchema } from './okf.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
@@ -445,15 +444,9 @@ export async function publishMaintainedServerNotebook(
   });
 }
 
-/** The changed pages in the form that the digest of a Proposal covers. */
+/** Identifies the changed pages of a Proposal by their complete text. */
 const contentDigestOf = (changes: Readonly<Record<string, string | null>>): string =>
-  pageDigest(
-    JSON.stringify(
-      Object.entries(changes)
-        .map(([path, content]) => ({ path, content }))
-        .sort((left, right) => compareCodeUnits(left.path, right.path))
-    )
-  );
+  `sha256:${sha256CanonicalJson(changes)}`;
 
 /** Keeps an edit of the Knowledge Manager for an administrator, who decides it exactly as it is. */
 export async function proposeMaintainedServerNotebook(
