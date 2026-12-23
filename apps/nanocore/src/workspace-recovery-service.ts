@@ -24,6 +24,7 @@ import { coreTarget } from './storage/workspace-target.js';
 import { workspaceStorageOperations } from './storage-operations/workspace.js';
 import { withWorkspaceMembershipGate } from './workspace-provisioning.js';
 import {
+  admitReturned,
   keptWorkspaceOf,
   openRestored,
   placeRestore,
@@ -405,8 +406,16 @@ async function openAndSettle(
   await settle(dataRoot, input.workspaceId);
 }
 
-/** Opens the Workspace again, once no file of any restore is left that Core has to explain. */
-async function settle(dataRoot: string, workspaceId: string): Promise<void> {
+/**
+ * Opens the Workspace again, once no file of any restore is left that Core has to explain.
+ *
+ * @param closedBy Another reason for which it stays closed, also then.
+ */
+async function settle(
+  dataRoot: string,
+  workspaceId: string,
+  closedBy: ScopeAdmissionFailure | null = null
+): Promise<void> {
   const failure = recoveryFailure(dataRoot, workspaceId);
   if (!failure) return;
   const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot });
@@ -417,6 +426,8 @@ async function settle(dataRoot: string, workspaceId: string): Promise<void> {
       409
     );
   settleWorkspaceRecoveryScope({ dataRoot, failure });
+  // Nothing runs between the two, so nobody can use the Workspace in between.
+  if (closedBy) refuseScope(dataRoot, closedBy);
 }
 
 /** Abandons the selected restore: the Workspace is Archived again, as it was before the restore. */
@@ -448,7 +459,7 @@ export async function abandonWorkspaceRecovery(
           const slot = { dataRoot, workspaceId, w7Revision: restore.w7.toRevision };
           if (!restore.w2) {
             requireStopped(restore);
-            await reverseRestore(dataRoot, {
+            const closedBy = await reverseRestore(dataRoot, {
               ...slot,
               caller,
               requestId,
@@ -460,10 +471,15 @@ export async function abandonWorkspaceRecovery(
               restoreOriginalKey: restore.w7.originalKey,
               signal: undefined,
             });
-            await settle(dataRoot, workspaceId);
+            await settle(dataRoot, workspaceId, closedBy);
           } else if (restore.failure) {
             await fileWorkerRetireWorkspaceRestoreSlot({ ...slot, victim: 'candidate' });
-            await settle(dataRoot, workspaceId);
+            const closedBy = await admitReturned(
+              dataRoot,
+              workspaceId,
+              input.reloadRecoveredWorkspace
+            );
+            await settle(dataRoot, workspaceId, closedBy);
           }
           return report('abandon', restore, selection, {
             disposition: 'abandoned',

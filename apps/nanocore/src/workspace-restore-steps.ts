@@ -1,9 +1,10 @@
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
-import { refuseScope } from './bootstrap/readiness.js';
+import { refuseScope, type ScopeAdmissionFailure } from './bootstrap/readiness.js';
 import { OperationError } from './operation-error.js';
 import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
+  fileWorkerFindUnsupportedWorkspaceRecord,
   fileWorkerInspectAndReverseWorkspaceRestore,
   fileWorkerReadWorkspaceConfigFiles,
   fileWorkerRetireWorkspaceRestoreSlot,
@@ -289,11 +290,36 @@ async function loadConfiguration(
 }
 
 /**
+ * Decides about a Workspace that is back at its place like the start of Core does: it loads the
+ * configuration, and finds what this release cannot read.
+ *
+ * @returns Why the Workspace has to stay closed, or null.
+ */
+export async function admitReturned(
+  dataRoot: string,
+  workspaceId: string,
+  reload: ReloadRestoredWorkspace | undefined
+): Promise<ScopeAdmissionFailure | null> {
+  const closed = { scope: 'workspace', id: workspaceId } as const;
+  try {
+    const record = await fileWorkerFindUnsupportedWorkspaceRecord({ dataRoot, workspaceId });
+    if (record) return { ...closed, check: 'layout', ...record };
+    await loadConfiguration(dataRoot, workspaceId, reload);
+    return null;
+  } catch (cause) {
+    return { ...closed, check: 'records', cause };
+  }
+}
+
+/**
  * Puts back the Workspace as it was before a restore that did not commit: first its files, then its
  * registry row (W2), and only then it removes the copy that the restore built.
  *
- * Core can have started while the copy, or nothing, was at the place of the Workspace. So it loads the
- * configuration again. A Workspace whose own configuration cannot be read stays closed, as after a start.
+ * Core can have started while the copy, or nothing, was at the place of the Workspace. So it decides
+ * again whether the Workspace can be open.
+ *
+ * @returns Why the Workspace stays closed. An earlier reason that is settled later hides this one, so
+ * whoever settles it has to refuse the Workspace again.
  */
 export async function reverseRestore(
   dataRoot: string,
@@ -305,7 +331,7 @@ export async function reverseRestore(
     readonly predecessorGeneration: number;
     readonly reloadRecoveredWorkspace: ReloadRestoredWorkspace | undefined;
   }
-): Promise<CoreWorkspaceRegistryRecord> {
+): Promise<ScopeAdmissionFailure | null> {
   const { workspaceId, w7Revision, predecessorGeneration } = input;
   await fileWorkerInspectAndReverseWorkspaceRestore({
     dataRoot,
@@ -314,7 +340,7 @@ export async function reverseRestore(
     predecessorGeneration,
     candidateGeneration: predecessorGeneration + 1,
   });
-  const reversed = await getCoreStorageClient(dataRoot).write(
+  await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.lifecycleAbortCreate,
     {
@@ -328,9 +354,8 @@ export async function reverseRestore(
     }
   );
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
-  await loadConfiguration(dataRoot, workspaceId, input.reloadRecoveredWorkspace).catch((cause) =>
-    refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'records', cause })
-  );
+  const closedBy = await admitReturned(dataRoot, workspaceId, input.reloadRecoveredWorkspace);
+  if (closedBy) refuseScope(dataRoot, closedBy);
   // The Workspace is back. A copy that stays is removed at the next start.
   await fileWorkerRetireWorkspaceRestoreSlot({
     dataRoot,
@@ -340,5 +365,5 @@ export async function reverseRestore(
   }).catch((error: unknown) => {
     console.warn('The copy of an abandoned restore could not be removed yet.', error);
   });
-  return reversed.value;
+  return closedBy;
 }

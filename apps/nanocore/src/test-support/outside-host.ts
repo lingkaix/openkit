@@ -1380,7 +1380,7 @@ export function endOfTask(core: Core, host: OutsideHost, task: WorkerTask, perso
     async () => {
       const input = { workspaceId, threadId, turnId };
       const reply = await core.call('turn.read', input, person.session);
-      if (reply.status === 503) return undefined;
+      if (reply.body.code === 'operation_storage_unavailable') return undefined;
       const turn = ok(reply);
       return turn.completedAt ? turn : undefined;
     },

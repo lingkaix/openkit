@@ -726,6 +726,11 @@ function verifyCanonicalDatabaseOwnership(root: string): void {
   }
 }
 
+/** A record that this release cannot read, with the first feature that it needs and Core lacks. */
+export interface UnsupportedRecord {
+  readonly requiredFeature?: string;
+}
+
 /**
  * Fails closed when canonical record envelopes require unsupported reader behavior.
  *
@@ -735,63 +740,80 @@ function verifyCanonicalDatabaseOwnership(root: string): void {
 function verifyCanonicalRecordEnvelopeSupport(root: string): void {
   for (const path of listDescendantFiles(root)) {
     const reportPath = toDataRootReportPath(root, path);
-
-    if (!reportPath.endsWith('.json')) {
-      continue;
-    }
-    // A copy that a restore did not finish can hold half a record. It is not the Workspace.
+    // A copy that a restore did not finish can hold half a record. It is not the Workspace. What was
+    // the Workspace is checked when the restore is undone.
     if (workspaceSetAside(reportPath)) continue;
-
-    const record = readJsonRecord(path);
-    const turnHome = /^workspaces\/([^/]+)\/threads\/[^/]+\/turns\/[^/]+\/turn\.json$/.exec(
-      reportPath
-    );
-    if (!turnHome && !isRecordEnvelopeCandidate(record)) {
-      continue;
+    const found = unsupportedRecordIn(path, reportPath);
+    if (!found) continue;
+    const owner = /^(workspaces|users)\/([^/]+)\//.exec(reportPath);
+    if (!owner) {
+      throw new Error(
+        `DATA_ROOT unsupported requiredFeatures or canonical record family in ${reportPath}: ${errorMessage(found.cause)}`,
+        { cause: found.cause }
+      );
     }
+    refuseScope(root, {
+      scope: owner[1] === 'workspaces' ? 'workspace' : 'user',
+      id: owner[2]!,
+      check: 'layout',
+      ...found.record,
+    });
+  }
+}
 
-    try {
-      if (turnHome) {
-        const turn = readRetainedV1(record, (value) => value);
-        assertWorkspaceWorkOwner(turn, turnHome[1]!);
-        continue;
-      }
-      const envelope = parseRecordEnvelope(record, {
-        supportedFeatures: Object.keys(REQUIRED_FEATURE_REGISTRY) as RequiredFeatureId[],
-      });
-      if (!DATA_ROOT_SUPPORTED_CANONICAL_RECORD_TYPES.has(envelope.recordType)) {
-        throw new Error(`Unsupported canonical record family: ${envelope.recordType}`);
-      }
-      const threadHome = /^workspaces\/([^/]+)\/threads\/[^/]+\/thread\.json$/.exec(reportPath);
-      if (envelope.recordType === 'thread' && threadHome) {
-        assertWorkspaceWorkOwner(record, threadHome[1]!);
-      }
-    } catch (error) {
-      if (error instanceof WorkOwnershipViolationError) throw error;
-      const owner = /^(workspaces|users)\/([^/]+)\//.exec(reportPath);
-      if (!owner) {
-        throw new Error(
-          `DATA_ROOT unsupported requiredFeatures or canonical record family in ${reportPath}: ${errorMessage(error)}`,
-          { cause: error }
-        );
-      }
-      // Carry only a canonical feature identifier, never parser text or other retained content.
-      const requiredFeature =
-        isRecordEnvelopeCandidate(record) && Array.isArray(record.requiredFeatures)
-          ? record.requiredFeatures.find(
-              (feature): feature is string =>
-                typeof feature === 'string' &&
-                /^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+$/.test(feature) &&
-                !isRegisteredRequiredFeature(feature)
-            )
-          : undefined;
-      refuseScope(root, {
-        scope: owner[1] === 'workspaces' ? 'workspace' : 'user',
-        id: owner[2]!,
-        check: 'layout',
-        ...(requiredFeature === undefined ? {} : { requiredFeature }),
-      });
+/** Finds a record of one Workspace that keeps it closed, with the same rule as the start of Core. */
+export function findUnsupportedWorkspaceRecord(
+  root: string,
+  workspaceId: string
+): UnsupportedRecord | null {
+  for (const path of listDescendantFiles(join(root, 'workspaces', workspaceId), root)) {
+    const found = unsupportedRecordIn(path, toDataRootReportPath(root, path));
+    if (found) return found.record;
+  }
+  return null;
+}
+
+function unsupportedRecordIn(
+  path: string,
+  reportPath: string
+): { readonly record: UnsupportedRecord; readonly cause: unknown } | null {
+  if (!reportPath.endsWith('.json')) return null;
+  const record = readJsonRecord(path);
+  const turnHome = /^workspaces\/([^/]+)\/threads\/[^/]+\/turns\/[^/]+\/turn\.json$/.exec(
+    reportPath
+  );
+  if (!turnHome && !isRecordEnvelopeCandidate(record)) return null;
+
+  try {
+    if (turnHome) {
+      const turn = readRetainedV1(record, (value) => value);
+      assertWorkspaceWorkOwner(turn, turnHome[1]!);
+      return null;
     }
+    const envelope = parseRecordEnvelope(record, {
+      supportedFeatures: Object.keys(REQUIRED_FEATURE_REGISTRY) as RequiredFeatureId[],
+    });
+    if (!DATA_ROOT_SUPPORTED_CANONICAL_RECORD_TYPES.has(envelope.recordType)) {
+      throw new Error(`Unsupported canonical record family: ${envelope.recordType}`);
+    }
+    const threadHome = /^workspaces\/([^/]+)\/threads\/[^/]+\/thread\.json$/.exec(reportPath);
+    if (envelope.recordType === 'thread' && threadHome) {
+      assertWorkspaceWorkOwner(record, threadHome[1]!);
+    }
+    return null;
+  } catch (error) {
+    if (error instanceof WorkOwnershipViolationError) throw error;
+    // Carry only a canonical feature identifier, never parser text or other retained content.
+    const requiredFeature =
+      isRecordEnvelopeCandidate(record) && Array.isArray(record.requiredFeatures)
+        ? record.requiredFeatures.find(
+            (feature): feature is string =>
+              typeof feature === 'string' &&
+              /^[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+$/.test(feature) &&
+              !isRegisteredRequiredFeature(feature)
+          )
+        : undefined;
+    return { record: requiredFeature === undefined ? {} : { requiredFeature }, cause: error };
   }
 }
 

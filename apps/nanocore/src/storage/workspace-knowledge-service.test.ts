@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
@@ -828,8 +828,12 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(row).toBeUndefined();
   });
 
-  it.each(['knowledge.source.register', 'knowledge.notebook.create'] as const)(
-    'A4: %s touches no file while its Workspace is frozen, and is done after that',
+  it.each([
+    'knowledge.source.register',
+    'knowledge.notebook.create',
+    'knowledge.proposal.draft',
+  ] as const)(
+    'A4: %s changes no file while its Workspace is frozen, and is done only after that',
     async (change) => {
       const ownerId = allocateEntityId('usr');
       const fixture = createStorageFixture([ownerId]);
@@ -837,49 +841,96 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
       const ctx = makeContext(fixture.workspaceId, ownerId);
       const { workspaceId } = fixture;
-      const { notebookRevision } = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
+      const empty = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
+      const source = makePage('Source', 'Body', workspaceId);
+      const { notebookRevision } = await ops['knowledge.notebook.create'](
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          baseRevision: empty.notebookRevision,
+          path: 'source.md',
+          summary: 'Add the source',
+          content: source,
+        },
+        ctx
+      );
+      const sourceUri = formatReferenceUri(
+        { scopeId: `page/workspace/${workspaceId}/${empty.knowledgeBaseId}`, objectId: 'source' },
+        digestOf(source)
+      );
       // A freeze closes the database clean, which an open handle of the fixture prevents.
       fixture.workspace.close();
+      const home = join(fixture.dataRoot, 'workspaces', workspaceId);
       const files = () =>
-        readdirSync(join(fixture.dataRoot, 'workspaces', workspaceId), {
-          recursive: true,
-          encoding: 'utf8',
-        }).sort();
-      const requestId = randomUUID();
-      const start = () =>
-        change === 'knowledge.source.register'
-          ? ops[change](
-              { workspaceId, requestId, kind: 'document', title: 'Source', content: 'Text' },
-              ctx
-            )
-          : ops[change](
-              {
-                workspaceId,
-                requestId,
-                baseRevision: notebookRevision,
-                path: 'waited.md',
-                summary: 'Add a page',
-                content: makePage('Waited', 'Body', workspaceId),
-              },
-              ctx
-            );
+        Object.fromEntries(
+          readdirSync(home, { recursive: true, withFileTypes: true })
+            .map((entry) => ({ entry, path: join(entry.parentPath, entry.name) }))
+            .map(({ entry, path }) => [
+              path,
+              entry.isFile() ? digestOf(readFileSync(path).toString('base64')) : 'directory',
+            ])
+        );
+      const command = { workspaceId, requestId: randomUUID() };
+      const proposed = makePage('Proposed', 'Body', workspaceId, 'accepted').replace(
+        'source_refs: []',
+        `source_refs: ${JSON.stringify([sourceUri])}`
+      );
+      const start = {
+        'knowledge.source.register': () =>
+          ops['knowledge.source.register'](
+            { ...command, kind: 'document', title: 'Source', content: 'Text' },
+            ctx
+          ),
+        'knowledge.notebook.create': () =>
+          ops['knowledge.notebook.create'](
+            {
+              ...command,
+              baseRevision: notebookRevision,
+              path: 'waited.md',
+              summary: 'Add a page',
+              content: makePage('Waited', 'Body', workspaceId),
+            },
+            ctx
+          ),
+        'knowledge.proposal.draft': () =>
+          ops['knowledge.proposal.draft'](
+            {
+              ...command,
+              baseRevision: notebookRevision,
+              knowledgePageId: 'proposed',
+              canonicalPageBytes: proposed,
+              contentDigest: digestOf(proposed),
+              sourceReferences: [sourceUri],
+              rationale: 'Drafted during a freeze.',
+              confidence: 0.5,
+            },
+            ctx
+          ),
+      }[change];
 
+      const order: string[] = [];
       let done: Promise<unknown> | undefined;
       const client = getCoreStorageClient(fixture.dataRoot);
       await client.withWorkspaceFreeze(workspaceId, async () => {
         const found = files();
-        done = Promise.resolve(start());
+        done = Promise.resolve(start()).finally(() => order.push('the change'));
         await new Promise((resolve) => setTimeout(resolve, 200));
         expect(files()).toEqual(found);
+        order.push('the freeze');
       });
       await done;
+      expect(order).toEqual(['the freeze', 'the change']);
       if (change === 'knowledge.source.register')
-        expect(files().some((path) => path.includes(join('knowledge', 'raw', 'sources')))).toBe(
-          true
-        );
+        expect(
+          Object.keys(files()).some((path) => path.includes(join('knowledge', 'raw', 'sources')))
+        ).toBe(true);
+      const attention = createKnowledgeReviewAttentionSource(fixture.dataRoot);
+      expect(await attention({ workspaceId, context: ctx })).toHaveLength(
+        change === 'knowledge.proposal.draft' ? 1 : 0
+      );
       const { pages } = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
       expect(pages.map(({ path }) => path)).toEqual(
-        change === 'knowledge.source.register' ? [] : ['waited.md']
+        change === 'knowledge.notebook.create' ? ['source.md', 'waited.md'] : ['source.md']
       );
     }
   );

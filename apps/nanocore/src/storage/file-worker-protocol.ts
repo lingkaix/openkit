@@ -441,6 +441,12 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'find-unsupported-workspace-record';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'read-workspace-config-files';
       readonly dataRoot: string;
       readonly workspaceId: string;

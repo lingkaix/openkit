@@ -98,7 +98,7 @@ import type {
   FileWorkerSyncWorkspaceConfigNameResult,
   RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
-import { workspaceLiveDir } from './fs-layout.js';
+import { findUnsupportedWorkspaceRecord, workspaceLiveDir } from './fs-layout.js';
 import {
   isKnowledgePackagePath,
   type KnowledgePackageFile,
@@ -1512,6 +1512,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'verify-placed-workspace-restore': {
       return await verifyPlacedWorkspaceRestore(request);
+    }
+
+    case 'find-unsupported-workspace-record': {
+      return findUnsupportedWorkspaceRecord(request.dataRoot, request.workspaceId);
     }
 
     case 'read-workspace-config-files': {

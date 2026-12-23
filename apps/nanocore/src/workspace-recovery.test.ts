@@ -11,7 +11,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { coreDbPath } from './storage/fs-layout.js';
@@ -320,6 +320,48 @@ describe('a restore that stopped', () => {
         requestId: randomUUID(),
       });
       expect(ok(again).disposition).toBe('restored');
+    }
+  );
+
+  it.each([
+    ['its settings cannot be read', ['config', 'workspace.jsonc']],
+    [
+      'one of its records is half written',
+      ['threads', 'thread_half', 'turns', 'turn_half', 'turn.json'],
+    ],
+  ])(
+    'keeps the Workspace closed after the restore is undone when %s, now and after the next start',
+    async (_what, path) => {
+      // A-FLT-64, A-FLT-65
+      const { workspaceId, owner } = team;
+      const expectClosed = async (core: Core) => {
+        for (const operation of ['workspace.unarchive', 'workspace.dashboard'])
+          expect(await call(core, operation, { workspaceId }, owner.session)).toMatchObject({
+            status: 409,
+            body: { code: 'recovery_required' },
+          });
+      };
+      for (const by of ['the start of Core', 'a person']) {
+        const { dataRoot, requestId, slot } = await interruptRestore('predecessor');
+        await placeCopy(dataRoot, slot, COPY_PLACES[1]);
+        const damaged = join(slot, 'predecessor', ...path);
+        await mkdir(dirname(damaged), { recursive: true });
+        await writeFile(damaged, '{"id":');
+        if (by === 'a person') {
+          closedPaths.push(slot);
+          await chmod(slot, 0o000);
+        }
+        let core = await start(dataRoot);
+        if (by === 'a person') {
+          await chmod(slot, 0o700);
+          for (let round = 0; round < 2; round += 1)
+            expect(ok(await recover(core, 'abandon', requestId)).disposition).toBe('abandoned');
+        }
+        await expectClosed(core);
+        await core.kill();
+        core = await start(dataRoot);
+        await expectClosed(core);
+      }
     }
   );
 
