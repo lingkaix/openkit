@@ -94,8 +94,8 @@ const decisionOn = async (proposalId: string, decision: string) => {
   const { proposalDigest, baseRevision, candidateRevision } = proposal;
   return { proposalId, proposalDigest, baseRevision, candidateRevision, decision };
 };
-const decide = (decision: object, requestId?: string) =>
-  call('knowledge.server.proposal.decide', decision, undefined, requestId);
+const decide = (decision: object, requestId?: string, person?: Person) =>
+  call('knowledge.server.proposal.decide', decision, person, requestId);
 const search = (query: string, person?: Person, where = workspaceId) =>
   call('knowledge.retrieval', { workspaceId: where, query, sourceScope: 'server' }, person);
 const found = async (query: string) =>
@@ -179,6 +179,61 @@ it('Server Knowledge: a rejected change stays out, and a change of an older note
   expect(await found('tram')).toEqual([]);
   expect(await found('bus')).toEqual([]);
   expect(await found('boat')).toEqual(['boat']);
+});
+
+it('Server Knowledge: a request id belongs to the administrator who used it, also after its answer expired', async () => {
+  // A-PRT-102, A-PRT-103, A-PRT-105
+  const second = team.member;
+  ok(
+    await call('token.create', {
+      scope: 'server-admin',
+      workspaceIds: [],
+      ownerUserId: second.userId,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    })
+  );
+  const requestId = randomUUID();
+  const { proposalId, candidateRevision } = await add('barge.md', 'Barge', 'The barge is blue.');
+  const deferred = await decisionOn(proposalId, 'deferred');
+  const accepted = { ...deferred, decision: 'accepted' };
+  const first = ok(await decide(deferred, requestId));
+  expect(first).toMatchObject({
+    notebookRevision: null,
+    review: { decision: 'deferred', actor: { id: team.administrator.userId } },
+  });
+  const later = ok(await decide(accepted, requestId, second));
+  expect(later).toMatchObject({
+    notebookRevision: candidateRevision,
+    review: { decision: 'accepted', actor: { id: second.userId } },
+  });
+  expect(later.review.reviewId).not.toBe(first.review.reviewId);
+
+  const elsewhere = { ...accepted, proposalId: `kp_${'0'.repeat(64)}` };
+  const unchanged = async () => {
+    expect(ok(await decide(deferred, requestId))).toEqual(first);
+    expect(ok(await decide(accepted, requestId, second))).toEqual(later);
+    expect(await decide(elsewhere, requestId, second)).toMatchObject({
+      status: 409,
+      body: { code: 'idempotency_key_conflict' },
+    });
+    expect(await decide(elsewhere, randomUUID(), second)).toMatchObject({ status: 404 });
+  };
+  await unchanged();
+  // The same holds when the notebook has moved on and the stored answers have expired.
+  const next = await add('raft.md', 'Raft', 'The raft is brown.');
+  ok(await decide(await decisionOn(next.proposalId, 'accepted')));
+  const database = new Database(join(team.dataRoot, 'server', 'db', 'core.sqlite'));
+  const { changes } = database
+    .prepare(
+      `UPDATE idempotency_requests
+       SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+       WHERE request_id = ?`
+    )
+    .run(requestId);
+  database.close();
+  expect(changes).toBe(2);
+  await unchanged();
+  expect(await found('barge')).toEqual(['barge']);
 });
 
 it('Server Knowledge: answers a repeat with the same result and asks no model again', async () => {

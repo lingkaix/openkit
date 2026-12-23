@@ -570,6 +570,10 @@ export async function decideServerProposal(
   const { signal } = context;
   const scope = scopeOf(dataRoot, context);
   return withNotebookGate(dataRoot, SERVER_SCOPE, async () => {
+    const { caller, client, options, target } = connect(scope);
+    const command = { ...decision, caller, actor: context.actorRef };
+    // A request id that this person used for another decision is refused before anything is looked up.
+    const earlier = await client.findReplay(target, ops.decide, command, options);
     const { loaded, proposal } = await loadProposal(scope, decision.proposalId);
     const { baseRevision, candidateRevision } = proposal.record;
     if (decision.decision === 'accepted') {
@@ -577,13 +581,7 @@ export async function decideServerProposal(
       await loaded.notebook.verifyCandidateForPublishAsync({ baseRevision, candidateRevision });
       await fileWorkerSyncTree(serverKnowledgeRoot(dataRoot), signal);
     }
-    const { caller, client, options, target } = connect(scope);
-    const { value: review } = await client.write(
-      target,
-      ops.decide,
-      { ...decision, caller, actor: context.actorRef },
-      options
-    );
+    const { value: review } = earlier ?? (await client.write(target, ops.decide, command, options));
     if (review.decision !== 'accepted') return { review, notebookRevision: null };
     const { head } = await readRow(scope);
     if (head) await followHead(dataRoot, head.notebookCommit);

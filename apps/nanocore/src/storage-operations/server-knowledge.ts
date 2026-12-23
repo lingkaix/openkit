@@ -218,8 +218,18 @@ const meaningOf = (
   candidateRevision: given.candidateRevision,
   decision: given.decision,
 });
-const reviewIdOf = ({ proposalId: id, requestId }: Pick<Decision, 'proposalId' | 'requestId'>) =>
-  deriveEntityId('kr', { ownerScope: SERVER_SCOPE, proposalId: id, requestId });
+/** Two people may choose the same request id, so a decision belongs to the person who made it. */
+const reviewIdOf = ({
+  actor,
+  proposalId: id,
+  requestId,
+}: Pick<Decision, 'actor' | 'proposalId' | 'requestId'>) =>
+  deriveEntityId('kr', {
+    ownerScope: SERVER_SCOPE,
+    proposalId: id,
+    actorId: actor.id,
+    requestId,
+  });
 
 /** Registered off-Main storage operations of Server Knowledge. */
 export const serverKnowledgeStorageOperations = defineOwnerStorageOperations('Knowledge', {
