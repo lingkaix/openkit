@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ensureLayout } from '../storage/fs-layout.js';
-import { loadAgentManifests } from './agents-loader.js';
+import { parseAgentManifestsFromEntries } from './agents-loader.js';
+import { readConfigTreeSync } from './runtime-config-file-ops.js';
 
 /**
  * Creates a temporary data root with a agents config directory.
@@ -46,6 +47,10 @@ function workerRuntime(kind = 'codex', adapter = 'codex-app-server'): Record<str
 
 function logicalModels() {
   return { preferredLogicalModelId: 'reasoning', allowedLogicalModelIds: ['reasoning'] };
+}
+
+function loadAgentManifests(dataRoot: string) {
+  return parseAgentManifestsFromEntries(readConfigTreeSync({ dataRoot, scope: 'all' }).agents);
 }
 
 describe('loadAgentManifests', () => {

@@ -1,5 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { type AgentManifest, AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { parseJsoncObject } from './jsonc.js';
@@ -79,27 +78,6 @@ export function parseAgentManifestsFromEntries(
   }
 
   return result;
-}
-
-/**
- * Loads every agent manifest under data/config/agents.
- *
- * @param dataRoot Data root to read.
- * @returns Loaded agent manifests and diagnostics.
- */
-export function loadAgentManifests(dataRoot: string): AgentManifestLoadResult {
-  const agentsRoot = join(dataRoot, 'config', 'agents');
-  if (!existsSync(agentsRoot)) {
-    return { diagnostics: [], manifests: [] };
-  }
-  const entries = readdirSync(agentsRoot)
-    .filter((fileName) => fileName.endsWith('.agent.jsonc'))
-    .sort()
-    .map((fileName) => {
-      const path = join(agentsRoot, fileName);
-      return { path, content: readFileSync(path, 'utf8') };
-    });
-  return parseAgentManifestsFromEntries(entries);
 }
 
 /**

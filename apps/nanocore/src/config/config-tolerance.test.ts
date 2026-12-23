@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF } from '@openkit/config-schema';
@@ -7,12 +7,25 @@ import { EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF } from '@openkit/co
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import { loadAgentManifests } from './agents-loader.js';
-import { loadOpenKitConfigWithDiagnostics } from './openkit-config.js';
+import { parseAgentManifestsFromEntries } from './agents-loader.js';
+import { openKitConfigPath, parseOpenKitConfigWithDiagnosticsFromText } from './openkit-config.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
+import { readConfigTreeSync } from './runtime-config-file-ops.js';
 import { RuntimeConfigFileService } from './runtime-config-files.js';
 
 const dataRoots: string[] = [];
+
+function loadAgentManifests(dataRoot: string) {
+  return parseAgentManifestsFromEntries(readConfigTreeSync({ dataRoot, scope: 'all' }).agents);
+}
+
+function loadOpenKitConfigWithDiagnostics(dataRoot: string) {
+  const path = openKitConfigPath(dataRoot);
+  return parseOpenKitConfigWithDiagnosticsFromText(
+    existsSync(path) ? readFileSync(path, 'utf8') : null,
+    path
+  );
+}
 
 afterEach(() => {
   for (const root of dataRoots.splice(0)) rmSync(root, { recursive: true, force: true });

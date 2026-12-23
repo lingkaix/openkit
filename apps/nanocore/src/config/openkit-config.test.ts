@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -6,11 +6,19 @@ import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 
 import { BootConfigError } from './mode.js';
-import {
-  loadOpenKitConfig,
-  loadOpenKitConfigWithDiagnostics,
-  openKitConfigPath,
-} from './openkit-config.js';
+import { openKitConfigPath, parseOpenKitConfigWithDiagnosticsFromText } from './openkit-config.js';
+
+function loadOpenKitConfigWithDiagnostics(dataRoot: string) {
+  const path = openKitConfigPath(dataRoot);
+  return parseOpenKitConfigWithDiagnosticsFromText(
+    existsSync(path) ? readFileSync(path, 'utf8') : null,
+    path
+  );
+}
+
+function loadOpenKitConfig(dataRoot: string) {
+  return loadOpenKitConfigWithDiagnostics(dataRoot).config;
+}
 
 describe('loadOpenKitConfig', () => {
   it('keeps openKitConfigPath pointed at server.jsonc', () => {

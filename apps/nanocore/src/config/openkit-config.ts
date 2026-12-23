@@ -1,4 +1,3 @@
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import {
@@ -68,30 +67,6 @@ export function parseOpenKitConfigWithDiagnosticsFromText(
 ): OpenKitConfigLoadResult {
   if (content === null) return { config: {}, diagnostics: [], source: 'absent' };
   return { ...parseConfigText(content, configPath), path: configPath, source: 'config' };
-}
-
-/**
- * Loads and validates OpenKit config with diagnostics.
- *
- * @param dataRoot Data root directory that contains the config directory.
- * @returns Parsed config, selected source, and diagnostics.
- * @throws BootConfigError when JSONC parsing or schema validation fails.
- */
-export function loadOpenKitConfigWithDiagnostics(dataRoot = 'data'): OpenKitConfigLoadResult {
-  const configPath = openKitConfigPath(dataRoot);
-  if (!existsSync(configPath)) return { config: {}, diagnostics: [], source: 'absent' };
-  return parseOpenKitConfigWithDiagnosticsFromText(readFileSync(configPath, 'utf8'), configPath);
-}
-
-/**
- * Loads and validates OpenKit config.
- *
- * @param dataRoot Data root directory that contains the config directory.
- * @returns Parsed config, or an empty config when the file is absent.
- * @throws BootConfigError when JSONC parsing or schema validation fails.
- */
-export function loadOpenKitConfig(dataRoot = 'data'): OpenKitConfig {
-  return loadOpenKitConfigWithDiagnostics(dataRoot).config;
 }
 
 /**
