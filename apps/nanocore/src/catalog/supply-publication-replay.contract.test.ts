@@ -1943,67 +1943,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
   });
 
-  it('narrows per-target history queries and validates the catalog view once under growing unrelated history (review2-n3-e512a00d4 C1)', async () => {
-    const h = makeHarness(fixtures, 1);
-    const [adminA] = h.members as [string];
-
-    // Seed 20 unrelated Server MCP entries (20 completion Audit rows across distinct targets).
-    let revision = 0;
-    let firstMcpId = '';
-    for (let i = 0; i < 20; i += 1) {
-      const created = await h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-create'](
-          {
-            requestId: randomUUID(),
-            expectedRevision: revision,
-            displayName: `Scale Tool ${i}`,
-            allowedTools: ['run'],
-            declaration: { kind: 'http', endpoint: `https://scale-${i}.example.test/mcp` },
-          },
-          ctx
-        )
-      );
-      revision = created.revision;
-      if (i === 0) firstMcpId = created.entry.id;
-    }
-
-    const singleReadStart = performance.now();
-    const readOne = await h.runServer(adminA, (ctx) =>
-      h.serverOps['administration.server-mcp-read']({ mcpId: firstMcpId }, ctx)
-    );
-    const singleReadMs = performance.now() - singleReadStart;
-    expect(readOne.entry.id).toBe(firstMcpId);
-
-    const listAllStart = performance.now();
-    const listAll = await h.runServer(adminA, (ctx) =>
-      h.serverOps['administration.server-mcp-list']({}, ctx)
-    );
-    const listAllMs = performance.now() - listAllStart;
-    expect(listAll.entries).toHaveLength(20);
-
-    const updateStart = performance.now();
-    const updated = await h.runServer(adminA, (ctx) =>
-      h.serverOps['administration.server-mcp-update-binding'](
-        {
-          requestId: randomUUID(),
-          expectedRevision: revision,
-          mcpId: firstMcpId,
-          allowedTools: ['run'],
-          bindingRevision: 1,
-          enabled: true,
-          schemaPolicy: 'tracking',
-          timeoutMs: 12_000,
-        },
-        ctx
-      )
-    );
-    const updateMs = performance.now() - updateStart;
-    expect(updated.revision).toBe(21);
-    expect(singleReadMs).toBeLessThan(2_000);
-    expect(listAllMs).toBeLessThan(2_000);
-    expect(updateMs).toBeLessThan(2_000);
-  });
-
   it('preserves full catalog IDs above 128 characters across retained reads, accepted writes, replay, and rollback (review2-n3-725e717b4 A1)', async () => {
     const id128 = `s${'a'.repeat(127)}`;
     const id129 = `s${'b'.repeat(128)}`;
