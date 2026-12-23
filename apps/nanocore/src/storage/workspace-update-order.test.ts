@@ -7,24 +7,21 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
-import { createRuntimeConfigManager } from './config/runtime-config.js';
-import type { AdmittedOperationContext } from './operation-contract.js';
-import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
-import { prepareDatabases } from './storage/boot-preparation.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
-import { storageIdempotencyKey } from './storage/core-write-operation-table.js';
-import { openCoreDb } from './storage/db.js';
-import {
-  fileWorkerSyncWorkspaceConfigName,
-  shutdownFileWorker,
-} from './storage/file-worker-client.js';
-import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './storage/fs-layout.js';
-import type { UserStorageCaller } from './storage/storage-caller.js';
-import { workspaceTarget } from './storage/workspace-target.js';
-import { workspaceStorageOperations } from './storage-operations/workspace.js';
-import { createWorkspaceOperations } from './workspace-operations.js';
-import { createWorkspaceOffMain } from './workspace-provisioning.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { createWorkspaceOperations } from '../workspace-operations.js';
+import { createWorkspaceOffMain } from '../workspace-provisioning.js';
+import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { storageIdempotencyKey } from './core-write-operation-table.js';
+import { openCoreDb } from './db.js';
+import { fileWorkerSyncWorkspaceConfigName, shutdownFileWorker } from './file-worker-client.js';
+import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import type { UserStorageCaller } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
 
