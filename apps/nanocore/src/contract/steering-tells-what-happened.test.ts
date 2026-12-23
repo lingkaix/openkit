@@ -12,6 +12,7 @@ import {
   startTask,
   type WorkerSeed,
   type WorkerTask,
+  wordsOf,
   workerTurn,
 } from '../test-support/outside-host.js';
 
@@ -39,7 +40,7 @@ function steer(core: Core, task: WorkerTask, input: string, requestId: string) {
 const delivered = (host: OutsideHost) =>
   host.commands
     .filter(({ operation }) => operation === 'turn.steer')
-    .map(({ body }) => body.input as string);
+    .map(({ body }) => wordsOf(body.input));
 
 async function openRunningTask() {
   const { workspaceId, owner } = seed.team;

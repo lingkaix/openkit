@@ -25,6 +25,7 @@ import {
   startTask,
   type WorkerSeed,
   type WorkerTask,
+  wordsOf,
   workerTurn,
 } from '../test-support/outside-host.js';
 
@@ -81,7 +82,7 @@ function steer(
 const delivered = () =>
   host.commands
     .filter(({ operation }) => operation === 'turn.steer')
-    .map(({ body }) => body.input as string);
+    .map(({ body }) => wordsOf(body.input));
 
 /** Lets the Worker keep one instruction without an answer, by default the ordinary one, for a while. */
 function holdInstruction(text: string, other?: HarnessAnswer): () => void {
@@ -90,7 +91,7 @@ function holdInstruction(text: string, other?: HarnessAnswer): () => void {
     release = resolve;
   });
   host.answer = ({ operation, body }) => {
-    if (operation !== 'turn.steer' || body.input !== text) return undefined;
+    if (operation !== 'turn.steer' || wordsOf(body.input) !== text) return undefined;
     const { turnId, inputItemId, inputDigest } = body;
     return held.then(
       (): HarnessAnswer =>
@@ -105,8 +106,9 @@ function holdInstruction(text: string, other?: HarnessAnswer): () => void {
 
 /** The command that carried an instruction. */
 const carrierOf = (text: string): string =>
-  host.commands.find(({ operation, body }) => operation === 'turn.steer' && body.input === text)!
-    .operationId;
+  host.commands.find(
+    ({ operation, body }) => operation === 'turn.steer' && wordsOf(body.input) === text
+  )!.operationId;
 
 /** What the timeline of the Thread tells a reader about an instruction. */
 async function shownState({ workspaceId, threadId }: WorkerTask, text: string) {

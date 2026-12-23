@@ -45,6 +45,7 @@ import {
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { listUnfinishedDeletions } from '../storage-operations/workspace.js';
+import { readOpenInstructions } from './turn-steer-obligation-operations.js';
 
 /*
  * What a stopped Worker left behind, and its logical end.
@@ -151,7 +152,13 @@ function abandonmentOf(
   const scopes = [
     {
       scopeRef: `turn:${turnId}`,
-      missingHandoffRefs: disposition === 'unknown' ? [`worker-result:${attemptId}`] : [],
+      missingHandoffRefs: [
+        ...(disposition === 'unknown' ? [`worker-result:${attemptId}`] : []),
+        // Nobody proved that the Worker processed them. The attempt names each one, also afterwards.
+        ...(readOpenInstructions(core, attemptId).length > 0
+          ? [`worker-instructions:${attemptId}`]
+          : []),
+      ],
     },
     {
       scopeRef: `thread:${threadId}`,

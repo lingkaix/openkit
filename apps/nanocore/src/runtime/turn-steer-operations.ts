@@ -32,6 +32,7 @@ import {
 import { decodeStoredItem, readStoredItem } from './history-events.js';
 import { addItemEvidence, putItem, readSteerMembers } from './history-items.js';
 import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
+import { withSubmissionMark } from './submission-mark.js';
 import {
   parseCommand,
   refuse,
@@ -81,7 +82,7 @@ export interface SteerReport extends TaskSteerReport {
   readonly command: SteerCommand;
 }
 
-/** The exact text of an instruction for its Worker, and its SHA-256. */
+/** The exact bytes of an instruction for its Worker, with the mark of its submission, and their SHA-256. */
 export interface SteerText {
   readonly text: string;
   readonly inputDigest: string;
@@ -183,16 +184,18 @@ function requireRunningTurn(ctx: StorageReadContext, input: SteerInput): void {
 
 const SteerCommandSchema = StoredTaskSteerDeliveryV1Schema.omit({ inputDigest: true });
 
-const deliveryOf = ({ command, text: input }: DispatchSteerInput): TaskSteerDelivery => ({
-  ...command,
-  inputDigest: sha256Hex(input),
+/** What the Worker gets. The person wrote only the text. */
+const submittedText = (input: SteerInput): string =>
+  withSubmissionMark(input.text, steerItemId(input));
+
+const deliveryOf = (input: DispatchSteerInput): TaskSteerDelivery => ({
+  ...input.command,
+  inputDigest: sha256Hex(submittedText(input)),
 });
 
 /** Whether this report is about the one command that carried the instruction. */
-const isAboutDelivery = (
-  { text: input, report: { command } }: ReportSteerInput,
-  { delivery }: SteerRecord
-): boolean => isDeepStrictEqual(delivery, { ...command, inputDigest: sha256Hex(input) });
+const isAboutDelivery = (input: ReportSteerInput, { delivery }: SteerRecord): boolean =>
+  isDeepStrictEqual(delivery, deliveryOf({ ...input, command: input.report.command }));
 
 /** A report is added only where the answer to the person had to be given without one. */
 const isMissingReport = (input: ReportSteerInput, record: SteerRecord): boolean =>
@@ -338,7 +341,7 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
       project: (tx: StorageReadTx, input: DispatchSteerInput) => {
         const { itemId, delivery } = requireSteer(tx, input).record;
         if (!delivery) return refuse('recovery_required', 'steer-delivery');
-        return { itemId, text: input.text, inputDigest: delivery.inputDigest };
+        return { itemId, text: submittedText(input), inputDigest: delivery.inputDigest };
       },
     },
     effects: ({ tx }: StorageReadContext, input: DispatchSteerInput): LifecycleEffect[] =>

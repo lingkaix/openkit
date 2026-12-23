@@ -202,6 +202,9 @@ export const HarnessTurnSteerQueuedBodySchema = z
   })
   .strict();
 
+/** The 16 KiB that a person may write, and the mark of the submission that Core adds to them. */
+export const HARNESS_STEER_INPUT_MAX_BYTES = 16 * 1024 + 128;
+
 /** Bounded typed user text for the authenticated downward exchange. */
 export const HarnessTurnSteerBodySchema = HarnessTurnSteerQueuedBodySchema.extend({
   input: z
@@ -209,7 +212,7 @@ export const HarnessTurnSteerBodySchema = HarnessTurnSteerQueuedBodySchema.exten
     .refine(
       (value) =>
         value.trim().length > 0 &&
-        Buffer.byteLength(value, 'utf8') <= 16 * 1024 &&
+        Buffer.byteLength(value, 'utf8') <= HARNESS_STEER_INPUT_MAX_BYTES &&
         Buffer.from(value, 'utf8').toString('utf8') === value
     ),
 }).strict();

@@ -139,6 +139,23 @@ export class WorkerTurn {
     return this.#send('final-status', 'final_status', data, lineage);
   }
 
+  /**
+   * Reports that the native work processes one input, by the mark that Core put at its end.
+   *
+   * @param read The bytes that the Worker read, when they are not the ones that Core sent.
+   */
+  async consume(input: string, read = input): Promise<HostReply> {
+    const inputDigest = createHash('sha256').update(read).digest('hex');
+    const event = { type: 'input.consumed', data: { submissionId: input.slice(-64), inputDigest } };
+    const record = { ...this.#record(this.#sequence), kind: 'event', event };
+    const reply = await this.#control('events/append', { lineage: this.lineage, record });
+    if (reply.status === 200) {
+      this.#events.push(record);
+      this.#sequence += 1;
+    }
+    return reply;
+  }
+
   /** The credential with which this Worker calls tools, as the agent could write it into a file. */
   get capabilityToken(): string {
     return this.#credentials.capability;
@@ -222,6 +239,14 @@ export function toolResult(reply: HostReply) {
   const { error, result } = JSON.parse(event?.slice('data:'.length) ?? reply.text);
   if (error || result.isError) throw new Error(`The tool refused the Worker: ${reply.text}`);
   return result.structuredContent;
+}
+
+/** The words of a person in the input of an instruction. Core adds the mark of its submission. */
+export function wordsOf(input: string): string {
+  const [words, mark, ...rest] = input.split('\n\nOpenKit submission ');
+  if (words === undefined || !mark || rest.length > 0)
+    throw new Error('This instruction has no mark of its submission.');
+  return words;
 }
 
 /** One command of Core to the Harness of a Sandbox. */

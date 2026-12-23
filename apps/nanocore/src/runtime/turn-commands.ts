@@ -5,6 +5,7 @@ import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { deliverOutcomes } from './gate-delivery.js';
 import type { TurnMetadata } from './history-records.js';
+import { submissionIdOf, withSubmissionMark } from './submission-mark.js';
 import {
   type InterruptTurnInput,
   type StartCommand,
@@ -98,7 +99,7 @@ export async function readWorkerInput(
  * them: the Worker reports it with `input.consumed` when it processes this text.
  */
 export function submittedInput({ text, outcomesDigest }: WorkerInput, leaseId: string): string {
-  return outcomesDigest === null ? text : `${text}\n\nOpenKit submission ${sha256Hex(leaseId)}`;
+  return outcomesDigest === null ? text : withSubmissionMark(text, leaseId);
 }
 
 /**
@@ -116,7 +117,7 @@ export async function recordInputConsumed(
   if (
     !input ||
     input.outcomesDigest === null ||
-    report.submissionId !== sha256Hex(leaseId) ||
+    report.submissionId !== submissionIdOf(leaseId) ||
     report.inputDigest !== sha256Hex(submittedInput(input, leaseId))
   )
     throw new OperationError(

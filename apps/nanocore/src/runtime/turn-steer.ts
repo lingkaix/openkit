@@ -138,6 +138,7 @@ export function createTurnSteering(
         { workspaceId, threadId, turnId },
         {
           itemId,
+          requestId,
           open: async () => {
             const { value } = await client.write(await target('write'), open, command);
             // Somebody else stored it first, so nobody here knows whether it was sent.

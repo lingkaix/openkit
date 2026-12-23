@@ -85,6 +85,7 @@ export type Steerability = 'available' | 'busy' | 'unsupported' | 'unavailable';
 /** One instruction, and how its owner records it. */
 export interface SteerMessage {
   readonly itemId: string;
+  readonly requestId: string;
   readonly open: () => Promise<void>;
   readonly dispatch: (command: SteerCommand) => Promise<SteerText>;
   /**

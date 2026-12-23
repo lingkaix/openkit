@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  HARNESS_STEER_INPUT_MAX_BYTES,
   HarnessCommandBodySchemas,
   HarnessCommandEnvelopeReaderSchema,
   HarnessCommandEnvelopeSchema,
@@ -928,7 +929,10 @@ describe('private live-steer carriage', () => {
       ...queued,
       input: '  exact text\n',
     });
-    expect(wireSchema.safeParse({ ...queued, input: 'é'.repeat(8193) }).success).toBe(false);
+    // The longest text of a person, with the mark that Core puts at its end, and then one byte more.
+    const longest = 'é'.repeat(HARNESS_STEER_INPUT_MAX_BYTES / 2);
+    expect(wireSchema.safeParse({ ...queued, input: longest }).success).toBe(true);
+    expect(wireSchema.safeParse({ ...queued, input: `${longest}a` }).success).toBe(false);
     expect(wireSchema.safeParse({ ...queued, input: '  ' }).success).toBe(false);
     expect(wireSchema.safeParse({ ...queued, input: 'text', modelId: 'authority' }).success).toBe(
       false

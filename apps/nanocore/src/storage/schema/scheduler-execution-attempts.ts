@@ -45,6 +45,8 @@ export const schedulerExecutionAttempts = sqliteTable(
     /** Keep the first terminal cause. */
     terminalCause: text('terminal_cause'),
     createdAt: text('created_at').notNull(),
+    /** Instructions that went to the Worker of this attempt, and what ended each obligation. */
+    inputObligationsJson: text('input_obligations_json'),
   },
   (table) => [
     foreignKey({

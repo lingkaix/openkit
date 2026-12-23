@@ -1,4 +1,5 @@
 import { stoppedWorkStorageOperations } from '../runtime/stopped-work-storage.js';
+import { instructionObligationOperations } from '../runtime/turn-steer-obligation-operations.js';
 import { automationStorageOperations } from '../storage/automation-storage-ops.js';
 import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
 import { executionTurnStorageOperations } from '../storage/execution-turn-storage-ops.js';
@@ -13,6 +14,7 @@ import { workspaceWorkInputsStorageOperations } from '../storage/workspace-work-
 export const executionStorageBundles: readonly SealedStorageOperationBundle[] = [
   automationStorageOperations,
   executionTurnStorageOperations,
+  instructionObligationOperations,
   schedulerStorageOperations,
   stoppedWorkStorageOperations,
   workerBackendSessionStorageOperations,

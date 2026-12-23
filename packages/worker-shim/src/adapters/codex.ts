@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isRecord } from '@openkit/protocol';
 import {
+  HARNESS_STEER_INPUT_MAX_BYTES,
   isProtectedNativeEnvironmentName,
   WorkerErrorEnvelopeSchema,
 } from '@openkit/worker-protocol';
@@ -1207,7 +1208,7 @@ class CodexResidentSession implements WorkerResidentSession {
           if (this.steering) return { disposition: 'refused', reasonCode: 'busy' };
           if (
             !instruction.input.trim() ||
-            Buffer.byteLength(instruction.input) > 16 * 1024 ||
+            Buffer.byteLength(instruction.input) > HARNESS_STEER_INPUT_MAX_BYTES ||
             createHash('sha256').update(instruction.input).digest('hex') !== instruction.inputDigest
           )
             return { disposition: 'refused', reasonCode: 'unsupported' };

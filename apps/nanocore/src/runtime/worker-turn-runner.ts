@@ -100,6 +100,7 @@ import {
   type TurnExecution,
   type TurnStart,
 } from './turn-execution.js';
+import { concludeInstruction, holdInstruction } from './turn-steer-obligations.js';
 import type { SteerResult } from './turn-steer-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn, startWorkerTurn } from './work-history-writes.js';
@@ -761,11 +762,13 @@ export function createWorkerTurnRunner(deps: {
 
   /**
    * Sends an instruction that is stored, and has what became of it stored. The report of the Harness is
-   * stored whenever it comes, also after this has stopped waiting for it.
+   * stored whenever it comes, also after this has stopped waiting for it. The attempt holds the
+   * instruction from before the contact until the Worker processed it, or until it is known that it
+   * never had an effect.
    */
   async function deliverSteer(
     run: ActiveWorkerRun,
-    { itemId, dispatch, settle }: Omit<SteerMessage, 'open'>,
+    { itemId, requestId, dispatch, settle }: Omit<SteerMessage, 'open'>,
     takeBack: AbortSignal
   ): Promise<void> {
     const operationId = randomBytes(32).toString('hex');
@@ -792,9 +795,22 @@ export function createWorkerTurnRunner(deps: {
         ? { disposition: 'accepted', reason: null, ...known }
         : null;
     };
+    const releaseInstruction = async (
+      { disposition, reason }: SteerResult,
+      decidedBy: 'core' | 'worker'
+    ): Promise<void> => {
+      if (disposition === 'refused' && inputDigest !== null)
+        await concludeInstruction(dataRoot, run.attemptId, {
+          kind: 'not-delivered',
+          itemId,
+          decidedBy,
+          reason: reason ?? 'refused',
+        });
+    };
     const recordReport = async (arrived: ArrivedHarnessResult): Promise<string | null> => {
       const result = resultOf(arrived);
       if (!result) return null;
+      await releaseInstruction(result, 'worker');
       const { fingerprint, disposition, body, harnessInstanceId, sequence } = arrived;
       const { reasonCode, exhaustedBound } = body as Partial<Record<string, string>>;
       return settle(result, {
@@ -819,6 +835,14 @@ export function createWorkerTurnRunner(deps: {
         'turn.steer',
         async (place) => {
           const input = await dispatch({ operationId, executionId: run.attemptId, ...place });
+          await holdInstruction(dataRoot, run.attemptId, {
+            itemId,
+            requestId,
+            turnId,
+            inputDigest: input.inputDigest,
+            operationId,
+            ...place,
+          });
           inputDigest = input.inputDigest;
           return {
             launchId: run.launchId,
@@ -842,7 +866,12 @@ export function createWorkerTurnRunner(deps: {
         }
       );
     } catch (error) {
-      await settle(resultWithout(error), null);
+      const result = resultWithout(error);
+      // Nothing was sent. An obligation that stays open by a fault says less than that, never more.
+      await releaseInstruction(result, 'core').catch((cause: unknown) =>
+        logRedactedErrorCause('instruction_not_released', cause, { workspaceId, turnId })
+      );
+      await settle(result, null);
     }
   }
 

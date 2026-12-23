@@ -41,10 +41,12 @@ import { createExternalTriggerOperationImplementations } from '../runtime/extern
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
+import { submissionIdOf } from '../runtime/submission-mark.js';
 import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
 import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
 import { admitStartedTurn, recordInputConsumed } from '../runtime/turn-commands.js';
 import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
+import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
@@ -677,6 +679,12 @@ export function createExecutionModule(
       await turnRunnerRef?.turnExecution.stop(scope);
     },
     onInputConsumed: async ({ workspaceId, turnId, leaseId, submissionId, inputDigest }) => {
+      if (submissionId !== submissionIdOf(leaseId))
+        return concludeInstruction(dataRoot, leaseId, {
+          kind: 'consumed',
+          submissionId,
+          inputDigest,
+        });
       const history = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), signal: shutdown };
       const turn = await getTurn(history, turnId);
       await recordInputConsumed(history, turn, leaseId, { submissionId, inputDigest });

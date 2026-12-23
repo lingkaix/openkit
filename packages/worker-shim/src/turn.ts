@@ -417,7 +417,9 @@ async function runResidentTurnImplementation(
     progress.stage = 'integration_ready';
     await options.integration.ready;
     const { createInputConsumptionObserver } = options;
-    let observeInput: ReturnType<NonNullable<typeof createInputConsumptionObserver>>;
+    const inputObservers: NonNullable<
+      ReturnType<NonNullable<typeof createInputConsumptionObserver>>
+    >[] = [];
     await options.integration.bindTurnRouteTokens(
       options.lineage.launchId,
       options.tokens,
@@ -438,7 +440,8 @@ async function runResidentTurnImplementation(
         options.signal
       ),
       async (path, request, kind) => {
-        if (!interrupted && !nativeSettled) await observeInput?.(path, request, kind);
+        if (interrupted || nativeSettled) return;
+        for (const observe of inputObservers) await observe(path, request, kind);
       }
     );
     const clock = options.clock ?? SYSTEM_WORKER_CLOCK;
@@ -512,13 +515,18 @@ async function runResidentTurnImplementation(
 
     progress.stage = 'native_spawn';
     options.beforeNativeInput?.(turnInput);
-    if (options.leaseId && createInputConsumptionObserver)
-      observeInput = createInputConsumptionObserver(
+    /** Has Core told when the native work processes this input. It needs the mark of its submission. */
+    const watchInput = (identity: string, input: string, isInstruction = false) => {
+      const observe = createInputConsumptionObserver?.(
         options.adapterId,
-        options.leaseId,
-        turnInput,
-        (event) => writer.writeAndAppendEvent(event)
+        identity,
+        input,
+        (event) => writer.writeAndAppendEvent(event),
+        isInstruction
       );
+      if (observe) inputObservers.push(observe);
+    };
+    if (options.leaseId) watchInput(options.leaseId, turnInput);
     // A returned handle transfers cleanup ownership, even when native intake is unproved.
     const startedTurn = await options.resident.startTurn({
       signal: AbortSignal.any([options.signal, controlAbortController.signal]),
@@ -579,7 +587,20 @@ async function runResidentTurnImplementation(
       if (options.onNativeSettlement) await Promise.resolve();
       onInterrupt();
     }
-    options.onStarted(startedTurn);
+    const { steer } = startedTurn;
+    options.onStarted(
+      steer
+        ? {
+            settled: startedTurn.settled,
+            interrupt: (deadline) => startedTurn.interrupt(deadline),
+            steer: (instruction, deadline) => {
+              // The native work can process it before it answers.
+              watchInput(instruction.inputItemId, instruction.input, true);
+              return steer.call(startedTurn, instruction, deadline);
+            },
+          }
+        : startedTurn
+    );
     session.enablePostLaunchRecovery();
     let adapterResult: Awaited<WorkerResidentTurn['settled']>;
     // A resident host that ends on its own fails the Turn; it is not an interrupt, and the ended

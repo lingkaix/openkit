@@ -62,6 +62,9 @@ export const PiModelDescriptorSchema = z
     'model parameters'
   );
 
+/** The 16 KiB that a person may write, and the mark of the submission that Core adds to them. */
+const PI_STEER_INPUT_MAX_BYTES = 16 * 1024 + 128;
+
 /** One Harness-to-host request. */
 export const HostRequestSchema = z.discriminatedUnion('op', [
   z.strictObject({
@@ -112,7 +115,7 @@ export const HostRequestSchema = z.discriminatedUnion('op', [
       .refine(
         (value) =>
           value.trim().length > 0 &&
-          Buffer.byteLength(value, 'utf8') <= 16 * 1024 &&
+          Buffer.byteLength(value, 'utf8') <= PI_STEER_INPUT_MAX_BYTES &&
           Buffer.from(value, 'utf8').toString('utf8') === value
       ),
   }),

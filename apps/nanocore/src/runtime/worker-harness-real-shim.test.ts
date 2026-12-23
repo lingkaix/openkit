@@ -1507,6 +1507,7 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     });
     const steered = env.runner.turnExecution.steer(task, {
       itemId,
+      requestId: randomUUID(),
       open: async () => {},
       dispatch: async () => ({ itemId, text, inputDigest: sha256Hex(text) }),
       settle,

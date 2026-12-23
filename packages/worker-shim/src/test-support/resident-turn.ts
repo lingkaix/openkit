@@ -75,10 +75,14 @@ export function residentTurnFixture(
     })
   );
   const sessionDir = join(root, 'capture');
+  type Observe = Parameters<SandboxIntegrationClient['bindTurnRouteTokens']>[4];
+  let observe: Observe;
   return {
     root,
     sessionDir,
     startTurn,
+    /** An inference request of the active native work, as the Integration passes it on. */
+    infer: async (...request: Parameters<NonNullable<Observe>>) => observe?.(...request),
     run: (
       options: Pick<
         Partial<Parameters<typeof runResidentTurn>[0]>,
@@ -106,7 +110,11 @@ export function residentTurnFixture(
         onTurnBarrier() {},
         integration: {
           ready: Promise.resolve(),
-          bindTurnRouteTokens() {},
+          bindTurnRouteTokens(
+            ...bound: Parameters<SandboxIntegrationClient['bindTurnRouteTokens']>
+          ) {
+            observe = bound[4];
+          },
           clearTurnRouteTokens() {},
           async drainTurn() {
             return 0;

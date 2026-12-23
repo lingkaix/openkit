@@ -4,6 +4,7 @@ import { lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { type Duplex, PassThrough } from 'node:stream';
 import { isRecord, type ReasoningEffort, ReasoningEffortSchema } from '@openkit/protocol';
+import { HARNESS_STEER_INPUT_MAX_BYTES } from '@openkit/worker-protocol';
 import type {
   WorkerAdapterLlmRoute,
   WorkerAdapterResult,
@@ -1160,7 +1161,7 @@ export class PiResidentBinding implements WorkerResidentSession {
     if (this.#steering) return { disposition: 'refused', reasonCode: 'busy' };
     if (
       !instruction.input.trim() ||
-      Buffer.byteLength(instruction.input, 'utf8') > 16 * 1024 ||
+      Buffer.byteLength(instruction.input, 'utf8') > HARNESS_STEER_INPUT_MAX_BYTES ||
       createHash('sha256').update(instruction.input, 'utf8').digest('hex') !==
         instruction.inputDigest
     )

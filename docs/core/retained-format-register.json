@@ -69,7 +69,7 @@
       "predecessorOwner": "L/E; X; docs/core/protocol.md",
       "class": "canonical ordered product history",
       "versionMarkerOrIdentity": "Descriptor schema_version 1; Item/event body schemaVersion 1; closed representation tag; J(scope)",
-      "readerBoundary": "C/runtime/history-records.ts checks the marker before C/storage/retained-work-items-v1.ts and C/storage/retained-work-events-v1.ts decode the body. The Item of an instruction (user-message) may keep three private members beside its public content: steerDelivery, the command that carried it; steerDisposition, the one answer to the person; and steerReport, what the Worker reported, with the SHA-256 of the report and with isLate when it came after that answer. An Item without steerReport proves no report",
+      "readerBoundary": "C/runtime/history-records.ts checks the marker before C/storage/retained-work-items-v1.ts and C/storage/retained-work-events-v1.ts decode the body. The Item of an instruction (user-message) may keep three private members beside its public content: steerDelivery, the command that carried it, whose digest covers the text with the mark of its submission as the Worker gets it; steerDisposition, the one answer to the person; and steerReport, what the Worker reported, with the SHA-256 of the report and with isLate when it came after that answer. An Item without steerReport proves no report",
       "fixtureSources": "P/conformance/{item,event-envelope}.json",
       "gapOrLimit": "JSONL logs are not current authority. Wire examples do not replace stored-body or cross-release fixtures."
     },
@@ -354,6 +354,16 @@
       "gapOrLimit": "Fresh installation. No migration from a prerelease receipt without purgeResult."
     },
     {
+      "family": "Instructions that an execution attempt still owes",
+      "predecessorLocation": "Core SQLite: `scheduler_execution_attempts`",
+      "predecessorOwner": "docs/core/fault-tolerance.md, A-FLT-75 and A-FLT-76",
+      "class": "canonical execution state",
+      "versionMarkerOrIdentity": "J(core) `0004_attempt_input_obligations`, column input_obligations_json; version 1 inside the JSON, also checked by SQL; each input is identified by its Item and by the SHA-256 of the exact bytes for the Worker",
+      "readerBoundary": "C/runtime/turn-steer-obligation-operations.ts reads inputs, in the order in which they were sent. Each one names the Item, the request, the Turn, the digest, the command, the Harness instance and the sequence, and its evidence: null while nothing is proved, consumed when the Worker reported that its native work processes these bytes, or not-delivered with who decided it and why. Null in the column means that no instruction was sent. A record that does not parse is recovery_required. Members that it does not know are kept.",
+      "fixtureSources": "C/runtime/turn-steer-obligations.test.ts",
+      "gapOrLimit": "An instruction that was sent before this column existed has no obligation. No operation settles an open one by a decision of a person yet; the abandonment of the attempt names it and leaves it open."
+    },
+    {
       "family": "Attempt abandonment decisions",
       "predecessorLocation": "Core SQLite: `audit_events`",
       "predecessorOwner": "docs/core/fault-tolerance.md, A-FLT-80; docs/core/evidence.md",
@@ -588,7 +598,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0003_server_knowledge; J(workspace): 0000_baseline..0003_observation_content; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0004_attempt_input_obligations; J(workspace): 0000_baseline..0003_observation_content; J(user): 0000_baseline..0001_user_memory_control; J(app): one `0000_baseline`",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
