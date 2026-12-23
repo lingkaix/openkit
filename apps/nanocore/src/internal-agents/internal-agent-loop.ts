@@ -4,6 +4,22 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { redactInternalAgentText } from './redaction.js';
 
+/**
+ * Administration and other internal Tool schemas are fixed for the life of the process.
+ * Compiling them again on every Assistant run held Main for 150 to 350 ms.
+ */
+const schemaValidator = new Ajv2020({ allErrors: false, strict: false });
+const compiledToolSchemas = new Map<string, ReturnType<typeof schemaValidator.compile>>();
+
+function compileToolSchema(schema: JsonSchema) {
+  const key = JSON.stringify(schema);
+  const known = compiledToolSchemas.get(key);
+  if (known) return known;
+  const compiled = schemaValidator.compile(schema);
+  compiledToolSchemas.set(key, compiled);
+  return compiled;
+}
+
 /** JSON Schema supplied to a model-visible internal Tool. */
 export type JsonSchema = Record<string, unknown>;
 
@@ -149,12 +165,11 @@ export async function runInternalAgentLoop(
   callProvider: InternalAgentProviderCall
 ): Promise<InternalAgentLoopExit> {
   const messages = Array.isArray(input.messages) ? [...input.messages] : [];
-  const schemaValidator = new Ajv2020({ allErrors: false, strict: false });
   let validators: ReadonlyMap<string, ReturnType<typeof schemaValidator.compile>>;
   try {
     assertInput(input);
     validators = new Map(
-      input.tools.map((tool) => [tool.name, schemaValidator.compile(tool.inputSchema)])
+      input.tools.map((tool) => [tool.name, compileToolSchema(tool.inputSchema)])
     );
   } catch {
     return { kind: 'failed', messages, code: 'internal_agent_input_invalid' };
