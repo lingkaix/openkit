@@ -1304,7 +1304,6 @@ export function createWorkerTurnRunner(deps: {
     readonly receiptStoreId: string;
     readonly slotCount: number;
   }> {
-    waitsForCapacity = true;
     try {
       for (;;) {
         await hosts.objectExchange.waitForSessionReady(signal);
@@ -1329,13 +1328,17 @@ export function createWorkerTurnRunner(deps: {
             slotCount,
           };
         }
+        // Only a Turn that found no place asks a Sandbox to end without its files.
+        waitsForCapacity = true;
         // Wake unified durable reconciler for any non-active occupied Sandbox (reconciles pre-launch,
         // already-published, or quiescent collection-failed Sandboxes without bypassing Files proof).
         const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
         if (hasUnowned) {
           void triggerReconcileUnreleasedSandboxes();
         }
-        await delay(SLOT_POLL_INTERVAL_MS, signal);
+        // While Turns at work have every place, only the end of one of them, or another Host, gives one.
+        const ends = hasUnowned ? [] : [...threadHolds].map(({ end }) => end);
+        await Promise.race([delay(ends.length ? 1_000 : SLOT_POLL_INTERVAL_MS, signal), ...ends]);
       }
     } finally {
       waitsForCapacity = false;
@@ -1403,7 +1406,13 @@ export function createWorkerTurnRunner(deps: {
     });
   }
 
-  async function executeJob(job: QueuedWorkerJob): Promise<void> {
+  /**
+   * Does the work of one Turn, from its place on the Host to its end.
+   *
+   * @param placed Called when the reservation of its Sandbox is stored. From then on the Turn needs
+   * nothing that the next one waits for.
+   */
+  async function executeJob(job: QueuedWorkerJob, placed: () => void): Promise<void> {
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
     const { attemptId, launchId, packageSnapshotId } = claim;
@@ -1984,6 +1993,7 @@ export function createWorkerTurnRunner(deps: {
       });
       return;
     }
+    placed();
 
     let backendSessionState:
       | 'none'
@@ -3286,6 +3296,11 @@ export function createWorkerTurnRunner(deps: {
     runDone.resolve();
   }
 
+  /**
+   * Gives the places of the Host to the Turns that wait, in their order. Only one Turn at a time looks for
+   * a place, because a free place is one that no stored reservation holds. The Turns that have a place
+   * run side by side.
+   */
   async function runPump(): Promise<void> {
     while (!shutdown.aborted) {
       const next = queue.shift();
@@ -3296,24 +3311,31 @@ export function createWorkerTurnRunner(deps: {
         });
         continue;
       }
-      try {
-        await holdThread(
-          next.turn,
-          withTurnDispatchTelemetry(next.turn.turnId, () => executeJob(next))
-        );
-      } catch (error) {
-        if (!shutdown.aborted) {
-          logRedactedErrorCause('worker_turn_pump_error', error, {
-            workspaceId: next.turn.workspaceId,
-            turnId: next.turn.turnId,
-          });
-        }
-      } finally {
-        interruptRequested.delete(next.turn.turnId);
-        endRun(next.turn.turnId);
-        // A job can end without knowing that its reservation was stored. The next look gives that back.
-        scheduleReconcileRetry();
+      await new Promise<void>((placed) => {
+        void runJob(next, placed).finally(placed);
+      });
+    }
+  }
+
+  async function runJob(job: QueuedWorkerJob, placed: () => void): Promise<void> {
+    const { turn } = job;
+    try {
+      await holdThread(
+        turn,
+        withTurnDispatchTelemetry(turn.turnId, () => executeJob(job, placed))
+      );
+    } catch (error) {
+      if (!shutdown.aborted) {
+        logRedactedErrorCause('worker_turn_pump_error', error, {
+          workspaceId: turn.workspaceId,
+          turnId: turn.turnId,
+        });
       }
+    } finally {
+      interruptRequested.delete(turn.turnId);
+      endRun(turn.turnId);
+      // A job can end without knowing that its reservation was stored. The next look gives that back.
+      scheduleReconcileRetry();
     }
   }
 
@@ -3939,9 +3961,8 @@ export function createWorkerTurnRunner(deps: {
       if (reconcileAllInFlight) {
         await Promise.race([reconcileAllInFlight, delay(2_000)]);
       }
-      if (pumpPromise) {
-        await Promise.race([pumpPromise, delay(2_000)]);
-      }
+      const ends = [...threadHolds].map(({ end }) => end);
+      await Promise.race([Promise.all([pumpPromise, ...ends]), delay(2_000)]);
     },
   };
 }
