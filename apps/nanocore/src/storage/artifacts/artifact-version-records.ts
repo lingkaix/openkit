@@ -214,8 +214,8 @@ export function contentDigestOf(content: string | Uint8Array): string {
 /**
  * Accepts the next version of an Artifact in the caller's transaction.
  *
- * The caller checks the authority and the expected version, and puts the presenting Item in the same
- * transaction.
+ * The caller checks the authority and the expected version, and then puts the presenting Item in the
+ * same transaction. A version that lost its row still has its place, so the new one does not take it.
  */
 export function acceptArtifactVersion(
   store: ArtifactStore<StorageWriteTx>,
@@ -229,6 +229,16 @@ export function acceptArtifactVersion(
       check: 'artifact-version',
       stage: 'apply',
     });
+  const destination = dirname(
+    artifactVersionRecordPath(store.workspaceRoot, artifact.id, artifact.version)
+  );
+  // This runs before the first write of the transaction about this version, so what names the version
+  // here was there before.
+  if (
+    existsSync(destination) &&
+    originOf(store.tx, store.workspaceRoot, destination) !== 'unaccepted'
+  )
+    throw lostVersionRow();
   store.tx.run(
     `INSERT INTO artifact_version_heads (
        artifact_id, accepted_version_id, previous_version_id, content_digest,
@@ -244,19 +254,17 @@ export function acceptArtifactVersion(
     producer.turnId,
     input.referenceId
   );
-  publishVersionDirectory(store.workspaceRoot, record, input);
+  publishVersionDirectory(store.workspaceRoot, destination, record, input);
 }
 
 function publishVersionDirectory(
   workspaceRoot: string,
+  destination: string,
   record: ArtifactVersionRecord,
   { referenceId, payloadPath }: NewArtifactVersion
 ): void {
   const { artifact } = record;
   const { content } = artifact;
-  const destination = dirname(
-    artifactVersionRecordPath(workspaceRoot, artifact.id, artifact.version)
-  );
   const staging = join(dirname(workspaceRoot), '.staging');
   ensureCanonicalDirectory(staging);
   const stage = createPrivateTreeSync(staging, 'artifact-version-');
@@ -285,6 +293,7 @@ function publishVersionDirectory(
       )}\n`
     );
     ensureCanonicalDirectory(dirname(destination));
+    // Only a version whose write failed can still be here.
     removePrivateTreeSync(destination);
     publishCanonicalPath(stage, destination);
   } finally {
@@ -307,14 +316,17 @@ export function removeUnacceptedVersions(tx: StorageReadTx, workspaceRoot: strin
 /** Refuses records that lost the row of an accepted version whose content is still there. */
 export function requireAcceptedVersions(tx: StorageReadTx, workspaceRoot: string): void {
   if (versionsWithoutRow(tx, workspaceRoot).some(({ origin }) => origin === 'accepted'))
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'History',
-      check: 'artifact-version-row',
-      stage: 'load',
-    });
+    throw lostVersionRow();
 }
 
-/** The versions after the last accepted one of each Artifact, and how each one came to have no row. */
+const lostVersionRow = () =>
+  new StorageOperationRefusalError('recovery_required', {
+    owner: 'History',
+    check: 'artifact-version-row',
+    stage: 'load',
+  });
+
+/** The versions of each Artifact without a row, and how each one came to have none. */
 function versionsWithoutRow(tx: StorageReadTx, workspaceRoot: string) {
   // It follows no link.
   const directoriesIn = (path: string) =>
@@ -326,12 +338,21 @@ function versionsWithoutRow(tx: StorageReadTx, workspaceRoot: string) {
   const artifacts = join(workspaceRoot, 'artifacts');
   return directoriesIn(artifacts).flatMap((artifactId) => {
     const versions = join(artifacts, artifactId, 'versions');
-    const accepted = currentArtifactVersion(tx, artifactId) ?? 0;
+    const accepted = tx
+      .all<{ readonly version: number }>(
+        'SELECT accepted_version_id AS version FROM artifact_version_heads WHERE artifact_id = ?',
+        artifactId
+      )
+      .map(({ version }) => version);
+    const current = Math.max(0, ...accepted);
     return directoriesIn(versions)
-      .filter((version) => Number(version) > accepted)
+      .filter((version) => !accepted.includes(Number(version)))
       .map((version) => {
         const directory = join(versions, version);
-        return { directory, origin: originOf(tx, workspaceRoot, directory) };
+        // Versions are accepted one after the other, so an accepted later one proves this one too.
+        const origin =
+          Number(version) < current ? 'accepted' : originOf(tx, workspaceRoot, directory);
+        return { directory, origin };
       });
   });
 }
