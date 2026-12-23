@@ -24,7 +24,6 @@ import {
   rmSync,
   type Stats,
   statSync,
-  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -2320,24 +2319,15 @@ export async function verifyPrivateFileCopy(
 const BACKUP_OWNER_ONLY_DIRECTORY_MODE = 0o700;
 
 /**
- * Copies one data-root tree through `cpSync`, keeping destination directories owner-only
- * until native copy finishes. Node recursive copy drops directory modes under umask 022;
- * creating directories as 0700 also keeps a 0555 source directory writable during copy.
+ * Copies a tree of regular files and directories with their modes. It replaces the destination.
  *
- * @param sourceRoot Source data-root or backup tree.
- * @param destinationRoot Destination tree root.
- * @param options Optional existence check, path filter, and timestamp preservation.
- * @throws Error when the source is unsafe, the destination exists with `errorOnExist`, or a node is unsupported.
+ * Each directory stays private and writable during the copy and gets its mode last, because the
+ * source can hold read-only directories and `cpSync` applies the umask to them.
+ *
+ * @internal Which trees and what a failed copy leaves behind are decisions of the caller.
+ * @throws Error when the source, or anything inside it, is a link or a special file.
  */
-export function copyBackupTree(
-  sourceRoot: string,
-  destinationRoot: string,
-  options: {
-    errorOnExist?: boolean;
-    filter?: (source: string) => boolean;
-    preserveTimestamps?: boolean;
-  } = {}
-): void {
+export function copyBackupTree(sourceRoot: string, destinationRoot: string): void {
   const source = resolve(sourceRoot);
   const destination = resolve(destinationRoot);
   const rootStat = lstatSync(source);
@@ -2345,18 +2335,12 @@ export function copyBackupTree(
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new Error(`Copy source must be a real directory: ${source}`);
   }
-  if (existsSync(destination)) {
-    if (options.errorOnExist) {
-      throw new Error('Copy destination must not already exist.');
-    }
-    rmSync(destination, { recursive: true, force: true });
-  }
-
+  rmSync(destination, { recursive: true, force: true });
   mkdirSync(dirname(destination), { recursive: true });
   mkdirSync(destination, { mode: BACKUP_OWNER_ONLY_DIRECTORY_MODE });
   chmodSync(destination, BACKUP_OWNER_ONLY_DIRECTORY_MODE);
 
-  const directoryStats = [{ path: destination, stat: rootStat }];
+  const directories = [{ path: destination, mode: rootStat.mode }];
   cpSync(source, destination, {
     filter: (src, dest) => {
       const stat = lstatSync(src);
@@ -2369,26 +2353,19 @@ export function copyBackupTree(
         if (resolve(src) !== source) {
           mkdirSync(dest, { mode: BACKUP_OWNER_ONLY_DIRECTORY_MODE });
           chmodSync(dest, BACKUP_OWNER_ONLY_DIRECTORY_MODE);
-          directoryStats.push({ path: dest, stat });
+          directories.push({ path: dest, mode: stat.mode });
         }
         return true;
       }
       if (!stat.isFile()) {
         throw new Error(`Backup tree contains unsupported file type: ${relativePath}`);
       }
-      return options.filter?.(src) ?? true;
+      return true;
     },
     force: true,
-    preserveTimestamps: options.preserveTimestamps === true,
     recursive: true,
   });
-
-  for (const entry of directoryStats.reverse()) {
-    chmodSync(entry.path, entry.stat.mode & 0o7777);
-    if (options.preserveTimestamps) {
-      utimesSync(entry.path, entry.stat.atime, entry.stat.mtime);
-    }
-  }
+  for (const { path, mode } of directories.reverse()) chmodSync(path, mode & 0o7777);
 }
 
 /** @internal Writes one admitted portable text file with the existing close-only completion and concrete capacity lifetime; path and replacement admission remain caller-owned. */
@@ -2498,28 +2475,6 @@ export function removeKnowledgePackageFilesSync(
   for (const path of copied) rmSync(path, { force: true });
   for (const path of [...createdDirectories].sort((left, right) => right.length - left.length))
     rmdirSync(path);
-}
-
-/** @internal Copies only missing retained definition files for the caller-selected captured app paths; source selection and coverage verification stay caller-owned. */
-export function copyMissingBackupDefinitions(
-  dataRoot: string,
-  backupRoot: string,
-  appPaths: readonly string[]
-): void {
-  for (const appPath of appPaths) {
-    const sourceDefinitions = join(dataRoot, appPath, 'definitions');
-    const capturedDefinitions = join(backupRoot, appPath, 'definitions');
-    if (!existsSync(sourceDefinitions)) {
-      continue;
-    }
-    mkdirSync(capturedDefinitions, { recursive: true });
-    for (const name of readdirSync(sourceDefinitions)) {
-      const captured = join(capturedDefinitions, name);
-      if (!existsSync(captured)) {
-        cpSync(join(sourceDefinitions, name), captured);
-      }
-    }
-  }
 }
 
 /** @internal Resolves the caller-validated portable directory segments with the original optional creation and canonical-directory checks. */

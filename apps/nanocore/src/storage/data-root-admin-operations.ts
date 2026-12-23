@@ -10,16 +10,20 @@ import {
   StorageLayoutReportResponseSchema,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { FileAdmissionError, type FileStorageAdmission } from './artifacts/file-admission.js';
 import { listScopeIds } from './cold-databases.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
+import type { VerifiedDataRootBackup } from './data-root-backup.js';
 import {
-  type VerifiedDataRootBackupManifest,
-  verifyDataRootBackupManifestAsync,
-  writeHotDataRootBackup,
-} from './data-root-backup.js';
+  FileWorkerError,
+  fileWorkerCaptureDataRoot,
+  fileWorkerRemoveDerivedTree,
+  fileWorkerSealDataRootBackup,
+  fileWorkerVerifyDataRootBackup,
+} from './file-worker-client.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { createStorageLayoutReport } from './layout-report.js';
 
@@ -40,7 +44,7 @@ function dataRootBackupRoot(dataRoot: string, backupId: string): string {
  * @param verified Parsed manifest plus checked inventory paths.
  * @returns Public backup response without filesystem paths.
  */
-function dataRootBackupResponse(verified: VerifiedDataRootBackupManifest): unknown {
+function dataRootBackupResponse(verified: VerifiedDataRootBackup): unknown {
   return {
     backupId: verified.manifest.id,
     manifest: verified.manifest,
@@ -53,12 +57,20 @@ function dataRootBackupResponse(verified: VerifiedDataRootBackupManifest): unkno
 /** Exact native data-root joins; backup coverage and filesystem effects remain with the storage owners. */
 type DataRootImplementations = {
   [K in keyof typeof DATA_ROOT_ADMIN_OPERATION_DEFINITIONS]: (
-    input: OperationInput<K>
+    input: OperationInput<K>,
+    context: Pick<AdmittedOperationContext, 'signal'>
   ) => OperationOutput<K> | Promise<OperationOutput<K>>;
 };
 
 /** Seals publisher admission, drains accepted work and returns the release for this Data Root. */
 export type PauseDataRootPublishers = (dataRoot: string) => Promise<(() => void) | null>;
+
+/** A Workspace whose databases Core cannot close, because one of them is damaged or in use. */
+class WorkspaceNotHeldError extends Error {
+  constructor(workspaceId: string, cause: unknown) {
+    super(`Core cannot close the databases of the Workspace ${workspaceId}.`, { cause });
+  }
+}
 
 /**
  * Closes every database under `dataRoot` clean and keeps all callers waiting while `fn` runs. Core
@@ -77,7 +89,17 @@ async function withDataRootStorageHold<T>(dataRoot: string, fn: () => Promise<T>
       ...userIds.map(
         (id) => (next: () => Promise<T>) => client.withDatabaseHold(`user:${id}`, next)
       ),
-      ...workspaceIds.map((id) => (next: () => Promise<T>) => client.withWorkspaceFreeze(id, next)),
+      ...workspaceIds.map((id) => (next: () => Promise<T>) => {
+        let isHeld = false;
+        return client
+          .withWorkspaceFreeze(id, () => {
+            isHeld = true;
+            return next();
+          })
+          .catch((cause: unknown) => {
+            throw isHeld ? cause : new WorkspaceNotHeldError(id, cause);
+          });
+      }),
     ];
     return holds.reduceRight<() => Promise<T>>(
       (next, hold) => () => hold(next),
@@ -146,23 +168,37 @@ export function createDataRootAdminOperationImplementations(
         );
       }
 
+      const backupId = allocateEntityId('drb');
+      const backupRoot = dataRootBackupRoot(dataRoot, backupId);
+      const startedAt = new Date().toISOString();
+      const places = { dataRoot, backupRoot };
       try {
-        const backupId = allocateEntityId('drb');
-        const verified = await withDataRootStorageHold(dataRoot, () =>
-          writeHotDataRootBackup({
-            dataRoot,
-            backupRoot: dataRootBackupRoot(dataRoot, backupId),
-            backupId,
-            sourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-            startedAt: new Date().toISOString(),
-            completedAt: new Date().toISOString(),
-          })
+        // Most of the copy is made while people work, so that the databases stay closed only shortly.
+        const earlier = await fileWorkerCaptureDataRoot({
+          ...places,
+          earlier: null,
+          isHeld: false,
+        });
+        const captured = await withDataRootStorageHold(dataRoot, () =>
+          fileWorkerCaptureDataRoot({ ...places, earlier, isHeld: true })
         );
-
-        return DataRootBackupCreateResponseSchema.parse(dataRootBackupResponse(verified));
+        const { deploymentId: sourceDeploymentId } = readDataRootLayoutMarker(dataRoot);
+        const sealed = await fileWorkerSealDataRootBackup({
+          backupRoot,
+          backupId,
+          sourceDeploymentId,
+          startedAt,
+          captured,
+        });
+        return DataRootBackupCreateResponseSchema.parse(dataRootBackupResponse(sealed));
       } catch (error) {
+        // Without a manifest nobody can restore this copy, also when it cannot be removed now.
+        await fileWorkerRemoveDerivedTree(backupRoot).catch(() => undefined);
+        const isExplained =
+          error instanceof WorkspaceNotHeldError ||
+          (error instanceof FileWorkerError && error.code === 'recovery_required');
         return failure(
-          'Data-root backup verification failed.',
+          isExplained ? `Core made no backup. ${error.message}` : 'Core made no backup.',
           'data_root_backup_failed',
           400,
           error
@@ -172,7 +208,7 @@ export function createDataRootAdminOperationImplementations(
       }
     },
 
-    'backup.verify': async (input) => {
+    'backup.verify': async (input, { signal }) => {
       if (!dataRoot) {
         return failure(
           'Data-root backup verification is unavailable.',
@@ -182,9 +218,10 @@ export function createDataRootAdminOperationImplementations(
       }
 
       try {
-        const verified = await verifyDataRootBackupManifestAsync({
-          backupRoot: dataRootBackupRoot(dataRoot, input.backupId),
-        });
+        const verified = await fileWorkerVerifyDataRootBackup(
+          dataRootBackupRoot(dataRoot, input.backupId),
+          signal
+        );
 
         return DataRootBackupVerifyResponseSchema.parse(dataRootBackupResponse(verified));
       } catch (error) {

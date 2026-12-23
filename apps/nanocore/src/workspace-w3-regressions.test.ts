@@ -255,7 +255,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     try {
       const drBackup = await dataRootOps['backup.create']({});
       expect(prepareSpy.mock.calls.length).toBe(0);
-      await dataRootOps['backup.verify']({ backupId: drBackup.backupId });
+      await dataRootOps['backup.verify'](
+        { backupId: drBackup.backupId },
+        { signal: new AbortController().signal }
+      );
       expect(prepareSpy.mock.calls.length).toBe(0);
     } finally {
       prepareSpy.mockRestore();

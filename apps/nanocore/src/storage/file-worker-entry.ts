@@ -75,6 +75,8 @@ import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
 } from './agent-environment-snapshot-errors.js';
+import { sealDataRootBackup, verifyDataRootBackup } from './data-root-backup.js';
+import { captureDataRoot } from './data-root-capture.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
@@ -1288,6 +1290,18 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'capture-workspace-backup': {
       return captureWorkspaceBackupAsync(request);
+    }
+
+    case 'capture-data-root': {
+      return captureDataRoot(request);
+    }
+
+    case 'seal-data-root-backup': {
+      return sealDataRootBackup(request);
+    }
+
+    case 'verify-data-root-backup': {
+      return verifyDataRootBackup(request.backupRoot);
     }
 
     case 'find-workspace-damage': {

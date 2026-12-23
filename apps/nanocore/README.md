@@ -847,13 +847,11 @@ Public Workspace sharing commands publish their relation changes, required Audit
 
 Retrieval preparation uses internal Storage helpers for the existing private representation copy/proof, strict cleanup and recursive derived-tree byte measurement. NanoCore retains current-source admission, shared-capacity reservations, the configured publication forecast and the supervised Kernel request order. Measurement preserves its fixed per-recursion stop ceiling and the original `RetrievalServiceError`; it does not select authority or create a preparation cache.
 
-Data-root backup and restore delegate their complete physical tree-copy body to Storage `copyBackupTree`. NanoCore retains source and destination admission, current capture and SQL ownership, manifest and digest verification, placement and rollback order. Canonical backup bytes remain retained user data, with the original copy modes, timestamp policy and failure residue.
+The restore of a Data Root copies the verified backup with Storage `copyBackupTree` to a stage beside the target. NanoCore owns the checks before and after it, the placement and the rollback.
 
 Portable text publication delegates its complete descriptor and capacity-cleanup body to Storage `writePortableTextFile`. NanoCore retains safe relative paths, checked directories, existing-target verification, replacement policy and current capacity admission. Retained text remains exact user data, and completion keeps its existing close-only semantics.
 
 Retained export-original copying delegates its complete exclusive-copy and capacity-cleanup body to Storage `copyPortableOriginalFile`. Source admission, measurement, target hierarchy, current capacity reservation and the export publication order remain in NanoCore. These are retained user bytes; existing failure cleanup and completion semantics remain unchanged.
-
-Hot data-root backup delegates the complete missing-definition byte-copy loop to Storage `copyMissingBackupDefinitions`, passing the original captured app paths at the same evaluation point. NanoCore keeps SQLite capture, before/after app inventory, definition coverage and manifest publication; retained definition bytes and copy failure residue keep their existing semantics.
 
 Portable directory resolution delegates its complete physical loop to Storage `resolvePortableDirectory` after the existing safe-segment validation. Export prefix preparation reuses that loop in its original order after root checks. NanoCore retains paths, current authority and publication order; existing optional creation, default modes and failure residue remain unchanged.
 

@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -11,7 +10,6 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -982,72 +980,6 @@ export function verifyPortableSqliteIntegrity(
   } finally {
     db.close();
   }
-}
-
-/**
- * Reads `app_metadata.schema_digest` for each captured Light App database inside a short-lived
- * read-only child process so serving `backup.create` and `backup.verify` run zero SQLite statements
- * on the NanoCore Main loop (A-STO-10).
- */
-export async function inspectLightAppSchemaDigestsOffMain(
-  root: string,
-  appPaths: readonly string[]
-): Promise<Array<{ readonly appPath: string; readonly schemaDigest: string | null }>> {
-  if (appPaths.length === 0) return [];
-  const payload = JSON.stringify({
-    nativeModule: createRequire(import.meta.url).resolve('better-sqlite3'),
-    entries: appPaths.map((appPath) => ({
-      appPath,
-      dbPath: join(root, appPath, LIGHT_APP_DB_BASENAME),
-    })),
-  });
-  return new Promise((resolvePromise, rejectPromise) => {
-    const chunks: Buffer[] = [];
-    const child = spawn(
-      process.execPath,
-      [
-        '--input-type=commonjs',
-        '-e',
-        `const { readFileSync } = require('node:fs');
-const { nativeModule, entries } = JSON.parse(readFileSync(0, 'utf8'));
-const Database = require(nativeModule);
-const results = [];
-for (const { appPath, dbPath } of entries) {
-  const sqlite = new Database(dbPath, { fileMustExist: true, readonly: true });
-  try {
-    sqlite.pragma('query_only = ON');
-    const row = sqlite.prepare('SELECT schema_digest AS schemaDigest FROM app_metadata LIMIT 1').get();
-    results.push({ appPath, schemaDigest: row && typeof row.schemaDigest === 'string' ? row.schemaDigest : null });
-  } finally {
-    sqlite.close();
-  }
-}
-process.stdout.write(JSON.stringify(results));`,
-      ],
-      {
-        env: { LANG: 'C', LC_ALL: 'C', TZ: 'UTC' },
-        stdio: ['pipe', 'pipe', 'ignore'],
-      }
-    );
-    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
-    child.once('error', () => rejectPromise(new Error('Light App definition inspection failed.')));
-    child.once('close', (code, signal) => {
-      if (signal || code !== 0) {
-        rejectPromise(new Error('Light App definition inspection failed.'));
-        return;
-      }
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Array<{
-          readonly appPath: string;
-          readonly schemaDigest: string | null;
-        }>;
-        resolvePromise(parsed);
-      } catch {
-        rejectPromise(new Error('Light App definition inspection returned invalid JSON.'));
-      }
-    });
-    child.stdin.end(payload);
-  });
 }
 
 /**

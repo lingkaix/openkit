@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { copyBackupTree } from './local.js';
 
@@ -47,10 +47,10 @@ function fixture() {
 }
 
 // Storage Core's immutable-content boundary and Backup And Restore's whole-server
-// boundary require unchanged retained bytes. Modes, options and failure residue
+// boundary require unchanged retained bytes. Modes and failure residue
 // characterize the existing physical copy; this is not snapshot or restore acceptance.
 describe('backup tree physical copy', () => {
-  it('copies exact binary bytes and empty directories, restoring read-only modes and opted-in modification times', () => {
+  it('copies exact binary bytes and empty directories, with read-only modes', () => {
     const { source, destination } = fixture();
     const nested = join(source, 'nested');
     const empty = join(nested, 'empty');
@@ -62,19 +62,8 @@ describe('backup tree physical copy', () => {
     chmodSync(empty, 0o711);
     chmodSync(nested, 0o555);
     chmodSync(source, 0o550);
-    const atime = new Date('2001-02-03T04:05:06.000Z');
-    const mtime = new Date('2002-03-04T05:06:07.000Z');
-    for (const path of [source, nested, empty, file]) utimesSync(path, atime, mtime);
 
-    copyBackupTree(source, destination, {
-      preserveTimestamps: true,
-      filter: () => {
-        // The copy must populate read-only source directories through private writable output.
-        expect(statSync(destination).mode & 0o777).toBe(0o700);
-        expect(statSync(join(destination, 'nested')).mode & 0o777).toBe(0o700);
-        return true;
-      },
-    });
+    copyBackupTree(source, destination);
 
     for (const [path, mode] of [
       ['', 0o550],
@@ -84,8 +73,6 @@ describe('backup tree physical copy', () => {
     ] as const) {
       const copied = statSync(join(destination, path));
       expect(copied.mode & 0o7777).toBe(mode);
-      // A file copy reads its source, so access time follows the host mount's atime policy, not the copy contract.
-      expect(copied.mtimeMs).toBe(mtime.getTime());
       expect(statSync(join(source, path)).mode & 0o7777).toBe(mode);
     }
     expect(readdirSync(join(destination, 'nested')).sort()).toEqual(['empty', 'original.bin']);
@@ -94,35 +81,7 @@ describe('backup tree physical copy', () => {
     expect(readFileSync(file)).toEqual(bytes);
   });
 
-  it('filters only regular files with their absolute source path and the original options receiver', () => {
-    const { parent, source, destination } = fixture();
-    mkdirSync(join(source, 'runtime', 'empty'), { recursive: true });
-    const omitted = join(source, 'runtime', 'nanocore.lock');
-    const kept = join(source, 'runtime', 'retained.bin');
-    const bytes = Buffer.from([0, 255, 192, 10]);
-    writeFileSync(omitted, 'active source lock');
-    writeFileSync(kept, bytes);
-    const seen: string[] = [];
-    const options = {
-      filter(this: unknown, path: string) {
-        expect(this).toBe(options);
-        seen.push(path);
-        return path !== omitted;
-      },
-    };
-
-    copyBackupTree(join(parent, 'source', '.'), destination, options);
-
-    expect(seen.sort()).toEqual([omitted, kept].sort());
-    expect(seen.every((path) => path === resolve(path))).toBe(true);
-    expect(existsSync(join(destination, 'runtime', 'nanocore.lock'))).toBe(false);
-    expect(readFileSync(join(destination, 'runtime', 'retained.bin'))).toEqual(bytes);
-    expect(readdirSync(join(destination, 'runtime', 'empty'))).toEqual([]);
-    expect(readFileSync(omitted, 'utf8')).toBe('active source lock');
-    expect(readFileSync(kept)).toEqual(bytes);
-  });
-
-  it('refuses an existing destination unchanged, then resets it when existence refusal is omitted', () => {
+  it('replaces an earlier destination and leaves the source as it is', () => {
     const { source, destination } = fixture();
     const bytes = Buffer.from([0, 255, 128, 4]);
     const original = join(source, 'original.bin');
@@ -132,17 +91,10 @@ describe('backup tree physical copy', () => {
     mkdirSync(join(destination, 'stale'), { recursive: true });
     writeFileSync(join(destination, 'stale', 'retained'), 'prior destination');
 
-    expect(() => copyBackupTree(source, destination, { errorOnExist: true })).toThrow();
-
-    expect(readdirSync(destination)).toEqual(['stale']);
-    expect(readFileSync(join(destination, 'stale', 'retained'), 'utf8')).toBe('prior destination');
-    expect(readFileSync(original)).toEqual(bytes);
-
     copyBackupTree(source, destination);
 
     expect(readdirSync(destination)).toEqual(['original.bin']);
     expect(readFileSync(join(destination, 'original.bin'))).toEqual(bytes);
-    expect(statSync(join(destination, 'original.bin')).mtimeMs).not.toBe(oldTime.getTime());
     expect(readFileSync(original)).toEqual(bytes);
     expect(statSync(original).mtimeMs).toBe(oldTime.getTime());
   });
@@ -168,7 +120,7 @@ describe('backup tree physical copy', () => {
     expect(readFileSync(join(source, 'original'))).toEqual(bytes);
   });
 
-  it('refuses a nested symlink even when all files are filtered out and leaves cleanup to the caller', () => {
+  it('refuses a nested symlink and leaves cleanup to the caller', () => {
     const { parent, source, destination } = fixture();
     const target = join(parent, 'retained-target');
     const bytes = Buffer.from([0, 255, 6]);
@@ -176,7 +128,7 @@ describe('backup tree physical copy', () => {
     const link = join(source, 'linked-file');
     symlinkSync(target, link);
 
-    expect(() => copyBackupTree(source, destination, { filter: () => false })).toThrow();
+    expect(() => copyBackupTree(source, destination)).toThrow();
 
     expect(lstatSync(link).isSymbolicLink()).toBe(true);
     expect(readFileSync(target)).toEqual(bytes);
@@ -188,7 +140,7 @@ describe('backup tree physical copy', () => {
     expect(readFileSync(target)).toEqual(bytes);
   });
 
-  it('refuses a real Unix socket before the file filter can admit it', async () => {
+  it('refuses a real Unix socket', async () => {
     // AF_UNIX paths have a small fixed limit; the run's nested TMPDIR can exceed it.
     const parent = mkdtempSync('/tmp/storage-backup-socket-');
     parents.push(parent);
@@ -202,7 +154,7 @@ describe('backup tree physical copy', () => {
     try {
       expect(lstatSync(socket).isSocket()).toBe(true);
 
-      expect(() => copyBackupTree(source, destination, { filter: () => false })).toThrow();
+      expect(() => copyBackupTree(source, destination)).toThrow();
 
       expect(lstatSync(socket).isSocket()).toBe(true);
       expect(statSync(destination).isDirectory()).toBe(true);

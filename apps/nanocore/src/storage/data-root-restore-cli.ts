@@ -7,7 +7,7 @@ import {
   dataRootLockPath,
   releaseReplacedDataRootLock,
 } from '../bootstrap/lock.js';
-import { assertDataRootRestoreRecoveryClear, restoreDataRootBackup } from './data-root-backup.js';
+import { assertDataRootRestoreRecoveryClear, restoreDataRootBackup } from './data-root-restore.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
 export interface DataRootRestoreCliArgs {

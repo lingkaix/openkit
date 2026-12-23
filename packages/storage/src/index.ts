@@ -14,7 +14,6 @@ export {
   closeTelemetrySegment,
   copyBackupTree,
   copyFileForCut,
-  copyMissingBackupDefinitions,
   copyPortableOriginalFile,
   copyRetainedEvidenceTree,
   copyVerifiedFile,

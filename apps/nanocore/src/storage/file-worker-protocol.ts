@@ -14,6 +14,8 @@ import type {
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
 import type {} from '../storage-operations/workspace.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
+import type { SealDataRootBackupInput } from './data-root-backup.js';
+import type { CaptureDataRootInput } from './data-root-capture.js';
 import type {
   KnowledgePackageFile,
   KnowledgePackageLimits,
@@ -291,6 +293,13 @@ export type FileWorkerRequest =
       readonly omittedVolumes?: readonly string[] | undefined;
       readonly createdAt: string;
       readonly maxAllowedBytes?: number | undefined;
+    }
+  | ({ readonly id: number; readonly kind: 'capture-data-root' } & CaptureDataRootInput)
+  | ({ readonly id: number; readonly kind: 'seal-data-root-backup' } & SealDataRootBackupInput)
+  | {
+      readonly id: number;
+      readonly kind: 'verify-data-root-backup';
+      readonly backupRoot: string;
     }
   | {
       readonly id: number;

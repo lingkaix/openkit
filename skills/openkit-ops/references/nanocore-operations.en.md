@@ -157,7 +157,7 @@ In Web Administration, cached candidate facts do not grant current access to the
 
 ### Stopped-App Forward Migration
 
-Stop and retain the current App. Confirm that no process can write to its Data Root. Make an external cold Data Root backup with a clean backup manifest. Verify its deployment identity and complete file inventory against the stopped source. Keep the previous image with that backup. Start the exact published target only after the backup passes verification. Follow the mount, Web, readiness, retained-data, and NanoHost checks above before resuming work.
+Let running work end, and ask people to start no new work. Call `backup.create`, then `backup.verify` with the returned backup ID. Go on only when both succeed. Keep the previous image with that backup, outside of the Data Root mount. Then stop and retain the current App, and confirm that no process can write to its Data Root. The backup holds nothing that Core accepted after it, so keep the stopped Data Root unchanged until the target is accepted. Start the exact published target only then. Follow the mount, Web, readiness, retained-data, and NanoHost checks above before resuming work.
 
 For rollback, stop the candidate and confirm that no writer remains. Use the [stopped-target restore procedure](#backup-and-restore) to restore the verified backup with the previous build. Verify its deployment identity, readiness, and a selected retained record before resuming work.
 

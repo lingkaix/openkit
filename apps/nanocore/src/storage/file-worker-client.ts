@@ -21,6 +21,8 @@ import type {
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type {} from '../storage-operations/workspace.js';
+import type { SealDataRootBackupInput, VerifiedDataRootBackup } from './data-root-backup.js';
+import type { CaptureDataRootInput, CapturedDataRoot } from './data-root-capture.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
@@ -115,6 +117,9 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'list-staged-workspace-exports' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'estimate-workspace-backup' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'capture-workspace-backup' }>, 'id'>
+  | ({ readonly kind: 'capture-data-root' } & CaptureDataRootInput)
+  | ({ readonly kind: 'seal-data-root-backup' } & SealDataRootBackupInput)
+  | { readonly kind: 'verify-data-root-backup'; readonly backupRoot: string }
   | Omit<Extract<FileWorkerRequest, { kind: 'find-workspace-damage' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'keep-workspace-as-found' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-backup' }>, 'id'>
@@ -166,6 +171,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'open-workspace-export' ||
     request.kind === 'remove-staged-workspace-export' ||
     request.kind === 'capture-workspace-backup' ||
+    request.kind === 'capture-data-root' ||
+    request.kind === 'seal-data-root-backup' ||
     request.kind === 'keep-workspace-as-found' ||
     request.kind === 'stage-workspace-restore-tree' ||
     request.kind === 'swap-workspace-restore-roots' ||
@@ -176,7 +183,8 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'sync-workspace-config-name' ||
     request.kind === 'remove-unused-deletion-copies' ||
     request.kind === 'seal-workspace-deletion-closure' ||
-    request.kind === 'remove-deleted-workspace'
+    request.kind === 'remove-deleted-workspace' ||
+    request.kind === 'remove-secrets-of-workspaces'
   );
 }
 
@@ -866,6 +874,26 @@ export function fileWorkerCaptureWorkspaceBackup(
     { kind: 'capture-workspace-backup', ...input },
     signal
   );
+}
+
+/** Copies the whole Data Root, or brings an earlier copy of it up to date. */
+export function fileWorkerCaptureDataRoot(input: CaptureDataRootInput): Promise<CapturedDataRoot> {
+  return sharedFileWorker.call({ kind: 'capture-data-root', ...input });
+}
+
+/** Checks a finished copy of the Data Root and makes it a backup. */
+export function fileWorkerSealDataRootBackup(
+  input: SealDataRootBackupInput
+): Promise<VerifiedDataRootBackup> {
+  return sharedFileWorker.call({ kind: 'seal-data-root-backup', ...input });
+}
+
+/** Checks a stored backup of the Data Root as a restore does. */
+export function fileWorkerVerifyDataRootBackup(
+  backupRoot: string,
+  signal?: AbortSignal
+): Promise<VerifiedDataRootBackup> {
+  return sharedFileWorker.call({ kind: 'verify-data-root-backup', backupRoot }, signal);
 }
 
 /** Checks a closed Workspace. It fails when the check cannot finish. */

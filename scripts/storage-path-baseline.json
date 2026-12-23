@@ -77,7 +77,7 @@
     "native-database": 1
   },
   "storage/data-root-backup.ts": {
-    "native-database": 21
+    "native-database": 13
   },
   "storage/evidence-bundle-records.ts": {
     "native-database": 2
@@ -99,9 +99,6 @@
     "native-database": 1
   },
   "storage/native-thread-login.ts": {
-    "native-database": 1
-  },
-  "storage/recurring-portable-history.ts": {
     "native-database": 1
   },
   "storage/recurring-records.ts": {
@@ -176,9 +173,6 @@
   },
   "storage/workspace-stage-review-records.ts": {
     "native-database": 9
-  },
-  "workspace-deletion-evidence.ts": {
-    "native-database": 7
   },
   "workspace-materials.ts": {
     "native-database": 2
