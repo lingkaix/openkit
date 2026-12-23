@@ -7,11 +7,11 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
 import { createServerMcpOperationImplementations } from '../administration/server-mcp-operations.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import {
+  readWorkspaceResourceCatalog,
+  resourceCatalogDocumentPath,
+} from '../catalog/resource-catalog.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { openCoreDb } from '../storage/db.js';
-import { ensureLayout } from '../storage/fs-layout.js';
-import { applyScopedMigrations } from '../storage/migrate.js';
 import { archiveWorkspaceOffMain } from '../workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from '../workspace-provisioning.js';
 import {
@@ -19,7 +19,10 @@ import {
   restoreWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
 } from '../workspace-snapshot-service.js';
-import { readWorkspaceResourceCatalog, resourceCatalogDocumentPath } from './resource-catalog.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import { ensureLayout } from './fs-layout.js';
+import { applyScopedMigrations } from './migrate.js';
 
 const roots: string[] = [];
 
