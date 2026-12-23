@@ -135,7 +135,8 @@ function requireTarget(
   if (!target) throw conflict('target_missing', 'Conversation target no longer exists.');
   if (target.availability !== 'available')
     throw conflict(
-      target.availability === 'busy' ? 'target_busy' : 'target_unavailable',
+      // The Thread has work: the message can go after it.
+      target.availability === 'busy' ? 'thread_busy' : 'target_unavailable',
       target.unavailableReason ?? 'Conversation target is unavailable.'
     );
   const { logicalModelId, workerStorageChoice, fileInputs } = request;

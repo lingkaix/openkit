@@ -210,6 +210,8 @@ const TurnBaseSchema = z.object({
   error: TurnErrorSchema.nullable(),
   agentId: AgentIdSchema.nullable().optional(),
   agentProfileId: AgentProfileIdSchema.nullable().optional(),
+  /** The logical model accepted for a Worker, chosen or by default. Absence records none. */
+  logicalModelId: z.string().min(1).optional(),
   /** Immutable admission preference; absence records no choice. */
   reasoningEffort: ReasoningEffortSchema.optional(),
   /** Exact explicit Skill versions retained at admission; absence records ordinary resolution. */

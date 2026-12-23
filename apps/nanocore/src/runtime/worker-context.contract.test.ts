@@ -1,0 +1,261 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { workerSessionInputPaths } from '@openkit/worker-protocol';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  endOfTask,
+  type OutsideHost,
+  openWorkers,
+  seedWorkers,
+  WORKER_AGENT,
+  type WorkerSeed,
+  type WorkerTurn,
+} from '../test-support/outside-host.js';
+import { contentDigest, importFile, page } from '../test-support/workspace-content.js';
+
+/*
+ * What a Worker can read before it works: the message, the notebook of its Workspace, the Material of
+ * its Thread and the Artifacts that the person pointed to.
+ */
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  const { dataRoot, administrator, workspaceId } = seed.team;
+  await arrangeConversationPolicy(dataRoot, administrator.userId);
+  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  config.workspace.defaultAgentId = WORKER_AGENT;
+  await writeFile(path, JSON.stringify(config));
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+/** The files of the package that one Worker got, by path. */
+function packageOf({ lineage, place }: WorkerTurn) {
+  const root = `context/${workerSessionInputPaths(lineage.launchId).contextRelativePath}/`;
+  const files = new Map(
+    [...place.files].flatMap(([path, bytes]) =>
+      path.startsWith(root) ? [[path.slice(root.length), bytes] as const] : []
+    )
+  );
+  const text = (path: string) => files.get(path)?.toString('utf8');
+  const manifest = JSON.parse(text('package.json') ?? 'null');
+  const original = (digest: string) => text(`originals/${digest.replace('sha256:', '')}`);
+  return { files, text, manifest, original, overview: text('knowledge-overview.md') ?? '' };
+}
+
+/** A person who gives work to Workers in one shared Thread. */
+async function openThread(core: Core, host: OutsideHost) {
+  const { workspaceId, owner } = seed.team;
+  const call = async (operation: string, input: object = {}) =>
+    ok(await core.call(operation, { workspaceId, ...input }, owner.session, randomUUID()));
+  const { id: threadId } = await call('thread.create', { name: 'Work', visibility: 'workspace' });
+  /** What a Worker of this Thread gets, or one of a new Task when the person points to Artifacts. */
+  const work = async (input: string, artifactRefs?: readonly object[]) => {
+    const { turn } = artifactRefs
+      ? await call('conversation.submit', {
+          ...{ threadId, targetRef: 'new-task-worker', input, artifactRefs },
+        })
+      : await call('task.start', { threadId, input });
+    const task = { workspaceId, threadId: turn.threadId, turnId: turn.id };
+    const end = await endOfTask(core, host, task, owner);
+    expect(end).toMatchObject({ status: 'completed', error: null });
+    const worker = host.turns.find(({ lineage }) => lineage.turnId === turn.id) as WorkerTurn;
+    return { worker, turnId: turn.id as string, given: packageOf(worker) };
+  };
+  const file = (path: string) =>
+    readFile(join(core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, path), 'utf8');
+  return { workspaceId, threadId, call, work, file };
+}
+
+type Conversation = Awaited<ReturnType<typeof openThread>>;
+
+/** A person writes one page of the notebook. */
+async function writePage({ call, workspaceId }: Conversation, title: string, body: string) {
+  const { notebookRevision } = await call('knowledge.notebook.list');
+  return call('knowledge.notebook.create', {
+    baseRevision: notebookRevision,
+    path: `${title.toLowerCase()}.md`,
+    summary: `Write ${title}`,
+    content: page(title, body, { kind: 'workspace', workspaceId }),
+  });
+}
+
+/** A person attaches a Material with one text to the Thread. */
+async function attach({ call, threadId }: Conversation, content: string, sensitivity = 'internal') {
+  const { materialId } = await call('material.create', {
+    title: 'Plan',
+    kind: 'markdown',
+    sensitivity,
+  });
+  let expectedRevisionId: string | null = null;
+  const save = async (text: string) => {
+    const saved = await call('material.revision-save', {
+      materialId,
+      expectedRevisionId,
+      content: text,
+      contentDigest: contentDigest(text),
+    });
+    expectedRevisionId = saved.revisionId;
+    return saved.revisionId as string;
+  };
+  const revisionId = await save(content);
+  await call('material.bind', { threadId, materialId, expectedBindingState: 'not_bound' });
+  const queued = async () =>
+    (await call('material.thread-read', { threadId })).material?.latestQueuedRevisionId;
+  return { materialId, revisionId, save, queued };
+}
+
+describe('a Worker', () => {
+  it('learns where its context is, after the exact words of the person', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { work } = await openThread(core, host);
+    const { worker, given } = await work('Paint the door.');
+    const { contextRoot } = workerSessionInputPaths(worker.lineage.launchId);
+    expect(worker.input.startsWith('Paint the door.\n\n')).toBe(true);
+    expect(worker.input).toContain(contextRoot);
+    expect(given.text('instructions.md')).toBe('Paint the door.');
+    expect(worker.package.workspace.inputs).toEqual([
+      expect.objectContaining({ kind: 'generated', target: contextRoot, access: 'read-only' }),
+    ]);
+  });
+
+  it('gets the overview of the notebook and the pages that fit its message', async () => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    await writePage(conversation, 'Door', 'The door of the pavilion is painted with walnut oil.');
+    await writePage(conversation, 'Lunch', 'Soup is served at noon.');
+    const { given } = await conversation.work('Which oil is for the door of the pavilion?');
+    const selected = given.manifest.knowledgeSelections.find(
+      ({ knowledgePageId }: { knowledgePageId: string }) => knowledgePageId === 'door'
+    );
+    expect(given.text(selected?.packagePath)).toContain('walnut oil');
+    expect(given.overview).toMatch(/^<knowledge_overviews>.*<\/knowledge_overviews>$/s);
+  });
+
+  it('gets nothing of a private conversation through the notebook', async () => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    const { call, workspaceId } = conversation;
+    const secret = await call('thread.create', { name: 'Secret', visibility: 'private' });
+    const { turn } = await call('conversation.submit', {
+      threadId: secret.id,
+      targetRef: 'internal-role:assistant',
+      input: 'The pavilion has a hidden door.',
+    });
+    const { notebookRevision } = await call('knowledge.notebook.list');
+    await call('knowledge.notebook.create', {
+      baseRevision: notebookRevision,
+      path: 'hidden.md',
+      summary: 'Write what was said',
+      content: page(
+        'Hidden',
+        'The pavilion has a hidden door.',
+        { kind: 'workspace', workspaceId },
+        [`turn:${turn.id}`]
+      ),
+    });
+    const { given } = await conversation.work('Where is the hidden door of the pavilion?');
+    expect(given.manifest.knowledgeSelections).toEqual([]);
+    expect([...given.files.values()].join('\n')).not.toContain('The pavilion has a hidden door.');
+  });
+});
+
+describe('an Artifact that the person points to', () => {
+  it('comes with its beginning, and complete beside it', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, work } = await openThread(core, host);
+    const { owner } = seed.team;
+    const bytes = `${'The door is blue. 门是蓝色的。\n'.repeat(400)}The end.`;
+    const file = { title: 'Notes', bytes };
+    const { artifactId } = ok(await importFile(core, workspaceId, file, owner.session));
+    const { given } = await work('Read this.', [{ artifactId, artifactVersion: 1 }]);
+    const [source] = given.manifest.sourceFiles;
+    expect(source).toMatchObject({
+      source: { kind: 'artifact', artifactVersion: 1, reference: { objectId: artifactId } },
+      name: 'Notes',
+      originalDigest: contentDigest(bytes),
+      projection: { kind: 'excerpt', truncated: true, availability: 'incomplete' },
+    });
+    const beginning = given.text(source.packagePath) as string;
+    expect(beginning.length).toBeGreaterThan(500);
+    expect(bytes.startsWith(beginning)).toBe(true);
+    expect(given.original(source.originalDigest)).toBe(bytes);
+  });
+});
+
+describe('the Material of a Thread', () => {
+  it('goes to one Worker, and its next revision to the next', async () => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    const { revisionId, save, queued } = await attach(conversation, 'Use walnut oil.');
+    const first = await conversation.work('Do the plan.');
+    expect(first.given.manifest.materialSelections).toMatchObject([
+      { revisionId, inclusionReason: 'thread_binding', sensitivityDecision: 'included' },
+    ]);
+    const [{ packagePath }] = first.given.manifest.materialSelections;
+    expect(first.given.text(packagePath)).toBe('Use walnut oil.');
+    expect(await queued()).toBeNull();
+
+    const second = await conversation.work('Go on.');
+    expect(second.given.manifest.materialSelections).toEqual([]);
+
+    const next = await save('Use linseed oil.');
+    const third = await conversation.work('Go on.');
+    expect(third.given.manifest.materialSelections).toMatchObject([{ revisionId: next }]);
+  });
+
+  it.each(['restricted', 'excluded'])('stays out and keeps waiting when it is %s', async (why) => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    const { materialId, revisionId, queued } = await attach(
+      conversation,
+      'The combination is 4711.',
+      why === 'restricted' ? 'restricted' : 'internal'
+    );
+    if (why === 'excluded')
+      await conversation.call('material.exclude', {
+        threadId: conversation.threadId,
+        materialId,
+        expectedBindingState: 'bound',
+        expectedInclusionState: 'included',
+        expectedQueuedRevisionId: revisionId,
+      });
+    const { given } = await conversation.work('Do the plan.');
+    expect([...given.files.values()].join('\n')).not.toContain('4711');
+    expect(await queued()).toBe(revisionId);
+  });
+});
+
+it('is on record exactly as the Worker got it, without a second copy of an original', async () => {
+  const { core, host } = await openWorkers(seed);
+  const conversation = await openThread(core, host);
+  await attach(conversation, 'Use walnut oil.');
+  const { given, turnId, worker } = await conversation.work('Do the plan.');
+  const place = `turns/${turnId}/context-package`;
+  for (const [path, bytes] of given.files) {
+    if (path.startsWith('originals/'))
+      await expect(conversation.file(`${place}/${path}`)).rejects.toThrow('ENOENT');
+    else expect(await conversation.file(`${place}/${path}`)).toBe(bytes.toString('utf8'));
+  }
+  const record = JSON.parse(await conversation.file(`${place}.json`));
+  const { threadId } = conversation;
+  const { contextPackageDigest } = await conversation.call('turn.read', { threadId, turnId });
+  expect(record).toMatchObject({
+    contextPackageId: `ctxpkg_${turnId}`,
+    contextPackageDigest,
+    launchId: worker.lineage.launchId,
+  });
+  expect(contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
+});

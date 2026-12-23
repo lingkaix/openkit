@@ -22,6 +22,7 @@ import { endTurn, recordTurn } from './work-history-writes.js';
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
 const OTHER_USER = 'usr_00000000-0000-7000-8000-000000000002';
 const LEASE = 'attempt-1';
+const SUBMISSION = { launchId: allocateEntityId('launch'), leaseId: LEASE };
 const ACTOR = { kind: 'user' as const, id: USER };
 const AGENT = 'agent-pi';
 const actorAuthority = {
@@ -63,8 +64,8 @@ const inputOf = async (turnId: string) =>
 /** A real Worker reports the exact input that it processes, with the mark of its lease. */
 async function processInput(turnId: string, change: { lease?: string; text?: string } = {}) {
   const turn = await getTurn(core(), turnId);
-  const text = change.text ?? submittedInput((await readWorkerInput(core(), turn))!, LEASE);
-  await recordInputConsumed(core(), turn, LEASE, {
+  const text = change.text ?? submittedInput((await readWorkerInput(core(), turn))!, SUBMISSION);
+  await recordInputConsumed(core(), turn, SUBMISSION, {
     submissionId: sha256Hex(change.lease ?? LEASE),
     inputDigest: sha256Hex(text),
   });

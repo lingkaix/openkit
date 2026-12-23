@@ -34,7 +34,6 @@ import {
 import { OperationError } from '../operation-error.js';
 import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type AbsoluteMonotonicDeadline,
   cancelMonotonicTimer,
@@ -106,6 +105,12 @@ import {
   type WorkerCheckValues,
 } from './worker-check-values.js';
 import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
+import {
+  type ContextFile,
+  inWorkspace,
+  prepareWorkerContext,
+  type WorkerContext,
+} from './worker-context.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import { acceptFirstFiles } from './worker-first-files.js';
@@ -1374,7 +1379,7 @@ export function createWorkerTurnRunner(deps: {
     const { workspaceId, threadId, turnId } = turn;
     const { attemptId, launchId, packageSnapshotId } = claim;
     const inputText = workerInput.text;
-    const deliveredInputText = submittedInput(workerInput, attemptId);
+    const deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
 
     async function closeIfTurnAlreadyEnded(): Promise<boolean> {
@@ -1725,6 +1730,7 @@ export function createWorkerTurnRunner(deps: {
     };
     let environmentPackage: AgentEnvironmentPackage;
     let workerSupply: WorkerSupply;
+    let workerContext: WorkerContext;
     try {
       workerSupply = await readWorkerSupply(
         { dataRoot, runtimeConfig },
@@ -1740,6 +1746,20 @@ export function createWorkerTurnRunner(deps: {
         imageEnv.defaults,
         shutdown
       );
+      workerContext = await prepareWorkerContext(
+        { dataRoot, serverId: slot.deploymentId, runtimeConfig },
+        {
+          workspaceId,
+          turn: storedTurn,
+          input: workerInput,
+          agentId: agent.id,
+          launchId,
+          packageSnapshotId,
+          requestId: start.requestId,
+          authority: launchAuthority,
+        },
+        shutdown
+      );
       environmentPackage = buildWorkerEnvironmentPackage({
         snapshotId: packageSnapshotId,
         launchId,
@@ -1752,6 +1772,7 @@ export function createWorkerTurnRunner(deps: {
         workingDirectory,
         workSlotRef: place.workSlotRef,
         source,
+        context: workerContext.workspaceInput,
         now,
       });
     } catch (error) {
@@ -1773,23 +1794,21 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    // 4b. Enter Workspace exclusion (B1), resolve target inside it, and durably persist redacted
-    //     AEP snapshot off-Main inside the file worker (A4). Fail closed before launch on error (A3).
+    // 4b. Enter Workspace exclusion (B1), resolve target inside it, and durably persist what the Worker
+    //     gets to read and the redacted AEP snapshot off-Main inside the file worker (A4). Fail closed before launch on error (A3).
     try {
-      const leaveWorkspace = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
-      try {
+      await inWorkspace(dataRoot, workspaceId, async () => {
         const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
           access: 'write',
           signal: shutdown,
         });
+        await workerContext.keep();
         await recordAgentEnvironmentPackageSnapshotOffMain(
           { workspaceId, databasePath: wsTarget.dbPath },
           { environmentPackage, createdAt: now },
           shutdown
         );
-      } finally {
-        leaveWorkspace();
-      }
+      });
     } catch (error) {
       if (shutdown.aborted) return;
       logRedactedErrorCause('worker_aep_snapshot_write_failed', error, {
@@ -1828,7 +1847,7 @@ export function createWorkerTurnRunner(deps: {
       requestId: start.requestId,
       requestInputHash: sha256Text(inputText),
       iteration: 0,
-      contextDigest: `ctxpkg_sha256_${sha256CanonicalJson(environmentPackage)}`,
+      contextDigest: null,
       diagnosticsSummary: null,
       timestamp: now,
     }).catch(() => {});
@@ -2148,9 +2167,9 @@ export function createWorkerTurnRunner(deps: {
         const sessionPaths = workerSessionInputPaths(launchId);
         const packageBytes = Buffer.from(JSON.stringify(environmentPackage), 'utf8');
         const importFile = async (
-          slotName: 'package-config' | 'worker-supply',
+          slotName: 'package-config' | 'worker-supply' | 'context',
           relativePath: string,
-          body: Buffer | null,
+          body: Buffer | ContextFile | null,
           executable = false
         ): Promise<void> => {
           await executeTurnTransferObject(hosts.objectExchange, 'reference.import', {
@@ -2171,8 +2190,9 @@ export function createWorkerTurnRunner(deps: {
                     entryKind: 'file',
                     executable,
                     byteLength: body.byteLength,
-                    sha256: sha256Text(body),
-                    body,
+                    ...(Buffer.isBuffer(body)
+                      ? { sha256: sha256Text(body), body }
+                      : { sha256: body.contentDigest, source: { open: body.open } }),
                   }),
             },
             deliveryDeadlineUnixMs: placementDeadlineAt,
@@ -2182,6 +2202,8 @@ export function createWorkerTurnRunner(deps: {
         await importFile('package-config', sessionPaths.packageRelativePath, packageBytes);
         for (const { relativePath, body, executable } of workerSupply.skills.files)
           await importFile('worker-supply', relativePath, body, executable);
+        for (const file of workerContext.files)
+          await importFile('context', `${sessionPaths.contextRelativePath}/${file.path}`, file);
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
         await planWorkerLogin(dataRoot, environmentPackage);
@@ -2361,6 +2383,10 @@ export function createWorkerTurnRunner(deps: {
           );
         }
 
+        // The Worker still may read what it got, and that is on record before it can read any of it.
+        await workerContext.assertReadable();
+        await workerContext.record();
+
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
         // Bounds turn.start reply wait, final-status wait, transcript export, keepTranscript, workspace.collect, and capturePublish.
         executionDeadline = deadlineFromTimeoutMs(executionBudgetMs);
@@ -2473,8 +2499,9 @@ export function createWorkerTurnRunner(deps: {
           turnId,
           workerSessionId: launchId,
           requestId: start.requestId,
+          contextDigest: workerContext.digest,
           timestamp: new Date().toISOString(),
-        }).catch(() => {});
+        }).catch((error) => logRedactedErrorCause('worker_context_unbound', error));
 
         // Final pre-submission stop check right before crossing the Harness boundary (review2-n2-a98d26c4b B1).
         if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
@@ -2538,6 +2565,10 @@ export function createWorkerTurnRunner(deps: {
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
         turnStartAcknowledged = true;
         activeRunRecord.isStarted = true;
+        // Without this the next Worker gets the same Material once more, which harms nobody.
+        await workerContext
+          .settle()
+          .catch((error) => logRedactedErrorCause('worker_material_unsettled', error));
         // A failure here is repeated, and reported, when the Worker is done.
         await keepConversation(
           HarnessSuccessBodySchemas['turn.start'].parse(turnStartResult.body).nativeHandleDigest

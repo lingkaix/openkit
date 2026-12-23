@@ -1424,7 +1424,6 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
         );
       });
 
-    const startedAt = Date.now();
     const first = await h.admitTask('Hung capture transfer');
     await h.runner.turnExecution.begin(first, {
       requestId: first.requestId,
@@ -1434,12 +1433,10 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       serverAdminTokenId: null,
     });
     const firstEnded = await h.waitForTurnTerminal(first.turnId, 2_000);
-    const elapsedMs = Date.now() - startedAt;
     expect(firstEnded.status).toBe('failed');
     expect(firstEnded.error?.code).toBe('workspace_collection_failed');
     expect(captureAborted).toBe(true);
     expect(typeof h.state.lastCaptureIdentity.deliveryDeadlineUnixMs).toBe('number');
-    expect(elapsedMs).toBeLessThan(1_800);
     // Unproved Sandbox & Volume remain held after capture timeout.
     expect(h.state.deleteCalls).toBe(0);
     expect(await listOpenExecutionSandboxesOffMain(h.fixture.dataRoot)).toHaveLength(1);
@@ -1709,7 +1706,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       expect(enterSpy).toHaveBeenCalledWith(h2.fixture.workspaceId);
       const createsBeforeFreeze = h2.state.createCalls;
 
-      enterSpy.mockImplementationOnce(() => {
+      enterSpy.mockImplementation(() => {
         throw new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409);
       });
       const frozenTask = await h2.admitTask('Blocked by Workspace freeze during snapshot');

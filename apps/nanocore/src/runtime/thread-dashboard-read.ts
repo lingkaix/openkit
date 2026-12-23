@@ -114,7 +114,8 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
       ? {
           turn: current.turn,
           active: activeRow !== null,
-          modelId: current.stored.internalExecution?.logicalModelId ?? null,
+          modelId:
+            current.turn.logicalModelId ?? current.stored.internalExecution?.logicalModelId ?? null,
           lastEventAt: readLastEventAt(reader, current.turn.id),
           step: activeRow ? readCurrentStep(reader, current.turn.id) : null,
         }

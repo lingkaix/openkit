@@ -62,6 +62,8 @@ export interface WorkerTurnFacts {
   readonly agentProfileId: string | null;
   readonly configVersion: number | null;
   readonly captureCoverage: z.infer<typeof StoredCaptureCoverageV1Schema>;
+  /** The model that the Worker starts with, also when the person left the choice to the default. */
+  readonly logicalModelId?: string | undefined;
   readonly reasoningEffort?: Turn['reasoningEffort'];
   readonly skillSelections?: Turn['skillSelections'];
 }
@@ -113,11 +115,14 @@ export function parseWorkerTurnFacts(value: unknown): WorkerTurnFacts {
   const skills = StoredTurnPayloadV1Shape.skillSelections.safeParse(given.skillSelections);
   if (!effort.success || !skills.success) return refuse('invalid_request', 'worker-choices');
   return {
-    text: given.text === null ? null : text(given, 'text'),
+    text: given.text === null ? null : String(given.text ?? ''),
     agentId: text(given, 'agentId'),
     agentProfileId: given.agentProfileId == null ? null : text(given, 'agentProfileId'),
     configVersion: Number.isSafeInteger(given.configVersion) ? given.configVersion! : null,
     captureCoverage: coverage.data,
+    ...(given.logicalModelId === undefined
+      ? {}
+      : { logicalModelId: text(given, 'logicalModelId') }),
     ...(effort.data === undefined ? {} : { reasoningEffort: effort.data }),
     ...(skills.data === undefined ? {} : { skillSelections: given.skillSelections }),
   };
@@ -190,6 +195,7 @@ export function admitWorkerTurn(
       agentId: facts.agentId,
       agentProfileId: facts.agentProfileId,
       configVersion: facts.configVersion,
+      ...(facts.logicalModelId === undefined ? {} : { logicalModelId: facts.logicalModelId }),
       ...(facts.reasoningEffort === undefined ? {} : { reasoningEffort: facts.reasoningEffort }),
       ...(facts.skillSelections === undefined ? {} : { skillSelections: facts.skillSelections }),
       startedAt: null,

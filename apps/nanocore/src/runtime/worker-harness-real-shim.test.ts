@@ -381,13 +381,19 @@ function setupRealShimEnvironment(options?: {
     runtimeConfig,
     readWorkerAdmission: async () => null,
     onRawOutputStop: async () => {},
-    onInputConsumed: async ({ workspaceId, turnId, leaseId, submissionId, inputDigest }) => {
+    onInputConsumed: async (report) => {
+      const { workspaceId, turnId, launchId, leaseId, submissionId, inputDigest } = report;
       const history = {
         ...workspaceHistory(fixture.dataRoot, workspaceId, CORE_CALLER),
         signal: shutdown.signal,
       };
       const turn = await getTurn(history, turnId);
-      await recordInputConsumed(history, turn, leaseId, { submissionId, inputDigest });
+      await recordInputConsumed(
+        history,
+        turn,
+        { launchId, leaseId },
+        { submissionId, inputDigest }
+      );
     },
     observationKeeper: ({ workspaceId, turnId }) =>
       createWorkerObservationKeeper(
@@ -958,7 +964,9 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
     const finished = await env.waitForTerminal(task.turnId);
     expect(env.pollErrors).toEqual([]);
     expect(finished.status, JSON.stringify(finished.error)).toBe('completed');
-    expect(env.observedInputs).toEqual(['Solve with real worker-shim.']);
+    expect(env.observedInputs).toEqual([
+      expect.stringMatching(/^Solve with real worker-shim\.\n\n/),
+    ]);
     expect(
       finished.items.some(
         (item) => item.type === 'assistant-message' && item.text === 'Real worker-shim completed.'
@@ -1117,11 +1125,11 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
 
     // Direct /events/append durability test:
     const leaseId = allocateEntityId('attempt');
-    const delivered = submittedInput(workerInput!, leaseId);
+    const launchId = allocateEntityId('launch');
+    const delivered = submittedInput(workerInput!, { launchId, leaseId });
     const submissionId = sha256Hex(leaseId);
     expect(delivered).toContain(`OpenKit submission ${submissionId}`);
 
-    const launchId = allocateEntityId('launch');
     const snapshotId = `snap_${randomUUID()}`;
     const reg = env.broker.registerWorkerSession(
       {

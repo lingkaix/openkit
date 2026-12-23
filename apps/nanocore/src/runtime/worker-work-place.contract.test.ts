@@ -210,7 +210,9 @@ describe('the repository of a Workspace', () => {
     const { core, host } = await openWorkers(seed, withSources(attached));
     const first = await work(core, host);
     expect(first.end.status).toBe('completed');
-    const { inputs } = first.turn.package.workspace;
+    const sourcesOf = ({ package: { workspace } }: WorkerTurn) =>
+      workspace.inputs.filter(({ kind }: { kind: string }) => kind === 'directory');
+    const inputs = sourcesOf(first.turn);
     expect(inputs).toEqual([
       {
         id: expect.stringMatching(/^workspace-repository-[0-9a-f]{64}$/),
@@ -232,7 +234,7 @@ describe('the repository of a Workspace', () => {
     // The later Task finds the same checkout, with what the Worker changed in it.
     const second = await work(core, host, first.threadId);
     expect(second.end.status).toBe('completed');
-    expect(second.turn.package.workspace.inputs).toEqual(inputs);
+    expect(sourcesOf(second.turn)).toEqual(inputs);
   });
 
   it('is not accepted at another commit', async () => {

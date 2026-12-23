@@ -54,8 +54,6 @@ export function createWorkerMessages(admission: TurnAdmission) {
       if (!work || work.status === 'pending') {
         if (!work) {
           const target = requireTarget();
-          if (!input.trim())
-            throw new OperationError('invalid_request', 'Tell the Worker what it shall do.', 400);
           // The whole Workspace sees a Task, so nothing leaves a private conversation unasked (`A-POL-53`).
           if (newTask && thread.visibility === 'private' && !request.fileHandoffConfirmed)
             throw new OperationError(
@@ -76,7 +74,7 @@ export function createWorkerMessages(admission: TurnAdmission) {
         // A repeat hands over a Turn that the first request stored and could not hand over.
         await admission.begin({ workspaceId, threadId: work.threadId, turnId: work.id }, actor, {
           requestId,
-          ...(logicalModelId ? { modelId: logicalModelId } : {}),
+          modelId: work.logicalModelId ?? logicalModelId,
           ...(request.workerStorageChoice
             ? { workerStorageChoice: request.workerStorageChoice }
             : {}),
@@ -98,7 +96,7 @@ export function createWorkerMessages(admission: TurnAdmission) {
         receivingWorkspaceId: workspaceId,
         receivingThreadId: turn.threadId,
         targetRef,
-        logicalModelId: logicalModelId ?? null,
+        logicalModelId: turn.logicalModelId ?? logicalModelId ?? null,
       };
     },
   };

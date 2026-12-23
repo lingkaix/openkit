@@ -64,6 +64,36 @@ async function writer(core: Core, visibility: 'private' | 'workspace') {
   return { threadId, call, targets, submit, threads };
 }
 
+const submitTo = (core: Core, input: object, requestId: string) =>
+  core.call(
+    'conversation.submit',
+    { workspaceId: seed.team.workspaceId, targetRef: NEW_TASK, ...input },
+    seed.team.owner.session,
+    requestId
+  );
+
+/** Gives a stopped Core another logical model that its Worker prefers from now on. */
+async function makeDefault(dataRoot: string, id: string): Promise<void> {
+  const change = async (
+    file: string, // biome-ignore lint/suspicious/noExplicitAny: The configuration schema of Core is the owner.
+    edit: (config: any) => void
+  ) => {
+    const path = join(dataRoot, 'config', file);
+    const config = JSON.parse(await readFile(path, 'utf8'));
+    edit(config);
+    await writeFile(path, JSON.stringify(config));
+  };
+  await change('gateway.jsonc', ({ logicalModels }) => {
+    const smart = logicalModels.find((model: { id: string }) => model.id === 'smart');
+    const routes = smart.routes.map((route: object) => ({ ...route, id: `${id}-route` }));
+    logicalModels.push({ ...smart, id, displayName: 'Other model', routes });
+  });
+  await change('agents/codex.agent.jsonc', ({ models }) => {
+    models.preferredLogicalModelId = id;
+    if (Array.isArray(models.allowedLogicalModelIds)) models.allowedLogicalModelIds.push(id);
+  });
+}
+
 /** The Worker Turn that a message started, after its end. */
 async function workOf(
   core: Core,
@@ -182,15 +212,63 @@ describe('a new Task', () => {
     expect(host.turns).toHaveLength(1);
   });
 
-  it('needs words that say what to do', async () => {
+  it('takes an Artifact without words, and tells the Worker which one it got', async () => {
     const { core, host } = await openWorkers(seed);
-    const { submit } = await writer(core, 'workspace');
+    const { submit, threads } = await writer(core, 'workspace');
     const { workspaceId, owner } = seed.team;
-    const file = { title: 'Notes', bytes: 'The door is blue.' };
+    const file = { title: 'Door notes', bytes: 'The door is blue.' };
     const { artifactId } = ok(await importFile(core, workspaceId, file, owner.session));
     const artifactRefs = [{ artifactId, artifactVersion: 1 }];
-    expect((await submit({ input: ' ', artifactRefs })).status).toBe(400);
-    expect(host.turns).toEqual([]);
+    const reply = await submit({ input: ' ', artifactRefs });
+    expect(reply.status).toBe(202);
+    const { end, worker } = await workOf(core, host, reply.body);
+    expect(end.status).toBe('completed');
+    expect(worker.input).toContain('Door notes');
+    const files = [...worker.place.files.values()].map((bytes) => Buffer.from(bytes).toString());
+    expect(files).toContainEqual(expect.stringContaining('The door is blue.'));
+    const { receivingThreadId } = reply.body;
+    expect(
+      (await threads()).find(({ id }: { id: string }) => id === receivingThreadId)
+    ).toMatchObject({ name: 'Door notes' });
+
+    expect((await submit({ input: ' ' })).status).toBe(400);
+    expect(host.turns).toHaveLength(1);
+  });
+
+  it('runs with the model that was accepted, also when another one is the default by then', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { submit, targets } = await writer(core, 'workspace');
+    const { defaultLogicalModelId: logicalModelId } = (await targets()).find(
+      ({ kind }: { kind: string }) => kind === NEW_TASK
+    );
+    await host.disconnect();
+    const requestId = randomUUID();
+    const { body } = await submit({ input: 'Choose for me.' }, requestId);
+    expect(body).toMatchObject({ logicalModelId, turn: { logicalModelId } });
+
+    await core.kill();
+    await makeDefault(core.dataRoot, 'other-model');
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    const later = await writer(next, 'workspace');
+    const offered = (await later.targets()).find(({ kind }: { kind: string }) => kind === NEW_TASK);
+    expect(offered.defaultLogicalModelId).toBe('other-model');
+    const again = (input: object) =>
+      submitTo(
+        next,
+        { threadId: body.originatingThreadId, input: 'Choose for me.', ...input },
+        requestId
+      );
+    expect((await again({})).body).toMatchObject({ logicalModelId, turn: { id: body.turn.id } });
+    // The person left the choice open, so the same words with a choice are another request.
+    expect(await again({ logicalModelId })).toMatchObject({
+      status: 409,
+      body: { code: 'idempotency_key_conflict' },
+    });
+    await host.connect();
+    const task = { workspaceId, threadId: body.receivingThreadId, turnId: body.turn.id };
+    expect((await endOfTask(next, host, task, owner)).status).toBe('completed');
+    expect(host.turns[0]?.package.llm.preferredLogicalModelId).toBe(logicalModelId);
   });
 
   it('starts after Core stopped before the Host was there', async () => {
@@ -235,7 +313,7 @@ describe('the Worker of a Thread', () => {
     const { targetRef } = busy;
     expect(await submit({ threadId, targetRef, input: 'Go on.' })).toMatchObject({
       status: 409,
-      body: { code: 'target_busy' },
+      body: { code: 'thread_busy' },
     });
 
     release();

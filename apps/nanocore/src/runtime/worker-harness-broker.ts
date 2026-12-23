@@ -127,6 +127,7 @@ export interface BrokerInputConsumedReport {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
+  readonly launchId: string;
   readonly leaseId: string;
   readonly submissionId: string;
   readonly inputDigest: string;
@@ -1288,6 +1289,7 @@ export function createWorkerHarnessBroker(deps: {
                 workspaceId: live.workspaceId,
                 threadId: live.threadId,
                 turnId: live.turnId,
+                launchId: live.launchId,
                 leaseId: session.leaseId,
                 submissionId: event.data.submissionId,
                 inputDigest: event.data.inputDigest,

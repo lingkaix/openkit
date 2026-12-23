@@ -72,7 +72,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   const factsOf = (
     workspaceId: string,
     request: WorkerTurnRequest,
-    chosen: Pick<WorkerTurnFacts, 'agentId' | 'reasoningEffort'>
+    chosen: Pick<WorkerTurnFacts, 'agentId' | 'logicalModelId' | 'reasoningEffort'>
   ): WorkerTurnFacts => {
     const snapshot = runtimeConfig.current();
     return {
@@ -200,6 +200,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     const reasoningEffort = request.reasoningEffort ?? setup.manifest.models.reasoningEffort;
     return factsOf(workspaceId, request, {
       agentId: agent.id,
+      logicalModelId: setup.logicalModels.preferredLogicalModelId,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     });
   }
@@ -272,6 +273,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       if (!replayed || turn.status === 'pending')
         await begin({ workspaceId, threadId, turnId: turn.id }, actor, {
           ...request,
+          modelId: turn.logicalModelId ?? request.modelId,
           requestId,
         });
       return turn;

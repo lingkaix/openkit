@@ -55,6 +55,7 @@ import {
   readMaterialJudgement,
 } from './material-range-corrections.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import type { WorkspaceHistoryScope } from './runtime/work-history.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -981,6 +982,38 @@ export const materialStorageOperations = defineOwnerStorageOperations('Files', {
       }
     },
   },
+  queuedRead: {
+    kind: 'read',
+    op: 'files.material.queued-read',
+    families: ['workspace'],
+    validateInput: (payload: unknown) => ({
+      workspaceId: requireWorkspaceReadField(payload, 'workspaceId'),
+      threadId: requireWorkspaceReadField(payload, 'threadId'),
+      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
+    }),
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    validateOutput: (value: unknown) => value as QueuedThreadMaterial | null,
+    handler: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly caller: StorageCaller;
+      }
+    ) => {
+      try {
+        assertThreadExistsInTx(ctx.tx, input.workspaceId, input.threadId, input.caller);
+        return getQueuedThreadMaterial(
+          { workspaceId: input.workspaceId, tx: ctx.tx },
+          input.threadId
+        );
+      } catch (error: unknown) {
+        return mapMaterialErrorToStorageRefusal(error, 'read');
+      }
+    },
+  },
   command: {
     kind: 'write',
     op: 'files.material.command',
@@ -1221,6 +1254,20 @@ export async function getThreadMaterialAsync(
   );
 }
 
+/** Reads the Material revision that waits for the next Worker of a Thread, or null when none waits. */
+export async function readQueuedThreadMaterial(
+  { dataRoot, owner: { workspaceId }, caller, signal }: WorkspaceHistoryScope,
+  threadId: string
+): Promise<QueuedThreadMaterial | null> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    materialStorageOperations.ops.queuedRead,
+    { workspaceId, threadId, caller },
+    { signal }
+  );
+}
+
 /** Executes one complete Material command and its durable receipt off-Main on the shared storage path. */
 export async function executeControlMaterialCommand<T extends ControlMaterialCommandInput>(
   db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
@@ -1376,6 +1423,50 @@ export function getThreadMaterial(
     latestQueuedRevisionId: binding.latestQueuedRevisionId,
     lastWorkerSeenRevisionId: null,
     currentTurnRevisionId: null,
+  };
+}
+
+/** The Material revision that waits for the next Worker of a Thread. */
+export interface QueuedThreadMaterial {
+  readonly materialId: string;
+  readonly title: string;
+  readonly sensitivity: WorkspaceMaterialView['sensitivity'];
+  /** Whether a person keeps it from the Worker. */
+  readonly inclusionState: ThreadMaterialView['inclusionState'];
+  /** Names the choice of the person. A later choice has another one. */
+  readonly bindingMutationRequestId: string;
+  readonly revision: {
+    readonly revisionId: string;
+    readonly parentRevisionId: string | null;
+    readonly mediaType: WorkspaceMaterialRevisionView['mediaType'];
+    readonly contentDigest: string;
+    readonly content: string;
+  };
+}
+
+function getQueuedThreadMaterial(
+  workspaceDb: MaterialReadDb,
+  threadId: string
+): QueuedThreadMaterial | null {
+  const binding = materialTxGet<BindingRow>(
+    workspaceDb,
+    `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
+    workspaceDb.workspaceId,
+    threadId
+  );
+  if (!binding) return null;
+  const material = requireMaterial(workspaceDb, binding.materialId);
+  const { materialId, title, sensitivity } = material;
+  const revision = assertBindingQueue(workspaceDb, binding, material);
+  if (!revision) return null;
+  const { revisionId, parentRevisionId, mediaType, contentDigest, content } = revision;
+  return {
+    materialId,
+    title,
+    sensitivity,
+    inclusionState: binding.inclusionState,
+    bindingMutationRequestId: binding.lastMutationRequestId,
+    revision: { revisionId, parentRevisionId, mediaType, contentDigest, content },
   };
 }
 

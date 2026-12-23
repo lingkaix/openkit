@@ -681,7 +681,8 @@ export function createExecutionModule(
     onRawOutputStop: async (scope) => {
       await turnRunnerRef?.turnExecution.stop(scope);
     },
-    onInputConsumed: async ({ workspaceId, turnId, leaseId, submissionId, inputDigest }) => {
+    onInputConsumed: async (report) => {
+      const { workspaceId, turnId, launchId, leaseId, submissionId, inputDigest } = report;
       if (submissionId !== submissionIdOf(leaseId))
         return concludeInstruction(dataRoot, leaseId, {
           kind: 'consumed',
@@ -690,7 +691,12 @@ export function createExecutionModule(
         });
       const history = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), signal: shutdown };
       const turn = await getTurn(history, turnId);
-      await recordInputConsumed(history, turn, leaseId, { submissionId, inputDigest });
+      await recordInputConsumed(
+        history,
+        turn,
+        { launchId, leaseId },
+        { submissionId, inputDigest }
+      );
     },
     observationKeeper: ({ workspaceId, turnId }) =>
       createWorkerObservationKeeper(

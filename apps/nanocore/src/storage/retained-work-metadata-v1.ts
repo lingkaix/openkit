@@ -227,6 +227,7 @@ export const StoredTurnPayloadV1Shape = {
     .nullable(),
   agentId: AgentIdSchema.nullable().optional(),
   agentProfileId: AgentProfileIdSchema.nullable().optional(),
+  logicalModelId: z.string().min(1).optional(),
   reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
   skillSelections: StoredSkillSelectionsV1Schema.optional(),
   triggerSource: z

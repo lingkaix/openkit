@@ -26,6 +26,8 @@ export function buildWorkerEnvironmentPackage(input: {
   readonly workSlotRef: string;
   /** The repository to check out there, or null for an empty directory. */
   readonly source: WorkerSource | null;
+  /** The directory with what the Worker can read before it works. */
+  readonly context: AgentEnvironmentPackage['workspace']['inputs'][number];
   readonly now: string;
 }): AgentEnvironmentPackage {
   const {
@@ -40,6 +42,7 @@ export function buildWorkerEnvironmentPackage(input: {
     workingDirectory,
     workSlotRef,
     source,
+    context,
     now,
   } = input;
   const adapterKind = agent.runtime.adapter;
@@ -98,7 +101,7 @@ export function buildWorkerEnvironmentPackage(input: {
     },
     workspace: {
       root: workspaceRoot,
-      inputs: source ? [{ ...source, target: worktreePath }] : [],
+      inputs: [...(source ? [{ ...source, target: worktreePath }] : []), context],
       generatedFiles: [],
       outputs: [
         {
@@ -244,6 +247,17 @@ export function buildWorkerEnvironmentPackage(input: {
                 allowedMaterializationModes: ['create-empty'],
                 lineageRequired: false,
                 writeBack: 'artifact-or-reviewed-change-set',
+              },
+              {
+                id: 'context',
+                kind: 'context',
+                access: 'read-only',
+                path: sessionPaths.contextRoot,
+                retention: 'turn',
+                allowedSourceKinds: ['generated'],
+                allowedMaterializationModes: ['copy', 'upload'],
+                lineageRequired: true,
+                writeBack: 'discard',
               },
             ],
           },

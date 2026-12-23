@@ -151,7 +151,9 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
         userId,
         threadId: text(payload, 'threadId'),
         newTask: newTask === true,
-        facts: facts ? parseWorkerTurnFacts({ ...facts, text: text(payload, 'text') }) : null,
+        facts: facts
+          ? parseWorkerTurnFacts({ ...facts, text: parseMessageContent(payload).text })
+          : null,
       };
     },
     authorize: authorizeHistoryCaller,
@@ -240,7 +242,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
             handoff,
           ],
         });
-        createThread(writer, taskThread(input, written.thread, threadId, now));
+        createThread(writer, taskThread(input, artifacts[0]?.title, written.thread, threadId, now));
       }
 
       admitWorkerTurn(
@@ -263,11 +265,13 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
 /** The Thread of a new Task. The whole Workspace sees it, whoever started it (`A-POL-53`). */
 function taskThread(
   { owner, text: words }: GiveToWorkerInput,
+  /** Names a Task that a person starts with an Artifact and no words. */
+  artifactTitle: string | undefined,
   from: Thread,
   id: string,
   now: string
 ): Thread {
-  const name = (words.trim().split(/\r?\n/, 1)[0] ?? '').slice(0, NAME_LENGTH);
+  const name = ((words.trim() || artifactTitle) ?? '').split(/\r?\n/, 1)[0]!.slice(0, NAME_LENGTH);
   return {
     id,
     owner,

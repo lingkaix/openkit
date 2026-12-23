@@ -52,7 +52,7 @@ export function createWorkerOutcomeDelivery(
       { workspaceId, threadId, turnId },
       {
         requestId: turnId,
-        modelId: null,
+        modelId: facts.logicalModelId ?? null,
         storageChoice: null,
         credential: null,
         serverAdminTokenId: null,
