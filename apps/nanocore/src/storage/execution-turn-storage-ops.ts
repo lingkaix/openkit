@@ -14,9 +14,11 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
+import { readAgentEnvironmentPackageSnapshotByIdOffMain } from '../runtime/aep-snapshot-store.js';
 import { readTurnRow } from '../runtime/history-records.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
@@ -61,6 +63,7 @@ import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-c
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
 import {
   isBusyRefusalAttemptRow,
+  readWorkerBackendSessionOffMain,
   type StoredExecutionAttemptSelectionRow,
   selectEffectiveAttemptForTurnInTx,
   withNanoHostStore,
@@ -448,6 +451,9 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     harnessInstanceId: z.string().min(1),
     harnessHandleId: z.string().min(1),
     participantId: z.string().min(1),
+    nativeEnvironment: NativeEnvironmentRecordSchema.extend({
+      agentId: z.string().min(1),
+    }).optional(),
   }),
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
@@ -2195,8 +2201,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
              schema_version, harness_handle_id, harness_instance_id, launch_id,
              workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
              native_handle_state, native_handle_digest, next_turn_sequence, cleanup_state,
-             created_at, updated_at, image_digest
-           ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?)`,
+             created_at, updated_at, image_digest, native_environment_json
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?, ?)`,
           input.harnessHandleId,
           input.harnessInstanceId,
           input.launchId,
@@ -2205,7 +2211,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           harnessCompatibilityKey,
           ctx.now,
           ctx.now,
-          input.imageDigest
+          input.imageDigest,
+          input.nativeEnvironment ? canonicalJsonText(input.nativeEnvironment) : null
         );
         runLifecycleTransition(ctx.tx, {
           object: 'Sandbox',
@@ -3523,6 +3530,40 @@ export async function recordUnavailableFilesOffMain(
   );
 }
 
+/** The public environment that this launch already admitted, when its package snapshot is present. */
+async function admittedJoinEnvironment(
+  dataRoot: string,
+  input: Omit<Extract<SandboxLifecycleInput, { readonly kind: 'join-participant' }>, 'caller'>,
+  signal?: AbortSignal
+) {
+  if (input.nativeEnvironment) return input.nativeEnvironment;
+  try {
+    const session = await readWorkerBackendSessionOffMain(dataRoot, input.attemptId);
+    if (
+      !session ||
+      session.workspaceId !== input.workspaceId ||
+      session.launchId !== input.launchId
+    )
+      return undefined;
+    const target = await workspaceTarget(dataRoot, input.workspaceId, {
+      access: 'read',
+      signal,
+    });
+    const snapshot = await readAgentEnvironmentPackageSnapshotByIdOffMain(
+      { workspaceId: input.workspaceId, databasePath: target.dbPath },
+      session.packageSnapshotId,
+      signal
+    );
+    if (!snapshot || snapshot.agentId !== input.agentId || snapshot.launchId !== input.launchId)
+      return undefined;
+    const parsed = NativeEnvironmentRecordSchema.safeParse(snapshot.snapshot.runtime.environment);
+    if (!parsed.success || parsed.data.imageDigest !== input.imageDigest) return undefined;
+    return { agentId: input.agentId, ...parsed.data };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Drives coupled Sandbox, SandboxParticipant, and Volume lifecycle transitions in `nanohost.sqlite`. */
 export async function mutateExecutionSandboxLifecycleOffMain(
   dataRoot: string,
@@ -3534,10 +3575,18 @@ export async function mutateExecutionSandboxLifecycleOffMain(
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'complete-stop' }>, 'caller'>,
   signal?: AbortSignal
 ): Promise<{ readonly sandboxRuntimeId: string; readonly lifecycleState: string }> {
+  const nativeEnvironment =
+    input.kind === 'join-participant'
+      ? await admittedJoinEnvironment(dataRoot, input, signal)
+      : undefined;
+  const payload =
+    input.kind === 'join-participant' && nativeEnvironment
+      ? { ...input, nativeEnvironment }
+      : input;
   const { value } = await getCoreStorageClient(dataRoot).write(
     nanohostTarget(dataRoot),
     ops.sandboxLifecycle,
-    { ...input, caller: CORE_CALLER },
+    { ...payload, caller: CORE_CALLER },
     { signal }
   );
   return value;

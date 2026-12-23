@@ -7,6 +7,7 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   IMAGE_ENVIRONMENT,
   openWorkers,
+  readTask,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -55,6 +56,60 @@ describe('the environment of an Agent', () => {
 
     const turn = await workerTurn(host, await startTask(core, workspaceId, owner));
     expect(turn.place.session.nativeEnvironment).toEqual(changed.desired.values);
+  });
+
+  it('shows the running Worker before and after a change, and keeps that Worker on its own values', async () => {
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const { workspaceId, administrator, owner } = seed.team;
+    const read = () =>
+      core.call('runtime.agent-environment-read', { fileId: AGENT_FILE }, administrator.session);
+    const shown = ok(await read());
+    const task = await startTask(core, workspaceId, owner);
+    const turn = await workerTurn(host, task);
+    expect((await readTask(core, task, administrator)).completedAt).toBeNull();
+    expect(turn.place.session.nativeEnvironment).toEqual(shown.desired.values);
+
+    const before = ok(await read());
+    expect(before.applied).toEqual([
+      {
+        workspaceId,
+        threadId: task.threadId,
+        state: 'acknowledged',
+        environment: shown.desired,
+        matchesDesired: true,
+      },
+    ]);
+
+    const changed = ok(
+      await core.call(
+        'runtime.agent-environment-update',
+        {
+          fileId: AGENT_FILE,
+          expectedRevision: shown.persistedRevision,
+          imageDigest: shown.desired.imageDigest,
+          defaultsDigest: shown.desired.defaultsDigest,
+          environment: { TEAM_STAGE: 'review' },
+        },
+        administrator.session
+      )
+    );
+    expect(changed.desired.values).toEqual({ ...IMAGE_ENVIRONMENT, TEAM_STAGE: 'review' });
+    expect(changed.reload.matchesDesired).toBe(true);
+    expect(changed.applied).toEqual([
+      {
+        workspaceId,
+        threadId: task.threadId,
+        state: 'acknowledged',
+        environment: shown.desired,
+        matchesDesired: false,
+      },
+    ]);
+    expect(turn.place.session.nativeEnvironment).toEqual(shown.desired.values);
+    expect((await readTask(core, task, administrator)).completedAt).toBeNull();
+
+    turn.say('Held the Turn.');
+    await turn.finish();
   });
 
   it('refuses a protected name and a credential in plain text, and names the reason', async () => {

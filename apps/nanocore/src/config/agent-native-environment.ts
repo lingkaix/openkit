@@ -165,7 +165,7 @@ export function createAgentNativeEnvironmentService(input: {
       const state =
         row.participantState !== 'claimed' ||
         row.cleanupState !== 'clean' ||
-        row.harnessState !== 'open' ||
+        row.harnessState !== 'ready' ||
         row.sandboxState !== 'open' ||
         row.targetReady !== 1 ||
         !row.originEpoch ||

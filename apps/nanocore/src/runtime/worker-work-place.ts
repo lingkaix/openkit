@@ -137,7 +137,8 @@ export const workerPlaceStorageOperations = defineOwnerStorageOperations('Execut
       if (known.state !== 'ready')
         ctx.tx.run(
           `UPDATE harness_handles
-           SET native_handle_state = 'ready', native_handle_digest = ?, updated_at = ?
+           SET native_handle_state = 'ready', native_handle_digest = ?,
+               native_environment_applied = 1, updated_at = ?
            WHERE harness_handle_id = ?`,
           digest,
           ctx.now,
