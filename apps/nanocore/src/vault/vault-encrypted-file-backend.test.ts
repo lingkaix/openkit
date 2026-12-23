@@ -530,7 +530,7 @@ describe('encrypted-file vault backend', () => {
     ).toThrow('backend-unavailable');
   });
 
-  it('never resolves a material version that the state does not name', () => {
+  it('closes a reference with a complete version that its state does not name, and no other', () => {
     const storeDir = mkdtempSync(join(tmpdir(), 'openkit-vault-backend-'));
     const masterKey = Buffer.alloc(32, 9);
     const backend = createEncryptedFileVaultBackend({ masterKey, storeDir });
@@ -552,9 +552,18 @@ describe('encrypted-file vault backend', () => {
     } as never);
 
     const referenceId = 'vault_00000000-0000-79c2-881d-93cd6e20cf74';
-    expect(backend.listReferences()).toMatchObject([{ referenceId, currentVersion: 1 }]);
-    expect(Buffer.from(backend.resolve({ referenceId })).toString()).toBe('current_secret');
-    expect(() => backend.resolve({ referenceId, version: 2 })).toThrow(VaultBackendError);
+    const other = 'vault_00000000-0000-7fd5-8f52-bdaca086a645';
+    backend.store({
+      material: 'other_secret',
+      metadata: { ownerScope: 'server' },
+      referenceId: other,
+    });
+    expect(() => backend.listReferences({ referenceId })).toThrow('backend-unavailable');
+    expect(() => backend.listReferences()).toThrow('backend-unavailable');
+    for (const version of [undefined, 1, 2])
+      expect(() => backend.resolve({ referenceId, version })).toThrow('backend-unavailable');
+    expect(backend.listReferences({ referenceId: other })).toHaveLength(1);
+    expect(Buffer.from(backend.resolve({ referenceId: other })).toString()).toBe('other_secret');
   });
 
   it('fails closed when current entry metadata contradicts state', () => {
