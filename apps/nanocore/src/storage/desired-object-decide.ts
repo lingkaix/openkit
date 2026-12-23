@@ -695,6 +695,20 @@ type AbsenceProofVerdict =
   | { readonly valid: false; readonly reason: string };
 
 /**
+ * Whether what the Host reported so far leaves open that this Sandbox only waited in its queue. The
+ * process of the Host that kept it there is the one that can say so. It gives up a Sandbox that waited
+ * too long as failed.
+ */
+function mayHaveOnlyWaited({ kind, contactLevel, lastStatus }: DesiredObjectRecordState): boolean {
+  if (contactLevel < 2) return true;
+  if (kind !== 'sandbox' || lastStatus === null) return false;
+  return (
+    lastStatus.phase === 'queued' ||
+    (lastStatus.phase === 'failed' && lastStatus.cause !== 'contradictory_final')
+  );
+}
+
+/**
  * B-R3: The one decider for whether a reported absence proof is valid for this object, this
  * Epoch and its open obligations. Every report path that can release an object calls it.
  */
@@ -711,8 +725,11 @@ function judgeAbsenceProof(
   const id = existing.objectId;
   const receiptOpen = hasOpenReceiptObligation(existing.obligations);
   if (proof.kind === 'never_started') {
-    if (existing.contactLevel >= 2) {
-      return { valid: false, reason: `never_started refused after Host already reported ${id}.` };
+    if (!mayHaveOnlyWaited(existing)) {
+      return {
+        valid: false,
+        reason: `never_started refused after the Host reported ${id} as ${existing.lastStatus?.phase}.`,
+      };
     }
     // checkDesiredObjectStatus already required the Absent stamp for never_started.
     const absentSent = existing.meta.absentSentRevision!;
@@ -778,7 +795,8 @@ function retainedReleaseEvidence(record: DesiredObjectRecordState): boolean {
   return (
     record.contactLevel === 0 ||
     (record.lastStatus !== null && record.lastStatus.phase === 'absent') ||
-    (record.meta.metaKind === 'sandbox' && record.meta.retainedExactStopProof !== null)
+    (record.meta.metaKind === 'sandbox' &&
+      (record.meta.retainedExactStopProof !== null || record.meta.neverStarted === true))
   );
 }
 
@@ -2239,6 +2257,8 @@ function decideApplySync(
       );
       let nextMeta = existing.meta;
       let nextHandoff = existing.handoff;
+      if (status.proof.kind === 'never_started' && existing.meta.metaKind === 'sandbox')
+        nextMeta = { ...existing.meta, neverStarted: true };
       if (status.proof.kind === 'exact_stop' && existing.meta.metaKind === 'sandbox') {
         const proof = status.proof;
         nextMeta = {

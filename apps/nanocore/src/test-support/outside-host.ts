@@ -402,12 +402,18 @@ export class OutsideHost {
   ) => HarnessAnswer | undefined | Promise<HarnessAnswer | undefined> = () => undefined;
   /** What the Host finds when it looks at the Worker image. */
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
+  /** Whether the Host answers what Core asks about an image. */
+  answersImages = true;
+  /** The image questions that this Host left without an answer. */
+  openImages = 0;
   /** What the Worker software in the image says it can do. */
   report: Json = LIVE_REPORT;
   /** Whether the native conversation of a Worker exists as soon as its Turn started, and not only later. */
   conversesAtStart = true;
   /** Whether the Host makes a new Sandbox. Otherwise it refuses before it touches the storage. */
   creates = true;
+  /** Whether the Host has room for a new Sandbox. Otherwise the Sandbox waits, or fails when it waited too long. */
+  room: 'free' | 'full' | 'full for too long' = 'free';
   /** Whether the Host proves the end of a Sandbox that Core no longer wants. */
   stops = true;
   /** Whether the Host reads the files of a Worker when Core asks for them. Otherwise it gives no answer. */
@@ -426,6 +432,8 @@ export class OutsideHost {
   readonly #sandboxes = new Map<string, Sandbox>();
   readonly #volumes = new Map<string, Volume>();
   readonly #answered = new Set<string>();
+  /** The Sandboxes that this process of the Host never began to make. */
+  readonly #waiting = new Set<string>();
   /** Whether this process of the Host took the image into its own store, which starts empty. */
   #hasImage = false;
   #client: ClientHttp2Session | undefined;
@@ -534,6 +542,7 @@ export class OutsideHost {
     for (const volume of this.#volumes.values()) if (volume.attached) volume.attached.by = null;
     this.#inventory.clear();
     this.#answered.clear();
+    this.#waiting.clear();
     await this.connect();
   }
 
@@ -544,6 +553,11 @@ export class OutsideHost {
         const isCapture =
           kind === 'transfer' && spec.operation === 'collect' && spec.mode === 'capture';
         if (isCapture && !this.reads) continue;
+        if (kind === 'sandbox' && (await this.#waits(object))) continue;
+        if (kind === 'image' && object.want === 'run' && !this.answersImages) {
+          this.openImages += 1;
+          continue;
+        }
         const key = `${object.id}\u0000${object.want}\u0000${this.#sandboxes.has(object.id)}`;
         if (this.#answered.has(key) || (object.want === 'absent' && !this.stops)) continue;
         this.#answered.add(key);
@@ -644,6 +658,29 @@ export class OutsideHost {
       if (result) await done(result);
       else await this.#fail(object);
     } else await done(this.#storage(object.spec));
+  }
+
+  /** How many Sandboxes wait for room now. */
+  get waiting(): number {
+    return this.#waiting.size;
+  }
+
+  /** Handles a Sandbox for which there is no room, and says whether this was all that there is to do. */
+  async #waits({ id, want }: HostDesiredObject): Promise<boolean> {
+    if (want === 'run' && !this.#sandboxes.has(id) && this.room !== 'free') {
+      this.#waiting.add(id);
+      if (this.room === 'full for too long' && this.#inventory.get(id)?.phase !== 'failed')
+        await this.#fail({ id, kind: 'sandbox' }, 'deadline_exceeded_before_start');
+      return true;
+    }
+    if (want !== 'absent') this.#waiting.delete(id);
+    if (!this.#waiting.has(id)) return false;
+    if (want === 'absent' && this.#inventory.get(id)?.phase !== 'absent')
+      await this.#exchange({
+        ...{ id, kind: 'sandbox', phase: 'absent' },
+        proof: { kind: 'never_started' },
+      } as HostObjectStatus);
+    return true;
   }
 
   /** What this process reports about an object for which it does nothing, or null when it has to work. */

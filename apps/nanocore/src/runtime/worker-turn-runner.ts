@@ -204,6 +204,8 @@ const DEFAULT_INTERRUPT_GRACE_MS = 30_000;
 const DEFAULT_COLLECT_MS = 300_000;
 /** The Host reads only its own records to say what it has of a storage. */
 const STORAGE_ANSWER_MS = 60_000;
+/** How long the next Turn of a Thread waits for the end of the one before it. */
+const THREAD_RELEASE_MS = 30_000;
 /** How long an instruction waits for a Worker that asks for its next command about once a second. */
 const STEER_SEND_MS = 20_000;
 /** How long the whole delivery may take. The Worker itself gives its Agent runtime eight seconds. */
@@ -259,19 +261,24 @@ function collectedWorkerOf(
   };
 }
 
-function isVerifiedExactSandboxStop(
+/** What the answer of the Host to a stop proves about the end of this Sandbox, or null. */
+function stopProofOf(
   result: Readonly<Record<string, unknown>>,
   expectedEpoch: string,
-  expectedSandboxId: string
-): boolean {
-  return (
-    result.state === 'deleted' &&
-    result.proofKind === 'exact' &&
-    result.originPhysicalEpoch === expectedEpoch &&
-    result.observingPhysicalEpoch === expectedEpoch &&
-    result.sandboxId === expectedSandboxId &&
-    result.incarnationId === expectedSandboxId
-  );
+  expectedSandboxId: string,
+  stopRequestId: string
+): CompleteStop['stopProof'] | null {
+  if (
+    result.state !== 'deleted' ||
+    result.originPhysicalEpoch !== expectedEpoch ||
+    result.observingPhysicalEpoch !== expectedEpoch ||
+    result.sandboxId !== expectedSandboxId ||
+    result.incarnationId !== expectedSandboxId
+  )
+    return null;
+  if (result.proofKind === 'exact') return { kind: 'exact-stop', stopRequestId };
+  // The Host never began to make a Sandbox that only waited for room.
+  return result.proofKind === 'never_started' ? { kind: 'never-admitted' } : null;
 }
 
 interface QueuedWorkerJob {
@@ -458,6 +465,16 @@ export function createWorkerTurnRunner(deps: {
   let pumping = false;
   let pumpPromise: Promise<void> | null = null;
   let wakeWaiter: (() => void) | null = null;
+
+  /** The work that still holds a Thread, by the Thread: the job of a Turn, or the stop of one. */
+  const holdsOfThread = new Map<string, Promise<unknown>>();
+  function holdThread<T>(threadId: string, work: Promise<T>): Promise<T> {
+    const all = Promise.allSettled([holdsOfThread.get(threadId), work]).then(() => {
+      if (holdsOfThread.get(threadId) === all) holdsOfThread.delete(threadId);
+    });
+    holdsOfThread.set(threadId, all);
+    return work;
+  }
 
   /** The Sandbox of each job, from before it exists; recovery must not stop one that is still starting. */
   const sandboxOfJob = new Map<
@@ -1027,7 +1044,7 @@ export function createWorkerTurnRunner(deps: {
         successorPhysicalEpoch: readiness.physicalEpoch,
         highestCarriedGeneration: readiness.connectionGeneration - 1,
       };
-    } else if (!workerMayHaveRun && sandbox.desiredNeverContacted) {
+    } else if (!workerMayHaveRun && sandbox.desiredNeverStarted) {
       stopProof = { kind: 'never-admitted' };
     } else if (sandbox.desiredExactStopProved) {
       stopProof = { kind: 'exact-stop', stopRequestId };
@@ -1048,14 +1065,12 @@ export function createWorkerTurnRunner(deps: {
               signal: AbortSignal.any([signal, AbortSignal.timeout(waitMs)]),
             }
           );
-          if (
-            isVerifiedExactSandboxStop(
-              deleteResult,
-              sandbox.originPhysicalEpoch,
-              sandbox.sandboxRuntimeId
-            )
-          )
-            stopProof = { kind: 'exact-stop', stopRequestId };
+          stopProof = stopProofOf(
+            deleteResult,
+            sandbox.originPhysicalEpoch,
+            sandbox.sandboxRuntimeId,
+            stopRequestId
+          );
         } catch (error) {
           if (signal.aborted) throw error;
           problem ??= error;
@@ -1315,6 +1330,13 @@ export function createWorkerTurnRunner(deps: {
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
     const { attemptId, launchId, packageSnapshotId } = claim;
+    // Known before anything waits, so that a person can stop the Turn while it is prepared.
+    const backendSessionId = allocateEntityId('sbxi');
+    const incarnationId = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
+    const placementController = new AbortController();
+    sandboxOfJob.set(turnId, {
+      ...{ sandboxRuntimeId: incarnationId, launchId, placement: placementController },
+    });
     const inputText = workerInput.text;
     const deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
@@ -1564,9 +1586,10 @@ export function createWorkerTurnRunner(deps: {
           'image.inspect',
           { imageDigest }
         ).requestId,
+        signal: AbortSignal.any([shutdown, placementController.signal]),
       });
     } catch (error) {
-      if (shutdown.aborted) return;
+      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
       logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
@@ -1610,12 +1633,6 @@ export function createWorkerTurnRunner(deps: {
 
     const storageLayout: WorkerStorageLayout = inspected.layout;
 
-    const backendSessionId = allocateEntityId('sbxi');
-    const incarnationId = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
-    const placementController = new AbortController();
-    sandboxOfJob.set(turnId, {
-      ...{ sandboxRuntimeId: incarnationId, launchId, placement: placementController },
-    });
     const isCredentialWithdrawn = () => withdrawnLaunches.has(launchId);
     const sandboxBindingRef = `sbind_${incarnationId}`;
     const sandboxIntegrationBindingRef = `sibind_${incarnationId}`;
@@ -1823,6 +1840,8 @@ export function createWorkerTurnRunner(deps: {
       });
       return;
     }
+
+    if (await closeIfTurnAlreadyEnded()) return;
 
     // 5. Begin checkpoint + reserve Volume and Sandbox(Allocating) atomically in nanohost.sqlite.
     await beginWorkerCheckpointOffMain(dataRoot, {
@@ -2833,6 +2852,12 @@ export function createWorkerTurnRunner(deps: {
       } else if (isCredentialWithdrawn()) {
         finalOutcome = 'interrupted';
         finalError = CREDENTIAL_WITHDRAWN;
+      } else if (interruptRequested.has(turnId)) {
+        finalOutcome = 'interrupted';
+        finalError = {
+          code: 'turn_interrupted',
+          message: 'Turn was interrupted before launch.',
+        };
       } else if (error instanceof OperationError && error.code === 'turn_interrupted') {
         finalOutcome = 'interrupted';
         finalError = { code: 'turn_interrupted', message: error.message };
@@ -3031,7 +3056,10 @@ export function createWorkerTurnRunner(deps: {
             // Continue physical stop; incomplete backend state stays non-cleaned.
           }
         }
+        let stopProof: CompleteStop['stopProof'] | null = { kind: 'never-admitted' };
         if (sandboxCreateAdmitted) {
+          const proofOf = (stopped: Readonly<Record<string, unknown>>) =>
+            stopProofOf(stopped, slot.physicalEpoch, incarnationId, stopRequestId);
           const stopSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
           const deleteResult = await timed(
             'cleanup.release',
@@ -3043,12 +3071,10 @@ export function createWorkerTurnRunner(deps: {
                 requestId: stopRequestId,
                 signal: stopSignal,
               }),
-            (stopped) =>
-              isVerifiedExactSandboxStop(stopped, slot.physicalEpoch, incarnationId)
-                ? 'success'
-                : 'unknown'
+            (stopped) => (proofOf(stopped) ? 'success' : 'unknown')
           );
-          if (!isVerifiedExactSandboxStop(deleteResult, slot.physicalEpoch, incarnationId)) {
+          stopProof = proofOf(deleteResult);
+          if (!stopProof) {
             throw new OperationError(
               'recovery_required',
               'Host did not return exact same-Epoch stop proof for Sandbox deletion.',
@@ -3067,9 +3093,7 @@ export function createWorkerTurnRunner(deps: {
             sandboxRuntimeId: incarnationId,
             physicalEpoch: stopEpoch,
             receiptStoreId: stopStoreId,
-            stopProof: sandboxCreateAdmitted
-              ? { kind: 'exact-stop', stopRequestId }
-              : { kind: 'never-admitted' },
+            stopProof,
           },
           shutdown
         );
@@ -3183,7 +3207,10 @@ export function createWorkerTurnRunner(deps: {
         continue;
       }
       try {
-        await withTurnDispatchTelemetry(next.turn.turnId, () => executeJob(next));
+        await holdThread(
+          next.turn.threadId,
+          withTurnDispatchTelemetry(next.turn.turnId, () => executeJob(next))
+        );
       } catch (error) {
         if (!shutdown.aborted) {
           logRedactedErrorCause('worker_turn_pump_error', error, {
@@ -3192,6 +3219,7 @@ export function createWorkerTurnRunner(deps: {
           });
         }
       } finally {
+        interruptRequested.delete(next.turn.turnId);
         endRun(next.turn.turnId);
       }
     }
@@ -3219,6 +3247,8 @@ export function createWorkerTurnRunner(deps: {
       if (!input) {
         throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
+      // A Turn that was stopped before its Worker started has ended, and gives its Sandbox back after that.
+      await Promise.race([holdsOfThread.get(turn.threadId), delay(THREAD_RELEASE_MS, shutdown)]);
       const claim = await claimWorkerTurnOffMain(
         dataRoot,
         {
@@ -3276,63 +3306,72 @@ export function createWorkerTurnRunner(deps: {
       notifyPump();
     },
 
-    async stop(turn) {
-      interruptRequested.add(turn.turnId);
+    stop: (turn) => holdThread(turn.threadId, stopTurn(turn)),
+  };
 
-      // Case 1: Turn is still waiting in the in-memory queue (not launched yet).
-      const queuedIndex = queue.findIndex((item) => item.turn.turnId === turn.turnId);
-      if (queuedIndex >= 0) {
-        const [removed] = queue.splice(queuedIndex, 1);
-        interruptRequested.delete(turn.turnId);
-        if (removed) {
-          await updateWorkerAttemptOffMain(dataRoot, {
-            kind: 'close',
-            attemptId: removed.claim.attemptId,
-            terminalCause: 'interrupted_before_launch',
-            admissionStatus: 'cancelled',
-          }).catch(() => {});
-          await safeEndTurn(turn.workspaceId, turn.turnId, {
-            outcome: 'interrupted',
-            completedAt: new Date().toISOString(),
-            error: { code: 'turn_interrupted', message: 'Turn was interrupted before launch.' },
-            requestId: removed.start.requestId,
-          });
-        }
-        return;
-      }
+  async function stopTurn(turn: AdmittedTurn): Promise<void> {
+    interruptRequested.add(turn.turnId);
 
-      // Case 2: Turn is actively running on a live Worker Harness.
-      const active = activeRuns.get(turn.turnId);
-      if (active) {
-        interruptRun(active);
-        return;
-      }
-
-      // Case 3: Not tracked in memory — close any open queued scheduler admission/attempt immediately
-      // and seal if still open in History (A6).
-      await updateWorkerAttemptOffMain(
-        dataRoot,
-        {
-          kind: 'close-cancelled-queued',
-          workspaceId: turn.workspaceId,
-          threadId: turn.threadId,
-          turnId: turn.turnId,
-          terminalCause: 'cancelled_before_launch',
-        },
-        shutdown
-      ).catch(() => {});
-      const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
-      const meta = await getTurnMetadata(history, turn.turnId).catch(() => null);
-      if (meta && !isTurnTerminalStatus(meta.status)) {
+    // Case 1: Turn is still waiting in the in-memory queue (not launched yet).
+    const queuedIndex = queue.findIndex((item) => item.turn.turnId === turn.turnId);
+    if (queuedIndex >= 0) {
+      const [removed] = queue.splice(queuedIndex, 1);
+      interruptRequested.delete(turn.turnId);
+      if (removed) {
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId: removed.claim.attemptId,
+          terminalCause: 'interrupted_before_launch',
+          admissionStatus: 'cancelled',
+        }).catch(() => {});
         await safeEndTurn(turn.workspaceId, turn.turnId, {
           outcome: 'interrupted',
           completedAt: new Date().toISOString(),
-          error: { code: 'turn_interrupted', message: 'Turn was interrupted.' },
+          error: { code: 'turn_interrupted', message: 'Turn was interrupted before launch.' },
+          requestId: removed.start.requestId,
         });
       }
-      interruptRequested.delete(turn.turnId);
-    },
-  };
+      return;
+    }
+
+    // Case 2: Turn is actively running on a live Worker Harness.
+    const active = activeRuns.get(turn.turnId);
+    if (active) {
+      interruptRun(active);
+      return;
+    }
+
+    // The Turn is prepared, or its Sandbox waits for the Host. The job ends what it began.
+    const starting = sandboxOfJob.get(turn.turnId);
+    if (starting) {
+      starting.placement.abort();
+      return;
+    }
+
+    // Case 3: Not tracked in memory — close any open queued scheduler admission/attempt immediately
+    // and seal if still open in History (A6).
+    await updateWorkerAttemptOffMain(
+      dataRoot,
+      {
+        kind: 'close-cancelled-queued',
+        workspaceId: turn.workspaceId,
+        threadId: turn.threadId,
+        turnId: turn.turnId,
+        terminalCause: 'cancelled_before_launch',
+      },
+      shutdown
+    ).catch(() => {});
+    const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
+    const meta = await getTurnMetadata(history, turn.turnId).catch(() => null);
+    if (meta && !isTurnTerminalStatus(meta.status)) {
+      await safeEndTurn(turn.workspaceId, turn.turnId, {
+        outcome: 'interrupted',
+        completedAt: new Date().toISOString(),
+        error: { code: 'turn_interrupted', message: 'Turn was interrupted.' },
+      });
+    }
+    interruptRequested.delete(turn.turnId);
+  }
 
   async function beginAutomationTurn(input: {
     readonly workspaceId: string;

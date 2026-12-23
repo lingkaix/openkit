@@ -246,6 +246,39 @@ describe('the storage of a Thread', () => {
     expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
   });
 
+  it('is free again after a Turn that ended while it waited for the Host', async () => {
+    const { core, host } = await openWorkers(seed);
+    const first = await work(core, host);
+    const { workspaceId, owner } = seed.team;
+    const inThread = { workspaceId, threadId: first.threadId };
+
+    /** A person starts a Turn and stops it when the Host got the question that it leaves open. */
+    const stopWhile = async (isWaiting: () => boolean) => {
+      const input = { ...inThread, input: 'Go on.' };
+      const { turn } = ok(await core.call('task.start', input, owner.session));
+      await expect.poll(isWaiting, { timeout: 20_000 }).toBe(true);
+      const task = { ...inThread, turnId: turn.id };
+      ok(await core.call('turn.interrupt', task, owner.session));
+      expect((await endOfTask(core, host, task, owner)).status).toBe('cancelled');
+    };
+    host.answersImages = false;
+    await stopWhile(() => host.openImages > 0);
+    host.answersImages = true;
+    host.room = 'full';
+    await stopWhile(() => host.waiting === 1);
+
+    // The Host gives up a Sandbox that waited too long.
+    host.room = 'full for too long';
+    expect((await work(core, host, first.threadId)).end.status).toBe('failed');
+    expect(host.turns).toHaveLength(1);
+
+    host.room = 'free';
+    const { end, turn } = await work(core, host, first.threadId);
+    expect(end).toMatchObject({ status: 'completed', error: null });
+    expect(storageOf(turn)).toBe(storageOf(first.turn));
+    expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
+  });
+
   it('keeps a directory that a later image does not name', async () => {
     const { core, host } = await openWorkers(seed);
     const first = await work(core, host);

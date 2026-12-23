@@ -1212,6 +1212,7 @@ function matrixRow(kind: Kind, want: Row['want'], contact: 0 | 1 | 2): Row {
       ? { state: 'cancelled', reason: 'withdrawn before exposure', settledAt: createdAt }
       : { state: 'open' },
     settledAt: forgotten ? createdAt : null,
+    ...(contact === 2 ? { lastStatus: modelStatus(kind, 'queued', 'none') } : {}),
   });
 }
 function modelStatus(
@@ -1757,6 +1758,41 @@ describe('sandbox stop, epoch fence and keyed inspection', () => {
       expect.objectContaining({ objectId: sandboxId, seq: 2, disposition: 'non-proof' }),
     ]);
   });
+
+  it.each([
+    ['queued', undefined, true],
+    ['failed', 'deadline_exceeded_before_start', true],
+    ['failed', 'contradictory_final', false],
+    ['attempting', undefined, false],
+    ['running', undefined, false],
+  ] as const)(
+    'believes that a Sandbox which was %s (%s) never started: %s',
+    (phase, cause, isBelieved) => {
+      const lastStatus = {
+        ...modelStatus('sandbox', phase, 'none'),
+        ...(cause ? { cause } : {}),
+      } as HostObjectStatus;
+      const outcome =
+        phase === 'failed'
+          ? {
+              state: 'failed',
+              owner: 'host',
+              reason: cause!,
+              failedCheck: null,
+              settledAt: createdAt,
+            }
+          : { state: 'open' };
+      const state = target(
+        { ...matrixRow('sandbox', 'absent', 2), lastStatus, stepOutcome: outcome } as Row,
+        sentRevision()
+      );
+      const never = absentStatus(sandboxId, 'sandbox', { kind: 'never_started' });
+      const next = written(decide(state, syncOf(state, [never], 17, 2)));
+      expect(next.want).toBe(isBelieved ? 'forget' : 'absent');
+      expect('neverStarted' in next.meta).toBe(isBelieved);
+      if (phase === 'failed') expect(next.lastStatus).toEqual(lastStatus);
+    }
+  );
 
   it('a matching Stop opens one sandbox handoff and completion closes that occurrence', () => {
     const projection = {
@@ -2631,7 +2667,8 @@ it('executes kind × want × contact × residue × phase and keeps a locked fail
               )
             );
             const earlyRow = recordOf(early, objectIds[kind], emitted.subject);
-            const canCancel = contact === 1 && kind !== 'storage';
+            // The Host may say of a Sandbox in its queue that it never started.
+            const canCancel = kind === 'sandbox' || (contact === 1 && kind !== 'storage');
             if (canCancel) {
               if (
                 earlyRow.want !== 'forget' ||

@@ -4248,7 +4248,7 @@ function sanitizeStorageObjectResult(
 }
 
 /**
- * @returns The exact stop of the Sandbox as the Host proved it for this request, or null. After a
+ * @returns The end of the Sandbox as the Host proved it for this request, or null. After a
  *   failed Create the failure stays the status, and the stop is kept beside it.
  */
 function retainedSandboxStop(
@@ -4258,6 +4258,11 @@ function retainedSandboxStop(
     'incarnationId' | 'sandboxId' | 'originPhysicalEpoch' | 'deleteRequestId'
   >
 ): HostObjectStatus | null {
+  if (record?.settlementMeta?.neverStarted === true)
+    return {
+      ...{ id: record.objectId, kind: 'sandbox', phase: 'absent' },
+      proof: { kind: 'never_started' },
+    } as HostObjectStatus;
   if (
     !record ||
     !doesRetainedExactStopCoverSandboxRequest(record, {
@@ -4286,6 +4291,12 @@ function projectSandboxStopStatus(
   expectedSandboxId?: string
 ): Record<string, unknown> {
   if (status.phase === 'absent') {
+    if (status.proof.kind === 'never_started')
+      return {
+        ...{ state: 'deleted', proofKind: 'never_started' },
+        ...{ sandboxId: expectedSandboxId, incarnationId: status.id },
+        ...{ originPhysicalEpoch, observingPhysicalEpoch: originPhysicalEpoch },
+      };
     if (
       status.proof.kind === 'exact_stop' &&
       status.proof.originPhysicalEpoch === originPhysicalEpoch &&

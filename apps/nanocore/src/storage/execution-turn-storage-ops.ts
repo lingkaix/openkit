@@ -546,7 +546,7 @@ export interface OpenExecutionSandboxSummary {
   readonly attemptDisposition: 'not_accepted' | 'accepted' | 'unknown' | null;
   readonly desiredWant: 'run' | 'absent' | 'forget' | null;
   readonly desiredExactStopProved: boolean;
-  readonly desiredNeverContacted: boolean;
+  readonly desiredNeverStarted: boolean;
   /**
    * Since when it is proved that the last Worker changes its files no more: Core accepted its final
    * status, or it asked the Host for the files, which it does only with such a proof. Null without one.
@@ -592,7 +592,8 @@ interface DesiredSandboxInspection {
   readonly lastStatusJson: string | null;
   readonly settlementMetaJson: string | null;
   readonly exactStopProved: boolean;
-  readonly neverContacted: boolean;
+  /** Whether the Host never began to make this Sandbox: Core never asked for it, or the Host says so. */
+  readonly neverStarted: boolean;
 }
 
 function matchesExactStopProofPayload(
@@ -647,10 +648,11 @@ function inspectDesiredSandboxInTx(
       lastStatusJson: null,
       settlementMetaJson: null,
       exactStopProved: false,
-      neverContacted: true,
+      neverStarted: true,
     };
   }
   let exactStopProved = false;
+  let neverStarted = desired.want === 'forget' && desired.everContacted === 0;
   if (desired.lastStatusJson) {
     try {
       const status = JSON.parse(desired.lastStatusJson) as {
@@ -676,7 +678,15 @@ function inspectDesiredSandboxInTx(
     try {
       const meta = JSON.parse(desired.settlementMetaJson) as {
         readonly retainedExactStopProof?: unknown;
+        readonly neverStarted?: unknown;
       };
+      // Core took this proof from the process of the Host in which the Sandbox waited.
+      if (
+        meta.neverStarted === true &&
+        desired.originEpochId === originPhysicalEpoch &&
+        observingPhysicalEpoch === originPhysicalEpoch
+      )
+        neverStarted = true;
       if (
         matchesExactStopProofPayload(
           meta.retainedExactStopProof,
@@ -699,7 +709,7 @@ function inspectDesiredSandboxInTx(
     lastStatusJson: desired.lastStatusJson,
     settlementMetaJson: desired.settlementMetaJson,
     exactStopProved,
-    neverContacted: desired.want === 'forget' && desired.everContacted === 0,
+    neverStarted,
   };
 }
 
@@ -2775,7 +2785,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         }
         stopProofRef = `host-fenced:${sandbox.runtimeTargetId}`;
       } else {
-        // never-admitted: zero participants/runs AND desired object absent or Mark-0 never contacted.
+        // never-admitted: no participants or runs, and the Host never began to make the Sandbox.
         if (allParticipants.length > 0 || requiredMembers.size > 0) {
           refuseExecution(
             'worker_storage_fenced',
@@ -2799,7 +2809,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           sandbox.originPhysicalEpoch,
           input.physicalEpoch
         );
-        if (!desired.neverContacted) {
+        if (!desired.neverStarted) {
           refuseExecution(
             'worker_storage_fenced',
             'sandbox-complete-stop-admitted-requires-proof',
@@ -3225,7 +3235,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           attemptDisposition: latestAttempt?.disposition ?? null,
           desiredWant: desired.want,
           desiredExactStopProved: desired.exactStopProved,
-          desiredNeverContacted: desired.neverContacted,
+          desiredNeverStarted: desired.neverStarted,
           workerDoneAt,
           members: [...memberMap.values()],
         };

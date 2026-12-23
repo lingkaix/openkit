@@ -363,6 +363,8 @@ type SettlementMeta<Flag extends boolean | null> =
       readonly bridgeCloseObligationRegistered: Flag;
       readonly deleteObligationRegistered: Flag;
       readonly retainedExactStopProof: StoredExactStopProof | null;
+      /** The Host proved, after it reported a failure, that it never began to make this Sandbox. */
+      readonly neverStarted?: true | undefined;
     })
   | (StoredSentRevisionsCommon & {
       readonly metaKind: 'storage';
@@ -670,6 +672,7 @@ const SandboxMetaRawSchema = z
     bridgeCloseObligationRegistered: z.boolean().optional(),
     deleteObligationRegistered: z.boolean().optional(),
     retainedExactStopProof: ExactStopProofRawSchema.nullable().optional(),
+    neverStarted: z.literal(true).optional(),
     ...SentRevisionsRawShape,
   })
   .strict();
@@ -684,6 +687,7 @@ const StoredSandboxMetaSchema = z
     bridgeCloseObligationRegistered: z.boolean(),
     deleteObligationRegistered: z.boolean(),
     retainedExactStopProof: StoredExactStopProofSchema.nullable(),
+    neverStarted: z.literal(true).optional(),
     ...StoredSentRevisionsShape,
   })
   .strict();
@@ -812,6 +816,7 @@ const PROTOCOL_ONLY_META_KEYS = new Set<string>([
   'forgetSentRevision',
   'refusedEvidence',
   'retainedExactStopProof',
+  'neverStarted',
   'appliedAdvanceKeys',
   'pendingNativeHandoff',
   'completedNativeHandoff',
@@ -1557,6 +1562,7 @@ function parseSettlementMetaForObject(
         rawProof === null
           ? null
           : validateExactStopProofAgainstSandboxSpec(rawProof, spec, objectId),
+      ...(data.neverStarted ? { neverStarted: true as const } : {}),
       ...sentFromRaw(data),
     };
   }
@@ -1778,6 +1784,7 @@ export function serializeStoredSettlementMetaForDb(
               resourceSummary: meta.retainedExactStopProof.resourceSummary,
             }
           : null,
+      ...(meta.neverStarted ? { neverStarted: true } : {}),
       ...sentCommon,
     };
   }
@@ -1848,6 +1855,7 @@ export function serializeStoredSettlementMeta(
     if (meta.idleDeleteReceiptRequired) out.idleDeleteReceiptRequired = true;
     if (meta.bridgeCloseObligationRegistered) out.bridgeCloseObligationRegistered = true;
     if (meta.deleteObligationRegistered) out.deleteObligationRegistered = true;
+    if (meta.neverStarted) out.neverStarted = true;
     if (meta.retainedExactStopProof !== null) {
       out.retainedExactStopProof = {
         kind: meta.retainedExactStopProof.kind,
