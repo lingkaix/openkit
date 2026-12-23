@@ -1291,21 +1291,25 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
     mkdirSync(recDir, { recursive: true });
     const recPath = join(recDir, 'candidate.bin');
     writeFileSync(recPath, recoveredBytes);
-    h.state.collectCapture = () => ({
-      outcome: 'candidate',
-      head: CHANGED_HEAD,
-      previousHead: EMPTY_HEAD,
-      acceptedBase: EMPTY_HEAD,
-      unstable: false,
-      byteLength: recoveredBytes.byteLength,
-      sha256: recoveredSha,
-      stagingPath: recPath,
-    });
-    const recovered = await h.runner.collectAndReleaseHeldSandbox(heldId, {
-      acceptedBase: EMPTY_HEAD,
-      previousHead: EMPTY_HEAD,
-    });
-    expect(recovered.outcome).toBe('candidate');
+    // Core repeats the collection on its own; only the held Sandbox has these recovered bytes.
+    let collectionId: string | undefined;
+    h.state.collectCapture = (req) => {
+      collectionId ??= req.collectionId;
+      if (req.collectionId !== collectionId) return { outcome: 'no_new_head', unstable: false };
+      return {
+        outcome: 'candidate',
+        head: CHANGED_HEAD,
+        previousHead: EMPTY_HEAD,
+        acceptedBase: EMPTY_HEAD,
+        unstable: false,
+        byteLength: recoveredBytes.byteLength,
+        sha256: recoveredSha,
+        stagingPath: recPath,
+      };
+    };
+    // Task 2 waits for the release, so its end proves that the held Sandbox was collected first.
+    const secondEnded = await h.waitForTurnTerminal(second.turnId, 15_000);
+    expect(secondEnded.status).toBe('completed');
     const recStored = readWorkspaceCollection(
       {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -1320,7 +1324,7 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
         workSlot: heldAfterTransfer[0]!.workSlotRef!,
         attachmentGeneration: heldAfterTransfer[0]!.attachmentGeneration!,
         sandboxId: heldId,
-        collectionId: recovered.collectionId,
+        collectionId: collectionId!,
         launchId: heldAfterTransfer[0]!.launchId!,
         threadId: heldAfterTransfer[0]!.threadId!,
         turnId: heldAfterTransfer[0]!.turnId!,
@@ -1328,10 +1332,6 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       }
     );
     expect(recStored?.candidate?.equals(recoveredBytes)).toBe(true);
-    // Switch capture for Task 2 to clean no_new_head; Task 2 now launches and completes!
-    h.state.collectCapture = () => ({ outcome: 'no_new_head', unstable: false });
-    const secondEnded = await h.waitForTurnTerminal(second.turnId);
-    expect(secondEnded.status).toBe('completed');
     expect(h.state.createCalls).toBe(2);
     harnesses.pop();
     await h.cleanup();
