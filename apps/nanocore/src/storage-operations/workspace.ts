@@ -1674,10 +1674,28 @@ function createRecoveryRequestSpec<TOp extends string>(
       authorizeReplay: (ctx: StorageReadContext, { caller }: Input) =>
         authorizeAdministrator(ctx, caller),
       checkPriorEffectOnMiss: (
-        _tx: StorageReadTx,
-        _input: Input,
+        tx: StorageReadTx,
+        { caller, workspaceId, requestId }: Input,
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) => {
+        // The record of the finish (W1) or of the abandon (W2) names its request, but not whether the
+        // person selected the restore by its request or by its backup. So the key is spent. A request
+        // that changed nothing left no such record, and an expired receipt alone proves no outcome.
+        const finish = commandName === 'workspace.recovery-finish';
+        const done = tx.get(
+          `SELECT 1 FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND edge_id = ? AND original_key LIKE ?
+             AND json_extract(intent_json, ?) = ? AND json_extract(intent_json, ?) = ?
+           LIMIT 1`,
+          finish ? 'W1' : 'W2',
+          `workspace-${finish ? 'w1-restore' : 'w2'}:${workspaceId}:%`,
+          finish ? '$.finishedBy.requestId' : '$.requestId',
+          requestId,
+          finish ? '$.finishedBy.id' : '$.actor.id',
+          caller.userId
+        );
+        return done ? ('key-used' as const) : onlyReceiptTells(expired);
+      },
     },
     /** The receipt is the whole write. The restore itself changes through its lifecycle steps. */
     handler: (): void => undefined,

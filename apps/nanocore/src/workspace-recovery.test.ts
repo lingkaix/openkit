@@ -2,7 +2,9 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { coreDbPath } from './storage/fs-layout.js';
 import {
   type Caller,
   type Core,
@@ -73,6 +75,29 @@ function recoverByBackup(
 ): Promise<Reply> {
   const input = { workspaceId: team.workspaceId, selection };
   return call(core, `workspace.recovery-${step}`, input, undefined, requestId);
+}
+
+/** Lets eight days pass for the receipts of a stopped Core. (A-PRT-109) */
+function expireReceipts(dataRoot: string, requestIds: readonly string[]): void {
+  const day = 86_400_000;
+  const created = Date.now() - 8 * day;
+  const core = new Database(coreDbPath(dataRoot));
+  try {
+    for (const requestId of requestIds)
+      expect(
+        core
+          .prepare(
+            'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+          )
+          .run(
+            new Date(created).toISOString(),
+            new Date(created + 7 * day).toISOString(),
+            requestId
+          ).changes
+      ).toBe(1);
+  } finally {
+    core.close();
+  }
 }
 
 async function threadNames(core: Core): Promise<string[]> {
@@ -298,12 +323,14 @@ describe('a restore that stopped', () => {
   });
 
   it.each([
-    ['finish', 'restored'],
-    ['abandon', 'abandoned'],
+    ['finish', 'restored', 'live'],
+    ['finish', 'restored', 'expired'],
+    ['abandon', 'abandoned', 'live'],
+    ['abandon', 'abandoned', 'expired'],
   ] as const)(
-    '%s acts once, and a repeat never reaches a later restore',
-    async (step, disposition) => {
-      // A-PRT-103, A-PRT-104, A-PRT-105
+    '%s (%s) acts once, and a repeat with a receipt that is %s never reaches a later restore',
+    async (step, disposition, receipt) => {
+      // A-PRT-103, A-PRT-104, A-PRT-105, A-PRT-109
       const { workspaceId, owner } = team;
       const first = await stopRestore();
       await first.repair();
@@ -317,19 +344,29 @@ describe('a restore that stopped', () => {
       if (step === 'finish')
         ok(await call(first.core, 'workspace.archive', { workspaceId }, owner.session));
       await first.core.stop();
+      if (receipt === 'expired') expireReceipts(first.core.dataRoot, [request, noChange]);
 
       const { core, requestId, repair } = await stopRestore('candidate', first.core.dataRoot);
       await repair();
-      for (const repeated of [request, noChange]) {
-        expect(ok(await recoverByBackup(core, step, repeated)).disposition).toBe(disposition);
-        const changed = await recoverByBackup(core, step, repeated, {
-          kind: 'admission',
-          requestId,
-        });
-        expect([changed.status, changed.body.code]).toEqual([409, 'idempotency_key_conflict']);
-        const missing = { kind: 'admission', requestId: randomUUID() };
-        expect((await recoverByBackup(core, step, repeated, missing)).status).toBe(409);
-      }
+      const selections = [
+        undefined,
+        { kind: 'admission', requestId },
+        { kind: 'admission', requestId: randomUUID() },
+      ];
+      for (const repeated of [request, noChange])
+        for (const selection of selections) {
+          const reply = await recoverByBackup(core, step, repeated, selection);
+          if (receipt === 'live' && !selection) {
+            expect(ok(reply).disposition).toBe(disposition);
+            continue;
+          }
+          // After seven days only the record of the change tells that its request was used.
+          const code =
+            receipt === 'live' || repeated === request
+              ? 'idempotency_key_conflict'
+              : 'recovery_required';
+          expect([reply.status, reply.body.code]).toEqual([409, code]);
+        }
       expect(ok(await recover(core, 'inspect', requestId)).disposition).toBe('pending');
       expect(await auditOf(core, `workspace.recovery-${step}`)).toHaveLength(1);
       expect(ok(await recoverByBackup(core, step, randomUUID())).disposition).toBe(disposition);
