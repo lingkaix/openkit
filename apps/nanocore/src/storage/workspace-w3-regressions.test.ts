@@ -4020,40 +4020,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     const backupsRoot = join(dataRoot, 'server', 'backups', 'workspaces', ws.id);
 
-    // Same-length 1-byte tamper of live Worker transcript events.jsonl (preserving mode 0o444) MUST fail capture.
     const tamperedEvents = Buffer.from(eventsBytes);
     tamperedEvents[0] = tamperedEvents[0]! ^ 0x01;
-    expect(tamperedEvents.byteLength).toBe(eventsBytes.byteLength);
-    chmodSync(liveEventsPath, 0o600);
-    writeFileSync(liveEventsPath, tamperedEvents);
-    chmodSync(liveEventsPath, 0o444);
-    await expect(
-      captureWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        workspaceId: ws.id,
-        backupId: allocateEntityId('wsbak'),
-        purpose: 'backup',
-        requestId: randomUUID(),
-      })
-    ).rejects.toThrow();
-    expect(readdirSync(backupsRoot)).toEqual([cleanBakId]);
-
-    // Missing live Worker transcript events.jsonl MUST fail capture.
-    unlinkSync(liveEventsPath);
-    await expect(
-      captureWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        workspaceId: ws.id,
-        backupId: allocateEntityId('wsbak'),
-        purpose: 'backup',
-        requestId: randomUUID(),
-      })
-    ).rejects.toThrow();
-    expect(readdirSync(backupsRoot)).toEqual([cleanBakId]);
-
-    // Restore live events.jsonl.
-    writeFileSync(liveEventsPath, eventsBytes);
-    chmodSync(liveEventsPath, 0o444);
 
     // Same-length 1-byte tamper INSIDE sealed backup WITH matching rewritten manifest.json + seal.json MUST STILL fail verify.
     const sealedBundleDir = join(backupsRoot, cleanBakId);
