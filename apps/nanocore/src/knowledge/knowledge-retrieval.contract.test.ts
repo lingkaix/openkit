@@ -163,6 +163,23 @@ it('A-STO-48: the index is derived: without it, the same question has the same a
   expect((await search('island ferry')).selected).toEqual(before.selected);
 });
 
+it('A-STO-48: a damaged index pointer is rebuilt, and the same question has the same answer', async () => {
+  const before = await search('island ferry');
+  await core.stop();
+  const indexes = join(core.dataRoot, 'workspaces', team.workspaceId, 'indexes', 'retrieval');
+  const { writeFile } = await import('node:fs/promises');
+  let damaged = 0;
+  for (const name of readdirSync(indexes)) {
+    const current = join(indexes, name, 'CURRENT');
+    if (!existsSync(current)) continue;
+    await writeFile(current, 'corrupt');
+    damaged += 1;
+  }
+  expect(damaged).toBeGreaterThan(0);
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+  expect((await search('island ferry')).selected).toEqual(before.selected);
+});
+
 it('refuses a person who is no member, a foreign cursor and Knowledge of the server', async () => {
   expect(await call('knowledge.retrieval', { query: 'ferry' }, team.outsider)).toMatchObject({
     status: 403,

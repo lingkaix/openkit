@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import {
   type ActorRef,
@@ -35,6 +36,7 @@ import {
 import { recordTurn } from '../runtime/work-history-writes.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { fileWorkerRemoveDerivedTree } from '../storage/file-worker-client.js';
 import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
@@ -203,11 +205,24 @@ async function rank(
     .catch(() => undefined)
     .then(async () => {
       const publishAndSearch = async () => {
-        await service.publish(view, await service.inspect(partition, signal), signal);
-        return service.search(
-          { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
-          signal
-        );
+        const run = async () => {
+          await service.publish(view, await service.inspect(partition, signal), signal);
+          return service.search(
+            { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
+            signal
+          );
+        };
+        try {
+          return await run();
+        } catch (error) {
+          // A damaged derived pointer keeps search closed until that scope is rebuilt once.
+          if (!(error instanceof RetrievalServiceError) || error.code !== 'unavailable')
+            throw error;
+          await fileWorkerRemoveDerivedTree(
+            join(ownerRoot, 'indexes', 'retrieval', sha256Hex(partition))
+          );
+          return await run();
+        }
       };
       if (ownerScope.kind !== 'workspace') return publishAndSearch();
       // The index is stored with the Workspace, so it waits like every other writer of its files.
