@@ -153,9 +153,10 @@ describe('the Actions that an outside agent finds', () => {
     const secret = { fields: [{ field: 'kind', dataClass: 'personal' }] };
     const undescribed = await BirdApp.create(shared, workspaceId, owner, secret);
     const agent = await agentOf(shared, member);
+    const reader = await agentOf(shared, member, 'workspace-readonly');
     // Core cannot tell an agent what a field of an unknown class may carry, so it offers no part of it.
     expect(await actions(agent)).toEqual([birds.appId]);
-    expect(await actions(await agentOf(shared, member, 'workspace-readonly'))).toEqual([]);
+    expect(await actions(reader)).toEqual([]);
 
     const { answer } = await agent.read('action.search', { workspaceId, query: 'kind', limit: 1 });
     const { key, version, bindingRevision } = answer.items[0];
@@ -171,11 +172,14 @@ describe('the Actions that an outside agent finds', () => {
     });
     const hidden = { ...named, key: { ...key, appId: undescribed.appId } };
     const missing = { ...named, key: { ...key, appId: randomUUID() } };
-    const answers = await Promise.all(
-      [hidden, missing].map((input) => agent.read('action.describe', input))
-    );
-    expect(answers[0]!.refused).toBe(true);
-    expect(answers[0]!.texts).toEqual(answers[1]!.texts);
+    // What an agent cannot call and what does not exist look the same.
+    const absent = await agent.read('action.describe', missing);
+    expect(absent.refused).toBe(true);
+    for (const [who, input] of [
+      [agent, hidden],
+      [reader, named],
+    ] as const)
+      expect((await who.read('action.describe', input)).texts).toEqual(absent.texts);
 
     // The App changes. What the agent found before is not there any more.
     await birds.redefine('Count all birds.');

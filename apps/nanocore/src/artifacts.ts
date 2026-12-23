@@ -210,9 +210,11 @@ const CAPACITY_STATUS = {
 /** Tells a caller why a file was not taken, when the error is about the file. */
 export function fileRefusal(error: unknown): OperationError | null {
   if (error instanceof ArtifactPayloadIntegrityError)
-    return new OperationError(error.code, error.message, 400);
+    return new OperationError(error.code, error.message, 400, { cause: error });
   if (error instanceof FileAdmissionError)
-    return new OperationError(error.code, error.message, CAPACITY_STATUS[error.code]);
+    return new OperationError(error.code, error.message, CAPACITY_STATUS[error.code], {
+      cause: error,
+    });
   return null;
 }
 

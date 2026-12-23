@@ -75,30 +75,28 @@ export function createArtifactOperations(
     },
     'artifact.import-inline': async ({ workspaceId, contentBase64, ...file }, context) => {
       const { contentDigest, byteLength } = file;
-      try {
-        return await withUploadedFile(
-          {
-            dataRoot,
-            workspaceId,
-            admission: fileAdmission,
-            source: Readable.from([Buffer.from(contentBase64, 'base64')]),
-            byteLength,
-            contentDigest,
-            signal: context.signal,
-          },
-          async (payloadPath) => {
-            // The file was written meanwhile, so the caller is checked again before it counts.
-            await context.recheckAdmission?.();
-            return await importArtifact(scopeOf({ workspaceId }, context), {
-              ...file,
-              actor: context.actorRef,
-              payloadPath,
-            });
-          }
-        );
-      } catch (error) {
+      return await withUploadedFile(
+        {
+          dataRoot,
+          workspaceId,
+          admission: fileAdmission,
+          source: Readable.from([Buffer.from(contentBase64, 'base64')]),
+          byteLength,
+          contentDigest,
+          signal: context.signal,
+        },
+        async (payloadPath) => {
+          // The file was written meanwhile, so the caller is checked again before it counts.
+          await context.recheckAdmission?.();
+          return await importArtifact(scopeOf({ workspaceId }, context), {
+            ...file,
+            actor: context.actorRef,
+            payloadPath,
+          });
+        }
+      ).catch((error: unknown) => {
         throw fileRefusal(error) ?? error;
-      }
+      });
     },
     'artifact.file-read': async (input, context) => {
       const scope = scopeOf(input, context);
