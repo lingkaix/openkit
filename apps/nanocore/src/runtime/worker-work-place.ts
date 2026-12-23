@@ -204,6 +204,8 @@ export async function selectWorkerPlace(
     readonly responsibleUserId: string;
     readonly software: WorkerSoftware;
     readonly choice: PlaceChoice | null;
+    /** Waits for the end of the earlier Turn, and tells whether its storage may be free by then. */
+    readonly mayLookAgain: () => Promise<boolean>;
   },
   signal?: AbortSignal
 ): Promise<WorkerWorkPlace> {
@@ -254,7 +256,9 @@ export async function selectWorkerPlace(
         'The conversation of this Thread is in other storage than the one that you chose. Send the Task without a choice, or start a new Task.',
         409
       );
-    const binding = await bindingOf(storageRef);
+    let binding = await bindingOf(storageRef);
+    const isInUse = () => binding?.state === 'attached' || binding?.state === 'unknown';
+    while (isInUse() && (await input.mayLookAgain())) binding = await bindingOf(storageRef);
     if (binding?.state !== 'idle')
       throw recovery('The storage with the conversation of this Thread is not available now.');
     return existing(binding, workSlotRef, { locator: launchId, digest });

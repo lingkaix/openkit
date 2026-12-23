@@ -1372,12 +1372,16 @@ export async function readTask(core: Core, task: WorkerTask, person: Person) {
   return ok(await core.call('turn.read', { workspaceId, threadId, turnId }, person.session));
 }
 
-/** Waits until a person sees that one Task Turn is over. */
+/** Waits until a person sees that one Task Turn is over. A busy Core asks the reader to come again. */
 export function endOfTask(core: Core, host: OutsideHost, task: WorkerTask, person: Person) {
+  const { workspaceId, threadId, turnId } = task;
   return eventually(
     'the end of the Turn',
     async () => {
-      const turn = await readTask(core, task, person);
+      const input = { workspaceId, threadId, turnId };
+      const reply = await core.call('turn.read', input, person.session);
+      if (reply.status === 503) return undefined;
+      const turn = ok(reply);
       return turn.completedAt ? turn : undefined;
     },
     host

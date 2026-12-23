@@ -2,7 +2,12 @@
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -21,6 +26,7 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { workerPlaceStorageOperations } from './worker-work-place.js';
 
 /*
  * A Turn and its Sandbox end separately, and each Worker that may have changed files ends with one
@@ -270,8 +276,17 @@ it('records that the files of a lost Worker were not collected, gives the Sandbo
   const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
   begin();
   const { workspaceId, owner } = seed.team;
-  await eventually('the first report of the Worker', async () => host.turns[0], host);
+  // The next Worker can only go on with a conversation that Core has on record.
+  const { dataRoot } = core;
+  const conversation = () =>
+    getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      workerPlaceStorageOperations.ops.readEarlierPlace,
+      { workspaceId, threadId: task.threadId, caller: CORE_CALLER }
+    );
+  await expect.poll(conversation, PATIENCE).not.toBeNull();
   await core.kill();
+  await shutdownAllCoreStorageClients();
   await host.disconnect();
   const again = await restart(core);
   await expect

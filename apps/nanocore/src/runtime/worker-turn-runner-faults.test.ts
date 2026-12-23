@@ -35,6 +35,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { storageOf } from '../test-support/host-storage.js';
 import { besideResult } from '../test-support/outside-host.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
@@ -144,7 +145,7 @@ async function waitFor(
   throw new Error(`Timed out waiting for ${label}.`);
 }
 
-function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
+function createFaultHarness(budgets?: WorkerTurnBudgets, slotCount = 1): FaultHarness {
   const userId = allocateEntityId('usr');
   const fixture = createStorageFixture([userId]);
   const targetId = 'host-fault';
@@ -170,8 +171,8 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
          target_id, identity_id, deployment_id, connection_generation,
          predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
          observed_at, slot_count, lifecycle_state, reattach_pending
-       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, ?, 1, 'Online', 0)`
-    ).run(targetId, targetId, deploymentId, physicalEpoch, receiptStoreId, now);
+       ) VALUES (?, ?, ?, 1, 1, 1, 1, ?, ?, ?, ?, 'Online', 0)`
+    ).run(targetId, targetId, deploymentId, physicalEpoch, receiptStoreId, now, slotCount);
 
     const defaultsDigest = `sha256:${createHash('sha256')
       .update(canonicalNativeEnvironment({}), 'utf8')
@@ -760,6 +761,7 @@ function createFaultHarness(budgets?: WorkerTurnBudgets): FaultHarness {
         environmentDefaults: { imageDigest: IMAGE_DIGEST, defaultsDigest, values: {} },
         layout: LAYOUT,
       }),
+      inspectStorage: storageOf(fixture.dataRoot),
     },
     broker,
     budgets,
@@ -996,6 +998,39 @@ describe('WorkerTurnRunner fault and boundary contracts (review2-n2-a37c4e5dc)',
       expect(await h.waitForTurnTerminal(next.turnId)).toMatchObject(COMPLETED);
     }
   );
+
+  it('starts the next Turn on the storage of its conversation after a lost reservation is given back, also with room for another Sandbox', async () => {
+    const h = createFaultHarness(undefined, 2);
+    harnesses.push(h);
+    const storage = getCoreStorageClient(h.fixture.dataRoot);
+    const run = async (text: string, threadId?: string) => {
+      const task = await h.admitTask(text, threadId);
+      const { requestId } = task;
+      const choices = { modelId: 'smart', storageChoice: null, credential: null };
+      await h.runner.turnExecution.begin(task, {
+        ...{ requestId, ...choices, serverAdminTokenId: null },
+      });
+      return { ...task, ended: await h.waitForTurnTerminal(task.turnId) };
+    };
+    const first = await run('Write something.');
+    expect(first.ended).toMatchObject(COMPLETED);
+    let isLost = false;
+    const restore = onWrite(storage, async (op, write) => {
+      const written = await write();
+      if (op !== 'execution.volume.mutate' || isLost) return written;
+      isLost = true;
+      throw new OperationError('recovery_required', 'The storage worker ended.', 409);
+    });
+    expect((await run('Go on.', first.threadId)).ended.status).toBe('failed');
+    restore();
+    expect(isLost).toBe(true);
+    expect(h.state.createCalls).toBe(1);
+
+    expect((await run('Try again.', first.threadId)).ended).toMatchObject(COMPLETED);
+    expect(h.state.createCalls).toBe(2);
+    const { workspaceId } = h.fixture;
+    expect(await listWorkerStorageBindingsOffMain(h.fixture.dataRoot, workspaceId)).toHaveLength(1);
+  });
 
   it('publishes workspace.collect candidate archive bytes through Files owner and preserves material on publication failure (A2)', async () => {
     const h = createFaultHarness({

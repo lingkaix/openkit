@@ -1330,6 +1330,25 @@ export function createWorkerTurnRunner(deps: {
     }
   }
 
+  /**
+   * Waits a moment for the storage that the earlier Turn of a Thread still gives back, and tells whether
+   * the caller may look again. A Turn ends for its reader before its storage is free.
+   */
+  function storageRelease(signal: AbortSignal): () => Promise<boolean> {
+    const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
+    return async () => {
+      if (remainingTimeMs(deadline) <= 0) return false;
+      waitsForCapacity = true;
+      try {
+        void triggerReconcileUnreleasedSandboxes();
+        await delay(SLOT_POLL_INTERVAL_MS, signal);
+      } finally {
+        waitsForCapacity = false;
+      }
+      return true;
+    };
+  }
+
   async function exportTranscriptFile(input: {
     readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
     readonly attemptId: string;
@@ -1724,12 +1743,13 @@ export function createWorkerTurnRunner(deps: {
           },
           // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
           choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
+          mayLookAgain: storageRelease(untilStopped),
         },
         shutdown
       );
       assertSourceFitsFiles(source, place.cursor);
     } catch (error) {
-      if (shutdown.aborted) return;
+      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
       logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
@@ -2638,6 +2658,11 @@ export function createWorkerTurnRunner(deps: {
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
         turnStartAcknowledged = true;
         activeRunRecord.isStarted = true;
+        // First, because a Worker that is lost before this leaves nothing that the next one can go on with.
+        // A failure here is repeated, and reported, when the Worker is done.
+        await keepConversation(
+          HarnessSuccessBodySchemas['turn.start'].parse(turnStartResult.body).nativeHandleDigest
+        ).catch((error) => logRedactedErrorCause('worker_conversation_unrecorded', error));
         // The Worker runs, also when this fails: what comes back from it proves the same.
         await recordTakenContextOffMain(dataRoot, {
           workspaceId,
@@ -2649,10 +2674,6 @@ export function createWorkerTurnRunner(deps: {
         await workerContext
           .settle()
           .catch((error) => logRedactedErrorCause('worker_material_unsettled', error));
-        // A failure here is repeated, and reported, when the Worker is done.
-        await keepConversation(
-          HarnessSuccessBodySchemas['turn.start'].parse(turnStartResult.body).nativeHandleDigest
-        ).catch((error) => logRedactedErrorCause('worker_conversation_unrecorded', error));
       } finally {
         clearTimeout(placementTimer);
         shutdown.removeEventListener('abort', onShutdownPlacement);

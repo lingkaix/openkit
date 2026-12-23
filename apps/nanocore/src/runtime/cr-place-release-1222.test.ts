@@ -32,11 +32,9 @@ import { coreDbPath, serverStoragePath, workspaceDbPath } from '../storage/fs-la
 import { applyServerOwnerJournal } from '../storage/migrate.js';
 import { mutateNanoHostDesiredObjectsOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import {
-  listWorkerStorageBindingsOffMain,
-  readWorkerStorageBindingOffMain,
-} from '../storage/worker-storage-binding-storage-ops.js';
+import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { startCore } from '../test-support/core-process.js';
+import { storageOf } from '../test-support/host-storage.js';
 import {
   besideResult,
   openWorkers,
@@ -51,7 +49,6 @@ import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread } from './work-history-writes.js';
 import { createWorkerHarnessBroker, type WorkerHarnessBroker } from './worker-harness-broker.js';
 import type { WorkerStorageLayout } from './worker-storage-binding-records.js';
-import type { WorkerStorageInspector } from './worker-storage-bindings.js';
 import {
   createWorkerTurnRunner,
   type WorkerTurnBudgets,
@@ -888,19 +885,6 @@ function stageCandidate(content: string): {
     sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
   };
 }
-
-/** The Host has every storage as Core knows it, and nothing uses it. */
-const storageOf =
-  (dataRoot: string): WorkerStorageInspector =>
-  async ({ binding }) => {
-    const stored = await readWorkerStorageBindingOffMain(dataRoot, binding.storageRef);
-    return {
-      ...{ storageRef: binding.storageRef, state: 'available', attachment: null },
-      ...{ layoutDigest: binding.layoutDigest, scopeDigest: binding.scopeDigest },
-      targets: stored!.targets.filter(({ initialized }) => initialized),
-      capacity: { availableBytes: 1_000, totalBytes: 1_000 },
-    };
-  };
 
 describe('CR-PLACE-RELEASE-1222 contract suite (design-place-release-1222.md §4 + review2-n2-f60d34e1c)', () => {
   it('Case 1: Files publication decides release (changed bytes and empty/no_new_head, forged receipt refused, failed complete-stop recovers across two cold restarts with 0 rescans)', async () => {
