@@ -1,10 +1,35 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ActionCalls } from '../action-calls.js';
+import { createActionOperations } from '../action-operations.js';
 import { createAppSearchOperation } from '../app-search.js';
 import type { Actor } from '../auth/identity.js';
+import { createKernelOperations } from '../generative-kernel/commands.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
+import { arrangeActionRules } from '../test-support/conversation-policy.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+
+/**
+ * What happens after Core decided about a read of Actions, and before it reads the first App. Core also
+ * decides before it opens an App. The change here comes after the last of these decisions.
+ */
+const beforeApps = vi.hoisted(() => ({ run: async () => {} }));
+vi.mock('../generative-kernel/commands.js', async (load) => {
+  const real = await load<typeof import('../generative-kernel/commands.js')>();
+  return {
+    ...real,
+    async *currentLightAppActions(
+      ...[access, appId]: Parameters<typeof real.currentLightAppActions>
+    ) {
+      await beforeApps.run();
+      yield* real.currentLightAppActions({ ...access, recheckAdmission: undefined }, appId);
+    },
+  };
+});
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
@@ -98,5 +123,119 @@ describe('a read during which the access of its reader ends', () => {
       .prepare("UPDATE openkit_access_tokens SET status = 'active', revoked_at = NULL")
       .run();
     await expect(search({ adminTokenId })).rejects.toMatchObject({ code: 'access_changed' });
+  });
+});
+
+describe('a read of Actions during which the right to call them ends', () => {
+  /** A member reads the Actions of a Workspace whose owner publishes Apps. `prohibit` ends only the right to call. */
+  async function arrange() {
+    const { workspaceId, dataRoot } = fixture;
+    const config = join(dataRoot, 'config', 'server.jsonc');
+    await mkdir(join(dataRoot, 'config'), { recursive: true });
+    await writeFile(config, '{}');
+    // The rules are stored on a stopped Core, and it stops only when nobody else has its database open.
+    fixture.core.close();
+    await arrangeActionRules(dataRoot, OWNER, [
+      { workspaceId, userId: MEMBER, right: 'action.execute', effect: 'prohibit' },
+    ]);
+    const prohibited = JSON.parse(await readFile(config, 'utf8'));
+    let openKitConfig = {};
+    const invoke = createOperationEngine(
+      {
+        ...createKernelOperations(dataRoot, () => false),
+        ...createActionOperations(dataRoot, {} as ActionCalls),
+      },
+      {
+        dataRoot,
+        runtimeConfig: { current: () => ({ openKitConfig, workspaceConfigs: [] }) as never },
+        readers: {},
+      }
+    );
+    const as = (userId: string): OperationInvocationContext => ({
+      kind: 'public',
+      actor: { kind: 'session', userId },
+    });
+    const search = async () => {
+      const { items } = await invoke(
+        'action.search',
+        { workspaceId, query: '', limit: 50 },
+        as(MEMBER)
+      );
+      return items;
+    };
+    return {
+      search,
+      describe: (action: Awaited<ReturnType<typeof search>>[number]) => {
+        const { key, version, bindingRevision } = action;
+        return invoke(
+          'action.describe',
+          { workspaceId, key, version, bindingRevision },
+          as(MEMBER)
+        );
+      },
+      prohibit: () => {
+        openKitConfig = prohibited;
+      },
+      publish: (purpose: string) =>
+        invoke(
+          'kernel.apps.create',
+          {
+            workspaceId,
+            requestId: randomUUID(),
+            format: 'openkit.light-app',
+            schemaVersion: 1,
+            title: 'Birds',
+            purpose: 'Count birds.',
+            references: [],
+            collections: [
+              {
+                name: 'birds',
+                type: 'base',
+                description: 'Birds.',
+                fields: [{ name: 'kind', type: 'text', required: true, description: 'Kind.' }],
+                indexes: [],
+              },
+            ],
+            exports: [
+              {
+                id: 'count_birds',
+                purpose,
+                objectType: 'sighting',
+                command: 'kernel.records.create',
+                collection: 'birds',
+                fields: [{ field: 'kind', dataClass: 'workspace' }],
+              },
+            ],
+          },
+          as(OWNER)
+        ),
+    };
+  }
+  afterEach(() => {
+    beforeApps.run = async () => {};
+  });
+
+  it.each([
+    { right: 'stays', told: ['Published meanwhile.', 'Published before.'] },
+    { right: 'ends', told: [] },
+  ])('tells $told while the right $right', async ({ right, told }) => {
+    // A-POL-23
+    const { search, publish, prohibit } = await arrange();
+    await publish('Published before.');
+    beforeApps.run = async () => {
+      if (right === 'ends') prohibit();
+      await publish('Published meanwhile.');
+    };
+    const found = await search();
+    expect(new Set(found.map(({ purpose }) => purpose))).toEqual(new Set(told));
+  });
+
+  it('describes no Action whose right to call ended meanwhile', async () => {
+    const { search, describe, publish, prohibit } = await arrange();
+    await publish('Published before.');
+    const [known] = await search();
+    expect(await describe(known!)).toMatchObject({ purpose: 'Published before.' });
+    beforeApps.run = async () => prohibit();
+    await expect(describe(known!)).rejects.toMatchObject({ code: 'not_found' });
   });
 });

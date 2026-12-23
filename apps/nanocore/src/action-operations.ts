@@ -11,8 +11,23 @@ import {
 } from './action-calls.js';
 import { describeAction } from './action-descriptions.js';
 import { currentLightAppActions, lightAppAccess } from './generative-kernel/commands.js';
-import { mayAlsoCall, type OperationAdmissionOwner } from './operation-admission.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
+
+/**
+ * Reads Actions for who may call them, and returns null for everybody else.
+ *
+ * An App can export another Action while Core reads. So the right to call is asked for again after the
+ * read, and nothing is told that was read after this right ended.
+ */
+async function forWhoMayCall<T>(
+  context: AdmittedOperationContext,
+  read: () => Promise<T>
+): Promise<T | null> {
+  if (!context.mayCallActions) return null;
+  const found = await read();
+  await context.recheckAdmission?.();
+  return context.mayCallActions ? found : null;
+}
 
 /**
  * Finds, describes and runs the Actions of a Workspace.
@@ -21,51 +36,43 @@ import type { AdmittedOperationContext, FamilyImplementations } from './operatio
  * changes only, so nothing could be read.
  */
 export function createActionOperations(
-  owner: OperationAdmissionOwner,
+  dataRoot: string,
   calls: ActionCalls
 ): Omit<FamilyImplementations<typeof ACTION_OPERATION_DEFINITIONS>, 'action.read'> {
-  const { dataRoot } = owner;
-
-  const mayCall = (workspaceId: string, context: AdmittedOperationContext) =>
-    mayAlsoCall(owner, context, workspaceId, 'action.call');
-
-  async function* callable(workspaceId: string, context: AdmittedOperationContext) {
-    if (!(await mayCall(workspaceId, context))) return;
+  async function search(
+    { workspaceId, query, limit }: OperationInput<'action.search'>,
+    context: AdmittedOperationContext
+  ) {
+    const term = query.trim().toLowerCase();
+    const items: OperationOutput<'action.search'>['items'] = [];
     for await (const actions of currentLightAppActions(
       lightAppAccess(dataRoot, workspaceId, context)
     ))
       for (const action of actions) {
         const description = describeAction(action);
-        if (description) yield description;
-      }
-  }
-
-  async function describe(
-    input: OperationInput<'action.describe'>,
-    context: AdmittedOperationContext
-  ) {
-    if (!(await mayCall(input.workspaceId, context))) throw actionNotFound();
-    return await describeNamedAction(dataRoot, input, context);
-  }
-
-  return {
-    'action.search': async ({ workspaceId, query, limit }, context) => {
-      const term = query.trim().toLowerCase();
-      const items: OperationOutput<'action.search'>['items'] = [];
-      for await (const { input: _input, output: _output, ...summary } of callable(
-        workspaceId,
-        context
-      )) {
+        if (!description) continue;
+        const { input: _input, output: _output, ...summary } = description;
         if (
           ![summary.key.actionId, summary.purpose].some((text) => text.toLowerCase().includes(term))
         )
           continue;
         items.push(summary);
-        if (items.length === limit) break;
+        if (items.length === limit) return items;
       }
-      return { items };
+    return items;
+  }
+
+  return {
+    'action.search': async (input, context) => ({
+      items: (await forWhoMayCall(context, () => search(input, context))) ?? [],
+    }),
+    'action.describe': async (input, context) => {
+      const found = await forWhoMayCall(context, () =>
+        describeNamedAction(dataRoot, input, context)
+      ).catch(asUnknownAction);
+      if (!found) throw actionNotFound();
+      return found;
     },
-    'action.describe': (input, context) => describe(input, context).catch(asUnknownAction),
     'action.call': calls.call,
   };
 }

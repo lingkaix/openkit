@@ -22,7 +22,7 @@ export function createLightAppsModule(
       ...kernel,
       ...createDefinitionOperations(dataRoot),
       ...createPresentationOperations(dataRoot, kernel),
-      ...createActionOperations(admission, actions),
+      ...createActionOperations(dataRoot, actions),
     },
   };
 }

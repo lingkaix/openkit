@@ -165,6 +165,12 @@ const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
   'scheduler.retry',
 ]);
 
+/** Reads that show Actions. Only who may call an Action now learns that it exists. */
+const SHOWS_ACTIONS: ReadonlySet<OperationId | null> = new Set<OperationId>([
+  'action.search',
+  'action.describe',
+]);
+
 /** Operations that a personal memory client may use on its own person's memory. */
 const MEMORY_CLIENT: Readonly<Partial<Record<OperationId, 'read' | 'create'>>> = {
   'memory.create': 'create',
@@ -490,7 +496,7 @@ export async function prepareOperation(
     run: (use) =>
       check(async ({ context: admitted }) => {
         const recheckAdmission = () =>
-          check(({ context: { scope, caller, approvalRequirement } }) => {
+          check(({ context: { scope, caller, approvalRequirement, mayCallActions } }) => {
             // Storage read with the rights of then, so an answer can hold more than is open now.
             if (!definition.mutating && mayReadLess(caller, admitted.caller))
               throw new OperationError(
@@ -498,7 +504,7 @@ export async function prepareOperation(
                 'Your access changed while Core answered. Send the request again.',
                 409
               );
-            Object.assign(context, { scope, approvalRequirement });
+            Object.assign(context, { scope, approvalRequirement, mayCallActions });
           });
         const context: AdmittedOperationContext = { ...admitted, recheckAdmission };
         const answer = await use({ input, context });
@@ -625,6 +631,16 @@ async function admit(
     ...(admission.lineage ? { resolvedLineage: admission.lineage } : {}),
     ...(admission.approvalRequirement
       ? { approvalRequirement: admission.approvalRequirement }
+      : {}),
+    ...(SHOWS_ACTIONS.has(id) && admission.scope.kind === 'workspace'
+      ? {
+          mayCallActions: await mayAlsoCall(
+            owner,
+            call.entry,
+            admission.scope.workspaceId,
+            'action.call'
+          ),
+        }
       : {}),
     observeSuccessStatus: (status) => {
       if (!(definition.successStatuses ?? [definition.successStatus]).includes(status))
@@ -977,19 +993,15 @@ async function permitWorkspace(
       };
 }
 
-/**
- * Tells whether the caller of an admitted call may also run another operation in its Workspace.
- *
- * Call it inside that admission, where the authority facts are loaded.
- */
-export async function mayAlsoCall(
+/** Tells whether the caller of one operation may also run another one in its Workspace. */
+async function mayAlsoCall(
   owner: OperationAdmissionOwner,
-  context: AdmittedOperationContext,
+  entry: OwnedEntry,
   workspaceId: string,
   id: OperationId
 ): Promise<boolean> {
   const definition: OperationDefinition = OPERATION_DEFINITIONS[id];
-  const caller = identify(owner, id, context);
+  const caller = identify(owner, id, entry);
   const { lifecycleState } =
     resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId] ?? {};
   if (
@@ -1001,7 +1013,7 @@ export async function mayAlsoCall(
     return false;
   const permission = await permitWorkspace(owner, definition, caller.entry, workspaceId);
   // Only a call of the person can ask the person for an approval.
-  return permission !== null && (context.kind === 'public' || !permission.approvalRequirement);
+  return permission !== null && (entry.kind === 'public' || !permission.approvalRequirement);
 }
 
 /** Finds a Turn among the Workspaces that the caller may use for this operation. */
