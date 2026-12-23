@@ -6,31 +6,31 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  checkMemoryForgetCommandIntent,
+  createUserMemoryOperationImplementations,
+  draftUserMemoryProposalAsync,
+  listUserMemoryProposalsAsync,
+} from '../knowledge/user-memory-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import {
-  CoreStorageClient,
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
-import * as fileWorkerClient from '../storage/file-worker-client.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
-import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { userMemoryStorageOperations } from '../storage-operations/knowledge.js';
 import {
   addUserDatabase,
   createStorageFixture,
   type StorageFixture,
 } from '../test-support/storage-fixture.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
-  checkMemoryForgetCommandIntent,
-  createUserMemoryOperationImplementations,
-  draftUserMemoryProposalAsync,
-  listUserMemoryProposalsAsync,
-} from './user-memory-service.js';
+  CoreStorageClient,
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from './core-write-entry.js';
+import * as fileWorkerClient from './file-worker-client.js';
+import { shutdownFileWorker } from './file-worker-client.js';
+import { userDbPath, userMemoryRoot } from './fs-layout.js';
+import { userTarget, workspaceTarget } from './workspace-target.js';
 
 function makeUserMemoryPage(
   userId: string,
