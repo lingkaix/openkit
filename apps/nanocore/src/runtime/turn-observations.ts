@@ -36,17 +36,17 @@ import { closeTurnIntake, isEndedTurn } from './history-turns.js';
 import {
   announcedContent,
   CONTENT_PART_BYTES,
-  contentEndId,
   MissingContentSchema,
   type NewTurnObservation,
   OBSERVATION_RECORDS,
   type ObservationRow,
-  openObservationRecord,
   readObservationRow,
   type StoredTurnObservation,
+  shownObservation,
   type TurnObservation,
   TurnObservationSchema,
 } from './turn-observation-records.js';
+import { openObservationRecord } from './turn-observation-writes.js';
 import { type HistoryScope, historyTarget } from './work-history.js';
 
 export type { StoredTurnObservation } from './turn-observation-records.js';
@@ -119,15 +119,6 @@ function parseAppendContent(payload: unknown): AppendContentInput {
   return { ...parseHistoryRequest(payload), turnId: parseTurnId(payload), ...part.data };
 }
 
-/** One stored row as a reader gets it. The bytes of a part of announced content are its body, in base64. */
-export function shownObservation(row: ObservationRow): StoredTurnObservation {
-  const { record, content } = readObservationRow(row);
-  const { v: _v, charged: _charged, ...observation } = record;
-  return content
-    ? { ...observation, content: Buffer.from(content).toString('base64') }
-    : observation;
-}
-
 /** Reads one kept observation, with a body that is kept beside it. */
 export function readKeptObservation(reader: HistoryReader, row: ObservationRow): void {
   const { body } = readObservationRow(row).record;
@@ -183,7 +174,7 @@ function appendObservation(ctx: StorageWriteContext, input: AppendInput): Observ
   const { record, turn, cutoff, closed } = openTurn(ctx, input.owner, input.turnId);
   const stored = record.find(observation.id);
   if (stored) {
-    const { v: _v, seq: _seq, turnId: _turn, charged: _charged, body, ...rest } = stored;
+    const { v: _v, seq: _seq, turnId: _turn, body, ...rest } = stored;
     const sent = JSON.parse(JSON.stringify(observation));
     const kept = body?.reference.contentDigest;
     if (
@@ -209,13 +200,13 @@ function appendObservation(ctx: StorageWriteContext, input: AppendInput): Observ
     return closed;
   }
   if (missing.success && !announcer) refuse('conflict', 'observation-content-not-announced');
-  const reason = record.keep(observation, text, input.contentRoot);
-  if (reason) {
-    const position = record.countObservations() + 1;
+  const crossing = record.keep(observation, text, input.contentRoot);
+  if (crossing) {
+    const { reason, position, retainedSequence } = crossing;
     closeTurnIntake(ctx, turn, {
       observationId: observation.id,
       digest: digestOf(observation, text),
-      retainedSequence: record.lastSequence(),
+      retainedSequence,
       summary: {
         reason,
         omittedCount: 1,
@@ -226,7 +217,7 @@ function appendObservation(ctx: StorageWriteContext, input: AppendInput): Observ
     });
   }
   giveUp();
-  return reason ? 'full' : 'open';
+  return crossing ? 'full' : 'open';
 }
 
 /**
@@ -242,31 +233,28 @@ function appendContent(ctx: StorageWriteContext, input: AppendContentInput): Obs
   if (!observation) return closed ?? refuse('conflict', 'observation-content-not-announced');
   if (!content || index >= content.chunkCount)
     return refuse('conflict', 'observation-content-not-announced');
-  // Nothing more is kept of content that is given up as a whole.
-  if (record.find(contentEndId(observationId))?.type === 'capture.unavailable')
-    return hasEnded ? 'ended' : 'open';
-
   const bytes = data === null ? null : Buffer.from(data, 'base64');
-  const stored = record.readPart(observationId, index);
-  if (stored) {
-    if (bytes && stored.byteOffset === byteOffset && stored.content && bytes.equals(stored.content))
-      return 'open';
-    return refuse('conflict', 'observation-content-changed');
+  const kept = record.readPart(observationId, index);
+  if (kept && bytes) {
+    // The proof of a part outlives its bytes, so a repeat is known also after a gap.
+    const isSame =
+      kept.byteOffset === byteOffset &&
+      kept.bytes === bytes.byteLength &&
+      kept.sha256 === `sha256:${sha256Hex(bytes)}`;
+    return isSame ? 'open' : refuse('conflict', 'observation-content-changed');
+  }
+  const open = record.openContent(observationId);
+  if (!open) {
+    if (record.isPublished(observationId)) return refuse('conflict', 'observation-content-changed');
+    // Nothing more is kept of content that is given up as a whole.
+    return hasEnded ? 'ended' : 'open';
   }
   if (hasEnded) return 'ended';
-  if (data === null || !bytes) {
+  if (!bytes) {
     record.giveUp(observation, 'credential-excluded');
     return 'open';
   }
-
-  const readPart = (at: number) => {
-    const part = record.readPart(observationId, at);
-    return part?.content
-      ? { ...part, content: part.content }
-      : refuse('conflict', 'observation-content-order');
-  };
-  const before = index === 0 ? null : readPart(index - 1);
-  if (byteOffset !== (before ? before.byteOffset + before.bytes : 0))
+  if (index !== open.parts || byteOffset !== open.bytes)
     return refuse('conflict', 'observation-content-order');
   // What is left must fit the parts that are left. For the last part, nothing is left.
   const left = content.bytes - byteOffset - bytes.byteLength;
@@ -275,7 +263,11 @@ function appendContent(ctx: StorageWriteContext, input: AppendContentInput): Obs
     return refuse('conflict', 'observation-content-different');
   if (partsLeft === 0) {
     const hash = createHash('sha256');
-    for (let earlier = 0; earlier < index; earlier += 1) hash.update(readPart(earlier).content);
+    for (let earlier = 0; earlier < index; earlier += 1)
+      hash.update(
+        record.readPart(observationId, earlier)?.content ??
+          refuse('conflict', 'observation-content-order')
+      );
     if (`sha256:${hash.update(bytes).digest('hex')}` !== content.sha256)
       return refuse('conflict', 'observation-content-different');
   }
@@ -349,7 +341,7 @@ export const turnObservationOperations = defineOwnerStorageOperations('History',
       let next = after;
       for (;;) {
         const row = tx.get<ObservationRow>(
-          `${OBSERVATION_RECORDS} AND sequence > ? ORDER BY sequence LIMIT 1`,
+          `${OBSERVATION_RECORDS} WHERE turn_id = ? AND sequence > ? ORDER BY sequence LIMIT 1`,
           turnId,
           next
         );

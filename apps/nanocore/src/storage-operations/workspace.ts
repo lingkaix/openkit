@@ -62,8 +62,13 @@ import {
   type TurnMetadata,
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
-import type { StoredTurnObservation } from '../runtime/turn-observation-records.js';
-import { readObservationCutoff, shownObservation } from '../runtime/turn-observations.js';
+import {
+  OBSERVATION_RECORDS,
+  type ObservationRow,
+  type StoredTurnObservation,
+  shownObservation,
+} from '../runtime/turn-observation-records.js';
+import { readObservationCutoff } from '../runtime/turn-observations.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
@@ -7238,16 +7243,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       });
 
       // 3. Read ALL Turn observations in this same read transaction.
-      const obsRows = ctx.tx.all<{
-        readonly turn_id: string;
-        readonly sequence: number;
-        readonly schema_version: number;
-        readonly record_json: string;
-        readonly content: Uint8Array | null;
-      }>(
-        `SELECT turn_id, sequence, schema_version, record_json, content
-         FROM control_work_observations
-         ORDER BY turn_id, sequence`
+      const obsRows = ctx.tx.all<ObservationRow & { readonly schema_version: number }>(
+        `${OBSERVATION_RECORDS} ORDER BY turn_id, sequence`
       );
       const observations: StoredTurnObservation[] = obsRows.map((row) => {
         if (row.schema_version !== 1) {

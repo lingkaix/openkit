@@ -42,7 +42,7 @@ import {
   type TurnMetadata,
   type TurnRow,
 } from './history-records.js';
-import { closeTurnObservations } from './turn-observation-records.js';
+import { closeTurnObservations } from './turn-observation-writes.js';
 import { recordTranscriptCheck, type WorkerTranscriptCheck } from './worker-transcript-evidence.js';
 
 /** Facts of a live Turn that its owner may still change. Lifecycle state is not one of them. */

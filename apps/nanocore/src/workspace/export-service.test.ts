@@ -1106,15 +1106,38 @@ describe('workspace export-service (off-Main)', () => {
     const core = { ...scope, caller: CORE_CALLER };
     const bytes = Buffer.from('What the Worker saw.');
     const sha256 = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-    const content = { bytes: bytes.byteLength, sha256, chunkCount: 1 };
-    const data = bytes.toString('base64');
+    const content = { bytes: bytes.byteLength, sha256, chunkCount: 2 };
+    const parts = [bytes.subarray(0, 8), bytes.subarray(8)];
+    const data = parts.map((part) => part.toString('base64'));
+    const keepPart = (index: number) =>
+      recordObservationContent(core, turnId, {
+        observationId: 'log',
+        index,
+        byteOffset: index * 8,
+        data: data[index]!,
+      });
     await recordTurnObservation(core, turnId, { ...observation, id: 'log', payload: { content } });
-    await recordObservationContent(core, turnId, {
-      observationId: 'log',
-      index: 0,
-      byteOffset: 0,
-      data,
+    await keepPart(0);
+    // Content that is not complete yet is in no copy: nobody can take it back from there.
+    const live = await exportWorkspaceOffMain({
+      dataRoot: fixture.dataRoot,
+      fileAdmission: new FileStorageAdmission(fixture.dataRoot, () => 0n),
+      workspaceId: fixture.workspaceId,
+      caller: adminCaller,
     });
+    const partial = readFileSync(
+      join(
+        fixture.dataRoot,
+        'server/exports/workspaces',
+        fixture.workspaceId,
+        live.exportId,
+        'records/turn-observations.jsonl'
+      ),
+      'utf8'
+    );
+    expect(partial).toContain('log/content/0');
+    expect(partial).not.toContain('bodyText');
+    await keepPart(1);
     expect(await recordTurnObservation(core, turnId, observation)).toBe('full');
     await endTurn({ ...scope, caller: CORE_CALLER }, turnId, {
       outcome: 'completed',
@@ -1159,7 +1182,8 @@ describe('workspace export-service (off-Main)', () => {
         .map((line) => JSON.parse(line))
     ).toMatchObject([
       { id: 'log' },
-      { id: 'log/content/0', bodyText: data },
+      { id: 'log/content/0', bodyText: data[0] },
+      { id: 'log/content/1', bodyText: data[1] },
       { id: 'log/content/end', type: 'capture.published' },
     ]);
     // Which observation it was stays private.

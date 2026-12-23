@@ -50,7 +50,7 @@ import {
   recordInputConsumed,
   submittedInput,
 } from './turn-commands.js';
-import { TURN_OBSERVATION_LIMITS } from './turn-observation-records.js';
+import { TURN_OBSERVATION_LIMITS } from './turn-observation-account.js';
 import { listTurnObservations, recordTurnObservation } from './turn-observations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from './work-history-writes.js';
@@ -2026,8 +2026,10 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
 
   it('A-FLT-60: tells the Worker again that a full Turn keeps no more, and the Turn still ends as it should', async () => {
     const content = Buffer.from('observed '.repeat(6_000));
+    // The first content takes seven units: its four rows and three receipts.
+    const earlier = TURN_OBSERVATION_LIMITS.units - 7;
     const { kept, receipts } = await observing([content, content], async (env, turnId) => {
-      const fill = Array.from({ length: TURN_OBSERVATION_LIMITS.rows - 2 }, (_, n) => ({
+      const fill = Array.from({ length: earlier }, (_, n) => ({
         id: `earlier-${n}`,
         type: 'model.observed',
         ts: '2026-12-23T00:00:00.000Z',
@@ -2038,11 +2040,12 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
         fill.map((observation) => recordTurnObservation(env.coreHistory, turnId, observation))
       );
     });
-    expect(kept.filter(({ obs }) => obs === 'worker-shim')).toEqual([]);
-    expect(kept).toHaveLength(TURN_OBSERVATION_LIMITS.rows - 2);
-    // The Worker heard it, and sent nothing of either content.
-    expect(receipts).toMatchObject([
-      { observationOmitted: true, event: { type: 'observation.recorded' } },
+    expect(kept.at(-1)).toMatchObject({ parent: 'worker:obs-0', type: 'capture.published' });
+    const keptReceipts = receipts.filter(({ observationOmitted }) => !observationOmitted);
+    expect(kept.length + keptReceipts.length).toBe(TURN_OBSERVATION_LIMITS.units);
+    // The Worker heard that its second observation is not kept, and sent nothing of its content.
+    expect(receipts.filter((receipt) => !keptReceipts.includes(receipt))).toMatchObject([
+      { event: { type: 'observation.recorded', data: { observationId: 'obs-1' } } },
     ]);
   });
 

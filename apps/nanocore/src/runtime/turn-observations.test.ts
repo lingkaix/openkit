@@ -1,14 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import {
-  CONTENT_PART_BYTES,
-  OBSERVATION_ROW_BYTES,
-  TURN_OBSERVATION_LIMITS,
-} from './turn-observation-records.js';
+import { TURN_OBSERVATION_LIMITS } from './turn-observation-account.js';
+import { CONTENT_PART_BYTES, OBSERVATION_ROW_BYTES } from './turn-observation-records.js';
 import {
   listTurnObservations,
   type ObservationIntake,
@@ -31,6 +30,23 @@ beforeEach(() => {
   fixture = createStorageFixture([OWNER.userId, OTHER.userId]);
 });
 afterEach(() => fixture.close());
+
+/** Starts the storage worker again, so it knows only what is stored. */
+async function restartStorage(): Promise<void> {
+  const before = fixture;
+  before.workspace.close();
+  before.core.close();
+  await shutdownAllCoreStorageClients();
+  const workspace = new Database(before.workspace.name, { readonly: true });
+  fixture = {
+    ...before,
+    workspace,
+    close: async () => {
+      workspace.close();
+      await before.close();
+    },
+  };
+}
 
 const as = (caller: StorageCaller) =>
   workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller);
@@ -84,11 +100,11 @@ async function runningTurn(value: 'on' | 'off' | 'unknown' = 'on') {
   return turn;
 }
 
-const seen = (id: string, text = 'seen') => ({
+const seen = (id: string, text = 'seen', obs: 'nanocore' | 'worker-shim' = 'nanocore') => ({
   id,
   type: 'runtime.observed',
   ts: TIME,
-  obs: 'worker-shim' as const,
+  obs,
   payload: { text },
 });
 
@@ -155,7 +171,7 @@ async function cutoffOf(turnId: string) {
 it('fills a Turn to the last observation, says what crossed, and lets the Turn go on', async () => {
   const { id } = await runningTurn();
   const core = as(CORE_CALLER);
-  const { rows } = TURN_OBSERVATION_LIMITS;
+  const { units: rows } = TURN_OBSERVATION_LIMITS;
   const many = Array.from({ length: rows }, (_, n) => seen(`o${n}`));
   expect(await recordAll(core, id, many)).toBe('open');
   expect((await cutoffOf(id)).requiredFeatures).toBeUndefined();
@@ -192,29 +208,50 @@ it('fills a Turn to the last observation, says what crossed, and lets the Turn g
   expect(await cutoffOf(id)).toEqual({ ...summary, requiredFeatures });
 });
 
-it('counts stored records without their bodies, and keeps each record in its bound', async () => {
-  const { id } = await runningTurn();
+/** What is stored for one Turn, as the database measures it. */
+const storedOf = (turnId: string) =>
+  fixture.workspace
+    .prepare(
+      `SELECT count(*) AS rows, coalesce(sum(octet_length(record_json)), 0) AS bytes,
+         coalesce(max(octet_length(record_json) + coalesce(octet_length(content), 0)), 0) AS largest,
+         sum(json_extract(record_json, '$.obs') = 'worker-shim') AS fromWorker
+       FROM control_work_observations WHERE turn_id = ?`
+    )
+    .get(turnId) as Record<'rows' | 'bytes' | 'largest' | 'fromWorker', number>;
+
+/** An observation without a body whose stored record has exactly this size. */
+function sized(turnId: string, seq: number, bytes: number) {
+  const empty = JSON.stringify({ ...seen(`o${seq}`, ''), v: 1, seq, turnId });
+  return seen(`o${seq}`, 'x'.repeat(bytes - Buffer.byteLength(empty)));
+}
+
+it('keeps records to the last byte of their limit, and each one in its own bound', async () => {
   const core = as(CORE_CALLER);
-  const large = Array.from({ length: 2_200 }, (_, n) => seen(`o${n}`, 'é'.repeat(2_000)));
-  expect(await recordAll(core, id, large)).toBe('full');
-  expect(await cutoffOf(id)).toMatchObject({ reason: 'metadata-bytes' });
-  const sizes = () =>
-    fixture.workspace
-      .prepare(
-        `SELECT count(*) AS rows, sum(octet_length(record_json)) AS total, max(octet_length(record_json)) AS largest
-         FROM control_work_observations WHERE turn_id = ? GROUP BY turn_id`
-      )
-      .get(id) as Record<'rows' | 'total' | 'largest', number>;
-  expect(sizes().total).toBeLessThanOrEqual(TURN_OBSERVATION_LIMITS.metadata);
-  // A number counts with the most digits that it can have, which is a few bytes for each row.
-  const { rows: count, total, largest: row } = sizes();
-  expect(total).toBeGreaterThan(TURN_OBSERVATION_LIMITS.metadata - row - 24 * count);
+  const { metadata } = TURN_OBSERVATION_LIMITS;
+  const full = metadata / OBSERVATION_ROW_BYTES;
+  const { id: equal } = await runningTurn();
+  const whole = Array.from({ length: full }, (_, n) => sized(equal, n + 1, OBSERVATION_ROW_BYTES));
+  expect(await recordAll(core, equal, whole)).toBe('open');
+  expect(storedOf(equal)).toMatchObject({ rows: full, bytes: metadata });
+
+  const { id: over } = await runningTurn();
+  const most = Array.from({ length: full - 1 }, (_, n) =>
+    sized(over, n + 1, OBSERVATION_ROW_BYTES)
+  );
+  const half = OBSERVATION_ROW_BYTES / 2;
+  expect(await recordAll(core, over, [...most, sized(over, full, half)])).toBe('open');
+  expect(await recordAll(core, over, [sized(over, full + 1, half + 1)])).toBe('full');
+  expect(await cutoffOf(over)).toMatchObject({ reason: 'metadata-bytes' });
+  expect(storedOf(over).bytes).toBe(metadata - half);
 
   // A record that is larger than one row can be is not kept, and says so.
   const wide = await runningTurn();
   expect(await recordAll(core, wide.id, [seen('wide', 'x'.repeat(66_000))])).toBe('full');
   expect(await cutoffOf(wide.id)).toMatchObject({ reason: 'metadata-bytes', omittedCount: 1 });
+});
 
+it('keeps the largest part of a Worker, and a body that fills its row, in rows of that bound', async () => {
+  const core = as(CORE_CALLER);
   // The largest part of a Worker, and a body that fills its row, stay whole in rows of that bound.
   const turn = await runningTurn();
   const parts = [
@@ -236,12 +273,7 @@ it('counts stored records without their bodies, and keeps each record in its bou
       expect(await recordObservationContent(core, turn.id, part)).toBe('open');
     byteOffset += bytes.byteLength;
   }
-  const { largest } = fixture.workspace
-    .prepare(
-      'SELECT max(octet_length(record_json)) AS largest FROM control_work_observations WHERE turn_id = ?'
-    )
-    .get(turn.id) as { readonly largest: number };
-  expect(largest).toBeLessThanOrEqual(OBSERVATION_ROW_BYTES);
+  expect(storedOf(turn.id).largest).toBeLessThanOrEqual(OBSERVATION_ROW_BYTES);
   const rows = await listed(turn.id);
   expect(rows.at(-1)).toMatchObject({ id: 'native/content/end', type: 'capture.published' });
   let end = 0;
@@ -414,12 +446,12 @@ it('asks no provider for a Turn that has ended, and fails no work over a lost re
   fixture = createStorageFixture([OWNER.userId, OTHER.userId]);
 });
 
-/** An observation that announces content, and the parts of that content. */
+/** An observation of a Worker that announces content, and the parts of that content. */
 function announcing(id: string, parts: readonly string[], totalParts = parts.length) {
   const bytes = Buffer.from(parts.join(''));
   const content = { bytes: bytes.byteLength, sha256: digest(bytes), chunkCount: totalParts };
   return {
-    observation: { ...seen(id), payload: { content } },
+    observation: { ...seen(id, '', 'worker-shim'), payload: { content } },
     part: (index: number, change: { data?: string | null; byteOffset?: number } = {}) => {
       const data = change.data === undefined ? parts[index]! : change.data;
       const start = Buffer.byteLength(parts.slice(0, index).join(''));
@@ -460,7 +492,11 @@ it('publishes announced content once, when all of it came in order and is what w
     native.part(1, { byteOffset: 8 }),
   ])
     await expect(record(wrong)).rejects.toMatchObject({ code: 'conflict' });
-  expect((await rowsOf(id)).map(({ id }) => id)).toEqual(['native', 'native/content/0']);
+  // Until all of it is here and proved, a reader learns which parts came and nothing of what they say.
+  const partial = await listed(id);
+  expect(partial.map(({ id }) => id)).toEqual(['native', 'native/content/0']);
+  expect(partial[1]!.payload).toEqual({ index: 0, byteOffset: 0, bytes: 9 });
+  expect(partial[1]).not.toHaveProperty('content');
   expect(await record(native.part(1))).toBe('open');
   await expect(record({ ...native.part(1), index: 2 })).rejects.toMatchObject({ code: 'conflict' });
   await expect(recordObservationContent(as(OWNER), id, native.part(1))).rejects.toMatchObject({
@@ -482,9 +518,9 @@ it('publishes announced content once, when all of it came in order and is what w
 it('takes the room for all of the content when it is announced, or for none of it', async () => {
   const { id } = await runningTurn();
   const core = as(CORE_CALLER);
-  // The last observation that fits needs four rows.
-  const { rows: limit } = TURN_OBSERVATION_LIMITS;
-  const many = Array.from({ length: limit - 4 }, (_, n) => seen(`o${n}`));
+  // Two parts of a Worker take seven units: four rows, and a receipt for each thing that it sends.
+  const { units } = TURN_OBSERVATION_LIMITS;
+  const many = Array.from({ length: units - 7 }, (_, n) => seen(`o${n}`));
   const fits = announcing('fits', ['one', 'two']);
   const late = announcing('late', ['one', 'two']);
   expect(await recordAll(core, id, [...many, fits.observation])).toBe('open');
@@ -498,9 +534,9 @@ it('takes the room for all of the content when it is announced, or for none of i
     expect(await recordObservationContent(core, id, fits.part(index))).toBe('open');
   expect(await recordObservationContent(core, id, late.part(0))).toBe('full');
   expect(await recordAll(core, id, [fits.observation])).toBe('open');
-  const rows = await rowsOf(id);
-  expect(rows).toHaveLength(limit);
-  expect(rows.slice(-4).map(({ id }) => id)).toEqual([
+  const { rows, fromWorker } = storedOf(id);
+  expect(rows + fromWorker).toBe(units);
+  expect((await rowsOf(id)).slice(-4).map(({ id }) => id)).toEqual([
     'fits',
     'fits/content/0',
     'fits/content/1',
@@ -508,108 +544,144 @@ it('takes the room for all of the content when it is announced, or for none of i
   ]);
   expect(await cutoffOf(id)).toMatchObject({
     reason: 'row-count',
-    firstOmittedSequence: limit - 2,
+    firstOmittedSequence: units - 5,
     omittedCount: 1,
   });
 
-  const other = await runningTurn();
-  const huge = announcing('huge', ['x']);
-  huge.observation.payload.content.bytes = TURN_OBSERVATION_LIMITS.bodies + 1;
-  huge.observation.payload.content.chunkCount = 1_366;
-  expect(await recordAll(core, other.id, [huge.observation])).toBe('full');
-  expect(await rowsOf(other.id)).toEqual([]);
-  expect(await cutoffOf(other.id)).toMatchObject({ reason: 'body-bytes', firstOmittedSequence: 1 });
+  const tight = await runningTurn();
+  expect(await recordAll(core, tight.id, [...many, seen('one more')])).toBe('open');
+  expect(await recordAll(core, tight.id, [fits.observation])).toBe('full');
+  expect(storedOf(tight.id).rows).toBe(units - 6);
 });
 
-/** The rows of a Turn, and the total that the last one holds. */
-function accountOf(turnId: string) {
-  const rows = fixture.workspace
-    .prepare(
-      'SELECT record_json AS json FROM control_work_observations WHERE turn_id = ? ORDER BY sequence'
-    )
-    .all(turnId) as { readonly json: string }[];
-  return { rows: rows.length, charged: JSON.parse(rows.at(-1)!.json).charged };
-}
-
-it('charges the same for content however it is divided, and in whatever order it comes', async () => {
+it('has the exact room for announced content, whatever comes between and after a restart', async () => {
   const core = as(CORE_CALLER);
-  const sizes = [CONTENT_PART_BYTES, 1, CONTENT_PART_BYTES / 2, CONTENT_PART_BYTES / 2 + 1];
-  const totals = [];
-  for (const order of [sizes, [...sizes].reverse()]) {
+  const { metadata } = TURN_OBSERVATION_LIMITS;
+  /** Fills a Turn around content of a Worker. The last observation before its parts has this text. */
+  const fill = async (length: number) => {
     const { id } = await runningTurn();
-    const parts = order.map((length) => 'x'.repeat(length));
-    const native = announcing('native', parts);
-    await recordAll(core, id, [native.observation]);
-    const promised = accountOf(id).charged;
-    for (const index of parts.keys()) {
+    const native = announcing('native', ['one', 'two', 'three']);
+    await recordAll(core, id, [
+      native.observation,
+      ...Array.from({ length: 128 }, (_, n) => seen(`o${n}`, 'x'.repeat(65_000))),
+    ]);
+    await restartStorage();
+    const last = await recordAll(core, id, [seen('last', 'x'.repeat(length))]);
+    for (const index of [0, 1, 2])
       expect(await recordObservationContent(core, id, native.part(index))).toBe('open');
-      // Other observers write between the parts.
-      if (order === sizes) await recordAll(core, id, [seen(`between-${index}`)]);
-    }
-    const { rows, charged } = accountOf(id);
-    // Nothing is promised any more, so the total is that of the rows that are here.
-    expect(charged.rows).toBe(rows);
-    if (order !== sizes) expect(charged).toEqual(promised);
-    totals.push(charged.metadata);
-  }
-  const { id } = await runningTurn();
-  await recordAll(
-    core,
-    id,
-    [0, 1, 2, 3].map((index) => seen(`between-${index}`))
-  );
-  expect(totals[0]! - totals[1]!).toBe(accountOf(id).charged.metadata);
+    expect((await rowsOf(id)).at(-1)).toMatchObject({ type: 'capture.published' });
+    return { id, last, bytes: storedOf(id).bytes };
+  };
+  const { bytes, last } = await fill(1);
+  expect(last).toBe('open');
+  const left = metadata - bytes + 1;
+  expect(await fill(left)).toMatchObject({ last: 'open', bytes: metadata });
+  const { id } = await fill(left + 1);
+  expect(await cutoffOf(id)).toMatchObject({ reason: 'metadata-bytes' });
 });
 
-it('fits content to the last row and byte, and gives back the room of parts that never come', async () => {
+it('fits content to the last unit and byte, and gives back the room of what never comes', async () => {
   const core = as(CORE_CALLER);
-  const { rows, bodies, metadata } = TURN_OBSERVATION_LIMITS;
-  // One observation, its parts and its end are the whole Turn.
+  const { units, bodies } = TURN_OBSERVATION_LIMITS;
+  // One observation of Core, its parts and its end are the whole Turn.
   const announce = (bytes: number, chunkCount: number) => ({
     ...seen('native'),
     payload: { content: { bytes, chunkCount, sha256: digest('any') } },
   });
   const whole = await runningTurn();
-  expect(await recordAll(core, whole.id, [announce(bodies, rows - 2)])).toBe('open');
+  expect(await recordAll(core, whole.id, [announce(bodies, units - 2)])).toBe('open');
   expect(await recordAll(core, whole.id, [seen('one more')])).toBe('full');
   for (const [given, reason] of [
-    [announce(bodies, rows - 1), 'row-count'],
-    [announce(bodies + 1, rows - 2), 'body-bytes'],
+    [announce(bodies, units - 1), 'row-count'],
+    [announce(bodies, bodies), 'row-count'],
+    [announce(bodies + 1, units - 2), 'body-bytes'],
+    // The time of an observation is in the row of each of its parts, too.
+    [
+      { ...announce(9, 1), ts: `2026-12-22T00:00:00.${'0'.repeat(4_000)}Z` },
+      'unresolved-call-bytes',
+    ],
   ] as const) {
     const turn = await runningTurn();
     expect(await recordAll(core, turn.id, [given])).toBe('full');
-    expect(await cutoffOf(turn.id)).toMatchObject({ reason });
+    expect(await cutoffOf(turn.id)).toMatchObject({ reason, firstOmittedSequence: 1 });
+    expect(await rowsOf(turn.id)).toEqual([]);
   }
 
-  // The metadata of a Turn is full to the byte, and one byte more is too much.
-  for (const [extra, intake] of [
-    [0, 'open'],
-    [1, 'full'],
+  // The parts that a Worker does not send take no room. Those that Core refuses still get receipts.
+  for (const [ends, unitsLeft] of [
+    ['by the Worker', units - 7],
+    ['by Core', units - 7],
   ] as const) {
     const turn = await runningTurn();
-    await recordAll(core, turn.id, [
-      ...Array.from({ length: 132 }, (_, n) => seen(`o${n}`, 'x'.repeat(63_000))),
-      seen('last', ''),
-    ]);
-    const left = metadata - accountOf(turn.id).charged.metadata;
-    const one = await runningTurn();
-    await recordAll(core, one.id, [seen('fill', '')]);
-    const text = 'x'.repeat(left - accountOf(one.id).charged.metadata + extra);
-    expect(await recordAll(core, turn.id, [seen('fill', text)])).toBe(intake);
-    if (intake === 'open') expect(accountOf(turn.id).charged.metadata).toBe(metadata);
+    const native = announcing('native', ['one', 'two', 'three']);
+    await recordAll(core, turn.id, [native.observation]);
+    await recordObservationContent(core, turn.id, native.part(0));
+    if (ends === 'by Core')
+      await recordObservationContent(core, turn.id, native.part(1, { data: null }));
+    else
+      await recordAll(core, turn.id, [
+        {
+          ...seen('missing', '', 'worker-shim'),
+          parent: 'native',
+          payload: {
+            content: { state: 'unavailable', reason: 'truncated', expectedObservationId: 'native' },
+          },
+        },
+      ]);
+    const many = Array.from({ length: unitsLeft }, (_, n) => seen(`o${n}`));
+    expect(await recordAll(core, turn.id, many)).toBe('open');
+    expect(await recordAll(core, turn.id, [seen('one more')])).toBe('full');
   }
+});
 
-  // Content that ends as a gap keeps the room of what is here, and no more.
-  const turn = await runningTurn();
-  const native = announcing('native', ['one', 'two', 'three'], 3);
-  await recordAll(core, turn.id, [native.observation]);
-  await recordObservationContent(core, turn.id, native.part(0));
-  await recordObservationContent(core, turn.id, native.part(1, { data: null }));
-  const account = accountOf(turn.id);
-  expect(account).toMatchObject({ rows: 3, charged: { rows: 3 } });
-  const again = await runningTurn();
-  await recordAll(core, again.id, [native.observation]);
-  expect(account.charged.metadata).toBeLessThan(accountOf(again.id).charged.metadata);
+it('keeps what the last observation can still say about calls without an answer', async () => {
+  // legacy:docs/specs/20260921-work_data_retention_format.md, Turn Collection Cutoff
+  const core = as(CORE_CALLER);
+  const asked = (corr: string) => ({
+    ...seen(`${corr}:request`),
+    type: 'model.observed',
+    corr,
+    payload: { direction: 'request' },
+  });
+  const answered = (corr: string) => ({
+    ...asked(corr),
+    id: `${corr}:response`,
+    parent: `${corr}:request`,
+    payload: { direction: 'response', event: 'done' },
+  });
+  /** Names for this many calls, whose list takes exactly this many bytes. */
+  const calls = (count: number, bytes: number) => {
+    const names = Array.from({ length: count }, (_, n) => String(n).padStart(4, '0'));
+    const list = names.map((corr) => ({ corr, type: 'model.observed', name: null, ts: TIME }));
+    let left = bytes - Buffer.byteLength(JSON.stringify(list));
+    return names.map((name) => {
+      const more = Math.min(left, 400);
+      left -= more;
+      return name + 'x'.repeat(more);
+    });
+  };
+  for (const [bytes, intake] of [
+    [TURN_OBSERVATION_LIMITS.calls, 'open'],
+    [TURN_OBSERVATION_LIMITS.calls + 1, 'full'],
+  ] as const) {
+    const { id } = await runningTurn();
+    const names = calls(200, bytes);
+    expect(await recordAll(core, id, names.slice(0, -1).map(asked))).toBe('open');
+    expect(await recordAll(core, id, [asked(names.at(-1)!)])).toBe(intake);
+    if (intake === 'full')
+      expect(await cutoffOf(id)).toMatchObject({
+        reason: 'unresolved-call-bytes',
+        firstOmittedSequence: 200,
+      });
+  }
+  // An answer gives the room of its call back.
+  const { id } = await runningTurn();
+  const names = calls(200, TURN_OBSERVATION_LIMITS.calls);
+  await recordAll(core, id, names.map(asked));
+  expect(await recordAll(core, id, [answered(names[0]!), asked(`y${names[0]!.slice(1)}`)])).toBe(
+    'open'
+  );
+  expect(await recordAll(core, id, [asked('z')])).toBe('full');
 });
 
 it('refuses content that its own announcement rules out, before it keeps any of it', async () => {
@@ -669,8 +741,19 @@ it('says why announced content is missing, and keeps nothing of it', async () =>
   await endTurn(core, id, { outcome: 'interrupted' });
   expect(await recordObservationContent(core, id, cut!.part(1))).toBe('ended');
 
+  // The proof of a part stays when its bytes are gone, so a repeat is known and a change is refused.
+  expect(await recordObservationContent(core, id, secret!.part(0))).toBe('open');
+  await expect(
+    recordObservationContent(core, id, secret!.part(0, { data: 'two' }))
+  ).rejects.toMatchObject({ code: 'conflict' });
+
   const rows = await rowsOf(id);
   expect(rows.some(({ hasBody }) => hasBody)).toBe(false);
+  expect(
+    fixture.workspace
+      .prepare('SELECT count(*) AS kept FROM control_work_observations WHERE content IS NOT NULL')
+      .get()
+  ).toEqual({ kept: 0 });
   const endings = rows.filter(({ id }) => id.endsWith('/end'));
   expect(Object.fromEntries(endings.map(({ id, type, reason }) => [id, reason ?? type]))).toEqual({
     'empty/content/end': 'capture.published',
