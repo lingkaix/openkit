@@ -1,5 +1,6 @@
 import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import { OperationError } from '../operation-error.js';
 import { handoffIds, handoffRequestId } from '../runtime/assistant-handoff.js';
 import type { ProposedHandoff } from '../runtime/assistant-handoff-operations.js';
@@ -28,7 +29,6 @@ import {
 import { endTurn } from '../runtime/work-history-writes.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { redactInternalAgentText } from './redaction.js';
 
 /** One accepted message while its answer is made. */
@@ -299,11 +299,12 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     cancel: (turnId: string): Promise<boolean> => stopRun(turnId, 'cancelled'),
     /** Ends the Turns that an earlier process left. Their answers are lost; no model is asked again. */
     recover: async (): Promise<void> => {
-      const workspaces = (await activeWorkspaceTargets(dataRoot)).map(({ dbKey }) =>
-        workspaceHistory(dataRoot, dbKey.slice('workspace:'.length), CORE_CALLER)
-      );
-      for (const history of [serverHistory(dataRoot, CORE_CALLER), ...workspaces]) {
-        for (const turn of await listUnfinishedCoreTurns(history)) {
+      const endLeft = async (history: HistoryScope) => {
+        const { turns, damaged } = await listUnfinishedCoreTurns(history);
+        // A damaged Turn holds its own Thread.
+        for (const place of damaged)
+          console.error('turn_record_damaged', { owner: history.owner, ...place });
+        for (const turn of turns)
           await end(
             turn,
             CORE_AGENT_NAMES.get(turn.agentId ?? '') ?? 'Assistant',
@@ -314,8 +315,11 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
             },
             'interrupted'
           );
-        }
-      }
+      };
+      await endLeft(serverHistory(dataRoot, CORE_CALLER));
+      await recoverWorkspaces(dataRoot, 'assistant-turn-recovery', undefined, (workspaceId) =>
+        endLeft(workspaceHistory(dataRoot, workspaceId, CORE_CALLER))
+      );
     },
     /** Waits until every run has ended. `shutdown` has asked them to. */
     stop: async (): Promise<void> => {

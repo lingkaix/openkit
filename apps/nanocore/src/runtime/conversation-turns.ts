@@ -5,6 +5,7 @@ import {
   type ConversationPlace,
   conversationTurnOperations,
   type SubmitConversationInput,
+  type UnfinishedCoreTurns,
 } from './conversation-turn-operations.js';
 import {
   conversationWorkerTurnOperations,
@@ -107,9 +108,7 @@ async function workerSubmission(
 }
 
 /** Turns that Core runs itself and that have not ended. Only Core asks, when no run of this process has them. */
-export async function listUnfinishedCoreTurns(
-  scope: HistoryScope
-): Promise<readonly TurnMetadata[]> {
+export async function listUnfinishedCoreTurns(scope: HistoryScope): Promise<UnfinishedCoreTurns> {
   const { owner, caller, dataRoot, signal } = scope;
   return getCoreStorageClient(dataRoot).read(
     await historyTarget(scope, 'read'),

@@ -16,6 +16,7 @@ import {
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
+import type { DamagedTurn } from '../storage/turn-record.js';
 import {
   conversationMessageId,
   hasAssistantAnswer,
@@ -32,10 +33,10 @@ import {
 import {
   listThreadTurnRows,
   listTurnRowsBefore,
-  listUnfinishedTurnRows,
   readActiveTurnRow,
   readThreadRow,
   readTurnRow,
+  readUnfinishedTurns,
   type ThreadRow,
   type TurnMetadata,
 } from './history-records.js';
@@ -87,6 +88,12 @@ export interface SubmitConversationInput extends ThreadCommandRequest, Conversat
 export interface ArtifactSelection {
   readonly artifactId: string;
   readonly artifactVersion: number;
+}
+
+/** Turns that Core runs itself and that have not ended, and those of which nobody can read the record. */
+export interface UnfinishedCoreTurns {
+  readonly turns: readonly TurnMetadata[];
+  readonly damaged: readonly DamagedTurn[];
 }
 
 interface ReadPlaceInput extends HistoryRequest {
@@ -441,10 +448,14 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         ? { allowed: true as const, grant: caller }
         : { allowed: false as const, refusal: 'forbidden' as const },
     validateInput: (payload: unknown) => parseHistoryRequest(payload),
-    validateOutput: (value: unknown) => value as readonly TurnMetadata[],
-    handler: (ctx: StorageReadContext, { owner }: HistoryRequest): readonly TurnMetadata[] =>
-      listUnfinishedTurnRows(ctx.tx, owner)
-        .filter(({ turn: { id } }) => isAnsweredByCore(ctx.tx, id) || isCoordinatorTurn(ctx.tx, id))
-        .map((row) => row.turn),
+    validateOutput: (value: unknown) => value as UnfinishedCoreTurns,
+    handler: (ctx: StorageReadContext, { owner }: HistoryRequest): UnfinishedCoreTurns => {
+      const { turns, damaged } = readUnfinishedTurns(
+        ctx.tx,
+        owner,
+        (id) => isAnsweredByCore(ctx.tx, id) || isCoordinatorTurn(ctx.tx, id)
+      );
+      return { turns: turns.map(({ turn }) => turn), damaged };
+    },
   },
 });

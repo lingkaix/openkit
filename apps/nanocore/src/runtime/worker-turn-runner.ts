@@ -18,6 +18,7 @@ import {
 } from '@openkit/worker-protocol';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
+import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import { listCapabilityCallsOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
@@ -70,7 +71,7 @@ import {
   bindWorkerCheckpointOffMain,
   recordTakenContextOffMain,
 } from '../storage/worker-checkpoint-storage-ops.js';
-import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type LifecycleOutcome,
   type LifecycleStage,
@@ -3754,10 +3755,9 @@ export function createWorkerTurnRunner(deps: {
 
     async recover() {
       // Never swallow storage inventory failures as empty (A4).
-      const [openAttempts, openSandboxes, targets] = await Promise.all([
+      const [openAttempts, openSandboxes] = await Promise.all([
         listOpenWorkerAttemptsOffMain(dataRoot, shutdown),
         listOpenExecutionSandboxesOffMain(dataRoot, shutdown),
-        activeWorkspaceTargets(dataRoot),
       ]);
       // Preserve ordered effective-attempt selection per Turn using the single shared busy predicate.
       const attemptByTurnId = new Map<string, (typeof openAttempts)[number]>();
@@ -3769,176 +3769,187 @@ export function createWorkerTurnRunner(deps: {
         openSandboxes.map((s) => s.turnId).filter((id): id is string => id !== null)
       );
 
-      for (const target of targets) {
-        const workspaceId = target.dbKey.slice('workspace:'.length);
-        const unfinished = await listUnfinishedWorkerTurnsOffMain(dataRoot, workspaceId, shutdown);
-        for (const row of unfinished) {
-          const attempt = attemptByTurnId.get(row.turnId);
-          const launched =
-            row.status !== 'Queued' ||
-            attempt?.disposition === 'accepted' ||
-            sandboxTurnIds.has(row.turnId);
-          if (launched && attempt?.disposition === 'not_accepted') {
-            // Core prepared a Sandbox, but the Worker never got its Turn, so nothing is unknown.
-            await updateWorkerAttemptOffMain(
-              dataRoot,
-              {
-                kind: 'closing',
-                attemptId: attempt.attemptId,
-                terminalCause: 'core_restarted_before_launch',
-              },
-              shutdown
-            ).catch(() => {});
-            await safeEndTurn(row.workspaceId, row.turnId, {
-              outcome: 'failed',
-              completedAt: new Date().toISOString(),
-              error: {
-                code: 'core_restarted_before_launch',
-                message: 'Core restarted before the Worker started. Send the request again.',
-              },
-            });
-          } else if (launched) {
-            // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!
-            if (attempt && attempt.phase === 'open') {
+      await recoverWorkspaces(
+        dataRoot,
+        'worker-turn-recovery',
+        shutdown,
+        async (workspaceId, target) => {
+          const unfinished = await listUnfinishedWorkerTurnsOffMain(
+            dataRoot,
+            workspaceId,
+            shutdown
+          );
+          // A damaged Turn holds its own Thread. Its Sandbox stops below like that of every other Turn.
+          for (const { threadId, turnId } of unfinished.damaged)
+            console.error('turn_record_damaged', { workspaceId, threadId, turnId });
+          for (const row of unfinished.turns) {
+            const attempt = attemptByTurnId.get(row.turnId);
+            const launched =
+              row.status !== 'Queued' ||
+              attempt?.disposition === 'accepted' ||
+              sandboxTurnIds.has(row.turnId);
+            if (launched && attempt?.disposition === 'not_accepted') {
+              // Core prepared a Sandbox, but the Worker never got its Turn, so nothing is unknown.
               await updateWorkerAttemptOffMain(
                 dataRoot,
                 {
                   kind: 'closing',
                   attemptId: attempt.attemptId,
-                  disposition: 'unknown',
-                  terminalCause: 'core_restarted_during_execution',
+                  terminalCause: 'core_restarted_before_launch',
                 },
                 shutdown
               ).catch(() => {});
-            }
-            const error = {
-              code: 'worker_outcome_unknown',
-              message: 'Core restarted while the Worker was running; its outcome is unknown.',
-            };
-            // The cleanup of the Worker can have closed its attempt before the Turn ended.
-            const { launchId, inputRef: packageSnapshotId } =
-              attempt ?? (await readEffectiveLaunchOffMain(dataRoot, row, shutdown)) ?? {};
-            await safeEndTurn(row.workspaceId, row.turnId, {
-              outcome: 'interrupted',
-              completedAt: new Date().toISOString(),
-              error,
-              ...(launchId && packageSnapshotId
-                ? {
-                    transcript: {
-                      launchId,
-                      packageSnapshotId,
-                      policyDigest: await readAdmittedPolicyDigest(
-                        { workspaceId, databasePath: target.dbPath },
-                        { launchId, snapshotId: packageSnapshotId }
-                      ),
-                      files: uncollectedTranscript('unknown', 'core_restarted'),
-                      problem: error,
-                    },
-                  }
-                : {}),
-            });
-          } else {
-            // Crash fell before any Worker or Sandbox existed: resume ONLY with verified durable scheduler ownership (A4).
-            try {
-              if (row.triggerActor.kind === 'automation') {
-                const reservation = await findSchedulerAdmissionForStartOffMain(dataRoot, {
-                  turnId: row.turnId,
-                });
-                if (reservation && automationStore) {
-                  await beginAutomationTurn({
-                    workspaceId: row.workspaceId,
-                    threadId: row.threadId,
-                    turnId: row.turnId,
-                    queueEntryId: reservation.queueEntryId,
-                  });
-                  continue;
-                }
-                throw new OperationError(
-                  'recovery_required',
-                  'Queued Automation Turn is missing its verified reservation after restart.',
-                  409
-                );
-              }
-              if (!attempt || !attempt.requestId || !attempt.launchId || !attempt.inputRef) {
-                throw new OperationError(
-                  'recovery_required',
-                  'Queued Worker Turn has no durable scheduler admission after restart; submit a new request.',
-                  409
-                );
-              }
-              const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
-              const storedTurn = await getTurn(history, row.turnId);
-              const input = await readWorkerInput(history, storedTurn);
-              if (!input) {
-                throw new OperationError(
-                  'recovery_required',
-                  'Queued Worker Turn has no input after restart.',
-                  409
-                );
-              }
-              const parsedCredential = attempt.credentialRefJson
-                ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
-                : null;
-              const parsedStorageChoice = attempt.workerStorageChoiceJson
-                ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
-                : null;
-              const claim: WorkerTurnClaim = {
-                status: 'claimed',
-                queueEntryId: attempt.queueEntryId,
-                attemptId: attempt.attemptId,
-                launchId: attempt.launchId,
-                packageSnapshotId: attempt.inputRef,
-                phase: attempt.phase,
-                disposition: attempt.disposition,
-                workspaceRootsJson: attempt.workspaceRootsJson,
-              };
-              queue.push({
-                turn: {
-                  workspaceId: row.workspaceId,
-                  threadId: row.threadId,
-                  turnId: row.turnId,
-                },
-                start: {
-                  requestId: attempt.requestId,
-                  modelId: attempt.modelId,
-                  storageChoice: parsedStorageChoice,
-                  credential: parsedCredential,
-                  serverAdminTokenId: attempt.serverAdminTokenId,
-                },
-                workerInput: input,
-                claim,
-                storedTurn,
-              });
-            } catch (error) {
-              if (attempt) {
-                await updateWorkerAttemptOffMain(
-                  dataRoot,
-                  {
-                    kind: 'close',
-                    attemptId: attempt.attemptId,
-                    terminalCause: 'core_restarted_before_launch',
-                    admissionStatus: 'cancelled',
-                  },
-                  shutdown
-                ).catch(() => {});
-              }
               await safeEndTurn(row.workspaceId, row.turnId, {
                 outcome: 'failed',
                 completedAt: new Date().toISOString(),
                 error: {
                   code: 'core_restarted_before_launch',
-                  message: errorMessageOf(
-                    error,
-                    'Core restarted before this Turn started. Send the request again.'
-                  ),
+                  message: 'Core restarted before the Worker started. Send the request again.',
                 },
               });
+            } else if (launched) {
+              // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!
+              if (attempt && attempt.phase === 'open') {
+                await updateWorkerAttemptOffMain(
+                  dataRoot,
+                  {
+                    kind: 'closing',
+                    attemptId: attempt.attemptId,
+                    disposition: 'unknown',
+                    terminalCause: 'core_restarted_during_execution',
+                  },
+                  shutdown
+                ).catch(() => {});
+              }
+              const error = {
+                code: 'worker_outcome_unknown',
+                message: 'Core restarted while the Worker was running; its outcome is unknown.',
+              };
+              // The cleanup of the Worker can have closed its attempt before the Turn ended.
+              const { launchId, inputRef: packageSnapshotId } =
+                attempt ?? (await readEffectiveLaunchOffMain(dataRoot, row, shutdown)) ?? {};
+              await safeEndTurn(row.workspaceId, row.turnId, {
+                outcome: 'interrupted',
+                completedAt: new Date().toISOString(),
+                error,
+                ...(launchId && packageSnapshotId
+                  ? {
+                      transcript: {
+                        launchId,
+                        packageSnapshotId,
+                        policyDigest: await readAdmittedPolicyDigest(
+                          { workspaceId, databasePath: target.dbPath },
+                          { launchId, snapshotId: packageSnapshotId }
+                        ),
+                        files: uncollectedTranscript('unknown', 'core_restarted'),
+                        problem: error,
+                      },
+                    }
+                  : {}),
+              });
+            } else {
+              // Crash fell before any Worker or Sandbox existed: resume ONLY with verified durable scheduler ownership (A4).
+              try {
+                if (row.triggerActor.kind === 'automation') {
+                  const reservation = await findSchedulerAdmissionForStartOffMain(dataRoot, {
+                    turnId: row.turnId,
+                  });
+                  if (reservation && automationStore) {
+                    await beginAutomationTurn({
+                      workspaceId: row.workspaceId,
+                      threadId: row.threadId,
+                      turnId: row.turnId,
+                      queueEntryId: reservation.queueEntryId,
+                    });
+                    continue;
+                  }
+                  throw new OperationError(
+                    'recovery_required',
+                    'Queued Automation Turn is missing its verified reservation after restart.',
+                    409
+                  );
+                }
+                if (!attempt || !attempt.requestId || !attempt.launchId || !attempt.inputRef) {
+                  throw new OperationError(
+                    'recovery_required',
+                    'Queued Worker Turn has no durable scheduler admission after restart; submit a new request.',
+                    409
+                  );
+                }
+                const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
+                const storedTurn = await getTurn(history, row.turnId);
+                const input = await readWorkerInput(history, storedTurn);
+                if (!input) {
+                  throw new OperationError(
+                    'recovery_required',
+                    'Queued Worker Turn has no input after restart.',
+                    409
+                  );
+                }
+                const parsedCredential = attempt.credentialRefJson
+                  ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
+                  : null;
+                const parsedStorageChoice = attempt.workerStorageChoiceJson
+                  ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
+                  : null;
+                const claim: WorkerTurnClaim = {
+                  status: 'claimed',
+                  queueEntryId: attempt.queueEntryId,
+                  attemptId: attempt.attemptId,
+                  launchId: attempt.launchId,
+                  packageSnapshotId: attempt.inputRef,
+                  phase: attempt.phase,
+                  disposition: attempt.disposition,
+                  workspaceRootsJson: attempt.workspaceRootsJson,
+                };
+                queue.push({
+                  turn: {
+                    workspaceId: row.workspaceId,
+                    threadId: row.threadId,
+                    turnId: row.turnId,
+                  },
+                  start: {
+                    requestId: attempt.requestId,
+                    modelId: attempt.modelId,
+                    storageChoice: parsedStorageChoice,
+                    credential: parsedCredential,
+                    serverAdminTokenId: attempt.serverAdminTokenId,
+                  },
+                  workerInput: input,
+                  claim,
+                  storedTurn,
+                });
+              } catch (error) {
+                if (attempt) {
+                  await updateWorkerAttemptOffMain(
+                    dataRoot,
+                    {
+                      kind: 'close',
+                      attemptId: attempt.attemptId,
+                      terminalCause: 'core_restarted_before_launch',
+                      admissionStatus: 'cancelled',
+                    },
+                    shutdown
+                  ).catch(() => {});
+                }
+                await safeEndTurn(row.workspaceId, row.turnId, {
+                  outcome: 'failed',
+                  completedAt: new Date().toISOString(),
+                  error: {
+                    code: 'core_restarted_before_launch',
+                    message: errorMessageOf(
+                      error,
+                      'Core restarted before this Turn started. Send the request again.'
+                    ),
+                  },
+                });
+              }
             }
           }
         }
-      }
+      );
 
-      // The loop above reads one Workspace after the other. The Turns get their places in the order in
+      // The walk above reads one Workspace after the other. The Turns get their places in the order in
       // which Core admitted them, which is the order of this list.
       const inOrder = await listOpenWorkerAttemptsOffMain(dataRoot, shutdown);
       const admitted = new Map(inOrder.map(({ attemptId }, index) => [attemptId, index]));

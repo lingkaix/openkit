@@ -67,7 +67,12 @@ import {
 import { isWaitingFull } from './scheduler-storage-ops.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
-import { decodeStoredTurnRow, type StoredTurnColumns } from './turn-record.js';
+import {
+  type DamagedTurn,
+  decodeStoredTurnRow,
+  readEachTurn,
+  type StoredTurnColumns,
+} from './turn-record.js';
 import {
   isBusyRefusalAttemptRow,
   readWorkerBackendSessionOffMain,
@@ -577,9 +582,13 @@ export interface UnfinishedWorkerTurnRow {
   readonly threadId: string;
   readonly turnId: string;
   readonly status: 'Queued' | 'Running' | 'Cancelling';
-  readonly agentId: string | null;
   readonly triggerActor: ActorRef;
-  readonly createdAt: string;
+}
+
+/** The unfinished Worker Turns of one Workspace, and those of which nobody can read the record. */
+export interface UnfinishedWorkerTurns {
+  readonly turns: readonly UnfinishedWorkerTurnRow[];
+  readonly damaged: readonly DamagedTurn[];
 }
 
 interface SandboxRow {
@@ -3339,51 +3348,36 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       ),
     bindSubject: (input: ListUnfinishedWorkerTurnsInput) => `workspace:${input.workspaceId}`,
     authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown) => value as readonly UnfinishedWorkerTurnRow[],
-    handler: (ctx, input: ListUnfinishedWorkerTurnsInput): readonly UnfinishedWorkerTurnRow[] => {
-      const rows = ctx.tx.all<
-        StoredTurnColumns & {
-          readonly threadId: string;
-          readonly status: 'Queued' | 'Running' | 'Waiting' | 'Cancelling';
-        }
+    validateOutput: (value: unknown) => value as UnfinishedWorkerTurns,
+    handler: ({ tx }, { workspaceId }: ListUnfinishedWorkerTurnsInput): UnfinishedWorkerTurns => {
+      const rows = tx.all<
+        StoredTurnColumns & { readonly status: 'Queued' | 'Running' | 'Waiting' | 'Cancelling' }
       >(
-        `SELECT id,
-                thread_id,
-                thread_id AS threadId,
-                status,
-                schema_version,
-                revision,
-                record_json,
-                admission_order
+        `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
          FROM control_turns
          WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
          ORDER BY admission_order ASC, id ASC`
       );
-      const result: UnfinishedWorkerTurnRow[] = [];
-      for (const row of rows) {
-        const turn = decodeStoredTurnRow(row);
-        const actor = ActorRefSchema.safeParse(turn.record.triggerActor);
-        if (!actor.success) continue;
+      const read = readEachTurn(rows, (row): UnfinishedWorkerTurnRow | null => {
+        const { triggerActor } = decodeStoredTurnRow(row).turn;
         const hasWorkerInput =
-          actor.data.kind === 'automation' ||
-          ctx.tx.get(
+          triggerActor.kind === 'automation' ||
+          tx.get(
             `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
             row.id,
             workerInputId(row.id)
           ) !== undefined ||
-          carriesOutcomes(ctx.tx, row.id);
-        if (!hasWorkerInput) continue;
-        result.push({
-          workspaceId: input.workspaceId,
-          threadId: row.threadId,
+          carriesOutcomes(tx, row.id);
+        if (!hasWorkerInput) return null;
+        return {
+          workspaceId,
+          threadId: row.thread_id,
           turnId: row.id,
           status: row.status === 'Waiting' ? 'Running' : row.status,
-          agentId: typeof turn.record.agentId === 'string' ? turn.record.agentId : null,
-          triggerActor: actor.data,
-          createdAt: typeof turn.record.createdAt === 'string' ? turn.record.createdAt : '',
-        });
-      }
-      return result;
+          triggerActor,
+        };
+      });
+      return { turns: read.turns.filter((turn) => turn !== null), damaged: read.damaged };
     },
   },
 });
@@ -3683,7 +3677,7 @@ export async function listUnfinishedWorkerTurnsOffMain(
   dataRoot: string,
   workspaceId: string,
   signal?: AbortSignal
-): Promise<readonly UnfinishedWorkerTurnRow[]> {
+): Promise<UnfinishedWorkerTurns> {
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
   return getCoreStorageClient(dataRoot).read(
     target,

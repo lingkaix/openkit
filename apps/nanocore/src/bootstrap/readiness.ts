@@ -27,10 +27,7 @@ export interface ScopeAdmissionFailure {
 }
 
 /** Boot steps that walk Workspaces and attribute a local failure to its Workspace. */
-export type BootWorkspaceWalkStage =
-  | 'assistant-turn-recovery'
-  | 'pending-request-recovery'
-  | 'mcp-item-backfill';
+export type BootWorkspaceWalkStage = 'assistant-turn-recovery' | 'worker-turn-recovery';
 
 // Boot and ordinary callers share refusal until restart or exact-target recovery revalidates authority.
 const scopeFailures = new Map<string, Map<string, ScopeAdmissionFailure>>();

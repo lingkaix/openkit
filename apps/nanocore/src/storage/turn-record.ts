@@ -64,6 +64,34 @@ export function decodeStoredTurnRow(row: StoredTurnColumns): TurnRow {
   return decodeTurnRow(owner, row);
 }
 
+/** What names a Turn whose record is damaged. */
+export interface DamagedTurn {
+  readonly threadId: string;
+  readonly turnId: string;
+}
+
+/**
+ * Reads each Turn of a list on its own, so that a damaged record holds its own Thread and no other
+ * work. The caller names the damaged ones to the operator.
+ */
+export function readEachTurn<Row extends StoredTurnColumns, T>(
+  rows: readonly Row[],
+  read: (row: Row) => T
+): { readonly turns: T[]; readonly damaged: DamagedTurn[] } {
+  const turns: T[] = [];
+  const damaged: DamagedTurn[] = [];
+  for (const row of rows) {
+    try {
+      turns.push(read(row));
+    } catch (error) {
+      if (!(error instanceof StorageOperationRefusalError) || error.code !== 'recovery_required')
+        throw error;
+      damaged.push({ threadId: row.thread_id, turnId: row.id });
+    }
+  }
+  return { turns, damaged };
+}
+
 /** Decides whether one stored Turn record is damaged. Every Turn read uses this decision. */
 export function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): TurnRow {
   return checked('turn-record', () => {

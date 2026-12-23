@@ -22,9 +22,11 @@ import {
 } from '../storage/retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from '../storage/retained-work-items-v1.js';
 import {
+  type DamagedTurn,
   decodeStoredTurnRow,
   decodeTurnRow,
   historyIntegrityError,
+  readEachTurn,
   type StoredTurnColumns,
   type TurnRow,
 } from '../storage/turn-record.js';
@@ -215,14 +217,25 @@ export function readActiveTurnRow(
   return row ? decodeTurnRow(owner, row) : null;
 }
 
-/** Reads every Turn that has not ended. */
+const SELECT_UNFINISHED_TURNS = `${SELECT_TURN}
+  WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling') ORDER BY admission_order`;
+
+/** Reads every Turn that has not ended. A damaged one refuses the list. */
 export function listUnfinishedTurnRows(tx: StorageReadTx, owner: ContentOwner): TurnRow[] {
-  return tx
-    .all<StoredTurnColumns>(
-      `${SELECT_TURN} WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
-       ORDER BY admission_order`
-    )
-    .map((row) => decodeTurnRow(owner, row));
+  return tx.all<StoredTurnColumns>(SELECT_UNFINISHED_TURNS).map((row) => decodeTurnRow(owner, row));
+}
+
+/** Reads every Turn that has not ended and passes `isWanted`, and names those that are damaged. */
+export function readUnfinishedTurns(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  isWanted: (turnId: string) => boolean
+): { readonly turns: readonly TurnRow[]; readonly damaged: readonly DamagedTurn[] } {
+  const rows = tx.all<StoredTurnColumns>(SELECT_UNFINISHED_TURNS);
+  return readEachTurn(
+    rows.filter(({ id }) => isWanted(id)),
+    (row) => decodeTurnRow(owner, row)
+  );
 }
 
 /** Reads one page of a Thread's Turns in admission order. */

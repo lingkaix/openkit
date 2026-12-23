@@ -293,7 +293,7 @@ it.each(['assistant', 'goal-coordinator', 'administration-agent'])(
     await endTurn(core(), raisingTurnId, { outcome: 'completed' });
     const waiting = await runTurn(agentId);
     await ask(waiting, { requesterKind: 'worker', blocking: true });
-    expect(await listUnfinishedCoreTurns(core())).toEqual([]);
+    expect(await listUnfinishedCoreTurns(core())).toEqual({ turns: [], damaged: [] });
   }
 );
 
@@ -313,5 +313,7 @@ it('finds the conversation Turn that a stopped process left', async () => {
     targetRef: 'administration',
     captureCoverage: { scope: 'server', value: 'off' },
   });
-  expect(await listUnfinishedCoreTurns(core())).toMatchObject([{ id: turn.id }]);
+  expect(await listUnfinishedCoreTurns(core())).toMatchObject({
+    ...{ turns: [{ id: turn.id }], damaged: [] },
+  });
 });
