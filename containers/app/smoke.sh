@@ -130,8 +130,12 @@ try {
   console.log(`Retrieval image smoke OK (${process.arch}): CLI, MCP, supervised service/restart, CJK, sidecar isolation, ranges, revocation, limits.`);
 } finally { await closeRetrievalServices(); rmSync(root, { recursive: true, force: true }); }
 NODE
-node "${retrieval_smoke}"
+retrieval_status=0
+node "${retrieval_smoke}" || retrieval_status=$?
 rm -f "${retrieval_smoke}"
+if [[ "${retrieval_status}" -ne 0 ]]; then
+  exit "${retrieval_status}"
+fi
 
 # Exercise the production dependency tree through the ordinary entrypoint and public route.
 smoke_root="$(mktemp -d /tmp/openkit-app-smoke.XXXXXX)"

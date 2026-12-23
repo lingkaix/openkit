@@ -42,7 +42,7 @@ async function main() {
     });
     if (fencedRead.status !== 403 || fencedRead.body.code !== 'workspace_access_denied') {
       throw new Error(
-        `Recovered deletion fence returned ${fencedRead.status}: ${JSON.stringify(fencedRead.body)}.`
+        `Deletion fence after restart returned ${fencedRead.status}: ${JSON.stringify(fencedRead.body)}.`
       );
     }
     const continuedDeletion = await postOperation(
@@ -139,26 +139,36 @@ function spawnCore(dataRoot, appPort) {
   });
 }
 
-/** Posts one public operation. */
+/** Posts one public operation. A Workspace still being copied answers 409 workspace_frozen. */
 async function postOperation(
   baseUrl,
   operation,
   input,
   requestId = input.requestId ?? randomUUID()
 ) {
-  const response = await fetch(`${baseUrl}/api/app/operations/${operation}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
-    body: JSON.stringify(input),
-  });
-  const text = await response.text();
-  let body = null;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    body = { text };
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const response = await fetch(`${baseUrl}/api/app/operations/${operation}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+      body: JSON.stringify(input),
+    });
+    const text = await response.text();
+    let body = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = { text };
+    }
+    const retryable =
+      response.status === 409 &&
+      body?.code === 'workspace_frozen' &&
+      body?.details?.retryable === true;
+    if (!retryable || Date.now() >= deadline) {
+      return { status: response.status, body };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  return { status: response.status, body };
 }
 
 /** Archives one Workspace through public operations and starts its deletion. */
