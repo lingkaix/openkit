@@ -3,8 +3,6 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { openUserDb } from '../storage/db.js';
-import { applyScopedMigrations } from '../storage/migrate.js';
 import {
   type Core,
   disposeCores,
@@ -14,6 +12,8 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
+import { openUserDb } from './db.js';
+import { applyScopedMigrations } from './migrate.js';
 
 /*
  * A-STO-7: the database says which revision of a notebook is published. A first use that stops before
