@@ -858,9 +858,11 @@ export function createVaultOperationImplementations(dependencies: {
         });
       return { result, observe };
     };
-    const record: RecordVaultChange = (outcome) => {
+    const record: RecordVaultChange = async (outcome) => {
       const isDone = outcome === 'succeeded';
-      return recordVaultAuditEvent({
+      // The transaction that stores the grant holds this record already.
+      if (isDone && operation === 'vault.grant-issue') return;
+      await recordVaultAuditEvent({
         userDb,
         actor: context.actorRef,
         action: operation,
@@ -870,9 +872,7 @@ export function createVaultOperationImplementations(dependencies: {
         ...(isDone && decisionId ? { permissionDecisionId: decisionId } : {}),
         summary: withdrawal
           ? `Personal credential grant withdrawal ${isDone ? 'completed' : 'did not complete'}.`
-          : operation === 'vault.grant-issue' && isDone
-            ? 'Personal Login sharing completed.'
-            : `Personal Login metadata operation ${isDone ? 'completed' : 'did not complete'}.`,
+          : `Personal Login metadata operation ${isDone ? 'completed' : 'did not complete'}.`,
       });
     };
     const code = withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete';

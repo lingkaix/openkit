@@ -15,6 +15,7 @@ import {
   createVaultProviderCredentialResolver,
   revokeVaultProviderCredential,
 } from '../providers/vault-credential-resolver.js';
+import { getGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -29,7 +30,7 @@ import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { makeVaultHistoryInert } from '../storage/vault-portable.js';
-import { userTarget } from '../storage/workspace-target.js';
+import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { rotateSecret } from '../test-support/vault-files.js';
@@ -198,6 +199,9 @@ const references = async (): Promise<VaultReferenceRecord[]> => {
   return [
     ...(await listVaultReferencesOffMain(dataRoot, { ownerScope: 'server' })),
     ...(await listVaultReferencesOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })),
+    ...(existsSync(userDbPath(dataRoot, userId))
+      ? await listVaultReferencesOffMain(dataRoot, { ownerScope: 'user', userId })
+      : []),
   ];
 };
 
@@ -273,6 +277,7 @@ type VaultChangeCase =
   | 'provider-api-key-set'
   | 'provider-api-key-set again'
   | 'reference-rebind'
+  | 'grant-issue'
   | 'grant-withdraw'
   | 'login-quarantine'
   | 'login-release'
@@ -293,6 +298,71 @@ const auditActionOf = (operation: VaultChangeCase): string => {
   };
   return named[operation] ?? `vault.${operation}`;
 };
+
+async function openThread(threadId: string): Promise<void> {
+  const { dataRoot, workspaceId } = fixture;
+  const now = new Date().toISOString();
+  await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+    id: threadId,
+    owner: { kind: 'workspace', workspaceId },
+    name: 'Asks for a grant',
+    preview: 'Asks for a grant',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+/** The owner of a Login asks to share it with the Workspace, and approves that. */
+async function approveGrant(asked: {
+  readonly threadId: string;
+  readonly approvalRequestId: string;
+  readonly login: string;
+}): Promise<void> {
+  const { dataRoot, workspaceId } = fixture;
+  const { threadId, approvalRequestId, login } = asked;
+  await openThread(threadId);
+  const { raisingTurnId } = await operations()['vault.grant-request'](
+    {
+      workspaceId,
+      threadId,
+      requestId: approvalRequestId,
+      terms: {
+        referenceId: login,
+        ownerScope: 'workspace',
+        lifetime: 'workspace',
+        injectionPath: 'runtime-token',
+      },
+    },
+    context
+  );
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const actorAuthority = {
+    isDeploymentAdministrator: true,
+    policyPermits: true,
+    policyVersionId: 'vault-test',
+  };
+  const gate = await getGate(dataRoot, target, approvalRequestId, {
+    actorId: userId,
+    actorAuthority,
+  });
+  await respondGate(dataRoot, target, {
+    approvalRequestId,
+    workspaceId,
+    threadId,
+    turnId: raisingTurnId,
+    decision: 'granted',
+    actorId: userId,
+    actorAuthority,
+    decidingCredential: { kind: 'local' },
+    requestId: allocateEntityId('cap'),
+    expectedUpdatedAt: gate!.updatedAt,
+    expectedGeneration: target.generation,
+    expectedTurnRevision: 1,
+  });
+}
 
 /** Makes what the change needs. `target` is the reference that it changes, when it changes one. */
 async function prepareChange(
@@ -376,16 +446,24 @@ async function prepareChange(
   }
 
   const login = allocateEntityId('vault');
-  await createVaultReferenceOffMain(dataRoot, {
-    referenceId: login,
-    ownerScope: 'user',
-    userId,
-    displayName: 'Codex harness Login',
-    secretKind: 'codex-auth-json',
-    backendKind: 'encrypted-file',
-    backendLocator: `encrypted-file://user/${userId}/vault/${login}`,
-    login: { provider: 'codex', accountId: 'FAKE-account', quarantined: false },
-  });
+  await vault
+    .backend()
+    .store(
+      { referenceId: login, material: FIRST, metadata: { ownerScope: 'user', userId } },
+      async () => {
+        const created = await createVaultReferenceOffMain(dataRoot, {
+          referenceId: login,
+          ownerScope: 'user',
+          userId,
+          displayName: 'Codex harness Login',
+          secretKind: 'codex-auth-json',
+          backendKind: 'encrypted-file',
+          backendLocator: `encrypted-file://user/${userId}/vault/${login}`,
+          login: { provider: 'codex', accountId: 'FAKE-account', quarantined: false },
+        });
+        return created.reference;
+      }
+    );
   const shared = allocateEntityId('grant');
   await createVaultGrantOffMain(dataRoot, {
     grantId: shared,
@@ -396,6 +474,9 @@ async function prepareChange(
     lifetime: 'workspace',
     subjectSummary: 'Shared Login',
   });
+  const approvalRequestId = allocateEntityId('ar');
+  const threadId = allocateEntityId('th');
+  if (operation === 'grant-issue') await approveGrant({ threadId, approvalRequestId, login });
   if (operation === 'login-release')
     await vaultOps['vault.login-quarantine']({ referenceId: login }, personal);
 
@@ -421,6 +502,8 @@ async function prepareChange(
         },
         context
       ),
+    'grant-issue': () =>
+      vaultOps['vault.grant-issue']({ workspaceId, threadId, approvalRequestId }, personal),
     'grant-withdraw': () =>
       vaultOps['vault.grant-withdraw']({ workspaceId, grantId: shared }, personal),
     'login-quarantine': () => vaultOps['vault.login-quarantine']({ referenceId: login }, personal),
@@ -448,6 +531,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
   ['provider-api-key-set', 'referenceCreate', 'creates', 'after'],
   ['provider-api-key-set again', 'referenceAdvance', 'replaces', 'after'],
   ['reference-rebind', 'referenceRebind', 'creates', 'after'],
+  ['grant-issue', 'grantCreate', 'keeps', 'inside, failures after'],
   ['grant-withdraw', 'grantRevoke', 'keeps', 'after'],
   ['login-quarantine', 'referenceLoginState', 'keeps', 'after'],
   ['login-release', 'referenceLoginState', 'keeps', 'after'],
@@ -522,7 +606,10 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
       // A person who withdraws a credential learns that the same request makes sure of it.
       if (/^(secret|grant)-(revoke|withdraw)|quarantine/.test(operation))
         expect(String(failure)).toContain('Send the same request again');
-      expect(recorded).toEqual([audited === 'after' ? 'unknown' : 'succeeded']);
+      // A grant is stored with its record in the Workspace. The person has a database of their own, and
+      // it says that they got no answer.
+      if (operation === 'grant-issue') expect(recorded).toEqual(['succeeded', 'unknown']);
+      else expect(recorded).toEqual([audited === 'after' ? 'unknown' : 'succeeded']);
       // It was stored, so nobody gets the old secret, and the next unlock finishes its files.
       await expectMade(before, target, 'unlock-required');
       await restart();
@@ -661,19 +748,8 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
           return created.reference;
         })
       );
-      const now = new Date().toISOString();
       const threadId = allocateEntityId('th');
-      await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
-        id: threadId,
-        owner: { kind: 'workspace', workspaceId },
-        name: 'Asks for a grant',
-        preview: 'Asks for a grant',
-        status: 'active',
-        entryPath: 'conversation',
-        visibility: 'workspace',
-        createdAt: now,
-        updatedAt: now,
-      });
+      await openThread(threadId);
       await settle(after(reference));
 
       const vaultOps = operations();
