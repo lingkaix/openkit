@@ -211,6 +211,15 @@ const STEER_SEND_MS = 20_000;
 const STEER_ANSWER_MS = 40_000;
 /** How long the end of a Turn waits until the result of its last instruction is stored. */
 const STEER_SETTLE_MS = 10_000;
+/** How long the withdrawal of a credential waits for the proof that no Worker has it any more. */
+const WITHDRAWAL_PROOF_MS = 60_000;
+const WITHDRAWAL_POLL_MS = 250;
+
+/** The end of a Turn whose Worker had a credential that was withdrawn. */
+const CREDENTIAL_WITHDRAWN = {
+  code: 'credential_withdrawn',
+  message: 'A credential of the Worker was withdrawn, so OpenKit stopped the Worker.',
+} as const;
 
 /** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
 export interface WorkerTurnBudgets {
@@ -224,6 +233,11 @@ export interface WorkerTurnBudgets {
 /** Whether the Worker of a Sandbox is done while its files are still mounted, so Core can ask for them. */
 function isHeldForItsFiles(sandbox: OpenExecutionSandboxSummary): boolean {
   return sandbox.lifecycleState === 'open' && sandbox.workerDoneAt !== null;
+}
+
+/** The launches whose Workers ran in a Sandbox, or were about to. */
+function launchesOf({ launchId, members }: OpenExecutionSandboxSummary): string[] {
+  return [...(launchId ? [launchId] : []), ...members.map((member) => member.launchId)];
 }
 
 /** The facts under which the files of one member are collected, or null when one of them is missing. */
@@ -312,6 +326,12 @@ export interface WorkerTurnRunner {
   readonly secretsOf: WorkerToolPorts['secretsOf'];
   readonly toolGrantOf: ReadToolGrant;
   readonly loginRunOf: WorkerLoginPorts['runOf'];
+  /**
+   * Stops the Workers of these launches, because a credential that they got was withdrawn. It returns
+   * when the Sandbox of each of them is proved to have ended, and fails when the time for that is over.
+   * The stop goes on after a failure.
+   */
+  stopWorkersOf(launchIds: readonly string[]): Promise<void>;
   /** Recovers outstanding Workspace collection from a held Sandbox and releases it only after durable commit. */
   collectAndReleaseHeldSandbox(
     sandboxRuntimeId: string,
@@ -633,7 +653,11 @@ export function createWorkerTurnRunner(deps: {
   const queue: QueuedWorkerJob[] = [];
   /** Whether the job that left the queue last still waits for capacity on the Host. */
   let waitsForCapacity = false;
-  const isCapacityNeeded = () => waitsForCapacity || queue.length > 0;
+  /** The launches that got a credential which was withdrawn while their Sandbox was still open. */
+  const withdrawnLaunches = new Set<string>();
+  /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
+  const mustEndNow = (isCredentialWithdrawn: boolean) =>
+    waitsForCapacity || queue.length > 0 || isCredentialWithdrawn;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
   const reconcilingSandboxes = new Map<string, Promise<void>>();
@@ -645,9 +669,17 @@ export function createWorkerTurnRunner(deps: {
   let wakeWaiter: (() => void) | null = null;
 
   /** The Sandbox of each job, from before it exists; recovery must not stop one that is still starting. */
-  const sandboxOfJob = new Map<string, string>();
+  const sandboxOfJob = new Map<
+    string,
+    {
+      readonly sandboxRuntimeId: string;
+      readonly launchId: string;
+      /** Ends everything that the job does before it sends the start of the Turn. */
+      readonly placement: AbortController;
+    }
+  >();
   function isSandboxOwnedByActiveRun(sandboxRuntimeId: string): boolean {
-    return [...sandboxOfJob.values()].includes(sandboxRuntimeId);
+    return [...sandboxOfJob.values()].some((job) => job.sandboxRuntimeId === sandboxRuntimeId);
   }
   function endRun(turnId: string): void {
     activeRuns.delete(turnId);
@@ -776,6 +808,65 @@ export function createWorkerTurnRunner(deps: {
   function closeInstructions(run: ActiveWorkerRun): void {
     run.instructions = 'closed';
     run.steer?.takeBack.abort();
+  }
+
+  /** Asks a run to end. It ends when its Worker confirms that, or when the time for that is over. */
+  function interruptRun(run: ActiveWorkerRun): void {
+    run.interruptedByStop = true;
+    closeInstructions(run);
+    // Only arm the interrupt grace clock and send turn.interrupt once turn.start has crossed
+    // the Harness boundary; an earlier stop is honored cleanly right before submission without
+    // sending an illegal pre-start interrupt or racing a pre-launch grace timer (B1).
+    if (!run.turnStartSubmitted) return;
+    run.armInterruptDeadline?.();
+    run.withdrawStart.abort();
+    // The Harness works on one command at a time. The run itself interrupts a start that the
+    // Harness already got, as soon as it is confirmed.
+    if (!run.isStarted || run.interruptSent) return;
+    run.interruptSent = true;
+    // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
+    void broker
+      .sendHarnessCommand(
+        run.sandboxBindingRef,
+        'turn.interrupt',
+        {
+          launchId: run.launchId,
+          harnessHandleId: run.harnessHandleId,
+          leaseId: run.attemptId,
+          purpose: 'interrupt',
+          turnId: run.turn.turnId,
+        },
+        shutdown
+      )
+      .catch(() => {});
+  }
+
+  async function stopWorkersOf(launchIds: readonly string[]): Promise<void> {
+    const affected = new Set(launchIds);
+    const deadline = deadlineFromTimeoutMs(WITHDRAWAL_PROOF_MS);
+    for (;;) {
+      const open = (await listOpenExecutionSandboxesOffMain(dataRoot, shutdown))
+        .flatMap(launchesOf)
+        .filter((launchId) => affected.has(launchId));
+      if (open.length === 0) return;
+      for (const launchId of open) withdrawnLaunches.add(launchId);
+      for (const [turnId, { launchId, placement }] of sandboxOfJob) {
+        if (!affected.has(launchId)) continue;
+        const run = activeRuns.get(turnId);
+        if (!run?.turnStartSubmitted) placement.abort();
+        // A Worker that is done, or was asked to end, needs no other request.
+        if (run && run.instructions !== 'closed') interruptRun(run);
+      }
+      // Without its Host nobody can prove the end of a Sandbox. The next Host that connects does.
+      const isHostGone = hosts.readCurrentReadiness() === null;
+      if (isHostGone || remainingTimeMs(deadline) <= 0 || shutdown.aborted)
+        throw new OperationError(
+          'credential_containment_unresolved',
+          `The credential is withdrawn, and no Worker gets it any more. OpenKit has no proof yet that every Worker that already had it is stopped${isHostGone ? ', because the Host is not connected' : ''}. The stop goes on. Send the same request again to ask for the proof.`,
+          409
+        );
+      await delay(WITHDRAWAL_POLL_MS, shutdown);
+    }
   }
 
   function steerability({ workspaceId, threadId, turnId }: AdmittedTurn): Steerability {
@@ -1065,7 +1156,8 @@ export function createWorkerTurnRunner(deps: {
               }
             : null,
           workerDoneAt: sandbox.workerDoneAt,
-          isCapacityNeeded,
+          mustEndNow: () =>
+            mustEndNow(launchesOf(sandbox).some((launchId) => withdrawnLaunches.has(launchId))),
           expectedDbGeneration,
           signal,
         });
@@ -1726,7 +1818,11 @@ export function createWorkerTurnRunner(deps: {
 
     const backendSessionId = allocateEntityId('sbxi');
     const incarnationId = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
-    sandboxOfJob.set(turnId, incarnationId);
+    const placementController = new AbortController();
+    sandboxOfJob.set(turnId, {
+      ...{ sandboxRuntimeId: incarnationId, launchId, placement: placementController },
+    });
+    const isCredentialWithdrawn = () => withdrawnLaunches.has(launchId);
     const sandboxBindingRef = `sbind_${incarnationId}`;
     const sandboxIntegrationBindingRef = `sibind_${incarnationId}`;
     const harnessInstanceId = `hinst_${randomUUID()}`;
@@ -2063,7 +2159,6 @@ export function createWorkerTurnRunner(deps: {
     };
 
     // The Sandbox ends with the process of its Host, so nobody waits for its Worker any longer.
-    const placementController = new AbortController();
     const hostWatch = setInterval(() => {
       const readiness = hosts.readCurrentReadiness();
       if (readiness?.targetId !== slot.targetId || readiness.physicalEpoch === slot.physicalEpoch)
@@ -2090,7 +2185,7 @@ export function createWorkerTurnRunner(deps: {
             workerFiles.settle(collectedWorker, {
               // The secrets of earlier Workers are in these values already.
               askHost: { exchange: hosts.objectExchange, checkValues: async () => checkValues },
-              isCapacityNeeded,
+              mustEndNow: () => mustEndNow(isCredentialWithdrawn()),
               signal,
             }),
           ({ problem }) => (problem ? 'degraded' : 'success')
@@ -2339,7 +2434,7 @@ export function createWorkerTurnRunner(deps: {
           withdrawStart: new AbortController(),
           isStarted: false,
           interruptSent: false,
-          interruptedByStop: interruptRequested.has(turnId),
+          interruptedByStop: interruptRequested.has(turnId) || isCredentialWithdrawn(),
           instructions: 'starting',
           steer: null,
           done: runDone.promise,
@@ -2870,10 +2965,9 @@ export function createWorkerTurnRunner(deps: {
         finalError = transcriptProblem;
       } else if (wasInterrupted) {
         finalOutcome = 'interrupted';
-        finalError = {
-          code: 'turn_interrupted',
-          message: 'Turn was interrupted by request.',
-        };
+        finalError = isCredentialWithdrawn()
+          ? CREDENTIAL_WITHDRAWN
+          : { code: 'turn_interrupted', message: 'Turn was interrupted by request.' };
       } else if (finalStatus.status === 'completed') {
         finalError = notKept.shift() ?? null;
         finalOutcome = finalError ? 'failed' : 'completed';
@@ -2921,6 +3015,11 @@ export function createWorkerTurnRunner(deps: {
                   'Worker execution outcome could not be confirmed after turn.start was dispatched.'
                 ),
               };
+        if (isCredentialWithdrawn() && !finalStatusAccepted)
+          finalError = {
+            ...finalError,
+            message: `${CREDENTIAL_WITHDRAWN.message} ${finalError.message}`,
+          };
         await updateWorkerAttemptOffMain(
           dataRoot,
           {
@@ -2931,6 +3030,9 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         ).catch(() => {});
+      } else if (isCredentialWithdrawn()) {
+        finalOutcome = 'interrupted';
+        finalError = CREDENTIAL_WITHDRAWN;
       } else if (error instanceof OperationError && error.code === 'turn_interrupted') {
         finalOutcome = 'interrupted';
         finalError = { code: 'turn_interrupted', message: error.message };
@@ -3401,35 +3503,7 @@ export function createWorkerTurnRunner(deps: {
       // Case 2: Turn is actively running on a live Worker Harness.
       const active = activeRuns.get(turn.turnId);
       if (active) {
-        active.interruptedByStop = true;
-        closeInstructions(active);
-        // Only arm the interrupt grace clock and send turn.interrupt once turn.start has crossed
-        // the Harness boundary; an earlier stop is honored cleanly right before submission without
-        // sending an illegal pre-start interrupt or racing a pre-launch grace timer (B1).
-        if (active.turnStartSubmitted) {
-          active.armInterruptDeadline?.();
-          active.withdrawStart.abort();
-          // The Harness works on one command at a time. The run itself interrupts a start that the
-          // Harness already got, as soon as it is confirmed.
-          if (active.isStarted && !active.interruptSent) {
-            active.interruptSent = true;
-            // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
-            void broker
-              .sendHarnessCommand(
-                active.sandboxBindingRef,
-                'turn.interrupt',
-                {
-                  launchId: active.launchId,
-                  harnessHandleId: active.harnessHandleId,
-                  leaseId: active.attemptId,
-                  purpose: 'interrupt',
-                  turnId: turn.turnId,
-                },
-                shutdown
-              )
-              .catch(() => {});
-          }
-        }
+        interruptRun(active);
         return;
       }
 
@@ -3618,6 +3692,8 @@ export function createWorkerTurnRunner(deps: {
         ? (run.toolGrants?.[serverId] ?? null)
         : null;
     },
+
+    stopWorkersOf,
 
     async captureFile({ turnId, requestId, relativePath, maxByteLength, signal }) {
       const run = activeRuns.get(turnId);

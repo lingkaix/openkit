@@ -24,6 +24,7 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { createStorageFixture } from '../test-support/storage-fixture.js';
+import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { createWorkerHarnessBroker } from './worker-harness-broker.js';
@@ -452,6 +453,24 @@ it('refuses a login that its owner withdraws while Core opens it', async () => {
   expect(await worker.receipts()).toEqual([]);
   expectNoCredentialLeft(worker);
 });
+
+// A-VLT-13, A-VLT-22
+it.each(['its owner withdraws', 'its owner quarantines'])(
+  'names the Worker that must stop when it can have a login that %s',
+  async (name) => {
+    const worker = await runningWorker();
+    const { dataRoot, grantId, referenceId, environment } = worker;
+    // The Harness got the answer of Core, and nobody confirmed that the login arrived.
+    expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
+    expect(await worker.receipts()).toEqual([]);
+    const stopWorkersOf = vi.fn(async () => {});
+    await closeRevokedCredentialBindings(
+      { dataRoot, stopWorkersOf },
+      name === 'its owner withdraws' ? { grantId } : { referenceId, loginQuarantine: true }
+    );
+    expect(stopWorkersOf.mock.calls).toEqual([[[environment.scope.launchId]]]);
+  }
+);
 
 // A-VLT-19
 it('refuses a login when the time of the Turn ends while Core opens it', async () => {

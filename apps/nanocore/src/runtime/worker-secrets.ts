@@ -21,8 +21,8 @@ import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend
  * The stored secrets of a Workspace that a Worker gets in its environment.
  *
  * A secret goes into one Sandbox, which serves one Turn and is never used again. Every Turn asks the
- * Vault anew, so an ended grant or a revoked secret keeps the next Worker from starting. It does not
- * take back what a running Worker has: that receipt says that the session is out of date.
+ * Vault anew, so an ended grant or a revoked secret keeps the next Worker from starting. A withdrawal
+ * also stops each Worker that already has the secret, because nobody can take the value back.
  */
 
 type Declaration = AgentEnvironmentPackage['credentials']['declarations'][number];

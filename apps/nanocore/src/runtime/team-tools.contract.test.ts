@@ -576,3 +576,48 @@ it('stops a running Worker from using a server that an administrator turned off,
     message: expect.stringContaining(SERVER),
   });
 });
+
+it('A-VLT-13: withdraws the credential of a Workspace server without a stop of the Worker that used it', async () => {
+  const own = await seedWorkers(provider);
+  const { dataRoot, workspaceId, administrator, owner } = own.team;
+  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+  const text = await readFile(agent, 'utf8');
+  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
+  const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  const operator = await openOperator(setup, administrator);
+  const { revision } = await registerTool(
+    setup,
+    operator,
+    { kind: 'workspace', workspaceId },
+    upstream.url
+  );
+  const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
+  const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
+  const { grantId } = ok(
+    await setup.call('vault.grant-create', { workspaceId, referenceId }, operator)
+  );
+  const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
+  const binding = {
+    ...{ workspaceId, mcpId: SERVER, expectedRevision: revision },
+    bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
+    ...{ allowedTools: ['echo'], enabled: true, schemaPolicy: 'tracking', timeoutMs: 10_000 },
+    credentialBindings: [
+      {
+        ...{ slot: 'token', vaultGrantId: grantId, presentation: 'bearer' },
+        sink: { kind: 'header', name: 'Authorization' },
+      },
+    ],
+  };
+  ok(await setup.call('catalog.mcp-binding', binding, operator));
+  await setup.stop();
+
+  const { core, host, task, worker } = await running(own);
+  received.length = 0;
+  await namesOf(worker);
+  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+  ok(await core.call('vault.grant-revoke', { workspaceId, grantId }, administrator.session));
+  expect(await call(worker, 'after')).toMatchObject({ isError: true });
+  expect(received).toEqual(['before']);
+  accepted(await worker.finish());
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+});

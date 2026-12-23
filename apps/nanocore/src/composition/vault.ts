@@ -3,6 +3,7 @@ import { createServerMcpVaultOperationImplementations } from '../vault/server-mc
 import { checkVaultGrantCommandIntentAsync } from '../vault/vault-grant-requests.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
+import type { ExecutionCoreModule } from './execution.js';
 import type { GatewayModule } from './gateway.js';
 
 /** Vault: protected secret custody, grants, and Server MCP credential administration. */
@@ -11,7 +12,8 @@ export function createVaultModule(
   gateway?: Pick<
     GatewayModule,
     'closeMcpCredentialGrants' | 'closeServerMcpSessions' | 'hasServerConnectorVersion'
-  >
+  >,
+  execution?: Pick<ExecutionCoreModule, 'stopWorkersOf'>
 ): CoreModule {
   const policyInterception = new PolicyInterception();
   return {
@@ -33,6 +35,7 @@ export function createVaultModule(
         policyInterception,
         readRuntimePolicy: () => runtimeConfig.current().openKitConfig.policy?.mediation,
         ...(gateway ? { closeMcpCredentialGrants: gateway.closeMcpCredentialGrants } : {}),
+        ...(execution ? { stopWorkersOf: execution.stopWorkersOf } : {}),
       }),
       ...createServerMcpVaultOperationImplementations({
         dataRoot,

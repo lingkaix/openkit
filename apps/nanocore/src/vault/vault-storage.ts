@@ -1417,8 +1417,11 @@ function narrowGrantRecordInTx(
     cascadeGrantRevocationInTx(ctx.tx, original.grantId, origin, new Date(timestamp));
   }
   if (payload.audit) {
+    // Only the server database keeps the evidence about the Vault backend.
+    const { kernelEvidence, ...event } = payload.audit as PreparedAuditEvent;
     appendAuditEvent(ctx.tx, {
-      ...(payload.audit as PreparedAuditEvent),
+      ...event,
+      ...(ctx.scope === 'core' && kernelEvidence ? { kernelEvidence } : {}),
       vaultGrantId: replacementGrantId,
     });
   }

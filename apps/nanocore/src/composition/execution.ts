@@ -75,6 +75,7 @@ import {
 } from '../storage/worker-storage-binding-storage-ops.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { ReadTurnExecutionFacts } from '../turn-operations.js';
+import type { StopWorkersOf } from '../vault/vault-operation-implementations.js';
 import {
   createWorkerEnvironmentActivation,
   createWorkerEnvironmentAffectedStorageDeriver,
@@ -104,6 +105,8 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly readTurnFacts: ReadTurnExecutionFacts;
   /** Runs admitted Worker Turns. */
   readonly turnExecution: TurnExecution;
+  /** Stops the Workers that got a withdrawn credential. */
+  readonly stopWorkersOf: StopWorkersOf;
   /** The existing scan wakes one other pass. Null removes it. */
   bindKnowledgeScan(scan: (() => void) | null): void;
 }
@@ -900,6 +903,7 @@ export function createExecutionModule(
     bindKnowledgeScan: (scan) => {
       knowledgeScan = scan;
     },
+    stopWorkersOf: turnRunner.stopWorkersOf,
     owner: 'Execution',
     commandIntentChecks: {
       [DEFINITION_REVIEW]: async ({ workspaceId, governedIntent }, actor) => {

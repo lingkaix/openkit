@@ -397,8 +397,9 @@ export class OutsideHost {
   /** The commands whose result Core took, by their operation. */
   readonly settled: string[] = [];
   /** An answer in place of the ordinary one; `undefined` keeps the ordinary one. */
-  answer: (command: HarnessCommand) => HarnessAnswer | undefined | Promise<HarnessAnswer> = () =>
-    undefined;
+  answer: (
+    command: HarnessCommand
+  ) => HarnessAnswer | undefined | Promise<HarnessAnswer | undefined> = () => undefined;
   /** What the Host finds when it looks at the Worker image. */
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
   /** What the Worker software in the image says it can do. */

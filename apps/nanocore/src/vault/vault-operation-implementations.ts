@@ -75,7 +75,6 @@ import {
   findVaultReferenceOffMain,
   getVaultGrantOffMain,
   getVaultInjectionPlanOffMain,
-  getVaultInjectionReceiptOffMain,
   listAllVaultGrantsOffMain,
   listVaultGrantsOffMain,
   listVaultInjectionPlansOffMain,
@@ -100,26 +99,20 @@ const administrationStates = new WeakMap<
   { vaultUnlockFailuresByActor: Map<string, number[]>; providerApiKeyWrites: Set<string> }
 >();
 
-/** Optional runtime credential-binding revocation callback owned by Execution. */
-export type RevokeRuntimeCredentialBindings = (
-  launchIds: readonly string[],
-  reason: 'grant',
-  details: {
-    readonly grantIds: readonly string[];
-    readonly unacknowledged: readonly {
-      readonly launchId: string;
-      readonly planId: string | null;
-      readonly grantId: string;
-    }[];
-  }
-) => Promise<void>;
+/**
+ * Stops the Workers of these launches, and returns when they are proved to be stopped. Execution owns it.
+ */
+export type StopWorkersOf = (launchIds: readonly string[]) => Promise<void>;
 
-/** Joins possibly exposed bindings after metadata revocation, through the current runtime owner. */
+/**
+ * Ends every use of a credential that was withdrawn. The withdrawal is stored before this runs, so no
+ * new use begins. A Worker that already got the value is stopped, because nobody can take it back.
+ */
 export async function closeRevokedCredentialBindings(
   dependencies: {
     readonly coreDb?: AuthorityDataRoot | undefined;
     readonly dataRoot?: string | undefined;
-    readonly revokeCredentialBindings?: RevokeRuntimeCredentialBindings | undefined;
+    readonly stopWorkersOf?: StopWorkersOf | undefined;
     readonly closeMcpCredentialGrants?:
       | ((grantIds: readonly string[]) => Promise<void>)
       | undefined;
@@ -129,24 +122,29 @@ export async function closeRevokedCredentialBindings(
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
   try {
     if (!dataRoot) throw new Error('Data root is unavailable for revocation inspection.');
-    const grantIds = new Set(
+    const grants =
       'grantId' in target
-        ? [target.grantId]
-        : (await listAllVaultGrantsOffMain(dataRoot))
-            .filter((grant) => grant.vaultReferenceId === target.referenceId)
-            .map((grant) => grant.grantId)
-    );
+        ? [await findVaultGrantOffMain(dataRoot, target.grantId)].filter((grant) => grant !== null)
+        : (await listAllVaultGrantsOffMain(dataRoot)).filter(
+            (grant) => grant.vaultReferenceId === target.referenceId
+          );
+    const grantIds = new Set(grants.map(({ grantId }) => grantId));
+    if ('grantId' in target && grantIds.size === 0) throw new Error('The Vault grant is missing.');
+    const workspaceIds = new Set(grants.flatMap(({ workspaceId }) => workspaceId ?? []));
     const launchIds = new Set<string>();
-    const unacknowledged = [];
     let missingSession = false;
     let gatewayExposure = false;
-    const [receipts, uses] = await Promise.all([
+    // A use of a Worker is recorded in its Workspace, and a use of Core itself on the server.
+    const evidenceLists = await Promise.all([
       listVaultInjectionReceiptsOffMain(dataRoot),
       listVaultUseRecordsOffMain(dataRoot, { ownerScope: 'server' }),
+      ...[...workspaceIds].map((workspaceId) =>
+        listVaultUseRecordsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })
+      ),
     ]);
     // VaultUse precedes private material delivery; a receipt follows acknowledged completion.
     // Either can identify an affected owner, but neither proves physical exposure or removal.
-    for (const evidence of [...receipts, ...uses]) {
+    for (const evidence of evidenceLists.flat()) {
       if (evidence.grantId === null || !grantIds.has(evidence.grantId)) continue;
       const plan = evidence.planId
         ? await getVaultInjectionPlanOffMain(dataRoot, evidence.planId)
@@ -165,20 +163,11 @@ export async function closeRevokedCredentialBindings(
         )
           continue;
       }
-      const released = evidence.receiptId
-        ? await getVaultInjectionReceiptOffMain(dataRoot, evidence.receiptId)
-        : null;
       if (!evidence.launchId) {
         missingSession = true;
         continue;
       }
       launchIds.add(evidence.launchId);
-      if ('useId' in evidence && !released)
-        unacknowledged.push({
-          launchId: evidence.launchId,
-          planId: evidence.planId,
-          grantId: evidence.grantId,
-        });
     }
     // Each existing physical owner must settle even if the other cleanup fails.
     const results = await Promise.allSettled([
@@ -192,19 +181,18 @@ export async function closeRevokedCredentialBindings(
       })(),
       (async () => {
         if (launchIds.size > 0) {
-          if (!dependencies.revokeCredentialBindings)
-            throw new Error('Runtime credential revocation is unavailable.');
-          await dependencies.revokeCredentialBindings([...launchIds], 'grant', {
-            grantIds: [...grantIds],
-            unacknowledged,
-          });
+          if (!dependencies.stopWorkersOf)
+            throw new Error('Nothing here can stop the Workers that got the credential.');
+          await dependencies.stopWorkersOf([...launchIds]);
         }
         if (missingSession) throw new Error('Runtime credential lineage requires inspection.');
       })(),
     ]);
     const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length === 1) throw failures[0]?.reason;
     if (failures.length) throw new AggregateError(failures.map((result) => result.reason));
   } catch (error) {
+    if (error instanceof OperationError) throw error;
     throw new OperationError(
       'recovery_required',
       'Vault revocation requires runtime inspection before a new request.',
@@ -218,7 +206,7 @@ export async function closeRevokedCredentialBindings(
 export function createVaultOperationImplementations(dependencies: {
   readonly coreDb?: AuthorityDataRoot | undefined;
   readonly dataRoot?: string | undefined;
-  readonly revokeCredentialBindings?: RevokeRuntimeCredentialBindings | undefined;
+  readonly stopWorkersOf?: StopWorkersOf | undefined;
   readonly vaultUnlockState?: VaultUnlockState | undefined;
   readonly runtimeConfigManager?: RuntimeConfigManager | undefined;
   readonly policyInterception?: PolicyInterception | undefined;
@@ -234,7 +222,7 @@ export function createVaultOperationImplementations(dependencies: {
   const revocationDeps = {
     coreDb,
     dataRoot,
-    revokeCredentialBindings: dependencies.revokeCredentialBindings,
+    stopWorkersOf: dependencies.stopWorkersOf,
     closeMcpCredentialGrants: dependencies.closeMcpCredentialGrants,
   };
   let administrationState = vaultUnlockState
@@ -1126,8 +1114,8 @@ export function createVaultOperationImplementations(dependencies: {
         if (!grant || grant.ownerScope !== 'workspace' || grant.workspaceId !== workspaceId)
           return vaultFailure('Vault grant not found.', 'vault_grant_not_found', 404);
         const result = await publicMutation('grant-revoke', { grantId: grant.grantId }, c);
-        await closeRevokedCredentialBindings(revocationDeps, { grantId: grant.grantId });
         await audit('succeeded');
+        await closeRevokedCredentialBindings(revocationDeps, { grantId: grant.grantId });
         return result as WorkspaceVaultGrant;
       }
       if (action !== 'revoke' && backend.health().state !== 'available')
@@ -1168,7 +1156,8 @@ export function createVaultOperationImplementations(dependencies: {
         reference.workspaceId !== workspaceId
       )
         return vaultFailure('Vault reference not found.', 'vault_reference_not_found', 404);
-      if (reference.status !== 'active')
+      // A repeated revocation asks again for the proof that no Worker has the secret any more.
+      if (reference.status !== 'active' && !(action === 'revoke' && reference.status === 'revoked'))
         return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
       /** A use needs the exact version that Core knows. A revocation needs only the owner. */
       const validateInventory = () => {
@@ -1199,6 +1188,7 @@ export function createVaultOperationImplementations(dependencies: {
         } catch (error) {
           backendFailure = { error };
         }
+        if (!backendFailure) await audit('succeeded');
         try {
           await closeRevokedCredentialBindings(revocationDeps, { referenceId });
         } catch (cleanupError) {
@@ -1212,7 +1202,6 @@ export function createVaultOperationImplementations(dependencies: {
           throw cleanupError;
         }
         if (backendFailure) throw backendFailure.error;
-        await audit('succeeded');
         return projectReference(result);
       }
       validateInventory();
@@ -2003,6 +1992,14 @@ export function createVaultOperationImplementations(dependencies: {
         await closeRevokedCredentialBindings(revocationDeps, { grantId: source.grantId });
         return result as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {
+        // The earlier grant is revoked now, so the same request would be refused.
+        if (error instanceof OperationError && error.code === 'credential_containment_unresolved')
+          throw new OperationError(
+            error.code,
+            `The grant is narrowed, and no Worker gets the credential through the earlier grant any more. OpenKit has no proof yet that every Worker that already had it is stopped. The stop goes on. Revoke the earlier grant ${source.grantId} to ask for the proof.`,
+            409,
+            { cause: error }
+          );
         if (error instanceof OperationError) throw error;
         if (error instanceof VaultGrantNarrowingError)
           return vaultFailure(

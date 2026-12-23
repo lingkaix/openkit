@@ -249,8 +249,11 @@ export interface WorkerFiles {
       readonly askHost: AskHost | null;
       /** Since when it is proved that the Worker is done. Without it the bound counts from now. */
       readonly workerDoneAt?: string | null | undefined;
-      /** Whether another Turn waits for the capacity that this Sandbox holds. */
-      readonly isCapacityNeeded: () => boolean;
+      /**
+       * Whether the Sandbox has to end without another attempt: another Turn waits for the capacity that
+       * it holds, or a credential of its Worker was withdrawn.
+       */
+      readonly mustEndNow: () => boolean;
       readonly expectedDbGeneration?: number | undefined;
       readonly signal: AbortSignal;
     }
@@ -313,7 +316,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
   };
 
   return {
-    async settle(worker, { askHost, workerDoneAt, isCapacityNeeded, ...options }) {
+    async settle(worker, { askHost, workerDoneAt, mustEndNow, ...options }) {
       const { signal } = options;
       const files = openFiles(worker.attemptId);
       if (!files.bound && (!askHost || askHost.exchange))
@@ -329,7 +332,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       let problem: FilesSettlement['problem'];
       try {
         const result = await collect(dataRoot, worker, state, {
-          ...{ askHost, bound: files.bound, signal },
+          ...{ askHost, bound: files.bound, mustEndNow, signal },
           onRequest: () => {
             files.requestsLeft -= 1;
           },
@@ -363,7 +366,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       }
       const isBoundOver =
         files.bound !== null &&
-        (remainingTimeMs(files.bound) <= 0 || files.requestsLeft <= 0 || isCapacityNeeded());
+        (remainingTimeMs(files.bound) <= 0 || files.requestsLeft <= 0 || mustEndNow());
       if (!isFinal && !isBoundOver) {
         const message = `${problem.message} The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.`;
         return { record: null, problem: { ...problem, message }, canCollectLater: true };
@@ -412,18 +415,19 @@ async function collect(
   options: {
     readonly askHost: AskHost | null;
     readonly bound: AbsoluteMonotonicDeadline | null;
+    readonly mustEndNow: () => boolean;
     readonly onRequest: () => void;
     readonly signal: AbortSignal;
   }
 ): Promise<HostResult | null> {
-  const { askHost, bound, onRequest, signal } = options;
+  const { askHost, bound, mustEndNow, onRequest, signal } = options;
   const { collectionId, request } = capture!;
   let result = settledResult(request.transfer);
   if (!result) {
     if (!askHost) return null;
     if (!askHost.exchange || !bound) throw new FilesNotTakenError('host_sent_nothing');
     result = await requestFiles(worker, request, {
-      ...{ collectionId, cursor, bound, onRequest, signal, exchange: askHost.exchange },
+      ...{ collectionId, cursor, bound, mustEndNow, onRequest, signal, exchange: askHost.exchange },
       checkValues: () => askHost.checkValues(uncollected),
     });
   }
@@ -447,19 +451,22 @@ async function requestFiles(
     readonly exchange: NanoHostObjectExchange;
     readonly checkValues: () => Promise<WorkerCheckValues | null>;
     readonly bound: AbsoluteMonotonicDeadline;
+    readonly mustEndNow: () => boolean;
     /** Runs right before the request goes out. A pass that has to wait first sends none. */
     readonly onRequest: () => void;
     readonly signal: AbortSignal;
   }
 ): Promise<HostResult> {
-  const { collectionId, cursor, exchange, bound, onRequest, signal } = options;
-  if (notBefore && Date.parse(notBefore) > Date.now())
-    throw new FilesNotTakenError('host_sent_nothing');
+  const { collectionId, cursor, exchange, bound, mustEndNow, onRequest, signal } = options;
+  const isTooEarly = notBefore !== null && Date.parse(notBefore) > Date.now();
+  // The last pass still finds out whether Core can read the credentials, because that is the reason to give.
+  if (isTooEarly && !mustEndNow()) throw new FilesNotTakenError('host_sent_nothing');
   const checkValues = await options.checkValues().catch((cause: unknown) => {
     signal.throwIfAborted();
     throw new FilesNotTakenError('check_values_closed', { cause });
   });
   if (!checkValues) throw new FilesNotTakenError('check_values_gone');
+  if (isTooEarly) throw new FilesNotTakenError('host_sent_nothing');
   const { storageRef, scopeDigest, workSlot, attachmentGeneration } = worker;
   const { sandboxRuntimeId, packageSnapshotId, attemptId } = worker;
   // A transfer that is still open keeps the baseline with which Core asked first.
