@@ -28,7 +28,8 @@ import type { GatewayModule } from './gateway.js';
 export function createKnowledgeModule(
   services: CoreServices,
   gateway: GatewayModule,
-  turns: AssistantTurns
+  turns: AssistantTurns,
+  bindKnowledgeScan: (scan: (() => void) | null) => void
 ): CoreModule {
   const notebook = createKnowledgeOperationImplementations({ dataRoot: services.dataRoot });
   const memory = createUserMemoryOperationImplementations({
@@ -68,8 +69,12 @@ export function createKnowledgeModule(
     },
     attention: createKnowledgeReviewAttentionSource(services.dataRoot),
     search: searchWorkspaceKnowledge(services.dataRoot),
-    start: daily.start,
+    start: () => {
+      bindKnowledgeScan(daily.scan);
+      daily.scan();
+    },
     stop: async () => {
+      bindKnowledgeScan(null);
       await daily.stop();
       await closeRetrievalServices();
       await shutdownFileWorker();

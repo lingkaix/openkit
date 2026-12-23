@@ -1,4 +1,7 @@
 // openkit-test-platform: posix
+// Anchors: docs/core/knowledge.md:145-147. The accepted section "Knowledge Manager daily maintenance"
+// in legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md. A scheduled run is the same
+// maintenance a person can ask for, at most once each UTC day, and a skip stays visible.
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -21,9 +24,8 @@ import {
 
 const DAY_MS = 86_400_000;
 const SCHEDULED = 'Knowledge Manager scheduled maintenance.';
-const WORKSPACE_MARK = 'do not invent sources';
-const USER_MARK = 'Memory overview';
-const SERVER_MARK = 'Do not learn from Workspace or User Threads.';
+const NO_AUTHORITY = 'Scheduled Workspace maintenance was skipped because there is no authority.';
+const PAUSED = 'Scheduled Workspace maintenance was skipped because work is paused.';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let provider: ModelProvider;
@@ -48,8 +50,6 @@ interface Day {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const marked = (text: string) => provider.requests.filter((request) => request.raw.includes(text));
 
 async function startDay(dataRoot: string, daysLater = 0): Promise<Day> {
   const core = await startCore({
@@ -184,11 +184,11 @@ afterAll(async () => {
 });
 
 it('asks for no maintenance while the daily schedule is off', async () => {
+  const before = provider.requests.length;
   const { core } = await startDay(await copyRoot(team.dataRoot));
   const deadline = Date.now() + 8_000;
   while (Date.now() < deadline) {
-    expect(marked(WORKSPACE_MARK)).toHaveLength(0);
-    expect(marked(USER_MARK)).toHaveLength(0);
+    expect(provider.requests).toHaveLength(before);
     await sleep(250);
   }
   await core.stop();
@@ -200,6 +200,7 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
       { name: 'knowledge_notebook_update', arguments: { summary: 'Nothing to change.' } },
     ],
   });
+  const before = provider.requests.length;
   const root = await copyRoot(team.dataRoot);
   await enableSchedule(root);
   let day = await startDay(root);
@@ -219,9 +220,7 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
     trigger: 'schedule',
     ownerScope: { kind: 'workspace', workspaceId: team.workspaceId },
   });
-  expect(marked(WORKSPACE_MARK)).toHaveLength(1);
-  expect(marked(USER_MARK)).toHaveLength(0);
-  expect(marked(SERVER_MARK)).toHaveLength(0);
+  expect(provider.requests).toHaveLength(before + 1);
   const skips = (await serverAudits(day.core)).filter(
     (event) => event.action === 'knowledge.maintenance.schedule'
   );
@@ -248,12 +247,12 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
       day.owner.session
     )
   );
-  const afterPerson = await runsOf(day);
-  expect(scheduled(afterPerson)).toHaveLength(1);
+  const personRuns = await runsOf(day);
+  expect(scheduled(personRuns)).toHaveLength(1);
   expect(
-    afterPerson.filter((run) => run.triggerSource?.summary === 'Knowledge maintenance.')
+    personRuns.filter((run) => run.triggerSource?.summary === 'Knowledge maintenance.')
   ).toHaveLength(1);
-  const calls = marked(WORKSPACE_MARK).length;
+  const afterPerson = provider.requests.length;
 
   await day.core.stop();
   day = await startDay(day.core.dataRoot);
@@ -262,8 +261,7 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
   while (Date.now() < quiet) {
     const runs = scheduled(await runsOf(day));
     expect(runs.length).toBeLessThanOrEqual(1);
-    expect(marked(WORKSPACE_MARK)).toHaveLength(calls);
-    expect(marked(USER_MARK)).toHaveLength(0);
+    expect(provider.requests).toHaveLength(afterPerson);
     if (runs.length === 1) seen = true;
     await sleep(250);
   }
@@ -274,7 +272,65 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
   const next = await untilScheduled(day, 2);
   expect(next).toHaveLength(2);
   expect(next.every((run) => run.status === 'completed')).toBe(true);
-  expect(marked(WORKSPACE_MARK)).toHaveLength(calls + 1);
-  expect(marked(USER_MARK)).toHaveLength(0);
+  expect(provider.requests).toHaveLength(afterPerson + 1);
+
+  const admin = await openSession(day.core, 'administrator');
+  ok(await day.core.call('user.disable', { targetUserId: team.owner.userId }, admin.session));
+  const held = provider.requests.length;
   await day.core.stop();
+  const lostCore = await startCore({
+    dataRoot: day.core.dataRoot,
+    mode: 'server',
+    identified: true,
+    daysLater: 2,
+  });
+  const lostUntil = Date.now() + 15_000;
+  while (Date.now() < lostUntil) {
+    expect(provider.requests).toHaveLength(held);
+    await sleep(250);
+  }
+  const lost = (await serverAudits(lostCore)).filter(
+    (event) => event.action === 'knowledge.maintenance.schedule' && event.summary === NO_AUTHORITY
+  );
+  expect(lost).toEqual([
+    expect.objectContaining({
+      outcome: 'denied',
+      actor: expect.objectContaining({ kind: 'system' }),
+    }),
+  ]);
+  await lostCore.stop();
 }, 240_000);
+
+it('records a pause and calls no model', async () => {
+  provider.answer = () => ({
+    toolCalls: [
+      { name: 'knowledge_notebook_update', arguments: { summary: 'Nothing to change.' } },
+    ],
+  });
+  const before = provider.requests.length;
+  const root = await copyRoot(team.dataRoot);
+  await enableSchedule(root);
+  const serverPath = join(root, 'config', 'server.jsonc');
+  const server = JSON.parse(await readFile(serverPath, 'utf8'));
+  server.security = { ...server.security, pauseAgentWork: true };
+  await writeFile(serverPath, JSON.stringify(server));
+  const { core } = await startDay(root);
+  const deadline = Date.now() + 15_000;
+  let paused = false;
+  while (Date.now() < deadline) {
+    expect(provider.requests).toHaveLength(before);
+    const events = (await serverAudits(core)).filter((event) => event.summary === PAUSED);
+    if (
+      events.length === 1 &&
+      events[0]?.outcome === 'failed' &&
+      events[0].actor.kind === 'system'
+    ) {
+      paused = true;
+      break;
+    }
+    await sleep(250);
+  }
+  expect(paused).toBe(true);
+  expect(provider.requests).toHaveLength(before);
+  await core.stop();
+}, 120_000);

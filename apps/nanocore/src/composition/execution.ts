@@ -103,6 +103,8 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly readTurnFacts: ReadTurnExecutionFacts;
   /** Runs admitted Worker Turns. */
   readonly turnExecution: TurnExecution;
+  /** The existing scan wakes one other pass. Null removes it. */
+  bindKnowledgeScan(scan: (() => void) | null): void;
 }
 
 /** Execution: Automations, Scheduler queue operations, Worker environments, and Worker execution loops. */
@@ -811,7 +813,15 @@ export function createExecutionModule(
 
   let automationScanTimer: ReturnType<typeof setInterval> | null = null;
   let automationScanInFlight: Promise<void> | null = null;
+  let knowledgeScan: (() => void) | null = null;
   const runScheduledScanTick = (): void => {
+    if (!shutdown.aborted) {
+      try {
+        knowledgeScan?.();
+      } catch (error) {
+        logRedactedErrorCause('knowledge_daily_maintenance_failed', error, {});
+      }
+    }
     if (shutdown.aborted || automationScanInFlight) return;
     automationScanInFlight = (async () => {
       try {
@@ -880,6 +890,9 @@ export function createExecutionModule(
   };
 
   return {
+    bindKnowledgeScan: (scan) => {
+      knowledgeScan = scan;
+    },
     owner: 'Execution',
     commandIntentChecks: {
       [DEFINITION_REVIEW]: async ({ workspaceId, governedIntent }, actor) => {

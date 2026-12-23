@@ -11,7 +11,7 @@ import type { GatewayModule } from '../composition/gateway.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { selectRoleModel } from '../internal-agents/assistant-answer.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
 import {
@@ -35,6 +35,7 @@ import {
   isScheduledMaintenance,
   noteScheduledMaintenance,
   releaseScheduledMaintenance,
+  takeScheduledModelStart,
 } from './knowledge-maintenance.js';
 import {
   type KnowledgeMaintenanceScheduleTurn,
@@ -53,7 +54,7 @@ const USER_INSTRUCTION =
   'Consolidate this User notebook and its admitted explicit personal information. Preserve human edits and keep the Memory overview current. Do not learn from Workspace Threads.';
 
 const ACTION = 'knowledge.maintenance.schedule';
-/** How long Core waits after a pass. The stored Turn, not this timer, decides the day. */
+/** How long after a pass the shared scan may look again. The stored Turn decides the day. */
 const IDLE_MS = 60_000;
 
 const NO_AUTHORITY = new Set([
@@ -83,7 +84,11 @@ interface Due {
 }
 
 const codeOf = (error: unknown): string | null => {
-  if (error instanceof OperationError || error instanceof StorageOperationRefusalError)
+  if (
+    error instanceof OperationError ||
+    error instanceof StorageOperationRefusalError ||
+    error instanceof TurnStartValidationError
+  )
     return error.code;
   return null;
 };
@@ -102,8 +107,10 @@ const dayOf = (now = new Date()): string => now.toISOString().slice(0, 10);
 export function createDailyKnowledgeMaintenance(services: CoreServices, gateway: GatewayModule) {
   const { dataRoot, mode, runtimeConfig, shutdown } = services;
   const reported = new Map<string, string>();
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
+  let scannedAt = 0;
+  let stopped = false;
+  const inflight = new Set<Promise<void>>();
 
   async function audit(
     due: Pick<Due, 'ownerScope' | 'userId' | 'kindLabel' | 'resource' | 'auditWorkspaceId'>,
@@ -353,24 +360,52 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         ? workspaceHistory(dataRoot, due.historyOwner.workspaceId, due.caller)
         : serverHistory(dataRoot, due.caller);
     const history = { ...opened, signal: shutdown };
-    const threads = (await listThreads(history)).filter(
+    let threads: Awaited<ReturnType<typeof listThreads>>;
+    try {
+      threads = await listThreads(history);
+    } catch (error) {
+      await audit(due, 'failed', 'the history could not be read', codeOf(error));
+      throw error;
+    }
+    const open = threads.filter(
       (thread) =>
         thread.entryPath === 'knowledge-manager' &&
         thread.name === due.threadName &&
         thread.status === 'active'
     );
     const turns: KnowledgeMaintenanceScheduleTurn[] = [];
-    for (const thread of threads) {
+    for (const thread of open) {
       if (shutdown.aborted) return turns;
-      for (const turn of await listThreadTurnMetadata(history, thread.id))
-        turns.push(projectTurn(turn, due.ownerScope));
+      try {
+        for (const turn of await listThreadTurnMetadata(history, thread.id))
+          turns.push(projectTurn(turn, due.ownerScope));
+      } catch (error) {
+        await audit(due, 'failed', 'the history could not be read', codeOf(error));
+        throw error;
+      }
     }
     return turns;
   }
 
-  async function runDue(due: Due): Promise<void> {
+  /**
+   * Retains the Turn, then hands back the model work.
+   * The scan does not wait for that work. A skip leaves no Turn.
+   */
+  async function prepareDue(due: Due) {
+    const selection = selectRoleModel(services, gateway, {
+      roleId: KNOWLEDGE_MANAGER_AGENT_ID,
+      userId: due.actor.userId,
+      ...(due.modelWorkspaceId ? { workspaceId: due.modelWorkspaceId } : {}),
+    });
+    if (!selection) {
+      await audit(due, 'failed', 'the model is not available');
+      return null;
+    }
     const requestId = uuidv5(JSON.stringify([due.command, due.ownerScope, dayOf()]));
     noteScheduledMaintenance(requestId);
+    const release = () => {
+      if (isScheduledMaintenance(requestId)) releaseScheduledMaintenance(requestId);
+    };
     try {
       await services.invoke(
         due.command,
@@ -381,39 +416,56 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         },
         { kind: 'public', actor: due.actor, signal: shutdown }
       );
+      release();
+      return null;
     } catch (error) {
-      if (shutdown.aborted) return;
       const code = codeOf(error);
-      if (code === 'agent_work_paused') return;
+      if (code === 'maintenance_retained') {
+        const start = takeScheduledModelStart(requestId);
+        return {
+          execute: () => {
+            const pending = (start?.() ?? Promise.resolve()).finally(release);
+            const settled = pending.catch((caught) => {
+              if (!shutdown.aborted)
+                logRedactedErrorCause('knowledge_daily_maintenance_failed', caught);
+            });
+            inflight.add(settled);
+            return settled.finally(() => inflight.delete(settled));
+          },
+          fail: () => undefined,
+        };
+      }
+      release();
+      if (shutdown.aborted) return null;
+      if (code === 'agent_work_paused') {
+        await audit(due, 'failed', 'work is paused', code);
+        return null;
+      }
       if (code === 'thread_busy') {
         await audit(due, 'failed', 'another run is active', code);
-        return;
+        return null;
       }
       if (code && NO_AUTHORITY.has(code)) {
         await audit(due, 'denied', 'there is no authority', code);
-        return;
+        return null;
       }
       logRedactedErrorCause('knowledge_daily_maintenance_failed', error);
       await audit(due, 'failed', null, code);
-    } finally {
-      // The model read this mark while the operation ran. It must not outlive the call.
-      if (isScheduledMaintenance(requestId)) releaseScheduledMaintenance(requestId);
+      return null;
     }
   }
 
   async function pass(): Promise<void> {
     if (shutdown.aborted) return;
-    try {
-      assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
-    } catch {
-      // The pause is already visible. This pass starts no Turn.
-      return;
-    }
     const due = await collect();
     if (due.length === 0 || shutdown.aborted) return;
-    // Role selection is the same one a person's request uses.
+    try {
+      assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+    } catch (error) {
+      for (const one of due) await audit(one, 'failed', 'work is paused', codeOf(error));
+      return;
+    }
     const byScope = new Map(due.map((one) => [scopeKey(one.ownerScope), one]));
-    const runs: Promise<void>[] = [];
     await scanDailyKnowledgeMaintenance({
       now: new Date().toISOString(),
       scopes: due.map((one) => ({ ownerScope: one.ownerScope, schedule: { enabled: true } })),
@@ -422,55 +474,38 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         if (!one) return [];
         return turnsOf(one);
       },
-      prepare: async (scope) => {
+      prepare: (scope) => {
         const one = byScope.get(scopeKey(scope.ownerScope));
         if (!one || shutdown.aborted) return null;
-        const selection = selectRoleModel(services, gateway, {
-          roleId: KNOWLEDGE_MANAGER_AGENT_ID,
-          userId: one.actor.userId,
-          ...(one.modelWorkspaceId ? { workspaceId: one.modelWorkspaceId } : {}),
-        });
-        if (!selection) {
-          await audit(one, 'failed', 'the model is not available');
-          return null;
-        }
-        return {
-          execute: () => {
-            const pending = runDue(one);
-            runs.push(pending);
-            return pending;
-          },
-          // runDue records the failure. A second record would hide which one happened.
-          fail: () => undefined,
-        };
+        return prepareDue(one);
       },
       onError: (error) => {
         if (!shutdown.aborted) logRedactedErrorCause('knowledge_daily_maintenance_failed', error);
       },
     });
-    // The scan starts each run on a later turn of the event loop. Wait until those starts are queued.
-    await Promise.resolve();
-    await Promise.all(runs);
   }
 
-  const run = (): void => {
+  /** One look, when the shared scan asks. A pass that is already going is left alone. */
+  function scan(): void {
+    if (stopped || shutdown.aborted || running) return;
+    const now = Date.now();
+    if (scannedAt !== 0 && now - scannedAt < IDLE_MS) return;
+    scannedAt = now;
     running = pass()
       .catch((error) => {
         if (!shutdown.aborted) logRedactedErrorCause('knowledge_daily_maintenance_failed', error);
       })
-      .then(() => {
-        if (shutdown.aborted) return;
-        timer = setTimeout(run, IDLE_MS);
-        timer.unref?.();
+      .finally(() => {
+        running = undefined;
       });
-  };
+  }
 
   return {
-    start: run,
+    scan,
     stop: async () => {
-      clearTimeout(timer);
+      stopped = true;
       await running;
-      clearTimeout(timer);
+      await Promise.all([...inflight]);
     },
   };
 }

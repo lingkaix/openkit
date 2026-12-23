@@ -235,16 +235,19 @@ const workspaceIdOf = (owner: ContentOwner): string | undefined =>
 
 /**
  * Request ids the daily pass is about to send.
- * Only that pass adds one, and only until its operation returns. A person cannot.
+ * Only that pass adds one, and only until the model has read it. A person cannot.
  */
 const scheduledMaintenanceRequestIds = new Set<string>();
+
+/** Model work for a Turn the daily pass has already retained. The pass takes each one once. */
+const scheduledModelStarts = new Map<string, () => Promise<void>>();
 
 /** Marks one maintenance request as started by the daily setting. */
 export function noteScheduledMaintenance(requestId: string): void {
   scheduledMaintenanceRequestIds.add(requestId);
 }
 
-/** Drops that mark. The caller does this after the operation returns, including when it fails. */
+/** Drops that mark. The caller does this after the model has read it, including when that fails. */
 export function releaseScheduledMaintenance(requestId: string): void {
   scheduledMaintenanceRequestIds.delete(requestId);
 }
@@ -252,6 +255,13 @@ export function releaseScheduledMaintenance(requestId: string): void {
 /** Whether this request id is the daily pass that is running now. */
 export function isScheduledMaintenance(requestId: string): boolean {
   return scheduledMaintenanceRequestIds.has(requestId);
+}
+
+/** Takes the model work for one retained daily Turn. A second take finds nothing. */
+export function takeScheduledModelStart(requestId: string): (() => Promise<void>) | undefined {
+  const start = scheduledModelStarts.get(requestId);
+  if (start) scheduledModelStarts.delete(requestId);
+  return start;
 }
 
 /** Gives the Knowledge Manager work on a notebook, and answers what became of it. */
@@ -703,13 +713,20 @@ export function createNotebookMaintenance(
       },
       { signal }
     );
+    const startModel = () =>
+      replayed
+        ? turns.ended(turn.id)
+        : turns.start(turn, history, {
+            name: KNOWLEDGE_MANAGER,
+            answer: (run) => maintain(home, run, task, asking, context),
+          });
+    // A daily Turn is already stored. The scan starts the model after it returns.
+    if (isScheduledMaintenance(requestId)) {
+      scheduledModelStarts.set(requestId, () => startModel().then(() => undefined));
+      throw new OperationError('maintenance_retained', 'The maintenance Turn is retained.', 409);
+    }
     // Nothing may be awaited before this: a repeat gets its reply later and must find the run.
-    if (!replayed)
-      void turns.start(turn, history, {
-        name: KNOWLEDGE_MANAGER,
-        answer: (run) => maintain(home, run, task, asking, context),
-      });
-    await turns.ended(turn.id);
+    await startModel();
     return resultOf(home, history, turn.id);
   };
 }
