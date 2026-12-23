@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { controlStoreFor } from '../storage/control-store.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { type GoalFact, goalState, readGoal } from '../storage/lifecycle-bindings-agents.js';
-import { runLifecycleTransition } from '../storage/lifecycle-commit-p03.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { stopAgent } from '../runtime/agent-stop.js';
+import { goalOperations } from '../runtime/goal-commands.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { stopAgent } from './agent-stop.js';
-import { goalOperations } from './goal-commands.js';
+import { controlStoreFor } from './control-store.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { type GoalFact, goalState, readGoal } from './lifecycle-bindings-agents.js';
+import { runLifecycleTransition } from './lifecycle-commit-p03.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const userId = 'usr_00000000-0000-7000-8000-000000000001';
 const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
@@ -34,12 +34,14 @@ async function setup(missingChild = false) {
   const view = (await client.write(target, goalOperations.ops['goal.create'], create)).value;
   const { goalId, threadId } = view.goal!;
   const subjectKey = { goalId, workspaceId };
-  if (missingChild)
+  if (missingChild) {
+    // A child citation whose Task record is absent. The owner has no operation that leaves one.
     workspace
       .prepare(
         'INSERT INTO goal_card_tasks(thread_id,goal_id,card_id,payload_json) VALUES(?,?,?,?)'
       )
       .run(allocateEntityId('th'), goalId, 'gc_test', '{}');
+  }
   const store = controlStoreFor(workspace);
   function stop() {
     store.write((tx) =>

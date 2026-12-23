@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
-import { createGate } from './gate.js';
+import { createGate, getGate } from './gate.js';
 import {
   getThread,
   getTurn,
@@ -488,10 +488,19 @@ it('ends the pending requests of a Turn that is stopped while it waits', async (
     'turn.completed',
   ]);
   expect(
-    fixture.workspace
-      .prepare(`SELECT state, ending, disposition FROM pending_requests WHERE request_id = ?`)
-      .get(requestId)
-  ).toEqual({ state: 'ended', ending: 'invalidated', disposition: 'denied-not-executed' });
+    await getGate(fixture.dataRoot, target, requestId, {
+      actorId: MEMBER.userId,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'pol_v1',
+      },
+    })
+  ).toMatchObject({
+    state: 'ended',
+    ending: 'invalidated',
+    disposition: 'denied-not-executed',
+  });
 });
 
 it('keeps server-owned History in the Core database under the same rules', async () => {

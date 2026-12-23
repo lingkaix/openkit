@@ -306,10 +306,8 @@ it('finds a request by its identity and offers it only to the person who decides
   const turnId = await startTurn();
   const requestId = allocateEntityId('ar');
   const requestItemId = allocateEntityId('it');
-  const revision = fixture.workspace
-    .prepare('SELECT revision FROM control_turns WHERE id = ?')
-    .pluck()
-    .get(turnId) as number;
+  // Birth writes revision 1 and the start writes the next one. The empty record that follows changes no Turn fact.
+  const revision = 2;
   await createGate(
     fixture.dataRoot,
     await workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' }),

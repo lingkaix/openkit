@@ -10,7 +10,7 @@ import {
   createCommandIntentCheck,
   passesCommandIntentCheck,
 } from './pending-request-operations.js';
-import { type CreateGateInput, createGate, withdrawGate } from './runtime/gate.js';
+import { type CreateGateInput, createGate, readGateLineage, withdrawGate } from './runtime/gate.js';
 import { workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
@@ -74,13 +74,8 @@ async function work(visibility: 'workspace' | 'private' = 'workspace') {
   return { threadId, turnId };
 }
 
-function turnRevision(turnId: string): number {
-  return (
-    fixture.workspace.prepare('SELECT revision FROM control_turns WHERE id = ?').get(turnId) as {
-      revision: number;
-    }
-  ).revision;
-}
+/** A Turn the owner has just started. Birth is revision 1 and the start is the next one. */
+const STARTED_TURN_REVISION = 2;
 
 /** Asks the owner for an approval, or for what `input` describes. */
 async function ask(
@@ -97,7 +92,7 @@ async function ask(
     requesterKind: 'worker',
     responsibleUserId: OWNER,
     expectedGeneration: 1,
-    expectedTurnRevision: turnRevision(turnId),
+    expectedTurnRevision: STARTED_TURN_REVISION,
     policyVersionId: 'pol_v1',
     ...(input.kind === 'user-input'
       ? {}
@@ -205,13 +200,19 @@ it('offers to approve a command only while the owner of the command permits it',
 it('leaves out a request that has an outcome', async () => {
   const run = await work();
   const gate = await ask(run);
+  const lineage = await readGateLineage(fixture.dataRoot, await target(), gate.requestId, {
+    actorId: OWNER,
+    actorAuthority: authority(OWNER),
+  });
+  const parentTurnRevision = lineage?.parentTurnRevision;
+  expect(parentTurnRevision).toEqual(expect.any(Number));
   await withdrawGate(fixture.dataRoot, await target(), {
     pendingRequestId: gate.requestId,
     workspaceId: fixture.workspaceId,
     threadId: run.threadId,
     expectedUpdatedAt: gate.updatedAt,
     expectedGeneration: 1,
-    expectedTurnRevision: turnRevision(run.turnId),
+    expectedTurnRevision: parentTurnRevision!,
     actorId: OWNER,
     actorAuthority: authority(OWNER),
     requestId: allocateEntityId('cap'),
