@@ -6,9 +6,7 @@ import { describe, expect, it } from 'vitest';
 import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { testEntityId } from '../test-support/entity-ids.js';
 import { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } from './access-token.js';
-import type { InsertOpenKitAccessTokenRecordInput } from './access-token-store.js';
 import { isCanonicalUserActive } from './canonical-user-records.js';
 import {
   insertOpenKitAccessTokenRecordInTx,
@@ -200,106 +198,6 @@ describe('canonical user lifecycle', () => {
       ).toEqual({
         id: 'usr_00000000-0000-745a-abae-746e1401d9c4',
       });
-    } finally {
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('S4P W7 — revoking one run-bound access token leaves another run token for the same user active while user disable revokes the entire authorized set', async () => {
-    const { revokeRunBoundAccessTokensInDb } = await import(
-      '../storage/access-token-revocation-records.js'
-    );
-    const root = mkdtempSync(join(tmpdir(), 'openkit-s4p-w7-run-token-'));
-    const coreDb = openCoreDb(root);
-    const tx = txAdapter(coreDb);
-    try {
-      applyMigrations(coreDb);
-      insertUser(coreDb);
-      const userId = 'usr_00000000-0000-745a-abae-746e1401d9c4';
-      const runToken = (run: 'a' | 'b'): InsertOpenKitAccessTokenRecordInput => ({
-        tokenId: testEntityId('tok', `w7-run-${run}`),
-        tokenHash: `sha256:${run.repeat(64)}`,
-        expiresAt: '2099-01-01T00:00:00.000Z',
-        issuedAt: '2026-10-20T00:00:00.000Z',
-        ownerUserId: userId,
-        scope: 'workspace',
-        workspaceIds: [],
-        issuerRef: { kind: 'user', id: userId },
-        runSubject: {
-          kind: 'automation',
-          id: testEntityId('auto', `w7-run-${run}`),
-          responsibleUserId: userId,
-          grants: [],
-          lineage: {
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            threadId: testEntityId('th', `w7-run-${run}`),
-            turnId: testEntityId('tu', `w7-run-${run}`),
-            launchId: testEntityId('launch', `w7-run-${run}`),
-            packageSnapshotId: `snapshot_w7_${run}`,
-          },
-          attemptId: `attempt_w7_${run}`,
-          planId: `plan_w7_${run}`,
-          grantId: `grant_w7_${run}`,
-          referenceId: `reference_w7_${run}`,
-          materialVersion: 1,
-          receiptId: `receipt_w7_${run}`,
-        },
-      });
-      const runA = runToken('a');
-      const runB = runToken('b');
-      coreDb.sqlite.transaction(() => {
-        insertOpenKitAccessTokenRecordInTx(tx, runA);
-        insertOpenKitAccessTokenRecordInTx(tx, runB);
-      })();
-      const standalone = insertOpenKitAccessTokenRecordInTx(tx, {
-        tokenId: allocateEntityId('tok'),
-        tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
-        issuedAt: '2026-10-20T00:00:00.000Z',
-        expiresAt: '2099-01-01T00:00:00.000Z',
-        ownerUserId: userId,
-        scope: 'server-admin',
-        workspaceIds: [],
-      });
-      coreDb.sqlite.transaction(() =>
-        revokeRunBoundAccessTokensInDb(
-          coreDb,
-          runA.runSubject!.attemptId,
-          '2026-10-20T00:30:00.000Z'
-        )
-      )();
-
-      const afterRunRevoke = coreDb.sqlite
-        .prepare(
-          'SELECT token_id AS tokenId, status, revoked_at AS revokedAt FROM openkit_access_tokens WHERE owner_user_id = ? ORDER BY token_id'
-        )
-        .all(userId) as Array<{ tokenId: string; status: string; revokedAt: string | null }>;
-      expect(afterRunRevoke.find((t) => t.tokenId === runA.tokenId)).toMatchObject({
-        status: 'revoked',
-        revokedAt: expect.any(String),
-      });
-      expect(afterRunRevoke.find((t) => t.tokenId === runB.tokenId)).toEqual({
-        tokenId: runB.tokenId,
-        status: 'active',
-        revokedAt: null,
-      });
-      expect(afterRunRevoke.find((t) => t.tokenId === standalone.tokenId)).toEqual({
-        tokenId: standalone.tokenId,
-        status: 'active',
-        revokedAt: null,
-      });
-
-      // Broader user disable still revokes every remaining authorized token (runB + standalone).
-      const disabled = coreDb.sqlite.transaction(() =>
-        disableCanonicalUserInTx(tx, userId, new Date('2026-10-20T01:00:00.000Z'))
-      )();
-      expect(disabled?.changed).toBe(true);
-      const afterDisable = coreDb.sqlite
-        .prepare(
-          'SELECT token_id AS tokenId, status FROM openkit_access_tokens WHERE owner_user_id = ? ORDER BY token_id'
-        )
-        .all(userId) as Array<{ tokenId: string; status: string }>;
-      expect(afterDisable.every((t) => t.status === 'revoked')).toBe(true);
     } finally {
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });

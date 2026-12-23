@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, readdir, writeFile } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -14,17 +14,8 @@ import {
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import {
-  assertCanonicalDirectoryAsync,
-  ensureCanonicalDirectoryAsync,
-  publishCanonicalPathAsync,
-  readCanonicalFileAsync,
-  syncCanonicalDirectoryAsync,
-  syncCanonicalTreeAsync,
-} from '@openkit/storage';
+import { assertCanonicalDirectoryAsync, readCanonicalFileAsync } from '@openkit/storage';
 import { z } from 'zod';
-import { OperationError } from '../operation-error-core.js';
-import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 
@@ -211,120 +202,6 @@ export function readWorkspaceCollection(
     isLink: row.is_link === 1,
     credentialCheck: 'passed',
   };
-}
-/** SQL candidate inventory only; each candidate still needs its original addressed retained proof. */
-type AcceptedCommitProofCandidate = {
-  schemaVersion: unknown;
-  kind: 'cursor' | 'collection';
-  storageRef: string;
-  identity: string;
-};
-
-/** Checks current or historical accepted commit context through the same validated durable readers used for replay. */
-export function workspaceSnapshotAcceptedCommitIsKnown(
-  tx: StorageReadTx,
-  workspaceId: string,
-  workSlot: string,
-  threadId: string,
-  commit: string
-): boolean {
-  const proofs = tx.all<AcceptedCommitProofCandidate>(
-    `SELECT schema_version AS schemaVersion, 'cursor' AS kind,
-      storage_ref AS storageRef, baseline_identity_json AS identity
-    FROM workspace_snapshot_cursors
-    WHERE workspace_id=? AND work_slot=? AND accepted_commit=?
-    UNION ALL
-    SELECT schema_version AS schemaVersion, 'collection' AS kind,
-      storage_ref AS storageRef, identity_json AS identity
-    FROM workspace_snapshot_collections WHERE workspace_id=? AND work_slot=?`,
-    workspaceId,
-    workSlot,
-    commit,
-    workspaceId,
-    workSlot
-  );
-  return proofs.some((proof) =>
-    acceptedCommitProofMatches(tx, workspaceId, workSlot, threadId, commit, proof)
-  );
-}
-
-/**
- * Reads all original cursor and historical collection proof candidates in bounded native key pages.
- * Complete selection precedes the original short-circuit predicate. Each addressed original record
- * still passes its existing retained, identity, digest and candidate-byte reader outside page SQL.
- */
-export function* workspaceSnapshotAcceptedCommitIsKnownSteps(
-  tx: StorageReadTx,
-  workspaceId: string,
-  workSlot: string,
-  threadId: string,
-  commit: string
-): Generator<void, boolean, void> {
-  const proofs: AcceptedCommitProofCandidate[] = [];
-  let afterCursor: string | undefined;
-  for (;;) {
-    const page = tx.all<AcceptedCommitProofCandidate>(
-      `SELECT schema_version AS schemaVersion, 'cursor' AS kind,
-        storage_ref AS storageRef, baseline_identity_json AS identity
-      FROM workspace_snapshot_cursors
-      WHERE workspace_id=? AND work_slot=? AND accepted_commit=?
-        ${afterCursor === undefined ? '' : 'AND storage_ref > ?'}
-      ORDER BY storage_ref LIMIT 128`,
-      workspaceId,
-      workSlot,
-      commit,
-      ...(afterCursor === undefined ? [] : [afterCursor])
-    );
-    if (!page.length) break;
-    proofs.push(...page);
-    afterCursor = page.at(-1)!.storageRef;
-    yield;
-  }
-  let afterCollection: { storageRef: string; collectionId: string } | undefined;
-  for (;;) {
-    const page = tx.all<AcceptedCommitProofCandidate & { collectionId: string }>(
-      `SELECT schema_version AS schemaVersion, 'collection' AS kind,
-        storage_ref AS storageRef, identity_json AS identity, collection_id AS collectionId
-      FROM workspace_snapshot_collections WHERE workspace_id=? AND work_slot=?
-        ${afterCollection ? 'AND (storage_ref > ? OR (storage_ref = ? AND collection_id > ?))' : ''}
-      ORDER BY storage_ref, collection_id LIMIT 128`,
-      workspaceId,
-      workSlot,
-      ...(afterCollection
-        ? [afterCollection.storageRef, afterCollection.storageRef, afterCollection.collectionId]
-        : [])
-    );
-    if (!page.length) break;
-    proofs.push(...page.map(({ collectionId: _collectionId, ...proof }) => proof));
-    const last = page.at(-1)!;
-    afterCollection = { storageRef: last.storageRef, collectionId: last.collectionId };
-    yield;
-  }
-  for (const proof of proofs) {
-    const known = acceptedCommitProofMatches(tx, workspaceId, workSlot, threadId, commit, proof);
-    yield;
-    if (known) return true;
-  }
-  return false;
-}
-
-/** Rechecks original retained authority after candidate selection, with no new cross-read snapshot. */
-function acceptedCommitProofMatches(
-  tx: StorageReadTx,
-  workspaceId: string,
-  workSlot: string,
-  threadId: string,
-  commit: string,
-  proof: AcceptedCommitProofCandidate
-): boolean {
-  return readRetainedV1(proof, () => {
-    const identity = WorkspaceCollectionIdentitySchema.parse(JSON.parse(proof.identity));
-    if (identity.threadId !== threadId) return false;
-    return proof.kind === 'cursor'
-      ? readWorkspaceSnapshotCursor(tx, { workspaceId, storageRef: proof.storageRef, workSlot })
-          ?.acceptedCommit === commit
-      : readWorkspaceCollection(tx, identity)?.result.acceptedCommit === commit;
-  });
 }
 
 /** Records only the exact first initialization authority; it names no accepted pair or captured head. */
@@ -574,139 +451,6 @@ export function acceptWorkspaceCapture(
   return receipt;
 }
 
-/** Links an existing destination's durable review to its exact immutable candidate. */
-export function linkWorkspaceSnapshotReview(
-  tx: StorageWriteTx,
-  identity: WorkspaceCollectionIdentity,
-  changeSetId: string
-): void {
-  const receipt = readWorkspaceCollection(tx, identity);
-  if (!receipt?.candidate) throw new Error('Workspace review has no committed candidate.');
-  const row = tx.get<{ change_set_id: string | null }>(
-    'SELECT change_set_id FROM workspace_snapshot_collections WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND collection_id = ?',
-    identity.workspaceId,
-    identity.storageRef,
-    identity.workSlot,
-    identity.collectionId
-  );
-  if (!row || (row.change_set_id !== null && row.change_set_id !== changeSetId))
-    throw new Error('Workspace collection review identity conflicts.');
-  tx.run(
-    'UPDATE workspace_snapshot_collections SET change_set_id = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND collection_id = ?',
-    changeSetId,
-    identity.workspaceId,
-    identity.storageRef,
-    identity.workSlot,
-    identity.collectionId
-  );
-}
-/** Reads a real collection-to-review relation; identifiers are never interpreted as authority. */
-function workspaceReviewCollection(
-  tx: StorageReadTx,
-  workspaceId: string,
-  changeSetId: string
-): WorkspaceCollectionOutcome | null {
-  const row = tx.get<{ schemaVersion: unknown; identity_json: string }>(
-    'SELECT schema_version AS schemaVersion, identity_json FROM workspace_snapshot_collections WHERE workspace_id = ? AND change_set_id = ?',
-    workspaceId,
-    changeSetId
-  );
-  return row
-    ? readRetainedV1(row, () =>
-        readWorkspaceCollection(
-          tx,
-          WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
-        )
-      )
-    : null;
-}
-/** Detects a later candidate whose immutable accepted base has already moved through apply. */
-export function workspaceSnapshotReviewIsStale(
-  tx: StorageReadTx,
-  workspaceId: string,
-  changeSetId: string
-): boolean {
-  const receipt = workspaceReviewCollection(tx, workspaceId, changeSetId);
-  if (!receipt) return false;
-  const cursor = readWorkspaceSnapshotCursor(tx, receipt.identity);
-  return (
-    !cursor ||
-    !sameWorkspaceSnapshot(
-      cursor.acceptedBase,
-      StoredWorkspaceSnapshotPairV1Schema.parse(receipt.result.acceptedBase)
-    )
-  );
-}
-/** Advances the accepted base only after the existing apply owner proves success; cursor stays independent. */
-export function acceptAppliedWorkspaceSnapshot(
-  tx: StorageWriteTx,
-  workspaceId: string,
-  changeSetId: string,
-  acceptedCommit: string | null
-): void {
-  const receipt = workspaceReviewCollection(tx, workspaceId, changeSetId);
-  if (!receipt) return;
-  const cursor = readWorkspaceSnapshotCursor(tx, receipt.identity);
-  const head = StoredWorkspaceSnapshotPairV1Schema.parse(receipt.result.head);
-  if (cursor && sameWorkspaceSnapshot(cursor.acceptedBase, head)) return;
-  if (workspaceSnapshotReviewIsStale(tx, workspaceId, changeSetId))
-    throw new OperationError(
-      'workspace_sync_review_failed',
-      'Workspace snapshot accepted base changed during apply.',
-      404
-    );
-  tx.run(
-    'UPDATE workspace_snapshot_cursors SET accepted_base_json = ?, accepted_commit = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
-    JSON.stringify(head),
-    acceptedCommit,
-    workspaceId,
-    receipt.identity.storageRef,
-    receipt.identity.workSlot
-  );
-}
-
-/** Rebinds the source-scan identity only while the same cursor has no accepted base or head. */
-export function continueUnacceptedWorkspaceBaselineIdentity(
-  tx: StorageWriteTx,
-  identity: WorkspaceCollectionIdentity,
-  expectedIdentityJson: string
-): void {
-  tx.run(
-    `UPDATE workspace_snapshot_cursors SET baseline_identity_json=?
-    WHERE workspace_id=? AND storage_ref=? AND work_slot=?
-      AND accepted_base_json IS NULL AND head_json IS NULL AND baseline_identity_json=?`,
-    JSON.stringify(identity),
-    identity.workspaceId,
-    identity.storageRef,
-    identity.workSlot,
-    expectedIdentityJson
-  );
-}
-
-/** Reads the original initialization lineage independently of later capture or apply heads. */
-export function readWorkspaceBaselineIdentity(
-  tx: StorageReadTx,
-  identity: Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'storageRef' | 'workSlot'>
-): WorkspaceCollectionIdentity | null {
-  const row = tx.get<{ schemaVersion: unknown; baseline_identity_json: string }>(
-    'SELECT schema_version AS schemaVersion, baseline_identity_json FROM workspace_snapshot_cursors WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
-    identity.workspaceId,
-    identity.storageRef,
-    identity.workSlot
-  );
-  return row
-    ? readRetainedV1(row, () =>
-        WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.baseline_identity_json))
-      )
-    : null;
-}
-
-/** A pre-effect refusal: retained capture authority forbids another scan or destructive cleanup. */
-export class WorkspaceCaptureRecoveryRequired extends Error {}
-
-/** Known publication failure with retained partial evidence; it says nothing about scan non-execution. */
-export class PreservedWorkspaceCaptureRefusal extends Error {}
-
 /** Closed capture source facts; SQL alone owns receipts, cursors and disposition. */
 export const RawWorkspaceCaptureV1Schema = z.object({
   identity: WorkspaceCollectionIdentitySchema,
@@ -735,13 +479,6 @@ function captureSourceRoot(workspaceRoot: string, identity: WorkspaceCollectionI
   if (!/^(turn-end|release|successor|launch)-[0-9a-f]{64}$/.test(identity.collectionId))
     throw new Error('Workspace capture requires an exact code-owned boundary key.');
   return join(workspaceRoot, 'evidence', 'backend', 'workspace-capture', identity.collectionId);
-}
-/** Revalidates bounded immutable source bytes against independently supplied original lineage. */
-export function readRawWorkspaceCapture(
-  dataRoot: string,
-  identity: WorkspaceCollectionIdentity
-): Promise<RawWorkspaceCapture | null> {
-  return readRawWorkspaceCaptureAt(join(dataRoot, 'workspaces', identity.workspaceId), identity);
 }
 
 /** Reads the same bytes from a Workspace that is not at its place, such as a copy. */
@@ -790,89 +527,6 @@ export async function readRawWorkspaceCaptureAt(
     throw new Error('Workspace capture source candidate digest conflicts.');
   return { ...source, candidate };
 }
-/** Adopts the private same-Data-Root export before SQL; failure keeps its remaining bytes and capacity fence. */
-export async function preserveRawWorkspaceCapture(input: {
-  dataRoot: string;
-  identity: WorkspaceCollectionIdentity;
-  result: Record<string, unknown>;
-  staged: { readonly bytes: Buffer; readonly path: string };
-  admission: FileStorageAdmission | undefined;
-}): Promise<RawWorkspaceCapture> {
-  const staged = input.staged;
-  const root = captureSourceRoot(
-    join(input.dataRoot, 'workspaces', input.identity.workspaceId),
-    input.identity
-  );
-  const existing = await readRawWorkspaceCapture(input.dataRoot, input.identity);
-  const source = RawWorkspaceCaptureV1Schema.parse({
-    identity: input.identity,
-    result: {
-      ...input.result,
-      collectedAt: existing?.result.collectedAt ?? new Date().toISOString(),
-    },
-  });
-  if (
-    staged.bytes.length !== source.result.byteLength ||
-    (await captureDigest(staged.bytes)) !== source.result.sha256
-  )
-    throw new Error('Workspace capture source contradicts its verified export.');
-  const serialized = Buffer.from(JSON.stringify(writeRetainedV1(source)));
-  if (serialized.length > 65_536 || !input.admission)
-    throw new Error('Workspace capture metadata capacity is unavailable.');
-  const reservation = await input.admission.reserveAsync({
-    stagingBytes: BigInt(serialized.length),
-    extractionBytes: 0n,
-    derivativeBytes: 0n,
-    publicationBytes: 65_536n,
-  });
-  let acknowledged = false;
-  let wroteMetadata = false;
-  const finishCapture = beginWorkspaceCaptureWrite(input.dataRoot, input.identity);
-  try {
-    if (existing) {
-      if (
-        !isDeepStrictEqual(existing.result, source.result) ||
-        !(await buffersEqualChunked(existing.candidate, staged.bytes))
-      )
-        throw new Error('Workspace capture source replay conflicts.');
-      await syncCanonicalTreeAsync(root);
-      await syncCanonicalDirectoryAsync(dirname(root));
-    } else {
-      await ensureCanonicalDirectoryAsync(dirname(root));
-      await assertCanonicalDirectoryAsync(dirname(staged.path));
-      if (!isDeepStrictEqual((await readdir(dirname(staged.path))).sort(), ['complete']))
-        throw new Error('Workspace capture staging inventory conflicts.');
-      wroteMetadata = true;
-      await writeFile(join(dirname(staged.path), 'collection.json'), serialized, {
-        flag: 'wx',
-        mode: 0o600,
-      });
-      reservation.recordWritten(serialized.length);
-      await reservation.assertAvailableAsync();
-      try {
-        await publishCanonicalPathAsync(dirname(staged.path), root);
-      } catch (error) {
-        const winner = await readRawWorkspaceCapture(input.dataRoot, input.identity);
-        if (
-          !winner ||
-          !isDeepStrictEqual(winner.result, source.result) ||
-          !(await buffersEqualChunked(winner.candidate, staged.bytes))
-        )
-          throw error;
-        await syncCanonicalTreeAsync(root);
-        await syncCanonicalDirectoryAsync(dirname(root));
-      }
-    }
-    await reservation.assertAvailableAsync();
-    acknowledged = true;
-    return { ...source, candidate: staged.bytes };
-  } finally {
-    finishCapture();
-    if (acknowledged || !wroteMetadata) {
-      reservation.release();
-    }
-  }
-}
 
 /** Computes a SHA-256 digest in bounded 64 KiB slices with cooperative event-loop yields. */
 async function captureDigest(bytes: Buffer): Promise<string> {
@@ -882,18 +536,6 @@ async function captureDigest(bytes: Buffer): Promise<string> {
     if (offset + 65_536 < bytes.length) await yieldToIo();
   }
   return `sha256:${hash.digest('hex')}`;
-}
-
-/** Compares two buffers for byte equality in bounded 64 KiB slices with cooperative yields. */
-async function buffersEqualChunked(left: Buffer, right: Buffer): Promise<boolean> {
-  if (left.length !== right.length) return false;
-  for (let offset = 0; offset < left.length; offset += 65_536) {
-    if (!left.subarray(offset, offset + 65_536).equals(right.subarray(offset, offset + 65_536))) {
-      return false;
-    }
-    if (offset + 65_536 < left.length) await yieldToIo();
-  }
-  return true;
 }
 
 type CaptureAnchor = Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'packageSnapshotId'>;
@@ -928,17 +570,5 @@ export function beginWorkspaceCaptureWrite(dataRoot: string, anchor: CaptureAnch
     activity.writers -= 1;
     release();
     leaveWorkspace();
-  };
-}
-
-/** Retains process-local ordering until the physical owner finishes the cleanup claim. */
-export function observeWorkspaceCaptureWrites(dataRoot: string, anchor: CaptureAnchor) {
-  const { activity, release } = retainCaptureActivity(dataRoot, anchor);
-  return {
-    checkpoint: () => {
-      const revision = activity.revision;
-      return () => activity.writers === 0 && activity.revision === revision;
-    },
-    release,
   };
 }

@@ -68,11 +68,7 @@ import {
   withTrackedFileWork,
 } from './storage/file-worker-client.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
-import {
-  CORE_CALLER,
-  type StorageCaller,
-  type UserStorageCaller,
-} from './storage/storage-caller.js';
+import { CORE_CALLER, type UserStorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,

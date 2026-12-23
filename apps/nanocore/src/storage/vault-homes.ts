@@ -1,7 +1,6 @@
 import { join } from 'node:path';
-import { setImmediate } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
-import { compareCodeUnits, isEntityId } from '@openkit/protocol';
+import { isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -14,12 +13,7 @@ import {
   readWorkspaceRegistryStatus,
 } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import {
-  closeVaultReaders,
-  releaseVaultReader,
-  sizeVaultReaderPool,
-  vaultHomeReader,
-} from './vault-home-readers.js';
+import { releaseVaultReader, vaultHomeReader } from './vault-home-readers.js';
 
 export type { CoreDb };
 export type VaultOwner = {
@@ -88,26 +82,6 @@ function withVaultHomeExclusions<T>(
     if (previous) repairExclusions.set(core, previous);
     else repairExclusions.delete(core);
   }
-}
-
-/** Database-internal boot seam. Yield between batches; never hold a read transaction. */
-export async function warmVaultHomes(core: CoreDb, routing: Routing) {
-  serving.set(core, routing);
-  let start = performance.now();
-  try {
-    for (const home of vaultHomes(core)) {
-      if (home.scope === 'server') continue;
-      probe(core, home, () => true);
-      if (performance.now() - start >= 4) {
-        await setImmediate();
-        start = performance.now();
-      }
-    }
-  } catch (error) {
-    serving.delete(core);
-    throw error;
-  }
-  return () => serving.delete(core);
 }
 
 function unavailable(core: CoreDb) {
@@ -335,54 +309,4 @@ function resolveHomeById(core: CoreDb, sql: string, id: string) {
 
 export function vaultRow(core: CoreDb, sql: string, id: string) {
   return resolveHomeById(core, sql, id);
-}
-
-export function orderVaultRows(rows: QueryRow[], key: string) {
-  // An incomplete move can leave two owners for one ID in the selected homes.
-  const seen = new Set<string>();
-  for (const row of rows) {
-    const id = String(row[key]);
-    if (seen.has(id)) throw new ControlStoreWorkerError('precondition', 'not-committed');
-    seen.add(id);
-  }
-  return rows.sort((a, b) => {
-    const x = String(a.created_at),
-      y = String(b.created_at);
-    return x === y ? compareCodeUnits(String(a[key]), String(b[key])) : x < y ? -1 : 1;
-  });
-}
-
-/** Warm the serving root before readiness. Report pressure without exposing tenant identities. */
-export async function prepareVaultHomes(
-  core: CoreDb,
-  admission: { closed: (workspaceId: string) => boolean; unavailable: () => Error }
-) {
-  const poolSize = await sizeVaultReaderPool();
-  let reason: string | undefined;
-  try {
-    const detach = await warmVaultHomes(core, {
-      ...admission,
-      inventory(homes) {
-        if (homes <= poolSize) {
-          reason = undefined;
-          return;
-        }
-        if (!reason)
-          console.warn(JSON.stringify({ event: 'openkit.vault.reader_overflow', homes, poolSize }));
-        reason = `Vault inventory uses on-demand readers: homes=${homes}, poolSize=${poolSize}.`;
-      },
-    });
-    return {
-      get reason() {
-        return reason;
-      },
-      close() {
-        detach();
-        closeVaultReaders(core.dataRoot);
-      },
-    };
-  } catch (error) {
-    closeVaultReaders(core.dataRoot);
-    throw error;
-  }
 }

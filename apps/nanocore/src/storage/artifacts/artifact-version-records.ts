@@ -307,4 +307,3 @@ export const NewArtifactContentSchema = z.union([
     })
     .strict(),
 ]);
-export type NewArtifactContent = z.infer<typeof NewArtifactContentSchema>;

@@ -1754,63 +1754,6 @@ function applyDraftsToConfigTree(
   };
 }
 
-/** Exact config-source selectors; native callers cannot choose a path or a User preference file. */
-export type RuntimeConfigPolicySourceOwner =
-  | { readonly kind: 'server' }
-  | { readonly kind: 'workspace'; readonly workspaceId: string };
-
-/**
- * Reads the original path-checked Server or Workspace source without constructing a runtime manager.
- * This is source inspection only; schemas, current loaded identity and authorization keep their owners.
- * @param dataRoot Actual bound product data root.
- * @param owner Exact Server or Workspace source owner.
- * @returns Original source bytes and their existing file revision projection.
- */
-export function readRuntimeConfigPolicySource(
-  dataRoot: string,
-  owner: RuntimeConfigPolicySourceOwner
-): RuntimeConfigFileReadResponse {
-  if (!dataRoot) {
-    throw new RuntimeConfigFileServiceError(
-      'config_data_root_required',
-      'Runtime config file management requires a data root.',
-      400
-    );
-  }
-  const id =
-    owner.kind === 'server'
-      ? 'server.jsonc'
-      : owner.kind === 'workspace'
-        ? `workspaces/${owner.workspaceId}/workspace.jsonc`
-        : null;
-  if (id === null) throw invalidPathError('unsupported config source');
-  const parsed = parseFileIdOrThrow(id);
-  const spec: RuntimeConfigFileSpec = {
-    ...parsed,
-    absolutePath:
-      parsed.kind === 'workspace'
-        ? join(dataRoot, 'workspaces', parsed.workspaceId!, 'config', 'workspace.jsonc')
-        : resolve(join(dataRoot, CONFIG_ROOT), parsed.relativePath),
-  };
-  const assertPath = (allowMissing = false) => {
-    wrapConfigFileOpError(() => {
-      if (parsed.kind === 'workspace') {
-        assertInsideWorkspaceConfigSourceRoot(
-          dataRoot,
-          parsed.workspaceId!,
-          spec.absolutePath,
-          allowMissing
-        );
-      } else {
-        assertInsideRuntimeConfigRoot(dataRoot, spec.absolutePath, allowMissing);
-      }
-    });
-  };
-  // Preserve the service's resolution check before its original missing-file/read check.
-  assertPath(true);
-  return readRuntimeConfigFileSpec(spec, assertPath);
-}
-
 /** One source-read body shared by the file service and closed native source selector. */
 function readRuntimeConfigFileSpec(
   spec: RuntimeConfigFileSpec,

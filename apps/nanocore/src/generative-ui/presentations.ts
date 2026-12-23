@@ -247,7 +247,10 @@ function ids({ input }: Publication) {
   };
 }
 /** The person that a Turn works for may publish on it, and of all agents only the one that it runs. */
-function maySend({ actor, agentId }: Publication['sender'], turnAgentId: string | null): boolean {
+function maySend(
+  { actor, agentId }: Publication['sender'],
+  turnAgentId: string | null | undefined
+): boolean {
   return (
     actor.kind === 'user' ||
     (actor.kind === 'agent' && [actor.id, agentId].every((id) => id === turnAgentId))

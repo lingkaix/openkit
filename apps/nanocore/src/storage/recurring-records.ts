@@ -2,13 +2,10 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   type ActorRef,
   deriveEntityId,
-  readRetainedV1,
   type WorkOwner,
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { sql } from 'drizzle-orm';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { z } from 'zod';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import {
@@ -21,7 +18,6 @@ import {
   schedulerQueueKey,
 } from '../scheduler-records.js';
 
-import type { WorkspaceDb } from './lifecycle-commit-p03.js';
 import {
   StoredRecurringExpiredRangeV1Schema,
   StoredRecurringOccurrenceV1Schema,
@@ -562,41 +558,6 @@ export function decideOccurrenceAdmission(input: {
         publicationIssue: 'turn_contradictory',
       };
   }
-}
-
-type Owner = Pick<WorkspaceDb, 'sqlite' | 'workspaceId'>;
-type Row = { schemaVersion: number; record_json: string };
-export function findOccurrence(
-  db: Owner,
-  key: { queueEntryId: string } | { scheduleId: string; eventKey: string }
-) {
-  const where =
-    'queueEntryId' in key
-      ? sql`queue_entry_id=${key.queueEntryId}`
-      : sql`schedule_id=${key.scheduleId} AND occurrence_key=${JSON.stringify(['event', key.eventKey])}`;
-  const row = drizzle(db.sqlite).get<Row>(
-    sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE ${where}`
-  );
-  if (!row) return null;
-  const r = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
-  if (
-    r.workspaceId !== db.workspaceId ||
-    ('eventKey' in key &&
-      (r.source.kind !== 'event' ||
-        key.eventKey !== r.source.eventKey ||
-        r.scheduleId !== key.scheduleId))
-  )
-    throw new Error('Occurrence scope mismatch.');
-  return r;
-}
-
-export function acceptedOccurrence(db: Owner, entry: CoreSchedulerQueueEntry) {
-  const r = findOccurrence(db, entry);
-  return r?.outcome?.kind === 'accepted' &&
-    r.initiatedBy === r.snapshot.actor.responsibleUserId &&
-    matchesOccurrence(r, entry)
-    ? r
-    : null;
 }
 
 /** Retained descriptive additions are ignored; unsupported required semantics fail closed. */

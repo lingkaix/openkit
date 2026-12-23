@@ -1,6 +1,6 @@
 import type { OperationInput } from '@openkit/app-api-schemas';
 import { isEntityId } from '@openkit/protocol';
-import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb } from '../storage/db.js';
 
 export interface CanonicalUserLookupRow {
@@ -45,22 +45,6 @@ export function isCanonicalUserActiveInTx(tx: StorageReadTx, userId: string): bo
     userId
   );
   return row?.status === 'active';
-}
-
-/** Records the active user's personal Workspace id inside the owning Core write transaction. */
-export function setUserPersonalWorkspaceIdInTx(
-  tx: StorageWriteTx,
-  userId: string,
-  workspaceId: string
-): void {
-  const changed = tx.run(
-    "UPDATE users SET personal_workspace_id = ? WHERE id = ? AND status = 'active'",
-    workspaceId,
-    userId
-  );
-  if (changed.changes !== 1) {
-    throw new Error('Personal Workspace requires an active canonical user.');
-  }
 }
 
 /**

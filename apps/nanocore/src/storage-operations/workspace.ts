@@ -16,10 +16,12 @@ import {
   readRetainedV1,
   type Thread,
   TurnIdSchema,
+  type TurnStatus,
   UserIdSchema,
   WorkspaceExportIdSchema,
   WorkspaceIdSchema,
   WorkspaceKindSchema,
+  type WorkspaceRecordSchema,
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -138,11 +140,6 @@ import {
   verifyServerWorkspaceBackupSealSync,
   workspaceBackupDir,
 } from '../storage/workspace-backup-bundle.js';
-import type {
-  WorkspaceProductProjectionInput,
-  WorkspaceProductProjectionResult,
-  WorkspaceProjectionArtifactOriginInput,
-} from '../storage/workspace-file-records.js';
 import {
   coreTarget,
   nanohostTarget,
@@ -152,6 +149,84 @@ import {
   readWorkspaceDeletionClosure,
   workspaceDeletionClosureRoot,
 } from '../workspace-deletion-evidence.js';
+
+/** Minimal serializable Artifact origin facts passed into off-Main Workspace product projections. */
+export interface WorkspaceProjectionArtifactOriginInput {
+  readonly id: string;
+  readonly originKind: 'imported' | 'turn-output';
+  readonly threadId: string | null;
+  readonly turnId: string | null;
+  readonly originThreadId: string | null;
+  readonly originTurnId: string | null;
+  readonly updatedAt: string;
+  readonly summary: string | null;
+}
+
+/** Input to the off-Main Storage Read Worker Workspace product projection. */
+export interface WorkspaceProductProjectionInput {
+  readonly workspaceId: string;
+  readonly mode: 'metadata' | 'list' | 'read' | 'dashboard';
+  readonly lifecycleState?:
+    | 'active'
+    | 'archiving'
+    | 'archived'
+    | 'restoring'
+    | 'deleted'
+    | undefined;
+  readonly viewer?: {
+    readonly userId: string;
+    readonly administratorEligible: boolean;
+    readonly personalWorkspaceId?: string | undefined;
+    readonly policy: PolicyDocumentV1 | null;
+    readonly hasPolicyProjection: boolean;
+    readonly policyUnavailable?: boolean | undefined;
+    readonly approvalDecisionAuthorized?: boolean | undefined;
+    readonly turnDecisionAuthorized?: boolean | undefined;
+    readonly artifactOrigins?: readonly WorkspaceProjectionArtifactOriginInput[] | undefined;
+  };
+}
+
+/** Fully materialized Workspace metadata + bounded projection returned by the Storage Read Worker. */
+export type WorkspaceProductProjectionResult =
+  | { readonly kind: 'missing' }
+  | {
+      readonly kind: 'ready';
+      readonly metadata: Omit<z.infer<typeof WorkspaceRecordSchema>, 'counts'>;
+      readonly totalThreadCount?: number | undefined;
+      readonly totalArtifactCount?: number | undefined;
+      readonly visibleThreadCount?: number | undefined;
+      readonly visibleOutputArtifactIds?: readonly string[] | undefined;
+      readonly dashboard?:
+        | {
+            readonly recentThreads: readonly Thread[];
+            readonly activeWork: readonly {
+              readonly threadId: string;
+              readonly title: string;
+              readonly status: TurnStatus;
+              readonly agentId: string | null;
+              readonly summary: string | null;
+              readonly updatedAt: string;
+            }[];
+            readonly recentCompletions: readonly {
+              readonly threadId: string;
+              readonly title: string;
+              readonly turnId: string;
+              readonly completedAt: string;
+              readonly artifactCount: number;
+              readonly summary: string | null;
+            }[];
+            readonly attentionNeeded: readonly {
+              readonly threadId: string;
+              readonly title: string;
+              readonly turnId: string;
+              readonly kind: 'approval' | 'question' | 'failed' | 'interrupted' | 'cancelled';
+              readonly itemId: string | null;
+              readonly summary: string;
+              readonly updatedAt: string;
+            }[];
+          }
+        | undefined;
+    };
 
 const WORKSPACE_INVITATION_DEFAULT_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 const CODE_DIGEST_PATTERN = /^[a-f0-9]{64}$/;

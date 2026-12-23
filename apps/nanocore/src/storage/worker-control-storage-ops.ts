@@ -891,18 +891,3 @@ export async function wasObservationReportedOffMain(
     { signal }
   );
 }
-
-/** Reads back all retained accepted `event_append` records for a Worker lineage across Core restart. */
-export async function readAcceptedWorkerEventsOffMain(
-  dataRoot: string,
-  lineage: z.output<typeof WorkerLineageSchema>,
-  signal?: AbortSignal
-): Promise<ReadonlyMap<number, string>> {
-  const rows = await getCoreStorageClient(dataRoot).read(
-    nanohostTarget(dataRoot),
-    ops.readAcceptedEvents,
-    { caller: CORE_CALLER, lineage },
-    { signal }
-  );
-  return new Map(rows.map((row) => [row.sequence, row.canonicalJson]));
-}

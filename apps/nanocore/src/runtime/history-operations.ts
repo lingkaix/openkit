@@ -25,7 +25,6 @@ import {
   listTurnEvents,
   listTurnItems,
   listTurnRows,
-  type RetainedTurnEvent,
   readActiveTurnRow,
   readItemEntry,
   readThreadRow,
@@ -431,6 +430,3 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
     },
   },
 });
-
-/** Event entries as the read operation returns them. */
-export type TurnEventEntry = HistoryEntry<RetainedTurnEvent>;

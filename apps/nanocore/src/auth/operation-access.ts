@@ -19,13 +19,6 @@ export type PublicOperationResolver =
   | 'path-workspace'
   | 'workspace-child-lineage';
 
-/** Authentication owners for non-Workspace public operations. */
-export type PublicOperationAuthentication =
-  | 'bootstrap-secret'
-  | 'canonical-user'
-  | 'deployment-admin'
-  | 'gateway-actor';
-
 /** Fields shared by every public-operation access declaration. */
 interface PublicOperationAccessBase {
   /** Whether the operation may mutate product state or cause an external effect. */
@@ -158,10 +151,6 @@ for (const [id, definition] of Object.entries(OPERATION_METADATA)) {
           }
   );
 }
-
-/** Canonical access metadata for every public App API and direct Core/Gateway operation. */
-export const PUBLIC_OPERATION_ACCESS: Readonly<Record<string, PublicOperationAccess>> =
-  Object.freeze(catalog);
 
 // These are defaults on the original operation, including its non-HTTP projections.
 // A request for approval is deliberately separate from a response to it.

@@ -1339,14 +1339,6 @@ export async function ensureLocalUserOffMain(
   return value;
 }
 
-export async function readLocalUserIdOffMain(dataRoot: string): Promise<string> {
-  return getCoreStorageClient(dataRoot).read(
-    coreStorageTarget(dataRoot),
-    identityStorageOps.localIdentityRead,
-    {}
-  );
-}
-
 export async function isCanonicalUserActiveOffMain(
   dataRoot: string,
   userId: string

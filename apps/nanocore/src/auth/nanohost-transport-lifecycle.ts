@@ -19,7 +19,6 @@ import {
   type NanoHostCredentialSinkPaths,
   readNanoHostCredentialSlotTokenId,
 } from './nanohost-transport-sink.js';
-import { evaluateNanoHostTransportTokenUsability } from './nanohost-transport-token.js';
 import {
   type NanoHostTransportTokenRecord,
   nanoHostTransportCommitState,
@@ -51,24 +50,6 @@ export interface AbortNanoHostTransportRotationResult {
   readonly predecessor: NanoHostTransportTokenRecord;
   /** Revoked successor Token record. */
   readonly successor: NanoHostTransportTokenRecord;
-}
-
-/** Input for fencing when a known Token is no longer usable. */
-export interface FenceNanoHostTransportOnTokenUnusableInput {
-  /** Configured NanoHost identity id whose live session may need fencing. */
-  readonly identityId: string;
-  /** Durable Token id to evaluate. */
-  readonly tokenId: string;
-  /** Evaluation clock. */
-  readonly now?: Date;
-}
-
-/** Result of an expiry/unusable fencing check. */
-export interface FenceNanoHostTransportOnTokenUnusableResult {
-  /** Whether the Token remains usable for authentication. */
-  readonly usable: boolean;
-  /** Whether an authoritative session was fenced by this call. */
-  readonly fenced: boolean;
 }
 
 const FENCING_CLOSE_TIMEOUT_MS = 10_000;
@@ -121,27 +102,6 @@ export async function fenceNanoHostTransportAuthority(
     { occurrenceId: closeIdentity.originalOccurrenceKey, closeIdentity }
   );
   if (outcome.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
-}
-
-/** Evaluates the existing retained Token at the same owner as its readiness record. */
-export async function fenceNanoHostTransportOnTokenUnusable(
-  storage: AdmittedNanoHostTransportStorage,
-  authority: NanoHostTransportSessionAuthority,
-  input: FenceNanoHostTransportOnTokenUnusableInput
-): Promise<FenceNanoHostTransportOnTokenUnusableResult> {
-  input = freezeEntry(input);
-  const record = await readFencingToken(storage, input.tokenId);
-  if (record && evaluateNanoHostTransportTokenUsability(record, input.now).usable) {
-    return { usable: true, fenced: false };
-  }
-  const hadAuthority = authority.authoritativeGeneration(input.identityId) !== null;
-  await fenceNanoHostTransportAuthority(
-    storage,
-    authority,
-    input.identityId,
-    (input.now ?? new Date()).toISOString()
-  );
-  return { usable: false, fenced: !record || hadAuthority };
 }
 
 /** Awaits the abort tuple before slot clear/discard; unknown submission never authorizes file deletion. */

@@ -52,7 +52,6 @@ import {
   freezeEntry,
   freezePlainEntryValue,
   type HostTenureBinding,
-  readClassifiedWriteInputDigest,
 } from '../storage/nanohost-transport-utils.js';
 
 /** Minimal Core data-root handle required by off-Main desired-object operations. */
@@ -81,8 +80,6 @@ const inFlightExchangeByConnection = new WeakMap<object, Promise<void>>();
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const EXCHANGE_WRITE_TIMEOUT_MS = 10_000;
 const EXCHANGE_TEMPORARY_RETRY_DELAY_MS = 25;
-
-export { readClassifiedWriteInputDigest };
 
 /**
  * Shared S4 validator for image settlement request IDs (64 lowercase hex), used at both

@@ -258,14 +258,3 @@ export class BetterAuthNativeError extends Error {
     this.name = 'BetterAuthNativeError';
   }
 }
-
-/** Matches only the declared public refusal without propagating native diagnostics. */
-export function isBetterAuthRefusal(
-  code: unknown,
-  message: unknown,
-  status: unknown
-): code is BetterAuthRefusalCode {
-  if (typeof code !== 'string' || !Object.hasOwn(BETTER_AUTH_REFUSALS, code)) return false;
-  const refusal = BETTER_AUTH_REFUSALS[code as BetterAuthRefusalCode];
-  return message === refusal.message && status === refusal.status;
-}

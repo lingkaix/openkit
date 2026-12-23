@@ -674,44 +674,4 @@ export async function findWorkspaceWorkInputRefOffMain(
   });
 }
 
-/** Resolves any frozen pending delivery batch for a Turn off-Main in the storage worker. */
-export async function readFrozenSchedulerInputForTurnOffMain(
-  dataRoot: string,
-  scope: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-): Promise<readonly FrozenSchedulerInputMember[] | null> {
-  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'read' });
-  return getCoreStorageClient(dataRoot).read(
-    target,
-    workspaceWorkInputsStorageOps.readFrozenForTurn,
-    scope
-  );
-}
-
-/** Reads and verifies the staged scheduler dispatch input text off-Main in the storage worker. */
-export async function readScheduledAdmissionTextOffMain(
-  dataRoot: string,
-  input: ReadDispatchInputPayload
-): Promise<string | null> {
-  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
-  return getCoreStorageClient(dataRoot).read(
-    target,
-    workspaceWorkInputsStorageOps.readDispatchInput,
-    input
-  );
-}
-
-/** Reads the original Task settlement snapshot bound to one Workspace Turn off-Main. */
-export async function readWorkspaceTaskSettlementForTurnOffMain(
-  dataRoot: string,
-  workspaceId: string,
-  turnId: string
-): Promise<WorkspaceTaskSettlementSnapshot | null> {
-  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-  return getCoreStorageClient(dataRoot).read(
-    target,
-    workspaceWorkInputsStorageOps.readTaskForTurn,
-    { workspaceId, turnId }
-  );
-}
-
 export type { WorkOwner };

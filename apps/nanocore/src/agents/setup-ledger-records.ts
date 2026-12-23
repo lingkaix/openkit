@@ -1,6 +1,5 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import type { z } from 'zod';
-import type { WorkspaceDb } from '../storage/db.js';
 import type { ResolvedAgentSetup } from './setup-resolver.js';
 import {
   StoredResolvedAgentSetupV1Schema,
@@ -52,81 +51,6 @@ export interface ResolvedAgentSetupRow {
 }
 
 /**
- * Reads one resolved setup record or throws when missing.
- *
- * @param workspaceDb Open workspace database.
- * @param workspaceId Workspace id.
- * @param recordId Setup record id.
- * @returns Stored record.
- */
-export function requireResolvedAgentSetup(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string,
-  recordId: string
-): ResolvedAgentSetupRecord {
-  const row = workspaceDb.sqlite
-    .prepare(
-      `SELECT
-        schema_version AS schemaVersion,
-        setup_record_id,
-        workspace_id,
-        turn_id,
-        request_id,
-        agent_id,
-        logical_model_id,
-        runtime_kind,
-        runtime_adapter,
-        required_features_json,
-        setup_json,
-        created_at
-       FROM resolved_agent_setups
-       WHERE workspace_id = ? AND setup_record_id = ?`
-    )
-    .get(workspaceId, recordId) as ResolvedAgentSetupRow | undefined;
-
-  if (!row) {
-    throw new Error(`Resolved agent setup not found: ${recordId}`);
-  }
-
-  return resolvedAgentSetupFromRow(row);
-}
-
-/**
- * Lists resolved setup records for workspace export.
- *
- * @param workspaceDb Open workspace database.
- * @param workspaceId Workspace id.
- * @returns Exportable setup records in stable storage order.
- */
-export function listExportableResolvedAgentSetups(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string
-): ResolvedAgentSetupRecord[] {
-  return (
-    workspaceDb.sqlite
-      .prepare(
-        `SELECT
-          schema_version AS schemaVersion,
-          setup_record_id,
-          workspace_id,
-          turn_id,
-          request_id,
-          agent_id,
-          logical_model_id,
-          runtime_kind,
-          runtime_adapter,
-          required_features_json,
-          setup_json,
-          created_at
-         FROM resolved_agent_setups
-         WHERE workspace_id = ?
-         ORDER BY created_at ASC, setup_record_id ASC`
-      )
-      .all(workspaceId) as ResolvedAgentSetupRow[]
-  ).map(resolvedAgentSetupFromRow);
-}
-
-/**
  * Maps one database row to a resolved setup record.
  *
  * @param row Resolved setup row.
@@ -150,16 +74,6 @@ export function resolvedAgentSetupFromRow(row: ResolvedAgentSetupRow): ResolvedA
     ),
     createdAt: row.created_at,
   }));
-}
-
-/** Validates the existing primary-key owner before replacement or an ignored import collision. */
-export function guardExistingResolvedAgentSetup(workspaceDb: WorkspaceDb, recordId: string): void {
-  const row = workspaceDb.sqlite
-    .prepare(
-      'SELECT *, schema_version AS schemaVersion FROM resolved_agent_setups WHERE setup_record_id = ?'
-    )
-    .get(recordId) as ResolvedAgentSetupRow | undefined;
-  if (row) resolvedAgentSetupFromRow(row);
 }
 
 /**

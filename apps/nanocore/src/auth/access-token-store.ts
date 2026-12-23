@@ -6,30 +6,6 @@ import type {
   OpenKitAccessTokenStatus,
 } from './access-token.js';
 
-/** Input for creating one durable OpenKit access-token record. */
-export interface CreateOpenKitAccessTokenRecordInput {
-  /** User id that owns the token. */
-  ownerUserId: string;
-  /** Actual issuance principal when the owning producer has proved it; never inferred from owner. */
-  issuerRef?: ControlAccessTokenIssuerRef | null;
-  /** Existing-record native client selection, never a public caller field. */
-  principalRef?: ControlAccessTokenPrincipalRef | null;
-  /** Token scope. */
-  scope: OpenKitAccessTokenScope;
-  /** Workspace ids bound to workspace-scoped tokens. */
-  workspaceIds: readonly string[];
-  /** Expiration timestamp. */
-  expiresAt: string;
-  /** Current time. */
-  now?: Date;
-  /** Optional deterministic token id for tests. */
-  tokenId?: string;
-  /** Optional deterministic token secret for tests. */
-  secret?: string;
-  /** Previous token id when this token replaces an older token. */
-  predecessorTokenId?: string | null;
-}
-
 /** Newly issued OpenKit access token. */
 export interface OpenKitAccessTokenIssueResult {
   /** Durable token id. */

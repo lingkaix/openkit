@@ -33,12 +33,6 @@ const MCP_TOOL_LIST_MAX_PAGES = 64;
 /** Product-safe process-local MCP server health. */
 export type WorkerMcpServerHealth = 'inactive' | 'starting' | 'ready' | 'degraded' | 'failed';
 
-/** P11: the composed, governed tool operation, not a raw MCP transport. */
-export interface GatewayPort<Input, Result> {
-  /** One-shot external contact; current authority, receipt and recovery stay with the owner. */
-  callTool(input: Input): Promise<Result>;
-}
-
 /** Upstream effect certainty attached to a failed MCP tool call. */
 export type WorkerMcpUpstreamEffect = 'not-contacted' | 'contacted' | 'unknown';
 

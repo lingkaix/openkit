@@ -74,26 +74,6 @@ export class WorkspaceStageReviewRefusal extends Error {
     super(`${prefixes[code]}: ${recordId}`);
   }
 }
-/** Closed non-secret transport representation of an original StageReview refusal. */
-export const ControlWorkspaceStageReviewRefusalSchema = z
-  .object({
-    operation: z.literal('workspace-stage-review'),
-    code: z.enum([
-      'input_missing',
-      'materialization_missing',
-      'lineage_conflict',
-      'review_conflict',
-      'manifest_conflict',
-      'changeset_conflict',
-      'staging_conflict',
-      'staging_missing',
-    ]),
-    recordId: z.string().min(1),
-    message: z.string(),
-    status: z.literal(409),
-  })
-  .strict()
-  .refine((value) => value.message === `${prefixes[value.code]}: ${value.recordId}`);
 
 /** Recognizes only exact original messages bound to this typed command's record identities. */
 export function stageReviewRefusal(

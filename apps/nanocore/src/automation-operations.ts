@@ -301,11 +301,3 @@ export function createAutomationOperationImplementations(
     await workspaceTarget(dataRoot, lineage.workspaceId, { access: 'read' });
   }
 }
-
-/** Reads only Automation ownership for the closed resolver before protected content admission. */
-export function readAutomationOperationLineage(
-  store: import('./lib/automation-store.js').AutomationStore | undefined,
-  id: string
-) {
-  return store?.getAutomationLineage(id) ?? null;
-}

@@ -696,18 +696,6 @@ export async function findSchedulerAdmissionForTurnOffMain(
   );
 }
 
-/** Lists all scheduler admission entries across statuses for one exact Turn off-Main. */
-export async function listSchedulerAdmissionsForTurnOffMain(
-  dataRoot: string,
-  lineage: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-): Promise<CoreSchedulerQueueEntry[]> {
-  return getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    schedulerStorageOps.listForTurn,
-    lineage
-  );
-}
-
 /** Lists all queued scheduler admission entries in FIFO order off-Main. */
 export async function listQueuedSchedulerAdmissionsOffMain(
   dataRoot: string

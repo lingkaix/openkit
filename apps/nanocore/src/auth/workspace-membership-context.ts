@@ -4,10 +4,7 @@ import type {
   WorkspaceMember,
   WorkspaceRegistryStatus,
 } from '@openkit/protocol/retained';
-import { asc, eq } from 'drizzle-orm';
 import { OperationError } from '../operation-error-core.js';
-import type { WorkspaceDb } from '../storage/lifecycle-commit-p03.js';
-import { workspaceInvitations, workspaceMembers } from '../storage/schema/workspace-membership.js';
 import type { OpenKitAccessTokenRecord } from './access-token-store.js';
 
 /** Durable Workspace DB row shape for one membership record. */
@@ -110,22 +107,6 @@ export interface WorkspaceAuthorityCoreSnapshot {
   readonly users: Readonly<Record<string, WorkspaceAuthorityUserFact>>;
   readonly tokensById: Readonly<Record<string, OpenKitAccessTokenRecord>>;
   readonly queriedTokenIds?: readonly string[] | undefined;
-}
-
-/** Typed parameters for the off-Main `core.workspace-authority-read` snapshot query. */
-export interface WorkspaceAuthorityWorkerQueryInput {
-  readonly mode: 'workspace' | 'all';
-  readonly selection: WorkspaceMembershipSelection;
-  readonly targetWorkspaceId?: string | undefined;
-  readonly afterWorkspaceId?: string | undefined;
-  readonly actor?: WorkspaceAuthorityActorInput | undefined;
-}
-
-/** Typed result of one page of the off-Main `core.workspace-authority-read` snapshot query. */
-export interface WorkspaceAuthorityWorkerQueryResult {
-  readonly snapshots: readonly WorkspaceMembershipSnapshot[];
-  readonly nextWorkspaceId?: string | undefined;
-  readonly authority?: WorkspaceAuthorityCoreSnapshot | undefined;
 }
 
 /** Request-scoped Worker-fetched membership & Core authority snapshots bound via AsyncLocalStorage. */
@@ -261,8 +242,8 @@ export interface WorkspaceMembershipSyncWriter {
 }
 
 const requestMembershipStorage = new AsyncLocalStorage<WorkspaceMembershipReadContext>();
-let registeredReader: WorkspaceMembershipSyncReader | null = null;
-let registeredWriter: WorkspaceMembershipSyncWriter | null = null;
+const registeredReader: WorkspaceMembershipSyncReader | null = null;
+const registeredWriter: WorkspaceMembershipSyncWriter | null = null;
 
 /** Bind one Worker result to this decision. A failed recheck cannot fall back to earlier facts. */
 export async function runWithWorkspaceMembershipContext<T>(
@@ -334,16 +315,6 @@ export function invalidateWorkspaceMembershipSnapshot(
   registeredReader?.closeHandle(dataRoot, workspaceId);
 }
 
-/** Registers the Worker-only (or test-support) Workspace DB reader without importing SQLite on Main. */
-export function registerWorkspaceMembershipReader(reader: WorkspaceMembershipSyncReader): void {
-  registeredReader = reader;
-}
-
-/** Registers the Worker-only (or test-support) Workspace DB writer without importing SQLite on Main. */
-export function registerWorkspaceMembershipWriter(writer: WorkspaceMembershipSyncWriter): void {
-  registeredWriter = writer;
-}
-
 /** Refuses unmigrated direct Workspace-DB membership writes once the single registered path is active. */
 export function requireWorkspaceMembershipWriter(): WorkspaceMembershipSyncWriter {
   if (!registeredWriter) {
@@ -391,25 +362,6 @@ export function resolveWorkspaceMembershipSnapshot(
   );
 }
 
-/** Resolves snapshots across all visible Workspaces using Worker-scanned context or Worker reader. */
-export function resolveAllWorkspaceMembershipSnapshots(
-  dataRoot: string,
-  visibleWorkspaces: readonly { readonly workspaceId: string; readonly generation: number }[],
-  selection?: WorkspaceMembershipSelection
-): WorkspaceMembershipSnapshot[] {
-  const results: WorkspaceMembershipSnapshot[] = [];
-  for (const entry of visibleWorkspaces) {
-    const snapshot = resolveWorkspaceMembershipSnapshot(
-      dataRoot,
-      entry.workspaceId,
-      entry.generation,
-      selection
-    );
-    if (snapshot) results.push(snapshot);
-  }
-  return results;
-}
-
 /** Projects one durable Workspace DB membership row with the Core registry owner id. */
 export function projectWorkspaceMemberRow(
   row: WorkspaceMemberRowData,
@@ -453,58 +405,4 @@ export function projectWorkspaceInvitationRow(
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   } as WorkspaceInvitation;
-}
-
-export const workspaceMemberReadColumns = {
-  workspace_id: workspaceMembers.workspaceId,
-  user_id: workspaceMembers.userId,
-  status: workspaceMembers.status,
-  invitation_id: workspaceMembers.invitationId,
-  joined_at: workspaceMembers.joinedAt,
-  removed_at: workspaceMembers.removedAt,
-  revision: workspaceMembers.revision,
-  created_at: workspaceMembers.createdAt,
-  updated_at: workspaceMembers.updatedAt,
-};
-
-export const workspaceInvitationReadColumns = {
-  invitation_id: workspaceInvitations.invitationId,
-  workspace_id: workspaceInvitations.workspaceId,
-  invitee_user_id: workspaceInvitations.inviteeUserId,
-  inviter_user_id: workspaceInvitations.inviterUserId,
-  code_digest: workspaceInvitations.codeDigest,
-  status: workspaceInvitations.status,
-  expires_at: workspaceInvitations.expiresAt,
-  accepted_at: workspaceInvitations.acceptedAt,
-  declined_at: workspaceInvitations.declinedAt,
-  revoked_at: workspaceInvitations.revokedAt,
-  revision: workspaceInvitations.revision,
-  created_at: workspaceInvitations.createdAt,
-  updated_at: workspaceInvitations.updatedAt,
-};
-
-/** Reads durable Workspace DB membership rows for W8 deletion closure via Drizzle (Identity owner). */
-export function listWorkspaceDeletionMembershipClosureRows(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string
-): WorkspaceMemberRowData[] {
-  return workspaceDb.db
-    .select(workspaceMemberReadColumns)
-    .from(workspaceMembers)
-    .where(eq(workspaceMembers.workspaceId, workspaceId))
-    .orderBy(asc(workspaceMembers.userId))
-    .all();
-}
-
-/** Reads durable Workspace DB invitation rows for W8 deletion closure via Drizzle (Identity owner). */
-export function listWorkspaceDeletionInvitationClosureRows(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string
-): WorkspaceInvitationRowData[] {
-  return workspaceDb.db
-    .select(workspaceInvitationReadColumns)
-    .from(workspaceInvitations)
-    .where(eq(workspaceInvitations.workspaceId, workspaceId))
-    .orderBy(asc(workspaceInvitations.invitationId))
-    .all();
 }

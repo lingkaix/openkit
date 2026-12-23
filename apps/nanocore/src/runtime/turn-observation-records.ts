@@ -1,16 +1,6 @@
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import {
-  CONTENT_BODY_LIMITS,
-  type ContentBody,
-  ContentBodySchema,
-  type ContentOwner,
-  fileContentBody,
-  inlineContentBody,
-  storeContentFile,
-} from '../storage/content-body.js';
-import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import type { ObservationTruncation } from '../storage/work-observation-collection.js';
+import { type ContentBody, ContentBodySchema } from '../storage/content-body.js';
 import { historyIntegrityError } from './history-records.js';
 
 /*

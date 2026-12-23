@@ -4,7 +4,6 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import type { CoreDb } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import type { Actor } from './identity.js';
 import {
   type ControlNanoHostTransportInput,
@@ -283,21 +282,6 @@ export async function submitNanoHostTransportEnrollment(
   return { record, secret, tokenId };
 }
 
-/** Atomically enrolls or reactivates the exact identity and first Token through the existing native owner. */
-export async function enrollNanoHostTransportIdentity(
-  storage: NanoHostTransportMutationStorage,
-  input: EnrollNanoHostTransportIdentityInput,
-  actor?: Actor
-): Promise<NanoHostTransportTokenIssueResult> {
-  const snapshot = { ...input, ...explicitClock(input.now) };
-  const authority = actor ? { ...actor } : undefined;
-  return submitNanoHostTransportEnrollment(
-    await prepareNanoHostTransportWriter(storage),
-    snapshot,
-    authority
-  );
-}
-
 /** Hash the presented secret before the Native transaction validates and records its use. */
 export async function verifyNanoHostTransportTokenRecord(
   storage: NanoHostTransportMutationStorage,
@@ -403,40 +387,6 @@ export async function submitNanoHostTransportDecommission(
   ).records;
 }
 
-/** Keeps the original cutover conditional so an already revoked predecessor cannot be revived. */
-export async function completeNanoHostTransportTokenCutover(
-  storage: NanoHostTransportMutationStorage,
-  predecessorTokenId: string,
-  options: { now?: Date } = {}
-): Promise<NanoHostTransportTokenRecord | null> {
-  return nativeResult(
-    await commitNanoHostTransportStage(storage, {
-      kind: 'cutover',
-      tokenId: predecessorTokenId,
-      ...options,
-      ...explicitClock(options.now),
-    }),
-    'record'
-  ).record;
-}
-
-/** Atomically revokes the successor and restores the predecessor before any external cleanup. */
-export async function abortNanoHostTransportTokenRotation(
-  storage: NanoHostTransportMutationStorage,
-  input: { predecessorTokenId: string; successorTokenId: string; now?: Date },
-  actor?: Actor,
-  beforeSubmit?: () => Promise<void>
-): Promise<{
-  predecessor: NanoHostTransportTokenRecord;
-  successor: NanoHostTransportTokenRecord;
-} | null> {
-  const snapshot = { ...input, ...explicitClock(input.now) };
-  const authority = actor ? { ...actor } : undefined;
-  const writer = await prepareNanoHostTransportWriter(storage);
-  await beforeSubmit?.();
-  return submitNanoHostTransportRotationAbort(writer, snapshot, authority);
-}
-
 /** Submits only the original abort tuple, preserving uncertainty until pending-process cleanup is decided. */
 export async function submitNanoHostTransportRotationAbort(
   writer: PreparedNanoHostTransportWriter,
@@ -472,9 +422,3 @@ export async function recordNanoHostTransportAudit(
   }
   nativeResult(await commitNanoHostTransportStage(writer, input), 'audit');
 }
-
-/** Injected credential inventory read bound to the admitted NanoHost owner. */
-export type NanoHostTransportTokenReader = () => StorageResult<
-  'nanohost',
-  readonly NanoHostTransportTokenRecord[]
->;

@@ -136,14 +136,7 @@ export interface TargetPublicationBarrier {
   listActiveConnections?(): readonly HostTenureBinding[];
 }
 
-let defaultRevokeConnectionCommands: ((connectionId: string) => number) | null = null;
-
-/** Registers the connection-command revocation callback without creating cross-module cycles. */
-export function registerDefaultRevokeConnectionCommands(
-  revoke: (connectionId: string) => number
-): void {
-  defaultRevokeConnectionCommands = revoke;
-}
+const defaultRevokeConnectionCommands: ((connectionId: string) => number) | null = null;
 
 /** Returns the registered connection-command revocation callback, if any. */
 export function getDefaultRevokeConnectionCommands(): ((connectionId: string) => number) | null {
@@ -274,61 +267,6 @@ export interface NanoHostAdmittedOwnerPort {
       readonly result: unknown;
     }>
   >;
-}
-
-const classifiedWriteInputDigests = new WeakMap<object, string>();
-
-/** Associates the exact deciding command `inputDigest` with a classified write error. */
-export function attachClassifiedWriteInputDigest(error: object, inputDigest: string): void {
-  if (typeof inputDigest === 'string' && inputDigest.length > 0) {
-    classifiedWriteInputDigests.set(error, inputDigest);
-  }
-}
-
-/** Reads the deciding command `inputDigest` associated with a classified write error. */
-export function readClassifiedWriteInputDigest(error: unknown): string {
-  if (!error || typeof error !== 'object') return '';
-  return classifiedWriteInputDigests.get(error) ?? '';
-}
-
-/** Exact persisted `control_execution_steps.state` domain values shared by image-intent admission. */
-export const CORE_IMAGE_INTENT_STEP_STATES = [
-  'intent',
-  'completed',
-  'failed',
-  'unknown',
-  'cancelled',
-] as const;
-
-export type CoreImageIntentStepState = (typeof CORE_IMAGE_INTENT_STEP_STATES)[number];
-
-/** Type guard verifying a persisted `control_execution_steps.state` matches the closed domain. */
-export function isCoreImageIntentStepState(value: unknown): value is CoreImageIntentStepState {
-  return (
-    typeof value === 'string' &&
-    (CORE_IMAGE_INTENT_STEP_STATES as readonly string[]).includes(value)
-  );
-}
-
-/** Typed admission result decided atomically inside the storage worker for `image-intent`. */
-export interface CoreImageIntentAdmissionResult {
-  readonly admission: 'fresh' | 'replay';
-  readonly stepState: CoreImageIntentStepState;
-  readonly invocationJson: string;
-}
-
-/** Validates and narrows one serialized `CoreImageIntentAdmissionResult` JSON object. */
-export function parseCoreImageIntentAdmissionResult(
-  raw: unknown
-): CoreImageIntentAdmissionResult | null {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const record = raw as Record<string, unknown>;
-  if (Object.keys(record).length !== 3) return null;
-  const { admission, stepState, invocationJson } = record;
-  if (admission !== 'fresh' && admission !== 'replay') return null;
-  if (!isCoreImageIntentStepState(stepState)) return null;
-  if (typeof invocationJson !== 'string' || invocationJson.length === 0) return null;
-  return { admission, stepState, invocationJson };
 }
 
 /** Pre-copy size and structure bounds enforced before copying caller entry data. */

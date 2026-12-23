@@ -163,21 +163,3 @@ export function listWorkspaceApplyPlans(
     .map((row) => StoredApplyPlanViewV1Schema.parse(readStoredApplyPlanV1(row)))
     .reverse();
 }
-
-/**
- * Lists durable workspace apply plans for export in stable dependency order.
- *
- * @param workspaceDb Open workspace-scope database handle.
- * @param workspaceId Workspace id.
- * @returns Exportable apply plans in oldest-first order.
- */
-export function listExportableWorkspaceApplyPlans(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string
-): WorkspaceApplyPlan[] {
-  const rows = workspaceDb.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion, payload_json
-    FROM workspace_apply_plans WHERE workspace_id=? ORDER BY created_at ASC, apply_plan_id ASC`)
-    .all(workspaceId) as WorkspaceApplyPlanRow[];
-  return rows.map(readStoredApplyPlanV1);
-}

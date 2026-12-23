@@ -1,34 +1,4 @@
 const REDACTED_VALUE = '[redacted]';
-const SENSITIVE_KEY_PATTERN =
-  /prompt|token|authorization|auth|api[-_]?key|envKey|secret|password|account|codexOAuthAccountSlotId/i;
-
-/**
- * Redacts a diagnostics value recursively.
- *
- * @param value Arbitrary diagnostics value.
- * @returns Redacted diagnostics value safe for app diagnostics and internal agent tools.
- */
-export function redactInternalAgentDiagnosticValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((entry) => redactInternalAgentDiagnosticValue(entry));
-  }
-  if (value && typeof value === 'object') {
-    const output: Record<string, unknown> = {};
-
-    for (const [key, nested] of Object.entries(value)) {
-      output[key] = SENSITIVE_KEY_PATTERN.test(key)
-        ? REDACTED_VALUE
-        : redactInternalAgentDiagnosticValue(nested);
-    }
-
-    return output;
-  }
-  if (typeof value === 'string') {
-    return redactInternalAgentText(value);
-  }
-
-  return value;
-}
 
 /**
  * Redacts sensitive substrings while preserving complete JSON values and opaque text.

@@ -32,7 +32,6 @@ import {
   type IdempotentCommandStoreLike,
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
-import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
 import { getThread, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import {
   cancelTurn,
@@ -1629,12 +1628,11 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
 
     // Composition A2: scheduler.retry and scheduler.cancel Audit records the acting member (NOT null, NOT original requestId)!
     const userTurnId = allocateEntityId('tu');
-    const stagedRef = await stageSchedulerStartInput(
-      dataRoot,
-      { workspaceId, threadId, turnId: userTurnId },
-      'req_orig_user_start',
-      'User staged prompt.'
-    );
+    const stagedRef = {
+      owner: { kind: 'workspace' as const, workspaceId },
+      inputId: deriveEntityId('it', ['task-user', userTurnId]),
+      digest: sha256Hex('User staged prompt.'),
+    };
     const userEntry = await enqueueSchedulerAdmissionOffMain(
       dataRoot,
       {

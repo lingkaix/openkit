@@ -4,7 +4,6 @@ import {
   assertWorkerRawOutputFinalStatusOffMain,
   assertWorkerRawOutputPosition,
   checkWorkerRawOutputAdmissionOffMain,
-  initializeWorkerRawOutputOffMain,
   invalidateWorkerRawOutputOffMain,
   MAX_WORKER_RAW_OUTPUT_BYTES,
   observeWorkerRawOutputOffMain,
@@ -17,14 +16,13 @@ import {
   type WorkerRawOutputScope,
   WorkerRawOutputStateSchema,
 } from '../capability/gateway-storage.js';
-import type { CapabilityLedgerOwner, StartedCapabilityCall } from '../capability/usage-ledger.js';
+import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { OperationError } from '../operation-error-core.js';
 
 export {
   assertWorkerRawOutputFinalStatusOffMain,
   assertWorkerRawOutputPosition,
   checkWorkerRawOutputAdmissionOffMain,
-  initializeWorkerRawOutputOffMain,
   invalidateWorkerRawOutputOffMain,
   MAX_WORKER_RAW_OUTPUT_BYTES,
   observeWorkerRawOutputOffMain,
@@ -161,63 +159,10 @@ function retiredSyncRawOutput(name: string): never {
   );
 }
 
-/** Retired sync helper: callers must use `initializeWorkerRawOutputOffMain`. */
-export function initializeWorkerRawOutput(
-  _db: CapabilityLedgerOwner,
-  _call: StartedCapabilityCall,
-  _scope: WorkerRawOutputScope
-): void {
-  retiredSyncRawOutput('initializeWorkerRawOutput');
-}
-
 /** Retired sync helper: callers must use `readWorkerRawOutputOffMain`. */
 export function readWorkerRawOutput(
   _db: CapabilityLedgerOwner,
   _scope: WorkerRawOutputScope
 ): { rawOutputBytes: number; exhausted: boolean } {
   retiredSyncRawOutput('readWorkerRawOutput');
-}
-
-/** Retired sync helper: callers must use `readWorkerRawOutputOffMain(..., { requireAvailable: true })`. */
-export function requireWorkerRawOutputAvailable(
-  _db: CapabilityLedgerOwner,
-  _scope: WorkerRawOutputScope
-): void {
-  retiredSyncRawOutput('requireWorkerRawOutputAvailable');
-}
-
-/** Retired sync helper: callers must use `invalidateWorkerRawOutputOffMain`. */
-export function invalidateWorkerRawOutputProof(
-  _db: CapabilityLedgerOwner,
-  _scope: WorkerRawOutputScope,
-  _callId: string
-): void {
-  retiredSyncRawOutput('invalidateWorkerRawOutputProof');
-}
-
-/** Retired sync helper: callers must use `settleWorkerRawOutputOffMain`. */
-export function settleWorkerRawOutput(
-  _db: CapabilityLedgerOwner,
-  _scope: WorkerRawOutputScope,
-  _callId: string,
-  _complete: boolean
-): void {
-  retiredSyncRawOutput('settleWorkerRawOutput');
-}
-
-/** Retired sync helper: callers must use `assertWorkerRawOutputFinalStatusOffMain`. */
-export function assertWorkerRawOutputFinalStatus(
-  _db: CapabilityLedgerOwner,
-  _scope: WorkerRawOutputScope,
-  _completion: boolean
-): void {
-  retiredSyncRawOutput('assertWorkerRawOutputFinalStatus');
-}
-
-/** Retired sync helper: callers must use `observeWorkerRawOutputOffMain`. */
-export function observeWorkerRawOutput(
-  _db: CapabilityLedgerOwner,
-  _input: WorkerRawOutputScope & { readonly callId: string } & WorkerRawOutputPosition
-): { rawOutputBytes: number; exhausted: boolean; chargedBytes: number } {
-  retiredSyncRawOutput('observeWorkerRawOutput');
 }

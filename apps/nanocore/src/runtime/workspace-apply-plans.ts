@@ -6,7 +6,6 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 
 export {
-  listExportableWorkspaceApplyPlans,
   listWorkspaceApplyPlans,
   StoredWorkspaceApplyPlanV1Schema,
 } from '../storage/workspace-apply-plan-records.js';

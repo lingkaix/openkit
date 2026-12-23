@@ -24,8 +24,6 @@ export const WORKSPACE_BACKUP_MAX_FILE_BYTES = 2_147_483_648;
 const MAX_TOTAL_BYTES = 34_359_738_368;
 const MAX_ENTRIES = 200_000;
 const MAX_METADATA_BYTES = 16_777_216;
-/** Single shared metadata ceiling for operational backup manifest/seal inspection (A-PRT-106). */
-export const WORKSPACE_BACKUP_MAX_METADATA_BYTES = MAX_METADATA_BYTES;
 const METADATA_FILES = new Set([WORKSPACE_BACKUP_MANIFEST_FILE, WORKSPACE_BACKUP_SEAL_FILE]);
 const textSchema = z.string().min(1);
 const integerSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
@@ -138,7 +136,6 @@ const KeptAsFoundSchema = z
     archive: z.object({ bytes: integerSchema, sha256: digestSchema }).passthrough(),
   })
   .passthrough();
-export type KeptAsFound = z.infer<typeof KeptAsFoundSchema>;
 
 /** The failed check that says that nobody can read the database of a kept state. */
 export const DATABASE_CHECK = 'database';

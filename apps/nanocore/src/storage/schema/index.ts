@@ -79,12 +79,6 @@ export {
   controlTurns,
   controlWorkspaces,
 } from './work-product.js';
-export type {
-  WorkerBackendSessionPlacement,
-  WorkerBackendSessionState,
-  WorkerBackendWorkspaceHandoffState,
-} from './worker-backend-sessions.js';
-export type { WorkerStorageBindingState } from './worker-storage-bindings.js';
 export { workerTurnCheckpoints } from './worker-turn-checkpoints.js';
 export { workspaceApplyPlans } from './workspace-apply-plans.js';
 export type { WorkspaceApplyResultStatus } from './workspace-apply-results.js';

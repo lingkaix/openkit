@@ -1,7 +1,6 @@
 import { OperationError } from '../operation-error.js';
 import type { AppDb } from '../storage/app-db.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import type { UserScope } from '../storage/user-memory-records.js';
+import type { CoreDb, UserScope, WorkspaceDb } from '../storage/db.js';
 
 export { IdempotencyKeyConflictError } from '../operation-error.js';
 export { commandInputHash } from '../storage/control-store-input.js';
@@ -69,50 +68,6 @@ export interface InflightIdempotentCommand {
   readonly inputHash: string;
   /** Shared command result promise. */
   readonly promise: Promise<unknown>;
-}
-
-/** Exact lineage used to locate one Worker Turn owned by `conversation.submit`. */
-export interface ConversationWorkerReceiptLineage {
-  /** Responsible product user. */
-  readonly actorId: string;
-  /** Workspace receiving the Worker Turn. */
-  readonly workspaceId: string;
-  /** Thread receiving the Worker Turn. */
-  readonly receivingThreadId: string;
-  /** Original conversation command request. */
-  readonly requestId: string;
-  /** Canonical conversation command input hash retained by the Worker checkpoint. */
-  readonly requestInputHash: string;
-  /** Worker Turn owned by the receipt. */
-  readonly turnId: string;
-}
-
-/**
- * Finds the unique conversation receipt that owns one selected Worker Turn.
- */
-export function findExactConversationWorkerOwnerReceipt(
-  store: IdempotentCommandStoreLike,
-  lineage: ConversationWorkerReceiptLineage
-): CommandRequestRecord | null {
-  const matches = store.listCommandRequests(lineage.workspaceId).filter((receipt) => {
-    const metadata = receipt.response.conversationMetadata;
-    return (
-      receipt.command === 'conversation.submit' &&
-      receipt.requestId === lineage.requestId &&
-      receipt.inputHash === lineage.requestInputHash &&
-      receipt.scope.actorId === lineage.actorId &&
-      receipt.scope.workspaceId === lineage.workspaceId &&
-      receipt.response.kind === 'turn' &&
-      receipt.response.id === lineage.turnId &&
-      metadata?.receivingWorkspaceId === lineage.workspaceId &&
-      metadata.receivingThreadId === lineage.receivingThreadId &&
-      metadata.resultKind === 'worker-turn' &&
-      metadata.status === 202 &&
-      metadata.downstream?.kind === 'task' &&
-      metadata.downstream.turnId === lineage.turnId
-    );
-  });
-  return matches.length === 1 ? matches[0]! : null;
 }
 
 /** Options accepted by the retired Main-thread idempotency wrapper. */

@@ -13,7 +13,6 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import type { TurnExecutor } from '../runtime/types.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import type { CoreDb } from '../storage/db.js';
 import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
@@ -114,7 +113,6 @@ export interface InboundCredentialOwners {
   readonly mode: CoreMode;
   readonly store?: WorkerRunTurnPort | undefined;
   readonly workerControlGateway?: WorkerControlGateway | undefined;
-  readonly turnExecutor?: TurnExecutor | undefined;
   readonly inflightCommands?: unknown;
   readonly interruptWorkerTurn?:
     | ((input: {

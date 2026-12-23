@@ -92,7 +92,7 @@ export async function arrangeGoalResult() {
   const refusals: unknown[] = [];
   const arranged = await arrangeGoals((request) => {
     const { goal } = recordOf(request);
-    const last = lastToolResult(request);
+    const last = lastToolResult(request) as { readonly code?: string } | undefined;
     if (goal.activePlanVersionId === null)
       return last ? { text: 'Proposed.' } : { toolCalls: [planFor(recordOf(request))] };
     if (last?.code) refusals.push(last.code);

@@ -99,22 +99,6 @@ export function activeLocalAiSupervisor(): LocalAiSupervisor | undefined {
   return active;
 }
 
-/** Closes the process-wide supervisor during shutdown. */
-export async function closeActiveLocalAiSupervisor(): Promise<void> {
-  const current = active;
-  active = undefined;
-  await current?.close();
-}
-
-/**
- * Points a local backend at a loopback server.
- * The active supervisor applies it immediately. A later supervisor applies it on creation.
- */
-export function attachLocalBackendLoopbackFixture(input: LocalAiLoopbackFixture): void {
-  rememberLoopbackFixture(input);
-  active?.attachLoopbackFixture(input);
-}
-
 /** Supervises local backends. Speech is the only process this phase starts. */
 export class LocalAiSupervisor {
   private readonly dataRoot: string;

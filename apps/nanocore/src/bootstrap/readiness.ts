@@ -47,22 +47,6 @@ export function refuseScope(dataRoot: string, failure: ScopeAdmissionFailure): v
   if (failure.check === 'retired' || !failures.has(key)) failures.set(key, failure);
 }
 
-/**
- * Names the Boot walk on a refusal its scoped owner recorded during that walk.
- * Retained recovery and retirement diagnoses keep their exact owner record.
- */
-export function attributeBootWalkStage(
-  dataRoot: string,
-  workspaceId: string,
-  stage: BootWorkspaceWalkStage
-): void {
-  const failures = scopeFailures.get(resolve(dataRoot));
-  const key = `workspace:${workspaceId}:authority`;
-  const current = failures?.get(key);
-  if (current && !current.stage && current.check !== 'recovery' && current.check !== 'retired')
-    failures!.set(key, { ...current, stage });
-}
-
 /** Returns bounded, owner-authored diagnoses for the existing authorized readiness projection. */
 export function scopeAdmissionFailures(dataRoot: string): readonly ScopeAdmissionFailure[] {
   return [...(scopeFailures.get(resolve(dataRoot))?.values() ?? [])];

@@ -18,7 +18,7 @@ import {
   type VaultCredentialExposureClass,
   VaultCredentialExposureClassSchema,
 } from '@openkit/protocol/retained';
-import type { CoreDb, WorkspaceDb } from './db.js';
+import type { CoreDb } from './db.js';
 import type {
   InjectionVisibility,
   VaultGrantLifetime,
@@ -35,7 +35,6 @@ import type {
   VaultUseResolvingPath,
 } from './schema/index.js';
 import {
-  orderVaultRows,
   type VaultOrigin,
   type VaultOwner,
   vaultOrigin,
@@ -223,88 +222,6 @@ export function getVaultReference(
     ? vaultRows(coreDb, referenceById, [referenceId], only)[0]
     : vaultRow(coreDb, referenceById, referenceId);
   return row ? mapVaultReferenceRow(row as unknown as VaultReferenceRow) : null;
-}
-
-/**
- * Lists vault references in deterministic order.
- *
- * @param coreDb Open Core database handle.
- * @param only Restrict enumeration to a known owner when inventory is scope-local.
- * @returns Stored vault reference records.
- */
-export function listVaultReferences(coreDb: CoreDb, only?: VaultOwner): VaultReferenceRecord[] {
-  return (
-    orderVaultRows(
-      vaultRows(coreDb, vaultReferenceSelectSql(), [], only),
-      'reference_id'
-    ) as unknown as VaultReferenceRow[]
-  ).map(mapVaultReferenceRow);
-}
-
-/**
- * Reads account-wide exhaustion without granting use or disclosing another Login's inventory.
- *
- * @param coreDb Canonical Login observation owner.
- * @param accountIds Trusted account keys from independently authorized Codex candidates.
- * @returns Only input accounts with a family's current-generation exhaustion observation.
- */
-export function readCurrentExhaustedLoginAccounts(
-  coreDb: CoreDb,
-  accountIds: ReadonlySet<string>
-): ReadonlySet<string> {
-  const exhausted = new Set<string>();
-  if (accountIds.size === 0) return exhausted;
-  const logins = listVaultReferences(coreDb).filter(
-    (reference) => reference.login?.provider === 'codex'
-  );
-  for (const accountId of accountIds) {
-    const references = logins.filter((reference) => reference.login?.accountId === accountId);
-    // A grant controls use, not the validity of an already accepted observation on its family.
-    if (
-      references.some(
-        (reference) =>
-          reference.login?.observations?.state === 'exhausted' &&
-          reference.login.observations.materialGeneration === reference.currentVersion
-      )
-    )
-      exhausted.add(accountId);
-  }
-  return exhausted;
-}
-
-/**
- * Lists workspace-owned vault references in deterministic order.
- *
- * @param coreDb Open Core database handle.
- * @param workspaceId Workspace id whose references should be listed.
- * @returns Stored workspace vault reference records.
- */
-export function listWorkspaceVaultReferences(
-  coreDb: CoreDb,
-  workspaceId: string
-): VaultReferenceRecord[] {
-  return (
-    vaultRows(coreDb, `${vaultReferenceSelectSql()} ORDER BY created_at,reference_id`, [], {
-      ownerScope: 'workspace',
-      workspaceId,
-    }) as unknown as VaultReferenceRow[]
-  ).map(mapVaultReferenceRow);
-}
-
-/**
- * Lists only the named User's references in the existing deterministic inventory order.
- *
- * @param coreDb Open Core database handle.
- * @param userId Exact canonical User owner.
- * @returns That User's non-secret reference metadata.
- */
-export function listUserVaultReferences(coreDb: CoreDb, userId: string): VaultReferenceRecord[] {
-  return (
-    vaultRows(coreDb, `${vaultReferenceSelectSql()} ORDER BY created_at,reference_id`, [], {
-      ownerScope: 'user',
-      userId,
-    }) as unknown as VaultReferenceRow[]
-  ).map(mapVaultReferenceRow);
 }
 
 /**
@@ -619,42 +536,6 @@ export function getVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord
   return row ? linkedVaultGrant(coreDb, row as unknown as VaultGrantRow) : null;
 }
 
-/**
- * Lists vault grants in deterministic order.
- *
- * @param coreDb Open Core database handle.
- * @param only Restrict enumeration to a known owner when inventory is scope-local.
- * @returns Stored vault grant records.
- */
-export function listVaultGrants(coreDb: CoreDb, only?: VaultOwner): VaultGrantRecord[] {
-  const selected = new Map<string, ReferenceReader>();
-  const rows = vaultRows(coreDb, vaultGrantSelectSql(), [], only, (origin, read) => {
-    selected.set(origin.id, { origin, read: (id) => read(referenceById, id) });
-  });
-  return (orderVaultRows(rows, 'grant_id') as unknown as VaultGrantRow[]).map((row) =>
-    linkedVaultGrant(coreDb, row, selected)
-  );
-}
-
-/**
- * Lists workspace-scoped vault grants for portable workspace export.
- *
- * @param coreDb Open Core database handle.
- * @param workspaceId Workspace id to export.
- * @returns Exportable non-secret vault grant records.
- */
-export function listExportableWorkspaceVaultGrants(
-  coreDb: CoreDb,
-  workspaceId: string
-): VaultGrantRecord[] {
-  return (
-    vaultRows(coreDb, `${vaultGrantSelectSql()} ORDER BY created_at,grant_id`, [], {
-      ownerScope: 'workspace',
-      workspaceId,
-    }) as unknown as VaultGrantRow[]
-  ).map(mapVaultGrantRow);
-}
-
 const referenceById = `${vaultReferenceSelectSql()} WHERE reference_id = ?`;
 type ReferenceReader = {
   origin: VaultOrigin;
@@ -693,24 +574,6 @@ function linkedVaultGrant(
     )
       throw new Error('Vault grant reference origin changed.');
   }
-  return grant;
-}
-
-/**
- * Reads one vault grant or throws a readable error.
- *
- * @param coreDb Open Core database handle.
- * @param grantId Vault grant id.
- * @returns Vault grant record.
- * @throws Error when the grant does not exist.
- */
-export function requireVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord {
-  const grant = getVaultGrant(coreDb, grantId);
-
-  if (!grant) {
-    throw new Error(`Vault grant not found: ${grantId}`);
-  }
-
   return grant;
 }
 
@@ -836,9 +699,6 @@ export function assertIssuance(value: unknown): asserts value is VaultGrantRecor
     throw new Error('Invalid canonical VaultGrant issuance.');
 }
 
-/** Database handle that can store vault use records. */
-export type VaultUseDb = CoreDb | WorkspaceDb;
-
 /** Durable non-secret vault use record. */
 export interface VaultUseRecord {
   /** Stable vault use id. */
@@ -929,98 +789,6 @@ export interface CreateVaultUseRecordInput {
   readonly auditEventId?: string | null;
   /** ISO timestamp when use was attempted. */
   readonly usedAt: string;
-}
-
-/**
- * Reads one vault use record by id.
- *
- * @param db Server- or workspace-scoped database handle.
- * @param useId Vault use id.
- * @returns Vault use record, or null.
- */
-export function getVaultUseRecord(db: VaultUseDb, useId: string): VaultUseRecord | null {
-  const row = db.sqlite.prepare(`${vaultUseSelectSql()} WHERE use_id = ?`).get(useId) as
-    | VaultUseRow
-    | undefined;
-
-  return row ? mapVaultUseRow(row) : null;
-}
-
-/**
- * Lists vault use records in deterministic order.
- *
- * @param db Server- or workspace-scoped database handle.
- * @returns Stored vault use records.
- */
-export function listVaultUseRecords(db: VaultUseDb): VaultUseRecord[] {
-  return (
-    db.sqlite
-      .prepare(`${vaultUseSelectSql()} ORDER BY used_at ASC, use_id ASC`)
-      .all() as VaultUseRow[]
-  ).map(mapVaultUseRow);
-}
-
-/**
- * Lists workspace-scoped vault use records for portable workspace export.
- *
- * @param db Workspace database handle.
- * @param workspaceId Workspace id to export.
- * @returns Exportable non-secret vault use records.
- */
-export function listExportableWorkspaceVaultUseRecords(
-  db: WorkspaceDb,
-  workspaceId: string
-): VaultUseRecord[] {
-  return (
-    db.sqlite
-      .prepare(
-        `${vaultUseSelectSql()} WHERE owner_scope = 'workspace' AND workspace_id = ? ORDER BY used_at ASC, use_id ASC`
-      )
-      .all(workspaceId) as VaultUseRow[]
-  ).map(mapVaultUseRow);
-}
-
-/**
- * Reads one vault use record or throws a readable error.
- *
- * @param db Server- or workspace-scoped database handle.
- * @param useId Vault use id.
- * @returns Vault use record.
- * @throws Error when the record does not exist.
- */
-export function requireVaultUseRecord(db: VaultUseDb, useId: string): VaultUseRecord {
-  const record = getVaultUseRecord(db, useId);
-
-  if (!record) {
-    throw new Error(`Vault use record not found: ${useId}`);
-  }
-
-  return record;
-}
-
-/**
- * Validates vault use owner-scope identity fields.
- *
- * @param db Server- or workspace-scoped database handle.
- * @param input Vault use creation input.
- * @throws Error when scope identity fields are inconsistent.
- */
-export function assertVaultUseScope(db: VaultUseDb, input: CreateVaultUseRecordInput): void {
-  if (input.ownerScope === 'server' && input.workspaceId) {
-    throw new Error('Server-scoped vault use records cannot include workspaceId.');
-  }
-
-  if (input.ownerScope === 'workspace' && !input.workspaceId) {
-    throw new Error('Workspace-scoped vault use records require workspaceId.');
-  }
-
-  if (db.scope === 'workspace' && input.ownerScope !== db.scope) {
-    throw new Error('Workspace database can only store workspace-scoped vault use records.');
-  }
-
-  if ('workspaceId' in db && input.workspaceId && input.workspaceId !== db.workspaceId) {
-    throw new Error('Workspace-scoped vault use records must match the database workspaceId.');
-  }
 }
 
 /**
@@ -1199,75 +967,6 @@ export interface CreateVaultInjectionPlanInput {
 }
 
 /**
- * Reads one injection plan by id.
- *
- * @param coreDb Open Core database handle.
- * @param planId Injection plan id.
- * @returns Injection plan record, or null.
- */
-export function getVaultInjectionPlan(
-  coreDb: CoreDb,
-  planId: string
-): VaultInjectionPlanRecord | null {
-  const row = coreDb.sqlite
-    .prepare(`${vaultInjectionPlanSelectSql()} WHERE plan_id = ?`)
-    .get(planId) as VaultInjectionPlanRow | undefined;
-
-  return row ? mapVaultInjectionPlanRow(row) : null;
-}
-
-/**
- * Lists injection plans in deterministic order.
- *
- * @param coreDb Open Core database handle.
- * @returns Stored injection plan records.
- */
-export function listVaultInjectionPlans(coreDb: CoreDb): VaultInjectionPlanRecord[] {
-  return (
-    coreDb.sqlite
-      .prepare(`${vaultInjectionPlanSelectSql()} ORDER BY created_at ASC, plan_id ASC`)
-      .all() as VaultInjectionPlanRow[]
-  ).map(mapVaultInjectionPlanRow);
-}
-
-/**
- * Lists injection plans linked to exported workspace vault grants.
- *
- * @param coreDb Open Core database handle.
- * @param grantIds Exported grant ids.
- * @returns Exportable non-secret injection plan records.
- */
-export function listExportableVaultInjectionPlans(
-  coreDb: CoreDb,
-  grantIds: readonly string[]
-): VaultInjectionPlanRecord[] {
-  const grantIdSet = new Set(grantIds);
-
-  return listVaultInjectionPlans(coreDb).filter((plan) => grantIdSet.has(plan.grantId));
-}
-
-/**
- * Reads one injection plan or throws a readable error.
- *
- * @param coreDb Open Core database handle.
- * @param planId Injection plan id.
- * @returns Injection plan record.
- * @throws Error when the plan does not exist.
- */
-export function requireVaultInjectionPlan(
-  coreDb: CoreDb,
-  planId: string
-): VaultInjectionPlanRecord {
-  const plan = getVaultInjectionPlan(coreDb, planId);
-
-  if (!plan) {
-    throw new Error(`Injection plan not found: ${planId}`);
-  }
-
-  return plan;
-}
-
-/**
  * Validates injection visibility target fields.
  *
  * @param input Injection plan creation input.
@@ -1288,29 +987,6 @@ export function assertVaultInjectionPlanTargets(input: CreateVaultInjectionPlanI
   ) {
     throw new Error('Gateway-only injection plans cannot include runtime targets.');
   }
-}
-
-/**
- * Returns the common injection plan SELECT clause.
- *
- * @returns SQL SELECT fragment.
- */
-export function vaultInjectionPlanSelectSql(): string {
-  return `SELECT
-    plan_id,
-    grant_id,
-    package_snapshot_id,
-    capability_id,
-    injection_visibility,
-    target_path,
-    target_env_var_name,
-    expiration_behavior,
-    revocation_behavior,
-    redaction_rule,
-    backend_capability_requirement,
-    status,
-    created_at
-    FROM vault_injection_plans`;
 }
 
 /**
@@ -1413,98 +1089,6 @@ export interface CreateVaultInjectionReceiptInput {
 }
 
 /**
- * Reads one injection receipt by id.
- *
- * @param coreDb Open Core database handle.
- * @param receiptId Injection receipt id.
- * @returns Injection receipt record, or null.
- */
-export function getVaultInjectionReceipt(
-  coreDb: CoreDb,
-  receiptId: string
-): VaultInjectionReceiptRecord | null {
-  const row = coreDb.sqlite
-    .prepare(`${vaultInjectionReceiptSelectSql()} WHERE receipt_id = ?`)
-    .get(receiptId) as VaultInjectionReceiptRow | undefined;
-
-  return row ? mapVaultInjectionReceiptRow(row) : null;
-}
-
-/**
- * Lists injection receipts in deterministic order.
- *
- * @param coreDb Open Core database handle.
- * @returns Stored injection receipt records.
- */
-export function listVaultInjectionReceipts(coreDb: CoreDb): VaultInjectionReceiptRecord[] {
-  return (
-    coreDb.sqlite
-      .prepare(`${vaultInjectionReceiptSelectSql()} ORDER BY injected_at ASC, receipt_id ASC`)
-      .all() as VaultInjectionReceiptRow[]
-  ).map(mapVaultInjectionReceiptRow);
-}
-
-/**
- * Lists injection receipts linked to exported injection plans.
- *
- * @param coreDb Open Core database handle.
- * @param planIds Exported injection plan ids.
- * @returns Exportable non-secret injection receipt records.
- */
-export function listExportableVaultInjectionReceipts(
-  coreDb: CoreDb,
-  planIds: readonly string[]
-): VaultInjectionReceiptRecord[] {
-  const planIdSet = new Set(planIds);
-
-  return listVaultInjectionReceipts(coreDb).filter((receipt) => planIdSet.has(receipt.planId));
-}
-
-/**
- * Reads one injection receipt or throws a readable error.
- *
- * @param coreDb Open Core database handle.
- * @param receiptId Injection receipt id.
- * @returns Injection receipt record.
- * @throws Error when the receipt does not exist.
- */
-export function requireVaultInjectionReceipt(
-  coreDb: CoreDb,
-  receiptId: string
-): VaultInjectionReceiptRecord {
-  const receipt = getVaultInjectionReceipt(coreDb, receiptId);
-
-  if (!receipt) {
-    throw new Error(`Injection receipt not found: ${receiptId}`);
-  }
-
-  return receipt;
-}
-
-/**
- * Returns the common injection receipt SELECT clause.
- *
- * @returns SQL SELECT fragment.
- */
-export function vaultInjectionReceiptSelectSql(): string {
-  return `SELECT
-    receipt_id,
-    plan_id,
-    grant_id,
-    launch_id,
-    capability_call_id,
-    backend_summary,
-    injected_at,
-    expires_at,
-    attempt_id,
-    exposure_class,
-    exposure_ended_at,
-    revocation_status,
-    audit_event_id
-    FROM vault_injection_receipts`;
-}
-
-/**
  * Maps one storage row into an injection receipt record.
  *
  * @param row SQLite injection receipt row.
@@ -1529,9 +1113,6 @@ export function mapVaultInjectionReceiptRow(
     revocationStatus: row.revocation_status,
   };
 }
-
-/** Exact grant set already admitted by the grant or reference revocation owner. */
-export type ReceiptRevocationTarget = { grantId: string } | { referenceId: string };
 
 import { z } from 'zod';
 
@@ -1583,23 +1164,6 @@ export const VaultEpochPlacementSchema = z.strictObject({
   runtimeTargetId: z.string().min(1).max(512),
   physicalEpoch: z.string().min(1).max(512),
   generation: z.string().min(1).max(512),
-});
-
-export type VaultEpochPlacement = z.infer<typeof VaultEpochPlacementSchema>;
-
-export const NanoHostEpochInvalidationSchema = z.strictObject({
-  deploymentId: VaultEpochPlacementSchema.shape.deploymentId,
-  sourceOwner: z.literal('nanohost'),
-  verb: z.literal('fence-vault-epoch'),
-  occurrenceKey: z.string().min(1).max(4096),
-  requestId: z.uuid(),
-  expectedGeneration: VaultEpochPlacementSchema.shape.generation,
-  inputDigest: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/),
-  target: z.strictObject({
-    runtimeTargetId: VaultEpochPlacementSchema.shape.runtimeTargetId,
-    physicalEpoch: VaultEpochPlacementSchema.shape.physicalEpoch,
-    holderReceiptIds: z.array(z.string().min(1).max(4096)).max(4096),
-  }),
 });
 
 const writerGeneration = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -1758,37 +1322,6 @@ export const VaultReferenceRecordSchema = z
         message: 'Harness Logins require a canonical User-owned reference.',
       });
   }) satisfies z.ZodType<VaultReferenceRecord>;
-/** Complete retained grant facts; imported history remains descriptive only. */
-export const VaultGrantRecordSchema = z
-  .object({
-    ...grantFields,
-    workspaceId: nullableString,
-    userId: nullableString,
-    subjectSummary: nullableString,
-    targetAgentId: nullableString,
-    targetLaunchId: nullableString,
-    targetCapabilityId: nullableString,
-    policyDecisionId: nullableString,
-    approvalId: nullableString,
-    expiresAt: nullableString,
-    issuance: z.enum(['target', 'imported-history']),
-    status: z.enum(['active', 'revoked', 'expired']),
-    createdAt: z.string(),
-  })
-  .omit({ now: true }) satisfies z.ZodType<VaultGrantRecord>;
-/** Complete original Use row, including the consuming lineage. */
-export const VaultUseRecordSchema = z.object({
-  ...useFields,
-  workspaceId: nullableString,
-  materialVersion: z.number().nullable(),
-  grantId: nullableString,
-  planId: nullableString,
-  receiptId: nullableString,
-  launchId: nullableString,
-  capabilityCallId: nullableString,
-  failureCode: nullableString,
-  auditEventId: nullableString,
-}) satisfies z.ZodType<VaultUseRecord>;
 /** Complete retained plan, preserving the original lifecycle and clock on replay. */
 export const VaultInjectionPlanRecordSchema = z
   .object({
@@ -1801,17 +1334,6 @@ export const VaultInjectionPlanRecordSchema = z
     createdAt: z.string(),
   })
   .omit({ now: true }) satisfies z.ZodType<VaultInjectionPlanRecord>;
-/** Complete original delivery lineage, including later revocation on replay. */
-export const VaultInjectionReceiptRecordSchema = z.object({
-  ...receiptFields,
-  launchId: nullableString,
-  capabilityCallId: nullableString,
-  expiresAt: nullableString,
-  attemptId: ExecutionAttemptIdSchema.nullable(),
-  exposureClass: VaultCredentialExposureClassSchema.nullable(),
-  exposureEndedAt: z.string().datetime().nullable(),
-  auditEventId: nullableString,
-}) satisfies z.ZodType<VaultInjectionReceiptRecord>;
 
 /** Existing administrator action names; neither arbitrary Audit nor a new operation family. */
 export const VAULT_ADMIN_ACTIONS = [
@@ -1989,11 +1511,9 @@ export const VaultBindingRequesterSchema = z.discriminatedUnion('kind', [
   vaultRequester.options[0].extend({ actorRef: ActorRefSchema }),
   vaultRequester.options[1].extend({ actor: ActorRefSchema }),
 ]);
-export type VaultBindingRequester = z.infer<typeof VaultBindingRequesterSchema>;
 export const VaultBindingCoreAuthoritySchema = z
   .object({ workspaceId: z.string(), requester: VaultBindingRequesterSchema, revision: z.string() })
   .strict();
-export type VaultBindingCoreAuthority = z.infer<typeof VaultBindingCoreAuthoritySchema>;
 /** Original canonical execution coordinates; no header, token, material or carried allow decision. */
 export const HarnessLoginContextSchema = z
   .object({
@@ -2332,116 +1852,6 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
 ]);
 /** One existing stage's closed typed facts; no SQL, callbacks or material. */
 export type ControlVaultInput = z.infer<typeof ControlVaultInputSchema>;
-/** Identifies the existing Vault writers that need the pinned NanoHost peers. */
-export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'workspace' | undefined {
-  if (input.kind === 'thread-login-remove') return 'workspace';
-  if (
-    input.kind === 'reference-login-observe' ||
-    (input.kind === 'reference-writer' &&
-      input.record.action === 'delegate' &&
-      input.record.placement)
-  )
-    return 'core';
-  return undefined;
-}
-
-/** Full original rows only after the covering native FULL acknowledgement. */
-export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('thread-login-remove'), value: z.null() }).strict(),
-  z
-    .object({ kind: z.literal('reference-login-observe'), value: VaultReferenceRecordSchema })
-    .strict(),
-  z.object({ kind: z.literal('mcp-receipts-complete'), value: z.null() }).strict(),
-  z.object({ kind: z.literal('binding-revoke-withdraw'), value: z.null() }).strict(),
-  z.object({ kind: z.literal('binding-revoke-receipts-complete'), value: z.null() }).strict(),
-  z.object({ kind: z.literal('binding-revoke-plan-complete'), value: z.null() }).strict(),
-  z.object({ kind: z.literal('binding-replace-complete'), value: z.null() }).strict(),
-  z.object({ kind: z.literal('server-mcp-command-receipt'), value: z.null() }).strict(),
-  z
-    .object({ kind: z.literal('preview-receipt-create'), value: VaultInjectionReceiptRecordSchema })
-    .strict(),
-  z.object({ kind: z.literal('reviewed-grant-issue'), value: VaultGrantRecordSchema }).strict(),
-  z
-    .object({
-      kind: z.literal('workspace-grant-narrow'),
-      value: z
-        .object({ revokedGrant: VaultGrantRecordSchema, grant: VaultGrantRecordSchema })
-        .strict(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('server-mcp-grant-narrow'),
-      value: z
-        .object({ revokedGrant: VaultGrantRecordSchema, grant: VaultGrantRecordSchema })
-        .strict(),
-    })
-    .strict(),
-  z.object({ kind: z.literal('audit-insert'), value: VaultAuditEventSchema }).strict(),
-  z
-    .object({
-      kind: z.literal('reference-create'),
-      value: z.object({ inserted: z.boolean(), reference: VaultReferenceRecordSchema }).strict(),
-    })
-    .strict(),
-  z.object({ kind: z.literal('reference-writer'), value: VaultReferenceRecordSchema }).strict(),
-  z.object({ kind: z.literal('reference-advance'), value: VaultReferenceRecordSchema }).strict(),
-  z.object({ kind: z.literal('reference-revoke'), value: VaultReferenceRecordSchema }).strict(),
-  z
-    .object({ kind: z.literal('reference-login-state'), value: VaultReferenceRecordSchema })
-    .strict(),
-  z.object({ kind: z.literal('reference-rebind'), value: VaultReferenceRecordSchema }).strict(),
-  z.object({ kind: z.literal('grant-create'), value: VaultGrantRecordSchema }).strict(),
-  z.strictObject({
-    kind: z.literal('supply-repair'),
-    value: z.array(z.string().refine((id): boolean => isEntityId('ws', id))),
-  }),
-  z.object({ kind: z.literal('grant-revoke'), value: VaultGrantRecordSchema }).strict(),
-  z
-    .object({
-      kind: z.literal('grant-narrow'),
-      value: z
-        .object({ revokedGrant: VaultGrantRecordSchema, grant: VaultGrantRecordSchema })
-        .strict(),
-    })
-    .strict(),
-  z.object({ kind: z.literal('use-create'), value: VaultUseRecordSchema }).strict(),
-  z.object({ kind: z.literal('plan-create'), value: VaultInjectionPlanRecordSchema }).strict(),
-  z
-    .object({ kind: z.literal('receipt-create'), value: VaultInjectionReceiptRecordSchema })
-    .strict(),
-]);
-/** Complete, validated native result. */
-export type ControlVaultResult = z.infer<typeof ControlVaultResultSchema>;
-/** The original result selected by each closed stage. */
-export interface ControlVaultResultMap {
-  'thread-login-remove': null;
-  'reference-login-observe': VaultReferenceRecord;
-  'mcp-receipts-complete': null;
-  'binding-revoke-withdraw': null;
-  'binding-revoke-receipts-complete': null;
-  'binding-revoke-plan-complete': null;
-  'binding-replace-complete': null;
-  'server-mcp-command-receipt': null;
-  'preview-receipt-create': VaultInjectionReceiptRecord;
-  'reviewed-grant-issue': VaultGrantRecord;
-  'workspace-grant-narrow': { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
-  'server-mcp-grant-narrow': { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
-  'audit-insert': VaultAuditEvent;
-  'reference-create': CreateVaultReferenceResult;
-  'reference-writer': VaultReferenceRecord;
-  'reference-advance': VaultReferenceRecord;
-  'reference-revoke': VaultReferenceRecord;
-  'reference-login-state': VaultReferenceRecord;
-  'reference-rebind': VaultReferenceRecord;
-  'grant-create': VaultGrantRecord;
-  'supply-repair': string[];
-  'grant-revoke': VaultGrantRecord;
-  'grant-narrow': { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
-  'use-create': VaultUseRecord;
-  'plan-create': VaultInjectionPlanRecord;
-  'receipt-create': VaultInjectionReceiptRecord;
-}
 
 /** Replaces optional clock callbacks with plain ISO strings on the worker-client boundary (W1 ruling 1). */
 type PlainVaultClock<Record> = Record extends unknown
@@ -2526,167 +1936,9 @@ export interface ControlVaultMainInputMap {
       readonly expectedWriterGeneration?: number;
       readonly workerAuthority?: {
         readonly materialVersion?: number;
-        readonly consumer: import('../runtime/worker-credential-authority.js').WorkerCredentialConsumer;
+        readonly consumer: z.infer<typeof credentialConsumer>;
         readonly declarations: readonly import('@openkit/config-schema').AgentEnvironmentCredentialDeclaration[];
       };
     }
   >;
-}
-
-/** Original metadata validation errors only; no SQLite diagnostics or material may enter a domain reply. */
-const vaultRecordRefusals = new Set([
-  'Vault reference identity must use the canonical vault kind.',
-  'Server-scoped vault references cannot include workspaceId or userId.',
-  'Workspace-scoped vault references require workspaceId.',
-  'Workspace-scoped vault references cannot include userId.',
-  'User-scoped vault references require userId.',
-  'User-scoped vault references cannot include workspaceId.',
-  'Invalid canonical Vault reference identity.',
-  'Harness Logins require a canonical User-owned reference.',
-  'Invalid retained harness Login metadata.',
-  'Server-scoped vault grants cannot include workspaceId or userId.',
-  'Workspace-scoped vault grants require workspaceId.',
-  'Workspace-scoped vault grants cannot include userId.',
-  'User-scoped vault grants require userId.',
-  'User-scoped vault grants cannot include workspaceId.',
-  'Vault grants require at least one allowed injection path.',
-  'Invalid canonical VaultGrant identity.',
-  'Invalid stored vault grant injection paths.',
-  'Invalid canonical VaultGrant issuance.',
-  'Server-scoped vault use records cannot include workspaceId.',
-  'Workspace-scoped vault use records require workspaceId.',
-  'Workspace database can only store workspace-scoped vault use records.',
-  'Workspace-scoped vault use records must match the database workspaceId.',
-  'Successful vault use records require materialVersion.',
-  'Failed or denied vault use records require failureCode.',
-  'Grant-based vault use records require grantId.',
-  'Plan-based vault use records require planId.',
-  'VaultUse identifiers are not canonical.',
-  'Runtime-file injection plans require targetPath.',
-  'Runtime-env injection plans require targetEnvVarName.',
-  'Gateway-only injection plans cannot include runtime targets.',
-  'Injection receipts require launchId or capabilityCallId.',
-  'Rebound vault reference version must be positive.',
-  'Vault grant identifier is not canonical.',
-  'Imported VaultGrant cannot become target-issued.',
-  'Vault grant is portable-import history and cannot authorize effects.',
-  'Vault injection plan identity conflict.',
-  'Injection receipt grant id must match the injection plan grant id.',
-  'Vault injection receipt identity conflict.',
-  'Credential binding changed before revocation.',
-  'Credential replacement lost its original receipt.',
-  'Credential material generation changed during replacement.',
-]);
-const vaultRecordRefusalPatterns = [
-  '^Vault reference not found: [a-zA-Z0-9_-]+$',
-  '^Vault grant not found: [a-zA-Z0-9_-]+$',
-  '^Vault use record not found: [a-zA-Z0-9_-]+$',
-  '^Injection plan not found: [a-zA-Z0-9_-]+$',
-  '^Injection receipt not found: [a-zA-Z0-9_-]+$',
-  '^Vault reference is not active: [a-zA-Z0-9_-]+$',
-  '^Vault reference version must advance by exactly one: [a-zA-Z0-9_-]+$',
-  '^Vault reference version changed concurrently: [a-zA-Z0-9_-]+$',
-  '^Workspace vault reference not found: [a-zA-Z0-9_-]+$',
-  '^Workspace vault reference is not unbound: [a-zA-Z0-9_-]+$',
-].map((pattern) => new RegExp(pattern, 'u'));
-
-/** Finite, redacted native Vault refusals may cross the private domain boundary. */
-const serverMcpRefusals = [
-  ['credential_family_busy', 'Credential family is busy.', 409],
-  ['vault_reference_not_found', 'Server MCP reference not found.', 404],
-  ['vault_grant_not_found', 'Server MCP grant not found.', 404],
-  ['invalid_request', 'Grant expiry must be in the future.', 400],
-  [
-    'recovery_required',
-    'Server MCP operation could not complete. Inspect current resources before another request.',
-    409,
-  ],
-] as const;
-function isServerMcpRefusal(code: unknown, message: unknown, status: unknown): boolean {
-  return serverMcpRefusals.some(([c, m, s]) => c === code && m === message && s === status);
-}
-
-/** Recognizes only the existing redacted grant refusal or finite metadata validation messages. */
-export function controlVaultRefusal(
-  error: unknown
-): { operation: 'vault'; code: string; message: string; status: number } | undefined {
-  if (
-    error instanceof Error &&
-    'code' in error &&
-    'status' in error &&
-    isServerMcpRefusal(error.code, error.message, error.status)
-  )
-    return {
-      operation: 'vault',
-      code: error.code as string,
-      message: error.message,
-      status: error.status as number,
-    };
-  if (error instanceof TypeError && error.message === 'Unsupported retained record format.')
-    return {
-      operation: 'vault',
-      code: 'vault_record_format',
-      message: error.message,
-      status: 409,
-    };
-  if (error instanceof VaultGrantNarrowingError)
-    return {
-      operation: 'vault',
-      code: 'vault_grant_narrowing',
-      message: error.message,
-      status: error.status,
-    };
-  if (
-    error instanceof Error &&
-    !('code' in error) &&
-    (vaultRecordRefusals.has(error.message) ||
-      vaultRecordRefusalPatterns.some((pattern) => pattern.test(error.message)))
-  )
-    return {
-      operation: 'vault',
-      code: 'vault_record_invalid',
-      message: error.message,
-      status: 409,
-    };
-  return undefined;
-}
-/** Validates the same finite messages on Main before reconstructing an original public error. */
-export function isControlVaultRefusal(code: unknown, message: unknown, status: unknown): boolean {
-  return (
-    typeof message === 'string' &&
-    (isServerMcpRefusal(code, message, status) ||
-      (code === 'vault_grant_narrowing'
-        ? (status === 400 && message === new VaultGrantNarrowingError(400).message) ||
-          (status === 409 && message === new VaultGrantNarrowingError(409).message)
-        : code === 'vault_record_format'
-          ? status === 409 && message === 'Unsupported retained record format.'
-          : code === 'vault_record_invalid' &&
-            status === 409 &&
-            (vaultRecordRefusals.has(message) ||
-              vaultRecordRefusalPatterns.some((pattern) => pattern.test(message)))))
-  );
-}
-
-/** Reads the existing personal-reference/Workspace-grant tuple without granting withdrawal authority. */
-export function getWithdrawableUserVaultGrant(
-  coreDb: CoreDb,
-  workspaceId: string,
-  grantId: string
-): { grant: VaultGrantRecord; reference: VaultReferenceRecord & { userId: string } } | null {
-  const grant = getVaultGrant(coreDb, grantId);
-  const reference = grant ? getVaultReference(coreDb, grant.vaultReferenceId) : null;
-  if (
-    !grant ||
-    grant.ownerScope !== 'workspace' ||
-    grant.workspaceId !== workspaceId ||
-    grant.lifetime !== 'workspace' ||
-    grant.userId !== null ||
-    grant.issuance !== 'target' ||
-    !reference ||
-    reference.ownerScope !== 'user' ||
-    reference.workspaceId !== null ||
-    !reference.userId
-  )
-    return null;
-  return { grant, reference: reference as VaultReferenceRecord & { userId: string } };
 }

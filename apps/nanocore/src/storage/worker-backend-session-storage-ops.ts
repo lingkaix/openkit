@@ -20,10 +20,6 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from './core-write-operation-table.js';
-import type {
-  WorkerBackendSessionState,
-  WorkerBackendWorkspaceHandoffState,
-} from './schema/index.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
 import { coreTarget, nanohostTarget } from './workspace-target.js';
 
@@ -105,7 +101,6 @@ export const WorkerRouteBindingV1Schema = z
     harnessSequence: z.number().int().nonnegative().safe(),
   })
   .refine((value) => new Set([value.control, value.inference, value.capability]).size === 3);
-export type WorkerRouteBindingV1 = z.output<typeof WorkerRouteBindingV1Schema>;
 
 /** Closed backend-session lifecycle command tuples; clocks are values, never callbacks. */
 export const ControlBackendSessionInputSchema = z.discriminatedUnion('kind', [
@@ -177,6 +172,7 @@ export const ControlBackendSessionResultSchema = z.object({
 
 /** Canonical backend-session projection. */
 export type ControlBackendSessionResult = z.infer<typeof ControlBackendSessionResultSchema>;
+type WorkerBackendSessionState = ControlBackendSessionResult['state'];
 
 /** Active or closing resident Worker joined to its backend session, handle, and original join commit. */
 export const WorkspaceResidentWorkerSchema = z.strictObject({
@@ -485,7 +481,7 @@ export interface WorkerBackendSessionRow {
   readonly backend_session_id: string;
   readonly staging_directory_ref: string;
   readonly transient_provider_instance_id: string | null;
-  readonly workspace_handoff_state: WorkerBackendWorkspaceHandoffState;
+  readonly workspace_handoff_state: ControlBackendSessionResult['workspaceHandoffState'];
   readonly state: WorkerBackendSessionState;
   readonly physical_cleaned_at: string | null;
   readonly created_at: string;

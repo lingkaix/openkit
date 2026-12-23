@@ -1,30 +1,11 @@
 import { lstatSync, realpathSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 import type Database from 'better-sqlite3';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type { openSupportedScopeReadOnlySqlite } from './db.js';
 
-// Keep headroom for sockets, the Worker and ordinary Workspace connections. Each
-// retained reader can pin the DB/WAL/SHM plus two deferred writer descriptors.
-const reserve = 384;
-let capacity = 32;
-export async function sizeVaultReaderPool(): Promise<number> {
-  try {
-    const limits = await readFile('/proc/self/limits', 'utf8');
-    const soft = /^Max open files\s+(\d+|unlimited)\s/m.exec(limits)?.[1];
-    if (!soft) throw new Error('Unknown file descriptor limit.');
-    const limit = soft === 'unlimited' ? Infinity : Number(soft);
-    const used = (await readdir('/proc/self/fd')).length;
-    capacity = Math.max(0, Math.min(256, Math.floor((limit - used - reserve) / 5)));
-  } catch {
-    // Preserve the existing bound on systems without procfs.
-    capacity = 32;
-  }
-  while (readers.size > capacity) closeVaultReaders(readers.keys().next().value);
-  return capacity;
-}
+const capacity = 32;
 
 // Retain query-only connections, never rows or read transactions. A replaced
 // file at the same path must not keep serving reads from the previous inode.
@@ -32,12 +13,6 @@ const readers = new Map<string, { sqlite: Database.Database; dev: number; ino: n
 // Eviction closes a query handle, but a cold User still needs a writable last close.
 // Keep only the admitted file identity, including for overflow and evicted readers.
 const userHomes = new Map<string, string>();
-
-export function takeVaultUserHomes(): [string, string][] {
-  const homes = [...userHomes];
-  userHomes.clear();
-  return homes;
-}
 
 export function closeVaultReaders(selected?: string): void {
   for (const [path, { sqlite }] of readers) {

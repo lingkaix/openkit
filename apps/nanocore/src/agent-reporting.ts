@@ -29,11 +29,3 @@ export const WORKER_REPORTING_GUIDANCE = Object.freeze({
     'User Skills and AGENTS files still govern style.',
   ].join('\n'),
 });
-
-/** Descriptive proof of the exact reporting text in accepted immutable request bytes. */
-export interface WorkerReportingMetadata {
-  /** Descriptive version retained with the delivered advisory text. */
-  readonly version: string;
-  /** SHA-256 of the exact UTF-8 reporting text, separate from the complete request digest. */
-  readonly contentDigest: string;
-}

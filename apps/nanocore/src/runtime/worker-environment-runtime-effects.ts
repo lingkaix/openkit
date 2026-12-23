@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import type {
   PresentReleaseIdentity,
   ReleaseBuildIdentity,
@@ -23,7 +22,6 @@ import {
   NanoHostEffectNotEnqueuedError,
 } from './nanohost-effect-identity.js';
 import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
-import { WorkerGovernanceCapacityUnavailableError } from './worker-sandbox-policy-schema.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
 
@@ -913,69 +911,4 @@ function parseImageEnvironmentDefaults(value: unknown): {
     throw new Error('NanoHost environment defaults digest mismatch.');
   }
   return { defaultsDigest, values };
-}
-
-/** The current-Host read this check needs; structural, so Execution uses no Hosts internals. */
-interface StorageInspectDispatch {
-  readonly objectExchange?: Pick<NanoHostObjectExchange, 'runStorageObject'> | undefined;
-}
-
-/**
- * Re-reads the original writer on the current Host before its attachment is released.
- * Only an available Volume with no attachment and the same layout proves the writer gone.
- */
-export async function requireReleasedPriorEpochWriter(
-  dispatch: StorageInspectDispatch,
-  binding: WorkerStorageBinding,
-  admission: { readonly sandboxRuntimeId: string; readonly admissionAttemptId: string },
-  assertCurrent: () => void | Promise<void>
-): Promise<void> {
-  const unproved = () =>
-    new WorkerGovernanceCapacityUnavailableError(
-      'Retained Worker storage has no released writer on the current NanoHost.'
-    );
-  // One read per incoming admission; a later admission reads again.
-  const requestId = effectRequestId(
-    `prior-epoch-writer\0${admission.sandboxRuntimeId}\0${admission.admissionAttemptId}`,
-    'storage.inspect'
-  );
-  let observed: ReturnType<typeof requireStorageInspection>;
-  try {
-    if (!dispatch.objectExchange) throw unproved();
-    await assertCurrent();
-    observed = requireStorageInspection(
-      await dispatch.objectExchange.runStorageObject({
-        operation: 'storage.inspect',
-        objectId: requestId,
-        spec: {
-          operation: 'inspect',
-          storageRef: binding.storageRef,
-          attachmentGeneration: binding.attachmentGeneration,
-        },
-        // The object exchange admits only with an owner check; this admission must still be current.
-        beforeDelivery: () => assertCurrent,
-        signal: AbortSignal.timeout(15_000),
-      })
-    );
-  } catch {
-    throw unproved();
-  }
-  await assertCurrent();
-  if (
-    observed.storageRef !== binding.storageRef ||
-    observed.state !== 'available' ||
-    observed.attachment !== null ||
-    observed.scopeDigest !== binding.scopeDigest ||
-    observed.layoutDigest !== binding.layoutDigest ||
-    // The Host keeps every stored target, including targets that a later layout made inactive.
-    !isDeepStrictEqual(volumeTargets(observed.targets), volumeTargets(binding.targets))
-  )
-    throw unproved();
-}
-
-/** Order-free target and volume identities of one storage association, active or not. */
-function volumeTargets(
-  targets: readonly { readonly target: string; readonly volumeRef: string }[]
-): string[] {
-  return targets.map(({ target, volumeRef }) => `${target}\0${volumeRef}`).sort();
 }

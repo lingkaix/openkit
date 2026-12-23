@@ -21,7 +21,6 @@ import {
   getGate,
   isCommandIntentApproval,
   type PendingRequestRecord,
-  preflightPendingRequest,
   projectApprovalRequest,
   projectGateOutcome,
   readGateLineage,
@@ -291,28 +290,4 @@ function pendingCommandFailure(error: unknown, code: string): OperationError {
     return new OperationError(code, error.message, 404, { cause: error });
   }
   throw error;
-}
-
-/** Reads selected-Workspace caller-authorized minimal Gate lineage off the Main loop. */
-export async function readPendingOperationLineage(
-  dataRoot: string,
-  target: StorageDbTarget<'workspace'>,
-  childId: string,
-  caller: GateReadCaller
-) {
-  return readGateLineage(dataRoot, target, childId, caller);
-}
-
-/** Pending-owned Tool preflight translates only its known command refusal. */
-export function preflightPendingToolRequest(
-  ...args: Parameters<typeof preflightPendingRequest>
-): ReturnType<typeof preflightPendingRequest> {
-  try {
-    return preflightPendingRequest(...args);
-  } catch (error) {
-    if (error instanceof PendingRequestCommandError) {
-      throw new OperationError(error.code, error.message, error.status, { cause: error });
-    }
-    throw error;
-  }
 }

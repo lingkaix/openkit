@@ -8,6 +8,7 @@ import {
   type PolicyDocumentV1,
   type PolicyInvocationV1,
   type PolicyPermissionV1Schema,
+  type Thread,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
@@ -17,11 +18,9 @@ import {
   evaluateProductAuthorization,
   isCurrentServerPolicyAuthor,
 } from '../auth/operation-authorizer.js';
-import type { ThreadVisibilityReadPort } from '../auth/thread-visibility.js';
 import type { GatewayDecisionAction, GatewayDecisionResult } from '../llm/gateway-decision.js';
 import { OperationError } from '../operation-error-core.js';
-import type { WorkspaceDb } from '../storage/db.js';
-import type { UserScope } from '../storage/user-memory-records.js';
+import type { UserScope, WorkspaceDb } from '../storage/db.js';
 import { readAdmittedPolicyDocument, withAdmittedPolicySnapshot } from './admitted-document.js';
 import {
   type RecordProductPermissionDecisionInput,
@@ -256,7 +255,9 @@ export class PolicyInterception {
   static isConversationAvailable(input: {
     readonly coreDb: AuthorityDataRoot | undefined;
     readonly policy: unknown;
-    readonly store: Pick<ThreadVisibilityReadPort, 'getThread'>;
+    readonly store: {
+      getThread(workspaceId: string, threadId: string): Thread;
+    };
     readonly actor: Parameters<typeof evaluateProductAuthorization>[1];
     readonly workspaceId: string;
     readonly threadId: string;
@@ -286,21 +287,6 @@ export class PolicyInterception {
     // File presence is not human admission. Only the original confirmed native change enables it.
     readAdmittedPolicyDocument(input.coreDb, document);
     return true;
-  }
-
-  /** Async off-Main convenience wrapper for `isConversationAvailable` outside an active authority snapshot. */
-  static async isConversationAvailableOffMain(input: {
-    readonly coreDb: AuthorityDataRoot | undefined;
-    readonly policy: unknown;
-    readonly store: Pick<ThreadVisibilityReadPort, 'getThread'>;
-    readonly actor: Parameters<typeof evaluateProductAuthorization>[1];
-    readonly workspaceId: string;
-    readonly threadId: string;
-  }): Promise<boolean> {
-    if (!input.coreDb) return false;
-    return withAdmittedPolicySnapshot(input.coreDb.dataRoot, () =>
-      PolicyInterception.isConversationAvailable(input)
-    );
   }
 
   /** Repeats the existing whole-volume audience meaning using actual native SQL readers. */
@@ -392,13 +378,6 @@ export class PolicyInterception {
     const preparedDecision = this.prepareFinalDecision(input, prepared);
     await recordProductPermissionDecision(preparedDecision.record);
     return preparedDecision.decision;
-  }
-
-  /** Prepares a participant-free decision for the native admission tuple without writing. */
-  prepareSynchronousDecision(input: InterceptionInput) {
-    const prepared = this.prepareDecision(input);
-    if (prepared.bindings.some((binding) => binding.mode !== 'observe')) return undefined;
-    return this.prepareFinalDecision(input, prepared);
   }
 
   /** Prepares current Kernel facts; the native owner decides finite-use consumption and Audit. */

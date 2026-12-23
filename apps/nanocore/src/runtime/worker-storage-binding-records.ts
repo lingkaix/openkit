@@ -161,20 +161,6 @@ export interface WorkerStorageContributorRow {
   readonly work_slot_ref: string;
 }
 
-/** Reads one exact private association without performing audience admission. */
-export function getWorkerStorageBinding(
-  owner: WorkerStorageBindingDb,
-  input: { readonly storageRef: string }
-): WorkerStorageBinding | null {
-  const storageRef = requireWorkerStorageIdentity(input.storageRef, 'storage');
-  const row = owner.sqlite
-    .prepare(
-      'SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings WHERE storage_ref = ?'
-    )
-    .get(storageRef) as WorkerStorageBindingRow | undefined;
-  return row ? bindingFromDbRow(owner, row) : null;
-}
-
 /** Reads the sole association currently attached to one exact Sandbox binding. */
 export function getWorkerStorageBindingForSandbox(
   owner: WorkerStorageBindingDb,

@@ -653,15 +653,6 @@ export function bindStorageTxOwner(tx: StorageWriteTx, binding: StorageTxBinding
   });
 }
 
-/** Returns cumulative SQL row changes committed into the active write transaction so far. */
-export function getStorageTxMutationCount(tx: StorageWriteTx): number {
-  const state = readInternalTxState(tx);
-  if (!state || state.mode !== 'write') {
-    throw new ControlStoreWorkerError('precondition', 'not-committed');
-  }
-  return state.mutationCount;
-}
-
 /**
  * Poisons the active write transaction after a failed required step (CR-STORAGE-INV-1222 #3).
  * Even if an enclosing handler catches the thrown error, no further statements can execute and
@@ -872,10 +863,6 @@ export class ControlStore {
   /** Whether the externally owned connection remains usable and unretired. */
   get isOpen(): boolean {
     return !this.retired && this.sqlite.open;
-  }
-
-  get lastCommitMs(): number {
-    return this.successfulCommitMs;
   }
 
   get checkpointAgeMs(): number | null {

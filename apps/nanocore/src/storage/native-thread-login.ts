@@ -1,5 +1,4 @@
 import { VaultReferenceIdSchema } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
   StoredThreadSnapshotV1Schema,
@@ -35,51 +34,3 @@ export const StoredNativeThreadSnapshotV1Schema = StoredThreadSnapshotV1Schema.s
   requiredFeatures: NativeThreadRequiredFeaturesSchema,
 });
 export type NativeThreadLogin = z.infer<typeof NativeThreadLoginSchema>;
-
-const loginValidityReaders = new WeakSet<Database.Database>();
-
-/** Validates retained Login metadata within the SQLite owner. Only a validity result crosses the query boundary. */
-export function registerNativeThreadLoginValidity(sqlite: Database.Database): void {
-  if (loginValidityReaders.has(sqlite)) return;
-  sqlite.function(
-    'native_thread_login_valid',
-    { deterministic: true, directOnly: true },
-    (json: unknown) =>
-      json === null
-        ? null
-        : typeof json === 'string' && NativeThreadLoginSchema.safeParse(JSON.parse(json)).success
-          ? 1
-          : 0
-  );
-  loginValidityReaders.add(sqlite);
-}
-
-/** Computes a proposal. Only a verified direct predecessor can supply the continuation reference. */
-export function nextNativeThreadLogin(
-  previous: NativeThreadLogin | undefined,
-  referenceId: string | null,
-  now: string,
-  continuedReferenceId?: string
-): NativeThreadLogin {
-  timestamp.parse(now);
-  if (referenceId !== null) VaultReferenceIdSchema.parse(referenceId);
-  const lastLeftAt = { ...previous?.lastLeftAt };
-  if (
-    previous?.referenceId !== referenceId &&
-    referenceId !== null &&
-    lastLeftAt[referenceId] &&
-    !(previous?.referenceId === null && continuedReferenceId === referenceId) &&
-    Date.parse(now) - Date.parse(lastLeftAt[referenceId]!) < 60_000
-  )
-    throw new Error('Thread Login departure cooldown is still effective.');
-  if (previous?.referenceId !== referenceId && previous?.referenceId) {
-    if (lastLeftAt[previous.referenceId] && lastLeftAt[previous.referenceId]! > now)
-      throw new Error('Thread Login departure clock cannot regress.');
-    for (const [id, left] of Object.entries(lastLeftAt))
-      if (Date.parse(now) - Date.parse(left) >= 60_000) delete lastLeftAt[id];
-    if (!Object.hasOwn(lastLeftAt, previous.referenceId) && Object.keys(lastLeftAt).length >= 256)
-      throw new Error('Thread Login departure capacity is unavailable.');
-    lastLeftAt[previous.referenceId] = now;
-  }
-  return NativeThreadLoginSchema.parse({ referenceId, lastLeftAt });
-}

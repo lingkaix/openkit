@@ -67,11 +67,6 @@ export interface DesiredObligationJournal {
   readonly unknown: DesiredJournalWrite | null;
 }
 
-/** Prepared settlements of one open Sandbox allocation, by its closing state. */
-export type DesiredAllocationJournal = Readonly<
-  Record<'completed' | 'failed' | 'cancelled' | 'unknown', DesiredJournalWrite>
->;
-
 /** Query for resolving Core fact-table obligations for one desired object. */
 export interface DesiredFactQuery {
   readonly mode: 'admit' | 'reload';
@@ -89,7 +84,6 @@ export interface DesiredObjectFacts {
   readonly obligations: readonly DesiredBoundObligation[];
   readonly obligationJournal: ReadonlyMap<string, DesiredObligationJournal>;
   readonly allocationOpen: boolean;
-  readonly allocationJournal: DesiredAllocationJournal | null;
   readonly admission: {
     readonly executionId: string;
     readonly stepId: string;
@@ -1079,11 +1073,9 @@ function planJournalWrites(
       throw missing(label);
     }
   }
-  for (const op of decision.journalAllocationOps) {
-    const journal = factsOf(op.incarnationId).allocationJournal;
-    if (journal === null) throw missing(`the Sandbox allocation ${op.transition.createRequestId}`);
-    writes.push(journal[op.transition.nextState]);
-  }
+  // No fact names an open allocation, so a transition of one has no prepared write.
+  for (const { transition } of decision.journalAllocationOps)
+    throw missing(`the Sandbox allocation ${transition.createRequestId}`);
   for (const op of decision.outboxOps) {
     if (op.kind !== 'complete') continue;
     const receipt = prep.receipts.get(op.handoffId);

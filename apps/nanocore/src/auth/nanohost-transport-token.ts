@@ -11,12 +11,6 @@ export const NANOHOST_TRANSPORT_TOKEN_TYPE = 'nanohost-transport' as const;
 /** Closed NanoHost transport Token scope. */
 export const NANOHOST_TRANSPORT_TOKEN_SCOPE = 'nanohost-transport' as const;
 
-/** Closed NanoHost transport Token type. */
-export type NanoHostTransportTokenType = typeof NANOHOST_TRANSPORT_TOKEN_TYPE;
-
-/** Closed NanoHost transport Token scope. */
-export type NanoHostTransportTokenScope = typeof NANOHOST_TRANSPORT_TOKEN_SCOPE;
-
 /** Durable NanoHost transport Token lifecycle statuses. */
 export type NanoHostTransportTokenStatus = 'active' | 'expired' | 'revoked' | 'rotated';
 

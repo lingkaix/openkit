@@ -52,8 +52,6 @@ export const ControlAccessTokenVerificationSchema = z
     source: z.string().optional(),
   })
   .strict();
-/** Hash-only proof and verification options. */
-export type ControlAccessTokenVerification = z.infer<typeof ControlAccessTokenVerificationSchema>;
 
 /** Closed redacted record projection; no hash or bearer can return. */
 export const ControlAccessTokenVerificationResultSchema = z
@@ -77,10 +75,6 @@ export const ControlAccessTokenVerificationResultSchema = z
   })
   .strict()
   .nullable();
-/** Non-secret verification outcome. */
-export type ControlAccessTokenVerificationResult = z.infer<
-  typeof ControlAccessTokenVerificationResultSchema
->;
 
 /** Fixed prefix for OpenKit server-issued access-token secrets. */
 export const OPENKIT_ACCESS_TOKEN_PREFIX = 'okt_';

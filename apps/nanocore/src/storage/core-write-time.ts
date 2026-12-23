@@ -83,11 +83,3 @@ export function clampRemainingMs(
   const remaining = remainingTimeMs(deadline, nowMs);
   return Math.min(remaining, capMs) as RemainingTimeMs;
 }
-
-/** Narrows a child deadline so a dependent step can never outlive its parent deadline (W2, A3). */
-export function narrowDeadline(
-  parent: AbsoluteMonotonicDeadline,
-  child: AbsoluteMonotonicDeadline
-): AbsoluteMonotonicDeadline {
-  return child.deadlineMs <= parent.deadlineMs ? child : parent;
-}

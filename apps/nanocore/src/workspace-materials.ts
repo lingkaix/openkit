@@ -188,11 +188,6 @@ export function assertWorkspaceMaterialRange(
   return revision;
 }
 
-/** Portable revision retains its raw descriptive annotations without exposing their SQLite encoding. */
-type ExportableRevisionRow = Omit<RevisionRow, 'judgementsJson'> & {
-  readonly judgements: WorkspaceMaterialRevisionView['judgements'];
-};
-
 /** Thread binding authority row. */
 type BindingRow = {
   readonly workspaceId: string;
@@ -205,30 +200,6 @@ type BindingRow = {
   readonly createdAt: string;
   readonly updatedAt: string;
 };
-
-/** Exact bound queue candidate supplied to the S39 Context Package owner. */
-export interface QueuedThreadMaterialSelection {
-  /** Material identity selected from the Thread binding. */
-  readonly materialId: string;
-  /** Exact immutable revision identity. */
-  readonly revisionId: string;
-  /** Previous immutable revision, or null for the root revision. */
-  readonly parentRevisionId: string | null;
-  /** Media type derived from the Material kind. */
-  readonly mediaType: 'text/markdown' | 'text/plain';
-  /** Digest of the exact canonical UTF-8 content. */
-  readonly contentDigest: string;
-  /** Exact canonical UTF-8 content. */
-  readonly content: string;
-  /** Immutable Material sensitivity. */
-  readonly sensitivity: 'public' | 'internal' | 'restricted';
-  /** Whether S39 may include the queued revision automatically. */
-  readonly inclusionState: 'included' | 'excluded';
-  /** S39 inclusion reason for this binding-owned candidate. */
-  readonly inclusionReason: 'thread_binding';
-  /** Exact binding mutation proof frozen with the selected queue. */
-  readonly bindingMutationRequestId: string;
-}
 
 /** Adds the accepted timestamp to one parsed command. */
 type AcceptedCommand<T> = T & { readonly acceptedAt: string };
@@ -1306,35 +1277,6 @@ const BINDING_SELECT = `SELECT
   created_at AS createdAt, updated_at AS updatedAt
 FROM thread_material_bindings`;
 
-/** Lists raw portable Material, revision, and binding owners in stable identity order. @param workspaceDb Workspace database. @returns Private export rows retaining request proof. */
-export function listExportableWorkspaceMaterialRows(workspaceDb: MaterialReadDb): {
-  readonly materials: readonly MaterialRow[];
-  readonly revisions: readonly ExportableRevisionRow[];
-  readonly bindings: readonly BindingRow[];
-} {
-  return {
-    materials: materialTxAll<MaterialRow>(
-      workspaceDb,
-      `${MATERIAL_SELECT} WHERE workspace_id = ? ORDER BY material_id`,
-      workspaceDb.workspaceId
-    ),
-    revisions: materialTxAll<RevisionRow>(
-      workspaceDb,
-      `${REVISION_SELECT} WHERE workspace_id = ? ORDER BY material_id, created_at, revision_id`,
-      workspaceDb.workspaceId
-    ).map(({ judgementsJson, ...row }) => {
-      const judgements: unknown = JSON.parse(judgementsJson);
-      JudgementRecordReaderSchema.array().parse(judgements);
-      return { ...row, judgements: judgements as WorkspaceMaterialRevisionView['judgements'] };
-    }),
-    bindings: materialTxAll<BindingRow>(
-      workspaceDb,
-      `${BINDING_SELECT} WHERE workspace_id = ? ORDER BY thread_id, material_id`,
-      workspaceDb.workspaceId
-    ),
-  };
-}
-
 /** Reads canonical sensitivity after Workspace admission without loading revision bytes. @param workspaceDb Authorized Workspace database. @param materialId Exact Material owner. @returns Stored sensitivity. @throws The owner's stale failure when metadata is absent. */
 export function readWorkspaceMaterialSensitivity(
   workspaceDb: MaterialReadDb,
@@ -1434,60 +1376,6 @@ export function getThreadMaterial(
     latestQueuedRevisionId: binding.latestQueuedRevisionId,
     lastWorkerSeenRevisionId: null,
     currentTurnRevisionId: null,
-  };
-}
-
-/**
- * Selects the exact queued revision from one bound Thread Material.
- *
- * @param workspaceDb Workspace database.
- * @param threadId Thread whose eligible queue should be read.
- * @returns Canonical S39 candidate, or null when no bound queue exists.
- * @throws A recovery error when the queued Material authority is missing or contradictory.
- */
-export function selectQueuedThreadMaterialRevision(
-  workspaceDb: MaterialReadDb,
-  threadId: string
-): QueuedThreadMaterialSelection | null {
-  const binding = materialTxGet<BindingRow>(
-    workspaceDb,
-    `${BINDING_SELECT} WHERE workspace_id = ? AND thread_id = ? AND binding_state = 'bound'`,
-    workspaceDb.workspaceId,
-    threadId
-  );
-  if (!binding || binding.latestQueuedRevisionId === null) {
-    return null;
-  }
-  const material = findMaterial(workspaceDb, binding.materialId);
-  if (!material) {
-    throw materialError('recovery_required', 'The queued Material authority is missing.');
-  }
-  const revision = assertBindingQueue(workspaceDb, binding, material);
-  if (!revision) {
-    throw materialError('recovery_required', 'The queued Material revision is missing.');
-  }
-  const expectedMediaType = material.kind === 'markdown' ? 'text/markdown' : 'text/plain';
-  if (revision.mediaType !== expectedMediaType) {
-    throw materialError('recovery_required', 'The queued Material media type is invalid.');
-  }
-  if (
-    revision.parentRevisionId &&
-    (revision.parentRevisionId === revision.revisionId ||
-      !findRevision(workspaceDb, material.materialId, revision.parentRevisionId))
-  ) {
-    throw materialError('recovery_required', 'The queued Material parent revision is invalid.');
-  }
-  return {
-    materialId: material.materialId,
-    revisionId: revision.revisionId,
-    parentRevisionId: revision.parentRevisionId,
-    mediaType: revision.mediaType,
-    contentDigest: revision.contentDigest,
-    content: revision.content,
-    sensitivity: material.sensitivity,
-    inclusionState: binding.inclusionState,
-    inclusionReason: 'thread_binding',
-    bindingMutationRequestId: binding.lastMutationRequestId,
   };
 }
 

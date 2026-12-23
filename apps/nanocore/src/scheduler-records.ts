@@ -520,44 +520,6 @@ export interface SchedulerExecutionLineage {
   readonly packageSnapshotId: string;
 }
 
-/** Resolves the unique admitted scheduler entry for one exact Turn using the partial Turn index. */
-export function findAdmittedSchedulerEntryForTurn(
-  coreDb: CoreDb,
-  lineage: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-): CoreSchedulerQueueEntry | null {
-  const row = coreDb.sqlite
-    .prepare(
-      `${schedulerAdmissionSelectSql()} WHERE turn_id = ? AND workspace_id = ? AND thread_id = ? AND status = 'admitted'`
-    )
-    .get(lineage.turnId, lineage.workspaceId, lineage.threadId) as
-    | SchedulerAdmissionEntryRow
-    | undefined;
-  return row ? mapSchedulerAdmissionEntryRow(row) : null;
-}
-
-/** Joins generic attempt/package correlation to its original admission, never to a backend family. */
-export function findSchedulerAdmissionForWorkerLineage(
-  coreDb: CoreDb,
-  lineage: SchedulerExecutionLineage
-): CoreSchedulerQueueEntry | null {
-  const rows = coreDb.sqlite
-    .prepare(`SELECT admission.*, admission.schema_version AS schemaVersion
-    FROM scheduler_execution_attempts attempt
-    JOIN scheduler_admission_entries admission ON admission.queue_entry_id = attempt.queue_entry_id
-    WHERE attempt.workspace_id = ? AND attempt.thread_id = ? AND attempt.turn_id = ?
-      AND attempt.launch_id = ? AND attempt.input_ref = ?
-      AND NOT (attempt.phase = 'closed' AND attempt.disposition = 'not_accepted' AND attempt.operation_id IS NULL AND attempt.terminal_cause = 'backend-busy')
-      AND admission.workspace_id = attempt.workspace_id AND admission.thread_id = attempt.thread_id AND admission.turn_id = attempt.turn_id`)
-    .all(
-      lineage.workspaceId,
-      lineage.threadId,
-      lineage.turnId,
-      lineage.launchId,
-      lineage.packageSnapshotId
-    ) as SchedulerAdmissionEntryRow[];
-  return rows.length === 1 ? mapSchedulerAdmissionEntryRow(rows[0]!) : null;
-}
-
 /** Reads the exact original admission for an attempt without reconstructing a placement graph. */
 export function requireSchedulerExecutionAttemptAdmissionContext(
   coreDb: CoreDb,

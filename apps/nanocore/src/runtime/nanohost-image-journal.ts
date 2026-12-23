@@ -1,7 +1,6 @@
 import { sha256Hex } from '@openkit/protocol/digest';
 import type { HostImageBuildEgressSchema, HostImageObjectSpec } from '@openkit/worker-protocol';
 import type { z } from 'zod';
-import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
 
 /** Builds a HostImageObjectSpec + optional Dockerfile bytes from raw Turn image inputs. */
 export function buildTurnImageObjectInput(
@@ -50,29 +49,4 @@ export function buildTurnImageObjectInput(
       timeLimitSeconds: Number(rawInput.timeLimitSeconds),
     },
   };
-}
-
-/** Executes one Turn-scoped image operation over the object exchange without old poll routes. */
-export async function executeTurnImageObject(
-  objectExchange: NanoHostObjectExchange | undefined,
-  operation: 'image.acquire' | 'image.build' | 'image.inspect',
-  objectId: string,
-  rawInput: Readonly<Record<string, unknown>>,
-  options: {
-    readonly targetId?: string | undefined;
-    readonly signal?: AbortSignal | undefined;
-  }
-): Promise<Record<string, unknown>> {
-  if (!objectExchange) {
-    throw new Error(`NanoHost object exchange is unavailable for ${operation}.`);
-  }
-  const { spec, dockerfileBody } = buildTurnImageObjectInput(operation, rawInput);
-  return objectExchange.runImageObject({
-    objectId,
-    operation,
-    spec,
-    ...(options.targetId ? { targetId: options.targetId } : {}),
-    ...(dockerfileBody ? { dockerfileBody } : {}),
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
 }

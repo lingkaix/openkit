@@ -1,7 +1,6 @@
 import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { WorkspaceReconciliationRecordSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { WorkspaceCollectionRecoveryCauseSchema } from '../runtime/workspace-collect-wire.js';
 import {
   RawWorkspaceCaptureV1Schema,
   StoredCollectionResultSchema,
@@ -92,64 +91,3 @@ export const ControlWorkspaceCaptureResultSchema = z.discriminatedUnion('kind', 
 ]);
 /** Closed result of the original Workspace stage. */
 export type ControlWorkspaceCaptureResult = z.infer<typeof ControlWorkspaceCaptureResultSchema>;
-
-/** Only exact owned messages may cross the native error channel. */
-export const WORKSPACE_CAPTURE_MESSAGES = [
-  'Idle capture lacks its original attachment generation.',
-  'Idle capture successor admission is unavailable.',
-  'Idle capture already has its original continuation.',
-  'Idle capture disposition changed during collection.',
-  'Preserved Workspace capture contradicts its publication.',
-  'Workspace collection candidate identity disagrees with its bytes.',
-  'Workspace collection replay disagrees with its committed bytes.',
-  'Failed workspace collection cannot advance its cursor.',
-  'Changed workspace collection has no new head.',
-  'Empty workspace candidate disagrees with the accepted base.',
-  'Workspace candidate is empty or contradicts its accepted base.',
-  'Unchanged workspace collection carries invalid candidate or stability.',
-  'Workspace capture recovery source or owner conflicts.',
-  'Workspace capture recovery retained lineage conflicts.',
-  'Terminal Workspace capture disposition lacks the newly available source proof.',
-  'Workspace capture materialization lineage conflicts.',
-  'Workspace recovery requires its exact accepted capture receipt.',
-  'Accepted Workspace capture contradicts its recorded original digest.',
-  'Workspace capture source changed before publication.',
-  'Workspace capture final proof changed before publication.',
-] as const;
-const refusal = { operation: z.literal('workspace-capture'), status: z.literal(409) };
-/** Closed failure semantics, never an arbitrary SQL diagnostic or local file path. */
-export const ControlWorkspaceCaptureRefusalSchema = z.discriminatedUnion('code', [
-  z
-    .object({
-      ...refusal,
-      code: z.literal('unsupported_retained_format'),
-      message: z.literal('Unsupported retained record format.'),
-    })
-    .strict(),
-  z
-    .object({
-      ...refusal,
-      code: z.literal('recovery_required'),
-      message: z.enum(WORKSPACE_CAPTURE_MESSAGES),
-    })
-    .strict(),
-  z
-    .object({ ...refusal, code: z.literal('refused'), message: z.enum(WORKSPACE_CAPTURE_MESSAGES) })
-    .strict(),
-  z
-    .object({
-      ...refusal,
-      code: z.literal('preserved_refused'),
-      message: z.literal('Workspace capture SQL body was refused.'),
-    })
-    .strict(),
-  z
-    .object({
-      ...refusal,
-      code: z.literal('collection_refused'),
-      cause: WorkspaceCollectionRecoveryCauseSchema,
-      message: z.string(),
-    })
-    .strict()
-    .refine((value) => value.message === `Workspace collection recovery_required:${value.cause}.`),
-]);

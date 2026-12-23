@@ -301,23 +301,6 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
   terminalReason: z.string().min(1).optional(),
 });
 
-/** Decode a public admission, import or terminal request. Never interpret a stored status here. */
-export function publishedTurnState(status: unknown): TurnState {
-  switch (StoredTurnPayloadV1Shape.status.parse(status)) {
-    case 'pending':
-      return 'Queued';
-    case 'running':
-      return 'Running';
-    case 'completed':
-      return 'Completed';
-    case 'failed':
-      return 'Failed';
-    case 'interrupted':
-    case 'cancelled':
-      return 'Cancelled';
-  }
-}
-
 /** Only public snapshots and receipts collapse the three started states. */
 export function projectTurnStatus(state: TurnState, reason?: unknown) {
   switch (state) {
@@ -336,13 +319,6 @@ export function projectTurnStatus(state: TurnState, reason?: unknown) {
         throw new Error('Cancelled Turn requires a terminal reason.');
       return reason === 'interrupted' ? 'interrupted' : 'cancelled';
   }
-}
-
-/** Keep descriptive extensions, with the state and launch reference exclusively in columns. */
-export function turnRowJson(record: Record<string, unknown>) {
-  const { status, ...metadata } = record;
-  if (status === 'cancelled' || status === 'interrupted') metadata.terminalReason ??= status;
-  return JSON.stringify(metadata);
 }
 
 /** Inline bodies and original file bytes remain outside the retained metadata descriptor. */

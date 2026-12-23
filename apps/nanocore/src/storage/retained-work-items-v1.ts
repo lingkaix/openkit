@@ -6,7 +6,6 @@ import {
   ItemIdSchema,
   KnowledgeEntryIdSchema,
   PresentationIdSchema,
-  RETAINED_FORMAT_VERSION,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
@@ -438,22 +437,4 @@ export const StoredItemPayloadV1Schema = z.discriminatedUnion('type', [
   PlanItemSchema,
   KnowledgeInjectionItemSchema,
   GenerativeUiReferenceItemSchema,
-]);
-
-/** Root Item revision header; embedded event snapshots inherit the event's format instead. */
-const [, ...otherItemPayloads] = StoredItemPayloadV1Schema.options;
-const itemRows = otherItemPayloads.map((schema) =>
-  schema.safeExtend({ schemaVersion: z.literal(RETAINED_FORMAT_VERSION) })
-);
-
-/** Fixed v1 Item row; only the original instruction revision carries private delivery metadata. */
-export const StoredItemV1Schema = z.discriminatedUnion('type', [
-  UserMessageItemSchema.safeExtend({
-    schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
-    steerDisposition: StoredTaskSteerDispositionV1ReaderSchema.optional(),
-    steerDelivery: StoredTaskSteerDeliveryV1Schema.strip().optional(),
-    steerReport: StoredTaskSteerReportV1Schema.strip().optional(),
-  }),
-  itemRows[0]!,
-  ...itemRows.slice(1),
 ]);

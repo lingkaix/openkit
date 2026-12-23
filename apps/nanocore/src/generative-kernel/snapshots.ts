@@ -165,14 +165,6 @@ export function snapshotRoot(dataRoot: string, workspaceId: string, appId: strin
   return join(lightAppRoot(dataRoot, workspaceId, appId), 'snapshots');
 }
 
-/** Checks a restored candidate before publication, including relational integrity. */
-export function assertSnapshotIntegrity(sqlite: Database.Database): void {
-  if (sqlite.pragma('quick_check', { simple: true }) !== 'ok') {
-    throw new KernelCommandError('unavailable', 'App snapshot failed integrity checks.');
-  }
-  assertSnapshotRelations(sqlite);
-}
-
 /** Checks relational integrity after the App read owner has checked SQLite integrity. */
 export function assertSnapshotRelations(sqlite: Database.Database): void {
   if ((sqlite.pragma('foreign_key_check') as unknown[]).length !== 0) {

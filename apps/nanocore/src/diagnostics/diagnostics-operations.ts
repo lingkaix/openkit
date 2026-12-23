@@ -10,21 +10,10 @@ import type { RuntimeConfigManager, RuntimeConfigSnapshot } from '../config/runt
 import type { GatewayUsageTracker } from '../llm/gateway-usage.js';
 import { resolveLogicalModelCatalog, resolveTranscriptionRoute } from '../llm/logical-models.js';
 import type { FamilyImplementations } from '../operation-contract.js';
-import type { RuntimeCapabilities } from '../runtime/types.js';
-import { mapRuntimeCapabilitiesToFlags } from '../service-routes.js';
+import { CORE_CAPABILITIES } from '../service-routes.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
 import { type OperationalReadinessPorts, observeOperationalReadiness } from './readiness.js';
 import { createSetupDiagnostics } from './setup.js';
-
-/** Default protocol-visible Core capabilities mirrored into App Diagnostics. */
-export const CORE_DIAGNOSTICS_CAPABILITIES: RuntimeCapabilities = Object.freeze({
-  approvals: true,
-  interrupts: true,
-  artifacts: true,
-  workspaceConfig: true,
-  workspaceKnowledgeEditing: true,
-  questions: true,
-});
 
 /** Live owners required to project redacted application and setup diagnostics. */
 export interface DiagnosticsOperationServices {
@@ -37,7 +26,6 @@ export interface DiagnosticsOperationServices {
   readonly gatewayUsageTracker: Pick<GatewayUsageTracker, 'snapshot'>;
   /** Live off-Main Gateway supply observation shared by boot, model, transcription, and setup projections. */
   readonly observeSupply: (config: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
-  readonly capabilities?: RuntimeCapabilities | undefined;
   readonly supportedRequiredFeatures?: (() => readonly string[]) | undefined;
   readonly readinessPorts: () => OperationalReadinessPorts;
 }
@@ -133,9 +121,7 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
           diagnostics: config.providerDiagnostics.summaries,
           registry: config.providerRegistry.summarize(),
         },
-        capabilities: mapRuntimeCapabilitiesToFlags(
-          services.capabilities ?? CORE_DIAGNOSTICS_CAPABILITIES
-        ),
+        capabilities: [...CORE_CAPABILITIES],
         runtimeConfig: services.runtimeConfigManager.status(),
       };
     },

@@ -1,14 +1,9 @@
 import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
-import { CanonicalPublicationError } from '@openkit/storage';
 import { z } from 'zod';
 import { captureRetryHeaders } from './auth/capture-retry-context.js';
 import type { Actor } from './auth/identity.js';
-import { KernelCommandError } from './generative-kernel/errors.js';
-import { KnowledgePageValidationError } from './knowledge/okf.js';
 import type { projectOperationError } from './operation-error.js';
-import { IdempotencyKeyConflictError, TurnStartValidationError } from './operation-error.js';
 import { WorkspaceCaptureAdmissionError } from './operation-error-core.js';
-import { PendingRequestCommandError } from './runtime/pending-request-error.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
@@ -83,42 +78,6 @@ export function publishedErrorMessage(error: unknown, fallback?: string): string
   if (retainedReadFailed) return 'The retained record could not be read.';
   if (decoderFailed) return 'The record could not be processed.';
   return error instanceof Error ? error.message : (fallback ?? (error as Error)?.message);
-}
-
-/**
- * Converts command-specific errors into stable protocol API errors.
- *
- * @param error Command error.
- * @param code Fallback error code.
- * @param status Fallback HTTP response status.
- * @returns JSON API error response.
- */
-export function asCommandError(error: unknown, code: string, status = 404): Response {
-  if (error instanceof CanonicalPublicationError) {
-    return asApiError(publishedErrorMessage(error), error.code, error.status);
-  }
-
-  if (error instanceof IdempotencyKeyConflictError) {
-    return asApiError(error.message, error.code, error.status);
-  }
-
-  if (error instanceof KernelCommandError) {
-    return asApiError(error.message, error.code, error.status);
-  }
-
-  if (error instanceof TurnStartValidationError) {
-    return asApiError(error.message, error.code, error.status);
-  }
-
-  if (error instanceof KnowledgePageValidationError) {
-    return asApiError(error.message, error.code, error.status);
-  }
-
-  if (error instanceof PendingRequestCommandError) {
-    return asApiError(error.message, error.code, error.status);
-  }
-
-  return asApiError(publishedErrorMessage(error), code, status);
 }
 
 /**

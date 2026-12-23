@@ -15,10 +15,6 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { createGate, getGate, respondGate } from '../runtime/gate.js';
-import {
-  readHarnessLoginThread,
-  readHarnessLoginThreadOffMain,
-} from '../runtime/harness-login-selection.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn } from '../runtime/work-history-writes.js';
 import { configureOwnedSqlite } from '../storage/control-store-config.js';
@@ -1046,38 +1042,6 @@ describe('Vault Tier 1 storage contracts', () => {
     const audits = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
     expect(audits.filter((event) => event.action === 'vault.resolve')).toHaveLength(1);
     expect(audits.some((event) => event.id === failedAudit.id)).toBe(false);
-  });
-
-  it('reads Harness Login Thread affinity off Main with zero Main SQLite prepares (A4)', async () => {
-    const { dataRoot, coreDb, workspaceDb, workspaceId } = setupVaultFixture();
-    const threadId = allocateEntityId('th');
-    const now = new Date().toISOString();
-
-    await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
-      id: threadId,
-      owner: { kind: 'workspace', workspaceId },
-      name: 'Login Thread',
-      preview: 'Login Thread',
-      status: 'active',
-      entryPath: 'conversation',
-      visibility: 'workspace',
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    const coreSpy = vi.spyOn(coreDb.sqlite, 'prepare');
-    const wsSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
-
-    const offMain = await readHarnessLoginThreadOffMain(dataRoot, workspaceId, threadId);
-    expect(offMain.workspaceId).toBe(workspaceId);
-    expect(offMain.threadId).toBe(threadId);
-    expect(offMain.revision).toBe(1);
-    expect(offMain.login).toBeNull();
-    expect(() => readHarnessLoginThread(workspaceDb, threadId)).toThrowError(
-      /off-Main storage reads/i
-    );
-    expect(coreSpy).not.toHaveBeenCalled();
-    expect(wsSpy).not.toHaveBeenCalled();
   });
 
   it('lists pending grant requests, executes approved vault.grant-issue once via runApprovedCommand, and refuses repeats (B1)', async () => {

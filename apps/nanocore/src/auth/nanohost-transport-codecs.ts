@@ -232,16 +232,3 @@ export const NANOHOST_TRANSPORT_ADMIN_REFUSAL = {
   message: 'Current deployment administrator authority is required.',
   status: 403,
 } as const;
-
-/** Whitelists the existing refusal without projecting native SQL diagnostics. */
-export function isNanoHostTransportAdminRefusal(
-  code: unknown,
-  message: unknown,
-  status: unknown
-): boolean {
-  return (
-    code === NANOHOST_TRANSPORT_ADMIN_REFUSAL.code &&
-    message === NANOHOST_TRANSPORT_ADMIN_REFUSAL.message &&
-    status === NANOHOST_TRANSPORT_ADMIN_REFUSAL.status
-  );
-}

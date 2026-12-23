@@ -113,15 +113,6 @@ async function fetchWorkerWorkspaceAuthority(
   return { snapshots, authority: coreResult.authority };
 }
 
-/** Fetches current generation-pinned membership snapshots off the Main thread via CoreStorageClient. */
-export async function fetchWorkerWorkspaceMembershipSnapshots(
-  coreDb: DataRootOwner,
-  selector: WorkspaceMembershipQuerySelector
-): Promise<WorkspaceMembershipSnapshot[]> {
-  const { snapshots } = await fetchWorkerWorkspaceAuthority(coreDb, selector);
-  return snapshots;
-}
-
 /**
  * Runs an async HTTP or runtime handler inside Worker-fetched Workspace membership & Core authority snapshots.
  * Never opens a Workspace DB synchronously on the Main thread; skips the Worker hop when already

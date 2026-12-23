@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   ActorRefSchema,
-  type AuditEvent,
   allocateEntityId,
   isEntityId,
   KernelAuditEventSchema,
@@ -3180,34 +3179,6 @@ export async function findVaultReferenceOffMain(
   return null;
 }
 
-export async function listAllVaultReferencesOffMain(
-  dataRoot: string
-): Promise<VaultReferenceRecord[]> {
-  const results: VaultReferenceRecord[] = [];
-  results.push(...(await listVaultReferencesOffMain(dataRoot, { ownerScope: 'server' })));
-  const homes = await listVaultHomesOffMain(dataRoot);
-  for (const ws of homes.workspaces) {
-    try {
-      results.push(
-        ...(await listVaultReferencesOffMain(dataRoot, {
-          ownerScope: 'workspace',
-          workspaceId: ws.workspaceId,
-        }))
-      );
-    } catch {
-      // Skip uninitialized workspace home.
-    }
-  }
-  for (const userId of homes.userIds) {
-    try {
-      results.push(...(await listVaultReferencesOffMain(dataRoot, { ownerScope: 'user', userId })));
-    } catch {
-      // Skip uninitialized user home.
-    }
-  }
-  return results;
-}
-
 export async function createVaultReferenceOffMain(
   dataRoot: string,
   input: CreateVaultReferenceInput & { readonly audit?: PreparedAuditEvent | undefined }
@@ -4138,59 +4109,6 @@ export async function sealWorkspaceVaultOffMain(
   });
 }
 
-export async function mutateVaultBindingOffMain(
-  dataRoot: string,
-  input: z.infer<typeof BindingMutateInputSchema>
-): Promise<void> {
-  let enriched: z.infer<typeof BindingMutateInputSchema> = input;
-  if (input.action === 'replace-complete' && !input.receipt.grantOrigin) {
-    const grantOrigin = await resolvePlanOriginOffMain(dataRoot, input.receipt.planId);
-    if (grantOrigin) {
-      enriched = {
-        ...input,
-        receipt: { ...input.receipt, grantOrigin },
-      };
-    }
-  } else if (input.action === 'mcp-receipts-complete') {
-    const receipts = await Promise.all(
-      input.receipts.map(async (receipt) => {
-        if (receipt.grantOrigin) return receipt;
-        const grantOrigin = await resolvePlanOriginOffMain(dataRoot, receipt.planId);
-        return grantOrigin ? { ...receipt, grantOrigin } : receipt;
-      })
-    );
-    enriched = { ...input, receipts };
-  }
-  await getCoreStorageClient(dataRoot).write(
-    coreTarget(dataRoot),
-    vaultOps.bindingMutate,
-    enriched
-  );
-}
-
-export async function hasCompletedVaultBindingRevocationOffMain(
-  dataRoot: string,
-  input: {
-    readonly workspaceId: string;
-    readonly requestId: string;
-    readonly resource: string;
-    readonly actor: AuditEvent['actor'];
-  }
-): Promise<boolean> {
-  const result = await getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    vaultOps.auditLookup,
-    {
-      kind: 'binding-revocation',
-      workspaceId: input.workspaceId,
-      requestId: input.requestId,
-      resource: input.resource,
-      actor: input.actor,
-    }
-  );
-  return result === true;
-}
-
 export async function readIssuedGrantIdOffMain(
   dataRoot: string,
   requestId: string,
@@ -4206,31 +4124,4 @@ export async function readIssuedGrantIdOffMain(
     requestId,
   });
   return typeof result === 'string' ? result : null;
-}
-
-/** Reads canonical Thread login affinity and revision off Main through the storage worker. */
-export async function readHarnessLoginThreadFromWorkerOffMain(
-  dataRoot: string,
-  workspaceId: string,
-  threadId: string
-): Promise<{
-  readonly workspaceId: string;
-  readonly threadId: string;
-  readonly databasePath: string;
-  readonly revision: number;
-  readonly login: NativeThreadLogin | null;
-} | null> {
-  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-  const row = await getCoreStorageClient(dataRoot).read(target, vaultOps.threadLoginRead, {
-    workspaceId,
-    threadId,
-  });
-  if (!row) return null;
-  return {
-    workspaceId,
-    threadId,
-    databasePath: target.dbPath,
-    revision: row.revision,
-    login: row.login,
-  };
 }

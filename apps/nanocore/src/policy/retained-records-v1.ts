@@ -287,13 +287,6 @@ function projectPolicySubject(mediation: z.infer<typeof PolicyDecisionV1Schema>)
   };
 }
 
-/** Portable mediated records omit derived presentation fields; specialized records retain theirs. */
-export function retainPermissionDecision(input: Record<string, unknown>): Record<string, unknown> {
-  if (!input.mediation) return input;
-  const { subjectSummary: _subject, enforcementPoint: _point, ...retained } = input;
-  return retained;
-}
-
 /** Rebuilds same-release read projections from the one retained mediation owner. */
 export function projectPermissionDecision(input: unknown): unknown {
   if (!input || typeof input !== 'object') return input;

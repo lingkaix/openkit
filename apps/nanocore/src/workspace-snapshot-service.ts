@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
@@ -108,14 +107,6 @@ export function requireAdministratorCaller(caller: StorageCaller): void {
 
 function workspaceBackupParentDir(dataRoot: string, workspaceId: string): string {
   return resolveDataRootPath(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
-}
-
-export function workspaceBackupBundleDir(
-  dataRoot: string,
-  workspaceId: string,
-  backupId: string
-): string {
-  return join(workspaceBackupParentDir(dataRoot, workspaceId), backupId);
 }
 
 export function mapBackupWorkerError(error: unknown): never {

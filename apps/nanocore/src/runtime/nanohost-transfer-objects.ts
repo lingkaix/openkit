@@ -5,33 +5,22 @@ import {
   HostTransferImportSpecSchema,
   type HostTransferObjectSpec,
 } from '@openkit/worker-protocol';
+import type { ControlBackendSessionResult } from '../storage/worker-backend-session-storage-ops.js';
 import type {
   HostTransferAdmitRequest,
   HostTransferCollectChecks,
   HostTransferImportPayload,
   NanoHostObjectExchange,
 } from './nanohost-object-exchange.js';
-import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
 /** Transfer operations carried as `transfer` desired objects with object-bound byte streams (R6). */
 export type TurnTransferObjectOperation = 'reference.import' | 'file.export' | 'workspace.collect';
-
-/** Returns whether an operation is owned by the `transfer` object kind. */
-export function isTurnTransferObjectOperation(
-  operation: string
-): operation is TurnTransferObjectOperation {
-  return (
-    operation === 'reference.import' ||
-    operation === 'file.export' ||
-    operation === 'workspace.collect'
-  );
-}
 
 /** Builds an immutable secret-free `HostTransferObjectSpec` plus optional live ephemeral byte providers (R6). */
 export function buildTurnTransferObjectInput(
   operation: TurnTransferObjectOperation,
   input: {
-    readonly identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>;
+    readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
     readonly attemptId: string;
     readonly carriage: Readonly<Record<string, unknown>>;
   }
@@ -205,7 +194,7 @@ export async function executeTurnTransferObject(
   objectExchange: NanoHostObjectExchange | undefined,
   operation: TurnTransferObjectOperation,
   input: {
-    readonly identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>;
+    readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
     readonly attemptId: string;
     readonly requestId: string;
     readonly carriage: Readonly<Record<string, unknown>>;

@@ -439,33 +439,6 @@ function reviewerAuthorityWithReference(
     throw denied('Workspace access denied.');
 }
 
-/** Off-Main reviewer check across Vault, attention and the Thread dashboard. Commands recheck it. */
-export async function canReviewVaultGrantOffMain(
-  dependencies: Pick<Dependencies, 'coreDb' | 'dataRoot'>,
-  record: PendingRequestRecord,
-  actor: Actor
-): Promise<boolean> {
-  try {
-    const dataRoot = resolveDataRoot(dependencies);
-    const owner: AuthorityDataRoot = { dataRoot };
-    const intent = IntentSchema.parse(record.governedIntent);
-    const reference = await findVaultReferenceOffMain(dataRoot, intent.terms.referenceId);
-    reviewerAuthorityWithReference(owner, record, actor, reference);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Legacy sync wrapper never reads SQLite on Main; callers must use `canReviewVaultGrantOffMain`. */
-export function canReviewVaultGrant(
-  _dependencies: Pick<Dependencies, 'coreDb'>,
-  _record: PendingRequestRecord,
-  _actor: Actor
-): boolean {
-  return false;
-}
-
 /**
  * Asynchronous off-Main reviewer and requester command-intent check for `approval.respond`.
  * Performs zero synchronous SQLite reads on Main; decides strictly from off-Main Vault, History,

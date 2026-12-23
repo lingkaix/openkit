@@ -27,14 +27,6 @@ export function serverWorkUnavailable(): OperationError {
   return new OperationError('server_work_unavailable', 'Server work storage is unavailable.', 503);
 }
 
-/** Runs work inside an optional producer tracking callback. */
-export async function withServerWorkProducer<T>(
-  binding: Pick<ServerWorkCommandBinding, 'withProducer'> | undefined,
-  run: () => Promise<T>
-): Promise<T> {
-  return binding?.withProducer ? binding.withProducer(run) : run();
-}
-
 /** Lets streaming headers escape while the original producer still owns terminal publication. */
 export async function withServerGatewayResponseProducer(
   binding: Pick<ServerWorkCommandBinding, 'withProducer'> | undefined,

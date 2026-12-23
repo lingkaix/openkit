@@ -147,9 +147,6 @@ export const THREAD_REQUIRED_FEATURES = [
   'openkit.thread-visibility.v1',
 ] as const;
 
-/** Required Thread capabilities admitted by the current retained readers. */
-export const ThreadRequiredFeaturesV1Schema = z.array(z.enum(THREAD_REQUIRED_FEATURES));
-
 /** Server-authored product entry that owns one Thread's continuation path. */
 const ThreadEntryPathSchema = z.enum(['conversation', 'administration', 'knowledge-manager']);
 

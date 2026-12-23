@@ -1,9 +1,5 @@
 import { canonicalJsonText, SystemPromptDigestSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import {
-  type CapabilityLedgerOwner,
-  persistLlmCapabilityCallSystemPromptDigestOffMain,
-} from '../capability/gateway-storage.js';
 
 /** Gateway endpoint family that carries a pre-adapter system prompt. */
 export type LlmSystemPromptEndpoint = 'chat_completions' | 'responses';
@@ -85,17 +81,4 @@ export function digestLlmSystemPrompt(input: {
   readonly request: unknown;
 }): string {
   return SystemPromptDigestSchema.parse(`sha256:${sha256Hex(canonicalizeLlmSystemPrompt(input))}`);
-}
-
-/** Publishes exact system-prompt digest attribution off Main through the Call database owner. */
-export async function persistLlmCapabilityCallSystemPromptDigest(input: {
-  readonly workspaceDb: CapabilityLedgerOwner;
-  readonly callId: string;
-  readonly systemPromptDigest: string;
-}): Promise<void> {
-  await persistLlmCapabilityCallSystemPromptDigestOffMain(
-    input.workspaceDb,
-    input.callId,
-    SystemPromptDigestSchema.parse(input.systemPromptDigest)
-  );
 }

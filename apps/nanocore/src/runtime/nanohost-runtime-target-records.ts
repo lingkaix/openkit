@@ -1,5 +1,4 @@
 import { isEntityId, LifecycleGateError, NanoHostPhysicalEpochSchema } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -116,46 +115,6 @@ export class RuntimeTargetRefusal extends Error {
   static readonly staleHostSequence = 'NanoHost readiness hostSequence is stale.';
 }
 
-/** Exact domain refusal, never a raw SQLite failure. */
-export const ControlRuntimeTargetRefusalSchema = z
-  .object({
-    operation: z.literal('runtime-target'),
-    code: z.literal('runtime_target_refused'),
-    message: z.string(),
-    status: z.literal(409),
-  })
-  .strict();
-
-/** Expected cleanup exclusion while the original physical stop remains unproved. */
-export class NanoHostCleanupFencePendingError extends Error {
-  /** Preserves the existing refusal; this diagnostic marker supplies no cleanup or release proof. */
-  public constructor(origin?: string) {
-    super(
-      origin === 'pre-witness'
-        ? 'NanoHost pre-witness cleanup remains held. For manual recovery, take a cold backup of the Data Root and contact the release maintainer with the held cleanup record.'
-        : origin === 'physical-stop-pending'
-          ? 'NanoHost Sandbox stop remains pending.'
-          : 'NanoHost unknown cleanup fence has no different fresh physical Epoch proof.'
-    );
-  }
-}
-
-/**
- * Expected hold while no current physical Epoch authorizes a NanoHost effect, for example before the
- * original peer is readmitted after a Core restart. It is not a refusal and carries no terminal outcome.
- */
-export class NanoHostPhysicalAuthorityUnavailableError extends Error {
-  public constructor() {
-    super('NanoHost current physical Epoch authority is unavailable.');
-  }
-}
-
-/**
- * Expected hold when a queued NanoHost Harness operation outlives its result outage budget. A transport
- * timeout proves neither execution nor non-execution, so it carries no terminal outcome (K8b).
- */
-export class NanoHostHarnessOutageError extends Error {}
-
 /** Durable configured NanoHost target projection returned to scheduler consumers. */
 export interface NanoHostRuntimeTargetRecord {
   /** Scheduler target id. */
@@ -245,16 +204,6 @@ export interface NanoHostFencingTarget {
   readonly targetId: string;
   readonly connectionGeneration: number;
 }
-
-/** Durable Host loss facts emitted inside a Host lifecycle transition. */
-export interface NanoHostLossEvent {
-  readonly targetId: string;
-  readonly lostPhysicalEpoch: string | null;
-  readonly observedAt: string;
-  readonly survivingIncarnations?: readonly string[] | undefined;
-}
-
-type NanoHostRuntimeTargetDb = { readonly sqlite: Database.Database } | StorageReadTx;
 
 interface NanoHostRuntimeTargetRow {
   readonly target_id: string;
@@ -1162,24 +1111,6 @@ export async function mutateNanoHostRuntimeTargetOffMain(
     options
   );
   return value;
-}
-
-/**
- * Reads one configured NanoHost RuntimeTarget inside an active transaction or test fixture.
- */
-export function getNanoHostRuntimeTarget(
-  owner: NanoHostRuntimeTargetDb,
-  targetId: string
-): NanoHostRuntimeTargetRecord | null {
-  const row =
-    'sqlite' in owner
-      ? (owner.sqlite
-          .prepare(
-            `SELECT ${SELECT_TARGET_COLUMNS} FROM nanohost_runtime_targets WHERE target_id = ?`
-          )
-          .get(targetId) as NanoHostRuntimeTargetRow | undefined)
-      : selectTargetInTx(owner, targetId);
-  return row ? mapNanoHostRuntimeTargetRow(row) : null;
 }
 
 /** A nonempty manifest can grant carriage only on the already admitted physical Epoch. */

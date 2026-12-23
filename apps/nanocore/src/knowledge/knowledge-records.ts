@@ -14,7 +14,7 @@ import {
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   KnowledgeManagerDraftedProposalSchema,
   KnowledgeProposalPageIdSchema,
@@ -350,11 +350,6 @@ export function serializeKnowledgeProposalRecord(
     '---',
     proposal.rationale,
   ].join('\n');
-}
-
-/** Computes the exact SHA-256 digest of a canonical Proposal document. */
-export function knowledgeProposalDocumentDigest(proposal: KnowledgeProposalRecord): string {
-  return `sha256:${sha256Hex(serializeKnowledgeProposalRecord(proposal))}`;
 }
 
 /** Parses descriptive frontmatter fields from one verified retained Proposal document. */

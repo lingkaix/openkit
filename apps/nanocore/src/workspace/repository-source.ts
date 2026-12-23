@@ -1,5 +1,4 @@
 import {
-  type MaterializedWorkspaceRoot,
   requireCredentialFreeHttpsGitLocator,
   type WorkerSandboxAccess,
   type WorkspaceDataSource,
@@ -72,18 +71,6 @@ export function requireWorkspaceRepositoryLocator(source: WorkspaceDataSource) {
     throw new Error('The attached Workspace repository is unavailable.');
   }
   return locator;
-}
-
-/** Use the existing root ID to carry the captured source digest through admission and recovery. */
-export function workspaceRepositoryRootId(catalogEntryDigest: string): string {
-  return `${WORKSPACE_REPOSITORY_SOURCE}-${catalogEntryDigest.slice('sha256:'.length)}`;
-}
-
-/** Identifies the reserved root shape on an existing scheduler entry. */
-export function isSuppliedWorkspaceRepositoryRoot(
-  root: Pick<MaterializedWorkspaceRoot, 'id' | 'sourceKind'>
-): boolean {
-  return root.sourceKind === 'remote-git' && /^workspace-repository-[a-f0-9]{64}$/.test(root.id);
 }
 
 /**

@@ -3,8 +3,6 @@ import { ensureCanonicalDirectory, readCanonicalFile } from '@openkit/storage';
 import { z } from 'zod';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 
-type BackendId = 'sherpa-onnx-asr' | 'llama-cpp' | 'apple-native';
-
 const BackendStateSchema = z
   .object({
     enabled: z.boolean(),
@@ -26,9 +24,6 @@ const LocalAiStateSchema = z
       .strict(),
   })
   .strict();
-
-/** Persisted enablement for one backend. */
-export type LocalBackendState = z.infer<typeof BackendStateSchema>;
 
 /** Persisted local-ai state. Absence means every backend is disabled. */
 export type LocalAiState = z.infer<typeof LocalAiStateSchema>;
@@ -88,12 +83,4 @@ export function writeLocalAiState(dataRoot: string, state: LocalAiState): void {
   const root = localAiRoot(dataRoot);
   ensureCanonicalDirectory(root);
   writeFileAtomic(join(root, 'state.json'), `${JSON.stringify(parsed.data)}\n`);
-}
-
-/** One backend record, or undefined when that backend has never been enabled. */
-export function backendState(
-  state: LocalAiState,
-  backendId: BackendId
-): LocalBackendState | undefined {
-  return state.backends[backendId];
 }

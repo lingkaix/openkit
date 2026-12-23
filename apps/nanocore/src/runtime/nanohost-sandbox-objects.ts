@@ -3,20 +3,16 @@ import {
   nanoHostIncarnationIdFromBackendSessionId,
 } from '@openkit/protocol';
 import { type HostSandboxObjectSpec, HostSandboxObjectSpecSchema } from '@openkit/worker-protocol';
+import type { ControlBackendSessionResult } from '../storage/worker-backend-session-storage-ops.js';
 import {
   createNanoHostEffectRequest,
   deriveNanoHostSandboxDeleteRequestId,
-  isNanoHostSandboxObjectOperation,
   type NanoHostSandboxObjectOperation,
 } from './nanohost-effect-identity.js';
 import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
-import type { WorkerBackendSessionRecord } from './worker-backend-session-records.js';
 
 /** Standing Sandbox lifecycle operations folded into one `sandbox` object (compare.md Correction 1). */
 export type TurnSandboxObjectOperation = NanoHostSandboxObjectOperation;
-
-/** Returns whether an operation is owned by the standing Sandbox incarnation object. */
-export const isTurnSandboxObjectOperation = isNanoHostSandboxObjectOperation;
 
 /** Extra binding metadata prepared during Sandbox creation and carried inside `HostSandboxObjectSpec`. */
 export interface TurnSandboxCreateBinding {
@@ -26,7 +22,7 @@ export interface TurnSandboxCreateBinding {
 
 /** Builds an immutable `HostSandboxObjectSpec` from Turn Create inputs without carrying any secrets (R6). */
 export function buildTurnSandboxObjectSpec(input: {
-  readonly identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>;
+  readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
   readonly attemptId: string;
   readonly originPhysicalEpoch: string;
   readonly createRequestId: string;
@@ -108,7 +104,7 @@ export async function executeTurnSandboxObject(
   objectExchange: NanoHostObjectExchange | undefined,
   operation: TurnSandboxObjectOperation,
   input: {
-    readonly identity: Pick<WorkerBackendSessionRecord, 'backendSessionId' | 'packageSnapshotId'>;
+    readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
     readonly attemptId: string;
     readonly originPhysicalEpoch: string;
     readonly targetId?: string;
@@ -176,39 +172,4 @@ export async function executeTurnSandboxObject(
   });
   await input.cleanupCarriage?.admit({ kind: operation, requestId: input.requestId });
   return result;
-}
-
-/** Recovers a previously admitted Sandbox cleanup result from durable object state without result-only maps. */
-export function recoverTurnSandboxCleanup(
-  objectExchange: NanoHostObjectExchange | undefined,
-  input: {
-    readonly identity: Pick<WorkerBackendSessionRecord, 'backendSessionId'>;
-    readonly operation: 'bridge.close' | 'sandbox.delete';
-    readonly originPhysicalEpoch: string;
-    readonly deleteRequestId: string;
-    readonly idleDeleteReceiptRequired?: true | undefined;
-    readonly consumeResult?:
-      | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
-      | undefined;
-    readonly signal?: AbortSignal | undefined;
-  }
-): Promise<{ readonly kind: 'bridge.close' | 'sandbox.delete'; readonly result: unknown }> {
-  if (!objectExchange) {
-    return Promise.reject(
-      new Error(`NanoHost object exchange is unavailable for ${input.operation} recovery.`)
-    );
-  }
-  const incarnationId = nanoHostIncarnationIdFromBackendSessionId(input.identity.backendSessionId);
-  return objectExchange
-    .recoverSandboxObject({
-      incarnationId,
-      sandboxId: incarnationId,
-      operation: input.operation,
-      originPhysicalEpoch: input.originPhysicalEpoch,
-      deleteRequestId: input.deleteRequestId,
-      ...(input.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true } : {}),
-      ...(input.consumeResult ? { consumeResult: input.consumeResult } : {}),
-      ...(input.signal ? { signal: input.signal } : {}),
-    })
-    .then((result) => ({ kind: input.operation, result }));
 }

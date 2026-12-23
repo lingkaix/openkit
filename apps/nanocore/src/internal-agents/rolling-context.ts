@@ -24,7 +24,6 @@ import { redactInternalAgentText } from './redaction.js';
 export type KnowledgeWork = NonNullable<Turn['internalExecution']>['knowledge'];
 
 type Summary = Extract<Item, { type: 'context-summary' }>;
-type SourceRange = Pick<Summary['sourceRange'], 'firstItemId' | 'lastItemId' | 'sourceDigest'>;
 
 /** The largest summary that a model may write. */
 const SUMMARY_LIMIT_BYTES = 65_536;
@@ -111,62 +110,6 @@ export function internalContextItems(turns: readonly Turn[], runningTurnId?: str
     );
 }
 
-/**
- * Finds the Items that a summary covers.
- *
- * A rolling summary covers whole earlier Turns. A compaction summary covers what its own Turn had
- * done before it. The caller still compares the digest and checks who may read the result.
- */
-export function internalContextRange(
-  turns: readonly Turn[],
-  range: SourceRange,
-  options: { readonly runningTurnId?: string; readonly strategy?: Summary['strategy'] } = {}
-): { readonly items: Item[]; readonly strategy: Summary['strategy'] } {
-  const { runningTurnId, strategy } = options;
-  const select = (items: readonly Item[]): Item[] | undefined => {
-    const first = items.findIndex((item) => item.id === range.firstItemId);
-    const last = items.findIndex((item) => item.id === range.lastItemId);
-    return first < 0 || last < first ? undefined : items.slice(first, last + 1);
-  };
-  const rolling = select(internalContextItems(turns, runningTurnId));
-  if (
-    strategy === 'rolling' ||
-    (strategy === undefined &&
-      rolling &&
-      internalContextSourceDigest(turns, rolling) === range.sourceDigest)
-  ) {
-    if (!rolling) throw capacity();
-    return { items: rolling, strategy: 'rolling' };
-  }
-  for (const { items: all } of turns) {
-    for (const [index, summary] of all.entries()) {
-      if (
-        summary.type !== 'context-summary' ||
-        summary.strategy !== 'compaction' ||
-        summary.sourceRange.firstItemId !== range.firstItemId ||
-        summary.sourceRange.lastItemId !== range.lastItemId
-      )
-        continue;
-      const items = select(
-        all
-          .slice(0, index)
-          .filter(
-            (item) =>
-              item.type !== 'context-summary' &&
-              item.type !== 'reasoning' &&
-              (item.status === 'completed' ||
-                (item.status === 'failed' &&
-                  item.type !== 'user-message' &&
-                  item.type !== 'assistant-message'))
-          )
-      );
-      if (items) return { items, strategy: 'compaction' };
-    }
-  }
-  if (strategy === 'compaction' || !rolling) throw capacity();
-  return { items: rolling, strategy: 'rolling' };
-}
-
 /** Identifies the exact Items of a range, and for a rolling one how each of their Turns ended. */
 export function internalContextSourceDigest(
   turns: readonly Pick<Turn, 'id' | 'status' | 'error'>[],
@@ -179,13 +122,6 @@ export function internalContextSourceDigest(
     version: 1,
     sources: items.map((item) => ({ item, turnOutcome: outcomes.get(item.turnId) })),
   });
-}
-
-/** Exact visible body whose digest binds history search and range-read evidence. */
-export function internalContextHistoryBody(item: Item): string {
-  return item.type === 'user-message' || item.type === 'assistant-message'
-    ? item.text
-    : redactInternalAgentText(JSON.stringify(item));
 }
 
 /** Projects accepted history as inert observations; Tool records never execute or acquire instruction authority. */

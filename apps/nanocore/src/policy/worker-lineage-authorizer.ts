@@ -5,11 +5,9 @@ import {
   type AuthorityDataRoot,
   currentWorkspaceAuthority,
   readTokenFromAuthoritySnapshot,
-  type ThreadAudienceStorePort,
   type WorkspaceAuthority,
   type WorkspaceAuthorityOptions,
 } from '../auth/operation-authorizer.js';
-import { canDiscloseThreadToAudience, isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { WorkspaceAuthorityActorInput } from '../auth/workspace-membership-context.js';
 import {
   type WorkspaceMembershipQuerySelector,
@@ -94,36 +92,6 @@ export function withSchedulerLaunchAuthority<T>(
       }) !== null
     )
   );
-}
-
-/**
- * Projects the exact credential presented at Turn admission for live Knowledge checks.
- * A Web session records its selected administrator credential separately. An integration
- * must match the presenting credential and its original responsible User.
- */
-export function admittedServerKnowledgeActor(
-  admission: Pick<
-    SchedulerAdmissionAuthorityRecord,
-    'triggerActor' | 'credentialRef' | 'serverAdminTokenId'
-  > | null,
-  triggerActor: ActorRef
-): Actor | undefined {
-  if (!admission?.serverAdminTokenId || !sameActorRef(admission.triggerActor, triggerActor))
-    return undefined;
-  const { credentialRef, serverAdminTokenId } = admission;
-  if (credentialRef?.kind === 'token' && credentialRef.id !== serverAdminTokenId) return undefined;
-  if (
-    triggerActor.kind !== 'user' &&
-    !(
-      triggerActor.kind === 'integration' &&
-      credentialRef?.kind === 'token' &&
-      triggerActor.id === serverAdminTokenId
-    )
-  )
-    return undefined;
-  const userId = responsibleUserIdForActor(triggerActor);
-  if (!userId) return undefined;
-  return { kind: 'token', tokenScope: 'server-admin', tokenId: serverAdminTokenId, userId };
 }
 
 /**
@@ -262,47 +230,5 @@ export function currentWorkerLineageWorkspaceAuthority(
           },
         }
       : options
-  );
-}
-
-/**
- * Rechecks a product Turn's pre-loaded off-Main admission before its Worker lease is created.
- * Performs zero synchronous SQLite reads.
- */
-export function currentScheduledTurnWorkspaceAuthority(
-  owner: AuthorityDataRoot,
-  admission: SchedulerAdmissionAuthorityRecord | null,
-  triggerActor: ActorRef,
-  operation: string,
-  effectAuthority: boolean
-): WorkspaceAuthority | null {
-  if (!admission || !sameActorRef(admission.triggerActor, triggerActor)) {
-    return null;
-  }
-  return currentSchedulerAdmissionWorkspaceAuthority(owner, admission, operation, effectAuthority);
-}
-
-/** A polling Worker can create a Workspace-visible child only while its original audience and lease still permit it. */
-export function canPublishScheduledEvent(
-  owner: AuthorityDataRoot,
-  store: ThreadAudienceStorePort,
-  admission: SchedulerAdmissionAuthorityRecord | null,
-  triggerActor: ActorRef
-): boolean {
-  if (!admission) return false;
-  const thread = store.getThread(admission.workspaceId, admission.threadId);
-  return (
-    triggerActor.kind === 'automation' &&
-    !!triggerActor.responsibleUserId &&
-    thread.visibility === 'workspace' &&
-    canDiscloseThreadToAudience(store, thread, null) &&
-    isThreadIdVisible(
-      store,
-      admission.workspaceId,
-      admission.threadId,
-      triggerActor.responsibleUserId
-    ) &&
-    !!currentWorkerLineageWorkspaceAuthority(owner, admission, triggerActor, 'turn.run', true) &&
-    !!currentWorkerLineageWorkspaceAuthority(owner, admission, triggerActor, 'runtime.launch', true)
   );
 }

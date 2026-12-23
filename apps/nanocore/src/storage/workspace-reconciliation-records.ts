@@ -11,7 +11,6 @@ import {
   type WorkspaceReconciliationRecord,
   WorkspaceReconciliationRecordSchema,
 } from '@openkit/protocol/retained';
-import type { WorkerBackendSessionRecord } from '../runtime/worker-backend-session-records.js';
 import {
   listWorkspaceReconciliationRecords,
   matchesCompletedWorkspaceCaptureRecovery,
@@ -24,6 +23,7 @@ import {
 } from '../runtime/workspace-snapshot-chain.js';
 import { StoredWorkspaceReconciliationRecordV1Schema } from '../runtime/workspace-sync-outcomes-v1.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
+import type { ControlBackendSessionResult } from './worker-backend-session-storage-ops.js';
 import { listWorkspaceMaterializationRecords } from './workspace-handoff-read.js';
 
 interface WorkspaceReconciliationRecordRow {
@@ -39,7 +39,7 @@ function workspaceScopeDigest(workspaceId: string): string {
 }
 /** Only original backend facts used by this Workspace reconciliation tuple; no current-authority boolean. */
 export type WorkspaceCaptureAnchor = Pick<
-  WorkerBackendSessionRecord,
+  ControlBackendSessionResult,
   | 'attemptId'
   | 'workspaceId'
   | 'threadId'

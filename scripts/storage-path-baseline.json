@@ -1,7 +1,4 @@
 {
-  "agents/setup-ledger-records.ts": {
-    "native-database": 3
-  },
   "auth/admin-recovery.ts": {
     "native-database": 4
   },
@@ -11,70 +8,26 @@
   "auth/identity.ts": {
     "native-database": 1
   },
-  "bootstrap/boot-workspace-walk.ts": {
-    "native-database": 1
-  },
-  "evidence-bundles.ts": {
-    "native-database": 9
-  },
   "generative-kernel/snapshots.ts": {
     "native-database": 2
   },
-  "lib/native-product-reads.ts": {
-    "native-database": 10
-  },
-  "runtime/agent-environment.ts": {
-    "native-database": 7
-  },
   "runtime/execution-attempt-records.ts": {
-    "native-database": 4,
-    "transaction": 1
-  },
-  "runtime/execution-journal.ts": {
-    "native-database": 55
-  },
-  "runtime/goal-task-policy-context.ts": {
-    "native-database": 10
-  },
-  "runtime/nanohost-runtime-target-records.ts": {
-    "native-database": 2
-  },
-  "runtime/orchestrator.ts": {
-    "native-database": 1
-  },
-  "runtime/worker-backend-session-records.ts": {
-    "native-database": 6
-  },
-  "runtime/worker-checkpoints.ts": {
     "native-database": 1
   },
   "runtime/worker-storage-binding-records.ts": {
-    "native-database": 6
-  },
-  "runtime/worker-transcript.ts": {
-    "native-database": 1
+    "native-database": 5
   },
   "runtime/workspace-filesystem-staging.ts": {
     "native-database": 2
   },
-  "runtime/workspace-source-admission.ts": {
-    "native-database": 2
-  },
   "scheduler-records.ts": {
-    "native-database": 4
-  },
-  "storage/access-token-revocation-records.ts": {
-    "native-database": 1,
-    "second-writer": 1
+    "native-database": 2
   },
   "storage/app-db.ts": {
     "native-database": 6
   },
   "storage/control-store-config.ts": {
     "native-database": 2
-  },
-  "storage/control-store-input.ts": {
-    "native-database": 1
   },
   "storage/data-root-backup.ts": {
     "native-database": 13
@@ -89,19 +42,6 @@
     "native-database": 18
   },
   "storage/layout-report.ts": {
-    "native-database": 2
-  },
-  "storage/lifecycle-commit-p03.ts": {
-    "native-database": 2,
-    "transaction": 1
-  },
-  "storage/nanohost-transport-storage-ops.ts": {
-    "native-database": 1
-  },
-  "storage/native-thread-login.ts": {
-    "native-database": 1
-  },
-  "storage/recurring-records.ts": {
     "native-database": 2
   },
   "storage/test-support/credential-carrier.fixture.ts": {
@@ -123,61 +63,28 @@
   "storage/test-support/workspace-retirement.fixture.ts": {
     "native-database": 2
   },
-  "storage/thread-dashboard-records.ts": {
-    "native-database": 4
-  },
-  "storage/thread-segmentation.ts": {
-    "native-database": 1
-  },
-  "storage/turn-launch-records.ts": {
-    "native-database": 2
-  },
-  "storage/user-memory-records.ts": {
-    "native-database": 6
-  },
   "storage/vault-home-readers.ts": {
     "native-database": 4
   },
   "storage/vault-homes.ts": {
     "native-database": 6
   },
-  "storage/vault-native-codecs.ts": {
-    "native-database": 7
-  },
   "storage/vault-portable.ts": {
     "native-database": 1
   },
-  "storage/work-observations.ts": {
-    "native-database": 8,
-    "transaction": 2
-  },
   "storage/workspace-apply-plan-records.ts": {
-    "native-database": 4
+    "native-database": 3
   },
   "storage/workspace-apply-result-records.ts": {
     "native-database": 5
   },
-  "storage/workspace-capture-protection.ts": {
-    "native-database": 10,
-    "transaction": 2
-  },
-  "storage/workspace-file-records.ts": {
-    "native-database": 60,
-    "transaction": 4
-  },
-  "storage/workspace-owner-records.ts": {
-    "native-database": 3
-  },
   "storage/workspace-review-records.ts": {
-    "native-database": 7
+    "native-database": 6
   },
   "storage/workspace-stage-review-records.ts": {
     "native-database": 9
   },
   "workspace-materials.ts": {
     "native-database": 2
-  },
-  "workspace-sharing.ts": {
-    "native-database": 5
   }
 }

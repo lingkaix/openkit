@@ -88,21 +88,3 @@ export const WorkerSandboxPolicyIntentSchema = z
       }),
   })
   .strict();
-
-/** Filesystem grant derived from the accepted AEP. */
-export type WorkerFilesystemGrant = z.infer<typeof WorkerFilesystemGrantSchema>;
-/** Endpoint grant derived from the accepted AEP. */
-export type WorkerNetworkEndpoint = z.infer<typeof WorkerNetworkEndpointSchema>;
-
-/** Signals that existing scheduler admission must remain queued for physical runtime capacity. */
-export class WorkerGovernanceCapacityUnavailableError extends Error {
-  /** Preserves the product-safe capacity or readiness reason while retaining scheduler queue semantics. */
-  public constructor(
-    message = 'Worker runtime capacity is saturated.',
-    readonly scope: 'backend' | 'placement' = 'backend',
-    options?: ErrorOptions
-  ) {
-    super(message, options);
-    this.name = 'WorkerGovernanceCapacityUnavailableError';
-  }
-}

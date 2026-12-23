@@ -1,16 +1,1 @@
-{
-  "src/context/worker-context-package.ts": 1,
-  "src/evidence-bundles.ts": 2,
-  "src/generative-ui/presentations.ts": 1,
-  "src/knowledge/notebook-workspace-selection.ts": 1,
-  "src/runtime/agent-environment.ts": 5,
-  "src/runtime/goal-task-policy-context.ts": 17,
-  "src/runtime/worker-transcript.ts": 7,
-  "src/runtime/workspace-source-admission.ts": 1,
-  "src/storage/nanohost-desired-objects-native.ts": 1,
-  "src/storage/thread-dashboard-records.ts": 1,
-  "src/storage/work-observations.ts": 3,
-  "src/storage/workspace-file-records.ts": 1,
-  "src/test-support/goals.ts": 3,
-  "src/test-support/workspace-sync.ts": 2
-}
+{}

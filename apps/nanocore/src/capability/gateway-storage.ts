@@ -1,5 +1,4 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   type ActorRef,
   ActorRefSchema,
@@ -21,7 +20,6 @@ import {
   SystemPromptDigestSchema,
   type UsageRecord,
   UsageRecordSchema,
-  workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -294,22 +292,6 @@ export const StoredMcpToolV1Schema = z.object({
   description: z.string().optional(),
   inputSchema: z.record(z.string(), z.unknown()),
 });
-
-/** Only the original schema owner facts cross native preparation; the full AEP stays on Main. */
-export interface McpToolSchemaEnvironment {
-  readonly snapshotId: AgentEnvironmentPackage['snapshotId'];
-  readonly scope: Pick<
-    AgentEnvironmentPackage['scope'],
-    'workspaceId' | 'threadId' | 'turnId' | 'launchId' | 'triggerActor'
-  >;
-  readonly agent: Pick<AgentEnvironmentPackage['agent'], 'agentId'>;
-  readonly supply: {
-    readonly mcpServers: readonly Pick<
-      AgentEnvironmentPackage['supply']['mcpServers'][number],
-      'id' | 'schemaPolicy' | 'pinnedSchemaSnapshotId'
-    >[];
-  };
-}
 
 /** Product-safe MCP tool schema snapshot retained for workspace export and import. */
 export interface ExportableMcpToolSchemaSnapshot {
@@ -846,12 +828,6 @@ export function parseSourceIdsJson(value: string | null | undefined): string[] {
 /** Serializes source ids for SQLite storage. */
 export function sourceIdsJson(sourceIds: readonly string[] | null | undefined): string {
   return JSON.stringify(normalizeSourceIds(sourceIds));
-}
-
-/** Returns a capability-ledger-safe UUID request id, or null. */
-export function normalizeCapabilityRequestId(requestId: string | null | undefined): string | null {
-  const parsed = RequestIdSchema.safeParse(requestId);
-  return parsed.success ? parsed.data : null;
 }
 
 /** Builds contacted MCP tool call measurement batch. */
@@ -3824,25 +3800,6 @@ export async function stampCapabilityCallSchemaSnapshotOffMain(
   });
 }
 
-/** Off-Main wrapper for stamping an LLM system-prompt digest on an existing eligible call. */
-export async function persistLlmCapabilityCallSystemPromptDigestOffMain(
-  owner: CapabilityLedgerOwner,
-  callId: string,
-  systemPromptDigest: string
-): Promise<void> {
-  const target = await resolveOwnerTarget(owner, 'write');
-  await getCoreStorageClient(owner.dataRoot).write(
-    target,
-    gatewayOps.capabilityCallStampSystemPrompt,
-    {
-      scope: owner.scope,
-      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
-      callId,
-      systemPromptDigest,
-    }
-  );
-}
-
 /** Off-Main wrapper for appending or settling one Gateway route lineage entry. */
 export async function writeGatewayRouteLineageOffMain(
   owner: CapabilityLedgerOwner,
@@ -3962,15 +3919,6 @@ export async function readUsagePageOffMain(
   });
 }
 
-/** Off-Main wrapper for reading bounded Turn environment facts (usage + fallback). */
-export async function readRecordedTurnEnvironmentOffMain(
-  dataRoot: string,
-  input: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-): Promise<RecordedTurnEnvironment> {
-  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
-  return getCoreStorageClient(dataRoot).read(target, gatewayOps.turnEnvironmentRead, input);
-}
-
 /** Off-Main wrapper for reading latest current-launch LLM usage. */
 export async function readLatestCurrentLaunchLlmUsageOffMain(
   dataRoot: string,
@@ -3992,20 +3940,6 @@ export async function recordMcpToolSchemaSnapshotOffMain(
     input
   );
   return value.schemaSnapshotId;
-}
-
-/** Off-Main wrapper for importing exported MCP tool schema snapshots. */
-export async function importMcpToolSchemaSnapshotsOffMain(
-  dataRoot: string,
-  workspaceId: string,
-  snapshots: readonly ExportableMcpToolSchemaSnapshot[]
-): Promise<number> {
-  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-  const { value } = await getCoreStorageClient(dataRoot).write(target, gatewayOps.mcpSchemaImport, {
-    workspaceId,
-    snapshots: [...snapshots],
-  });
-  return value.importedCount;
 }
 
 /** Off-Main wrapper for reading MCP tool schema snapshots across all read modes. */
@@ -4057,26 +3991,6 @@ export async function writeCapabilityCallCacheOffMain(
 ): Promise<void> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
   await getCoreStorageClient(dataRoot).write(target, gatewayOps.capabilityCallWriteCache, input);
-}
-
-/** Off-Main wrapper for initializing raw-output accounting on a started Worker inference call. */
-export async function initializeWorkerRawOutputOffMain(
-  dataRoot: string,
-  scope: WorkerRawOutputScope,
-  callId: string
-): Promise<void> {
-  const target = await workspaceTarget(dataRoot, scope.workspaceId, { access: 'write' });
-  try {
-    await getCoreStorageClient(dataRoot).write(target, gatewayOps.workerRawOutputMutate, {
-      action: 'initialize',
-      workspaceId: scope.workspaceId,
-      threadId: scope.threadId,
-      turnId: scope.turnId,
-      callId,
-    });
-  } catch (error) {
-    rethrowRawOutputError(error);
-  }
 }
 
 /** Off-Main wrapper for observing one or more raw-output source positions in one write tx. */
@@ -4245,9 +4159,4 @@ export async function readTurnReasoningEffortOffMain(
 ): Promise<ReasoningEffort | null> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read' });
   return getCoreStorageClient(dataRoot).read(target, gatewayOps.turnReasoningEffortRead, input);
-}
-
-/** Exported helper for workspace-import tests and portability checks. */
-export function capabilityCallWorkspaceId(call: CapabilityCallLedgerRecord): string {
-  return workspaceIdForOwner(call.owner);
 }

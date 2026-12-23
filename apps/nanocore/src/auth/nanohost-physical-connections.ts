@@ -1,5 +1,3 @@
-import type { ControlNanoHostTransportInput } from './nanohost-transport-codecs.js';
-
 /** Native HTTP/2 sessions created by the Node server accept path. */
 const nativePhysicalConnections = new WeakMap<object, boolean>();
 
@@ -28,14 +26,4 @@ export function consumeNanoHostPhysicalConnectionAdmission(connection: object): 
   if (nativePhysicalConnections.get(connection) !== true) return false;
   nativePhysicalConnections.set(connection, false);
   return true;
-}
-
-/** Distinguishes audit-only transport writes (`refusal-audit` / `auditWritten: true`) from Native token mutations (D1-W4). */
-export function isNanoHostTransportAuditInput(
-  input: ControlNanoHostTransportInput
-): input is Extract<
-  ControlNanoHostTransportInput,
-  { readonly kind: 'lifecycle-audit' | 'decommission-audit' }
-> {
-  return input.kind === 'lifecycle-audit' || input.kind === 'decommission-audit';
 }

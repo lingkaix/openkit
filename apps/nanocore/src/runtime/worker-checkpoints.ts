@@ -1,13 +1,7 @@
-import {
-  type RetrievalTraceReference,
-  RetrievalTraceReferenceSchema,
-  readRetainedV1,
-  type StopReason,
-} from '@openkit/protocol';
+import { type RetrievalTraceReference, RetrievalTraceReferenceSchema } from '@openkit/protocol';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { OperationError } from '../operation-error.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { StoredTurnRowV1Schema, TurnStateSchema } from '../storage/retained-work-metadata-v1.js';
 import {
   beginWorkerCheckpointOffMain,
   bindWorkerCheckpointOffMain,
@@ -31,29 +25,6 @@ export {
 };
 
 const RetainedRetrievalTraceReferenceSchema = RetrievalTraceReferenceSchema.strip();
-
-interface JoinedWorkerCheckpointRow {
-  readonly checkpoint_id: string;
-  readonly workspace_id: string;
-  readonly thread_id: string;
-  readonly turn_id: string;
-  readonly goal_id: string | null;
-  readonly task_id: string | null;
-  readonly request_id: string;
-  readonly request_input_hash: string;
-  readonly stage: string;
-  readonly iteration: number;
-  readonly worker_session_id: string | null;
-  readonly context_digest: string | null;
-  readonly stop_reason: StopReason | null;
-  readonly diagnostics_summary: string | null;
-  readonly replay_instruction: 0 | 1;
-  readonly created_at: string;
-  readonly updated_at: string;
-  readonly turn_status: string | null;
-  readonly turn_thread_id: string | null;
-  readonly turn_record_json: string | null;
-}
 
 /** Input used to begin preparation for one live worker Turn checkpoint. */
 export interface BeginWorkerCheckpointInput {
@@ -238,49 +209,6 @@ export function parseWorkerCheckpointEvidence(
   }
 }
 
-/** Reads one worker checkpoint synchronously (legacy cross-lane read seam; prefer `getWorkerCheckpointOffMain`). */
-export function getWorkerCheckpoint(
-  workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
-  workspaceId: string,
-  threadId: string,
-  turnId: string
-): WorkerCheckpointRecord | null {
-  const row = workspaceDb.sqlite
-    .prepare(
-      `${workerCheckpointSelectSql()}
-      WHERE c.workspace_id = ? AND c.thread_id = ? AND c.turn_id = ?`
-    )
-    .get(workspaceId, threadId, turnId) as JoinedWorkerCheckpointRow | undefined;
-
-  return row ? mapJoinedWorkerCheckpointRow(row) : null;
-}
-
-function workerCheckpointSelectSql(): string {
-  return `SELECT
-    c.checkpoint_id,
-    c.workspace_id,
-    c.thread_id,
-    c.turn_id,
-    c.goal_id,
-    c.task_id,
-    c.request_id,
-    c.request_input_hash,
-    c.stage,
-    c.iteration,
-    c.worker_session_id,
-    c.context_digest,
-    c.stop_reason,
-    c.diagnostics_summary,
-    c.replay_instruction,
-    c.created_at,
-    c.updated_at,
-    t.status AS turn_status,
-    t.thread_id AS turn_thread_id,
-    t.record_json AS turn_record_json
-    FROM worker_turn_checkpoints c
-    LEFT JOIN control_turns t ON t.id = c.turn_id`;
-}
-
 function redactOptionalText(value: string | null | undefined): string | null {
   if (value === undefined || value === null) {
     return null;
@@ -297,40 +225,6 @@ function redactOptionalText(value: string | null | undefined): string | null {
     return createWorkerCheckpointContextDiagnostics(contextAssembly);
   }
   return redactInternalAgentText(value);
-}
-
-function mapJoinedWorkerCheckpointRow(row: JoinedWorkerCheckpointRow): WorkerCheckpointRecord {
-  if (
-    row.turn_status === null ||
-    row.turn_record_json === null ||
-    row.turn_thread_id !== row.thread_id
-  ) {
-    throw new Error('Worker checkpoint Turn lineage is missing or contradictory.');
-  }
-  const state = TurnStateSchema.parse(row.turn_status);
-  const stored = readRetainedV1(JSON.parse(row.turn_record_json) as Record<string, unknown>, (v) =>
-    StoredTurnRowV1Schema.parse(v)
-  );
-  const derived = deriveWorkerCheckpointStage(row, { state, stored });
-  return {
-    checkpointId: row.checkpoint_id,
-    workspaceId: row.workspace_id,
-    threadId: row.thread_id,
-    turnId: row.turn_id,
-    goalId: row.goal_id,
-    taskId: row.task_id,
-    requestId: row.request_id,
-    requestInputHash: row.request_input_hash,
-    stage: derived.stage,
-    iteration: row.iteration,
-    workerSessionId: row.worker_session_id,
-    contextDigest: row.context_digest,
-    stopReason: derived.stopReason,
-    diagnosticsSummary: row.diagnostics_summary,
-    replayInstruction: false,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
 }
 
 /** Begins checkpoint preparation for one live Turn through the registered Execution operation off-Main. */

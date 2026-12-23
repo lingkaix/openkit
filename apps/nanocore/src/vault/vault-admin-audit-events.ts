@@ -9,34 +9,9 @@ import {
 } from '../audit-events.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import type { UserScope } from '../storage/user-memory-records.js';
+import type { CoreDb, UserScope, WorkspaceDb } from '../storage/db.js';
 import type { VAULT_ADMIN_ACTIONS } from '../storage/vault-native-codecs.js';
 import type { VaultBackendKind } from './vault-backend.js';
-import { hasCompletedVaultBindingRevocationOffMain } from './vault-storage.js';
-
-/** Correlates the existing successful revoke Audit with the exact completed Vault receipt. */
-export function vaultBindingRevocationResource(receiptId: string): string {
-  return `vault-injection-receipt:${receiptId}`;
-}
-
-/** Reads successful completion of the same authorized request for the same receipt off Main. */
-export async function hasCompletedVaultBindingRevocation(
-  coreDb: Pick<CoreDb, 'dataRoot'>,
-  input: {
-    readonly workspaceId: string;
-    readonly requestId: string;
-    readonly receiptId: string;
-    readonly actor: AuditEvent['actor'];
-  }
-): Promise<boolean> {
-  return hasCompletedVaultBindingRevocationOffMain(coreDb.dataRoot, {
-    workspaceId: input.workspaceId,
-    requestId: input.requestId,
-    resource: vaultBindingRevocationResource(input.receiptId),
-    actor: input.actor,
-  });
-}
 
 /** Input for recording one server-owned vault admin audit event. */
 export interface RecordVaultAdminAuditEventInput {

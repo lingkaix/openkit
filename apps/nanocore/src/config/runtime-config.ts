@@ -52,12 +52,11 @@ import {
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
-import { loadProviderRegistryFromDataRoot } from '../providers/data-root.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
-import { loadAgentManifests, parseAgentManifestsFromEntries } from './agents-loader.js';
+import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import { parseJsoncObject } from './jsonc.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
 import {
@@ -256,35 +255,6 @@ interface RuntimeConfigManagerOptions {
   subscriptionAccounts?:
     | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
     | undefined;
-}
-
-/**
- * Runtime config fields for constructing an in-memory snapshot.
- */
-interface RuntimeConfigSnapshotInput {
-  /** Data root represented by this snapshot. */
-  dataRoot: string | null;
-  /** Parsed OpenKit config. */
-  openKitConfig?: OpenKitConfig;
-  /** Runtime provider registry. */
-  providerRegistry?: ProviderRegistry;
-  /** Deployment model extensions for an explicitly supplied registry. */
-  modelCatalog?: ModelCatalog;
-  /** Provider diagnostics. */
-  providerDiagnostics?: ProviderDiagnosticsSnapshot;
-  /** Authored agent manifests. */
-  agentManifests?: AgentManifest[];
-  gatewayConfig?: GatewayConfig;
-  internalRoleProfiles?: InternalRoleProfilesConfig;
-  userConfigs?: LoadedUserConfig[];
-  /** Parsed workspace configs. */
-  workspaceConfigs?: LoadedWorkspaceConfig[];
-  /** Parsed workspace data source catalogs. */
-  workspaceDataSourceCatalogs?: LoadedWorkspaceDataSourceCatalog[];
-  /** Parsed Workspace MCP server catalogs. */
-  workspaceMcpServerCatalogs?: LoadedWorkspaceMcpServerCatalog[];
-  /** Snapshot version. */
-  version?: number;
 }
 
 /**
@@ -1421,55 +1391,6 @@ function readObjectPath(
       ? (next as Record<string, unknown>)
       : null;
   }, value);
-}
-
-/**
- * Creates an in-memory snapshot for callers that already have startup config pieces.
- *
- * @param input Runtime config snapshot input.
- * @returns Runtime config snapshot.
- */
-export function createInMemoryRuntimeConfigSnapshot(
-  input: RuntimeConfigSnapshotInput
-): RuntimeConfigSnapshot {
-  const providerState =
-    input.providerRegistry || !input.dataRoot
-      ? null
-      : loadProviderRegistryFromDataRoot(input.dataRoot);
-  const agentState =
-    input.agentManifests || !input.dataRoot ? null : loadAgentManifests(input.dataRoot);
-
-  return createRuntimeConfigSnapshot({
-    dataRoot: input.dataRoot,
-    openKitConfig: input.openKitConfig ?? {},
-    modelCatalog: input.modelCatalog ??
-      providerState?.modelCatalog ?? { schemaVersion: 1, providers: {} },
-    providerRegistry:
-      input.providerRegistry ?? providerState?.providerRegistry ?? new ProviderRegistry([]),
-    providerDiagnostics:
-      input.providerDiagnostics ??
-      providerState?.providerDiagnostics ??
-      createProviderDiagnostics({ profiles: [], diagnostics: [] }),
-    agentManifests: input.agentManifests ?? agentState?.manifests ?? [],
-    gatewayConfig:
-      input.gatewayConfig ?? GatewayConfigSchema.parse({ schemaVersion: 1, logicalModels: [] }),
-    internalRoleProfiles:
-      input.internalRoleProfiles ??
-      InternalRoleProfilesConfigSchema.parse({ schemaVersion: 1, profiles: [] }),
-    userConfigs: (input.userConfigs ?? []).map((entry) => ({
-      ...entry,
-      config: UserConfigSchema.parse(entry.config),
-    })),
-    workspaceConfigs: (input.workspaceConfigs ?? []).map((entry) => ({
-      ...entry,
-      config: WorkspaceConfigSchema.parse(entry.config),
-    })),
-    workspaceDataSourceCatalogs: input.workspaceDataSourceCatalogs ?? [],
-    workspaceMcpServerCatalogs: input.workspaceMcpServerCatalogs ?? [],
-    version: input.version ?? 1,
-    diagnostics: [],
-    sources: [],
-  });
 }
 
 /**

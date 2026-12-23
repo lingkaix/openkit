@@ -387,48 +387,6 @@ export class FileStorageAdmission {
     ]) as FileStorageAdmission;
   }
 
-  /**
-   * Publishes this admission's policy binding synchronously in memory for the lifetime of an explicit owner (such as ControlStoreWorkerClient).
-   * Returns an idempotent retire callback that retires the binding without clearing outstanding reserved bytes.
-   */
-  bindRoot(boundRoot?: string): () => void {
-    const targetRoot = resolve(boundRoot ?? this.root);
-    const ownerToken = Symbol('FileStorageAdmission.owner');
-    let binding: LiveRootBinding;
-    if (
-      !this.#derived &&
-      this.#binding &&
-      !this.#binding.retired &&
-      this.#binding.root === targetRoot
-    ) {
-      binding = this.#binding;
-    } else {
-      // Derived paths bind against their own target path (or boundRoot if equal).
-      const bindingRoot = this.#derived ? this.root : targetRoot;
-      binding = registerLiveBinding(this.#source, bindingRoot, this.#reserveBytes);
-      if (!this.#binding || this.#binding.retired) {
-        this.#binding = binding;
-      }
-    }
-    binding.adoptedByOwner = true;
-    binding.owners.add(ownerToken);
-    let retired = false;
-    return () => {
-      if (retired) return;
-      retired = true;
-      binding.owners.delete(ownerToken);
-      if (binding.owners.size === 0 && binding.adoptedByOwner) {
-        binding.retired = true;
-        for (const ref of this.#source.bindings) {
-          const deref = ref.deref();
-          if (!deref || deref === binding || deref.retired) {
-            this.#source.bindings.delete(ref);
-          }
-        }
-      }
-    };
-  }
-
   #activePolicyBinding(): LiveRootBinding | undefined {
     if (this.#binding && !this.#binding.retired) return this.#binding;
     if (this.#originBinding && !this.#originBinding.retired) return this.#originBinding;

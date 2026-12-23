@@ -28,14 +28,6 @@ export interface ServerBootstrapTokenIssue {
   expiresAt: string;
 }
 
-/** Prepared ENSURE material for the native deciding section; never a plaintext credential. */
-export interface PreparedServerBootstrapToken {
-  readonly tokenHash: string;
-}
-
-/** Original issuance facts without the Main-owned one-time secret. */
-export type ServerBootstrapTokenIssueMetadata = Omit<ServerBootstrapTokenIssue, 'token'>;
-
 /** Server bootstrap emission file summary. */
 export interface ServerBootstrapTokenEmission {
   /** File path that received the one-time operator emission. */

@@ -2,7 +2,6 @@ import { ActorRefSchema, AuditEventSchema } from '@openkit/protocol';
 import {
   StagedWorkspaceReviewSchema,
   WorkspaceApplyResultSchema,
-  WorkspaceSyncReviewItemSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
@@ -20,8 +19,6 @@ export const ControlWorkspaceReviewDecisionSchema = z
   .strict();
 /** Original Review/Audit tuple input, admitted by the current Main command owner. */
 export type ControlWorkspaceReviewDecision = z.infer<typeof ControlWorkspaceReviewDecisionSchema>;
-/** Original acknowledged joined Review; the retained readers still verify lineage and exact patch bytes. */
-export const ControlWorkspaceReviewDecisionResultSchema = WorkspaceSyncReviewItemSchema;
 
 /** Fixed native categories; original identifier-bearing messages are reconstructed locally. */
 export const WORKSPACE_REVIEW_REFUSALS = {

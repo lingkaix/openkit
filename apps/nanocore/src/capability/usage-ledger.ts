@@ -1,13 +1,6 @@
-import type {
-  CapabilityCall,
-  GatewayRouteLineageEntry,
-  ServerUsageRecord,
-  UsageRecord,
-} from '@openkit/protocol';
+import type { CapabilityCall, GatewayRouteLineageEntry } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { CapabilityCallFamily } from '../storage/schema/index.js';
-import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   assertWorkspaceCapabilityActor,
   type CapabilityAuditLineage,
@@ -19,11 +12,9 @@ import {
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
   mcpToolContactUsage,
-  normalizeCapabilityRequestId,
   parseSourceIdsJson,
   type RecordedTurnEnvironment,
   readLatestCurrentLaunchLlmUsageOffMain,
-  readRecordedTurnEnvironmentOffMain,
   recordUsageOffMain,
   recoverRunningCapabilityCallsOffMain,
   type ServerGatewayCallContext,
@@ -52,10 +43,8 @@ export {
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
   mcpToolContactUsage,
-  normalizeCapabilityRequestId,
   parseSourceIdsJson,
   readLatestCurrentLaunchLlmUsageOffMain,
-  readRecordedTurnEnvironmentOffMain,
   recoverRunningCapabilityCallsOffMain,
   sourceIdsJson,
 };
@@ -124,12 +113,6 @@ export interface StampCapabilityCallSchemaSnapshotInput {
   readonly workspaceDb: CapabilityLedgerOwner;
   readonly callId: string;
   readonly schemaSnapshotId: string;
-}
-
-/** Input for recovering non-terminal capability calls after restart. */
-export interface RecoverRunningCapabilityCallsInput {
-  readonly workspaceDb: CapabilityLedgerOwner;
-  readonly now?: Date | undefined;
 }
 
 /** Existing call and admitted owner supplied to the shared Gateway dispatcher. */
@@ -239,64 +222,6 @@ export function startCapabilityCall(
   });
 }
 
-/**
- * Settles one MCP call with contacted usage and its terminal mutation in one off-Main transaction.
- */
-export async function finishMcpToolCall(
-  call: StartedCapabilityCall,
-  workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>,
-  finish: Pick<
-    FinishCapabilityCallInput,
-    'status' | 'errorCode' | 'upstreamHttpStatus' | 'refusedResultBytes'
-  > & {
-    readonly clearItem?: boolean | undefined;
-    readonly goalEscalationId?: string | undefined;
-    readonly decision?: unknown;
-  },
-  contacted = true
-): Promise<void> {
-  const now = new Date().toISOString();
-  try {
-    await finishCapabilityCallOffMain(workspaceDb, {
-      callId: call.id,
-      status: finish.status,
-      errorCode: finish.errorCode,
-      upstreamHttpStatus: finish.upstreamHttpStatus,
-      refusedResultBytes: finish.refusedResultBytes,
-      ...(finish.clearItem ? { clearItem: true } : {}),
-      ...(contacted
-        ? {
-            usage: {
-              call: { id: call.id, inserted: call.inserted, context: call.context },
-              records: mcpToolContactUsage(now).records,
-              now,
-            },
-          }
-        : {}),
-      now,
-    });
-  } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') throw error;
-    if (
-      contacted &&
-      ((error instanceof OperationError && error.code === 'usage_record_failed') ||
-        (error instanceof TypeError && error.message === 'Unsupported retained record format.'))
-    ) {
-      try {
-        await finishCapabilityCall({
-          workspaceDb,
-          callId: call.id,
-          status: 'failed',
-          errorCode: 'usage_record_failed',
-        });
-      } catch {
-        // Best-effort diagnostic finish after rolled-back usage write.
-      }
-    }
-    throw error;
-  }
-}
-
 /** Records measurements through the off-Main Gateway owner for either canonical database scope. */
 export async function recordUsage(input: RecordUsageInput): Promise<string[]> {
   const owner = input.workspaceDb;
@@ -378,32 +303,6 @@ export async function stampCapabilityCallSchemaSnapshot(
   );
 }
 
-/** Terminates non-terminal capability calls left behind by a prior process off Main. */
-export function recoverRunningCapabilityCalls(
-  input: RecoverRunningCapabilityCallsInput
-): Promise<number> {
-  return recoverRunningCapabilityCallsOffMain(input.workspaceDb, input.now);
-}
-
-/** Reads Server calls from Core DB off Main. */
-export async function listServerCapabilityCalls(
-  core: { readonly dataRoot: string },
-  caller?: StorageCaller
-): Promise<CapabilityCallLedgerRecord[]> {
-  return listCapabilityCallsOffMain({ scope: 'core', dataRoot: core.dataRoot }, { caller });
-}
-
-/** Reads Server usage measurements from Core DB off Main. */
-export async function listServerUsageRecords(
-  core: { readonly dataRoot: string },
-  caller?: StorageCaller
-): Promise<ServerUsageRecord[]> {
-  return (await listUsageRecordsOffMain(
-    { scope: 'core', dataRoot: core.dataRoot },
-    { caller }
-  )) as ServerUsageRecord[];
-}
-
 /** Commits route lineage through the off-Main Call owner before dependent observations. */
 export async function writeGatewayRouteLineage(
   input: GatewayCallLedgerBinding & {
@@ -436,51 +335,10 @@ function retiredSyncRead(name: string): never {
 }
 
 /** Retired sync helper: callers must use `listCapabilityCallsOffMain`. */
-export function listWorkspaceTurnCapabilityCalls(
-  _workspaceDb: CapabilityLedgerOwner,
-  _input: {
-    readonly workspaceId: string;
-    readonly threadId: string;
-    readonly turnId: string;
-    readonly family: CapabilityCallFamily;
-  }
-): CapabilityCallLedgerRecord[] {
-  retiredSyncRead('listWorkspaceTurnCapabilityCalls');
-}
-
-/** Retired sync helper: callers must use `listCapabilityCallsOffMain`. */
 export function listWorkspaceCapabilityCalls(
   _workspaceDb: CapabilityLedgerOwner,
   _workspaceId: string,
   _selection?: 'unsettled'
 ): CapabilityCallLedgerRecord[] {
   retiredSyncRead('listWorkspaceCapabilityCalls');
-}
-
-/** Retired sync helper: callers must use `readRecordedTurnEnvironmentOffMain`. */
-export function readRecordedTurnEnvironment(
-  _workspaceDb: CapabilityLedgerOwner,
-  _input: { workspaceId: string; threadId: string; turnId: string }
-): RecordedTurnEnvironment {
-  retiredSyncRead('readRecordedTurnEnvironment');
-}
-
-/** Retired sync helper: callers must use `listUsageRecordsOffMain`. */
-export function listWorkspaceUsageRecords(
-  _workspaceDb: CapabilityLedgerOwner,
-  _workspaceId: string
-): UsageRecord[] {
-  retiredSyncRead('listWorkspaceUsageRecords');
-}
-
-/** Retired sync helper: callers must use `readLatestCurrentLaunchLlmUsageOffMain`. */
-export function readLatestCurrentLaunchLlmUsage(
-  _workspaceDb: CapabilityLedgerOwner,
-  _input: {
-    readonly launchId: string;
-    readonly threadId: string;
-    readonly workspaceId: string;
-  }
-): CurrentLaunchLlmUsage | null {
-  retiredSyncRead('readLatestCurrentLaunchLlmUsage');
 }

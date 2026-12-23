@@ -1366,32 +1366,6 @@ export class ProviderSubscriptionAccountManager {
   }
 
   /**
-   * Reconciles every valid account after a whole-inventory failed-closed preflight.
-   *
-   * @returns Sanitized snapshots ordered by provider and slot.
-   * @throws ProviderSubscriptionAccountError when any account authority is inconsistent.
-   */
-  public async reconcileAll(): Promise<ProviderSubscriptionAccountSnapshot[]> {
-    const pairs: ProviderSubscriptionAccountPair[] = [];
-
-    for (const providerId of SubscriptionProviderIdSchema.options) {
-      const accounts = await this.listAccounts(providerId);
-      pairs.push(
-        ...accounts.map(({ accountSlotId, subscriptionProviderId }) => ({
-          accountSlotId,
-          subscriptionProviderId,
-        }))
-      );
-    }
-
-    const reconciled: ProviderSubscriptionAccountSnapshot[] = [];
-    for (const pair of pairs) {
-      reconciled.push(await this.reconcileAccountWithAudit(pair, true));
-    }
-    return reconciled;
-  }
-
-  /**
    * Returns or creates the one pair handle while its mutation fence is held.
    *
    * @param pair Exact provider-slot identity.

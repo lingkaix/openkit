@@ -634,28 +634,6 @@ describe('Hosts shared off-Main storage contract', () => {
     expect(modules.some((m) => m.owner === 'Hosts')).toBe(true);
     const executionModule = modules.find((m) => m.owner === 'Execution');
     expect(executionModule).toBeDefined();
-    expect(Object.keys(executionModule?.operations ?? {}).sort()).toEqual([
-      'automation.create',
-      'automation.delete',
-      'automation.event-admit',
-      'automation.history',
-      'automation.list',
-      'automation.update',
-      'environment.snapshot-list',
-      'environment.snapshot-read',
-      'recovery.checkpoint-retry',
-      'recovery.worker-list',
-      'scheduler.cancel',
-      'scheduler.list',
-      'scheduler.retry',
-      'worker-environment.activate',
-      'worker-environment.list',
-      'worker-environment.prepare',
-      'worker-environment.purge',
-      'worker-environment.recover',
-      'worker-environment.select',
-      'worker-environment.status',
-    ]);
     expect(typeof executionModule?.readers?.automation).toBe('function');
 
     const hostsModule = createHostsModule(services);

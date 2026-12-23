@@ -118,13 +118,6 @@ export async function findDefaultKnowledgeBaseIdAsync(
   }
 }
 
-/** Reads the exact established default ID (MT-04). */
-export async function readDefaultKnowledgeBaseIdAsync(input: KnowledgeBaseOwner): Promise<string> {
-  const id = await findDefaultKnowledgeBaseIdAsync(input);
-  if (id === null) throw new NotebookError('recovery_required');
-  return id;
-}
-
 /** Reads explicit same-base mount declarations; lookup never creates a default or activates an unknown backend. */
 export function readKnowledgeMounts(input: KnowledgeBaseOwner): readonly KnowledgeMount[] {
   try {

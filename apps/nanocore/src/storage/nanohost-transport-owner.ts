@@ -652,13 +652,6 @@ export interface AdmittedNanoHostTransportStorage {
   readonly kernel: NanoHostRuntimeTargetEpochKernel;
 }
 
-/** A Native owner read could not cross the existing serving ACK boundary. */
-export class NanoHostAcknowledgementUnavailable extends Error {
-  constructor(cause: ControlStoreWorkerError) {
-    super('NanoHost acknowledged storage is unavailable.', { cause });
-  }
-}
-
 function publicationStageForTransition(
   input: ControlRuntimeTargetInput
 ): Exclude<TargetPublicationStage, 'published' | 'lost'> {

@@ -9,32 +9,6 @@ import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 let activeAdmission: FileStorageAdmission | undefined;
 let activePreparedReservation: FileStorageReservation | undefined;
 
-/** Uses the existing disk-capacity owner or an already-admitted reservation during one synchronous canonical mutation, including compensation and event appends. No asynchronous work may escape this scope. */
-export function withCanonicalFileWriteAdmission<T>(
-  admission: FileStorageAdmission | FileStorageReservation | undefined,
-  write: () => T
-): T {
-  const previousAdmission = activeAdmission;
-  const previousPrepared = activePreparedReservation;
-  if (admission && 'reserve' in admission) {
-    activeAdmission = admission;
-    activePreparedReservation = undefined;
-  } else {
-    activeAdmission = undefined;
-    activePreparedReservation = admission;
-  }
-  try {
-    const result = write();
-    if (result && typeof (result as { then?: unknown }).then === 'function') {
-      throw new Error('Canonical write admission requires a synchronous mutation.');
-    }
-    return result;
-  } finally {
-    activeAdmission = previousAdmission;
-    activePreparedReservation = previousPrepared;
-  }
-}
-
 /** Reserves the exact pending serialized bytes and bounded filesystem overhead before creating a temporary file or appending. Other requests keep their existing reservations. */
 export function reserveCanonicalFileWrite(
   byteLength: number,

@@ -8,9 +8,8 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import type { BootPolicyKernel } from '../bootstrap/policy.js';
-import type { CoreDb, UserDb, WorkspaceDb } from '../storage/db.js';
+import type { CoreDb, UserDb, UserScope, WorkspaceDb } from '../storage/db.js';
 import type { PermissionDecisionResult } from '../storage/schema/index.js';
-import type { UserScope } from '../storage/user-memory-records.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   listServerPermissionDecisionsOffMain,
@@ -42,51 +41,6 @@ export {
 
 /** Supported storage owner scopes for the first permission decision recorder. */
 export type PermissionDecisionOwnerScope = 'server' | 'workspace' | 'user';
-
-/** First durable policy snapshot id used by bounded worker-turn launches. */
-export const WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID = 'worker_turn_launch_policy';
-
-/** Input for recording one product-level permission decision. */
-export interface RecordPermissionDecisionInput {
-  /** Server-scope database handle when recording a server-owned decision. */
-  coreDb?: CoreDb;
-  /** Workspace-scope database handle or scope coordinates when recording a workspace-owned decision. */
-  workspaceDb?: Pick<WorkspaceDb, 'scope' | 'dataRoot' | 'workspaceId'>;
-  /** User database for an actual User-owned decision. */
-  userDb?: UserScope;
-  /** Stable decision id. */
-  decisionId: string;
-  /** Owner scope for this decision. */
-  ownerScope: PermissionDecisionOwnerScope;
-  /** Workspace id when this decision is workspace-scoped. */
-  workspaceId?: string | null;
-  /** Low-level policy-kernel decision being projected. */
-  policyDecision: PolicyDecision;
-  /** Policy engine and version label. */
-  policyEngineVersion: string;
-  /** Stable policy snapshot id. */
-  policySnapshotId: string;
-  /** Redacted subject summary. */
-  subjectSummary: unknown;
-  /** Product action or operation. */
-  action: string;
-  /** Redacted resource summary. */
-  resourceSummary: unknown;
-  /** Redacted context fields extended with the actual Kernel match IDs. */
-  contextSummary: Readonly<Record<string, unknown>>;
-  /** Enforcement point that produced this row. */
-  enforcementPoint: string;
-  /** Approval kind required when applicable. */
-  requiredApprovalKind?: string | null;
-  /** Linked approval id when present. */
-  approvalId?: string | null;
-  /** Linked audit event id when present. */
-  auditEventId?: string | null;
-  /** Actor stored on an automatically linked audit event when available. */
-  auditActor?: AuditEvent['actor'];
-  /** Creation time. */
-  now?: Date;
-}
 
 /** Input for recording one already-mapped product permission decision. */
 export interface RecordProductPermissionDecisionInput<User extends UserScope = UserDb> {
@@ -138,82 +92,6 @@ export interface RecordProductPermissionDecisionInput<User extends UserScope = U
   now?: Date;
 }
 
-/** Exportable workspace-scoped permission decision row. */
-export interface ExportedWorkspacePermissionDecision {
-  /** Stable permission decision id. */
-  readonly decisionId: string;
-  /** Storage ownership scope. */
-  readonly ownerScope: 'workspace';
-  /** Workspace that owns this decision. */
-  readonly workspaceId: string;
-  /** Policy engine and version label. */
-  readonly policyEngineVersion: string;
-  /** Stable policy snapshot id. */
-  readonly policySnapshotId: string;
-  /** Redacted subject summary. */
-  readonly subjectSummary: unknown;
-  /** Product action or operation. */
-  readonly action: string;
-  /** Redacted resource summary. */
-  readonly resourceSummary: unknown;
-  /** Redacted context summary. */
-  readonly contextSummary: unknown;
-  /** Product-level permission decision result. */
-  readonly result: PermissionDecisionResult;
-  /** Machine-readable reason code. */
-  readonly reasonCode: string;
-  /** Enforcement point that produced this row. */
-  readonly enforcementPoint: string;
-  /** Exact mediated evaluation when the producer supplies it. */
-  readonly mediation?: PolicyDecisionV1 | undefined;
-  /** Approval kind required when applicable. */
-  readonly requiredApprovalKind: string | null;
-  /** Linked approval id when present. */
-  readonly approvalId: string | null;
-  /** Linked audit event id when present. */
-  readonly auditEventId: string | null;
-  /** Creation time. */
-  readonly createdAt: string;
-}
-
-/** Public server-scoped permission decision row. */
-export interface ServerPermissionDecisionRecord {
-  /** Stable permission decision id. */
-  readonly decisionId: string;
-  /** Storage ownership scope. */
-  readonly ownerScope: 'server';
-  /** Server decisions do not belong to a workspace. */
-  readonly workspaceId: null;
-  /** Policy engine and version label. */
-  readonly policyEngineVersion: string;
-  /** Stable policy snapshot id. */
-  readonly policySnapshotId: string;
-  /** Redacted subject summary. */
-  readonly subjectSummary: unknown;
-  /** Product action or operation. */
-  readonly action: string;
-  /** Redacted resource summary. */
-  readonly resourceSummary: unknown;
-  /** Redacted context summary. */
-  readonly contextSummary: unknown;
-  /** Product-level permission decision result. */
-  readonly result: PermissionDecisionResult;
-  /** Machine-readable reason code. */
-  readonly reasonCode: string;
-  /** Enforcement point that produced this row. */
-  readonly enforcementPoint: string;
-  /** Exact mediated evaluation when the producer supplies it. */
-  readonly mediation?: PolicyDecisionV1 | undefined;
-  /** Approval kind required when applicable. */
-  readonly requiredApprovalKind: string | null;
-  /** Linked approval id when present. */
-  readonly approvalId: string | null;
-  /** Linked audit event id when present. */
-  readonly auditEventId: string | null;
-  /** Creation time. */
-  readonly createdAt: string;
-}
-
 /** Input for recording one LLM gateway policy decision. */
 export interface RecordGatewayPolicyDecisionInput {
   /** Server-scope data root handle. */
@@ -244,39 +122,6 @@ export interface RecordBootPolicySelfCheckDecisionsInput {
   kernel: BootPolicyKernel;
   /** Creation time. */
   now?: Date;
-}
-
-/**
- * Records one immutable product-level permission decision row.
- *
- * @param input Permission decision record input.
- */
-export function recordPermissionDecision(input: RecordPermissionDecisionInput): Promise<void> {
-  const { kernelTrace, ...facts } = projectKernelDecision(input.policyDecision);
-  return recordProductPermissionDecision({
-    ...(input.coreDb ? { coreDb: input.coreDb } : {}),
-    ...(input.workspaceDb ? { workspaceDb: input.workspaceDb } : {}),
-    ...(input.userDb ? { userDb: input.userDb } : {}),
-    decisionId: input.decisionId,
-    ownerScope: input.ownerScope,
-    ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
-    policyEngineVersion: input.policyEngineVersion,
-    policySnapshotId: input.policySnapshotId,
-    subjectSummary: input.subjectSummary,
-    action: input.action,
-    resourceSummary: input.resourceSummary,
-    contextSummary: {
-      ...input.contextSummary,
-      kernelTrace,
-    },
-    ...facts,
-    enforcementPoint: input.enforcementPoint,
-    ...(input.requiredApprovalKind ? { requiredApprovalKind: input.requiredApprovalKind } : {}),
-    ...(input.approvalId ? { approvalId: input.approvalId } : {}),
-    ...(input.auditEventId ? { auditEventId: input.auditEventId } : {}),
-    ...(input.auditActor ? { auditActor: input.auditActor } : {}),
-    ...(input.now ? { now: input.now } : {}),
-  });
 }
 
 /** Publishes the immutable decision and linked Audit through the shared off-Main Policy path. */
@@ -366,14 +211,6 @@ export function prepareControlPermissionDecision(
     ...(uses === undefined ? {} : { uses: [...uses] }),
     now: (now ?? new Date()).toISOString(),
   };
-}
-
-/** Exact final decision facts supplied only by the existing effect's native dispatch owner. */
-export interface PolicyUseDecision {
-  readonly decisionId: string;
-  readonly proposalDigest: string;
-  readonly policyRevision: string;
-  readonly authorizationRevision: string;
 }
 
 /**

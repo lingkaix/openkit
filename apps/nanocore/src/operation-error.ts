@@ -1,7 +1,6 @@
 import { OperationError } from './operation-error-core.js';
 
 export {
-  ConvergenceRemovedError,
   OperationError,
   type OperationErrorOptions,
   WorkspaceCaptureAdmissionError,
@@ -151,22 +150,4 @@ export class GatewayAttemptFailure extends Error {
     this.failure = failure;
     this.beforeDispatch = beforeDispatch;
   }
-}
-
-/** Uses the same trusted class boundary as existing operation error projection. */
-export function projectControlCapabilityFailure(error: unknown) {
-  const failure =
-    error instanceof WorkerControlGatewayError ||
-    error instanceof TurnStartValidationError ||
-    error instanceof OperationError
-      ? error
-      : undefined;
-  if (!failure) return undefined;
-  const kind =
-    failure instanceof WorkerControlGatewayError
-      ? ('mcp' as const)
-      : failure instanceof TurnStartValidationError
-        ? ('turn' as const)
-        : ('operation' as const);
-  return { kind, code: failure.code, message: failure.message, status: failure.status };
 }

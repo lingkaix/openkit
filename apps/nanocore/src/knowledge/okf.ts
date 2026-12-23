@@ -195,18 +195,6 @@ export interface KnowledgeProfileValidationReport {
   errors: KnowledgeValidationError[];
 }
 
-/** Ephemeral proof that one exact Knowledge Page still has valid source authority. */
-export interface KnowledgePageReferenceProof {
-  /** Exact canonical page digest verified with its current owners. */
-  readonly contentDigest: string;
-  /** Bundle-relative Knowledge Page identity bound to this proof. */
-  readonly knowledgePageId: string;
-  /** Complete references verified by their current owning domains. */
-  readonly resolvedReferences: ReadonlySet<string>;
-  /** Complete bytewise-sorted references carried by the exact page. */
-  readonly sourceReferences: readonly string[];
-}
-
 /** Active schema constraints shared by governed notebook owners. */
 export interface ScopeKnowledgeSchema {
   /** Schema version expected by governed knowledge records. */

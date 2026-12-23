@@ -138,8 +138,6 @@ type Submit = z.output<typeof SubmitInput>;
 type Submitted = z.output<typeof SubmittedInput>;
 type Ask = z.output<typeof AskInput>;
 type Held = z.output<typeof HeldInput>;
-export type SubmitWorkerArtifactInput = z.input<typeof SubmitInput>;
-export type AskWorkerQuestionInput = z.input<typeof AskInput>;
 
 type InTurn = Pick<Submit, 'workspaceId' | 'threadId' | 'turnId' | 'agentId'>;
 

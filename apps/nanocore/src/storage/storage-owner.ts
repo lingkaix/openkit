@@ -26,11 +26,6 @@ export type StorageUnavailable<Owner extends StorageOwner | 'user'> = {
     | 'recovery-required';
 };
 
-/** File-local owner admission, checked again when posting a mutation. */
-export type StorageStatus<Owner extends StorageOwner> =
-  | { readonly state: 'ready'; readonly owner: Owner }
-  | StorageUnavailable<Owner>;
-
 /** Independent store failure travels with the refusal. */
 export type StorageResult<Owner extends StorageOwner | 'user', Result> =
   | { readonly state: 'ready'; readonly value: Result }
@@ -72,12 +67,6 @@ type StorageReceiptOutcome<Result> =
   | { readonly disposition: 'applied'; readonly result: Result }
   | { readonly disposition: 'refused'; readonly reason: string };
 
-/** The deciding transaction commits the receipt with the transition and its Audit or step. */
-export type StorageReceipt<Intent, Result> = {
-  readonly intent: Intent;
-  readonly receiptDigest: string;
-} & StorageReceiptOutcome<Result>;
-
 /** Binds an applied or refused result to the complete original, canonical request. */
 export function storageReceipt<
   Intent extends StorageOccurrence<string, string> & { readonly requestId: string },
@@ -97,15 +86,3 @@ export function storageReceipt<
     receiptDigest: `sha256:${sha256Hex(canonicalIdentifierName([storageReceiptVersion, body]))}`,
   };
 }
-
-/** An identical replay returns the original receipt under current read authority. */
-export type StorageDecision<Receipt> =
-  | { readonly state: 'settled'; readonly receipt: Receipt }
-  | {
-      readonly state: 'conflict';
-      readonly refusal?: 'idempotency_key_conflict' | 'revision_conflict';
-    }
-  | { readonly state: 'unknown' };
-
-/** Only a verified complete current history can report absence. */
-export type StorageReceiptLookup<Receipt> = StorageDecision<Receipt> | { readonly state: 'absent' };

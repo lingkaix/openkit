@@ -199,7 +199,6 @@ const EMPTY_DESIRED_FACTS: DesiredObjectFacts = {
   obligations: [],
   obligationJournal: new Map(),
   allocationOpen: false,
-  allocationJournal: null,
   admission: null,
   acquireStep: null,
 };
@@ -570,7 +569,6 @@ function createOffMainObligationHooks(
             obligations: [],
             obligationJournal: new Map(),
             allocationOpen: false,
-            allocationJournal: null,
             admission: {
               executionId,
               stepId,
@@ -1470,20 +1468,6 @@ export async function readNanoHostDesiredSetOffMain(
   return getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
     hostsDesiredObjectsStorageOps.getDesiredSet,
-    { targetId },
-    options
-  );
-}
-
-/** Reads the last accepted Host Sync coordinates for one Host target off-Main. */
-export async function readNanoHostLastSyncOffMain(
-  dataRoot: string,
-  targetId: string,
-  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
-): Promise<StoredHostDesiredSyncCoordinates | null> {
-  return getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    hostsDesiredObjectsStorageOps.getLastSync,
     { targetId },
     options
   );

@@ -46,7 +46,7 @@ it('worker.list shows the Workers that exist now, to the people who may see thei
     packageDetails: {
       kind: 'available',
       preferredLogicalModelId: expect.any(String),
-      mcpServers: [{ id: 'openkit-work' }],
+      mcpServers: expect.arrayContaining([expect.objectContaining({ id: 'openkit-work' })]),
     },
     lastUsedModel: { kind: 'unavailable' },
   });

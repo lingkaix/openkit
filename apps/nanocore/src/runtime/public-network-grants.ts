@@ -1,14 +1,11 @@
 import { isIP } from 'node:net';
-import { isDeepStrictEqual } from 'node:util';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import {
   resolveProviderSubscriptionFamily,
-  type WorkerSandboxAccess,
   WorkerSandboxAccessSchema,
-  WorkerSandboxNetworkGrantSchema,
   type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
-import { type ResolvedAgentManifest, resolveAgentSetup } from '../agents/setup-resolver.js';
+import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
 import type { ProviderProfile } from '../config/providers-loader.js';
 import { createDefaultPiAiGatewayModels } from '../llm/pi-ai-client.js';
 import { normalizeProviderId } from '../providers/profile-capabilities.js';
@@ -147,88 +144,4 @@ function publicPathsMayOverlap(left: string, right: string): boolean {
   const leftPrefix = left.split('*')[0]!;
   const rightPrefix = right.split('*')[0]!;
   return leftPrefix.startsWith(rightPrefix) || rightPrefix.startsWith(leftPrefix);
-}
-
-/** Network grant shape shared with authored and resolved exact policy. */
-export type PublicNetworkGrant = WorkerSandboxAccess['network'][number];
-
-/** Live configuration fields needed for current public-route eligibility, never AEP payload. */
-export type PublicNetworkConfiguration = Pick<
-  import('../config/runtime-config.js').RuntimeConfigSnapshot,
-  | 'agentManifests'
-  | 'gatewayConfig'
-  | 'providerRegistry'
-  | 'openKitConfig'
-  | 'workspaceConfigs'
-  | 'workspaceMcpServerCatalogs'
-> &
-  Partial<
-    Pick<import('../config/runtime-config.js').RuntimeConfigSnapshot, 'workspaceDataSourceCatalogs'>
-  >;
-
-/** Revalidates public grants against the current setup and trusted composed MCP destination metadata. */
-export function assertCurrentPublicNetworkGrants(
-  input: {
-    readonly agentId: string;
-    readonly profileId: string | null;
-    readonly logicalModelId: string;
-    readonly workspaceId: string;
-    readonly sandbox: NonNullable<ResolvedAgentManifest['sandbox']>;
-    readonly mcp: ResolvedAgentManifest['mcp'];
-  },
-  current: PublicNetworkConfiguration,
-  mcpCatalog: WorkspaceMcpServerCatalog | undefined,
-  supportedRequiredFeatures?: readonly string[]
-): void {
-  const authored = current.agentManifests.find((manifest) => manifest.id === input.agentId);
-  if (!authored) throw new Error('Public network current Agent authority is unavailable.');
-  const workspaceConfig = current.workspaceConfigs.find(
-    (entry) => entry.workspaceId === input.workspaceId
-  )?.config;
-  const resolved = resolveAgentSetup(authored, {
-    ...(supportedRequiredFeatures ? { supportedRequiredFeatures } : {}),
-    gatewayConfig: current.gatewayConfig,
-    providerRegistry: current.providerRegistry,
-    selectedProfileId: input.profileId,
-    requestedLogicalModelId: input.logicalModelId,
-    workspaceId: input.workspaceId,
-    ...(workspaceConfig ? { workspaceConfig } : {}),
-  }).setup;
-  if (!resolved) throw new Error('Public network current setup metadata is unavailable.');
-  const network = resolved.manifest.sandbox?.network ?? [];
-  for (const grant of input.sandbox.network.filter(
-    (grant) => 'publicAccess' in grant && grant.publicAccess !== undefined
-  )) {
-    const currentGrant = network.find((candidate) => candidate.id === grant.id);
-    if (
-      !currentGrant ||
-      !isDeepStrictEqual(normalizedGrant(grant), normalizedGrant(currentGrant))
-    ) {
-      throw new Error('Public network exact grant authority was removed or changed.');
-    }
-  }
-  const config = current.openKitConfig;
-  const controlHosts = [
-    ...(config.server?.publicBaseUrl ? [new URL(config.server.publicBaseUrl).hostname] : []),
-    ...(config.server?.bind?.host && !['0.0.0.0', '::'].includes(config.server.bind.host)
-      ? [config.server.bind.host]
-      : []),
-    ...(config.nanohost?.rendezvousUrl ? [new URL(config.nanohost.rendezvousUrl).hostname] : []),
-    ...(config.nanohost?.bind?.host && !['0.0.0.0', '::'].includes(config.nanohost.bind.host)
-      ? [config.nanohost.bind.host]
-      : []),
-  ];
-  const destinationFacts = {
-    providerRegistry: current.providerRegistry,
-    controlHosts,
-    ...(mcpCatalog ? { mcpCatalog } : {}),
-  };
-  assertPublicNetworkGrants(resolved.manifest, destinationFacts);
-  assertPublicNetworkGrants(input, destinationFacts);
-}
-
-/** Normalizes only the owned grant shape when comparing captured and current authority. */
-function normalizedGrant(grant: PublicNetworkGrant): PublicNetworkGrant {
-  const parsed = WorkerSandboxNetworkGrantSchema.parse(grant);
-  return { ...parsed, host: canonicalPublicNetworkHost(parsed.host) };
 }

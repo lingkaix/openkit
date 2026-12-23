@@ -1,24 +1,14 @@
-import { lstatSync } from 'node:fs';
-import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   type KnowledgeOwnerScope,
   KnowledgeOwnerScopeSchema,
   KnowledgeSourceIdSchema,
 } from '@openkit/protocol';
-import { readCanonicalTextFile } from '@openkit/storage';
 import { stringify } from 'yaml';
 import type { z } from 'zod';
-import { readDefaultKnowledgeBaseId } from '../config/knowledge-base.js';
-import {
-  serverKnowledgeRoot,
-  userMemoryRoot,
-  WorkOwnershipViolationError,
-} from '../storage/fs-layout.js';
+import { WorkOwnershipViolationError } from '../storage/fs-layout.js';
 
-import { KnowledgeNotebook } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
-import type { WorkspaceNotebookSelection } from './notebook-workspace-selection.js';
 import {
   type ParseScopeKnowledgeSchemaResult,
   parseOkfDocument,
@@ -34,49 +24,11 @@ export {
   SourcePointerFieldsSchema,
 } from './source-pointer-codecs.js';
 
-/** Current native owner and its canonical Notebook; this locator supplies no authorization. */
-export interface SourcePointerOwner {
-  readonly dataRoot: string;
-  readonly ownerScope: KnowledgeOwnerScope;
-}
-
 /** Exact canonical pointer with the existing public metadata projection and original byte descriptor. */
 export interface SourcePointer {
   readonly source: z.infer<typeof SourceMetadataSchema>;
   readonly fields: z.infer<typeof SourcePointerFieldsSchema>;
   readonly content: string;
-}
-
-/** Derives the existing scope content root without allocating authority or a Knowledge Base. */
-export function sourceNotebookRoot(owner: SourcePointerOwner): string {
-  const scope = owner.ownerScope;
-  return scope.kind === 'workspace'
-    ? join(owner.dataRoot, 'workspaces', scope.workspaceId, 'knowledge')
-    : scope.kind === 'user'
-      ? userMemoryRoot(owner.dataRoot, scope.userId)
-      : serverKnowledgeRoot(owner.dataRoot);
-}
-
-/** Validates the Source identity, scope, original descriptor and governed profile from exact Git bytes. */
-export function parseSourcePointer(
-  owner: SourcePointerOwner,
-  id: string,
-  content: string,
-  workspaceSelection?: WorkspaceNotebookSelection
-): SourcePointer {
-  if (owner.ownerScope.kind === 'workspace' && workspaceSelection === undefined)
-    throw new NotebookError('recovery_required');
-  return decodeSourcePointer({
-    ownerScope: owner.ownerScope,
-    knowledgeBaseId:
-      workspaceSelection?.head.knowledgeBaseId ??
-      readDefaultKnowledgeBaseId({ dataRoot: owner.dataRoot, scope: owner.ownerScope }),
-    scopeSchemaText:
-      workspaceSelection?.scopeSchemaText ??
-      readCanonicalTextFile(join(sourceNotebookRoot(owner), 'schema', 'scope-schema.yaml')),
-    id,
-    content,
-  });
 }
 
 /** Validates verified import bytes against explicit scope and schema facts, without granting access. */
@@ -187,42 +139,4 @@ export function serializeSourcePointer(input: {
     throw new NotebookError('invalid_request');
   decodeSourcePointer({ ownerScope, knowledgeBaseId, scopeSchemaText, id: source.id, content });
   return content;
-}
-
-/** Reads metadata at one published revision; callers must admit current owner/audience before disclosure. */
-export function readSourcePointers(
-  owner: SourcePointerOwner,
-  revision?: string,
-  workspaceSelection?: WorkspaceNotebookSelection,
-  published?: Awaited<ReturnType<KnowledgeNotebook['preparePublishedRead']>>
-): ReadonlyMap<string, SourcePointer> {
-  if (
-    owner.ownerScope.kind === 'workspace' &&
-    (!workspaceSelection || workspaceSelection.head.workspaceId !== owner.ownerScope.workspaceId)
-  )
-    throw new NotebookError('recovery_required');
-  // A selected Workspace may be a detached snapshot; its admitted root is the physical locator.
-  const notebookRoot =
-    owner.ownerScope.kind === 'workspace'
-      ? join(workspaceSelection!.workspaceRoot, 'knowledge')
-      : sourceNotebookRoot(owner);
-  const root = lstatSync(notebookRoot, { throwIfNoEntry: false });
-  if (!root?.isDirectory() || root.isSymbolicLink()) throw new NotebookError('recovery_required');
-  const repositoryPath = join(notebookRoot, 'notebook.git');
-  const current = published?.current(repositoryPath);
-  const notebook =
-    published?.notebook ??
-    workspaceSelection?.notebook ??
-    new KnowledgeNotebook({
-      repositoryPath: join(notebookRoot, 'notebook.git'),
-    });
-  const selected =
-    revision ?? current ?? workspaceSelection?.head.notebookCommit ?? notebook.publishedRevision();
-  if (revision !== undefined) notebook.history({ revision, limit: 1 });
-  return new Map(
-    Object.entries(notebook.readSourcePointers(selected)).map(([id, content]) => [
-      id,
-      parseSourcePointer(owner, id, content, workspaceSelection),
-    ])
-  );
 }

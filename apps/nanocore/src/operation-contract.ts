@@ -130,13 +130,3 @@ export interface AssistantOperationInvocationContext {
   readonly requestId: string;
   readonly signal: AbortSignal;
 }
-
-/** Exact-key implementation join for a static private definition table. */
-export type InternalOperationImplementations<
-  T extends Readonly<Record<string, InternalOperationDefinition>>,
-> = {
-  readonly [K in keyof T]: (
-    input: z.output<T[K]['inputSchema']>,
-    context: AssistantOperationInvocationContext
-  ) => z.output<T[K]['outputSchema']> | Promise<z.output<T[K]['outputSchema']>>;
-};

@@ -765,7 +765,6 @@ export const OutboxImagePreparedProjectionSchema = z.union([
     })
     .strict(),
 ]);
-export type OutboxImagePreparedProjection = z.output<typeof OutboxImagePreparedProjectionSchema>;
 
 const OutboxObserverSchema = z
   .object({
@@ -786,7 +785,6 @@ export const OutboxSandboxRuntimeProjectionSchema = z
     observer: OutboxObserverSchema.nullable(),
   })
   .strict();
-export type OutboxSandboxRuntimeProjection = z.output<typeof OutboxSandboxRuntimeProjectionSchema>;
 
 /** Closed stored-row schema for `host_native_handoff_outbox.projection_json` (`storage-binding`). */
 export const OutboxStorageBindingProjectionSchema = z
@@ -797,7 +795,6 @@ export const OutboxStorageBindingProjectionSchema = z
     observed: z.record(z.string(), z.unknown()).nullable(),
   })
   .strict();
-export type OutboxStorageBindingProjection = z.output<typeof OutboxStorageBindingProjectionSchema>;
 
 const PREPARED_IMAGE_DETECTION_KEYS = [
   'operation',

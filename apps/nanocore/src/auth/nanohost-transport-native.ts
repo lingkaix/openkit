@@ -13,4 +13,3 @@ export {
   recordNanoHostTransportAuditOffMain,
   verifyCurrentDeploymentAdminOffMain,
 } from '../storage/nanohost-transport-storage-ops.js';
-export { isNanoHostTransportAuditInput } from './nanohost-physical-connections.js';

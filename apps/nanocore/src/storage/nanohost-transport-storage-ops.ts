@@ -1,4 +1,3 @@
-import type Database from 'better-sqlite3';
 import { recordServerAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -36,8 +35,6 @@ import {
   type StorageCaller,
 } from './storage-caller.js';
 import { coreTarget, nanohostTarget } from './workspace-target.js';
-
-export { isNanoHostTransportAuditInput } from '../auth/nanohost-physical-connections.js';
 
 /** Verified deployment administrator decision obtained off-Main from Core before NanoHost mutation. */
 export interface HostsAdminAuthority {
@@ -186,22 +183,6 @@ function countIssuanceGenerationInTx(
     deploymentId
   );
   return row?.count ?? 0;
-}
-
-/** Counts all issuances for the selected identity and deployment in the delivery snapshot. */
-export function readNanoHostIssuanceGeneration(
-  sqliteOrTx: Database.Database | StorageReadTx,
-  token: NanoHostTransportTokenRecord
-): number {
-  if ('prepare' in sqliteOrTx) {
-    const row = sqliteOrTx
-      .prepare(
-        'SELECT COUNT(*) AS count FROM nanohost_transport_tokens WHERE owner_nanohost_identity_id = ? AND deployment_id = ?'
-      )
-      .get(token.ownerNanoHostIdentityId, token.deploymentId) as { count: number };
-    return row.count;
-  }
-  return countIssuanceGenerationInTx(sqliteOrTx, token.ownerNanoHostIdentityId, token.deploymentId);
 }
 
 function createTokenInTx(

@@ -1,9 +1,5 @@
-import {
-  GetWorkspaceSyncReviewResponseSchema,
-  type SubmitWorkspaceSyncReviewDecisionResponse,
-} from '@openkit/app-api-schemas';
-import type { ActorRef, ArtifactSchema } from '@openkit/protocol';
-import { compareCodeUnits } from '@openkit/protocol';
+import type { SubmitWorkspaceSyncReviewDecisionResponse } from '@openkit/app-api-schemas';
+import type { ActorRef } from '@openkit/protocol';
 import {
   type WorkspaceApplyPlan,
   WorkspaceApplyPlanSchema,
@@ -11,7 +7,6 @@ import {
   type WorkspaceSyncReviewDecision,
   type WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
-import type { z } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
@@ -39,82 +34,10 @@ import {
 } from './filesystem-workspace-sync.js';
 import { recordWorkspaceApplyPlan } from './workspace-apply-plans.js';
 import type { FilesystemWorkspaceStagingRootRecord } from './workspace-filesystem-staging.js';
-import {
-  listWorkspaceSyncReviews,
-  parseWorkspaceSyncReviewItem,
-} from './workspace-sync-records.js';
+import { parseWorkspaceSyncReviewItem } from './workspace-sync-records.js';
 
 /** Process-local command tails keyed by workspace and review id. */
 const workspaceReviewDecisionTails = new Map<string, Promise<void>>();
-
-/** Parsed artifact read model used by workspace-review projections. */
-type ArtifactReadModel = z.infer<typeof ArtifactSchema>;
-
-/**
- * Parses one workspace synchronization review artifact into a public App API item.
- *
- * @param artifact Artifact candidate from the workspace store.
- * @returns Parsed workspace sync review item, or null when the artifact is not one.
- */
-export function parseWorkspaceSyncReviewArtifact(
-  artifact: ArtifactReadModel
-): WorkspaceSyncReviewItem | null {
-  if (artifact.content.format !== 'json') {
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(artifact.content.body) as unknown;
-
-    return GetWorkspaceSyncReviewResponseSchema.parse({
-      ...(parsed && typeof parsed === 'object' ? parsed : {}),
-      artifactId: artifact.id,
-    });
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Lists parsed workspace synchronization review artifacts in stable newest-first order.
- *
- * @param artifacts Workspace artifact candidates.
- * @returns Parsed workspace sync review items.
- */
-export function listWorkspaceSyncReviewArtifacts(
-  artifacts: readonly ArtifactReadModel[]
-): WorkspaceSyncReviewItem[] {
-  return artifacts
-    .map(parseWorkspaceSyncReviewArtifact)
-    .filter((item): item is WorkspaceSyncReviewItem => item !== null)
-    .sort((left, right) => compareCodeUnits(right.review.updatedAt, left.review.updatedAt));
-}
-
-/**
- * Lists workspace reviews without mutating artifact or durable state.
- *
- * Durable review lifecycle state takes precedence over immutable artifact snapshots.
- *
- * @param artifacts Workspace artifact candidates.
- * @param workspaceDb Open workspace-scope database handle.
- * @param workspaceId Workspace whose reviews should be listed.
- * @returns Durable and artifact-only reviews in stable newest-first order.
- */
-export function listWorkspaceSyncReviewsForRead(
-  artifacts: readonly ArtifactReadModel[],
-  workspaceDb: WorkspaceDb,
-  workspaceId: string
-): WorkspaceSyncReviewItem[] {
-  const durableReviews = listWorkspaceSyncReviews(workspaceDb, workspaceId);
-  const durableReviewIds = new Set(durableReviews.map((item) => item.review.id));
-
-  return [
-    ...durableReviews,
-    ...listWorkspaceSyncReviewArtifacts(artifacts).filter(
-      (item) => !durableReviewIds.has(item.review.id)
-    ),
-  ].sort((left, right) => compareCodeUnits(right.review.updatedAt, left.review.updatedAt));
-}
 
 /**
  * Resolves one durable workspace review decision and its optional apply result.

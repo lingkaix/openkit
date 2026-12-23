@@ -123,75 +123,6 @@ export class GatewayUsageTracker {
   }
 
   /**
-   * Observes SSE usage payloads while preserving the original stream bytes.
-   *
-   * @param stream Provider SSE stream.
-   * @param input Routing metadata for usage aggregation.
-   * @returns Stream with the original event bytes and native cancellation propagation.
-   */
-  public observeSseUsage(
-    stream: ReadableStream<Uint8Array>,
-    input: Omit<GatewayUsageRecordInput, 'usage'>
-  ): ReadableStream<Uint8Array> {
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const reader = stream.getReader();
-    let cancelled = false;
-    let readerReleased = false;
-
-    return new ReadableStream<Uint8Array>({
-      pull: async (controller) => {
-        try {
-          const result = await reader.read();
-
-          if (result.done) {
-            if (!cancelled && buffer.trim()) {
-              await this.recordSseEventUsage(buffer, input);
-            }
-            if (!readerReleased) {
-              readerReleased = true;
-              reader.releaseLock();
-            }
-            if (!cancelled) {
-              controller.close();
-            }
-            return;
-          }
-
-          buffer += decoder.decode(result.value, { stream: true });
-          const events = buffer.split('\n\n');
-          buffer = events.pop() ?? '';
-
-          for (const event of events) {
-            await this.recordSseEventUsage(event, input);
-          }
-
-          controller.enqueue(result.value);
-        } catch (error) {
-          if (!readerReleased) {
-            readerReleased = true;
-            reader.releaseLock();
-          }
-          if (!cancelled) {
-            controller.error(error);
-          }
-        }
-      },
-      cancel: async (reason) => {
-        cancelled = true;
-        try {
-          await reader.cancel(reason);
-        } finally {
-          if (!readerReleased) {
-            readerReleased = true;
-            reader.releaseLock();
-          }
-        }
-      },
-    });
-  }
-
-  /**
    * Returns current usage summaries.
    *
    * @returns Diagnostics usage snapshot.
@@ -215,17 +146,6 @@ export class GatewayUsageTracker {
         totalTokens: bucket.totalTokens,
       })),
     };
-  }
-
-  private recordSseEventUsage(
-    event: string,
-    input: Omit<GatewayUsageRecordInput, 'usage'>
-  ): void | Promise<void> {
-    const usage = usageFromSseEvent(event);
-
-    if (usage) {
-      return this.recordUsage({ ...input, usage });
-    }
   }
 }
 
@@ -304,32 +224,6 @@ export function publicGatewayUsage(usage: unknown): ParsedUsage {
 
 function usageBucketKey(input: GatewayUsageRecordInput): string {
   return [input.provider.id, input.model, input.endpoint].join('\0');
-}
-
-function usageFromSseEvent(event: string): unknown {
-  const payload = dataPayloadFromSseEvent(event);
-
-  if (!payload || payload === '[DONE]') {
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(payload) as Record<string, unknown>;
-    const response = readRecord(parsed.response);
-
-    return parsed.usage ?? response.usage ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function dataPayloadFromSseEvent(event: string): string | null {
-  const line = event
-    .split('\n')
-    .map((item) => item.trim())
-    .find((item) => item.startsWith('data:'));
-
-  return line ? line.slice('data:'.length).trim() : null;
 }
 
 function readRecord(value: unknown): Record<string, unknown> {

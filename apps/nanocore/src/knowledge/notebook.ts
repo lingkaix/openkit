@@ -10,11 +10,6 @@ import {
   KnowledgeNotebookCommitMetadataSchema,
   KnowledgeSourceIdSchema,
 } from '@openkit/protocol';
-import {
-  assertCanonicalDirectory,
-  assertCanonicalRegularFile,
-  readCanonicalFile,
-} from '@openkit/storage';
 import type { z } from 'zod';
 import { fileWorkerExecNotebookGit } from '../storage/file-worker-client.js';
 import { NotebookError } from './notebook-error.js';
@@ -449,18 +444,6 @@ export class KnowledgeNotebook {
     return yield* this.createCommitSteps(entries, metadata, null, sources);
   }
 
-  async publishInitialRevisionAsync(
-    revision: string,
-    beforePublish: () => void,
-    revalidateInfluence?: () => Promise<void>
-  ): Promise<void> {
-    if ((await this.inspectRevisionAsync(revision)).parentRevision !== null)
-      throw new NotebookError('invalid_request');
-    if (revalidateInfluence) await revalidateInfluence();
-    beforePublish();
-    await this.gitAsync(['update-ref', PUBLISHED_REF, revision, '0'.repeat(revision.length)]);
-  }
-
   /** Publishes one validated parentless initial revision into a still-fresh repository. */
   publishInitialRevision(revision: string): void {
     if (this.inspectRevision(revision).parentRevision !== null)
@@ -780,88 +763,6 @@ export class KnowledgeNotebook {
         cause: error,
       });
     }
-  }
-
-  /** Returns a fresh notebook handle bound to a just-verified async repository stat for one synchronous projection. */
-  withVerifiedPreparedRoot(root: {
-    readonly dev: number;
-    readonly ino: number;
-    isDirectory(): boolean;
-    isSymbolicLink(): boolean;
-  }): KnowledgeNotebook {
-    this.assertPreparedRootStat(root);
-    const verified = new KnowledgeNotebook({
-      repositoryPath: this.repositoryPath,
-      ...(this.selectedRevision ? { selectedRevision: this.selectedRevision } : {}),
-    });
-    if (this.preparedReads) verified.preparedReads = this.preparedReads;
-    verified.rootVerifiedAsync = true;
-    return verified;
-  }
-
-  /** Git selects the published commit. A synchronous callback may only reuse it while the same ref is in place. */
-  async preparePublishedRead(
-    input: { readonly paths?: readonly string[]; readonly sources?: boolean } = {}
-  ) {
-    return this.preparePublishedSelection(input, false);
-  }
-
-  /** Git selects the published commit for one operation. Reads keep it when the ref moves; the caller compares what it read against `head` before it accepts a result. */
-  async preparePinnedRead() {
-    return this.preparePublishedSelection({}, true);
-  }
-
-  private async preparePublishedSelection(
-    input: { readonly paths?: readonly string[]; readonly sources?: boolean },
-    pinned: boolean
-  ) {
-    if (this.selectedRevision) throw new NotebookError('invalid_request');
-    const notebook = await this.withPreparedReadsAsync([]);
-    const ref = resolve(this.repositoryPath, PUBLISHED_REF);
-    // Git updates loose refs by rename. Packing can remove the loose file, so bind a packed
-    // selection to its original file and require that a loose override has not appeared.
-    const identity = () => {
-      notebook.assertPreparedRoot();
-      try {
-        assertCanonicalDirectory(resolve(this.repositoryPath, 'refs'));
-        assertCanonicalDirectory(dirname(ref));
-        const stat = assertCanonicalRegularFile(ref);
-        if (stat.size !== 41 && stat.size !== 65) throw new NotebookError('recovery_required');
-        return readCanonicalFile(ref, stat.size).toString('utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
-          throw new NotebookError('recovery_required');
-      }
-      try {
-        const stat = assertCanonicalRegularFile(resolve(this.repositoryPath, 'packed-refs'));
-        return `packed:${stat.dev}:${stat.ino}:${stat.size}:${stat.ctimeMs}:${stat.mtimeMs}`;
-      } catch {
-        throw new NotebookError('recovery_required');
-      }
-    };
-    const original = identity();
-    const revision = await notebook.publishedRevisionAsync();
-    if (!original.startsWith('packed:') && original !== `${revision}\n`)
-      throw new NotebookError('conflict', revision);
-    await notebook.preloadRevisionAsync(revision, input);
-    const live = (repositoryPath: string) => {
-      if (resolve(repositoryPath) !== this.repositoryPath)
-        throw new NotebookError('recovery_required');
-      return identity();
-    };
-    const current = (repositoryPath: string) => {
-      if (live(repositoryPath) !== original && !pinned) throw new NotebookError('conflict');
-      return revision;
-    };
-    // The live published revision, read within the caller's synchronous step.
-    const head = (repositoryPath: string) => {
-      const now = live(repositoryPath);
-      if (now === original) return revision;
-      if (!now.startsWith('packed:')) return now.trimEnd();
-      return this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`]).trim();
-    };
-    current(this.repositoryPath);
-    return { notebook, revision, current, head };
   }
 
   /** Pins current validated metadata without blocking on Git subprocesses. */
@@ -1219,42 +1120,6 @@ export class KnowledgeNotebook {
     return { revision: input.candidateRevision };
   }
 
-  /** Verifies and publishes the same fixed-base ref off Main, with fresh admission before dispatch. */
-  async publishAsync(input: {
-    readonly baseRevision: string;
-    readonly candidateRevision: string;
-    readonly revalidateInfluence?: () => Promise<void>;
-    readonly beforePublish?: () => void;
-  }): Promise<{ revision: string }> {
-    const candidate = await this.inspectRevisionAsync(input.candidateRevision);
-    if (candidate.parentRevision !== input.baseRevision) throw new NotebookError('invalid_request');
-    await this.gitAsync([
-      'fsck',
-      '--strict',
-      '--no-reflogs',
-      '--no-dangling',
-      input.candidateRevision,
-    ]);
-    const current = await this.publishedRevisionAsync();
-    if (current !== input.baseRevision) throw new NotebookError('conflict', current);
-    if (input.revalidateInfluence) await input.revalidateInfluence();
-    input.beforePublish?.();
-    try {
-      await this.gitAsync([
-        'update-ref',
-        PUBLISHED_REF,
-        input.candidateRevision,
-        input.baseRevision,
-      ]);
-    } catch {
-      const observed = await this.publishedRevisionAsync();
-      if (observed !== input.baseRevision && observed !== input.candidateRevision)
-        throw new NotebookError('conflict', observed);
-      throw new NotebookError('recovery_required');
-    }
-    return { revision: input.candidateRevision };
-  }
-
   /** Verifies a prepared candidate's exact parent and Git object integrity before SQLite commits it. */
   async verifyCandidateForPublishAsync(input: {
     readonly baseRevision: string;
@@ -1312,14 +1177,6 @@ export class KnowledgeNotebook {
       input.candidateRevision,
       '0'.repeat(input.candidateRevision.length),
     ]);
-  }
-
-  /** Reads the service-owned retained Proposal ref without changing publication or reconstructing content. */
-  retainedCandidate(proposalId: string): Omit<NotebookRevision, 'files'> {
-    if (!/^[A-Za-z0-9_-]+$/.test(proposalId)) throw new NotebookError('invalid_request');
-    return this.inspectRevision(
-      this.git(['rev-parse', '--verify', `refs/proposals/${proposalId}`]).trim()
-    );
   }
 
   /** Reads the service-owned ref asynchronously, then verifies its exact immutable candidate. */

@@ -464,14 +464,6 @@ export function workspaceDbPath(root: string, workspaceId: string): string {
   return resolveWorkspaceDatabase(workspaceRoot, workspaceId, root);
 }
 
-/** Resolves a scoped reader's published generation or its portable image in an isolated tree. */
-export function workspaceFileDbPath(workspaceRoot: string, workspaceId: string): string {
-  const dataRoot = dirname(dirname(workspaceRoot));
-  const selectedRoot =
-    workspaceRoot === join(dataRoot, 'workspaces', workspaceId) ? dataRoot : undefined;
-  return resolveWorkspaceDatabase(workspaceRoot, workspaceId, selectedRoot, true);
-}
-
 type WorkspaceGenerationReader = (
   dataRoot: string,
   workspaceId: string

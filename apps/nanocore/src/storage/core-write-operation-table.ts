@@ -429,30 +429,6 @@ export interface StorageWriteSpec<
   readonly handler: StorageWriteHandler<TPayload, TWritten, TGrant>;
 }
 
-/** Declared read operation spec bound to its deciding owner, authority decision, families, and approved output projection. */
-export interface StorageReadSpec<
-  TOp extends string = string,
-  TScope extends StorageScope = StorageScope,
-  TPayload = unknown,
-  TResult = unknown,
-  TGrant = unknown,
-> {
-  readonly kind: 'read';
-  readonly op: TOp;
-  readonly families: readonly [TScope, ...TScope[]];
-  /** See `readsCore` of a write. */
-  readonly readsCore?: true | undefined;
-  /** See `readsOwnerOf` of a write. */
-  readonly readsOwnerOf?: ((payload: TPayload) => StorageRecordOwner | null) | undefined;
-  readonly validateInput: (payload: unknown) => SyncValue<TPayload>;
-  readonly bindSubject: (payload: TPayload) => SyncValue<string>;
-  readonly authorize: RejectAsync<
-    (ctx: StorageReadContext, payload: TPayload) => SyncValue<StorageAuthorityDecision<TGrant>>
-  >;
-  readonly validateOutput: (value: unknown, grant: TGrant) => SyncValue<TResult>;
-  readonly handler: StorageReadHandler<TPayload, TResult, TGrant>;
-}
-
 /** Any declared operation spec within an owner bundle. */
 export type AnyStorageOperationSpec =
   | {

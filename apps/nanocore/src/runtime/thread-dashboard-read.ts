@@ -28,7 +28,6 @@ import { presentItem } from './thread-timeline-items.js';
 import {
   END,
   readItemPlace,
-  readItemPlaces,
   readPlacedItem,
   type TimelineReader,
   type TimelineShape,

@@ -215,27 +215,6 @@ function readNativeLedgerRows(sqlite: Database.Database): { created_at: unknown;
     .all() as { created_at: unknown; hash: unknown }[];
 }
 
-export function assertPortableNativeLedger(
-  sqlite: Database.Database,
-  scope: NativeMigrationScope
-): readonly string[] {
-  assertSupportedNativeLedger(sqlite, scope);
-  const baselineTables = assertNativeBaseline(sqlite, scope);
-  const sequence = readShippedNativeLedgerMetadata(scope).sequence;
-  const rows = readNativeLedgerRows(sqlite);
-  if (
-    rows.length !== sequence.length ||
-    rows.some(
-      (row, index) => row.created_at !== sequence[index]?.when || row.hash !== sequence[index]?.hash
-    )
-  )
-    throw new BootConfigError(
-      `migration_unsupported_${scope}`,
-      `Unsupported ${scope} portable ledger sequence.`
-    );
-  return baselineTables;
-}
-
 /** Requires the selected journal's index-zero row before portable storage replaces live authority. */
 export function assertNativeBaseline(
   sqlite: Database.Database,
@@ -312,45 +291,6 @@ export function hasPendingAppMigrations(sqlite: SetupDb['sqlite']): boolean {
   const journal = readJournal(migrationsFolder);
   const applied = listAppliedNativeMigrationIds(sqlite, 'app', migrationsFolder);
   return journal.entries.some((entry) => !applied.includes(`app_${entry.tag}`));
-}
-
-/** Reads User readiness with the same artifact, predecessor-ledger and latest-row rules as native apply. */
-export function hasPendingUserMigrations(sqlite: SetupDb['sqlite']): boolean {
-  let failure: string | undefined;
-  try {
-    if (hasSqliteTable(sqlite, 'schema_migrations')) {
-      failure =
-        'schema_migrations already exists; refuse native startup apply and handle the predecessor ledger offline.';
-      throw new BootConfigError('migration_failed', failure);
-    }
-    const migrationsFolder = findMigrationsFolder('user');
-    assertSupportedNativeLedger(sqlite, 'user', migrationsFolder);
-    const migrations = readMigrationFiles({ migrationsFolder });
-    const latest = hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)
-      ? (sqlite
-          .prepare(`SELECT created_at FROM ${NATIVE_LEDGER_TABLE} ORDER BY created_at DESC LIMIT 1`)
-          .get() as { created_at: number | string } | undefined)
-      : undefined;
-    return migrations.some(
-      (migration) => !latest || Number(latest.created_at) < migration.folderMillis
-    );
-  } catch (error) {
-    if (error instanceof BootConfigError && error.code === 'migration_unsupported_user')
-      throw error;
-    const message = error instanceof Error ? error.message : '';
-    if (
-      (error instanceof BootConfigError && error.code === 'migration_missing') ||
-      isMissingNativeSqlError(message)
-    )
-      throw new BootConfigError('migration_missing', 'Missing user native Drizzle SQL.', {
-        cause: error,
-      });
-    throw new BootConfigError(
-      'migration_failed',
-      `Failed to apply user native Drizzle migrations: ${failure ?? `sqlite_code=${migrationSqliteCode(error)}; migration=unavailable; statement_index=unavailable`}`,
-      { cause: error }
-    );
-  }
 }
 
 /**
@@ -897,11 +837,6 @@ export function isProvenSqliteSidecarPath(
     }
   }
   return false;
-}
-
-/** Checks whether a path ends with the SQLite database extension. */
-export function isSqliteDatabasePath(relPath: string): boolean {
-  return relPath.endsWith('.sqlite');
 }
 
 /**

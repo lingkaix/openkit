@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HumanAttentionRowSchema } from '@openkit/app-api-schemas';
-import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
+import { allocateEntityId, deriveEntityId, LifecycleGateError } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
@@ -13,13 +14,6 @@ import { createExecutionAttentionSource } from '../runtime/execution-attention.j
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
 import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
-import { readFrozenSchedulerInputOffMain } from '../runtime/scheduler-dispatch-frozen-input.js';
-import {
-  readFrozenSchedulerInputForTurn,
-  readScheduledAdmissionText,
-} from '../runtime/scheduler-dispatch-input.js';
-import { stageSchedulerStartInput } from '../runtime/scheduler-input-staging.js';
-import { waitForTerminalWorkerTask } from '../runtime/task-turn-wait.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { cancelTurn, createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import {
@@ -1654,22 +1648,38 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     expect(cleaned.state).toBe('cleaned');
   });
 
-  it('stages, replays idempotently, conflicts fail-closed, and reads frozen workspace_work_inputs off-Main', async () => {
+  it('stages, replays idempotently and conflicts fail-closed on workspace_work_inputs off-Main', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     try {
       const threadId = allocateEntityId('th');
       const turnId = allocateEntityId('tu');
       const scope = { workspaceId: fixture.workspaceId, threadId, turnId };
+      const stageStartInput = (
+        dataRoot: string,
+        where: typeof scope,
+        originalInvocationId: string,
+        text: string
+      ) =>
+        stageWorkspaceWorkInputOffMain(dataRoot, {
+          ...where,
+          originalInvocationId,
+          input: {
+            owner: { kind: 'workspace', workspaceId: where.workspaceId },
+            inputId: deriveEntityId('it', ['task-user', where.turnId]),
+            digest: sha256Hex(text),
+          },
+          text,
+        });
 
-      const stagedRef = await stageSchedulerStartInput(
+      const stagedRef = await stageStartInput(
         fixture.dataRoot,
         scope,
         'req_work_input_1',
         'Run the verification suite.'
       );
       // Identical replay succeeds idempotently.
-      const replayedRef = await stageSchedulerStartInput(
+      const replayedRef = await stageStartInput(
         fixture.dataRoot,
         scope,
         'req_work_input_1',
@@ -1679,7 +1689,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
 
       // Changed text on the same inputId fails closed with work_input_conflict (409).
       await expect(
-        stageSchedulerStartInput(fixture.dataRoot, scope, 'req_work_input_1', 'Different text.')
+        stageStartInput(fixture.dataRoot, scope, 'req_work_input_1', 'Different text.')
       ).rejects.toMatchObject({ code: 'work_input_conflict', status: 409 });
 
       const loaded = await readWorkspaceWorkInputOffMain(fixture.dataRoot, scope, stagedRef);
@@ -1693,32 +1703,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       expect(found).toEqual(stagedRef);
 
       // Frozen manifest + member read off-Main returns ordered verified members.
-      const memberRef = await stageWorkspaceWorkInputOffMain(fixture.dataRoot, {
-        ...scope,
-        originalInvocationId: turnId,
-        input: {
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          inputId: 'inp_member_1',
-          digest: stagedRef.digest,
-        },
-        text: 'Run the verification suite.',
-      });
-      const manifestJson = JSON.stringify([
-        { inputId: memberRef.inputId, digest: memberRef.digest },
-      ]);
-      const { sha256Hex } = await import('@openkit/protocol/digest');
-      const manifestRef = await stageWorkspaceWorkInputOffMain(fixture.dataRoot, {
-        ...scope,
-        originalInvocationId: turnId,
-        input: {
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          inputId: turnId,
-          digest: sha256Hex(manifestJson),
-        },
-        text: manifestJson,
-      });
-      const frozen = await readFrozenSchedulerInputOffMain(fixture.dataRoot, scope, manifestRef);
-      expect(frozen).toEqual([{ input: memberRef, text: 'Run the verification suite.' }]);
     } finally {
       await fixture.close();
     }
@@ -1736,12 +1720,11 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       const threadId = allocateEntityId('th');
       const turnId = allocateEntityId('tu');
       const queueEntryId = 'sqe_sched_1';
-      const inputRef = await stageSchedulerStartInput(
-        fixture.dataRoot,
-        { workspaceId: fixture.workspaceId, threadId, turnId },
-        'req_sched_1',
-        'Run scheduler contract check.'
-      );
+      const inputRef = {
+        owner: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
+        inputId: deriveEntityId('it', ['task-user', turnId]),
+        digest: sha256Hex('Run scheduler contract check.'),
+      };
       const createDraft = {
         mode: 'create' as const,
         caller: { kind: 'user' as const, userId, isDeploymentAdministrator: false },
@@ -2563,263 +2546,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           failedTurnId
         )
       ).toMatchObject({ stage: 'failed', stopReason: 'error' });
-    } finally {
-      await fixture.close();
-    }
-  });
-
-  it('reads scheduler dispatch text off-Main with U+FEFF intact (A1, A3) and requires original Task settlement receipts without substituting Turn status (A2)', async () => {
-    const memberId = allocateEntityId('usr');
-    const fixture = createStorageFixture([memberId]);
-    try {
-      fixture.core
-        .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
-        .run(memberId, 'Member', `${memberId}@example.invalid`);
-      const threadId = allocateEntityId('th');
-      const scope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
-      await createThread(scope, {
-        id: threadId,
-        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-        name: 'Group 4B regression thread',
-        preview: 'Group 4B regression thread',
-        visibility: 'workspace',
-        entryPath: 'conversation',
-        createdAt: '2026-12-22T02:00:00.000Z',
-        updatedAt: '2026-12-22T02:00:00.000Z',
-        status: 'active',
-      } as never);
-
-      // A3 + A1: Stage 3 entries including a leading U+FEFF prompt, repeat idempotently, admit, and read via readScheduledAdmissionText with 0 Main prepares!
-      const prompts = ['\uFEFFRead the report.', 'Plain prompt.', 'Middle \uFEFF prompt.'];
-      const admittedEntries = [];
-      for (let i = 0; i < prompts.length; i += 1) {
-        const turnId = allocateEntityId('tu');
-        const requestId = `req_4b_${i}`;
-        const text = prompts[i]!;
-        const ref1 = await stageSchedulerStartInput(
-          fixture.dataRoot,
-          { workspaceId: fixture.workspaceId, threadId, turnId },
-          requestId,
-          text
-        );
-        const ref2 = await stageSchedulerStartInput(
-          fixture.dataRoot,
-          { workspaceId: fixture.workspaceId, threadId, turnId },
-          requestId,
-          text
-        );
-        expect(ref2).toEqual(ref1);
-        const admitted = await admitCoreScheduler(
-          { dataRoot: fixture.dataRoot },
-          {
-            mode: 'create',
-            caller: { kind: 'user', userId: memberId, isDeploymentAdministrator: false },
-            entry: {
-              queueEntryId: `sqe_4b_${i}`,
-              backendId: 'nanohost',
-              requestId,
-              workspaceId: fixture.workspaceId,
-              threadId,
-              turnId,
-              inputRef: ref1,
-              workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
-              requestedAgentId: 'agent-default',
-              triggerActor: { kind: 'user', id: memberId },
-              timestamp: '2026-12-22T02:01:00.000Z',
-            },
-          }
-        );
-        admittedEntries.push({ entry: admitted.entry, text, ref: ref1 });
-      }
-
-      // Verify leading U+FEFF round-trips through get, find, and readScheduledAdmissionText with 0 Main prepares.
-      let mainPrepares = 0;
-      const origPrepare = Database.prototype.prepare;
-      Database.prototype.prepare = function (
-        this: Database.Database,
-        ...args: Parameters<typeof origPrepare>
-      ) {
-        mainPrepares += 1;
-        return origPrepare.apply(this, args);
-      } as typeof origPrepare;
-      try {
-        const bomEntry = admittedEntries[0]!;
-        const foundBom = await findWorkspaceWorkInputRefOffMain(
-          fixture.dataRoot,
-          {
-            workspaceId: fixture.workspaceId,
-            threadId,
-            turnId: bomEntry.entry.turnId,
-          },
-          { inputId: bomEntry.ref.inputId, originalInvocationId: bomEntry.entry.requestId! }
-        );
-        expect(foundBom).toEqual(bomEntry.ref);
-        const gotBom = await readWorkspaceWorkInputOffMain(
-          fixture.dataRoot,
-          {
-            workspaceId: fixture.workspaceId,
-            threadId,
-            turnId: bomEntry.entry.turnId,
-          },
-          bomEntry.ref
-        );
-        expect(gotBom?.text).toBe('\uFEFFRead the report.');
-
-        for (const { entry, text } of admittedEntries) {
-          const readText = await readScheduledAdmissionText({ dataRoot: fixture.dataRoot }, entry);
-          expect(readText).toBe(text);
-          const frozen = await readFrozenSchedulerInputForTurn(fixture.dataRoot, {
-            workspaceId: entry.workspaceId,
-            threadId: entry.threadId,
-            turnId: entry.turnId,
-          });
-          expect(frozen).toEqual([]);
-        }
-        expect(mainPrepares).toBe(0);
-      } finally {
-        Database.prototype.prepare = origPrepare;
-      }
-
-      // A2: A completed Turn with NO original Task binding MUST refuse (never return completed!).
-      const turnNoTask = allocateEntityId('tu');
-      await createTurn(scope, {
-        turn: {
-          id: turnNoTask,
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          threadId,
-          triggerActor: { kind: 'user', id: memberId },
-          error: null,
-          agentId: 'agent-default',
-          agentProfileId: null,
-          configVersion: null,
-          startedAt: null,
-          completedAt: null,
-          durationMs: null,
-        },
-        preview: 'No task bound',
-        start: true,
-        captureCoverage: { scope: 'server', value: 'off' },
-      });
-      await endTurn(scope, turnNoTask, {
-        outcome: 'completed',
-        completedAt: '2026-12-22T02:02:05.000Z',
-        items: [],
-      });
-      await expect(
-        waitForTerminalWorkerTask(fixture.dataRoot, fixture.workspaceId, turnNoTask)
-      ).rejects.toThrow('Admitted worker Turn has no original Task binding.');
-
-      // A2 positive controls: real stored K6 (unresolved cleanup) and K5 (completed) Task receipts settle off-Main with 0 Main prepares!
-      const turnK6 = allocateEntityId('tu');
-      const turnK5 = allocateEntityId('tu');
-      const taskK6 = 'task_k6_1';
-      const taskK5 = 'task_k5_1';
-      const scopeKeyK6 = JSON.stringify([fixture.workspaceId, 1, 'task', taskK6]);
-      const scopeKeyK5 = JSON.stringify([fixture.workspaceId, 1, 'task', taskK5]);
-      for (const [tId, scopeKey] of [
-        [turnK6, scopeKeyK6],
-        [turnK5, scopeKeyK5],
-      ] as const) {
-        await createTurn(scope, {
-          turn: {
-            id: tId,
-            owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-            threadId,
-            triggerActor: { kind: 'user', id: memberId },
-            error: null,
-            agentId: 'agent-default',
-            agentProfileId: null,
-            configVersion: null,
-            startedAt: null,
-            completedAt: null,
-            durationMs: null,
-          },
-          preview: 'Task bound',
-          start: true,
-          captureCoverage: { scope: 'server', value: 'off' },
-        });
-        await endTurn(scope, tId, {
-          outcome: 'completed',
-          completedAt: '2026-12-22T02:03:05.000Z',
-          items: [],
-        });
-        // Attach retained agentScope fact to the stored Turn record (matching workspace-agent-native layout).
-        const existingRow = fixture.workspace
-          .prepare('SELECT record_json FROM control_turns WHERE id = ?')
-          .get(tId) as { record_json: string };
-        const parsed = JSON.parse(existingRow.record_json) as Record<string, unknown>;
-        parsed.agentScope = { scopeKey, scopeThreadId: threadId };
-        fixture.workspace
-          .prepare('UPDATE control_turns SET record_json = ? WHERE id = ?')
-          .run(JSON.stringify(parsed), tId);
-      }
-      fixture.workspace
-        .prepare(
-          `UPDATE control_threads
-           SET agent_scopes_json = ?, task_instances_json = ?
-           WHERE id = ? AND workspace_id = ?`
-        )
-        .run(
-          JSON.stringify({
-            [scopeKeyK6]: { scope_kind: 'task', scope_ref: taskK6 },
-            [scopeKeyK5]: { scope_kind: 'task', scope_ref: taskK5 },
-          }),
-          JSON.stringify({
-            [taskK6]: {
-              taskId: taskK6,
-              workspaceId: fixture.workspaceId,
-              threadId,
-              agentScopeKey: scopeKeyK6,
-              state: 'Failed',
-              terminalReceiptKey: `task-terminal:${taskK6}`,
-              terminalReason: 'length',
-              cleanup_unresolved: true,
-            },
-            [taskK5]: {
-              taskId: taskK5,
-              workspaceId: fixture.workspaceId,
-              threadId,
-              agentScopeKey: scopeKeyK5,
-              state: 'Completed',
-              terminalReceiptKey: `task-terminal:${taskK5}`,
-              terminalReason: null,
-              cleanup_unresolved: false,
-            },
-          }),
-          threadId,
-          fixture.workspaceId
-        );
-
-      mainPrepares = 0;
-      Database.prototype.prepare = function (
-        this: Database.Database,
-        ...args: Parameters<typeof origPrepare>
-      ) {
-        mainPrepares += 1;
-        return origPrepare.apply(this, args);
-      } as typeof origPrepare;
-      try {
-        expect(
-          await waitForTerminalWorkerTask(fixture.dataRoot, fixture.workspaceId, turnK6)
-        ).toEqual({
-          stopReason: 'error',
-          diagnosticsSummary: 'Task cleanup remains unresolved.',
-        });
-        expect(
-          await waitForTerminalWorkerTask(fixture.dataRoot, fixture.workspaceId, turnK5)
-        ).toEqual({
-          stopReason: 'completed',
-          diagnosticsSummary: null,
-        });
-        expect(mainPrepares).toBe(0);
-      } finally {
-        Database.prototype.prepare = origPrepare;
-      }
-
-      // Close fixture inspection handles, then verify shutdown completes cleanly without leaked/busy handles.
-      fixture.workspace.close();
-      fixture.core.close();
-      await shutdownAllCoreStorageClients();
     } finally {
       await fixture.close();
     }

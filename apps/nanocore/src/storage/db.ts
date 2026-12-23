@@ -1,36 +1,29 @@
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
-import { isEntityId } from '@openkit/protocol';
 import {
   assertCanonicalDirectory,
   copyFileForCut,
   createPrivateTree,
   readLayoutDirectory,
   removePrivateTree,
-  replaceExistingFileText,
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { type DataRootLock, retainDataRootLock } from '../bootstrap/lock.js';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
-import { resolveDataRoot } from '../config/data-root.js';
 import { BootConfigError } from '../config/mode.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
   bindWorkspaceGenerationReader,
   coreDbPath,
-  type DataRootLayoutMarker,
   ensureLayout,
   ensureLayoutDirectories,
   ensureUserLayout,
   ensureWorkspaceLayout,
-  ensureWorkspaceLayoutRoot,
   inspectServerOwnerFile,
   readDataRootLayoutMarker,
   resolveDataRootPath,
@@ -62,57 +55,6 @@ async function serverOwnerMetadata(path: string) {
 }
 
 /**
- * Opens the bounded query-only connection while the native client owns the reader acquisition.
- */
-export async function openServerOwnerReadConnection(
-  dataRoot: string,
-  owner: SplitStorageOwner,
-  assertCurrent: (identity: string) => void
-): Promise<Database.Database> {
-  const path = serverStoragePath(dataRoot, owner);
-  const file = await inspectServerOwnerFile(dataRoot, owner);
-  if (!file) throw new ServerOwnerAdmissionError('recovery-required');
-  assertCurrent(`${file.dev}:${file.ino}`);
-  return openServerOwnerQueryOnly(path);
-}
-
-/** Reads existing owner history while the caller holds this stopped root exclusively. */
-export async function withStoppedServerOwnerReadConnection<Value>(
-  dataRoot: string,
-  owner: SplitStorageOwner,
-  lock: DataRootLock,
-  read: (sqlite: Database.Database) => Value
-): Promise<Awaited<Value>> {
-  const release = retainDataRootLock(lock, dataRoot);
-  if (!release) throw new ServerOwnerAdmissionError('recovery-required');
-  let sqlite: Database.Database | undefined;
-  try {
-    if (!(await inspectServerOwnerFile(dataRoot, owner)))
-      throw new ServerOwnerAdmissionError('recovery-required');
-    sqlite = openServerOwnerQueryOnly(serverStoragePath(dataRoot, owner));
-    assertCurrentServerOwnerConnection(sqlite, owner);
-    return await read(sqlite);
-  } finally {
-    try {
-      sqlite?.close();
-    } finally {
-      release();
-    }
-  }
-}
-
-function openServerOwnerQueryOnly(path: string): Database.Database {
-  const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
-  try {
-    sqlite.pragma('query_only = ON');
-    return sqlite;
-  } catch (error) {
-    sqlite.close();
-    throw error;
-  }
-}
-
-/**
  * Open NanoCore SQLite database handles.
  */
 export interface CoreDb {
@@ -126,6 +68,13 @@ export interface CoreDb {
   db: BetterSQLite3Database<typeof schema>;
   /** Absolute data root that owns the database file. */
   dataRoot: string;
+}
+
+/** Native User identity only. A database connection never travels with it. */
+export interface UserScope {
+  readonly scope: 'user';
+  readonly dataRoot: string;
+  readonly userId: string;
 }
 
 /**
@@ -191,8 +140,6 @@ export function bindWorkspaceSqlite(
     workspaceId,
   };
 }
-
-let singleton: CoreDb | undefined;
 
 /** Opens one connection; scoped admission and pure integrity inspection retain their separate policies. */
 function openSqliteConnection(
@@ -264,39 +211,6 @@ export function openSupportedScopeReadOnlySqlite(
   busyTimeoutMs = 5
 ): Database.Database {
   return openOwnedSqlite(path, scope, { fileMustExist: true, readonly: true }, busyTimeoutMs);
-}
-
-/** Opens an admitted writable User SQLite handle for the database worker's cold-Vault close. */
-export function openAdmittedUserWritableSqliteForWorker(path: string): Database.Database {
-  if (isMainThread) throw new Error('Cold Vault User close requires the database Worker.');
-  return openOwnedSqlite(path, 'user', { fileMustExist: true });
-}
-
-/** Supplies SQLite's writable last close for an admitted cold User on the database Worker. */
-export function closeAdmittedUserSqliteForWorker(
-  dataRoot: string,
-  userId: string,
-  path: string
-): void {
-  if (isMainThread) throw new Error('Cold Vault User close requires the database Worker.');
-  assertScopeAdmitted(dataRoot, 'user', userId);
-  openOwnedSqlite(path, 'user', { fileMustExist: true }).close();
-}
-
-/**
- * Opens an admitted Workspace generation SQLite connection for Worker-only Identity operations.
- * Read-only handles stay query-only; writable handles apply FULL durability through Database ownership.
- */
-export function openWorkspaceGenerationSqliteForWorker(
-  path: string,
-  options: { readonly readonly: boolean; readonly busyTimeoutMs?: number }
-): Database.Database {
-  return openOwnedSqlite(
-    path,
-    'workspace',
-    { fileMustExist: true, readonly: options.readonly },
-    options.busyTimeoutMs ?? (options.readonly ? 5 : 5000)
-  );
 }
 
 /** Checks the exact shipped journal and schema on an already selected owner connection. */
@@ -397,54 +311,6 @@ export async function admitDataRootForBoot(dataRoot: string): Promise<boolean> {
   }
 }
 
-/** Records deployment lineage only on an admitted existing Core and marker. */
-export async function recordDataRootDeploymentMove(
-  root: string,
-  deploymentId: string
-): Promise<DataRootLayoutMarker> {
-  if (!isEntityId('dep', deploymentId)) {
-    throw new Error('DATA_ROOT deployment id must not be empty.');
-  }
-
-  await verifyExistingCoreBaseline(root);
-  const current = readDataRootLayoutMarker(root);
-  const predecessorDeploymentId =
-    current.deploymentId === deploymentId ? current.predecessorDeploymentId : current.deploymentId;
-
-  if (predecessorDeploymentId === deploymentId) {
-    throw new Error('DATA_ROOT predecessor deployment id must differ from deployment id.');
-  }
-
-  const marker: DataRootLayoutMarker = {
-    schemaVersion: 1,
-    layoutVersion: current.layoutVersion,
-    deploymentId,
-    ...(predecessorDeploymentId ? { predecessorDeploymentId } : {}),
-  };
-  const markerPath = resolveDataRootPath(root, 'server', 'layout.json');
-  await replaceExistingFileText(markerPath, `${JSON.stringify(marker, null, 2)}\n`);
-  return marker;
-}
-
-/** Opens an existing Core reader without layout creation or migration; the caller owns its lifetime. */
-export function openCoreReadDb(dataRoot: string): CoreDb {
-  const sqlite = openOwnedSqlite(coreDbPath(dataRoot), 'core', {
-    fileMustExist: true,
-    readonly: true,
-  });
-  return bindCoreSqlite(sqlite, dataRoot);
-}
-
-/** Transfer the serving connection to the Core handle retained by boot services. */
-export function finishCoreBoot(boot: CoreDb, serving: CoreDb): void {
-  const previous = boot.sqlite;
-  boot.sqlite = serving.sqlite;
-  boot.db = serving.db;
-  if (previous !== serving.sqlite && previous.open) {
-    previous.close();
-  }
-}
-
 /** Durable Workspace state owned by the Core Instance Manager. */
 export type WorkspaceLifecycleState = 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
 
@@ -502,29 +368,6 @@ export function invalidateWorkspaceLifecycleProjection(
     return;
   }
   workspaceLifecycleProjection.get(corePath)?.delete(workspaceId);
-}
-
-/** Holds one Workspace uncached in the Main projection across an M2 lifecycle or registration transition. */
-export function enterWorkspaceLifecycleTransition(
-  dataRoot: string,
-  workspaceId: string
-): () => void {
-  const corePath = resolve(coreDbPath(dataRoot));
-  const key = lifecycleTransitionKey(corePath, workspaceId);
-  workspaceLifecycleProjection.get(corePath)?.delete(workspaceId);
-  activeWorkspaceLifecycleTransitions.set(
-    key,
-    (activeWorkspaceLifecycleTransitions.get(key) ?? 0) + 1
-  );
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    workspaceLifecycleProjection.get(corePath)?.delete(workspaceId);
-    const remaining = (activeWorkspaceLifecycleTransitions.get(key) ?? 1) - 1;
-    if (remaining <= 0) activeWorkspaceLifecycleTransitions.delete(key);
-    else activeWorkspaceLifecycleTransitions.set(key, remaining);
-  };
 }
 
 /** Selects the Workspace row from M2's transition-maintained Main projection, hydrating once on cold miss. */
@@ -634,22 +477,6 @@ export function openExistingCoreDbWithIntegrityCheck(dataRoot: string): CoreDb {
 }
 
 /**
- * Lists admitted existing Workspace scopes for ordinary scans, excluding staging and boot quarantine.
- *
- * @param dataRoot Data root whose existing workspace directories should be scanned.
- * @returns Workspace ids for every existing workspace scope.
- * @throws When a required layout directory or marker is unsafe or incompatible.
- */
-export function listExistingWorkspaceDatabaseScopes(
-  dataRoot: string
-): Array<{ readonly workspaceId: string }> {
-  ensureLayoutDirectories(dataRoot);
-  return listWorkspaceDirectories(dataRoot)
-    .filter((workspaceId) => isScopeAdmitted(dataRoot, 'workspace', workspaceId))
-    .map((workspaceId) => ({ workspaceId }));
-}
-
-/**
  * Opens one user-scope database under the provided data root.
  *
  * @param dataRoot Data root that contains the user tree.
@@ -661,24 +488,6 @@ export function openUserDb(dataRoot: string, userId: string): UserDb {
 
   const sqlite = openOwnedSqlite(userDbPath(dataRoot, userId), 'user');
 
-  return { scope: 'user', sqlite, dataRoot, userId };
-}
-
-/**
- * Opens an existing User database for a short read without layout creation or migration.
- * Callers retain current authority and physical-path checks and close the owned connection.
- * @param dataRoot Data root that contains the existing User database.
- * @param userId Exact User owner.
- * @returns Read-only, query-only User connection under the existing Main busy policy.
- */
-export function openUserReadDb(dataRoot: string, userId: string): UserDb {
-  const path = userDbPath(dataRoot, userId);
-  if (!lstatSync(path).isFile() || realpathSync(dirname(path)) !== dirname(path))
-    throw new Error('User database path is not canonical.');
-  const sqlite = openOwnedSqlite(path, 'user', {
-    readonly: true,
-    fileMustExist: true,
-  });
   return { scope: 'user', sqlite, dataRoot, userId };
 }
 
@@ -705,84 +514,6 @@ export function openWorkspaceDb(dataRoot: string, workspaceId: string): Workspac
   return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
 }
 
-/**
- * Opens an existing Workspace through the native product owner's read-only, query-only connection.
- * No layout or schema is created. Main lock waiting is bounded to 5 ms. Callers own closure; synchronous reads leave no transaction across an await.
- * @param dataRoot Data root that owns the existing Workspace.
- * @param workspaceId Exact Workspace owner.
- * @returns Scoped raw SQLite and ORM read views on the same connection.
- */
-export function openWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
-  const sqlite = openOwnedSqlite(workspaceDbPath(dataRoot, workspaceId), 'workspace', {
-    fileMustExist: true,
-    readonly: true,
-  });
-  return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
-}
-
-/**
- * Opens the checkpointed Archived generation for retention inspection without WAL or SHM writes.
- * The caller has already verified the selected physical location under the Workspace freeze.
- */
-export function tryOpenImmutableArchivedWorkspaceDb(
-  dataRoot: string,
-  workspaceId: string
-): WorkspaceDb | undefined {
-  if (readWorkspaceLifecycleAtRoot(dataRoot, workspaceId)?.state !== 'archived')
-    throw new Error('Workspace retention inspection requires an Archived generation.');
-  const path = workspaceDbPath(dataRoot, workspaceId);
-  const uri = pathToFileURL(path);
-  uri.search = 'mode=ro&immutable=1';
-  let sqlite: Database.Database;
-  try {
-    sqlite = openSqliteConnection(uri.href, { readonly: true, fileMustExist: true });
-  } catch (error) {
-    // The shipped better-sqlite3 build can have URI handling disabled. The deletion owner
-    // can use the already required operational backup cut without another full database copy.
-    if (error instanceof Database.SqliteError && error.code === 'SQLITE_CANTOPEN') return undefined;
-    throw error;
-  }
-  try {
-    if (
-      !(sqlite.pragma('database_list') as { name: string; file: string }[]).some(
-        (db) => db.name === 'main' && db.file === path
-      )
-    )
-      throw new Error('Workspace immutable database identity changed.');
-    assertSupportedNativeLedger(sqlite, 'workspace');
-    sqlite.pragma('query_only = ON');
-    return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
-  } catch (error) {
-    sqlite.close();
-    throw error;
-  }
-}
-
-/** Opens a current admitted Workspace for observation, without layout creation or migration. */
-export function openAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
-  assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
-  return openWorkspaceReadDb(dataRoot, workspaceId);
-}
-
-/** Opens a short-lived read-only Workspace handle for pre-migration / boot inspection. */
-export function borrowWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
-  return openWorkspaceReadDb(dataRoot, workspaceId);
-}
-
-/** Main-thread retained Workspace SQLite handles are retired; serving reads execute off-Main. */
-export function tryBorrowWorkspaceGenerationSqliteOnMain(
-  _path: string,
-  _workspaceId: string
-): Database.Database | null {
-  return null;
-}
-
-/** Borrows the retained Main Workspace product read handle for one synchronous admitted read; never close it. */
-export function borrowAdmittedWorkspaceReadDb(dataRoot: string, workspaceId: string): WorkspaceDb {
-  assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
-  return borrowWorkspaceReadDb(dataRoot, workspaceId);
-}
-
 /** Opens an existing Workspace database after the current boot already verified its layout. */
 export function openBootVerifiedWorkspaceDb(dataRoot: string, workspaceId: string): WorkspaceDb {
   assertSelectedWorkspaceWritable(dataRoot, workspaceId);
@@ -792,43 +523,6 @@ export function openBootVerifiedWorkspaceDb(dataRoot: string, workspaceId: strin
   });
 
   return bindWorkspaceSqlite(sqlite, dataRoot, workspaceId);
-}
-
-/**
- * Opens one workspace-scope database under an already resolved workspace root.
- *
- * @param input Data root, Workspace id, and resolved workspace root.
- * @returns Raw SQLite and Drizzle handles for the selected generation or private staged image.
- */
-export function openWorkspaceDbAtRoot(input: {
-  dataRoot: string;
-  workspaceId: string;
-  workspaceRoot: string;
-}): WorkspaceDb {
-  if (
-    resolve(input.workspaceRoot) ===
-    resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId)
-  )
-    return openWorkspaceDb(input.dataRoot, input.workspaceId);
-  ensureWorkspaceLayoutRoot(input.workspaceRoot);
-
-  const sqlite = openOwnedSqlite(join(input.workspaceRoot, 'db', 'workspace.sqlite'), 'workspace');
-
-  return bindWorkspaceSqlite(sqlite, input.dataRoot, input.workspaceId);
-}
-
-/**
- * Returns the existing read-only process Core view without creating storage or migrating.
- *
- * @param env Environment variables used to resolve the data root.
- * @returns Singleton raw SQLite and Drizzle handles.
- */
-export function getCoreDb(env: NodeJS.ProcessEnv = process.env): CoreDb {
-  if (!singleton) {
-    singleton = openCoreReadDb(resolveDataRoot(env));
-  }
-
-  return singleton;
 }
 
 /**

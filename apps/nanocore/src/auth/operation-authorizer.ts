@@ -7,11 +7,6 @@ import {
   PROTOCOL_VERSION,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
-import {
-  type ApiOperationId,
-  OPERATION_METADATA,
-  type OperationMetadata,
-} from '@openkit/protocol/operations';
 import type {
   OpenKitAccessTokenScope,
   WorkspaceInvitation,
@@ -19,10 +14,6 @@ import type {
 } from '@openkit/protocol/retained';
 import { HTTPException } from 'hono/http-exception';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import type {
-  AssistantOperationInvocationContext,
-  OperationInvocationContext,
-} from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   evaluatePolicyKernel,
@@ -30,7 +21,6 @@ import {
   type ProductPolicyInput,
 } from '../policy/workspace-access.js';
 import type { CoreDb } from '../storage/db.js';
-import { quickChatWorkspaceIdForUser } from '../storage/workspace-owner-records.js';
 import { evaluateOpenKitAccessTokenUsability } from './access-token.js';
 import {
   accessTokenActor,
@@ -38,7 +28,7 @@ import {
   DeploymentAdminRequiredError,
   type OpenKitAccessTokenRecord,
 } from './access-token-store.js';
-import type { Actor, ThreadPolicyActor } from './identity.js';
+import type { Actor } from './identity.js';
 import {
   listLoadedWorkspaceMembershipSnapshots,
   projectWorkspaceInvitationRow,
@@ -55,22 +45,9 @@ import {
   entryClasses,
   type PublicOperationAccess,
 } from './operation-access.js';
-import {
-  readThreadPolicyAncestors,
-  readThreadPolicyFacts,
-  type ThreadVisibilityReadPort,
-} from './thread-visibility.js';
 
 /** Narrow owner accepted by every serving authorization helper: decisions use only the loaded authority snapshot. */
 export type AuthorityDataRoot = Pick<CoreDb, 'dataRoot'>;
-
-/** Minimal read port required for Thread audience and scheduled-event disclosure checks. */
-export interface ThreadAudienceStorePort extends ThreadVisibilityReadPort {
-  getTurnById(turnId: string): { readonly agentId?: string | null | undefined };
-  getTurnLineage(
-    turn: ReturnType<ThreadAudienceStorePort['getTurnById']>
-  ): { readonly launchId?: string | null | undefined } | null | undefined;
-}
 
 export type { ProductAccessTarget } from '../policy/workspace-access.js';
 /** Canonical target of the existing product-authorization entry, also used by credential adapters. */
@@ -414,18 +391,6 @@ function sameActorRef(left: ActorRef, right: ActorRef): boolean {
     (left.kind === 'user' ||
       (right.kind !== 'user' && left.responsibleUserId === right.responsibleUserId))
   );
-}
-
-/**
- * Requires a handler-owned child to belong to its already authorized Workspace.
- */
-export function assertAuthorizedWorkspaceLineage(
-  access: WorkspaceAccess | undefined,
-  actualWorkspaceId: string | null
-): asserts access is Extract<WorkspaceAccess, { kind: 'workspace' }> {
-  if (access?.kind !== 'workspace' || access.workspaceId !== actualWorkspaceId) {
-    throw new HTTPException(403, { res: workspaceAccessDenied() });
-  }
 }
 
 /**
@@ -1026,88 +991,6 @@ export function isCanonicalUserOperationAuthorized(
 }
 
 /**
- * Checks current initiating-user or administrator retry authority from the loaded snapshot.
- * Exact terminal receipt verification stays in the Workspace deletion operation inside the storage worker.
- */
-export function hasWorkspaceDeletionRetryAuthority(
-  owner: AuthorityDataRoot,
-  actor: Actor,
-  workspaceId: string,
-  request: {
-    readonly dataRoot: string;
-    readonly requestId: string;
-    readonly deletionRequest?: {
-      readonly originalOwnerUserId: string;
-      readonly initiatingUserId: string;
-    };
-  }
-): boolean {
-  const current = currentWorkspaceDeletionRetryCoreAuthority(owner, actor, workspaceId);
-  if (!current) return false;
-  if (current.terminalLifecycle) {
-    return current.administrator || current.ownerUserId === actor.userId;
-  }
-  if (current.administrator) return true;
-  if (request.deletionRequest) {
-    return (
-      request.deletionRequest.originalOwnerUserId === current.ownerUserId &&
-      request.deletionRequest.initiatingUserId === actor.userId
-    );
-  }
-  return current.ownerUserId === actor.userId;
-}
-
-/** Reads the original current Core eligibility strictly from the loaded authority snapshot. */
-function currentWorkspaceDeletionRetryCoreAuthority(
-  owner: AuthorityDataRoot,
-  actor: Actor,
-  workspaceId: string
-): Readonly<{ ownerUserId: string; administrator: boolean; terminalLifecycle: boolean }> | null {
-  const authority = requireAuthoritySnapshot(owner);
-  if (
-    !isUserActiveFromAuthority(authority, actor.userId) ||
-    !isUsablePresentedCredential(owner, actor)
-  )
-    return null;
-  if (actor.kind === 'token' && !isUsablePresentedServerAdminToken(owner, actor)) {
-    const limits = credentialLimits(actor, workspaceId);
-    if (limits.readOnly || !limits.workspaceBound) {
-      return null;
-    }
-  }
-  const row = workspaceRegistryRowFromAuthority(authority, workspaceId);
-  if (
-    !row ||
-    !isUserActiveFromAuthority(authority, row.ownerUserId) ||
-    (row.lifecycleState !== 'deleted' && row.status !== 'deleting' && row.status !== 'deleted')
-  ) {
-    return null;
-  }
-  return {
-    ownerUserId: row.ownerUserId,
-    administrator: isCurrentDeploymentAdministrator(owner, actor),
-    terminalLifecycle: row.lifecycleState === 'deleted',
-  };
-}
-
-/** Revalidates the same Core predicates using only the original request facts already selected by its lifecycle owner. */
-export function hasWorkspaceDeletionRetryAuthorityForRequest(
-  owner: AuthorityDataRoot,
-  actor: Actor,
-  workspaceId: string,
-  request: { readonly originalOwnerUserId: string; readonly initiatingUserId: string }
-): boolean {
-  const current = currentWorkspaceDeletionRetryCoreAuthority(owner, actor, workspaceId);
-  return (
-    !!current &&
-    !current.terminalLifecycle &&
-    (current.administrator ||
-      (request.originalOwnerUserId === current.ownerUserId &&
-        request.initiatingUserId === actor.userId))
-  );
-}
-
-/**
  * Authorizes one Workspace against current membership, credential, and policy facts.
  */
 export function authorizeWorkspace(
@@ -1161,79 +1044,6 @@ export function authorizeWorkspace(
   )
     access.diagnoseOwnedScope.assertAdmitted();
   return null;
-}
-
-/** Audience is checked after selected-Workspace authority and before addressed content. */
-export function requireThreadAudience(
-  store: ThreadAudienceStorePort,
-  owner: AuthorityDataRoot,
-  entry:
-    | Exclude<OperationInvocationContext, { kind: 'bootstrap' }>
-    | AssistantOperationInvocationContext,
-  workspaceId: string,
-  threadId: string,
-  operation = 'thread.read',
-  retained?: { readonly quickChatWorkspaceIdForUser: (userId: string) => string }
-): void {
-  const userId =
-    entry.kind === 'worker' ? responsibleUserIdForActor(entry.actor) : entry.actor.userId;
-  try {
-    const retainedWorkspace = retained ? store.getWorkspace(workspaceId) : undefined;
-    let actor: ThreadPolicyActor = { kind: 'user', userId: userId! };
-    if (entry.kind === 'worker') {
-      const turn = store.getTurnById(entry.lineage.turnId);
-      if (!turn.agentId || store.getTurnLineage(turn)?.launchId !== entry.lineage.launchId)
-        throw new Error('Thread access denied.');
-      actor = {
-        kind: 'agent',
-        userId: userId!,
-        agentId: turn.agentId,
-        processId: entry.lineage.launchId,
-      };
-    }
-    const thread = store.getThread(workspaceId, threadId);
-    if (
-      evaluatePolicyKernel(
-        readThreadPolicyFacts({
-          workspaceId,
-          thread,
-          ancestorThreadIds: readThreadPolicyAncestors(store, thread),
-          userId: userId!,
-          administrator:
-            entry.kind !== 'worker' && isCurrentDeploymentAdministrator(owner, entry.actor),
-          personalWorkspaceId: retained
-            ? retainedWorkspace!.kind === 'personal'
-              ? retained.quickChatWorkspaceIdForUser(userId!)
-              : undefined
-            : store.getWorkspace(workspaceId).kind === 'personal'
-              ? quickChatWorkspaceIdForUser(userId!, store.getDataRoot())
-              : undefined,
-          actor,
-          operation,
-          policy: store.getWorkspaceResourceAccess(workspaceId),
-        })
-      ).effect !== 'allow'
-    )
-      throw new Error('Thread access denied.');
-  } catch (cause) {
-    if (isAuthoritySnapshotUnavailable(cause)) throw cause;
-    throw new OperationError('not_found', 'Thread not found.', 404, { cause });
-  }
-}
-
-/**
- * True when the actor is a presented usable server-admin bearer token.
- */
-export function isUsablePresentedServerAdminToken(
-  owner: AuthorityDataRoot,
-  actor: Actor,
-  now = new Date()
-): boolean {
-  return (
-    actor.kind === 'token' &&
-    actor.tokenScope === 'server-admin' &&
-    isUsablePresentedCredential(owner, actor, now)
-  );
 }
 
 /**
@@ -1410,19 +1220,6 @@ export function isCanonicalUserActive(owner: AuthorityDataRoot, userId: string):
   return isUserActiveFromAuthority(requireAuthoritySnapshot(owner), userId);
 }
 
-/** Captures current authority; callers supply their real admitted context. */
-export function bindPolicyPort(
-  store: Parameters<typeof requireThreadAudience>[0],
-  owner: AuthorityDataRoot
-): import('./policy-port.js').PolicyPort {
-  return {
-    authorizeWorkspace: authorizeWorkspace.bind(undefined, owner),
-    checkThreadAudience: requireThreadAudience.bind(undefined, store, owner),
-  };
-}
-
-export type { PolicyPort } from './policy-port.js';
-
 function permitsCredential(
   principal: string,
   operation: ProductOperation,
@@ -1458,33 +1255,4 @@ export function currentAccessTokenActor(owner: AuthorityDataRoot, actor: Actor) 
   if (!token || token.ownerUserId !== actor.userId)
     throw new Error('Access-token attribution requires the current owner.');
   return accessTokenActor(token);
-}
-
-/** Repeat the same credential ceilings with the current binding after a native writer wait. */
-export function permitsNativeEntry(
-  owner: AuthorityDataRoot,
-  actor: Actor,
-  operation: ApiOperationId,
-  input: Readonly<Record<string, unknown>> = {},
-  ceremony?: { owner: boolean; bootstrap: boolean }
-) {
-  const metadata = Object.hasOwn(OPERATION_METADATA, operation)
-    ? (OPERATION_METADATA as Readonly<Record<string, OperationMetadata>>)[operation]
-    : null;
-  if (!metadata || metadata.binding === 'native') return false;
-  const source =
-    actor.kind === 'token' && actor.tokenId
-      ? readTokenFromAuthority(requireAuthoritySnapshot(owner), actor.tokenId)
-      : null;
-  return permitsEntry({
-    operationId: operation,
-    policyOperation: metadata.policyOperation,
-    input,
-    actor,
-    modelRole: null,
-    principal: actor.tokenId ?? actor.userId,
-    delegated:
-      source?.principalRef?.delegation === 'operations' && source.ownerUserId === actor.userId,
-    ...(ceremony ? { ceremony } : {}),
-  });
 }

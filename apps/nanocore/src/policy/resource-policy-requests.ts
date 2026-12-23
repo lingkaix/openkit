@@ -662,5 +662,3 @@ export async function applyResourcePolicyRequest(
     reloadStatus: outcome.reloadStatus,
   };
 }
-
-export type ResourcePolicyWorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;

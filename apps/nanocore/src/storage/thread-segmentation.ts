@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Thread } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
 
 /** Operational thresholds are recorded on each newly admitted continuous conversation. */
 export const DEFAULT_THREAD_SEGMENTATION: NonNullable<Thread['segmentation']> = {
@@ -8,29 +7,6 @@ export const DEFAULT_THREAD_SEGMENTATION: NonNullable<Thread['segmentation']> = 
   maxBytes: 100_000_000,
   boundaryDelayed: true,
 };
-
-/** Counts logical observation lines and their published bytes in the current native snapshot. */
-export function threadSegmentUsage(
-  sqlite: Database.Database,
-  threadId: string
-): { lines: number; bytes: number } {
-  const observations = sqlite
-    .prepare(`SELECT count(*) AS lines,
-    coalesce(sum(length(cast(o.record_json AS blob)) + 1), 0) AS bytes
-    FROM control_work_observations o JOIN control_turns t ON t.id=o.turn_id WHERE t.thread_id=?`)
-    .get(threadId) as { lines: number; bytes: number };
-  const bodies = sqlite
-    .prepare(`SELECT coalesce(sum(json_extract(b.value,'$.bytes')), 0) AS bytes
-    FROM control_work_observations o JOIN control_turns t ON t.id=o.turn_id,
-    json_each(o.record_json,'$.payload.bodies') b
-    WHERE t.thread_id=? AND json_extract(o.record_json,'$.type')='content.published'`)
-    .get(threadId) as { bytes: number };
-  const entries = sqlite
-    .prepare(`SELECT coalesce(sum(json_extract(e.content_json,'$.byteLength')), 0) AS bytes
-    FROM control_product_entries e JOIN control_turns t ON t.id=e.turn_id WHERE t.thread_id=?`)
-    .get(threadId) as { bytes: number };
-  return { lines: observations.lines, bytes: observations.bytes + bodies.bytes + entries.bytes };
-}
 
 /** Follows only explicitly recorded segment edges, never a handoff or an inferred historical ordinal. */
 export function threadSegmentHead(threads: readonly Thread[], initial: Thread): Thread {

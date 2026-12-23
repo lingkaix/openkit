@@ -97,18 +97,6 @@ const WORKSPACE_EXPORT_ID_PARAMETER = {
   required: true,
   schema: { type: 'string', minLength: 1 },
 } as const;
-const _INVITATION_ID_PARAMETER = {
-  name: 'invitationId',
-  in: 'path',
-  required: true,
-  schema: { type: 'string', minLength: 1 },
-} as const;
-const _USER_ID_PARAMETER = {
-  name: 'userId',
-  in: 'path',
-  required: true,
-  schema: { type: 'string', minLength: 1 },
-} as const;
 const REQUEST_ID_HEADER = {
   name: 'x-openkit-request-id',
   in: 'header',
@@ -244,9 +232,6 @@ interface RuntimeAppApiRouteDefinition {
 
 let appApiRouteDefinitions: Map<string, RuntimeAppApiRouteDefinition> | null = null;
 
-/** App route operations intentionally excluded from the public OpenAPI projection. */
-export const APP_OPENAPI_ROUTE_COVERAGE_EXCLUSIONS = [] as const;
-
 /**
  * Registers one Hono handler from the route definition owned by its OpenAPI operation.
  *
@@ -278,16 +263,6 @@ export function registerAppApiRoute<
   app.on(definition.method, definition.path, handler);
   registeredOperationIds.push(operationId);
   registeredAppApiOperationIds.set(app, registeredOperationIds);
-}
-
-/**
- * Lists the OpenAPI operations registered through the shared runtime route path.
- *
- * @param app Hono application to inspect.
- * @returns Operation identifiers in runtime registration order.
- */
-export function getRegisteredAppApiOperationIds<E extends Env>(app: Hono<E>): string[] {
-  return [...(registeredAppApiOperationIds.get(app) ?? [])];
 }
 
 /**
