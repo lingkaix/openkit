@@ -166,6 +166,9 @@ const STEER_ANSWER_MS = 40_000;
 /** How long the end of a Turn waits until the result of its last instruction is stored. */
 const STEER_SETTLE_MS = 10_000;
 
+/** The first wait before Core tries again to store the result of an instruction. */
+const STEER_RETRY_MS = 250;
+
 /** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
 export interface WorkerTurnBudgets {
   readonly startupMs?: number | undefined;
@@ -1002,39 +1005,42 @@ export function createWorkerTurnRunner(deps: {
   /** Sends an instruction that is stored, and tells what became of it. It never throws. */
   async function deliverSteer(
     run: ActiveWorkerRun,
-    { itemId, text }: Pick<SteerMessage, 'itemId' | 'text'>,
+    { itemId, dispatch }: Pick<SteerMessage, 'itemId' | 'dispatch'>,
     takeBack: AbortSignal
   ): Promise<SteerResult> {
     const operationId = randomBytes(32).toString('hex');
     const known = { operationId, executionId: run.attemptId };
     const unknown = { disposition: 'unknown', reason: 'steer_outcome_unknown', ...known } as const;
-    const refused = (why: keyof typeof STEER_REFUSALS): SteerResult => {
-      const { code, message } = STEER_REFUSALS[why];
-      return {
-        disposition: 'refused',
-        reason: code,
-        refusal: { code, message, status: 409 },
-        ...known,
-      };
-    };
+    const refusedAs = (refusal: NonNullable<SteerResult['refusal']>): SteerResult => ({
+      disposition: 'refused',
+      reason: refusal.code,
+      refusal,
+      ...known,
+    });
+    const refused = (why: keyof typeof STEER_REFUSALS): SteerResult =>
+      refusedAs({ ...STEER_REFUSALS[why], status: 409 });
     const { turnId, threadId, workspaceId } = run.turn;
-    const inputDigest = sha256HexText(text);
+    let inputDigest: string | null = null;
     try {
       const { disposition, body } = await broker.sendHarnessCommand(
         run.sandboxBindingRef,
         'turn.steer',
-        {
-          launchId: run.launchId,
-          harnessHandleId: run.harnessHandleId,
-          workspaceId,
-          threadId,
-          turnId,
-          leaseId: run.attemptId,
-          packageSnapshotId: run.snapshotId,
-          turnSequence: run.turnSequence,
-          input: text,
-          inputItemId: itemId,
-          inputDigest,
+        async (place) => {
+          const input = await dispatch({ operationId, executionId: run.attemptId, ...place });
+          inputDigest = input.inputDigest;
+          return {
+            launchId: run.launchId,
+            harnessHandleId: run.harnessHandleId,
+            workspaceId,
+            threadId,
+            turnId,
+            leaseId: run.attemptId,
+            packageSnapshotId: run.snapshotId,
+            turnSequence: run.turnSequence,
+            input: input.text,
+            inputItemId: itemId,
+            inputDigest,
+          };
         },
         AbortSignal.any([shutdown, AbortSignal.timeout(STEER_ANSWER_MS)]),
         {
@@ -1056,7 +1062,11 @@ export function createWorkerTurnRunner(deps: {
         : unknown;
     } catch (error) {
       if (!(error instanceof HarnessCommandUnsentError)) return unknown;
-      return refused(takeBack.aborted ? 'unavailable' : 'busy');
+      if (takeBack.aborted) return refused('unavailable');
+      const { cause } = error;
+      if (!(cause instanceof OperationError)) return refused('busy');
+      const { code, message, status } = cause;
+      return refusedAs({ code, message, status });
     }
   }
 
@@ -1069,17 +1079,29 @@ export function createWorkerTurnRunner(deps: {
       throw new OperationError(code, explanation, 409);
     }
     const takeBack = new AbortController();
-    const settling = (async () => {
+    const answer = createDeferred<void>();
+    const deliver = async (): Promise<void> => {
       await message.open();
-      await message.settle(await deliverSteer(run, message, takeBack.signal));
-    })();
-    const settled = settling
-      .catch(() => {})
-      .then(() => {
+      const result = await deliverSteer(run, message, takeBack.signal);
+      // The result decides what the person learns, and this process has the only copy of it. The
+      // Worker takes no other instruction until it is stored, or until the Turn has ended.
+      for (let wait = STEER_RETRY_MS; ; wait = Math.min(2 * wait, STEER_SETTLE_MS)) {
+        try {
+          return await message.settle(result);
+        } catch (error) {
+          answer.reject(error);
+        }
+        await delay(wait, shutdown);
+        if (shutdown.aborted || activeRuns.get(turn.turnId) !== run) return;
+      }
+    };
+    const settled = deliver()
+      .finally(() => {
         run.steer = null;
-      });
+      })
+      .then(answer.resolve, answer.reject);
     run.steer = { takeBack, settled };
-    await settling;
+    await answer.promise;
   }
 
   async function safeEndTurn(

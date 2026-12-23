@@ -131,10 +131,19 @@ export interface BrokerInputConsumedReport {
 /** The Harness never got this command, so it had no effect. */
 export class HarnessCommandUnsentError extends Error {}
 
+/** The place of one command in the order of one Harness instance. */
+export interface HarnessCommandPlace {
+  readonly harnessInstanceId: string;
+  readonly sequence: number;
+}
+
 interface PendingHarnessCommand {
   readonly operationId: string;
   readonly operation: HarnessOperation;
-  readonly body: Readonly<Record<string, unknown>>;
+  /** Gives the body each time that the command is about to go out, or refuses to send it. */
+  readonly bodyAt: (place: HarnessCommandPlace) => Promise<Readonly<Record<string, unknown>>>;
+  /** Settles when the caller has its result or no longer waits for one. */
+  readonly over: Promise<void>;
   /** The caller stopped waiting. The Harness may still work on it, and its answer keeps the order. */
   abandoned: boolean;
   resolve(result: BrokerHarnessResult): void;
@@ -159,6 +168,8 @@ interface LiveHarnessSession {
     readonly envelope: z.infer<typeof HarnessCommandEnvelopeSchema>;
   } | null;
   resultRefused: boolean;
+  /** A poll is waiting for the body of the next command. Every other poll gets nothing meanwhile. */
+  isPreparing: boolean;
   readonly settledByOperationId: Map<string, { readonly fingerprint: string }>;
   readonly compatibleWaiters: Array<{
     resolve(): void;
@@ -204,11 +215,17 @@ export interface WorkerHarnessBroker {
   /**
    * Queues one command and answers with its result. It rejects with `HarnessCommandUnsentError` when
    * the Harness never got the command. After any other rejection the effect is unknown.
+   *
+   * A `body` function is asked when the command is about to go out, and again when it has to go out a
+   * second time because the Harness reports that it did not arrive. If it throws, nothing is sent; the
+   * reason is the `cause` of the rejection.
    */
   sendHarnessCommand<Op extends HarnessOperation>(
     sandboxBindingRef: string,
     operation: Op,
-    body: z.input<(typeof HarnessCommandBodySchemas)[Op]>,
+    body:
+      | z.input<(typeof HarnessCommandBodySchemas)[Op]>
+      | ((place: HarnessCommandPlace) => Promise<z.input<(typeof HarnessCommandBodySchemas)[Op]>>),
     signal?: AbortSignal,
     options?: {
       readonly operationId?: string | undefined;
@@ -532,6 +549,29 @@ export function createWorkerHarnessBroker(deps: {
     };
   }
 
+  /** Asks for the body of a command that is about to go out. It stops when nobody waits any more. */
+  async function bodyFor(
+    session: LiveHarnessSession,
+    { bodyAt, over }: PendingHarnessCommand,
+    sequence: number
+  ): Promise<{
+    readonly body?: Readonly<Record<string, unknown>>;
+    readonly refusal?: { readonly cause: unknown };
+  }> {
+    const { harnessInstanceId } = session;
+    session.isPreparing = true;
+    try {
+      return await Promise.race([
+        bodyAt({ harnessInstanceId, sequence }).then((body) => ({ body })),
+        over.then(() => ({})),
+      ]);
+    } catch (cause) {
+      return { refusal: { cause } };
+    } finally {
+      session.isPreparing = false;
+    }
+  }
+
   function rejectHarness(session: LiveHarnessSession, error: Error): void {
     const waiters = session.compatibleWaiters.splice(0);
     for (const waiter of waiters) waiter.reject(error);
@@ -563,6 +603,7 @@ export function createWorkerHarnessBroker(deps: {
         queue: [],
         inflight: null,
         resultRefused: false,
+        isPreparing: false,
         settledByOperationId: new Map(),
         compatibleWaiters: [],
       });
@@ -627,16 +668,19 @@ export function createWorkerHarnessBroker(deps: {
           new HarnessCommandUnsentError(`Aborted before sending Harness ${operation}.`)
         );
       }
-      let parsedBody: Readonly<Record<string, unknown>>;
-      try {
-        parsedBody = HarnessCommandBodySchemas[operation].parse(body) as Readonly<
-          Record<string, unknown>
-        >;
-      } catch (error) {
-        return Promise.reject(
-          new HarnessCommandUnsentError(`Invalid Harness ${operation} command.`, { cause: error })
-        );
-      }
+      const parseBody = (value: unknown) =>
+        HarnessCommandBodySchemas[operation].parse(value) as Readonly<Record<string, unknown>>;
+      let bodyAt: PendingHarnessCommand['bodyAt'];
+      if (typeof body === 'function') bodyAt = async (place) => parseBody(await body(place));
+      else
+        try {
+          const parsedBody = parseBody(body);
+          bodyAt = async () => parsedBody;
+        } catch (error) {
+          return Promise.reject(
+            new HarnessCommandUnsentError(`Invalid Harness ${operation} command.`, { cause: error })
+          );
+        }
       return new Promise<BrokerHarnessResult>((resolve, reject) => {
         const takeBack = (): boolean => {
           const index = session.queue.indexOf(command);
@@ -652,14 +696,20 @@ export function createWorkerHarnessBroker(deps: {
           command.abandoned = true;
           command.reject(new Error(`Aborted while awaiting Harness ${operation}.`));
         };
+        let markOver: () => void = () => {};
+        const over = new Promise<void>((done) => {
+          markOver = done;
+        });
         const settled = () => {
+          markOver();
           signal?.removeEventListener('abort', onAbort);
           whileQueued?.removeEventListener('abort', takeBack);
         };
         const command: PendingHarnessCommand = {
           operationId,
           operation,
-          body: parsedBody,
+          bodyAt,
+          over,
           abandoned: false,
           resolve: (result) => {
             settled();
@@ -819,38 +869,56 @@ export function createWorkerHarnessBroker(deps: {
           (entry) => entry.harnessInstanceId === session.harnessInstanceId
         );
 
-        // The Harness works on one command at a time and reports the number that it expects next. A
-        // command that it reports as not received goes out again exactly as it was, never as another
-        // one. One that nobody waits for any more does not.
-        const expected = advertised?.nextSequence;
-        // A peer without these numbers asks for more work only after it is done with the last command.
-        if (harnesses === undefined && session.inflight?.command.abandoned) session.inflight = null;
-        const { inflight } = session;
-        if (session.resultRefused) return new Response(null, { status: 204 });
-        if (inflight) {
-          const { sequence } = inflight.envelope;
-          const isMissing =
-            harnesses !== undefined &&
-            (advertised === undefined ? sequence === 0 : expected === sequence);
-          return isMissing && !inflight.command.abandoned
-            ? c.json(inflight.envelope, 200)
-            : new Response(null, { status: 204 });
+        // The Harness works on one command at a time and reports the number that it expects next.
+        const expects = (sequence: number): boolean =>
+          harnesses !== undefined &&
+          (advertised === undefined ? sequence === 0 : advertised.nextSequence === sequence);
+        const nothing = () => new Response(null, { status: 204 });
+        if (session.resultRefused || session.isPreparing) return nothing();
+        const lost = session.inflight;
+        if (lost?.command.abandoned) {
+          // Nobody waits for this command any more, so it never goes out again. A Harness that still
+          // expects its number did not get it, and the next command takes the number: otherwise no
+          // command, also no interrupt, could ever follow. A Harness that did get it after all refuses
+          // the number or gives a result that Core refuses. A peer without numbers asks for more work
+          // only after it is done with the last command.
+          if (expects(lost.envelope.sequence)) session.nextSequence = lost.envelope.sequence;
+          else if (harnesses !== undefined) return nothing();
+          session.inflight = null;
+        } else if (lost) {
+          // A command that did not arrive goes out again exactly as it was, never as another one.
+          if (!expects(lost.envelope.sequence)) return nothing();
+          const { sequence } = lost.envelope;
+          const { refusal } = await bodyFor(session, lost.command, sequence);
+          if (session.inflight !== lost) return nothing();
+          if (!refusal && !lost.command.abandoned) return c.json(lost.envelope, 200);
+          // It went out once already, so this is not a proof that it had no effect.
+          lost.command.abandoned = true;
+          lost.command.reject(
+            new Error(`Harness ${lost.command.operation} may not be sent again.`, refusal)
+          );
+          return nothing();
         }
         const sequence = session.nextSequence;
-        if (
-          session.queue.length === 0 ||
-          (harnesses !== undefined &&
-            (advertised === undefined ? sequence !== 0 : expected !== sequence))
-        )
-          return new Response(null, { status: 204 });
-        const command = session.queue.shift()!;
+        const command = session.queue[0];
+        if (!command || (harnesses !== undefined && !expects(sequence))) return nothing();
+        const { body, refusal } = await bodyFor(session, command, sequence);
+        // It was taken back, or the session ended, while its body was prepared.
+        if (session.queue[0] !== command) return nothing();
+        session.queue.shift();
+        if (!body) {
+          command.reject(
+            new HarnessCommandUnsentError(`Harness ${command.operation} was not sent.`, refusal)
+          );
+          return nothing();
+        }
         const envelope = HarnessCommandEnvelopeSchema.parse({
           schemaVersion: 2,
           harnessInstanceId: session.harnessInstanceId,
           operationId: command.operationId,
           sequence,
           operation: command.operation,
-          body: command.body,
+          body,
         });
         session.nextSequence = sequence + 1;
         session.inflight = { command, envelope };

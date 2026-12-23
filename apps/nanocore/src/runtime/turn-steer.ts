@@ -19,7 +19,7 @@ import {
 } from './turn-steer-operations.js';
 import { historyTarget, workspaceHistory } from './work-history.js';
 
-const { find, open, settle } = turnSteerOperations.ops;
+const { dispatch, find, open, settle } = turnSteerOperations.ops;
 
 /**
  * Sends the instruction of a person into a running Worker Turn (`task.steer`).
@@ -64,14 +64,20 @@ export function createTurnSteering(
       text,
     };
     const details = { workspaceId, threadId, turnId, inputItemId: itemId };
-    const refusal = ({ code, message }: { readonly code: string; readonly message: string }) =>
-      new OperationError(code, message, 409, { details });
+    const refusal = ({
+      code,
+      message,
+      status = 409,
+    }: Pick<OperationError, 'code' | 'message'> & { readonly status?: number }) =>
+      new OperationError(code, message, status, { details });
     const unknown = () =>
       refusal({
         code: 'steer_outcome_unknown',
         message:
           'Nobody can tell whether the Worker took this instruction. Look at the run before you send it again.',
       });
+    const requireAgentWork = () =>
+      assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
     /** The answer to the first request and to every repeat of it. */
     const answer = ({ result }: Pick<SteerRecord, 'result'>): SteerTaskResponse => {
       if (result?.disposition === 'accepted') return { ...details, delivery: 'accepted' };
@@ -82,7 +88,7 @@ export function createTurnSteering(
     const earlier = await client.read(await target('read'), find, command);
     if (earlier) return answer(earlier);
 
-    assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+    requireAgentWork();
     if (!execution || assistantTurns.runs(turnId))
       throw new OperationError(
         STEER_REFUSALS.unsupported.code,
@@ -96,12 +102,22 @@ export function createTurnSteering(
         { workspaceId, threadId, turnId },
         {
           itemId,
-          text,
           open: async () => {
             const { value } = await client.write(await target('write'), open, command);
             isStored = true;
             // Another Core stored it first, so this one does not know whether it was sent.
             if (!value.isNew) throw unknown();
+          },
+          // The instruction may have waited for a Worker that was out of reach, so everything that
+          // admitted it is decided again.
+          dispatch: async (carrier) => {
+            await context.recheckAdmission?.();
+            requireAgentWork();
+            const { value } = await client.write(await target('write'), dispatch, {
+              ...command,
+              command: carrier,
+            });
+            return value;
           },
           settle: async (result) => {
             const { value } = await client.write(await target('write'), settle, {

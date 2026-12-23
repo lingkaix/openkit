@@ -1,8 +1,17 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { globSync } from 'node:fs';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, type Person } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  removeMember,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -92,7 +101,20 @@ async function runningWorker({ workspaceId, threadId }: WorkerTask, person: Pers
   return targets.find(({ kind }: { kind: string }) => kind === 'running-worker');
 }
 
+/** The file that holds the records of one Workspace. */
+function databaseOf({ dataRoot }: Core, workspaceId: string): string {
+  const files = globSync(`${dataRoot}/**/${workspaceId}/db/*.sqlite`);
+  expect(files).toHaveLength(1);
+  return files[0]!;
+}
+
+/*
+ * The anchors are in docs/core/fault-tolerance.md. "Live steer" is the section of that name in
+ * legacy:docs/specs/20260704-task_mode_worker_delegation.md, which still binds this operation.
+ */
+
 it('takes an instruction only from a person who sees the Task and may run work in it', async () => {
+  // Live steer: public operation and actors.
   const { outsider, owner } = seed.team;
   const task = await runningTask();
   const asked = delivered().length;
@@ -109,6 +131,7 @@ it('takes an instruction only from a person who sees the Task and may run work i
 
 describe('one instruction on its way', () => {
   it('is shared by the same request, keeps every other one out, and gets its result before the Turn ends', async () => {
+    // A-FLT-59, A-FLT-60; live steer: exact duplicate, different concurrent requests, stale target.
     const { owner } = seed.team;
     const task = await runningTask();
     expect(await runningWorker(task, owner)).toMatchObject({
@@ -151,7 +174,61 @@ describe('one instruction on its way', () => {
     expect(await runningWorker(task, owner)).toBeUndefined();
   });
 
+  it('is refused when its person loses access before the Worker fetches it', async () => {
+    // A-FLT-60; live steer: reconnect, and authorization revoked while pending.
+    const { owner, member, workspaceId } = seed.team;
+    const task = await runningTask();
+    await host.disconnect();
+    const requestId = randomUUID();
+    const waiting = steer(task, 'From a former member', requestId, member);
+    await expect
+      .poll(async () => (await runningWorker(task, owner))?.steerAvailability)
+      .toBe('busy');
+    await removeMember(core, workspaceId, owner, member);
+    await host.connect();
+    expect(await waiting).toMatchObject(refusedAs('workspace_access_denied', 403));
+    // The refusal is stored, the Worker never saw the text, and it takes the next instruction.
+    const { items } = await readTask(core, task, owner);
+    expect(items).toContainEqual(
+      expect.objectContaining({ text: 'From a former member', status: 'failed' })
+    );
+    expect(await steer(task, 'From the owner')).toMatchObject(TAKEN);
+    expect(delivered()).not.toContain('From a former member');
+    accepted(await (await workerTurn(host, task)).finish());
+    await endOfTask(core, host, task, owner);
+  });
+
+  it('keeps every other one out until its result is stored', async () => {
+    // A-FLT-59; live steer: the result is stored before the slot of the Worker is free again.
+    const { owner, workspaceId } = seed.team;
+    const task = await runningTask();
+    const release = holdInstruction('Result without a place');
+    const requestId = randomUUID();
+    const first = steer(task, 'Result without a place', requestId);
+    await expect.poll(delivered).toContain('Result without a place');
+    const storage = new Database(databaseOf(core, workspaceId));
+    try {
+      storage.exec('BEGIN IMMEDIATE');
+      release();
+      expect(await first).toMatchObject(refusedAs('steer_outcome_unknown'));
+      expect(await steer(task, 'Another one')).toMatchObject(refusedAs('steer_busy'));
+    } finally {
+      storage.close();
+    }
+    await expect
+      .poll(() => steer(task, 'Result without a place', requestId), { timeout: 20_000 })
+      .toMatchObject(TAKEN);
+    await expect
+      .poll(async () => (await runningWorker(task, owner))?.steerAvailability)
+      .toBe('available');
+    expect(await steer(task, 'Another one')).toMatchObject(TAKEN);
+    expect(delivered().filter((text) => text === 'Result without a place')).toHaveLength(1);
+    accepted(await (await workerTurn(host, task)).finish());
+    await endOfTask(core, host, task, owner);
+  });
+
   it('is taken back when the Turn is stopped before the Worker fetched it', async () => {
+    // A-FLT-59; live steer: interrupt races steer, and the Turn ends before dispatch.
     const { owner } = seed.team;
     const task = await runningTask();
     const { workspaceId, threadId, turnId } = task;
@@ -173,4 +250,52 @@ describe('one instruction on its way', () => {
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
     expect(delivered()).not.toContain('Never sent');
   });
+});
+
+it('names the exact command that carried it, also when Core was lost before any result', async () => {
+  // A-FLT-75, A-FLT-76, and the scheduling model in docs/core/runtime-model.md.
+  const { owner, workspaceId } = seed.team;
+  const lost = await openWorkers(seed);
+  lost.host.worker = (turn) => turn.start();
+  const task = await startTask(lost.core, workspaceId, owner);
+  await workerTurn(lost.host, task);
+  await expect
+    .poll(async () => (await readTask(lost.core, task, owner)).status, { timeout: 20_000 })
+    .toBe('running');
+  lost.host.answer = ({ operation }) =>
+    operation === 'turn.steer' ? new Promise(() => {}) : undefined;
+  const text = 'Words on their way';
+  const input = { ...task, input: text };
+  void lost.core.call('task.steer', input, owner.session, randomUUID()).catch(() => {});
+  const sent = () => lost.host.commands.find(({ operation }) => operation === 'turn.steer');
+  await expect.poll(sent).toBeDefined();
+  await lost.core.kill();
+
+  const { operationId, harnessInstanceId, sequence, body } = sent()!;
+  const steerDelivery = {
+    operationId,
+    harnessInstanceId,
+    sequence,
+    executionId: body.leaseId,
+    inputDigest: body.inputDigest,
+  };
+  const stored = () => {
+    const storage = new Database(databaseOf(lost.core, workspaceId), { readonly: true });
+    try {
+      const row = storage
+        .prepare(
+          "SELECT content_json AS content FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1"
+        )
+        .get(body.inputItemId) as { content: string };
+      return JSON.parse(JSON.parse(row.content).reference.body);
+    } finally {
+      storage.close();
+    }
+  };
+  expect(stored()).toMatchObject({ text, status: 'in_progress', steerDelivery });
+  // The end of the Turn adds no result, and it does not lose the command.
+  await startCore({ dataRoot: lost.core.dataRoot, mode: 'server', identified: true });
+  await expect.poll(() => stored().status, { timeout: 30_000 }).toBe('failed');
+  expect(stored()).toMatchObject({ text, steerDelivery });
+  expect(stored()).not.toHaveProperty('steerDisposition');
 });

@@ -57,6 +57,24 @@ export const StoredTaskSteerDispositionV1ReaderSchema = StoredTaskSteerDispositi
   refusal: StoredTaskSteerDispositionV1Schema.shape.refusal.unwrap().strip().optional(),
 }).strip();
 
+/**
+ * The one delivery of an instruction to a running Worker, stored before Core contacts the Worker. It
+ * names the exact command, so that evidence that arrives later can be matched to this instruction.
+ */
+export const StoredTaskSteerDeliveryV1Schema = z
+  .object({
+    /** The private command, and its place in the order of the commands of one Harness instance. */
+    operationId: z.string().min(1).max(128),
+    harnessInstanceId: z.string().min(1).max(128),
+    sequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    /** The execution attempt of the addressed Turn. */
+    executionId: z.string().min(1).max(128),
+    /** SHA-256 of the exact text. */
+    inputDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+export type TaskSteerDelivery = z.infer<typeof StoredTaskSteerDeliveryV1Schema>;
+
 /** Native maintenance result stored on a Status Item, independent of its current API projection. */
 const KnowledgeMaintenanceOutcomeSchema = z
   .object({
@@ -415,6 +433,7 @@ export const StoredItemV1Schema = z.discriminatedUnion('type', [
   UserMessageItemSchema.safeExtend({
     schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
     steerDisposition: StoredTaskSteerDispositionV1ReaderSchema.optional(),
+    steerDelivery: StoredTaskSteerDeliveryV1Schema.strip().optional(),
   }),
   itemRows[0]!,
   ...itemRows.slice(1),

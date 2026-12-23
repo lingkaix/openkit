@@ -198,6 +198,9 @@ export function accepted({ status, text }: HostReply): void {
 
 /** One command of Core to the Harness of a Sandbox. */
 export interface HarnessCommand {
+  readonly harnessInstanceId: string;
+  readonly operationId: string;
+  readonly sequence: number;
   readonly operation: string;
   // biome-ignore lint/suspicious/noExplicitAny: Each case reads the fields of its own command.
   readonly body: any;

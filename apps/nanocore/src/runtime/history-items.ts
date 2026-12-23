@@ -11,6 +11,8 @@ import {
   type HistoryReader,
   type HistoryWriter,
   publishItemRevision,
+  readStoredItem,
+  readStoredItemBody,
   refuseHistoryConflict,
   requireReadable,
   type StoredItemColumns,
@@ -271,10 +273,21 @@ export function isOpenEffect(item: Item): boolean {
   return EFFECT_ITEM_TYPES.has(item.type);
 }
 
+/** The command that carried an instruction. Its Item keeps it, whatever becomes of the instruction. */
+function steerDeliveryOf(reader: HistoryReader, item: Item): { steerDelivery?: unknown } {
+  const row = item.type === 'user-message' ? readStoredItem(reader.tx, item.id) : undefined;
+  if (!row) return {};
+  const { steerDelivery } = JSON.parse(readStoredItemBody(reader, row)) as {
+    readonly steerDelivery?: unknown;
+  };
+  return steerDelivery === undefined ? {} : { steerDelivery };
+}
+
 /** Seals an open Item whose Turn ends before its result was recorded. The result stays unknown. */
 export function sealInterruptedItem(writer: HistoryWriter, item: Item): void {
   writeItemRevision(writer, {
     ...item,
+    ...steerDeliveryOf(writer, item),
     status: 'failed',
     completedAt: writer.now,
     ...(item.type === 'tool-call' && !item.error

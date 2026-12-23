@@ -1,5 +1,5 @@
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
-import type { SteerResult } from './turn-steer-operations.js';
+import type { SteerCommand, SteerResult, SteerText } from './turn-steer-operations.js';
 
 /** A Turn that History has stored as queued, and that names everything needed to find the rest. */
 export interface AdmittedTurn {
@@ -65,8 +65,10 @@ export interface TurnExecution {
    * Sends one instruction into a running Worker, at most once.
    *
    * It refuses with a reason before it calls `open` when the Worker cannot take the instruction now.
-   * `open` has to store it. Whatever becomes of it then goes to `settle`, before the Worker can take
-   * another instruction and before the Turn ends. It answers when `settle` has. The wait is bounded.
+   * `open` has to store it. `dispatch` gives the text at the moment when a command is about to carry
+   * it, or refuses; a refused instruction does not go out. Whatever becomes of it then goes to
+   * `settle`. It answers after the first `settle`, and throws when that one failed. The Worker takes no
+   * other instruction until a `settle` has succeeded or the Turn ends. The wait is bounded.
    */
   readonly steer: (turn: AdmittedTurn, message: SteerMessage) => Promise<void>;
 }
@@ -80,8 +82,8 @@ export type Steerability = 'available' | 'busy' | 'unsupported' | 'unavailable';
 /** One instruction, and how its owner records it. */
 export interface SteerMessage {
   readonly itemId: string;
-  readonly text: string;
   readonly open: () => Promise<void>;
+  readonly dispatch: (command: SteerCommand) => Promise<SteerText>;
   readonly settle: (result: SteerResult) => Promise<void>;
 }
 

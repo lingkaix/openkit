@@ -52,7 +52,7 @@ import {
 } from './turn-commands.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from './work-history-writes.js';
-import { createWorkerHarnessBroker } from './worker-harness-broker.js';
+import { createWorkerHarnessBroker, HarnessCommandUnsentError } from './worker-harness-broker.js';
 import type { WorkerStorageLayout } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
@@ -1332,6 +1332,52 @@ describe('Real packages/worker-shim WorkerHarness against Core WorkerHarnessBrok
         openAllowanceMs: 5000,
       })
     ).rejects.toThrow();
+  });
+
+  it('gives the number of an abandoned command that never arrived to the next one, and never sends the abandoned one again', async () => {
+    // A-FLT-60; live steer: Harness failure or response loss, and slow native acceptance.
+    const env = setupRealShimEnvironment();
+    const launchId = allocateEntityId('launch');
+    const harnessInstanceId = 'hinst_abandoned';
+    env.broker.registerHarness({
+      harnessInstanceId,
+      sandboxBindingRef: 'sbind_abandoned',
+      sandboxIntegrationBindingRef: 'sibind_abandoned',
+      requiredAdapterKind: 'codex',
+    });
+    const poll = async (nextSequence?: number) => {
+      const harnesses = nextSequence === undefined ? [] : [{ harnessInstanceId, nextSequence }];
+      const reply = await env.hono.request('http://local/worker-control/harness/poll', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-sandbox-binding': 'sbind_abandoned',
+          'x-openkit-integration-binding': 'sibind_abandoned',
+        },
+        body: JSON.stringify({ schemaVersion: 2, report: REAL_SHIM_REPORT, harnesses }),
+      });
+      return reply.status === 200 ? await reply.json() : null;
+    };
+    const close = (harnessHandleId: string, signal?: AbortSignal) =>
+      env.broker.sendHarnessCommand(
+        'sbind_abandoned',
+        'session.close',
+        { launchId, harnessHandleId },
+        signal
+      );
+    const patience = new AbortController();
+    const abandoned = close('hnd_abandoned', patience.signal);
+    // The reply to this poll is lost, and then the caller stops waiting.
+    expect(await poll()).toMatchObject({ sequence: 0, body: { harnessHandleId: 'hnd_abandoned' } });
+    patience.abort();
+    await expect(abandoned).rejects.not.toBeInstanceOf(HarnessCommandUnsentError);
+
+    const next = close('hnd_next');
+    next.catch(() => {});
+    // The Harness that did get it is still busy with it, so nothing follows.
+    expect(await poll(1)).toBeNull();
+    expect(await poll()).toMatchObject({ sequence: 0, body: { harnessHandleId: 'hnd_next' } });
+    env.broker.unregisterHarness('sbind_abandoned');
   });
 
   it('redelivers the exact original inflight Harness command on dropped poll response and handles dropped result ack separately (review2-n2-d6dd876c6 A1)', async () => {
