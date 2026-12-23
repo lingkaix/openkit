@@ -1759,6 +1759,12 @@ mod readiness_ack {
             Self { generation }
         }
 
+        /// Stands in for a verified reply in a test of what happens after it.
+        #[cfg(test)]
+        pub(super) fn for_test(generation: u64) -> Self {
+            Self { generation }
+        }
+
         pub(super) fn generation(&self) -> u64 {
             self.generation
         }
@@ -5503,6 +5509,8 @@ mod fixtures;
 
 #[cfg(test)]
 mod tests {
+    mod attempt_task_end;
+
     use std::sync::atomic::AtomicBool;
 
     use super::*;

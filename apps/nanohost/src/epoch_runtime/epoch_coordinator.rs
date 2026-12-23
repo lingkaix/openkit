@@ -4026,6 +4026,9 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    #[cfg(target_os = "linux")]
+    mod member_failure_order;
+
     #[tokio::test]
     async fn unwinding_a_create_keeps_the_other_incarnations_original() {
         use super::{EpochCoordinator, LifecycleEffectKind, LifecycleEffectRequest};

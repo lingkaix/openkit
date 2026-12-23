@@ -214,6 +214,12 @@ impl InspectionState {
         self.alive.store(false, Ordering::SeqCst);
     }
 
+    /// Reports whether this owner still admits an inspection.
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
     /// Prevents ABA and refuses a theoretical observation-version overflow.
     fn advance(current: &mut Current, alive: &AtomicBool) {
         current.binding = None;

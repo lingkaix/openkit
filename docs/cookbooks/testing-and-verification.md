@@ -43,7 +43,7 @@ Every placed root command passes through `scripts/test-env.sh` once under either
 
 Root `package.json` owns every repository command below:
 
-- **Static and governance:** `pnpm run check:repo`, `pnpm lint`, `pnpm typecheck`, `pnpm fmt`, `pnpm format:check`, `pnpm run check:structure`, `pnpm run check:workflows --all`, `pnpm run check:security --staged`, `pnpm run check:convergence`.
+- **Static and governance:** `pnpm run check:repo`, `pnpm lint`, `pnpm typecheck`, `pnpm fmt`, `pnpm format:check`, `pnpm run check:structure`, `pnpm run check:workflows --all`, `pnpm run check:security --staged`.
 - **Tests:** `pnpm test` (workspace Vitest + Cargo tests with skip guard), `pnpm run test:unit` (adds CLI bundle drift check and root Node tests), `pnpm run test:ci` (single-pass CI recipe with coverage and TAP skip enforcement), `pnpm run test:e2e:nano`, `pnpm run test:e2e:web`, `pnpm run test:smoke`.
 - **Composites:** `pnpm run verify:l0-l2` (and alias `pnpm verify`), `pnpm run verify:release` (`verify:l0-l2` + `test:e2e:nano` + `test:smoke`), `pnpm run verify:full` (`verify:release` + `test:e2e:web`).
 - **Native Rust scopes:** NanoHost tests run through `apps/nanohost` Cargo targets (see `apps/nanohost/README.md` and `docs/cookbooks/openshell-upgrade.md`); Retrieval Kernel builds follow `packages/retrieval-kernel/README.md`.
