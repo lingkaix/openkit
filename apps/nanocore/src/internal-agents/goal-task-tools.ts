@@ -85,7 +85,7 @@ export function createGoalTaskTools(
   const { workspaceId, threadId, goalId, turnId } = goal;
 
   /** What the person may do now, for a Worker that this Agent runs. Refuses what no person may start. */
-  const checkPerson = (agentId: string, input: string, isStored: boolean) =>
+  const checkPerson = (agentId: string, input: string) =>
     withWorkerWorkspaceMembership(
       services.admission,
       workspaceAuthority(services.admission, actor, workspaceId),
@@ -107,13 +107,8 @@ export function createGoalTaskTools(
         const { code, message, status } = WORKSPACE_ACCESS_DENIED;
         if (!kernel) throw new OperationError(code, message, status);
         const request = { input, agentId };
-        const facts = admission.checkWorkerTurn(
-          'task.start',
-          actor,
-          workspaceId,
-          request,
-          isStored
-        );
+        // A full queue is no reason yet: that depends on what else works for the Goal.
+        const facts = admission.checkWorkerTurn('task.start', actor, workspaceId, request, false);
         return { kernel, facts };
       }
     );
@@ -151,7 +146,7 @@ export function createGoalTaskTools(
         signal,
       }
     );
-    const { kernel: humanKernel, facts } = await checkPerson(agentId, text, before !== null);
+    const { kernel: humanKernel, facts } = await checkPerson(agentId, text);
     const refusal = whyPlanRefuses({
       ...{ domain, workspaceId, agentId, humanKernel },
       resources: work.resources.flatMap((given) =>
@@ -171,6 +166,7 @@ export function createGoalTaskTools(
           contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId }).root,
           name: asked.objective.slice(0, 100),
           facts,
+          hasRoom: admission.hasRoom(),
         },
         { signal }
       );
@@ -181,12 +177,13 @@ export function createGoalTaskTools(
           actor: { kind: 'user', id: actor.userId },
         });
     }
-    const { modelId, status, ...started } = task;
+    const { modelId, status, isOnlyWork, ...started } = task;
     if (status === 'pending')
       await admission.begin({ workspaceId, ...started }, actor, {
         // It names the Turn and not this call, so that a repeat continues the same hand-over.
         requestId: uuidv5(JSON.stringify(['goal-task-start', started.turnId])),
         modelId: modelId ?? undefined,
+        mayWaitAlways: isOnlyWork,
       });
     return { ...started, status };
   }

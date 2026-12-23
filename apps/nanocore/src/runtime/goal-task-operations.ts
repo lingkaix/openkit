@@ -91,6 +91,8 @@ interface DispatchInput extends TaskInput {
   /** The name of a new Task Thread. */
   readonly name: string;
   readonly facts: WorkerTurnFacts;
+  /** Whether one more Turn can wait on this server. */
+  readonly hasRoom: boolean;
 }
 
 const started = z.strictObject({
@@ -100,6 +102,8 @@ const started = z.strictObject({
   status: TurnStatusSchema,
   /** The model that the Worker starts with. */
   modelId: z.string().nullable(),
+  /** Whether no other Task of the Goal has a Worker Turn that runs or waits. */
+  isOnlyWork: z.boolean(),
 });
 export type StartedGoalTask = z.output<typeof started>;
 const plan = z.strictObject({
@@ -164,11 +168,25 @@ function requestText(tx: StorageReadTx, scope: { workspaceId: string }, turnId: 
   return entry.value.text;
 }
 
-const startedTask = ({ id, threadId, status, logicalModelId }: TurnMetadata): StartedGoalTask => ({
+/**
+ * Whether a Task of this Goal has a Worker Turn that runs or waits. The end of that Turn wakes the
+ * Coordinator, and nothing else does while the Goal itself does not change.
+ */
+const hasWork = (tx: StorageReadTx, input: TaskInput, except: string | null = null): boolean =>
+  readTaskLinks(tx, input.goalId).some(
+    ({ threadId }) => threadId !== except && readActiveTurnRow(tx, ownerOf(input), threadId)
+  );
+
+const startedTask = (
+  tx: StorageReadTx,
+  input: TaskInput,
+  { id, threadId, status, logicalModelId }: TurnMetadata
+): StartedGoalTask => ({
   threadId,
   turnId: id,
   status,
   modelId: logicalModelId ?? null,
+  isOnlyWork: !hasWork(tx, input, threadId),
 });
 
 /**
@@ -200,7 +218,7 @@ function givenBefore(tx: StorageReadTx, input: TaskInput): StartedGoalTask | nul
       requestText(tx, input, turn.id) === input.text &&
       !hasCompletedSince(tx, owner, input.threadId, giver)
     )
-      return startedTask(turn);
+      return startedTask(tx, input, turn);
   }
   return null;
 }
@@ -224,7 +242,13 @@ const hasCompletedSince = (
 };
 
 const refuse = (
-  code: 'not_found' | 'revision_conflict' | 'goal_not_active' | 'card_cancelled' | 'forbidden',
+  code:
+    | 'not_found'
+    | 'revision_conflict'
+    | 'goal_not_active'
+    | 'card_cancelled'
+    | 'forbidden'
+    | 'scheduler_queue_full',
   check: string
 ): never => {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });
@@ -280,6 +304,7 @@ const admission = z.looseObject({
   contentRoot: z.string().min(1),
   name: z.string().min(1).max(100),
   facts: z.unknown(),
+  hasRoom: z.boolean(),
 });
 
 export const goalTaskOperations = defineOwnerStorageOperations('History', {
@@ -305,12 +330,12 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     lifecycleObjects: ['Task', 'Agent', 'Turn', 'Item', 'Gate'],
     bindSubject: dbKeyOf,
     validateInput: (payload: unknown): DispatchInput => {
-      const { requestId, contentRoot, name, facts, ...given } = admission.parse(payload);
+      const { requestId, contentRoot, name, facts, hasRoom, ...given } = admission.parse(payload);
       const input = task.parse(given);
       const parsed = parseWorkerTurnFacts(facts);
       if (parsed.text !== input.text || parsed.agentId !== input.agentId)
         return refuse('revision_conflict', 'goal-task-facts');
-      return { ...input, requestId, contentRoot, name, facts: parsed };
+      return { ...input, requestId, contentRoot, name, facts: parsed, hasRoom };
     },
     validateOutput: (value: unknown) => started.parse(value),
     authorize,
@@ -335,14 +360,15 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         const { turnId, threadId } = idsOf(input);
         const turn = readTurnRow(tx, ownerOf(input), turnId)?.turn;
         if (turn?.threadId !== threadId) throw historyIntegrityError('goal-task-turn');
-        return startedTask(turn);
+        return startedTask(tx, input, turn);
       },
     },
     receipt: {
       mode: 'required',
       commandName: 'goal.task.dispatch',
       keyFromInput: (input: DispatchInput) => {
-        const { caller, requestId, contentRoot: _root, facts: _facts, ...semanticInput } = input;
+        const { caller, requestId, contentRoot: _root, facts: _facts, ...given } = input;
+        const { hasRoom: _hasRoom, ...semanticInput } = given;
         const { workspaceId } = input;
         return {
           requestId,
@@ -366,6 +392,8 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       if (!generation) throw new StorageOperationRefusalError('recovery_required');
       // The domain of one Plan version never changes, so only its time can be over since `plan`.
       if (!approvedDomain(tx, row, Date.parse(now))) refuse('goal_not_active', 'goal-domain');
+      // Without other work nothing would wake the Coordinator to ask again, so such a Task always waits.
+      if (!input.hasRoom && hasWork(tx, input)) refuse('scheduler_queue_full', 'goal-task-room');
       const owner = ownerOf(input);
       const writer = { tx, now, owner, contentRoot, requestId, generation };
       const { threadId, turnId } = idsOf(input);

@@ -21,7 +21,9 @@ import {
   completeTurn,
   eventually,
   seedWorkers,
+  startTask,
   type WorkerSeed,
+  type WorkerTask,
 } from '../test-support/outside-host.js';
 import { reportOf, SUBMIT, useTool } from '../test-support/worker-tools.js';
 
@@ -255,6 +257,41 @@ describe('the Coordinator of a Goal', () => {
     },
     180_000
   );
+
+  it('gives one Task although the queue of the server is full, and the next one when that Task has ended', async () => {
+    const refusals: unknown[] = [];
+    const goal = await openGoal(seed, provider, (view) => {
+      const planning = planFirst(view);
+      if (planning) return planning;
+      const { record, results } = view;
+      refusals.push(...results.slice(-1).flatMap(({ code }) => code ?? []));
+      const objective = ['Write the guide.', 'Write the summary.'][
+        record.tasks.length + results.length
+      ];
+      return objective ? dispatchFor(record, objective) : { text: 'Given.' };
+    });
+    await goal.host.disconnect();
+    const waiting: WorkerTask[] = [];
+    while (waiting.length < 20)
+      waiting.push(await startTask(goal.core(), goal.workspaceId, goal.person));
+    const late = ok(await goal.call('thread.create', { name: 'Late', visibility: 'workspace' }));
+    expect(
+      await goal.call('task.start', { threadId: late.id, input: 'One more thing.' })
+    ).toMatchObject({ status: 409, body: { code: 'scheduler_queue_full' } });
+
+    // Both Tasks are asked for in one Turn of the Coordinator. Nothing but the end of the first one
+    // tells it later that the second one is still to be given.
+    await goal.decide(PLAN);
+    await expect.poll(() => refusals, patient).toEqual(['scheduler_queue_full']);
+    expect((await goal.read()).tasks).toMatchObject([{ turns: [{ status: 'pending' }] }]);
+    for (const task of waiting) ok(await goal.call('turn.interrupt', task));
+    await goal.host.connect();
+    const first = await goal.worker();
+    expect(first.input).toContain('Write the guide.');
+    accepted(await first.finish());
+    expect((await goal.worker([first])).input).toContain('Write the summary.');
+    expect(refusals).toHaveLength(1);
+  }, 240_000);
 
   it.each([
     ['the Task waited for a Host', false],

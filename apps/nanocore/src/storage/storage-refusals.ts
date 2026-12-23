@@ -295,7 +295,8 @@ export const APPROVED_STORAGE_REFUSALS = {
   },
   scheduler_queue_full: {
     status: 409,
-    message: 'Scheduler admission queue is full.',
+    message:
+      'Too many Turns already wait for a Worker on this server. Nothing was stored. Ask again when one of them has started.',
   },
   backend_session_not_found: {
     status: 404,

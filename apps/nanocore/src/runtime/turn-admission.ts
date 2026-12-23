@@ -73,6 +73,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     return ports.execution;
   }
 
+  /** Whether one more Turn can wait for a Worker on this server. */
+  const hasRoom = () => requireExecution().canWait();
+
   /** What this configuration says about one Worker Turn, without a check. */
   const factsOf = (
     workspaceId: string,
@@ -95,7 +98,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
    *
    * @param command The Workflow Coordinator chooses the Agent of a Task, and only a ready one. A Turn
    * names its Agent or has a configured default.
-   * @param isStored Whether an earlier request stored this Turn already. It then needs no more room.
+   * @param needsRoom False when the owner of the work decides itself what a full queue means for it.
    * @returns What the command stores with the Turn.
    */
   function checkWorkerTurn(
@@ -103,7 +106,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     actor: Actor,
     workspaceId: string,
     request: WorkerTurnRequest,
-    isStored = false
+    needsRoom = true
   ): WorkerTurnFacts {
     const mayLaunch = authorizeWorkspace(admission, actor, workspaceId, {
       mutating: true,
@@ -113,7 +116,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const { code, message, status } = WORKSPACE_ACCESS_DENIED;
       throw new OperationError(code, message, status);
     }
-    if (!isStored && !requireExecution().canWait()) {
+    if (needsRoom && !hasRoom()) {
       const { code, message, status } = TOO_MANY_WAIT;
       throw new OperationError(code, message, status);
     }
@@ -227,7 +230,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       requestId,
       modelId,
       workerStorageChoice,
-    }: { readonly requestId: string } & Pick<WorkerTurnRequest, 'modelId' | 'workerStorageChoice'>
+      mayWaitAlways,
+    }: Pick<TurnStart, 'requestId' | 'mayWaitAlways'> &
+      Pick<WorkerTurnRequest, 'modelId' | 'workerStorageChoice'>
   ): Promise<void> {
     try {
       await requireExecution().begin(turn, {
@@ -235,6 +240,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         modelId: modelId ?? null,
         storageChoice: workerStorageChoice ?? null,
         ...credentialOf(actor),
+        mayWaitAlways,
       });
     } catch (error) {
       logRedactedErrorCause('turn_not_handed_over', error);
@@ -253,6 +259,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   }
 
   return {
+    hasRoom,
     checkWorkerTurn,
     checkSetup,
     begin,
