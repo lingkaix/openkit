@@ -13,22 +13,22 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { shutdownAllCoreStorageClients } from './storage/core-write-entry.js';
-import { openCoreDb } from './storage/db.js';
-import { fileWorkerRemoveDeletedWorkspace } from './storage/file-worker-client.js';
-import type { FileWorkerDeletedWorkspace } from './storage/file-worker-protocol.js';
-import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './storage/fs-layout.js';
-import { applyScopedMigrations } from './storage/migrate.js';
-import { readCoreWorkspaceRegistryOffMain } from './storage-operations/workspace.js';
+import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
 import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
   recoverWorkspaceLifecyclesOffMain,
-} from './workspace-lifecycle-service.js';
-import { createWorkspaceOffMain } from './workspace-provisioning.js';
+} from '../workspace-lifecycle-service.js';
+import { createWorkspaceOffMain } from '../workspace-provisioning.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import { fileWorkerRemoveDeletedWorkspace } from './file-worker-client.js';
+import type { FileWorkerDeletedWorkspace } from './file-worker-protocol.js';
+import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import { applyScopedMigrations } from './migrate.js';
 
-vi.mock('./storage/file-worker-client.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./storage/file-worker-client.js')>();
+vi.mock('./file-worker-client.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./file-worker-client.js')>();
   return {
     ...actual,
     fileWorkerRemoveDeletedWorkspace: vi.fn(actual.fileWorkerRemoveDeletedWorkspace),
