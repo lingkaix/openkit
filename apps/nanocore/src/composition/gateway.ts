@@ -102,10 +102,13 @@ export interface GatewayModule extends CoreModule {
   ) => Promise<boolean>;
 }
 
+const CODEX_RESET_CHECK_MS = 5 * 60_000;
+
 /** Gateway: LLM routing, usage/capability ledger, Server MCP, provider subscriptions, local AI, and transcription. */
 export function createGatewayModule(services: CoreServices): GatewayModule {
   const { dataRoot, runtimeConfig, vault } = services;
   const localAiSupervisor = createLocalAiSupervisor({ dataRoot });
+  let codexResetTimer: NodeJS.Timeout | undefined;
 
   const providerCredentialConfigured = createProviderCredentialConfigured({
     coreDb: { dataRoot },
@@ -508,7 +511,17 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
         }
       }
     },
+    start: () => {
+      // Uses a limit reset of a Codex account before it expires, when the account allows it.
+      codexResetTimer = setInterval(() => {
+        void providerSubscriptionAccountManager
+          .checkExpiringCodexResets(services.shutdown)
+          .catch(() => console.warn('Codex reset maintenance requires inspection.'));
+      }, CODEX_RESET_CHECK_MS);
+      codexResetTimer.unref();
+    },
     stop: async () => {
+      clearInterval(codexResetTimer);
       await workerMcpGateway.close();
       await localAiSupervisor.close();
     },
