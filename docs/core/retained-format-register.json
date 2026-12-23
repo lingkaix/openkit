@@ -604,6 +604,16 @@
       "gapOrLimit": "Fresh-install v0.2.0 format; no migration path."
     },
     {
+      "family": "Worker Context Packages and their delivery records",
+      "predecessorLocation": "Workspace files: `W/threads/<threadId>/turns/<turnId>/context-package/` and `context-package.json` beside it",
+      "predecessorOwner": "C/runtime/worker-context.ts",
+      "class": "canonical proof of what one Worker got to read",
+      "versionMarkerOrIdentity": "JSON schemaVersion 1 and policyVersion worker-context-v1 in the record and in `package.json`; `ctxpkg_<turnId>`; the digest of the package names every file by path, length and content",
+      "readerBoundary": "Readers ignore unknown additive fields. The record names the launch, the environment package, the search trace, the pages, the Material revision and the Artifact versions. Complete originals are not kept a second time. A source reference `context-package:<turnId>@<digest>` in a notebook names one package.",
+      "fixtureSources": "C/runtime/worker-context.contract.test.ts",
+      "gapOrLimit": "The shape is the one of v0.2.0-rc.4 with optional additive fields; no package of rc.4 was read in a test."
+    },
+    {
       "family": "Host Native handoff outbox",
       "predecessorLocation": "Core SQLite: `host_native_handoff_outbox`",
       "predecessorOwner": "C/storage/nanohost-desired-objects-native.ts; W1 oracle (w1-entry-compare-1214.md, ruling 11 / R8 / R10)",

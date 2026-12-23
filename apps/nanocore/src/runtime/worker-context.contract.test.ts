@@ -6,6 +6,7 @@ import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -235,6 +236,29 @@ describe('the Material of a Thread', () => {
     const { given } = await conversation.work('Do the plan.');
     expect([...given.files.values()].join('\n')).not.toContain('4711');
     expect(await queued()).toBe(revisionId);
+  });
+
+  it('stays in the queue, as the notebook stays out, when the rules of the Thread let its Agent read neither', async () => {
+    const { core, host } = await openWorkers(seed);
+    const conversation = await openThread(core, host);
+    const { workspaceId, owner } = seed.team;
+    await writePage(conversation, 'Gate', 'The gate of the garden is painted green.');
+    const { revisionId, queued } = await attach(conversation, 'The combination is 4711.');
+    const readers = [owner];
+    await restrictThread(core, workspaceId, owner, {
+      ...{ target: conversation.threadId, readers },
+      actions: [
+        ...['thread.read', 'turn.run', 'runtime.launch', 'workspace.read'],
+        ...['workspace.write', 'llm.gateway.use'],
+      ],
+      agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
+    });
+    const { given } = await conversation.work('Which colour has the gate of the garden?');
+    expect(given.text('instructions.md')).toBe('Which colour has the gate of the garden?');
+    expect([...given.files.values()].join('\n')).not.toContain('4711');
+    expect(await queued()).toBe(revisionId);
+    // Its rules do not let it read the Workspace either.
+    expect([...given.files.values()].join('\n')).not.toContain('painted green');
   });
 });
 

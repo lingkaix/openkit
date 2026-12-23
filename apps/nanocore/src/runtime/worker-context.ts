@@ -129,8 +129,9 @@ export async function prepareWorkerContext(
   const { dataRoot } = owner;
   const { workspaceId, turn, input, launchId, packageSnapshotId, requestId } = run;
   const { id: turnId, threadId } = turn;
+  const reader = await readerOf(owner, run);
   const scope: WorkspaceHistoryScope = {
-    ...workspaceHistory(dataRoot, workspaceId, await readerOf(owner, run)),
+    ...workspaceHistory(dataRoot, workspaceId, reader.caller),
     signal,
   };
 
@@ -157,7 +158,7 @@ export async function prepareWorkerContext(
     sources.push(source);
   }
 
-  const queued = await readQueuedThreadMaterial(scope, threadId);
+  const queued = reader.isOwnOpen ? await readQueuedThreadMaterial(scope, threadId) : null;
   const material = queued && materialSource(workspaceId, queued);
   const materialExclusion = queued && exclusionOf(queued);
   const hasMaterial =
@@ -286,7 +287,9 @@ export async function prepareWorkerContext(
         await fileWorkerWriteAtomic(join(directory, path), bytes, { createDirs: true, signal });
     },
     assertReadable: async () => {
-      const caller = await readerOf(owner, run);
+      const { caller, isOwnOpen } = await readerOf(owner, run);
+      if (hasMaterial && !isOwnOpen)
+        throw unavailable('The Material of this Thread is not open for this Worker any more.');
       const now = { ...scope, caller };
       for (const { entry } of sources)
         if (entry.source.kind === 'artifact')
@@ -341,7 +344,7 @@ export function inWorkspace<T>(
 async function readerOf(
   owner: ContextOwner,
   { workspaceId, turn, agentId, launchId, packageSnapshotId, requestId, authority }: ContextRun
-): Promise<StorageCaller> {
+): Promise<{ readonly caller: StorageCaller; readonly isOwnOpen: boolean }> {
   const { dataRoot } = owner;
   const { threadId, triggerActor } = turn;
   const entry: ThreadAccessEntry = {
@@ -372,19 +375,31 @@ async function readerOf(
         'thread.read',
         true
       );
-      if (
-        !userId ||
-        !has ||
-        !audience ||
-        !mayUseThread(owner, entry, workspaceId, audience, 'thread.read', { agentId })
-      )
-        throw unavailable('The Worker may not read this Thread.');
+      if (!userId || !has || !audience)
+        throw unavailable('The person of this work may not read this Thread any more.');
       const closed = await closedThreadsOf(owner, entry, [workspaceId], { agentId });
+      // An Agent may work for a Thread that it may not read. It gets the message and nothing else of it.
+      const isOwnOpen = mayUseThread(owner, entry, workspaceId, audience, 'thread.read', {
+        agentId,
+      });
       return {
-        kind: 'user' as const,
-        userId,
-        isDeploymentAdministrator: has === 'administrator',
-        ...(closed ? { closed } : {}),
+        caller: {
+          kind: 'user' as const,
+          userId,
+          isDeploymentAdministrator: has === 'administrator',
+          ...(closed || !isOwnOpen
+            ? {
+                closed: {
+                  restrictedThreadIds: closed?.restrictedThreadIds ?? [],
+                  workspaceIds: closed?.workspaceIds ?? [],
+                  threadIds: [
+                    ...new Set([...(closed?.threadIds ?? []), ...(isOwnOpen ? [] : [threadId])]),
+                  ],
+                },
+              }
+            : {}),
+        },
+        isOwnOpen,
       };
     }
   );

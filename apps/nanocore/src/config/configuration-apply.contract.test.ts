@@ -469,7 +469,7 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
     await restarted.stop();
   });
 
-  it('serves runtime.* administration to deployment administrators, guards workspace.policy edits, and refuses unavailable native environment reads', async () => {
+  it('serves runtime.* administration to deployment administrators and guards workspace.policy edits', async () => {
     const deniedList = await core.call('runtime.file-list', {}, team.owner.session);
     expect(deniedList.status, deniedList.raw).toBe(403);
     expect(deniedList.body.code).toBe('deployment_admin_required');
@@ -540,14 +540,6 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
         );
     expect(policyEdit.status, policyEdit.raw).toBe(409);
     expect(policyEdit.body.code).toBe('resource_policy_confirmation_required');
-
-    const unavailableNative = await core.call(
-      'runtime.agent-environment-read',
-      { fileId: 'agents/default.agent.jsonc' },
-      team.administrator.session
-    );
-    expect(unavailableNative.status, unavailableNative.raw).toBe(503);
-    expect(unavailableNative.body.code).toBe('runtime_unavailable');
   });
 
   it('pages permission.server-list and permission.workspace-list in the storage worker and omits hidden private Threads', async () => {

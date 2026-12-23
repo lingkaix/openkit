@@ -32,7 +32,7 @@ Engineering Doctrine D-P2, D-P6 and D-P13. The requirement of `docs/core/work-mo
 
 ## Choice
 
-Each Worker Turn that brings a message of a person gets an overview of the notebook of its Workspace, the pages that Core finds for the message, the Material of the Thread and the Artifacts that the person selected. The number of pages stays the archived one. Core reads all of it with the rights of the person whose work it is. When the search or the notebook is not available, the work starts without that part, and the package names it as unavailable. A Worker does not get the overview of the notebook of the server. Only administrators read that notebook, and a Worker of an administrator writes into a Thread that the whole Workspace can read.
+Each Worker Turn that brings a message of a person gets an overview of the notebook of its Workspace, the pages that Core finds for the message, the Material of the Thread and the Artifacts that the person selected. The number of pages stays the archived one. Core reads all of it with the rights of the person whose work it is, less what the rules of the Thread close to the Agent. An Agent that may work for a Thread but not read it starts with the message alone. When the search or the notebook is not available, the work starts without that part, and the package names it as unavailable. A Worker does not get the overview of the notebook of the server. Only administrators read that notebook, and a Worker of an administrator writes into a Thread that the whole Workspace can read.
 
 The Material of a Thread leaves its queue after the Host acknowledged the start of the Turn. Work that failed before that keeps its Material.
 
@@ -47,8 +47,9 @@ A Worker Turn keeps the logical model that was accepted, chosen or by default. T
 
 ## Effects
 
-- `legacy:docs/specs/20260703-worker_context_package.md`: this record replaces the clauses that limit the Knowledge selection to a direct Task that refuse the start when pages or the search are not available, and that add the overview of the Server scope for an administrator. Its other clauses on the package, the trace and the budget stay.
+- `legacy:docs/specs/20260703-worker_context_package.md`: this record replaces the clauses that limit the Knowledge selection to a direct Task, that refuse the start when pages or the search are not available, and that add the overview of the Server scope for an administrator. Its other clauses on the package, the trace and the budget stay.
 - `packages/protocol/src/models/turn.ts` and `apps/nanocore/src/storage/retained-work-metadata-v1.ts`: a Turn gets the optional field `logicalModelId`. Absence means that no model was recorded.
+- `docs/core/retained-format-register.json`: the family "Worker Context Packages and their delivery records" is new.
 - `apps/nanocore/src/runtime/worker-context.contract.test.ts`: owns what a Worker gets to read.
 - `apps/nanocore/src/conversation/conversation-gives-work-to-a-worker.contract.test.ts`: owns the accepted model and a message without words.
 
