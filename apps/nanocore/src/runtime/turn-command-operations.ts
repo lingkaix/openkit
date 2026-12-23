@@ -224,7 +224,7 @@ const personOfOutcomes = (
 ): string | null => (message === null ? responsibleUserIdForActor(triggerActor) : null);
 
 /** A Turn of the addressed Thread that the caller may see; any other one is reported as missing. */
-function visibleTurn(
+export function visibleTurn(
   tx: StorageReadTx,
   input: ThreadCommandRequest & { readonly threadId: string },
   turnId: string

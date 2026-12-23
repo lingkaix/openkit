@@ -12,7 +12,7 @@ import { selectRoleModel } from '../internal-agents/assistant-answer.js';
 import { type ResolvedLogicalModel, resolveTranscriptionRoute } from '../llm/logical-models.js';
 import { OperationError } from '../operation-error.js';
 import type { ConversationPlace } from '../runtime/conversation-turn-operations.js';
-import type { TurnExecution } from '../runtime/turn-execution.js';
+import { STEER_REFUSALS, type TurnExecution } from '../runtime/turn-execution.js';
 import { ASSISTANT_ROLE_ID, ASSISTANT_TARGET_REF } from './assistant-reply.js';
 
 type Target = ConversationTargetCatalog['targets'][number];
@@ -22,7 +22,7 @@ export const NEW_TASK_TARGET_REF = 'new-task-worker';
 const NO_MODEL = 'No admitted logical model is configured.';
 const NO_WORKER = 'This server cannot run a Worker now.';
 
-/** No Worker runs in the Thread, so nothing can receive an instruction while it works. */
+/** This target runs nothing, so it cannot receive an instruction while it works. */
 const NOT_STEERABLE = {
   activeTurnId: null,
   steerAvailability: 'unavailable',
@@ -43,6 +43,8 @@ export function listConversationTargets(
     readonly workspaceId: string;
     readonly userId: string;
     readonly place: ConversationPlace | null;
+    /** Whether this person may send an instruction into a running Turn. */
+    readonly maySteer: boolean;
   }
 ): ConversationTargetCatalog {
   const { workspaceId, userId, place } = request;
@@ -131,6 +133,7 @@ export function listConversationTargets(
       },
     ];
   });
+  const running = place && runningWorker(place, execution, request);
   const newTask: Target = {
     ...NOT_STEERABLE,
     ...availability('No default Worker is ready.'),
@@ -161,9 +164,58 @@ export function listConversationTargets(
   return {
     workspaceId,
     threadId,
-    targets: [assistantTarget, ...workers, newTask],
+    targets: [
+      assistantTarget,
+      ...(running
+        ? [
+            {
+              ...running,
+              label:
+                snapshot.agentManifests.find(({ id }) => id === place?.activeTurn?.agentId)
+                  ?.displayName ?? 'Worker',
+            },
+          ]
+        : []),
+      ...workers,
+      newTask,
+    ],
     defaultTargetRef: assistant ? ASSISTANT_TARGET_REF : NEW_TASK_TARGET_REF,
     ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
+  };
+}
+
+/**
+ * The Worker that runs in this Thread now. It takes no message of its own while it works, but a person
+ * may be able to send an instruction into its Turn.
+ */
+function runningWorker(
+  { thread, activeTurn }: ConversationPlace,
+  execution: TurnExecution | undefined,
+  { workspaceId, maySteer }: { readonly workspaceId: string; readonly maySteer: boolean }
+): Omit<Target, 'label'> | null {
+  if (!execution || activeTurn?.status !== 'running' || !activeTurn.agentId) return null;
+  const turnId = activeTurn.id;
+  const state = execution.steerability({ workspaceId, threadId: thread.id, turnId });
+  // Core itself runs the Turns of its Assistants.
+  if (state === 'unavailable') return null;
+  const reason = !maySteer
+    ? 'workspace_access_denied'
+    : state === 'available'
+      ? null
+      : STEER_REFUSALS[state].code;
+  return {
+    targetRef: `running-worker:${thread.id}:${turnId}`,
+    kind: 'running-worker',
+    description: 'The Worker that runs in this Thread now.',
+    availability: 'busy',
+    unavailableReason: 'This Worker works on a Turn. Wait for its end, or send it an instruction.',
+    threadId: thread.id,
+    profileId: activeTurn.agentProfileId ?? null,
+    activeTurnId: turnId,
+    steerAvailability: maySteer ? state : 'unavailable',
+    steerUnavailableReason: reason,
+    logicalModels: [],
+    defaultLogicalModelId: null,
   };
 }
 

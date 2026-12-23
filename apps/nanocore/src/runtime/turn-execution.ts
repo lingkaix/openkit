@@ -1,4 +1,5 @@
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+import type { SteerResult } from './turn-steer-operations.js';
 
 /** A Turn that History has stored as queued, and that names everything needed to find the rest. */
 export interface AdmittedTurn {
@@ -58,4 +59,44 @@ export interface TurnExecution {
    * that nothing runs any more is ended here.
    */
   readonly stop: (turn: AdmittedTurn) => Promise<void>;
+  /** Whether the Worker of a Turn could take an instruction now. A later `steer` checks again. */
+  readonly steerability: (turn: AdmittedTurn) => Steerability;
+  /**
+   * Sends one instruction into a running Worker, at most once.
+   *
+   * It refuses with a reason before it calls `open` when the Worker cannot take the instruction now.
+   * `open` has to store it. Whatever becomes of it then goes to `settle`, before the Worker can take
+   * another instruction and before the Turn ends. It answers when `settle` has. The wait is bounded.
+   */
+  readonly steer: (turn: AdmittedTurn, message: SteerMessage) => Promise<void>;
 }
+
+/**
+ * `unavailable` means that no Worker of this server runs the Turn. `busy` can pass; `unsupported`
+ * cannot during this Turn.
+ */
+export type Steerability = 'available' | 'busy' | 'unsupported' | 'unavailable';
+
+/** One instruction, and how its owner records it. */
+export interface SteerMessage {
+  readonly itemId: string;
+  readonly text: string;
+  readonly open: () => Promise<void>;
+  readonly settle: (result: SteerResult) => Promise<void>;
+}
+
+/** Why a Worker does not take an instruction, as a person sees it. */
+export const STEER_REFUSALS = {
+  busy: {
+    code: 'steer_busy',
+    message: 'The Worker cannot take another instruction now. This one was not delivered.',
+  },
+  unsupported: {
+    code: 'steer_unsupported',
+    message: 'This Worker takes no instructions while it runs.',
+  },
+  unavailable: {
+    code: 'steer_target_stale',
+    message: 'No Worker runs this Turn any more. The instruction was not delivered.',
+  },
+} as const;

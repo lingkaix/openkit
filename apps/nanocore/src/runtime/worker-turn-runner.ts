@@ -83,16 +83,24 @@ import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import { type ReadToolGrant, readTeamToolSupply } from './team-tools.js';
 import type { ToolGrants } from './tool-definition-review.js';
 import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
-import type { AdmittedTurn, TurnExecution, TurnStart } from './turn-execution.js';
+import {
+  type AdmittedTurn,
+  STEER_REFUSALS,
+  type Steerability,
+  type SteerMessage,
+  type TurnExecution,
+  type TurnStart,
+} from './turn-execution.js';
+import type { SteerResult } from './turn-steer-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn, startWorkerTurn } from './work-history-writes.js';
 import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
-import type {
-  BrokerHarnessResult,
-  BrokerWorkerFinalStatus,
-  WorkerHarnessBroker,
+import {
+  type BrokerWorkerFinalStatus,
+  HarnessCommandUnsentError,
+  type WorkerHarnessBroker,
 } from './worker-harness-broker.js';
 import {
   type WorkerStorageBinding,
@@ -137,6 +145,12 @@ const ALLOC_DEADLINE_MS = 300_000;
 const STOP_DEADLINE_MS = 120_000;
 const DEFAULT_STARTUP_BUDGET_MS = 1_500_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 30_000;
+/** How long an instruction waits for a Worker that asks for its next command about once a second. */
+const STEER_SEND_MS = 20_000;
+/** How long the whole delivery may take. The Worker itself gives its Agent runtime eight seconds. */
+const STEER_ANSWER_MS = 40_000;
+/** How long the end of a Turn waits until the result of its last instruction is stored. */
+const STEER_SETTLE_MS = 10_000;
 
 /** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
 export interface WorkerTurnBudgets {
@@ -243,6 +257,10 @@ interface ActiveWorkerRun {
   turnStartSubmitted: boolean;
   interruptSent: boolean;
   interruptedByStop: boolean;
+  /** Whether the Worker can take instructions: not yet, now, or no more. */
+  instructions: 'starting' | 'open' | 'closed';
+  /** The one instruction that is on its way. The Worker takes one at a time. */
+  steer: { readonly takeBack: AbortController; readonly settled: Promise<void> } | null;
   armInterruptDeadline?: (() => void) | undefined;
   readonly done: Promise<void>;
 }
@@ -260,13 +278,6 @@ export interface WorkerTurnRunner {
   readonly captureFile: WorkerToolPorts['captureFile'];
   readonly secretsOf: WorkerToolPorts['secretsOf'];
   readonly toolGrantOf: ReadToolGrant;
-  steer(input: {
-    readonly turnId: string;
-    readonly input: string;
-    readonly inputItemId: string;
-    readonly inputDigest: string;
-    readonly signal?: AbortSignal | undefined;
-  }): Promise<BrokerHarnessResult>;
   /** Recovers outstanding Workspace collection from a held Sandbox and releases it only after durable commit. */
   collectAndReleaseHeldSandbox(
     sandboxRuntimeId: string,
@@ -820,6 +831,110 @@ export function createWorkerTurnRunner(deps: {
         pumping = false;
       });
     }
+  }
+
+  /** From now on the Worker gets no instruction, also not one that still waits to be sent. */
+  function closeInstructions(run: ActiveWorkerRun): void {
+    run.instructions = 'closed';
+    run.steer?.takeBack.abort();
+  }
+
+  function steerability({ workspaceId, threadId, turnId }: AdmittedTurn): Steerability {
+    const run = activeRuns.get(turnId);
+    if (
+      !run ||
+      run.instructions === 'closed' ||
+      run.turn.workspaceId !== workspaceId ||
+      run.turn.threadId !== threadId
+    )
+      return 'unavailable';
+    // What the Worker can do is known when it has started.
+    if (run.instructions === 'starting') return 'busy';
+    if (!broker.hasFeature(run.sandboxBindingRef, 'turn.steer')) return 'unsupported';
+    return run.steer ? 'busy' : 'available';
+  }
+
+  /** Sends an instruction that is stored, and tells what became of it. It never throws. */
+  async function deliverSteer(
+    run: ActiveWorkerRun,
+    { itemId, text }: Pick<SteerMessage, 'itemId' | 'text'>,
+    takeBack: AbortSignal
+  ): Promise<SteerResult> {
+    const operationId = randomBytes(32).toString('hex');
+    const known = { operationId, executionId: run.attemptId };
+    const unknown = { disposition: 'unknown', reason: 'steer_outcome_unknown', ...known } as const;
+    const refused = (why: keyof typeof STEER_REFUSALS): SteerResult => {
+      const { code, message } = STEER_REFUSALS[why];
+      return {
+        disposition: 'refused',
+        reason: code,
+        refusal: { code, message, status: 409 },
+        ...known,
+      };
+    };
+    const { turnId, threadId, workspaceId } = run.turn;
+    const inputDigest = sha256HexText(text);
+    try {
+      const { disposition, body } = await broker.sendHarnessCommand(
+        run.sandboxBindingRef,
+        'turn.steer',
+        {
+          launchId: run.launchId,
+          harnessHandleId: run.harnessHandleId,
+          workspaceId,
+          threadId,
+          turnId,
+          leaseId: run.attemptId,
+          packageSnapshotId: run.snapshotId,
+          turnSequence: run.turnSequence,
+          input: text,
+          inputItemId: itemId,
+          inputDigest,
+        },
+        AbortSignal.any([shutdown, AbortSignal.timeout(STEER_ANSWER_MS)]),
+        {
+          operationId,
+          whileQueued: AbortSignal.any([takeBack, AbortSignal.timeout(STEER_SEND_MS)]),
+        }
+      );
+      if (disposition === 'refused')
+        return refused(
+          body.reasonCode === 'busy' || body.reasonCode === 'unsupported'
+            ? body.reasonCode
+            : 'unavailable'
+        );
+      return disposition === 'succeeded' &&
+        body.turnId === turnId &&
+        body.inputItemId === itemId &&
+        body.inputDigest === inputDigest
+        ? { disposition: 'accepted', reason: null, ...known }
+        : unknown;
+    } catch (error) {
+      if (!(error instanceof HarnessCommandUnsentError)) return unknown;
+      return refused(takeBack.aborted ? 'unavailable' : 'busy');
+    }
+  }
+
+  async function steer(turn: AdmittedTurn, message: SteerMessage): Promise<void> {
+    const state = steerability(turn);
+    const run = activeRuns.get(turn.turnId);
+    if (state !== 'available' || !run) {
+      const { code, message: explanation } =
+        STEER_REFUSALS[state === 'available' ? 'unavailable' : state];
+      throw new OperationError(code, explanation, 409);
+    }
+    const takeBack = new AbortController();
+    const settling = (async () => {
+      await message.open();
+      await message.settle(await deliverSteer(run, message, takeBack.signal));
+    })();
+    const settled = settling
+      .catch(() => {})
+      .then(() => {
+        run.steer = null;
+      });
+    run.steer = { takeBack, settled };
+    await settling;
   }
 
   async function safeEndTurn(
@@ -1926,6 +2041,8 @@ export function createWorkerTurnRunner(deps: {
           turnStartSubmitted: false,
           interruptSent: false,
           interruptedByStop: interruptRequested.has(turnId),
+          instructions: 'starting',
+          steer: null,
           done: runDone.promise,
         };
         activeRuns.set(turnId, activeRunRecord);
@@ -2104,6 +2221,7 @@ export function createWorkerTurnRunner(deps: {
             409
           );
         }
+        if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
       } finally {
         clearTimeout(placementTimer);
         shutdown.removeEventListener('abort', onShutdownPlacement);
@@ -2164,6 +2282,7 @@ export function createWorkerTurnRunner(deps: {
           );
           finalStatusAccepted = true;
         } finally {
+          closeInstructions(activeRunRecord);
           if (interruptTimer !== null) {
             clearTimeout(interruptTimer);
             interruptTimer = null;
@@ -2744,6 +2863,11 @@ export function createWorkerTurnRunner(deps: {
     }
 
     // 16. Publish final Turn ending in History (after Sandbox/Volume release when clean).
+    // An instruction that is still on its way gets its result first, because an ended Turn takes none.
+    if (activeRunRecord) {
+      closeInstructions(activeRunRecord);
+      await Promise.race([activeRunRecord.steer?.settled, delay(STEER_SETTLE_MS, shutdown)]);
+    }
     if (!shutdown.aborted) {
       const completedAt = new Date().toISOString();
       // The files of a Worker that ran and was stopped are gone. Its evidence says so.
@@ -2796,6 +2920,8 @@ export function createWorkerTurnRunner(deps: {
 
   const turnExecution: TurnExecution = {
     supportedFeatures: [...DEFAULT_SUPPORTED_FEATURES],
+    steerability,
+    steer,
 
     async begin(turn, start) {
       const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
@@ -2894,6 +3020,7 @@ export function createWorkerTurnRunner(deps: {
       const active = activeRuns.get(turn.turnId);
       if (active) {
         active.interruptedByStop = true;
+        closeInstructions(active);
         active.armInterruptDeadline?.();
         // Only send turn.interrupt once turn.start has crossed the Harness boundary; an earlier
         // stop is honored before native submission without sending an illegal pre-start interrupt (B1).
@@ -3139,31 +3266,6 @@ export function createWorkerTurnRunner(deps: {
         // The Host transfer made this private directory for one file.
         remove: () => removePrivateTree(dirname(stagingPath)),
       };
-    },
-
-    async steer(input) {
-      const active = activeRuns.get(input.turnId);
-      if (!active) {
-        throw new OperationError('turn_not_running', 'Worker Turn is not currently running.', 409);
-      }
-      return broker.sendHarnessCommand(
-        active.sandboxBindingRef,
-        'turn.steer',
-        {
-          launchId: active.launchId,
-          harnessHandleId: active.harnessHandleId,
-          workspaceId: active.turn.workspaceId,
-          threadId: active.turn.threadId,
-          turnId: input.turnId,
-          leaseId: active.attemptId,
-          packageSnapshotId: active.snapshotId,
-          turnSequence: active.turnSequence,
-          input: input.input,
-          inputItemId: input.inputItemId,
-          inputDigest: input.inputDigest,
-        },
-        input.signal ?? shutdown
-      );
     },
 
     async collectAndReleaseHeldSandbox(sandboxRuntimeId, options) {

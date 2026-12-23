@@ -97,8 +97,6 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly readTurnFacts: ReadTurnExecutionFacts;
   /** Runs admitted Worker Turns. */
   readonly turnExecution: TurnExecution;
-  /** Delivers one live steering instruction to a running Worker Harness. */
-  readonly steerWorkerTurn: WorkerTurnRunner['steer'];
 }
 
 /** Execution: Automations, Scheduler queue operations, Worker environments, and Worker execution loops. */
@@ -864,7 +862,6 @@ export function createExecutionModule(
     readTurnFacts,
     capturedCall: workerTools.capturedCall,
     turnExecution: turnRunner.turnExecution,
-    steerWorkerTurn: turnRunner.steer,
     selfAuthenticatedRoutes: (app) => {
       workerHarnessBroker.mountRoutes(app);
       workerTools.mountRoutes(app);

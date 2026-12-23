@@ -71,7 +71,9 @@ export function refuse(
     | 'thread_busy'
     | 'request_executing'
     | 'recovery_required'
-    | 'shared_thread_required',
+    | 'shared_thread_required'
+    | 'idempotency_key_conflict'
+    | 'steer_target_stale',
   check: string
 ): never {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });

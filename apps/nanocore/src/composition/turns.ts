@@ -4,6 +4,7 @@ import { listGates } from '../runtime/gate.js';
 import { projectTask } from '../runtime/task-projection.js';
 import { createTurnAdmission } from '../runtime/turn-admission.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
+import { createTurnSteering } from '../runtime/turn-steer.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
 import { createWorkerOutcomeDelivery } from '../runtime/worker-outcome-delivery.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -25,6 +26,7 @@ export function createTurnsModule(
     assistantTurns,
     execution,
   });
+  const steerTurn = createTurnSteering(services, { assistantTurns, execution });
   const delivery = execution && createWorkerOutcomeDelivery(services, admission, execution);
   const { dataRoot } = services;
   const evaluate = authorityOf(services);
@@ -61,6 +63,7 @@ export function createTurnsModule(
           return gates.some(({ raisingTurnId }) => raisingTurnId === id);
         });
       },
+      'task.steer': steerTurn,
       'turn.interrupt': async (input, context) => {
         await admission.interrupt(input, context);
         const history = workspaceHistory(dataRoot, input.workspaceId, context.caller);

@@ -31,6 +31,7 @@ import {
 } from './history-operations.js';
 import {
   listUnfinishedTurnRows,
+  readActiveTurnRow,
   readThreadRow,
   readTurnRow,
   type ThreadRow,
@@ -85,6 +86,8 @@ interface ReadPlaceInput extends HistoryRequest {
 export interface ConversationPlace {
   readonly thread: Thread;
   readonly assistantAnswered: boolean;
+  /** The Turn that has not ended, when there is one. */
+  readonly activeTurn: TurnMetadata | null;
 }
 
 /** What identifies one message, wherever it is asked for. */
@@ -322,7 +325,11 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     validateOutput: (value: unknown) => value as ConversationPlace,
     handler: ({ tx }: StorageReadContext, input: ReadPlaceInput): ConversationPlace => {
       const { thread } = visibleThread(tx, input, input.threadId);
-      return { thread, assistantAnswered: hasAssistantAnswer(tx, thread.id) };
+      return {
+        thread,
+        assistantAnswered: hasAssistantAnswer(tx, thread.id),
+        activeTurn: readActiveTurnRow(tx, input.owner, thread.id)?.turn ?? null,
+      };
     },
   },
   /** Turns that Core runs itself and that have not ended. An earlier process can have left them. */

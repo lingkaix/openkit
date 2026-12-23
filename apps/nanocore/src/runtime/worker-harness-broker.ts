@@ -4,12 +4,14 @@ import { canonicalJsonText } from '@openkit/protocol';
 import {
   buildWorkerCanonicalTerminalEventRecord,
   canonicalWorkerLiveReport,
+  findSupportedWorkerAdapterPair,
   HarnessCommandBodySchemas,
   HarnessCommandEnvelopeSchema,
   type HarnessOperation,
   HarnessResultEnvelopeReaderSchema,
   isHarnessResultBodyValid,
   parseHarnessResultBody,
+  recognizedWorkerFeatures,
   WORKER_CONTROL_EVENT_APPEND_MAX_BYTES,
   WorkerCanonicalEventRecordReaderSchema,
   WorkerCanonicalTerminalEventDataReaderSchema,
@@ -126,11 +128,15 @@ export interface BrokerInputConsumedReport {
   readonly inputDigest: string;
 }
 
+/** The Harness never got this command, so it had no effect. */
+export class HarnessCommandUnsentError extends Error {}
+
 interface PendingHarnessCommand {
   readonly operationId: string;
-  readonly sequence: number;
   readonly operation: HarnessOperation;
-  readonly envelope: z.infer<typeof HarnessCommandEnvelopeSchema>;
+  readonly body: Readonly<Record<string, unknown>>;
+  /** The caller stopped waiting. The Harness may still work on it, and its answer keeps the order. */
+  abandoned: boolean;
   resolve(result: BrokerHarnessResult): void;
   reject(error: Error): void;
 }
@@ -141,11 +147,17 @@ interface LiveHarnessSession {
   readonly sandboxIntegrationBindingRef: string;
   readonly requiredAdapterKind: string;
   readonly requiredFeatures: readonly string[];
+  /** The number of the next command that the Harness gets. A command has none while it is queued. */
   nextSequence: number;
   canonicalReport: string | null;
+  /** Optional features that the running adapter reports and that this release has qualified. */
+  features: readonly string[];
   incompatibleError: WorkerReleaseIncompatibleError | null;
   readonly queue: PendingHarnessCommand[];
-  inflight: PendingHarnessCommand | null;
+  inflight: {
+    readonly command: PendingHarnessCommand;
+    readonly envelope: z.infer<typeof HarnessCommandEnvelopeSchema>;
+  } | null;
   resultRefused: boolean;
   readonly settledByOperationId: Map<string, { readonly fingerprint: string }>;
   readonly compatibleWaiters: Array<{
@@ -187,11 +199,22 @@ export interface WorkerHarnessBroker {
   }): void;
   unregisterHarness(sandboxBindingRef: string, reason?: Error): void;
   waitForCompatiblePoll(sandboxBindingRef: string, signal?: AbortSignal): Promise<void>;
+  /** Whether the running adapter has this optional feature, in a version that this release supports. */
+  hasFeature(sandboxBindingRef: string, feature: string): boolean;
+  /**
+   * Queues one command and answers with its result. It rejects with `HarnessCommandUnsentError` when
+   * the Harness never got the command. After any other rejection the effect is unknown.
+   */
   sendHarnessCommand<Op extends HarnessOperation>(
     sandboxBindingRef: string,
     operation: Op,
     body: z.input<(typeof HarnessCommandBodySchemas)[Op]>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: {
+      readonly operationId?: string | undefined;
+      /** Takes the command back while it is still queued. It changes nothing after that. */
+      readonly whileQueued?: AbortSignal | undefined;
+    }
   ): Promise<BrokerHarnessResult>;
   registerWorkerSession(
     environmentPackage: AgentEnvironmentPackage,
@@ -510,13 +533,11 @@ export function createWorkerHarnessBroker(deps: {
   function rejectHarness(session: LiveHarnessSession, error: Error): void {
     const waiters = session.compatibleWaiters.splice(0);
     for (const waiter of waiters) waiter.reject(error);
-    if (session.inflight) {
-      const cmd = session.inflight;
-      session.inflight = null;
-      cmd.reject(error);
-    }
-    const queued = session.queue.splice(0);
-    for (const cmd of queued) cmd.reject(error);
+    const sent = session.inflight;
+    session.inflight = null;
+    sent?.command.reject(error);
+    for (const command of session.queue.splice(0))
+      command.reject(new HarnessCommandUnsentError(error.message, { cause: error }));
   }
 
   return {
@@ -535,6 +556,7 @@ export function createWorkerHarnessBroker(deps: {
         requiredFeatures: [...(input.requiredFeatures ?? [])],
         nextSequence: 0,
         canonicalReport: null,
+        features: [],
         incompatibleError: null,
         queue: [],
         inflight: null,
@@ -586,61 +608,68 @@ export function createWorkerHarnessBroker(deps: {
       });
     },
 
-    sendHarnessCommand(sandboxBindingRef, operation, body, signal) {
+    hasFeature: (sandboxBindingRef, feature) =>
+      harnessesByBinding.get(sandboxBindingRef)?.features.includes(feature) ?? false,
+
+    sendHarnessCommand(sandboxBindingRef, operation, body, signal, options = {}) {
       const session = harnessesByBinding.get(sandboxBindingRef);
       if (!session) {
-        return Promise.reject(new Error('Harness session is not registered.'));
+        return Promise.reject(new HarnessCommandUnsentError('Harness session is not registered.'));
       }
       if (session.incompatibleError) {
         return Promise.reject(session.incompatibleError);
       }
-      if (signal?.aborted) {
-        return Promise.reject(new Error(`Aborted before sending Harness ${operation}.`));
+      const { whileQueued, operationId = randomBytes(32).toString('hex') } = options;
+      if (signal?.aborted || whileQueued?.aborted) {
+        return Promise.reject(
+          new HarnessCommandUnsentError(`Aborted before sending Harness ${operation}.`)
+        );
       }
       let parsedBody: Readonly<Record<string, unknown>>;
-      let envelope: z.infer<typeof HarnessCommandEnvelopeSchema>;
-      const operationId = randomBytes(32).toString('hex');
-      const sequence = session.nextSequence;
       try {
         parsedBody = HarnessCommandBodySchemas[operation].parse(body) as Readonly<
           Record<string, unknown>
         >;
-        envelope = HarnessCommandEnvelopeSchema.parse({
-          schemaVersion: 2,
-          harnessInstanceId: session.harnessInstanceId,
-          operationId,
-          sequence,
-          operation,
-          body: parsedBody,
-        });
       } catch (error) {
         return Promise.reject(
-          error instanceof Error ? error : new Error(`Invalid Harness ${operation} command.`)
+          new HarnessCommandUnsentError(`Invalid Harness ${operation} command.`, { cause: error })
         );
       }
-      session.nextSequence = sequence + 1;
       return new Promise<BrokerHarnessResult>((resolve, reject) => {
-        const onAbort = () => {
+        const takeBack = (): boolean => {
           const index = session.queue.indexOf(command);
-          if (index >= 0) session.queue.splice(index, 1);
-          if (session.inflight === command) session.inflight = null;
-          reject(new Error(`Aborted while awaiting Harness ${operation}.`));
+          if (index < 0) return false;
+          session.queue.splice(index, 1);
+          command.reject(
+            new HarnessCommandUnsentError(`Harness ${operation} was taken back before it was sent.`)
+          );
+          return true;
+        };
+        const onAbort = () => {
+          if (takeBack()) return;
+          command.abandoned = true;
+          command.reject(new Error(`Aborted while awaiting Harness ${operation}.`));
+        };
+        const settled = () => {
+          signal?.removeEventListener('abort', onAbort);
+          whileQueued?.removeEventListener('abort', takeBack);
         };
         const command: PendingHarnessCommand = {
           operationId,
-          sequence,
           operation,
-          envelope,
+          body: parsedBody,
+          abandoned: false,
           resolve: (result) => {
-            signal?.removeEventListener('abort', onAbort);
+            settled();
             resolve(result);
           },
           reject: (error) => {
-            signal?.removeEventListener('abort', onAbort);
+            settled();
             reject(error);
           },
         };
         signal?.addEventListener('abort', onAbort, { once: true });
+        whileQueued?.addEventListener('abort', takeBack, { once: true });
         session.queue.push(command);
       });
     },
@@ -760,6 +789,14 @@ export function createWorkerHarnessBroker(deps: {
               : {}),
           });
           session.canonicalReport = canonicalWorkerLiveReport(liveReport);
+          const adapter = liveReport.adapters.find(
+            ({ kind }) => kind === session.requiredAdapterKind
+          );
+          const qualified =
+            adapter && findSupportedWorkerAdapterPair(adapter.kind, adapter.nativeVersion);
+          session.features = recognizedWorkerFeatures(adapter?.features ?? []).filter((feature) =>
+            qualified?.features.includes(feature)
+          );
           const waiters = session.compatibleWaiters.splice(0);
           for (const waiter of waiters) waiter.resolve();
         } catch (error) {
@@ -780,40 +817,42 @@ export function createWorkerHarnessBroker(deps: {
           (entry) => entry.harnessInstanceId === session.harnessInstanceId
         );
 
-        // A1: resolve an outstanding poll using the exact serial receiver nextSequence.
-        // Never allocate a replacement command or blindly repeat after a refused result.
-        if (session.inflight) {
-          if (harnesses === undefined || session.resultRefused) {
-            return new Response(null, { status: 204 });
-          }
-          if (advertised !== undefined) {
-            if (advertised.nextSequence === session.inflight.sequence) {
-              return c.json(session.inflight.envelope, 200);
-            }
-            return new Response(null, { status: 204 });
-          }
-          if (session.inflight.sequence === 0) {
-            return c.json(session.inflight.envelope, 200);
-          }
+        // The Harness works on one command at a time and reports the number that it expects next. A
+        // command that it reports as not received goes out again exactly as it was, never as another
+        // one. One that nobody waits for any more does not.
+        const expected = advertised?.nextSequence;
+        // A peer without these numbers asks for more work only after it is done with the last command.
+        if (harnesses === undefined && session.inflight?.command.abandoned) session.inflight = null;
+        const { inflight } = session;
+        if (session.resultRefused) return new Response(null, { status: 204 });
+        if (inflight) {
+          const { sequence } = inflight.envelope;
+          const isMissing =
+            harnesses !== undefined &&
+            (advertised === undefined ? sequence === 0 : expected === sequence);
+          return isMissing && !inflight.command.abandoned
+            ? c.json(inflight.envelope, 200)
+            : new Response(null, { status: 204 });
+        }
+        const sequence = session.nextSequence;
+        if (
+          session.queue.length === 0 ||
+          (harnesses !== undefined &&
+            (advertised === undefined ? sequence !== 0 : expected !== sequence))
+        )
           return new Response(null, { status: 204 });
-        }
-
-        if (session.resultRefused || session.queue.length === 0) {
-          return new Response(null, { status: 204 });
-        }
-        const peek = session.queue[0]!;
-        if (harnesses !== undefined) {
-          if (peek.sequence === 0) {
-            if (advertised !== undefined && advertised.nextSequence !== 0) {
-              return new Response(null, { status: 204 });
-            }
-          } else if (advertised === undefined || advertised.nextSequence !== peek.sequence) {
-            return new Response(null, { status: 204 });
-          }
-        }
-        const next = session.queue.shift()!;
-        session.inflight = next;
-        return c.json(next.envelope, 200);
+        const command = session.queue.shift()!;
+        const envelope = HarnessCommandEnvelopeSchema.parse({
+          schemaVersion: 2,
+          harnessInstanceId: session.harnessInstanceId,
+          operationId: command.operationId,
+          sequence,
+          operation: command.operation,
+          body: command.body,
+        });
+        session.nextSequence = sequence + 1;
+        session.inflight = { command, envelope };
+        return c.json(envelope, 200);
       });
 
       app.post('/worker-control/harness/result', async (c) => {
@@ -858,10 +897,10 @@ export function createWorkerHarnessBroker(deps: {
         const inflight = session.inflight;
         if (
           !inflight ||
-          inflight.operationId !== data.operationId ||
-          inflight.sequence !== data.sequence
+          inflight.command.operationId !== data.operationId ||
+          inflight.envelope.sequence !== data.sequence
         ) {
-          if (inflight && inflight.sequence === data.sequence) {
+          if (inflight && inflight.envelope.sequence === data.sequence) {
             session.resultRefused = true;
           }
           return c.json(
@@ -869,15 +908,16 @@ export function createWorkerHarnessBroker(deps: {
             409
           );
         }
-        if (!isHarnessResultBodyValid(inflight.operation, data)) {
+        const { command } = inflight;
+        if (!isHarnessResultBodyValid(command.operation, data)) {
           return c.json({ code: 'invalid_request', message: 'Invalid Harness result body.' }, 400);
         }
-        const parsedResultBody = parseHarnessResultBody(inflight.operation, data) as Readonly<
+        const parsedResultBody = parseHarnessResultBody(command.operation, data) as Readonly<
           Record<string, unknown>
         >;
         session.inflight = null;
         session.settledByOperationId.set(data.operationId, { fingerprint });
-        inflight.resolve({ disposition: data.disposition, body: parsedResultBody });
+        command.resolve({ disposition: data.disposition, body: parsedResultBody });
         return new Response(null, { status: 204 });
       });
 

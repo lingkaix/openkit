@@ -5,6 +5,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
 import type { AttentionSource } from '../attention.js';
+import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { type AssistantTurns, assistantResultItem } from '../internal-agents/assistant-turn.js';
@@ -51,6 +52,12 @@ export function createConversationOperations(
       workspaceId,
       userId: publicOperationActor(context).userId,
       place,
+      maySteer: Boolean(
+        authorizeWorkspace(services.admission, publicOperationActor(context), workspaceId, {
+          mutating: true,
+          policyOperation: 'turn.run',
+        })
+      ),
     });
 
   return {

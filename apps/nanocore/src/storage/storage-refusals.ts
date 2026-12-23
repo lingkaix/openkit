@@ -103,6 +103,10 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'A Task needs a Thread that the whole Workspace can see.',
   },
+  steer_target_stale: {
+    status: 409,
+    message: 'The Turn does not run any more, so its Worker cannot take this instruction.',
+  },
   turn_not_interruptible: { status: 409, message: 'The Turn has already ended.' },
   request_executing: {
     status: 409,
@@ -348,10 +352,6 @@ export const APPROVED_STORAGE_REFUSALS = {
   execution_attempt_placement_held: {
     status: 409,
     message: 'Execution placement has an unresolved writer.',
-  },
-  task_steer_conflict: {
-    status: 409,
-    message: 'Task steer instruction conflicts with an earlier request.',
   },
 
   // Vault

@@ -41,12 +41,6 @@ import { assertCanonicalDirectory } from '../storage/workspace-file-records.js';
 import type { AgentEnvironmentPackagePreview } from './agent-environment.js';
 import type { ExecutionBackend } from './execution-backend.js';
 import type { FilesystemSnapshotManifest } from './filesystem-workspace-sync.js';
-import type {
-  TaskSteerAvailability,
-  TaskSteerControl,
-  TaskSteerRunTarget,
-  TaskSteerTarget,
-} from './types.js';
 import {
   type WorkerFilesystemGrant,
   WorkerGovernanceCapacityUnavailableError,
@@ -1069,17 +1063,6 @@ export interface WorkerGovernanceWorkspaceChangeRecord {
  * Worker governance backend boundary from NanoCore resolved package to runtime materialization.
  */
 export interface WorkerGovernanceBackend extends ExecutionBackend {
-  /** Existing live Harness pin and operation-slot facts; no preparation or dispatch. */
-  readSteerAvailability?(
-    packageSnapshotId: string,
-    target: TaskSteerRunTarget
-  ): TaskSteerAvailability | Promise<TaskSteerAvailability>;
-  /** Exact live input through the existing private Harness operation and consumer acknowledgement. */
-  steerTurn?(
-    packageSnapshotId: string,
-    target: TaskSteerTarget,
-    control: TaskSteerControl
-  ): Promise<void>;
   /** Realizes admitted file supply during submit preparation; no material enters the operation surface. */
   deliverCredentialBinding?(
     packageSnapshotId: string,
