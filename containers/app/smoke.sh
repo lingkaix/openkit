@@ -48,7 +48,9 @@ print_required_version "retrieval-kernel" retrieval-kernel --version
 print_required_version "weavon" weavon --version
 test -s /usr/local/share/licenses/retrieval-kernel/IPADIC-COPYING
 test -s /usr/local/share/licenses/retrieval-kernel/crates/CRATES.json
-node --input-type=module <<'NODE'
+# A Worker thread inherits --input-type, and Node refuses that flag for a file Worker.
+retrieval_smoke="$(mktemp /tmp/openkit-retrieval-smoke.XXXXXX.mjs)"
+cat > "${retrieval_smoke}" <<'NODE'
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -128,6 +130,8 @@ try {
   console.log(`Retrieval image smoke OK (${process.arch}): CLI, MCP, supervised service/restart, CJK, sidecar isolation, ranges, revocation, limits.`);
 } finally { await closeRetrievalServices(); rmSync(root, { recursive: true, force: true }); }
 NODE
+node "${retrieval_smoke}"
+rm -f "${retrieval_smoke}"
 
 # Exercise the production dependency tree through the ordinary entrypoint and public route.
 smoke_root="$(mktemp -d /tmp/openkit-app-smoke.XXXXXX)"
