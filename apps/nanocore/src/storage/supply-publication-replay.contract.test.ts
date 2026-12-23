@@ -8,17 +8,17 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { createServerMcpOperationImplementations } from '../administration/server-mcp-operations.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import * as resourceCatalog from '../catalog/resource-catalog.js';
+import { readToolServersOffMain, supplyStorageOperations } from '../catalog/supply-storage.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
-import { createCatalogOperationImplementations } from './catalog-operations.js';
-import * as resourceCatalog from './resource-catalog.js';
-import { readToolServersOffMain, supplyStorageOperations } from './supply-storage.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 function skillTree(name: string, body: string) {
   return [
