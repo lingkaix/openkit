@@ -241,7 +241,8 @@ export function createKnowledgeQuestionOperations(
         }),
         tools: reading.tools,
         limits: KNOWLEDGE_MANAGER_LIMITS,
-        assertCurrent: asker.assertCurrent,
+        // Asked before every model call, so what was forgotten meanwhile goes into none of them.
+        assertCurrent: reading.assertUnchanged,
         handedIn: {
           isDone: () => reading.result() !== null,
           reminder:

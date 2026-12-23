@@ -70,7 +70,8 @@ export function page(
   body: string,
   owner:
     | { readonly kind: 'workspace'; readonly workspaceId: string }
-    | { readonly kind: 'user'; readonly userId: string }
+    | { readonly kind: 'user'; readonly userId: string },
+  sources: readonly string[] = []
 ): string {
   const authored = '2026-12-01T00:00:00.000Z';
   return [
@@ -82,7 +83,7 @@ export function page(
     'status: "stable"',
     `scope: ${JSON.stringify(owner)}`,
     'required_features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
-    'source_refs: []',
+    `source_refs: ${JSON.stringify(sources)}`,
     'review_state: "user-authored"',
     'sensitivity: "normal"',
     'freshness: "current"',

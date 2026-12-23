@@ -28,10 +28,13 @@ export interface ModelRequest {
 /**
  * Runs an OpenAI-compatible model provider on loopback, so that a real Core completes real inference without a network.
  *
- * `answer` decides each reply and can be replaced between the steps of a case.
+ * `answer` decides each reply and can be replaced between the steps of a case. It may take its time,
+ * so that something else happens while the model works.
  */
 export async function startModelProvider(
-  answer: (request: ModelRequest) => ModelReply = () => ({ text: 'Understood.' })
+  answer: (request: ModelRequest) => ModelReply | Promise<ModelReply> = () => ({
+    text: 'Understood.',
+  })
 ) {
   const requests: ModelRequest[] = [];
   const held = new Map<ServerResponse, () => void>();
@@ -58,14 +61,14 @@ export async function startModelProvider(
     request.on('data', (chunk) => {
       raw += String(chunk);
     });
-    request.on('end', () => {
+    request.on('end', async () => {
       const received = {
         authorization: request.headers.authorization,
         body: raw ? JSON.parse(raw) : null,
         raw,
       };
       requests.push(received);
-      const reply = provider.answer(received);
+      const reply = await provider.answer(received);
       const id = `chatcmpl-${randomUUID()}`;
       const send = (delta: unknown, finish: string | null, usage?: unknown) =>
         response.write(

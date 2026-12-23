@@ -476,7 +476,8 @@ export function createKnowledgeMaintenanceOperations(
         }),
         tools: [...reading.tools, ...copy.tools],
         limits: KNOWLEDGE_MANAGER_LIMITS,
-        assertCurrent: asker.assertCurrent,
+        // Asked before every model call. The run's own result changes pages, and no call follows it.
+        assertCurrent: () => (copy.isDone() ? asker.assertCurrent() : reading.assertUnchanged()),
         handedIn: {
           isDone: copy.isDone,
           reminder:

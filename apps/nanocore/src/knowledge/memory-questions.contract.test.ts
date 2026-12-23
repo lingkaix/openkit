@@ -13,11 +13,12 @@ import {
 import {
   lastToolResult,
   type ModelProvider,
+  type ModelReply,
   type ModelRequest,
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { page } from '../test-support/workspace-content.js';
+import { contentDigest, page } from '../test-support/workspace-content.js';
 
 /*
  * What a person gets who asks for something in their own Memory, by the promises of
@@ -29,6 +30,7 @@ let core: Core;
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let conversation: string;
+let tea: string;
 
 beforeAll(async () => {
   team = await seedTeam();
@@ -36,7 +38,12 @@ beforeAll(async () => {
   await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-  await remember('tea', 'Tea', 'My favourite tea is jasmine. 我最喜欢茉莉花茶。', 'confidential');
+  tea = await remember(
+    'tea',
+    'Tea',
+    'My favourite tea is jasmine. 我最喜欢茉莉花茶。',
+    'confidential'
+  );
 });
 beforeEach(() => {
   provider.requests.length = 0;
@@ -49,14 +56,24 @@ afterAll(async () => {
 const call = (operation: string, input: object, person: Person = team.owner, requestId?: string) =>
   core.call(operation, { workspaceId: team.workspaceId, ...input }, person.session, requestId);
 
-async function remember(pageId: string, title: string, body: string, sensitivity = 'normal') {
+async function remember(
+  pageId: string,
+  title: string,
+  body: string,
+  sensitivity = 'normal',
+  sources: string[] = []
+) {
   const scope = { kind: 'user', userId: team.owner.userId } as const;
-  const content = page(title, body, scope).replace('"normal"', JSON.stringify(sensitivity));
+  const content = page(title, body, scope, sources).replace(
+    '"normal"',
+    JSON.stringify(sensitivity)
+  );
   const { notebookRevision: baseRevision } = ok(
     await core.call('memory.list', {}, team.owner.session)
   );
   const input = { baseRevision, pageId, content, summary: `Remember ${pageId}` };
-  return ok(await core.call('memory.create', input, team.owner.session));
+  ok(await core.call('memory.create', input, team.owner.session));
+  return content;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: A result is read by its documented members.
@@ -116,7 +133,9 @@ it('A-POL-55: answers from the Memory of the person, in a Turn that no other mem
 it('Retrieval And Context: finds a page of Memory by its words in either script', async () => {
   for (const query of ['jasmine', '茉莉花茶']) {
     const { selected, sourceScope } = ok(await call('memory.search', { query }));
-    expect(selected.map(({ reference }: Any) => reference.objectId)).toEqual(['tea']);
+    expect(selected).toHaveLength(1);
+    expect(selected[0].reference.objectId).toBe('tea');
+    expect(selected[0].contentDigest).toBe(contentDigest(tea));
     expect(sourceScope).toContain(`page/user/${team.owner.userId}/`);
   }
 });
@@ -140,20 +159,64 @@ it('Personal Memory: the Assistant asks it in the private conversation of the pe
   expect(turn.items.at(-1).text).toBe('You like Jasmine.');
 });
 
-it('A-POL-59: what the person forgot reaches no model', async () => {
-  await remember('secret', 'Secret garden', 'The secret garden is behind the wall.');
+/** Forgets one page, with the consent that the person gives for it. */
+async function forget(pageId: string) {
   const { pages, notebookRevision } = ok(await core.call('memory.list', {}, team.owner.session));
-  const { digest } = pages.find(({ id }: Any) => id === 'secret');
+  const { digest } = pages.find(({ id }: Any) => id === pageId);
   const requestId = randomUUID();
-  const target = { pageId: 'secret', notebookRevision, digest };
+  const target = { pageId, notebookRevision, digest };
   const asked = ok(await call('memory.forget.prepare', target, team.owner, requestId));
   const { pendingRequestId, threadId, turnId } = asked;
   const decision = { threadId, turnId, approvalRequestId: pendingRequestId, decision: 'granted' };
   ok(await call('approval.respond', decision));
   ok(await call('memory.forget', { threadId, pendingRequestId }, team.owner, requestId));
+}
 
+it('A-POL-59: what the person forgot reaches no model', async () => {
+  await remember('secret', 'Secret garden', 'The secret garden is behind the wall.');
+  await forget('secret');
   provider.answer = reader('secret garden', 'I do not know.');
   const answer = ok(await call('memory.ask', { question: 'Where is the secret garden?' }));
   expect(answer).toMatchObject({ citations: [], uncertainty: 'Nothing was found.' });
   expect(JSON.stringify(provider.requests)).not.toContain('behind the wall');
 });
+
+it.each([
+  { before: 'a page is read', pageId: 'harbour', tool: 'knowledge_page_read' },
+  { before: 'a Source is read', pageId: 'lighthouse', tool: 'knowledge_source_read' },
+])(
+  'A-POL-59: what the person forgets before $before reaches no later model call',
+  async (given) => {
+    const { pageId, tool } = given;
+    const original = `The original of ${pageId} has the number 7431.`;
+    const input = { kind: 'document', title: pageId, content: original };
+    const { source } = ok(await core.call('memory.source.register', input, team.owner.session));
+    const body = `The ${pageId} stands at the pier.`;
+    await remember(pageId, pageId, body, 'normal', [`source:${source.id}@${source.contentDigest}`]);
+    let forgotten = 0;
+    provider.answer = async (request) => {
+      const result = lastToolResult(request) as Any;
+      let reply: ModelReply = use('knowledge_result', {
+        answer: 'It is there.',
+        citationIds: [],
+        uncertainty: 'Nothing was found.',
+      });
+      if (result === undefined) reply = use('knowledge_retrieval', { query: pageId });
+      else if (result.selected?.length > 0)
+        reply = use('knowledge_page_read', { pageId: result.selected[0].pageId });
+      else if (result.pageId && !result.reference)
+        reply = use('knowledge_source_read', { pageId: result.pageId, sourceId: source.id });
+      if ('toolCalls' in reply && reply.toolCalls[0]?.name === tool) {
+        await forget(pageId);
+        forgotten = provider.requests.length;
+      }
+      return reply;
+    };
+    const asked = await call('memory.ask', { question: `Where is the ${pageId}?` });
+    expect(asked).toMatchObject({ status: 422, body: { code: 'knowledge_query_failed' } });
+    expect(forgotten).toBeGreaterThan(0);
+    const later = JSON.stringify(provider.requests.slice(forgotten));
+    expect(later).not.toContain(body);
+    expect(later).not.toContain(original);
+  }
+);

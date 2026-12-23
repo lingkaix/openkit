@@ -94,7 +94,12 @@ interface PageRead {
   readonly isWhole: boolean;
 }
 
-/** What one run has seen of a notebook, and the Tools with which its model sees more of it. */
+/**
+ * What one run has seen of a notebook, and the Tools with which its model sees more of it.
+ *
+ * The Tools answer from the notebook as the run met it. The run asks `assertUnchanged` before every
+ * model call, so a page or a Source that was forgotten, closed or changed since reaches no later one.
+ */
 export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxPages: number) {
   const { overview, pages, pageScopeId, revision, rawRoot, sources } = notebook;
   const idOf = ({ id }: NotebookPage) => formatReferenceUri({ scopeId: pageScopeId, objectId: id });
