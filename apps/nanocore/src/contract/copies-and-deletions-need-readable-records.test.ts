@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
@@ -348,7 +348,85 @@ describe('an export of a Workspace', () => {
     },
     300_000
   );
+
+  it('needs a request of its own', async () => {
+    // A-PRT-101
+    const core = await start(await copyRoot(written));
+    const reply = await core.request(
+      '/api/app/operations/workspace.export',
+      {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workspaceId: team.workspaceId }),
+      },
+      team.administrator.session
+    );
+    expect(reply.status).toBe(400);
+    expect(await exportsIn(core)).toEqual([]);
+  });
+
+  it('is one export, also for a person who leaves and asks again', async () => {
+    // A-PRT-104, A-FLT-60
+    const core = await start(await copyRoot(written));
+    const { exportId, took } = await timedExport(core);
+    const seen = new Set<string>([exportId]);
+    for (let tenth = 1; tenth < 10; tenth += 1) {
+      const requestId = randomUUID();
+      const left = new AbortController();
+      const first = core
+        .send(
+          '/api/app/operations/workspace.export',
+          {
+            headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+            body: JSON.stringify({ workspaceId: team.workspaceId }),
+            signal: left.signal,
+          },
+          team.administrator.session
+        )
+        .catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, (took * tenth) / 10));
+      left.abort();
+      await first;
+      seen.add(ok(await exportUnder(core, requestId)).exportId);
+      expect(ok(await exportUnder(core, requestId)).exportId).toBe([...seen].at(-1));
+    }
+    expect(seen.size).toBe(10);
+    await expect.poll(() => exportsIn(core)).toEqual([...seen].sort());
+  }, 300_000);
+
+  it('is one export under one request, wherever a crash interrupts it', async () => {
+    // A-PRT-104, A-FLT-57, A-FLT-60
+    let core = await start(await copyRoot(written));
+    const { exportId: earlier, took } = await timedExport(core);
+    const requestId = randomUUID();
+    for (let tenth = 1; tenth < 10; tenth += 1) {
+      const reply = exportUnder(core, requestId).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, (took * tenth) / 10));
+      await core.kill();
+      await reply;
+      core = await start(core.dataRoot);
+    }
+    const { exportId } = ok(await exportUnder(core, requestId));
+    await expect.poll(() => exportsIn(core)).toEqual([earlier, exportId].sort());
+    expect(await readAll(core)).toEqual(original);
+  }, 300_000);
 });
+
+/** Asks for an export of the Workspace under one request. */
+const exportUnder = (core: Core, requestId: string) =>
+  call(core, 'workspace.export', { workspaceId: team.workspaceId }, undefined, requestId);
+
+/** One export, and how long it took in milliseconds. */
+async function timedExport(core: Core): Promise<{ exportId: string; took: number }> {
+  const begin = Date.now();
+  const { exportId } = ok(await exportUnder(core, randomUUID()));
+  return { exportId, took: Date.now() - begin };
+}
+
+/** The exports that the Data Root has a directory of, whether or not somebody got them. */
+async function exportsIn({ dataRoot }: Core): Promise<string[]> {
+  const names = (await readdir(dataRoot, { recursive: true })).map((path) => basename(path));
+  return [...new Set(names.filter((name) => name.startsWith('wsexp_')))].sort();
+}
 
 describe('the deletion of a Workspace', () => {
   it('does not end the Workspace while a record of it cannot be read', async () => {
