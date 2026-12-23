@@ -7,11 +7,6 @@ import type {
   CoreWriteClassifiedOutcome,
   CoreWriteOriginalKey,
 } from './core-write-outcomes.js';
-import type {
-  AsyncReadResult,
-  CoreWriteReadQueryMap,
-  CoreWriteReadQueryName,
-} from './core-write-reads.js';
 import type { AbsoluteMonotonicDeadline } from './core-write-time.js';
 
 /** Close occurrence descriptor used to form canonical NanoHost close occurrence keys. */
@@ -244,6 +239,15 @@ export interface NanoHostClientPort {
   revokeConnectionCommands?(connectionId: string): number;
 }
 
+export type NanoHostSnapshotQuery = `nanohost.${string}`;
+
+/** One read off Main. An unavailable owner is never an absence. */
+export type NanoHostSnapshotResult =
+  | { readonly state: 'value'; readonly value: unknown }
+  | { readonly state: 'proved-absent' }
+  | { readonly state: 'unavailable'; readonly reason: string }
+  | { readonly state: 'failed-verification'; readonly reason: string };
+
 /** Structural owner binding consumed by Hosts transport, observations, and desired-object exchange. */
 export interface NanoHostAdmittedOwnerPort {
   readonly coreOpening: NanoHostOpeningRef;
@@ -251,13 +255,12 @@ export interface NanoHostAdmittedOwnerPort {
   readonly client: NanoHostClientPort;
   readonly publicationBarrier: TargetPublicationBarrier;
   subscribeCoreCommits?(onCommit: () => void): () => void;
-  readCoreSnapshot: NanoHostAdmittedOwnerPort['readNanoHostSnapshot'];
-  readNanoHostSnapshot<QueryName extends CoreWriteReadQueryName>(
-    queryName: QueryName,
-    params: Readonly<CoreWriteReadQueryMap[QueryName]['params']>,
+  readNanoHostSnapshot(
+    queryName: NanoHostSnapshotQuery,
+    params: unknown,
     deadline: AbsoluteMonotonicDeadline,
     signal?: AbortSignal
-  ): Promise<AsyncReadResult<CoreWriteReadQueryMap[QueryName]['result']>>;
+  ): Promise<NanoHostSnapshotResult>;
   submitTargetClose(input: {
     readonly targetId: string;
     readonly closeIdentity: ExactCloseIdentity;

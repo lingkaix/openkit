@@ -22,7 +22,6 @@ import {
 export { assertCurrentSchedulerRetirementSelection } from './harness-login-selection.js';
 
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
-import type { NanoHostHarnessLoginPhysical } from './nanohost-session-dispatch.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 
 const privateLoginLineage = HarnessLoginContextSchema.omit({
@@ -104,6 +103,15 @@ async function readPrivateLoginRequest(request: Request) {
   const parsed = privateLoginRequest.safeParse(body);
   if (!parsed.success) throw invalid();
   return parsed.data;
+}
+
+/** Physical facts created only inside the authoritative native dispatch closure. */
+export interface NanoHostHarnessLoginPhysical {
+  readonly runtimeTargetId: string;
+  readonly physicalEpoch: string;
+  readonly connectionGeneration: number;
+  /** Repeats both process-local fencing and the actual durable physical generation. */
+  readonly assertCurrent: () => Promise<void>;
 }
 
 /** Original private consumer coordinates, never a permission decision or Worker account hint. */

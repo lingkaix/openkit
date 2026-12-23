@@ -99,7 +99,7 @@
       "predecessorOwner": "X; V",
       "class": "canonical original detached Volume intent and authenticated byte observation",
       "versionMarkerOrIdentity": "SQL schema_version 1; core-workspace-recovery/v1; request derived from the physical incarnation",
-      "readerBoundary": "C/storage/core-journal-native.ts validates the protected intent, exact detached Stop and observer digest, Volume generation and revision, scope, layout, targets and selected Host store. The linked consumption binds the normalized result and delivering connection to the original command.",
+      "readerBoundary": "No production code reads these rows any more. C/storage/core-journal-codecs.ts holds the closed shapes, and the rows stay as they are.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "An inconclusive receipt gives no authority to reuse bytes. The Native cover rereads the retained result at the original installed revision. A later governed inspection uses its own request and does not change the original receipt."
     },
@@ -229,7 +229,7 @@
       "predecessorOwner": "L; pre-reset NanoHost runtime owner; V",
       "class": "canonical authority and lineage",
       "versionMarkerOrIdentity": "schema_version 1 on owned Harness, handle, participant, backend-session, image-settlement and accepted control JSON; J(extensions/nanohost) on scalar Sandbox, contributor, fingerprint and rejection relations; original_key on lifecycle_original_commits (9ab69ef87)",
-      "readerBoundary": "backend_session_id and sandbox_id carry the full Core incarnation. The package column distinguishes members. The NanoHost session reader rejects locators and package bindings in those identity columns. Binding and creator lookups use exact incarnation equality. C/runtime/{nanohost-harness-records,worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; C/storage/sandbox-participant-native.ts charges the current run only at successful start. The original JOIN pins the launch ID via `participant-launch:<launchId>` in `lifecycle_original_commits`. SandboxTurnAdmission (`participant-run:<attemptId>:<operationId>` and T1 `turn-admit:<turnId>:<rev>`) strictly retains nullable `sourceReportRunId` alongside `requestedSession` for durable source-run reconstruction and basis compare-and-set without dual read. The run-end original pins the first release time and cover through later BIND and process retirement. C/storage/lifecycle-commit-p03.ts reads the NanoHost extension ledger by original_key. 525db9c38 places the same ledger on the Server work journal; this row names only the NanoHost table.",
+      "readerBoundary": "backend_session_id and sandbox_id carry the full Core incarnation. The package column distinguishes members. The NanoHost session reader rejects locators and package bindings in those identity columns. Binding and creator lookups use exact incarnation equality. C/runtime/{worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; C/storage/sandbox-participant-native.ts charges the current run only at successful start. The original JOIN pins the launch ID via `participant-launch:<launchId>` in `lifecycle_original_commits`. SandboxTurnAdmission (`participant-run:<attemptId>:<operationId>` and T1 `turn-admit:<turnId>:<rev>`) strictly retains nullable `sourceReportRunId` alongside `requestedSession` for durable source-run reconstruction and basis compare-and-set without dual read. The run-end original pins the first release time and cover through later BIND and process retirement. C/storage/lifecycle-commit-p03.ts reads the NanoHost extension ledger by original_key. 525db9c38 places the same ledger on the Server work journal; this row names only the NanoHost table.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Scalar rows have no independent payload-major marker. Populated current-row migration does not prove native history readability."
     },
@@ -389,7 +389,7 @@
       "predecessorOwner": "docs/core/policy.md; pre-reset audit usage and evidence owner; docs/core/vault.md",
       "class": "canonical decisions and evidence",
       "versionMarkerOrIdentity": "J(workspace) through 0002_supply_publication_audit (nullable supply_publication_json with version 1); Audit and PermissionDecision require schema_version 1; Vault use retains its own boundary",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding; C/vault/vault-use-records.ts retains its own validator",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding; C/storage/vault-native-codecs.ts retains its own validator",
       "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/catalog/supply-storage.contract.test.ts",
       "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair."
     },
@@ -489,7 +489,7 @@
       "predecessorOwner": "pre-reset agent manifest AEP resolution owner; docs/core/mediation.md",
       "class": "retained redacted configuration",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); setup/Tool-schema digest",
-      "readerBoundary": "Shared marker check before JSON decode; C/agents/setup-ledger.ts and C/runtime/worker-mcp-gateway.ts reproject typed facts; effect admission remains exact",
+      "readerBoundary": "Shared marker check before JSON decode; C/agents/setup-ledger-records.ts and C/runtime/worker-mcp-gateway.ts reproject typed facts; effect admission remains exact",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Digests identify captured configuration, not its future parser."
     },
@@ -499,7 +499,7 @@
       "predecessorOwner": "pre-reset Workspace synchronization owner",
       "class": "canonical operational/evidence graph",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); revision/tree/manifest digests",
-      "readerBoundary": "Shared marker check before JSON decode; C/runtime/{workspace-sync-records,workspace-apply-results}.ts have descriptive retained readers and closed lineage/effect semantics",
+      "readerBoundary": "Shared marker check before JSON decode; C/runtime/workspace-sync-records.ts and C/storage/workspace-apply-result-records.ts have descriptive retained readers and closed lineage/effect semantics",
       "fixtureSources": "C/runtime/workspace-apply-results.test.ts",
       "gapOrLimit": "Attachment/cursor evidence is not an imported live grant; no release pair is qualified."
     },

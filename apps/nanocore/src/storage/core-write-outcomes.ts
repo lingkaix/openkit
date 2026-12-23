@@ -111,7 +111,7 @@ export type CoreWriteRouteKind =
 
 /**
  * Live HTTP response writability facts checked by the route immediately before sending a status (A12).
- * Covers both headers already sent AND stream closed/destroyed before headers (`nanohost-session-dispatch.ts:2461-2467`).
+ * Covers both headers already sent AND stream closed/destroyed before headers.
  */
 export interface RouteResponseWritability {
   readonly headersSent: boolean;

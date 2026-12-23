@@ -189,8 +189,6 @@ runtime/filesystem-workspace-sync.ts 3f6362ea11935c2a 438c66c58846ac72 324622c9f
 runtime/goal-task-policy-context.ts 93d71f1654fd3d85 | The policy owner reports unavailable authority without revealing its inputs.
 runtime/harness-login-authority.ts e1a42d6a35278a63 e1a42d6a35278a63 | The credential boundary deliberately returns a uniform refusal for malformed input.
 runtime/nanohost-object-exchange.ts dac5e5c4a3f7b68e 1240b333a97bfd69 | The exchange delegates pre-enqueue failure construction to its transport owner.
-runtime/nanohost-session-dispatch.ts 25d035762a0d2e43 138f79cf970c7b24 e1ae1276d2b39ce8 a8fad7c4a30331af 397160b1bb5788df 8d6cdad7c3e90a6c | Native session dispatch returns the effect transport status via its error factory.
-runtime/nanohost-session-dispatch.ts abb369d4e51388b7 | Session dispatch exposes the existing normalized failure message across the host boundary.
 runtime/orchestrator.ts c6c3848696927b92 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 runtime/scheduler-admission-operations.ts 9028baf0ba1b4419 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 runtime/worker-artifact-credential-scan.ts 85d6508087c7a77a | The credential scan withholds scanned content on failure.

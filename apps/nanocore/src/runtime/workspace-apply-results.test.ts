@@ -11,7 +11,7 @@ import {
   listExportableWorkspaceApplyResults,
   type RecordWorkspaceApplyResultInput,
   recordWorkspaceApplyResult,
-} from './workspace-apply-results.js';
+} from '../storage/workspace-apply-result-records.js';
 
 describe('workspace apply results', () => {
   it('writes v1 and normalizes retained verification additions without changing replay bytes', () => {

@@ -26,9 +26,6 @@
   "runtime/agent-environment.ts": {
     "native-database": 7
   },
-  "runtime/core-journal-records.ts": {
-    "native-database": 10
-  },
   "runtime/execution-attempt-records.ts": {
     "native-database": 4,
     "transaction": 1
@@ -41,17 +38,6 @@
   },
   "runtime/harness-login-authority.ts": {
     "native-database": 3
-  },
-  "runtime/nanohost-attempt-records.ts": {
-    "native-database": 3
-  },
-  "runtime/nanohost-harness-records.ts": {
-    "native-database": 119,
-    "transaction": 1,
-    "second-writer": 11
-  },
-  "runtime/nanohost-harness.ts": {
-    "retired-path": 1
   },
   "runtime/nanohost-runtime-target-records.ts": {
     "native-database": 2
@@ -96,9 +82,6 @@
   "storage/control-store-input.ts": {
     "native-database": 1
   },
-  "storage/core-journal-native.ts": {
-    "native-database": 1
-  },
   "storage/data-root-backup.ts": {
     "native-database": 21
   },
@@ -133,9 +116,6 @@
   },
   "storage/recurring-records.ts": {
     "native-database": 2
-  },
-  "storage/server-owner-bindings.ts": {
-    "native-database": 1
   },
   "storage/test-support/credential-carrier.fixture.ts": {
     "native-database": 2

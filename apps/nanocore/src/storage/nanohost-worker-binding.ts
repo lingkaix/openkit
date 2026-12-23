@@ -2,7 +2,6 @@ import { timingSafeEqual } from 'node:crypto';
 import { canonicalJsonText } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { NanoHostAttemptTokenBindingResolution } from '../runtime/nanohost-attempt-records.js';
 import {
   getNanoHostRuntimeTarget,
   type NanoHostRuntimeTargetRecord,
@@ -23,10 +22,30 @@ import type {
 } from '../runtime/worker-control-gateway.js';
 import type { CoreDb } from './db.js';
 import {
+  type NanoHostExecutionAttemptRecord,
   type NanoHostRecoveryLease,
   type NanoHostWorkerCoordinates,
   readRetainedNanoHostSubmission,
 } from './nanohost-submitted-lease.js';
+
+/** Result from resolving a durable execution attempt token binding. */
+export type NanoHostAttemptTokenBindingResolution =
+  | {
+      /** Token binding is valid for a live attempt. */
+      readonly status: 'accepted';
+      /** Bound live attempt. */
+      readonly attempt: NanoHostExecutionAttemptRecord;
+    }
+  | {
+      /** Token binding is not usable. */
+      readonly status: 'rejected';
+      /** Stable rejection reason. */
+      readonly reason:
+        | 'binding-not-found'
+        | 'lineage-mismatch'
+        | 'attempt-not-live'
+        | 'reconnect-required';
+    };
 
 const WorkerRecoveryStateSchema = z.object({
   sessionCompatibilityKey: z.string().nullable().default(null),

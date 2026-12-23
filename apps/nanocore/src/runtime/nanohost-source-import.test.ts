@@ -5,11 +5,9 @@ import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
+import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
-import {
-  type NanoHostSessionDispatch,
-  registerNanoHostSessionEffectRoutes,
-} from './nanohost-session-dispatch.js';
+import { registerNanoHostTransportObjectRoutes } from './nanohost-transport-objects.js';
 import type { NanoHostFileImportSource } from './worker-governance-backend.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -58,11 +56,10 @@ async function carriage(source: NanoHostFileImportSource, byteLength: number, sh
     }
   );
   const app = new Hono<{ Variables: AuthVariables }>();
-  registerNanoHostSessionEffectRoutes({
+  registerNanoHostTransportObjectRoutes({
     app,
-    dispatch: {
-      objectExchange: { fetchTransferImportBytes },
-    } as unknown as NanoHostSessionDispatch,
+    sessionAuthority: { mayCarryWork: () => true } as unknown as NanoHostTransportSessionAuthority,
+    objectExchange: { fetchTransferImportBytes } as unknown as NanoHostObjectExchange,
   });
   const listener = getRequestListener(app.fetch);
   const server = createServer((request, response) => {
@@ -96,7 +93,7 @@ async function carriage(source: NanoHostFileImportSource, byteLength: number, sh
 }
 
 it('streams a large original through the fixed route without eager buffering and with its exact digest', async () => {
-  const total = 20 * 1024 * 1024 + 3;
+  const total = 12 * 1024 * 1024 + 3;
   const oracle = createHash('sha256');
   for (let offset = 0; offset < total; offset += 1024)
     oracle.update('x'.repeat(Math.min(1024, total - offset)));
@@ -194,9 +191,9 @@ it('cancels the private producer and releases carriage after an actual H2 reset'
       }
     },
   };
-  const { open } = await carriage(source, 100_000_000, `sha256:${'a'.repeat(64)}`);
+  const { open } = await carriage(source, 16_000_000, `sha256:${'a'.repeat(64)}`);
   const { request } = await open();
   request.close(constants.NGHTTP2_CANCEL);
   await vi.waitFor(() => expect(closed).toBe(true));
-  expect(produced).toBeLessThan(100_000_000);
+  expect(produced).toBeLessThan(16_000_000);
 });

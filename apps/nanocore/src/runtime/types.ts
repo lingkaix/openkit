@@ -258,11 +258,6 @@ export interface PrepareLaunchForTurnInput {
   readonly workspaceSourceRefs?: Record<string, string>;
 }
 
-/** Exact released participant and immutable package compared again after dispatch. */
-export type ReleasedResident = NonNullable<
-  Awaited<ReturnType<typeof import('./nanohost-attempt-records.js').readReleasedResidentAsync>>
->;
-
 /** Runtime-owned launch ID and exact key accepted before lease acquisition. */
 export interface PreparedLaunchForTurn {
   /** Transient exact Login proposal; not part of retained or public shapes. */
@@ -272,7 +267,7 @@ export interface PreparedLaunchForTurn {
   /** Exact authored or native-continuation selection captured before slot planning. */
   readonly workerStorageChoice?: SchedulerWorkerStorageChoice;
   /** Current predecessor snapshot, or null when the Thread had no current AgentSession. */
-  readonly currentResident: Pick<ReleasedResident, 'agentId' | 'id'> | null;
+  readonly currentResident: { readonly agentId: string; readonly id: string } | null;
   /** Whether post-dispatch commit must close the current predecessor before starting the Turn. */
   readonly replacementRequired: boolean;
   /** Exact SessionCompatibilityKey that the lease and final AEP must retain. */

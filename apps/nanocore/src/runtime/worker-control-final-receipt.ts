@@ -1,7 +1,7 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import { WorkerCanonicalTerminalEventDataSchema } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
-import type { NanoHostExecutionAttemptRecord } from './nanohost-attempt-records.js';
+import type { NanoHostExecutionAttemptRecord } from '../storage/nanohost-submitted-lease.js';
 import type { WorkerControlFinalStatus, WorkerControlLineage } from './worker-control-gateway.js';
 
 type WorkerControlReceiptDb = { readonly sqlite: Database.Database };

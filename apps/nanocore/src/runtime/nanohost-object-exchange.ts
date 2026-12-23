@@ -86,7 +86,7 @@ export { readClassifiedWriteInputDigest };
 
 /**
  * Shared S4 validator for image settlement request IDs (64 lowercase hex), used at both
- * desired-object admission (`admitImageObject`) and receipt/journal settlement (`nanohost-session-dispatch.ts`).
+ * desired-object admission (`admitImageObject`) and receipt/journal settlement.
  */
 export function validateImageSettlementRequestId(objectId: string): void {
   if (!HEX64_RE.test(objectId)) {

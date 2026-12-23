@@ -1,15 +1,37 @@
-import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
+import {
+  requireSchedulerExecutionAttempt,
+  type SchedulerExecutionAttemptRecord,
+} from '../runtime/execution-attempt-records.js';
 import { readKernelSchedulerGrantInDb } from '../runtime/execution-journal.js';
 import type {
   ControlWorkerFinalStatusCommand,
   SubmittedNanoHostGrant,
 } from '../runtime/execution-step-journal.js';
-import type { NanoHostExecutionAttemptRecord } from '../runtime/nanohost-attempt-records.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { commandInputHash } from './control-store-input.js';
 import type { CoreDb } from './db.js';
 
 export type { SubmittedNanoHostGrant };
+
+/** Adapter-private native liveness and credentials extend the generic attempt, never its phases. */
+export interface NanoHostExecutionAttemptRecord extends SchedulerExecutionAttemptRecord {
+  readonly launchId: string;
+  readonly inputRef: string;
+  readonly bindingRef: string;
+  readonly deadline: string | null;
+  readonly sessionCompatibilityKey: string | null;
+  readonly heartbeatTimeoutMs: number;
+  readonly heartbeatDeadline: string;
+  readonly startupDeadline: string;
+  readonly lastAcceptedHeartbeatAt: string | null;
+  readonly lastWorkerSequence: number | null;
+  readonly recoveryState: string | null;
+  readonly recoveryDeadline: string | null;
+  readonly workerProcessKeyHash: string | null;
+  readonly workerControlTokenHash: string | null;
+  readonly workerInferenceTokenHash: string | null;
+  readonly workerCapabilityTokenHash: string | null;
+}
 
 /** Retained Core grant + non-secret attempt coordinates bound to a NanoHost worker submission. */
 export interface NanoHostRecoveryLease {
