@@ -42,6 +42,7 @@ import { KnowledgePageValidationError } from '../knowledge/okf.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
 import {
+  IdempotencyKeyConflictError,
   OperationError,
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
@@ -54,7 +55,6 @@ import {
   type FilesSyncListQuery,
   filesSyncStorageOperations,
 } from '../storage-operations/files.js';
-import { IdempotencyKeyConflictError } from './idempotent-command.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 import { decideWorkspaceSyncReview } from './workspace-review-application.js';
 

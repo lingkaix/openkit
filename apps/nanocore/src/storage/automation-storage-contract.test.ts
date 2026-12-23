@@ -27,11 +27,6 @@ import {
   submitExternalPollEvent,
 } from '../runtime/automation-admission.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
-import {
-  storageIdempotencyKey as exportedIdempotencyKey,
-  type IdempotentCommandStoreLike,
-  runIdempotentCommand,
-} from '../runtime/idempotent-command.js';
 import { getThread, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import {
   cancelTurn,
@@ -45,7 +40,6 @@ import * as schedulerRecords from '../scheduler-records.js';
 import { automationStorageOps } from './automation-storage-ops.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { storageIdempotencyKey } from './core-write-operation-table.js';
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { decideOccurrenceAdmission } from './recurring-records.js';
@@ -473,41 +467,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
           a.actor.responsibleUserId === userId
       )
     ).toBe(true);
-  });
-
-  it('uses one shared receipt identity and refuses the retired Main-thread idempotency wrapper fail-closed', async () => {
-    expect(exportedIdempotencyKey).toBe(storageIdempotencyKey);
-    const key = exportedIdempotencyKey('test.cmd', 'req_1', { workspaceId: 'ws_1' });
-    expect(key).toBe(storageIdempotencyKey('test.cmd', 'req_1', { workspaceId: 'ws_1' }));
-
-    let executed = false;
-    let replayed = false;
-    const dummyStore = {} as IdempotentCommandStoreLike;
-    await expect(
-      runIdempotentCommand({
-        store: dummyStore,
-        inflightCommands: new WeakMap(),
-        command: 'test.cmd',
-        requestId: 'req_1',
-        scope: { workspaceId: 'ws_1' },
-        input: { value: 1 },
-        responseKind: 'item',
-        replay: () => {
-          replayed = true;
-          return 'replayed';
-        },
-        responseId: () => 'it_1',
-        execute: () => {
-          executed = true;
-          return 'executed';
-        },
-      })
-    ).rejects.toMatchObject({
-      code: 'idempotent_command_retired',
-      status: 503,
-    });
-    expect(executed).toBe(false);
-    expect(replayed).toBe(false);
   });
 
   it('runs scheduler admissions and automation.history completely off-Main without Main SQLite handles', async () => {

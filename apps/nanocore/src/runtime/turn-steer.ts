@@ -3,13 +3,12 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { CoreServices } from '../composition/core-module.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
-import { IdempotencyKeyConflictError } from './idempotent-command.js';
 import { STEER_REFUSALS, type TurnExecution } from './turn-execution.js';
 import {
   type SteerInput,

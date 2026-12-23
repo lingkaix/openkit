@@ -48,8 +48,12 @@ import {
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { commandInputHash, IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
+import {
+  IdempotencyKeyConflictError,
+  OperationError,
+  WORKSPACE_ACCESS_DENIED,
+} from '../operation-error.js';
+import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';

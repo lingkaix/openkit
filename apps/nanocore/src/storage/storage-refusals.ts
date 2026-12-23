@@ -270,11 +270,6 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 503,
     message: 'Core journal operation requires migration to the shared storage path.',
   },
-  idempotent_command_retired: {
-    status: 503,
-    message:
-      'Legacy idempotent-command wrapper is retired; declare receipt on the registered storage operation.',
-  },
   attempt_not_stopped: {
     status: 409,
     message:

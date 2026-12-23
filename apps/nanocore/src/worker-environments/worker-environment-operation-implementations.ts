@@ -2,12 +2,11 @@ import type { WORKER_ENVIRONMENT_OPERATION_DEFINITIONS } from '@openkit/app-api-
 import { DeploymentAdminRequiredError } from '../auth/operation-authorizer.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import {
   WorkerImageSettlementConflict,
   WorkerImageSettlementDeferred,
 } from '../runtime/execution-step-journal.js';
-import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
 import { WorkerStorageBindingError } from '../runtime/worker-storage-bindings.js';
 import type { WorkerEnvironmentActivation } from './worker-environment-activation.js';
 import {

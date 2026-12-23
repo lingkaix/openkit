@@ -27,8 +27,7 @@ import type { HostImageObjectSpec, HostObjectStatus } from '@openkit/worker-prot
 import { type ParseError, parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { OperationError } from '../operation-error.js';
-import { IdempotencyKeyConflictError } from '../runtime/idempotent-command.js';
+import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { WorkerReleaseIncompatibleError } from '../runtime/worker-contract-check.js';
 import type {
   PreparedWorkerEnvironmentImage,
