@@ -907,6 +907,63 @@ describe('knowledge package off-Main export and import', () => {
     expect(noManifestBody.code).toBe('invalid_request');
   });
 
+  it('a damaged package answers one fixed sentence and never the parser text', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const fileAdmission = new FileStorageAdmission(fixture.dataRoot, () => 0n);
+    fixture.core
+      .prepare(
+        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
+      )
+      .run(ownerId);
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const app = new Hono<{ Variables: { actor: Actor } }>();
+    app.use('*', async (c, next) => {
+      c.set('actor', { kind: 'local', userId: ownerId });
+      await next();
+    });
+    registerKnowledgePackageRoutesOffMain(app as never, {
+      admission: { dataRoot: fixture.dataRoot, runtimeConfig, readers: {} },
+      dataRoot: fixture.dataRoot,
+      fileAdmission,
+    });
+    const routeDef = getAppApiRouteDefinition('knowledge.package.import');
+    const url = `http://local${routeDef.path}?workspaceId=${encodeURIComponent(fixture.workspaceId)}`;
+
+    // A structurally valid tar whose manifest is damaged JSON reaches the decoder and fails in it.
+    const { pack } = await import('tar-stream');
+    const tarPack = pack();
+    tarPack.entry(
+      { name: 'manifest.json' },
+      '{ "schemaVersion": 1, "members": [ broken-manifest-9917'
+    );
+    tarPack.finalize();
+    const chunks: Buffer[] = [];
+    for await (const chunk of tarPack) {
+      chunks.push(Buffer.from(chunk));
+    }
+    const res = await app.request(
+      new Request(url, {
+        method: 'POST',
+        headers: {
+          'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+          'x-openkit-request-id': randomUUID(),
+        },
+        body: Buffer.concat(chunks),
+      })
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { code?: string; message?: string };
+    expect(body.code).toBe('invalid_request');
+    expect(body.message).toBe(
+      'The package cannot be read. Export it again, or choose another file.'
+    );
+    expect(body.message).not.toContain('9917');
+    expect(body.message).not.toContain('Unexpected');
+    expect(body.message).not.toContain('JSON');
+  });
+
   it('R2-A1/A2/A3: runs format capture and verification on the file worker, fsyncs every installed original and full new directory chain (refusing head publish when file fsync fails), and releases publication reservation on schema read or immediate post-reserve failure', async () => {
     const ownerId = allocateEntityId('usr');
     const ownerCtx = makeContext(ownerId);

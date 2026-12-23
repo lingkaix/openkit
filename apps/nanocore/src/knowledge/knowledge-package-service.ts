@@ -868,7 +868,12 @@ export async function importKnowledgePackageOffMain(input: {
     );
   } catch (error) {
     if (error instanceof FileWorkerError && error.code === 'invalid_request') {
-      throw new KnowledgePackageClientError(error.message, { cause: error });
+      // The person gets one fixed sentence for a package that cannot be read; the decoder's own
+      // text stays in the operator's log through the cause projection, without package content.
+      throw new KnowledgePackageClientError(
+        'The package cannot be read. Export it again, or choose another file.',
+        { cause: error }
+      );
     }
     throw error;
   }
