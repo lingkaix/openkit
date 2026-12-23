@@ -60,13 +60,19 @@ export interface GiveToWorkerInput extends ThreadCommandRequest, ConversationMes
 /** The name of a Task shows how it begins. */
 const NAME_LENGTH = 120;
 
-/** What identifies the records of one message, wherever it is asked for. */
+/**
+ * What identifies the records of one message, wherever it is asked for.
+ *
+ * The Thread that gets the message is a part of the identity of its Turn. One Turn ID then has one
+ * place for its files, whatever became of an attempt to send the same request to another target.
+ */
 function placesOf({ userId, threadId, requestId, newTask }: GiveToWorkerInput) {
-  const id = (kind: 'th' | 'tu', part: string) =>
-    deriveEntityId(kind, ['conversation-worker', part, userId, threadId, requestId]);
+  const id = (kind: 'th' | 'tu', ...parts: string[]) =>
+    deriveEntityId(kind, ['conversation-worker', userId, threadId, requestId, ...parts]);
+  const receiver = newTask ? id('th', 'task') : threadId;
   return {
-    threadId: newTask ? id('th', 'task') : threadId,
-    turnId: id('tu', 'work'),
+    threadId: receiver,
+    turnId: id('tu', 'work', receiver),
     /** The Turn that shows in the conversation where the work went. */
     originTurnId: newTask ? id('tu', 'origin') : null,
   };
@@ -188,7 +194,11 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
       authorizeReplay: authorizeHistoryCaller,
       checkPriorEffectOnMiss: (tx: StorageReadTx, input: GiveToWorkerInput) =>
         // The Turn shows the message, not every condition that the person set for it.
-        readTurnRow(tx, input.owner, placesOf(input).turnId) ? 'key-used' : 'never-happened',
+        [true, false].some((newTask) =>
+          readTurnRow(tx, input.owner, placesOf({ ...input, newTask }).turnId)
+        )
+          ? 'key-used'
+          : 'never-happened',
     },
     handler: (ctx: StorageWriteContext, input: GiveToWorkerInput): void => {
       const { tx, now } = ctx;

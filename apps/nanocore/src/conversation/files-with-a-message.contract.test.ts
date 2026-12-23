@@ -505,6 +505,57 @@ describe('the files of a message', () => {
   });
 
   it.each([
+    ['the running Worker', 'a new Task'],
+    ['a new Task', 'the running Worker'],
+  ])('are in no copy when they went to %s and the same request then went to %s', async (_, to) => {
+    const { core, host } = await openWorkers(seed);
+    const { send } = await writer(core, 'workspace');
+    const newTask = { targetRef: NEW_TASK, fileHandoffConfirmed: true };
+    const first = ok(await send({ ...newTask, input: 'Begin.' }, [textFile('a.txt', 'One')]));
+    await workOf(core, host, first);
+    const threadId = first.receivingThreadId;
+    const { targets } = ok(
+      await inThread(core, threadId).call('conversation.targets', { threadId })
+    );
+    const { targetRef } = targets.find(({ kind }: { kind: string }) => kind === 'running-worker');
+    const [failed, accepted] =
+      to === 'a new Task' ? [{ targetRef }, newTask] : [newTask, { targetRef }];
+    const requestId = randomUUID();
+    await host.disconnect();
+    await core.stop();
+
+    // The first attempt commits in a copy of the deployment. The other one gets only what Core moves
+    // to its place before that.
+    const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server', identified: true });
+    const other = await start(await copyRoot(core.dataRoot));
+    const lost = [textFile('b.txt', 'A lost osprey')];
+    const left = ok(
+      await inThread(other, threadId).send({ ...failed, input: 'Go on.' }, lost, requestId)
+    );
+    await other.stop();
+    const next = await start(core.dataRoot);
+    const placeIn = ({ dataRoot }: Core) =>
+      placeOf(dataRoot, left.receivingThreadId, left.turn.id, 0);
+    await putFile(placeIn(next), await readFile(placeIn(other)));
+
+    await host.connect();
+    const kept = [textFile('b.txt', 'Only merlin.')];
+    const body = ok(
+      await inThread(next, threadId).send({ ...accepted, input: 'Go on.' }, kept, requestId)
+    );
+    expect(body.receivingThreadId).not.toBe(left.receivingThreadId);
+    expect((await workOf(next, host, body)).sources).toMatchObject([{ beginning: 'Only merlin.' }]);
+    const backupId = newBackupId();
+    const [exported, sealed] = await copies(next, backupId);
+    expect(ok(sealed!).disposition).toBe('sealed');
+    for (const copy of [ok(exported!).exportId, backupId])
+      expect(await filesWith(next, 'Only merlin.')).toContainEqual(expect.stringContaining(copy));
+    expect((await filesWith(next, 'A lost osprey')).filter((path) => /^server/.test(path))).toEqual(
+      []
+    );
+  });
+
+  it.each([
     ['loses the list of its files', '"fileHnputs":['],
     ['cannot be read', '"fileInputs":{'],
   ])('stay when the record of their message %s', async (_, damaged) => {
