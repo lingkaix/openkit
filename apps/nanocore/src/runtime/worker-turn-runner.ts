@@ -73,6 +73,12 @@ import {
   recordTakenContextOffMain,
 } from '../storage/worker-checkpoint-storage-ops.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import {
+  type LifecycleOutcome,
+  type LifecycleStage,
+  withLifecycleStageTelemetry,
+  withTurnDispatchTelemetry,
+} from '../telemetry.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import {
   admittedPolicyDigest,
@@ -560,6 +566,28 @@ function parseAndVerifyTranscript(input: {
     return { valid: false, error: itemsError, items };
   }
   return { valid: true, items };
+}
+
+/** What the answer of a Harness says about the command, for the timing records only. */
+const outcomeOf = (disposition: 'succeeded' | 'refused' | 'unknown'): LifecycleOutcome =>
+  (({ succeeded: 'success', refused: 'rejected', unknown: 'unknown' }) as const)[disposition];
+
+/** What a Worker reported about its own end, for the timing records only. */
+function nativeOutcome({ status }: BrokerWorkerFinalStatus): LifecycleOutcome {
+  switch (status) {
+    case 'completed':
+      return 'success';
+    case 'failed':
+      return 'failure';
+    case 'cancelled':
+    case 'interrupted':
+      return 'cancelled';
+    case 'degraded':
+    case 'blocked':
+      return 'degraded';
+    default:
+      return 'unknown';
+  }
 }
 
 /** Creates the off-Main Worker Turn execution runner and `TurnExecution` seam. */
@@ -1393,6 +1421,22 @@ export function createWorkerTurnRunner(deps: {
     const inputText = workerInput.text;
     const deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+    let workerKind = 'unknown';
+    /** Records for an operator how long one stage of this Turn took and how it ended. */
+    const timed = <T>(
+      stage: LifecycleStage,
+      operation: () => Promise<T>,
+      classify?: (result: T) => LifecycleOutcome,
+      rejectionOutcome?: LifecycleOutcome
+    ): Promise<T> =>
+      withLifecycleStageTelemetry(
+        {
+          ...{ stage, workerKind, turnId, threadId, workspaceId, launchId, packageSnapshotId },
+          ...(rejectionOutcome ? { rejectionOutcome } : {}),
+        },
+        operation,
+        classify
+      );
 
     async function closeIfTurnAlreadyEnded(): Promise<boolean> {
       const current = await getTurnMetadata(history, turnId).catch(() => null);
@@ -1684,6 +1728,7 @@ export function createWorkerTurnRunner(deps: {
     ).requestId;
     const identity = { backendSessionId, packageSnapshotId };
     const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
+    workerKind = adapterKind;
     const workingDirectory = storageLayout.workingDirectory;
     const contributorUserId = responsibleUserId ?? 'usr_system';
 
@@ -1758,35 +1803,40 @@ export function createWorkerTurnRunner(deps: {
         imageEnv.defaults,
         shutdown
       );
-      workerContext = await prepareWorkerContext(
-        { dataRoot, serverId: slot.deploymentId, runtimeConfig },
-        {
-          workspaceId,
-          turn: storedTurn,
-          input: workerInput,
-          agentId: agent.id,
-          launchId,
-          packageSnapshotId,
-          requestId: start.requestId,
-          authority: launchAuthority,
-        },
-        shutdown
+      const context = await timed('preparation', () =>
+        prepareWorkerContext(
+          { dataRoot, serverId: slot.deploymentId, runtimeConfig },
+          {
+            workspaceId,
+            turn: storedTurn,
+            input: workerInput,
+            agentId: agent.id,
+            launchId,
+            packageSnapshotId,
+            requestId: start.requestId,
+            authority: launchAuthority,
+          },
+          shutdown
+        )
       );
-      environmentPackage = buildWorkerEnvironmentPackage({
-        snapshotId: packageSnapshotId,
-        launchId,
-        requestId: start.requestId,
-        turn: storedTurn,
-        inputText: deliveredInputText,
-        setup,
-        supply: workerSupply,
-        imageDigest,
-        workingDirectory,
-        workSlotRef: place.workSlotRef,
-        source,
-        context: workerContext.workspaceInput,
-        now,
-      });
+      workerContext = context;
+      environmentPackage = await timed('validation', async () =>
+        buildWorkerEnvironmentPackage({
+          snapshotId: packageSnapshotId,
+          launchId,
+          requestId: start.requestId,
+          turn: storedTurn,
+          inputText: deliveredInputText,
+          setup,
+          supply: workerSupply,
+          imageDigest,
+          workingDirectory,
+          workSlotRef: place.workSlotRef,
+          source,
+          context: context.workspaceInput,
+          now,
+        })
+      );
     } catch (error) {
       if (shutdown.aborted) return;
       await updateWorkerAttemptOffMain(dataRoot, {
@@ -2024,12 +2074,17 @@ export function createWorkerTurnRunner(deps: {
     /** Takes the files of this Worker once, after it is proved that it changes them no more. */
     const settleFiles = async (signal: AbortSignal): Promise<FilesSettlement> => {
       try {
-        settledFiles = await workerFiles.settle(collectedWorker, {
-          // The secrets of earlier Workers are in these values already.
-          askHost: { exchange: hosts.objectExchange, checkValues: async () => checkValues },
-          isCapacityNeeded,
-          signal,
-        });
+        settledFiles = await timed(
+          'collection',
+          () =>
+            workerFiles.settle(collectedWorker, {
+              // The secrets of earlier Workers are in these values already.
+              askHost: { exchange: hosts.objectExchange, checkValues: async () => checkValues },
+              isCapacityNeeded,
+              signal,
+            }),
+          ({ problem }) => (problem ? 'degraded' : 'success')
+        );
       } catch (error) {
         const problem = signal.aborted
           ? {
@@ -2107,10 +2162,8 @@ export function createWorkerTurnRunner(deps: {
         // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
         // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1).
         sandboxCreateAdmitted = true;
-        const createResult = await executeTurnSandboxObject(
-          hosts.objectExchange,
-          'sandbox.create',
-          {
+        const createResult = await timed('materialization', () =>
+          executeTurnSandboxObject(hosts.objectExchange, 'sandbox.create', {
             identity,
             attemptId,
             originPhysicalEpoch: slot.physicalEpoch,
@@ -2127,7 +2180,7 @@ export function createWorkerTurnRunner(deps: {
               sandboxIntegrationBindingRef,
             },
             signal: placementController.signal,
-          }
+          })
         );
 
         const initializedTargets = binding.targets.map((t) => ({ ...t, initialized: true }));
@@ -2309,28 +2362,34 @@ export function createWorkerTurnRunner(deps: {
         //     so the configuration must still name that repository.
         assertSameSource(source, await readSource());
         const openAllowanceMs = Math.max(1, placementDeadlineAt - Date.now());
-        const sessionOpen = await broker.sendHarnessCommand(
-          sandboxBindingRef,
-          'session.open',
-          {
-            launchId,
-            harnessHandleId,
-            adapterId: adapterKind,
-            maxActiveTurns: 1,
-            bindingCompatibilityKey: sandboxAllocation.sandboxCompatibilityKey,
-            effectiveSetupGeneration: 1,
-            resume: place.resume,
-            threadId,
-            workspaceId,
-            capabilityLoopbackCredential,
-            inferenceLoopbackCredential,
-            openAllowanceMs,
-            nativeEnvironment: workerSupply.environment.values,
-            ...(Object.keys(workerSecrets.environment).length > 0
-              ? { runtimeEnvironment: workerSecrets.environment }
-              : {}),
-          },
-          placementController.signal
+        const sessionOpen = await timed(
+          'session.open.inspect',
+          () =>
+            broker.sendHarnessCommand(
+              sandboxBindingRef,
+              'session.open',
+              {
+                launchId,
+                harnessHandleId,
+                adapterId: adapterKind,
+                maxActiveTurns: 1,
+                bindingCompatibilityKey: sandboxAllocation.sandboxCompatibilityKey,
+                effectiveSetupGeneration: 1,
+                resume: place.resume,
+                threadId,
+                workspaceId,
+                capabilityLoopbackCredential,
+                inferenceLoopbackCredential,
+                openAllowanceMs,
+                nativeEnvironment: workerSupply.environment.values,
+                ...(Object.keys(workerSecrets.environment).length > 0
+                  ? { runtimeEnvironment: workerSecrets.environment }
+                  : {}),
+              },
+              placementController.signal
+            ),
+          ({ disposition }) => outcomeOf(disposition),
+          'unknown'
         );
         if (sessionOpen.disposition !== 'succeeded') {
           throw place.resume
@@ -2553,43 +2612,48 @@ export function createWorkerTurnRunner(deps: {
           placementController.signal,
           runWaitController.signal,
         ]);
-        const turnStartResult = await broker
-          .sendHarnessCommand(
-            sandboxBindingRef,
-            'turn.start',
-            {
-              launchId,
-              harnessHandleId,
-              aepRef: sessionPaths.packagePath,
-              contextPackageId: `ctxpkg_${turnId}`,
-              contextRef: sessionPaths.contextRoot,
-              deadline,
-              leaseId: attemptId,
-              packageSnapshotId,
-              threadId,
-              turnId,
-              turnSequence: activeRunRecord.turnSequence,
-              workspaceId,
-              workerControlToken: registration.token,
-              capabilityToken: registration.workerCapabilityToken,
-              inferenceToken: registration.workerInferenceToken,
-            },
-            startWaitSignal,
-            { whileQueued: activeRunRecord.withdrawStart.signal }
-          )
-          .catch((error: unknown) => {
-            // The Harness never got the start, so nothing ran and the outcome is known.
-            if (error instanceof HarnessCommandUnsentError) {
-              turnStartDispatched = false;
-              if (interruptRequested.has(turnId))
-                throw new OperationError(
-                  'turn_interrupted',
-                  'Turn was interrupted before launch.',
-                  409
-                );
-            }
-            throw error;
-          });
+        const run = activeRunRecord;
+        const turnStartResult = await timed(
+          'turn.start.delivery',
+          () =>
+            broker.sendHarnessCommand(
+              sandboxBindingRef,
+              'turn.start',
+              {
+                launchId,
+                harnessHandleId,
+                aepRef: sessionPaths.packagePath,
+                contextPackageId: `ctxpkg_${turnId}`,
+                contextRef: sessionPaths.contextRoot,
+                deadline,
+                leaseId: attemptId,
+                packageSnapshotId,
+                threadId,
+                turnId,
+                turnSequence: run.turnSequence,
+                workspaceId,
+                workerControlToken: registration.token,
+                capabilityToken: registration.workerCapabilityToken,
+                inferenceToken: registration.workerInferenceToken,
+              },
+              startWaitSignal,
+              { whileQueued: run.withdrawStart.signal }
+            ),
+          ({ disposition }) => outcomeOf(disposition),
+          'unknown'
+        ).catch((error: unknown) => {
+          // The Harness never got the start, so nothing ran and the outcome is known.
+          if (error instanceof HarnessCommandUnsentError) {
+            turnStartDispatched = false;
+            if (interruptRequested.has(turnId))
+              throw new OperationError(
+                'turn_interrupted',
+                'Turn was interrupted before launch.',
+                409
+              );
+          }
+          throw error;
+        });
         if (turnStartResult.disposition !== 'succeeded') {
           // A Harness refuses before its Worker runs, so nothing ran and the outcome is known.
           if (turnStartResult.disposition === 'refused') turnStartDispatched = false;
@@ -2652,10 +2716,13 @@ export function createWorkerTurnRunner(deps: {
       let collectionFailure: { readonly code: string; readonly message: string } | null = null;
       let transcriptProblem: { readonly code: string; readonly message: string } | null = null;
       try {
+        const runSignal = runWaitController.signal;
         try {
-          finalStatus = await broker.waitForFinalStatus(
-            packageSnapshotId,
-            runWaitController.signal
+          finalStatus = await timed(
+            'native.run',
+            () => broker.waitForFinalStatus(packageSnapshotId, runSignal),
+            nativeOutcome,
+            'unknown'
           );
           finalStatusAccepted = true;
         } finally {
@@ -2695,8 +2762,15 @@ export function createWorkerTurnRunner(deps: {
               signal: runWaitController!.signal,
             })
           );
-        const events = await collect('events.jsonl', 'required');
-        const items = await collect('items.jsonl', 'optional');
+        const [events, items] = await timed(
+          'collection',
+          async () =>
+            [
+              await collect('events.jsonl', 'required'),
+              await collect('items.jsonl', 'optional'),
+            ] as const,
+          (files) => (transcriptGap(files) ? 'degraded' : 'success')
+        );
         const transcript = parseAndVerifyTranscript({
           eventsText: events.text,
           itemsText: items.text,
@@ -3060,17 +3134,21 @@ export function createWorkerTurnRunner(deps: {
         }
         if (sandboxCreateAdmitted) {
           const stopSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
-          const deleteResult = await executeTurnSandboxObject(
-            hosts.objectExchange,
-            NANOHOST_SANDBOX_DELETE_OPERATION,
-            {
-              identity,
-              attemptId,
-              originPhysicalEpoch: slot.physicalEpoch,
-              requestId: stopRequestId,
-              carriage: { sandboxId: incarnationId },
-              signal: stopSignal,
-            }
+          const deleteResult = await timed(
+            'cleanup.release',
+            () =>
+              executeTurnSandboxObject(hosts.objectExchange, NANOHOST_SANDBOX_DELETE_OPERATION, {
+                identity,
+                attemptId,
+                originPhysicalEpoch: slot.physicalEpoch,
+                requestId: stopRequestId,
+                carriage: { sandboxId: incarnationId },
+                signal: stopSignal,
+              }),
+            (stopped) =>
+              isVerifiedExactSandboxStop(stopped, slot.physicalEpoch, incarnationId)
+                ? 'success'
+                : 'unknown'
           );
           if (!isVerifiedExactSandboxStop(deleteResult, slot.physicalEpoch, incarnationId)) {
             throw new OperationError(
@@ -3206,7 +3284,7 @@ export function createWorkerTurnRunner(deps: {
         continue;
       }
       try {
-        await executeJob(next);
+        await withTurnDispatchTelemetry(next.turn.turnId, () => executeJob(next));
       } catch (error) {
         if (!shutdown.aborted) {
           logRedactedErrorCause('worker_turn_pump_error', error, {
