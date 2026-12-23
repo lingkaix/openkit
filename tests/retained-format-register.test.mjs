@@ -148,7 +148,10 @@ test('the retained-format register places every NanoHost baseline table in the N
   assert.equal(tables.length, 19);
   assert.deepEqual(
     journal.entries.map((entry) => [entry.idx, entry.tag]),
-    [[0, '0000_baseline']]
+    [
+      [0, '0000_baseline'],
+      [1, '0001_drop_participant_launches'],
+    ]
   );
   const nanoHostRows = rows.filter((row) => nanoHostTables(row).length > 0);
   assert.equal(nanoHostRows.length, 6, 'the six distinct NanoHost authority rows are retained');
