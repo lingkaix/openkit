@@ -56,7 +56,6 @@ const STORAGE_TEST_SUPPORT_IMPORTERS = new Set([
   'apps/nanocore/src/runtime/work-history-writes.test.ts',
   'apps/nanocore/src/runtime/worker-harness-real-shim.test.ts',
   'apps/nanocore/src/runtime/worker-outcomes.test.ts',
-  'apps/nanocore/src/runtime/worker-turn-runner-faults.test.ts',
   'apps/nanocore/src/thread-timeline.test.ts',
   'apps/nanocore/src/vault/vault-commit-decides.contract.test.ts',
   'apps/nanocore/src/vault/vault-storage.contract.test.ts',
