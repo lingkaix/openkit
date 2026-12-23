@@ -5,7 +5,7 @@ import {
   StorageOperationRefusalError,
   type StorageReadContext,
 } from '../storage/core-write-operation-table.js';
-import { mayReadThreadRecord } from '../storage/storage-caller.js';
+import { isOpenToEveryMember, mayReadThreadRecord } from '../storage/storage-caller.js';
 import { THREAD_ITEM_SOURCE_TYPES } from '../thread-item-body.js';
 import {
   authorizeHistoryCaller,
@@ -20,7 +20,7 @@ import { historyTarget, type WorkspaceHistoryScope } from './work-history.js';
  *
  * Two people count: the one who asks, and everybody who can read the place where the answer goes. A
  * private conversation therefore stays closed to a shared one, also when its owner is the one who
- * asks.
+ * asks. The same holds for a conversation that a resource Policy opens to some members only.
  */
 
 /** The records of work that a text came from. */
@@ -98,7 +98,8 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
             ...(outputThreadId ? [outputThreadId] : []),
           ])
         )
-        .filter((thread) => mayReadThreadRecord({ ...thread, owner }, caller));
+        .map((thread) => ({ ...thread, owner }))
+        .filter((thread) => mayReadThreadRecord(thread, caller));
       const output = threads.find(({ id }) => id === outputThreadId);
       if (outputThreadId && !output)
         throw new StorageOperationRefusalError('not_found', {
@@ -112,9 +113,11 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
             (thread) =>
               !output ||
               thread.id === output.id ||
-              thread.visibility !== 'private' ||
+              isOpenToEveryMember(thread, caller) ||
+              // Only its owner reads a private Thread, and this caller may read the source.
               (output.visibility === 'private' &&
-                thread.privateOwnerUserId === output.privateOwnerUserId)
+                (thread.visibility !== 'private' ||
+                  thread.privateOwnerUserId === output.privateOwnerUserId))
           )
           .map(({ id }) => id)
       );

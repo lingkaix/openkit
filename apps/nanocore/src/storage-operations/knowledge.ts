@@ -42,6 +42,7 @@ import {
 } from '../knowledge/knowledge-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readThreadRow } from '../runtime/history-records.js';
+import { MAINTENANCE_ADMITTED } from '../runtime/knowledge-work-operations.js';
 import {
   DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
@@ -1175,8 +1176,8 @@ type MaintenanceEffectInput = z.output<typeof maintenanceEffectPayload> & {
 
 /** What one maintenance request has left. Each member is null when there is no such thing. */
 export interface MaintenanceEffect {
-  /** The revision that is current now. */
-  readonly currentRevision: string | null;
+  /** The revision that the kept Proposal changes, or else the one that the request met. */
+  readonly baseRevision: string | null;
   /** The revision that the request published. */
   readonly notebookRevision: string | null;
   readonly proposalId: string | null;
@@ -1565,10 +1566,14 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
         );
         return row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
       };
+      const proposalId = named('knowledge.proposal.draft', 'knowledge-proposal:');
       return {
-        currentRevision: readHeadRowInTx(tx, input.workspaceId)?.notebookCommit ?? null,
+        baseRevision: proposalId
+          ? (readProposalRowInTx(tx, input.workspaceId, proposalId)?.state.proposal.baseRevision ??
+            null)
+          : named(MAINTENANCE_ADMITTED, 'knowledge-notebook:'),
         notebookRevision: named('knowledge.notebook.maintain', 'knowledge-notebook:'),
-        proposalId: named('knowledge.proposal.draft', 'knowledge-proposal:'),
+        proposalId,
         sourceId: named('knowledge.source.register', 'knowledge-source:'),
       };
     },

@@ -8,6 +8,8 @@ import {
   TurnIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { uuidv5 } from '../generative-kernel/uuid.js';
 import {
   defineOwnerStorageOperations,
   onlyReceiptTells,
@@ -18,6 +20,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
+import { isOpenToEveryMember } from '../storage/storage-caller.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID, knowledgeWorkItemId } from './core-run-turns.js';
 import { putItems } from './history-items.js';
@@ -60,6 +63,8 @@ export interface StartKnowledgeMaintenanceInput extends KnowledgeWorkRequest {
   readonly requestId: string;
   /** Everything that was asked for. A repeat must ask for the same. */
   readonly conditions: Readonly<Record<string, unknown>>;
+  /** The revision of the notebook that the request met. Its record tells it to every later repeat. */
+  readonly notebookRevision: string;
 }
 
 /** The name of the maintenance Thread. It also finds the Thread of an earlier release. */
@@ -75,20 +80,34 @@ export function maintenanceTurnId({
   return deriveEntityId('tu', [command, historyDbKey(owner), actor.id, requestId]);
 }
 
-/** The open maintenance Thread of a Workspace, or the id of the next one. */
+/** The request id of everything that one run stores. A run stores each kind of thing at most once. */
+export const maintenanceEffectRequestId = (turnId: string): string =>
+  uuidv5(JSON.stringify(['knowledge-maintenance', turnId]));
+
+/** The Audit action that records the notebook which a maintenance request met. */
+export const MAINTENANCE_ADMITTED = 'knowledge.maintenance.admit';
+
+/**
+ * The one maintenance Thread of a Workspace. The first request opens it.
+ *
+ * It holds the history of the maintenance, so nothing takes its place: while it is archived, or when
+ * more than one fits, a person has to settle that first.
+ */
 function maintenanceThreadId(tx: StorageReadTx, workspaceId: string): string {
+  const id = deriveEntityId('th', ['knowledge-maintenance', workspaceId]);
   const threads = tx.all<{ readonly id: string; readonly status: string }>(
     `SELECT id, status FROM control_threads
      WHERE json_extract(record_json, '$.entryPath') = 'knowledge-manager'
        AND json_extract(record_json, '$.visibility') = 'workspace'
-       AND json_extract(record_json, '$.name') = ?
-     ORDER BY rowid`,
+       AND (id = ? OR json_extract(record_json, '$.name') = ?)`,
+    id,
     KNOWLEDGE_MAINTENANCE
   );
-  return (
-    threads.find(({ status }) => status === 'active')?.id ??
-    deriveEntityId('th', ['knowledge-maintenance', workspaceId, String(threads.length)])
-  );
+  const [thread] = threads;
+  if (!thread) return id;
+  return threads.length === 1 && thread.status === 'active'
+    ? thread.id
+    : refuse('recovery_required', 'maintenance-thread');
 }
 
 const requestOf = z.looseObject({
@@ -104,6 +123,7 @@ const maintenanceOf = requestOf.extend({
   command: z.enum(['knowledge.tell', 'knowledge.maintain']),
   requestId: z.string().min(1),
   conditions: z.record(z.string(), z.unknown()),
+  notebookRevision: z.string().min(1),
 });
 
 /** Who may read this work, and whether its question may carry words from outside. */
@@ -117,7 +137,8 @@ function inherited(
   const turn = asking?.turnId ? readTurnRow(tx, owner, asking.turnId)?.turn : undefined;
   if (asking?.turnId && turn?.threadId !== asking.threadId) return refuse('not_found', 'turn');
   return {
-    ...(asks?.visibility === 'workspace'
+    // Some members may not read a restricted Thread, so they do not read this work either.
+    ...(asks?.visibility === 'workspace' && isOpenToEveryMember(asks, caller)
       ? { visibility: 'workspace' }
       : { visibility: 'private', privateOwnerUserId: caller.userId }),
     // What is not known about the asking Turn counts as influenced.
@@ -287,9 +308,27 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
       // What a private conversation holds stays there, also when its own Agent passes it on.
       if (input.asking && visibility === 'private')
         refuse('shared_conversation_required', 'asking-thread');
+      const workspaceId = workspaceOf(input);
+      const threadId = maintenanceThreadId(ctx.tx, workspaceId);
+      const turnId = maintenanceTurnId(input);
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId,
+          threadId,
+          turnId,
+          requestId: maintenanceEffectRequestId(turnId),
+          actor: input.actor,
+          action: MAINTENANCE_ADMITTED,
+          resource: `knowledge-notebook:${input.notebookRevision}`,
+          outcome: 'succeeded',
+          summary: 'Knowledge maintenance was requested.',
+          now: new Date(ctx.now),
+        })
+      );
       begin(ctx, input, {
-        threadId: maintenanceThreadId(ctx.tx, workspaceOf(input)),
-        turnId: maintenanceTurnId(input),
+        threadId,
+        turnId,
         audience: { visibility: 'workspace' },
         externallyInfluenced,
       });

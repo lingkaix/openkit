@@ -119,7 +119,8 @@ export function mayUseThread(
 }
 
 /**
- * Finds the Threads that the resource Policies of some Workspaces close to an entry.
+ * Finds the Threads that the resource Policies of some Workspaces close to an entry, and those that
+ * they close to some other member.
  *
  * Storage reads leave them out by themselves, because the caller of the call carries this result. So
  * a list, a count or a search needs no Policy check of its own. A Workspace without a managed Thread
@@ -132,6 +133,7 @@ export async function closedThreadsOf(
   worker?: WorkerAgent | null
 ): Promise<ClosedThreads | undefined> {
   const threadIds: string[] = [];
+  const restrictedThreadIds: string[] = [];
   const unreadable: string[] = [];
   for (const workspaceId of workspaceIds) {
     const managed = managedThreadIds(owner, workspaceId);
@@ -139,12 +141,13 @@ export async function closedThreadsOf(
     if (!managed?.length) continue;
     const history = workspaceHistory(owner.dataRoot, workspaceId, CORE_CALLER);
     for (const audience of await listThreadFamilyAudiences(history, managed)) {
+      restrictedThreadIds.push(audience.thread.id);
       if (!mayUseThread(owner, entry, workspaceId, audience, 'thread.read', worker))
         threadIds.push(audience.thread.id);
     }
   }
-  return threadIds.length || unreadable.length
-    ? { threadIds, workspaceIds: unreadable }
+  return restrictedThreadIds.length || unreadable.length
+    ? { threadIds, restrictedThreadIds, workspaceIds: unreadable }
     : undefined;
 }
 

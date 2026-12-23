@@ -21,13 +21,16 @@ export type StorageCaller =
       readonly userId: string;
       /** The person presented a currently usable administrator credential (A-POL-74, A-POL-80). */
       readonly isDeploymentAdministrator: boolean;
-      /** What the resource Policy closes to this call. Admission sets it, also for an administrator. */
+      /** What the resource Policy closes to some people. Admission sets it, also for an administrator. */
       readonly closed?: ClosedThreads | undefined;
     };
 
 /** Threads that a resource Policy closes, although their visibility alone would show them. */
 export interface ClosedThreads {
+  /** Threads that are closed to this call. */
   readonly threadIds: readonly string[];
+  /** Threads that only some members may read, also when this caller is one of them. */
+  readonly restrictedThreadIds: readonly string[];
   /** Workspaces whose Policy cannot be read now. None of their Threads is open. */
   readonly workspaceIds: readonly string[];
 }
@@ -56,10 +59,11 @@ export function parseStorageCaller(value: unknown): StorageCaller {
 }
 
 function parseClosedThreads(value: ClosedThreads): ClosedThreads {
-  const { threadIds, workspaceIds } = value;
+  const { threadIds, restrictedThreadIds, workspaceIds } = value;
   const ids = (list: unknown) =>
     Array.isArray(list) && list.every((id) => typeof id === 'string' && id.length > 0);
-  if (ids(threadIds) && ids(workspaceIds)) return { threadIds, workspaceIds };
+  if (ids(threadIds) && ids(restrictedThreadIds) && ids(workspaceIds))
+    return { threadIds, restrictedThreadIds, workspaceIds };
   throw new StorageOperationRefusalError('invalid_request', { check: 'caller', stage: 'validate' });
 }
 
@@ -115,28 +119,41 @@ export function authorizeServerCaller(
     : { allowed: false, refusal: 'forbidden' };
 }
 
+/** The facts of a Thread that decide who reads it. */
+interface ThreadReaders {
+  readonly id: string;
+  readonly owner: Thread['owner'];
+  readonly parentThreadId?: string | null | undefined;
+  readonly visibility?: unknown;
+  readonly privateOwnerUserId?: unknown;
+}
+
+const isOneOf = (ids: readonly string[], { id, parentThreadId }: ThreadReaders): boolean =>
+  ids.includes(id) || (parentThreadId != null && ids.includes(parentThreadId));
+
+/**
+ * Whether every member of its Workspace may read a Thread. Only then may what it holds reach work
+ * that every member can read; that one caller may read it is not enough.
+ */
+export function isOpenToEveryMember(thread: ThreadReaders, caller: StorageCaller): boolean {
+  return (
+    thread.visibility !== 'private' &&
+    !(caller.kind === 'user' && isOneOf(caller.closed?.restrictedThreadIds ?? [], thread))
+  );
+}
+
 /**
  * Whether a caller may read a Thread and everything that belongs to it.
  *
  * A private Thread is open to its owner and to an administrator, every other Thread to each admitted
  * caller. A resource Policy can close any of them, also to an administrator.
  */
-export function mayReadThreadRecord(
-  thread: {
-    readonly id: string;
-    readonly owner: Thread['owner'];
-    readonly parentThreadId?: string | null | undefined;
-    readonly visibility?: unknown;
-    readonly privateOwnerUserId?: unknown;
-  },
-  caller: StorageCaller
-): boolean {
+export function mayReadThreadRecord(thread: ThreadReaders, caller: StorageCaller): boolean {
   if (caller.kind === 'core') return true;
   const { closed } = caller;
   if (
     closed &&
-    (closed.threadIds.includes(thread.id) ||
-      (thread.parentThreadId != null && closed.threadIds.includes(thread.parentThreadId)) ||
+    (isOneOf(closed.threadIds, thread) ||
       (thread.owner.kind === 'workspace' && closed.workspaceIds.includes(thread.owner.workspaceId)))
   )
     return false;

@@ -12,6 +12,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -21,7 +22,11 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
-/* What people get who give the Knowledge Manager work, by the promises of docs/core/knowledge.md. */
+/*
+ * What people get who give the Knowledge Manager work. Each case names the promise that it proves: a
+ * clause id, or a section of docs/core/knowledge.md. "KM runtime" is the accepted archived contract
+ * legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md.
+ */
 
 let core: Core;
 let provider: ModelProvider;
@@ -77,6 +82,14 @@ const pages = async () => ok(await call('knowledge.notebook.list', {}));
 const read = async (pageId: string): Promise<string> =>
   (await pages()).pages.find(({ id }: { id: string }) => id === pageId).content;
 
+/** The only Thread in which the Knowledge Manager maintains this notebook. */
+async function maintenanceThread(): Promise<string> {
+  const { items } = ok(await call('thread.list', {}));
+  const found = items.filter(({ entryPath }: Any) => entryPath === 'knowledge-manager');
+  expect(found).toHaveLength(1);
+  return found[0].id;
+}
+
 // biome-ignore lint/suspicious/noExplicitAny: A result is read by its documented members.
 type Any = any;
 const use = (name: string, input: object) => ({ toolCalls: [{ name, arguments: input }] });
@@ -97,6 +110,7 @@ function play(...steps: ((result: Any, request: ModelRequest) => object)[]) {
 }
 
 it('Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it into the notebook', async () => {
+  // Knowledge Engine; Automatic Learning And Evidence Assessment: the approval governs publication.
   let task: Any;
   play(
     (_, request) => {
@@ -135,6 +149,7 @@ it('Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it
 });
 
 it('Knowledge Manager: tells the model what is wrong, and does not touch a page that it has not read', async () => {
+  // KM runtime, maintain: the publisher validates the candidate; one publication for each run.
   const refusals: string[] = [];
   const told = (result: Any) => void refusals.push(String(result));
   play(
@@ -175,6 +190,7 @@ it('Knowledge Manager: tells the model what is wrong, and does not touch a page 
 });
 
 it('Knowledge Manager: answers a repeat with the same result and asks no model again', async () => {
+  // A-PRT-103, A-PRT-105; A-PRT-102 for the changed input.
   const requestId = randomUUID();
   const input = { instruction: 'Look whether something is missing.' };
   play(() => finish('Nothing is missing.'));
@@ -188,6 +204,8 @@ it('Knowledge Manager: answers a repeat with the same result and asks no model a
 });
 
 it('Knowledge Manager: one run at a time, and it goes on without its caller', async () => {
+  // Knowledge Engine: one writer. A lost connection is no cancellation; A-PRT-105 gives the repeat
+  // the result of the run. The next case has the cancellation.
   let isHeld = true;
   provider.answer = () => {
     if (!isHeld) return finish('Nothing had to change.');
@@ -221,12 +239,31 @@ it('Knowledge Manager: one run at a time, and it goes on without its caller', as
   expect(provider.requests).toHaveLength(2);
 });
 
+it('Knowledge Manager: a run that a person interrupts ends, and hands in nothing', async () => {
+  // A-PRT-27, A-PRT-39: an interruption is the public status `interrupted`. KM runtime, caller
+  // cancellation: nothing is added to the Turn later.
+  provider.answer = () => ({ text: 'Let me think.', hold: true });
+  const asked = call('knowledge.maintain', { instruction: 'Look at everything.' });
+  await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
+  const threadId = await maintenanceThread();
+  const { turnId } = ok(await call('thread.items', { threadId })).items.at(-1);
+  ok(await call('turn.interrupt', { threadId, turnId }));
+  expect(ok(await asked)).toMatchObject({ outcome: 'failed', turnId });
+  expect(ok(await call('turn.read', { threadId, turnId }))).toMatchObject({
+    status: 'interrupted',
+  });
+  expect(provider.requests).toHaveLength(1);
+});
+
 it('Knowledge Manager: what was told stays when no model can be asked', async () => {
+  // KM runtime, knowledge.tell: the terminal record of the run names the Source and how to go on.
   provider.answer = () => ({ status: 503, message: 'Overloaded.' });
   const content = 'The lighthouse was painted in May.';
   const failed = ok(await call('knowledge.tell', { content }));
   expect(failed).toMatchObject({ outcome: 'failed' });
   const [, sourceId] = /source:(ks_[\w-]+)/.exec(failed.summary)!;
+  const { threadId, turnId } = failed;
+  expect(ok(await call('turn.read', { threadId, turnId })).error.message).toBe(failed.summary);
   play(
     (_, request) => {
       expect(given(request).sources).toMatchObject([{ sourceId, isAvailable: true }]);
@@ -242,6 +279,7 @@ it('Knowledge Manager: what was told stays when no model can be asked', async ()
 });
 
 it('Knowledge Manager: a page can cite one Item of the shared work behind it', async () => {
+  // Scope And Relationships
   play(() => finish('Nothing had to change.'));
   const { threadId } = ok(await call('knowledge.maintain', { instruction: 'Look.' }));
   const [item] = ok(await call('thread.items', { threadId })).items;
@@ -252,23 +290,87 @@ it('Knowledge Manager: a page can cite one Item of the shared work behind it', a
   expect(await read('beach')).toContain(item.id);
 });
 
-it('Knowledge Manager: a run that a crash cut off has failed, and its model is not asked again', async () => {
+it('Knowledge Manager: a run that a crash cut off stays the same failure, whatever people edit later', async () => {
+  // A-PRT-105; KM runtime, caller cancellation: a restart never replays a model run.
   const requestId = randomUUID();
-  const input = { instruction: 'Look at everything.' };
+  const input = { content: 'The mill burned down in June.' };
+  const { notebookRevision } = await pages();
   provider.answer = () => ({ text: 'Thinking', hold: true });
-  const asked = send('knowledge.maintain', requestId, input).catch(() => null);
+  const asked = send('knowledge.tell', requestId, input).catch(() => null);
   await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
   await core.kill();
   await asked;
   core = await start();
-  expect(ok(await send('knowledge.maintain', requestId, input))).toMatchObject({
+  const failed = ok(await send('knowledge.tell', requestId, input));
+  expect(failed).toMatchObject({
     outcome: 'failed',
-    summary: expect.stringContaining('server stopped'),
+    notebookRevision,
+    summary: expect.stringMatching(/server stopped.*source:ks_/),
   });
+  await write('unrelated', 'Unrelated', 'A later edit of a person.');
+  expect((await pages()).notebookRevision).not.toBe(notebookRevision);
+  expect(ok(await send('knowledge.tell', requestId, input))).toEqual(failed);
   expect(provider.requests).toHaveLength(1);
 });
 
+it('Knowledge Manager: nothing takes the place of its archived Thread', async () => {
+  // Knowledge Engine: one maintenance Thread is the work record. KM runtime, maintain: an unavailable
+  // Thread is recovery_required.
+  play(() => finish('Nothing had to change.'));
+  const { threadId } = ok(await call('knowledge.maintain', { instruction: 'Look.' }));
+  expect(await maintenanceThread()).toBe(threadId);
+  ok(await call('thread.update', { threadId, name: 'Care of the notebook', status: 'archived' }));
+  expect(await call('knowledge.maintain', { instruction: 'Look again.' })).toMatchObject({
+    status: 409,
+    body: { code: 'recovery_required' },
+  });
+  expect(await maintenanceThread()).toBe(threadId);
+  expect(provider.requests).toHaveLength(1);
+  ok(await call('thread.update', { threadId, status: 'active' }));
+  play(() => finish('Nothing had to change.'));
+  expect(ok(await call('knowledge.maintain', { instruction: 'Look again.' })).threadId).toBe(
+    threadId
+  );
+});
+
+it('Knowledge Manager: gets nothing that came from a Thread for some members only', async () => {
+  // A-POL-30, A-POL-54; Invariants of docs/core/knowledge.md
+  const { workspaceId, owner } = team;
+  const shared = { name: 'Small circle', visibility: 'workspace' };
+  const { id: originatingThreadId } = ok(await call('thread.create', shared));
+  const source = { kind: 'transcript', title: 'Notes', content: 'The vault is under the stairs.' };
+  const { source: kept } = ok(
+    await call('knowledge.source.register', { ...source, originatingThreadId })
+  );
+  const { notebookRevision: baseRevision } = await pages();
+  const content = text('vault', source.content).replace(
+    'source_refs: []',
+    `source_refs: ["source:${kept.id}@${kept.contentDigest}"]`
+  );
+  const summary = 'Add vault';
+  ok(await call('knowledge.notebook.create', { baseRevision, path: 'vault.md', summary, content }));
+  /** What a run gets of the page and of its Source, for a person who may read both. */
+  const got = async () => {
+    let task: Any;
+    play((_, request) => {
+      task = given(request);
+      return finish('Nothing had to change.');
+    });
+    ok(await call('knowledge.maintain', { instruction: 'Look.', sourceIds: [kept.id] }));
+    return {
+      page: task.pages.some(({ path }: Any) => path === 'vault.md'),
+      source: task.sources[0].isAvailable,
+    };
+  };
+  expect(await got()).toEqual({ page: true, source: true });
+  await restrictThread(core, workspaceId, owner, { target: originatingThreadId, readers: [owner] });
+  expect(await got()).toEqual({ page: false, source: false });
+  expect(await read('vault')).toContain('under the stairs');
+});
+
 it('Knowledge Manager: publishes on the authority that the Workspace gave, except protected and removed pages', async () => {
+  // Automatic Learning And Evidence Assessment: the delegation governs publication, and edits of
+  // people since the run before are inputs.
   await core.stop();
   const path = join(team.dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
   const config = JSON.parse(await readFile(path, 'utf8'));
@@ -313,6 +415,7 @@ it('Knowledge Manager: publishes on the authority that the Workspace gave, excep
 });
 
 it('Knowledge Manager: does not use its edits when a person changed the notebook meanwhile', async () => {
+  // Automatic Learning And Evidence Assessment: publication on a stale base fails.
   let isHeld = false;
   provider.answer = (request) => {
     const result = lastToolResult(request);

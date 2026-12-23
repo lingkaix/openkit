@@ -214,7 +214,11 @@ it('A3 settles a stopping Agent in the same write as its Turn', async () => {
 
 it('A4 enforces a closed Thread on first start and on replay', async () => {
   const { seed, agent, start, turn } = await setup();
-  const closed = { ...caller, closed: { threadIds: [turn.threadId], workspaceIds: [] } };
+  const threadIds = [turn.threadId];
+  const closed = {
+    ...caller,
+    closed: { threadIds, restrictedThreadIds: threadIds, workspaceIds: [] },
+  };
   seed('Stopped');
   await expect(start({ caller: closed })).rejects.toMatchObject({
     code: 'workspace_access_denied',

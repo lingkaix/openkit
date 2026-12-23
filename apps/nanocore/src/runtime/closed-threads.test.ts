@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { listArtifacts } from '../artifacts.js';
+import { contentMount } from '../storage/content-body.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { knowledgeWorkOperations } from './knowledge-work-operations.js';
 import { openThread } from './thread-commands.js';
 import {
   getThread,
@@ -59,7 +63,11 @@ it.each([false, true])(
     const open = await shared('Open');
     const closed = await shared('Closed');
     const child = await below(closed);
-    const reader = as(admin, { threadIds: [closed], workspaceIds: [] });
+    const reader = as(admin, {
+      threadIds: [closed],
+      restrictedThreadIds: [closed],
+      workspaceIds: [],
+    });
     expect((await listThreads(reader)).map(({ id }) => id)).toEqual([open]);
     for (const id of [closed, child])
       await expect(getThread(reader, id)).rejects.toThrow('Thread not found');
@@ -68,10 +76,54 @@ it.each([false, true])(
 
 it('leaves every Thread out while the Policy of the Workspace cannot be read', async () => {
   const id = await shared('Open');
-  const reader = as(true, { threadIds: [], workspaceIds: [fixture.workspaceId] });
+  const reader = as(true, {
+    threadIds: [],
+    restrictedThreadIds: [],
+    workspaceIds: [fixture.workspaceId],
+  });
   expect(await listThreads(reader)).toEqual([]);
   expect(await listArtifacts(reader)).toEqual([]);
   await expect(getThread(reader, id)).rejects.toThrow('Thread not found');
+});
+
+it('keeps what a Thread for some members only asks and tells away from the other members', async () => {
+  // A-POL-54: the member who asks may read the Thread, and that is not enough.
+  const everybody = await shared('Everybody');
+  const restricted = await shared('Some members');
+  const { caller, owner, dataRoot } = as(false, {
+    threadIds: [],
+    restrictedThreadIds: [restricted],
+    workspaceIds: [],
+  });
+  const target = await workspaceTarget(dataRoot, fixture.workspaceId, { access: 'write' });
+  const client = getCoreStorageClient(dataRoot);
+  const ask = async (threadId: string) => {
+    const ids = { threadId: allocateEntityId('th'), turnId: allocateEntityId('tu') };
+    await client.write(target, knowledgeWorkOperations.ops.start, { ...work(threadId), ...ids });
+    return (await getThread(core(), ids.threadId)).visibility;
+  };
+  const tell = (threadId: string) =>
+    client.write(target, knowledgeWorkOperations.ops.maintain, {
+      ...work(threadId),
+      command: 'knowledge.tell',
+      requestId: randomUUID(),
+      conditions: { content: 'A heron.' },
+      notebookRevision: 'a'.repeat(40),
+    });
+  const work = (threadId: string) => ({
+    owner,
+    caller,
+    contentRoot: contentMount(dataRoot, owner).root,
+    actor: { kind: 'user' as const, id: USER },
+    name: 'Knowledge',
+    request: 'A heron.',
+    asking: { threadId },
+    captureCoverage: { scope: 'server' as const, value: 'off' as const },
+  });
+  expect(await ask(everybody)).toBe('workspace');
+  expect(await ask(restricted)).toBe('private');
+  await expect(tell(restricted)).rejects.toMatchObject({ code: 'shared_conversation_required' });
+  await expect(tell(everybody)).resolves.toMatchObject({ replayed: false });
 });
 
 it('finds every Thread below a named one, with its ancestors', async () => {

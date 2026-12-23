@@ -6,7 +6,6 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import {
   type AssistantRefusal,
   answerWithModel,
@@ -28,6 +27,7 @@ import { conversationAnswerId, KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/cor
 import {
   KNOWLEDGE_MAINTENANCE,
   knowledgeWorkOperations,
+  maintenanceEffectRequestId,
 } from '../runtime/knowledge-work-operations.js';
 import {
   getTurn,
@@ -65,10 +65,12 @@ import {
 } from './notebook-pages.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
 import {
+  ensureWorkspaceKnowledgeInitialized,
   mapKnowledgeError,
   type NotebookDelegation,
   proposeMaintainedNotebook,
   publishMaintainedNotebook,
+  readHeadOffMain,
 } from './workspace-knowledge-service.js';
 
 /*
@@ -119,9 +121,11 @@ const SUBMIT =
 /** One page of the copy: its text, or null when it is removed. */
 type Copy = Map<string, string | null>;
 
-/** The request id of everything that one run stores. A run stores each kind of thing at most once. */
-const effectRequestId = (turnId: string) =>
-  uuidv5(JSON.stringify(['knowledge-maintenance', turnId]));
+/** What a person reads when a run failed after it had kept what it was told. */
+const withKeptSource = (why: string, sourceId: string | null | undefined): string =>
+  sourceId && !why.includes(sourceId)
+    ? `${why} The information is kept as source:${sourceId}. Name this Source in knowledge.maintain to go on with it.`
+    : why;
 
 /** Changes one page of the copy. Returns why it cannot, or null. */
 function changePage(
@@ -195,7 +199,7 @@ export function createKnowledgeMaintenanceOperations(
     if (copy.size === 0) return { outcome: 'no-change', notebookRevision: baseRevision, summary };
     const maintained = {
       workspaceId,
-      requestId: effectRequestId(run.turn.id),
+      requestId: maintenanceEffectRequestId(run.turn.id),
       baseRevision,
       summary,
       changes: Object.fromEntries(copy),
@@ -362,15 +366,20 @@ export function createKnowledgeMaintenanceOperations(
     };
     if (context.caller.kind !== 'user') throw new Error('Maintenance belongs to a person.');
     const person = context.caller.userId;
+    let told: { readonly id: string; readonly contentDigest: string } | null = null;
+    // The Turn itself tells where the information is, so everybody who reads it can go on.
+    const failedWith = (failure: AssistantRefusal): AssistantRefusal => ({
+      ...failure,
+      explanation: withKeptSource(failure.explanation, told?.id),
+    });
     try {
       let information: object | null = null;
-      let told: { readonly id: string; readonly contentDigest: string } | null = null;
       if (command === 'knowledge.tell') {
         const origin = direct.work ?? { threadId: turn.threadId, turnId: turn.id };
         const { source } = await registerSource(
           {
             workspaceId,
-            requestId: effectRequestId(turn.id),
+            requestId: maintenanceEffectRequestId(turn.id),
             kind: 'document',
             title: input.content.trim().split('\n', 1)[0]?.slice(0, 120) || 'Information',
             content: input.content,
@@ -497,11 +506,11 @@ export function createKnowledgeMaintenanceOperations(
       const maintenance = copy.outcome();
       if (maintenance) return { kind: 'answered', text: maintenance.summary, maintenance };
       const failure = copy.failure();
-      if (failure) return failure;
-      return outcome.kind === 'refused' ? inTime(outcome) : outcome;
+      if (failure) return failedWith(failure);
+      return outcome.kind === 'refused' ? failedWith(inTime(outcome)) : outcome;
     } catch (error) {
       if (signal.aborted) throw error;
-      return refusalOf(error);
+      return failedWith(refusalOf(error));
     }
   }
 
@@ -523,7 +532,7 @@ export function createKnowledgeMaintenanceOperations(
     const effect = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       knowledgeStorageOperations.ops.maintenanceEffect,
-      { workspaceId, caller: history.caller, requestId: effectRequestId(turnId) }
+      { workspaceId, caller: history.caller, requestId: maintenanceEffectRequestId(turnId) }
     );
     const why = turn.error?.message ?? 'The run ended without a result.';
     const ids = { threadId: turn.threadId, turnId };
@@ -534,8 +543,14 @@ export function createKnowledgeMaintenanceOperations(
         notebookRevision: effect.notebookRevision,
         summary: `The notebook was changed before the run stopped. ${why}`,
       };
-    const notebookRevision =
-      effect.currentRevision ?? (await readNotebookPages(history, null)).revision;
+    // The notebook that is current now says nothing about this run.
+    const { baseRevision: notebookRevision } = effect;
+    if (!notebookRevision)
+      throw new OperationError(
+        'recovery_required',
+        'It is not known which notebook this request met. Inspect its Turn before a new request.',
+        409
+      );
     if (effect.proposalId)
       return {
         ...ids,
@@ -548,9 +563,7 @@ export function createKnowledgeMaintenanceOperations(
       ...ids,
       outcome: 'failed',
       notebookRevision,
-      summary: effect.sourceId
-        ? `${why} The information is kept as source:${effect.sourceId}. Name this Source in knowledge.maintain to go on with it.`
-        : why,
+      summary: withKeptSource(why, effect.sourceId),
     };
   }
 
@@ -563,6 +576,18 @@ export function createKnowledgeMaintenanceOperations(
     const { caller, actorRef, signal } = context;
     const { scope, work } = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
     const owner = { kind: 'workspace' as const, workspaceId };
+    const { head, workspaceName } = await readHeadOffMain(dataRoot, workspaceId, caller, {
+      signal,
+    });
+    const { notebookCommit: notebookRevision } =
+      head ??
+      (await ensureWorkspaceKnowledgeInitialized(
+        dataRoot,
+        workspaceId,
+        caller,
+        workspaceName,
+        signal
+      ));
     const { value: turn, replayed } = await getCoreStorageClient(dataRoot).write(
       await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
       knowledgeWorkOperations.ops.maintain,
@@ -572,6 +597,7 @@ export function createKnowledgeMaintenanceOperations(
         command: asked.command,
         requestId,
         conditions,
+        notebookRevision,
         contentRoot: contentMount(dataRoot, owner).root,
         actor: actorRef,
         name: KNOWLEDGE_MAINTENANCE,
