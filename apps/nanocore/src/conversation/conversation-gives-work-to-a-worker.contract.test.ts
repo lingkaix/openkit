@@ -1,0 +1,272 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  completeTurn,
+  endOfTask,
+  eventually,
+  type OutsideHost,
+  openWorkers,
+  seedWorkers,
+  WORKER_AGENT,
+  type WorkerSeed,
+  type WorkerTurn,
+} from '../test-support/outside-host.js';
+import { importFile } from '../test-support/workspace-content.js';
+
+/*
+ * A person gives work to a Worker from a conversation. This is how the Web app starts every Worker: as a
+ * new Task, with a Worker of the Workspace, or as the next message in the Thread of a Task.
+ */
+
+const NEW_TASK = 'new-task-worker';
+const OTHER_AGENT = 'agent_other_worker';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  const { dataRoot, administrator, workspaceId } = seed.team;
+  await arrangeConversationPolicy(dataRoot, administrator.userId);
+  const agents = join(dataRoot, 'config', 'agents');
+  const agent = JSON.parse(await readFile(join(agents, 'codex.agent.jsonc'), 'utf8'));
+  const other = { ...agent, id: OTHER_AGENT, displayName: 'Other Worker' };
+  await writeFile(join(agents, 'other.agent.jsonc'), JSON.stringify(other));
+  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  config.workspace.agents = [...(config.workspace.agents ?? []), { agentId: OTHER_AGENT }];
+  config.workspace.defaultAgentId = WORKER_AGENT;
+  await writeFile(path, JSON.stringify(config));
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+/** A person in one conversation. */
+async function writer(core: Core, visibility: 'private' | 'workspace') {
+  const { workspaceId, owner } = seed.team;
+  const call = (operation: string, input: object = {}, requestId?: string) =>
+    core.call(operation, { workspaceId, ...input }, owner.session, requestId);
+  const { id: threadId } = ok(await call('thread.create', { name: 'Talk', visibility }));
+  const targets = async (id: string = threadId) =>
+    ok(await call('conversation.targets', { threadId: id })).targets;
+  const submit = (input: object, requestId: string = randomUUID()) =>
+    call('conversation.submit', { threadId, targetRef: NEW_TASK, ...input }, requestId);
+  const threads = async () => ok(await call('thread.list')).items;
+  return { threadId, call, targets, submit, threads };
+}
+
+/** The Worker Turn that a message started, after its end. */
+async function workOf(
+  core: Core,
+  host: OutsideHost,
+  body: { turn: { id: string }; receivingThreadId: string }
+) {
+  const { workspaceId, owner } = seed.team;
+  const task = { workspaceId, threadId: body.receivingThreadId, turnId: body.turn.id };
+  const end = await endOfTask(core, host, task, owner);
+  const worker = host.turns.find(({ lineage }) => lineage.turnId === task.turnId) as WorkerTurn;
+  return { end, worker };
+}
+
+/** Holds each Worker in its Turn until the case lets it end. */
+function holdWorkers(host: OutsideHost) {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  host.worker = async (turn) => {
+    await held;
+    await completeTurn(turn);
+  };
+  return release;
+}
+
+describe('a new Task', () => {
+  it('runs in a shared Thread of its own, and the conversation shows where the work went', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { threadId, call, submit, threads } = await writer(core, 'workspace');
+    const reply = await submit({ input: 'Fix the build.\nIt fails on Linux.' });
+    expect(reply).toMatchObject({
+      status: 202,
+      body: {
+        outcome: 'accepted',
+        handoff: null,
+        originatingThreadId: threadId,
+        targetRef: NEW_TASK,
+        turn: { agentId: WORKER_AGENT },
+      },
+    });
+    const { receivingThreadId, turn } = reply.body;
+    expect(
+      (await threads()).find(({ id }: { id: string }) => id === receivingThreadId)
+    ).toMatchObject({
+      name: 'Fix the build.',
+      visibility: 'workspace',
+      parentThreadId: threadId,
+    });
+    const { end, worker } = await workOf(core, host, reply.body);
+    expect(end.status).toBe('completed');
+    expect(worker.input).toContain('Fix the build.\nIt fails on Linux.');
+
+    const shown = ok(await call('thread.items', { threadId })).items;
+    expect(shown).toMatchObject([
+      { type: 'user-message', text: 'Fix the build.\nIt fails on Linux.' },
+      { type: 'status', title: 'Task Mode handoff', causationId: turn.id },
+    ]);
+  });
+
+  it('starts one Worker for one request, also when the request comes again', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { submit, threads } = await writer(core, 'workspace');
+    const requestId = randomUUID();
+    const first = await submit({ input: 'Do it once.' }, requestId);
+    await workOf(core, host, first.body);
+    const count = (await threads()).length;
+    const again = await submit({ input: 'Do it once.' }, requestId);
+    expect(again.status).toBe(202);
+    expect(again.body).toMatchObject({
+      receivingThreadId: first.body.receivingThreadId,
+      turn: { id: first.body.turn.id },
+    });
+    for (const change of [{ input: 'Do it twice.' }, { targetRef: 'internal-role:assistant' }])
+      expect(await submit({ input: 'Do it once.', ...change }, requestId)).toMatchObject({
+        status: 409,
+        body: { code: 'idempotency_key_conflict' },
+      });
+    expect(host.turns).toHaveLength(1);
+    expect(await threads()).toHaveLength(count);
+  });
+
+  it('takes nothing out of a private conversation before the person confirms it', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { submit, threads } = await writer(core, 'private');
+    const count = (await threads()).length;
+    expect(await submit({ input: 'Tell everybody.' })).toMatchObject({
+      status: 403,
+      body: { code: 'file_handoff_confirmation_required' },
+    });
+    expect(await threads()).toHaveLength(count);
+    expect(host.turns).toEqual([]);
+
+    const reply = await submit({ input: 'Tell everybody.', fileHandoffConfirmed: true });
+    expect(reply.status).toBe(202);
+    expect((await workOf(core, host, reply.body)).end.status).toBe('completed');
+  });
+
+  it('shows the Artifacts that the person points to', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { call, submit } = await writer(core, 'workspace');
+    const { workspaceId, owner } = seed.team;
+    const file = { title: 'Notes', bytes: 'The door is blue.' };
+    const { artifactId } = ok(await importFile(core, workspaceId, file, owner.session));
+    const artifactRefs = [{ artifactId, artifactVersion: 1 }];
+    const { body } = await submit({ input: 'Read this.', artifactRefs });
+    await workOf(core, host, body);
+    const shown = ok(await call('thread.items', { threadId: body.receivingThreadId })).items;
+    expect(shown).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'artifact-reference', artifactId, artifactVersion: 1 }),
+      ])
+    );
+    const missing = [{ artifactId, artifactVersion: 2 }];
+    expect((await submit({ input: 'Read this.', artifactRefs: missing })).status).toBe(404);
+    expect(host.turns).toHaveLength(1);
+  });
+
+  it('needs words that say what to do', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { submit } = await writer(core, 'workspace');
+    const { workspaceId, owner } = seed.team;
+    const file = { title: 'Notes', bytes: 'The door is blue.' };
+    const { artifactId } = ok(await importFile(core, workspaceId, file, owner.session));
+    const artifactRefs = [{ artifactId, artifactVersion: 1 }];
+    expect((await submit({ input: ' ', artifactRefs })).status).toBe(400);
+    expect(host.turns).toEqual([]);
+  });
+
+  it('starts after Core stopped before the Host was there', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { submit } = await writer(core, 'workspace');
+    await host.disconnect();
+    const { body } = await submit({ input: 'Wait for the Host.' });
+    await core.kill();
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const task = { workspaceId, threadId: body.receivingThreadId, turnId: body.turn.id };
+    expect((await endOfTask(next, host, task, owner)).status).toBe('completed');
+    expect(host.turns).toHaveLength(1);
+  });
+});
+
+it('starts exactly the Worker of the Workspace that the person chose', async () => {
+  const { core, host } = await openWorkers(seed);
+  const { submit, targets } = await writer(core, 'workspace');
+  const chosen = (await targets()).find(({ kind }: { kind: string }) => kind === 'warm-worker');
+  expect(chosen).toMatchObject({ label: 'Other Worker', availability: 'available' });
+  const reply = await submit({ input: 'Do it your way.', targetRef: chosen.targetRef });
+  expect(reply).toMatchObject({ status: 202, body: { turn: { agentId: OTHER_AGENT } } });
+  const { end, worker } = await workOf(core, host, reply.body);
+  expect(end.status).toBe('completed');
+  expect(worker.package.agent.agentId).toBe(OTHER_AGENT);
+});
+
+describe('the Worker of a Thread', () => {
+  it('gets the next message in the same Thread, and keeps its name between messages', async () => {
+    const { core, host } = await openWorkers(seed);
+    const release = holdWorkers(host);
+    const { submit, targets, threads } = await writer(core, 'workspace');
+    const { body } = await submit({ input: 'Begin.' });
+    const threadId = body.receivingThreadId;
+    const here = async () =>
+      (await targets(threadId)).find(({ kind }: { kind: string }) => kind === 'running-worker');
+    await eventually('the Worker', async () => host.turns[0], host);
+    const busy = await here();
+    expect(busy).toMatchObject({ availability: 'busy', activeTurnId: body.turn.id });
+    const { targetRef } = busy;
+    expect(await submit({ threadId, targetRef, input: 'Go on.' })).toMatchObject({
+      status: 409,
+      body: { code: 'target_busy' },
+    });
+
+    release();
+    const first = await workOf(core, host, body);
+    expect(await here()).toMatchObject({
+      targetRef,
+      availability: 'available',
+      activeTurnId: null,
+    });
+    const count = (await threads()).length;
+    const reply = await submit({ threadId, targetRef, input: 'Go on.' });
+    expect(reply).toMatchObject({ status: 202, body: { receivingThreadId: threadId } });
+    const second = await workOf(core, host, reply.body);
+    expect(second.end.status).toBe('completed');
+    expect(second.worker.input).toContain('Go on.');
+    expect(second.worker.place.session.resume).toMatchObject({
+      locator: first.worker.lineage.launchId,
+    });
+    expect(await threads()).toHaveLength(count);
+  });
+
+  it('is not there in a Thread where no Worker has worked', async () => {
+    const { core } = await openWorkers(seed);
+    const { threadId, submit, targets } = await writer(core, 'workspace');
+    expect((await targets()).map(({ kind }: { kind: string }) => kind)).not.toContain(
+      'running-worker'
+    );
+    const targetRef = `running-worker:${threadId}:${WORKER_AGENT}`;
+    expect(await submit({ input: 'Go on.', targetRef })).toMatchObject({
+      status: 409,
+      body: { code: 'target_missing' },
+    });
+  });
+});

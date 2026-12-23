@@ -103,6 +103,10 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'A Task needs a Thread that the whole Workspace can see.',
   },
+  private_artifact: {
+    status: 409,
+    message: 'This Artifact is from a private conversation, so a Task cannot get it.',
+  },
   steer_target_stale: {
     status: 409,
     message: 'The Turn does not run any more, so its Worker cannot take this instruction.',

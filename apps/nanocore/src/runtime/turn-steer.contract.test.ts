@@ -198,7 +198,11 @@ describe('one instruction on its way', () => {
     // The result outlives the Turn, and the ended Turn takes nothing new.
     expect(await steer(task, 'Look at the tests', requestId)).toMatchObject(TAKEN);
     expect(await steer(task, 'Too late')).toMatchObject(refusedAs('steer_target_stale'));
-    expect(await runningWorker(task, owner)).toBeUndefined();
+    expect(await runningWorker(task, owner)).toMatchObject({
+      availability: 'available',
+      activeTurnId: null,
+      steerAvailability: 'unavailable',
+    });
   });
 
   it('is refused when its person loses access before the Worker fetches it', async () => {

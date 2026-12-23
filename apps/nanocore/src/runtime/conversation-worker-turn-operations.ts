@@ -1,0 +1,286 @@
+import type { Item, Thread } from '@openkit/protocol';
+import { deriveEntityId } from '@openkit/protocol';
+import {
+  defineOwnerStorageOperations,
+  type ReceiptDescriptor,
+  type StorageReadContext,
+  type StorageReadTx,
+  type StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
+import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
+import {
+  type ConversationMessageContent,
+  messageSemantics,
+  parseMessageContent,
+  personMessage,
+  selectedArtifacts,
+  selectionItemIds,
+  selectionItems,
+} from './conversation-turn-operations.js';
+import { conversationMessageId } from './core-run-turns.js';
+import { putItems } from './history-items.js';
+import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
+import {
+  readThreadRow,
+  readTurnRow,
+  type ThreadRow,
+  type TurnMetadata,
+} from './history-records.js';
+import { createThread, createTurn, endTurn } from './history-turns.js';
+import {
+  audit,
+  parseCommand,
+  refuse,
+  type ThreadCommandRequest,
+  text,
+  visibleThread,
+  writerOf,
+} from './thread-command-operations.js';
+import {
+  admitWorkerTurn,
+  admitWorkerTurnEffects,
+  parseWorkerTurnFacts,
+  type WorkerTurnFacts,
+} from './turn-command-operations.js';
+
+/** The message of a person to a Worker, sent from a conversation. */
+export interface GiveToWorkerInput extends ThreadCommandRequest, ConversationMessageContent {
+  readonly userId: string;
+  /** The Thread that the person writes in. */
+  readonly threadId: string;
+  /** A new Task has a Thread of its own. Without it, the Worker of this Thread goes on. */
+  readonly newTask: boolean;
+  /** What the admission decided, or null to ask only whether this message was sent before. */
+  readonly facts: WorkerTurnFacts | null;
+}
+
+/** The name of a Task shows how it begins. */
+const NAME_LENGTH = 120;
+
+/** What identifies the records of one message, wherever it is asked for. */
+function placesOf({ userId, threadId, requestId, newTask }: GiveToWorkerInput) {
+  const id = (kind: 'th' | 'tu', part: string) =>
+    deriveEntityId(kind, ['conversation-worker', part, userId, threadId, requestId]);
+  return {
+    threadId: newTask ? id('th', 'task') : threadId,
+    turnId: id('tu', 'work'),
+    /** The Turn that shows in the conversation where the work went. */
+    originTurnId: newTask ? id('tu', 'origin') : null,
+  };
+}
+
+const handoffItemId = (originTurnId: string) =>
+  deriveEntityId('it', ['conversation-handoff', originTurnId]);
+
+const completeItem = (id: string): LifecycleEffect => ({
+  object: 'Item',
+  subjectKey: { id },
+  endsIn: ['Complete'],
+});
+
+/** The Thread that the person writes in. A private one takes messages of its own person only. */
+function writtenThread(tx: StorageReadTx, input: GiveToWorkerInput): ThreadRow {
+  const row = visibleThread(tx, input, input.threadId);
+  const { visibility, privateOwnerUserId, entryPath } = row.thread;
+  if (visibility === 'private' && privateOwnerUserId !== input.userId)
+    return refuse('not_found', 'thread-owner');
+  return entryPath === 'conversation' ? row : refuse('invalid_request', 'thread-entry-path');
+}
+
+/** An Artifact of a private conversation stays there (`A-POL-53`). */
+function requireSharable(
+  tx: StorageReadTx,
+  { owner }: GiveToWorkerInput,
+  artifacts: ReturnType<typeof selectedArtifacts>
+): void {
+  for (const { origin } of artifacts)
+    if (
+      origin.kind === 'turn-output' &&
+      readThreadRow(tx, owner, origin.threadId)?.thread.visibility !== 'workspace'
+    )
+      refuse('private_artifact', 'artifact-thread');
+}
+
+/**
+ * Accepts the message of a person to a Worker.
+ *
+ * A new Task gets a shared Thread of its own, linked to the conversation, and the conversation shows
+ * where the work went. Everything commits together with the queued Worker Turn, so no Task exists that
+ * its conversation does not know. Nothing runs yet: Execution takes the Turn over after the commit.
+ */
+export const conversationWorkerTurnOperations = defineOwnerStorageOperations('History', {
+  give: {
+    kind: 'write',
+    op: 'history.conversation.give-to-worker',
+    families: ['workspace'],
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    bindSubject: (input: GiveToWorkerInput) => historyDbKey(input.owner),
+    effects: ({ tx }: StorageReadContext, input: GiveToWorkerInput): LifecycleEffect[] => {
+      const { threadId, turnId, originTurnId } = placesOf(input);
+      if (!input.facts) return [];
+      return [
+        ...(originTurnId
+          ? [
+              {
+                object: 'Turn',
+                subjectKey: { id: originTurnId },
+                endsIn: ['Completed'],
+              } satisfies LifecycleEffect,
+              completeItem(conversationMessageId(originTurnId)),
+              completeItem(handoffItemId(originTurnId)),
+            ]
+          : []),
+        ...admitWorkerTurnEffects(
+          { ...input, tx },
+          { id: turnId, threadId, triggerActor: input.actor },
+          input.facts
+        ),
+        ...selectionItemIds(input, turnId).map(completeItem),
+      ];
+    },
+    validateInput: (payload: unknown): GiveToWorkerInput => {
+      const request = parseCommand(payload);
+      const userId = text(payload, 'userId');
+      if (request.caller.kind !== 'user' || request.caller.userId !== userId)
+        refuse('invalid_request', 'user');
+      const { facts, newTask } = payload as Partial<GiveToWorkerInput>;
+      return {
+        ...request,
+        ...parseMessageContent(payload),
+        userId,
+        threadId: text(payload, 'threadId'),
+        newTask: newTask === true,
+        facts: facts ? parseWorkerTurnFacts({ ...facts, text: text(payload, 'text') }) : null,
+      };
+    },
+    authorize: authorizeHistoryCaller,
+    validateOutput: (value: unknown) => value as TurnMetadata,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: GiveToWorkerInput) => placesOf(input).turnId,
+      key: (turn: TurnMetadata) => turn.id,
+      project: (tx: StorageReadTx, input: GiveToWorkerInput) => {
+        writtenThread(tx, input);
+        const { threadId, turnId } = placesOf(input);
+        visibleThread(tx, input, threadId);
+        return readTurnRow(tx, input.owner, turnId)?.turn ?? refuse('not_found', 'turn');
+      },
+    },
+    receipt: {
+      mode: 'required',
+      // The same command as a message to the Assistant: one request has one target.
+      commandName: 'conversation.submit',
+      keyFromInput: (input: GiveToWorkerInput): ReceiptDescriptor => ({
+        requestId: input.requestId,
+        scope: {
+          actorId: input.userId,
+          workspaceId: input.owner.workspaceId,
+          threadId: input.threadId,
+        },
+        semanticInput: messageSemantics(input),
+        responseKind: 'turn',
+        responseId: placesOf(input).turnId,
+      }),
+      authorizeReplay: authorizeHistoryCaller,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: GiveToWorkerInput) =>
+        // The Turn shows the message, not every condition that the person set for it.
+        readTurnRow(tx, input.owner, placesOf(input).turnId) ? 'key-used' : 'never-happened',
+    },
+    handler: (ctx: StorageWriteContext, input: GiveToWorkerInput): void => {
+      const { tx, now } = ctx;
+      const { owner, actor, facts } = input;
+      if (!facts) refuse('invalid_request', 'facts');
+      const writer = writerOf(ctx, input);
+      const written = writtenThread(tx, input);
+      const { threadId, turnId, originTurnId } = placesOf(input);
+      const artifacts = selectedArtifacts(tx, input);
+      if (originTurnId || written.thread.visibility === 'workspace')
+        requireSharable(tx, input, artifacts);
+
+      if (originTurnId) {
+        createTurn(writer, written, {
+          turn: {
+            id: originTurnId,
+            owner,
+            threadId: input.threadId,
+            triggerActor: actor,
+            triggerSource: { kind: 'user-input', summary: null },
+            error: null,
+            agentId: null,
+            agentProfileId: null,
+            configVersion: null,
+            startedAt: now,
+            completedAt: null,
+            durationMs: null,
+          },
+          preview: input.text.slice(0, NAME_LENGTH),
+          start: true,
+          captureCoverage: facts.captureCoverage,
+        });
+        const handoff: Item = {
+          id: handoffItemId(originTurnId),
+          owner,
+          threadId: input.threadId,
+          turnId: originTurnId,
+          type: 'status',
+          status: 'completed',
+          level: 'info',
+          // The Web app finds the Task of this Item by its title and its cause.
+          title: 'Task Mode handoff',
+          summary: `Work directed to Thread ${threadId}.`,
+          causationId: turnId,
+          createdAt: now,
+          completedAt: now,
+        };
+        endTurn(writer, originTurnId, {
+          outcome: 'completed',
+          completedAt: now,
+          items: [
+            personMessage(input, { threadId: input.threadId, turnId: originTurnId, at: now }),
+            handoff,
+          ],
+        });
+        createThread(writer, taskThread(input, written.thread, threadId, now));
+      }
+
+      admitWorkerTurn(
+        writer,
+        visibleThread(tx, input, threadId),
+        {
+          id: turnId,
+          triggerActor: actor,
+          triggerSource: { kind: 'handoff', summary: 'Task Worker handoff.' },
+        },
+        facts,
+        input.ingress
+      );
+      putItems(writer, turnId, selectionItems(input, artifacts, { threadId, turnId, at: now }));
+      audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);
+    },
+  },
+});
+
+/** The Thread of a new Task. The whole Workspace sees it, whoever started it (`A-POL-53`). */
+function taskThread(
+  { owner, text: words }: GiveToWorkerInput,
+  from: Thread,
+  id: string,
+  now: string
+): Thread {
+  const name = (words.trim().split(/\r?\n/, 1)[0] ?? '').slice(0, NAME_LENGTH);
+  return {
+    id,
+    owner,
+    name,
+    preview: name,
+    status: 'active',
+    entryPath: 'conversation',
+    threadSource: 'worker',
+    parentThreadId: from.id,
+    visibility: 'workspace',
+    segment: 0,
+    segmentation: DEFAULT_THREAD_SEGMENTATION,
+    createdAt: now,
+    updatedAt: now,
+  };
+}

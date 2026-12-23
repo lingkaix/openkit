@@ -1,4 +1,4 @@
-import type { Thread, Turn, UserMessageItemSchema } from '@openkit/protocol';
+import type { Item, Thread, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId } from '@openkit/protocol';
 import type { z } from 'zod';
 import { artifactReference, requireArtifactVersion } from '../artifact-storage-operations.js';
@@ -30,6 +30,7 @@ import {
   parseHistoryRequest,
 } from './history-operations.js';
 import {
+  listTurnRowsBefore,
   listUnfinishedTurnRows,
   readActiveTurnRow,
   readThreadRow,
@@ -50,8 +51,22 @@ import {
 
 type CaptureCoverage = z.infer<typeof StoredCaptureCoverageV1Schema>;
 
+/** What a person sends in a conversation, whoever receives it. */
+export interface ConversationMessageContent {
+  readonly text: string;
+  readonly logicalModelId: string | null;
+  readonly targetRef: string;
+  readonly reasoningEffort?: Turn['reasoningEffort'];
+  /** The Artifact versions that the person points to. The Turn shows each of them. */
+  readonly artifacts?: readonly ArtifactSelection[] | undefined;
+  /** What else the person asked for. It is not stored, but a repeat must ask for the same. */
+  readonly conditions?: Readonly<Record<string, unknown>> | undefined;
+  /** Directory of the Workspace's files, in which the versions are kept. */
+  readonly workspaceRoot: string;
+}
+
 /** One message of a person to an Assistant that Core itself runs. */
-export interface SubmitConversationInput extends ThreadCommandRequest {
+export interface SubmitConversationInput extends ThreadCommandRequest, ConversationMessageContent {
   readonly userId: string;
   /** The kind of conversation. A Thread of another kind cannot take this message. */
   readonly entryPath: Thread['entryPath'];
@@ -60,17 +75,7 @@ export interface SubmitConversationInput extends ThreadCommandRequest {
   /** Name of the Thread, if one opens. */
   readonly name: string;
   readonly agentId: string;
-  readonly text: string;
-  readonly logicalModelId: string | null;
-  readonly targetRef: string;
   readonly captureCoverage: CaptureCoverage;
-  readonly reasoningEffort?: Turn['reasoningEffort'];
-  /** The Artifact versions that the person points to. The Turn shows each of them. */
-  readonly artifacts?: readonly ArtifactSelection[] | undefined;
-  /** What else the person asked for. It is not stored, but a repeat must ask for the same. */
-  readonly conditions?: Readonly<Record<string, unknown>> | undefined;
-  /** Directory of the Workspace's files, in which the versions are kept. */
-  readonly workspaceRoot: string;
 }
 
 export interface ArtifactSelection {
@@ -88,6 +93,8 @@ export interface ConversationPlace {
   readonly assistantAnswered: boolean;
   /** The Turn that has not ended, when there is one. */
   readonly activeTurn: TurnMetadata | null;
+  /** The last Turn of a Worker. Its Agent is the Worker of this Thread. */
+  readonly workerTurn: TurnMetadata | null;
 }
 
 /** What identifies one message, wherever it is asked for. */
@@ -107,14 +114,85 @@ export function conversationTurnId(input: MessageIdentity): string {
   return deriveEntityId('tu', [entryPath, userId, conversationThreadId(input), requestId]);
 }
 
+/** Reads what a person sends. */
+export function parseMessageContent(payload: unknown): ConversationMessageContent {
+  const { logicalModelId, reasoningEffort, artifacts, conditions } =
+    payload as Partial<ConversationMessageContent>;
+  const effort = StoredTurnPayloadV1Shape.reasoningEffort.safeParse(reasoningEffort);
+  if (!effort.success) return refuse('invalid_request', 'reasoning-effort');
+  const ids = (artifacts ?? []).map((one) => `${one.artifactId}:${one.artifactVersion}`);
+  if (new Set(ids).size !== ids.length) return refuse('invalid_request', 'artifacts');
+  return {
+    text: String((payload as { text?: unknown }).text ?? ''),
+    logicalModelId: logicalModelId == null ? null : text(payload, 'logicalModelId'),
+    targetRef: text(payload, 'targetRef'),
+    workspaceRoot: text(payload, 'workspaceRoot'),
+    ...(effort.data === undefined ? {} : { reasoningEffort: effort.data }),
+    ...(ids.length > 0 ? { artifacts } : {}),
+    ...(conditions && Object.keys(conditions).length > 0 ? { conditions } : {}),
+  };
+}
+
+/** What a repeat of a message must name again. It is one form, so another target is another message. */
+export const messageSemantics = (message: ConversationMessageContent) => ({
+  input: message.text,
+  logicalModelId: message.logicalModelId,
+  targetRef: message.targetRef,
+  ...(message.reasoningEffort ? { reasoningEffort: message.reasoningEffort } : {}),
+  ...(message.artifacts ? { artifacts: message.artifacts } : {}),
+  ...(message.conditions ? { conditions: message.conditions } : {}),
+});
+
+/** The Item that holds the words of a person in a Turn that Core itself runs. */
+export function personMessage(
+  { owner, actor, ingress, text: words }: ThreadCommandRequest & ConversationMessageContent,
+  { threadId, turnId, at }: ItemPlace
+): z.infer<typeof UserMessageItemSchema> {
+  return {
+    id: conversationMessageId(turnId),
+    owner,
+    threadId,
+    turnId,
+    type: 'user-message',
+    ingress: ingress ?? 'api',
+    status: 'completed',
+    actor,
+    text: words,
+    createdAt: at,
+    completedAt: at,
+  };
+}
+
+interface ItemPlace {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly at: string;
+}
+
 /** The Item that shows a selected version. Two versions of one Artifact have an Item each. */
-function selectionItemIds(input: SubmitConversationInput, turnId: string): string[] {
+export function selectionItemIds(
+  input: Pick<ConversationMessageContent, 'artifacts'>,
+  turnId: string
+): string[] {
   const selections = input.artifacts ?? [];
   return selections.map(({ artifactId, artifactVersion }, index) =>
     selections.findIndex((selection) => selection.artifactId === artifactId) === index
       ? artifactReferenceItemId(artifactId, turnId)
       : deriveEntityId('it', [artifactId, turnId, String(artifactVersion)])
   );
+}
+
+/** The Items that show the selected versions in a Turn. */
+export function selectionItems(
+  input: ThreadCommandRequest & ConversationMessageContent,
+  artifacts: ReturnType<typeof selectedArtifacts>,
+  place: ItemPlace
+): Item[] {
+  const ids = selectionItemIds(input, place.turnId);
+  return artifacts.map((artifact, index) => ({
+    ...artifactReference(artifact, { owner: input.owner, ...place }),
+    id: ids[index]!,
+  }));
 }
 
 /** The Thread of a message. A private one takes messages of its own person only. */
@@ -131,8 +209,28 @@ function conversationThread(tx: StorageReadTx, input: SubmitConversationInput): 
   return row;
 }
 
+/** The last Turn that a Worker had in a Thread. Core runs every Turn that it has words for itself. */
+function lastWorkerTurn(
+  tx: StorageReadTx,
+  owner: HistoryRequest['owner'],
+  threadId: string
+): TurnMetadata | null {
+  let before = Number.MAX_SAFE_INTEGER;
+  for (;;) {
+    const rows = listTurnRowsBefore(tx, owner, threadId, before, 20);
+    for (const { turn } of rows.toReversed())
+      if (turn.agentId && !isAnsweredByCore(tx, turn.id) && !isCoordinatorTurn(tx, turn.id))
+        return turn;
+    if (!rows[0]) return null;
+    before = rows[0].admissionOrder;
+  }
+}
+
 /** Reads the selected versions. One that this person may not see is reported as missing. */
-function selectedArtifacts(tx: StorageReadTx, input: SubmitConversationInput) {
+export function selectedArtifacts(
+  tx: StorageReadTx,
+  input: ThreadCommandRequest & ConversationMessageContent
+) {
   const request = {
     workspaceId: input.owner.workspaceId,
     caller: input.caller,
@@ -170,32 +268,21 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     },
     validateInput: (payload: unknown): SubmitConversationInput => {
       const request = parseCommand(payload);
-      const { threadId, logicalModelId, captureCoverage, reasoningEffort, artifacts, conditions } =
-        payload as Partial<SubmitConversationInput>;
+      const { threadId, captureCoverage } = payload as Partial<SubmitConversationInput>;
       const userId = text(payload, 'userId');
       if (request.caller.kind !== 'user' || request.caller.userId !== userId) {
         refuse('invalid_request', 'user');
       }
       const coverage = StoredCaptureCoverageV1Schema.safeParse(captureCoverage);
       if (!coverage.success) return refuse('invalid_request', 'capture-coverage');
-      const effort = StoredTurnPayloadV1Shape.reasoningEffort.safeParse(reasoningEffort);
-      if (!effort.success) return refuse('invalid_request', 'reasoning-effort');
-      const ids = (artifacts ?? []).map((one) => `${one.artifactId}:${one.artifactVersion}`);
-      if (new Set(ids).size !== ids.length) return refuse('invalid_request', 'artifacts');
       return {
         ...request,
-        workspaceRoot: text(payload, 'workspaceRoot'),
-        ...(effort.data === undefined ? {} : { reasoningEffort: effort.data }),
-        ...(ids.length > 0 ? { artifacts } : {}),
-        ...(conditions && Object.keys(conditions).length > 0 ? { conditions } : {}),
+        ...parseMessageContent(payload),
         userId,
         entryPath: text(payload, 'entryPath') as Thread['entryPath'],
         threadId: threadId == null ? null : text(payload, 'threadId'),
         name: text(payload, 'name'),
         agentId: text(payload, 'agentId'),
-        text: String((payload as { text?: unknown }).text ?? ''),
-        logicalModelId: logicalModelId == null ? null : text(payload, 'logicalModelId'),
-        targetRef: text(payload, 'targetRef'),
         captureCoverage: coverage.data,
       };
     },
@@ -221,14 +308,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
           workspaceId: input.owner.workspaceId,
           threadId: conversationThreadId(input),
         },
-        semanticInput: {
-          input: input.text,
-          logicalModelId: input.logicalModelId,
-          targetRef: input.targetRef,
-          ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-          ...(input.artifacts ? { artifacts: input.artifacts } : {}),
-          ...(input.conditions ? { conditions: input.conditions } : {}),
-        },
+        semanticInput: messageSemantics(input),
         responseKind: 'turn',
         responseId: conversationTurnId(input),
       }),
@@ -286,27 +366,11 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         start: false,
         captureCoverage: input.captureCoverage,
       });
-      const message: z.infer<typeof UserMessageItemSchema> = {
-        id: conversationMessageId(turnId),
-        owner,
-        threadId,
-        turnId,
-        type: 'user-message',
-        ingress: input.ingress ?? 'api',
-        status: 'completed',
-        actor,
-        text: input.text,
-        createdAt: now,
-        completedAt: now,
-      };
-      const itemIds = selectionItemIds(input, turnId);
+      const place = { threadId, turnId, at: now };
       // The message goes first: it is what tells that Core runs this Turn.
       putItems(writer, turnId, [
-        message,
-        ...artifacts.map((artifact, index) => ({
-          ...artifactReference(artifact, { owner, threadId, turnId, at: now }),
-          id: itemIds[index]!,
-        })),
+        personMessage(input, place),
+        ...selectionItems(input, artifacts, place),
       ]);
       startTurn(writer, turnId);
       audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);
@@ -329,6 +393,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         thread,
         assistantAnswered: hasAssistantAnswer(tx, thread.id),
         activeTurn: readActiveTurnRow(tx, input.owner, thread.id)?.turn ?? null,
+        workerTurn: lastWorkerTurn(tx, input.owner, thread.id),
       };
     },
   },

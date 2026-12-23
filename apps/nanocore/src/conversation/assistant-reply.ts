@@ -40,6 +40,17 @@ export interface AssistantMessage {
   readonly ingress?: ConversationMessage['ingress'];
 }
 
+/** What a person set for a message besides its content. A repeat must name the same. */
+export const conditionsOf = ({
+  fileInputs,
+  fileHandoffConfirmed,
+  workerStorageChoice,
+}: SubmitConversationRequest): Readonly<Record<string, unknown>> => ({
+  ...(fileInputs?.length ? { fileInputs } : {}),
+  ...(fileHandoffConfirmed ? { fileHandoffConfirmed } : {}),
+  ...(workerStorageChoice ? { workerStorageChoice } : {}),
+});
+
 /** The Personal Assistant: it answers in the private conversation, or in a shared one that exists. */
 export function createAssistantReplies(
   services: CoreServices,
@@ -136,7 +147,6 @@ export function createAssistantReplies(
     request,
     thread,
   }: AssistantMessage): ConversationMessage {
-    const { fileInputs, fileHandoffConfirmed, workerStorageChoice } = request;
     return {
       userId: actor.userId,
       actor: actorRef,
@@ -153,11 +163,7 @@ export function createAssistantReplies(
       captureCoverage: captureCoverageOf(runtimeConfig.current(), history.owner.workspaceId),
       reasoningEffort: request.reasoningEffort,
       ...(request.artifactRefs.length > 0 ? { artifacts: request.artifactRefs } : {}),
-      conditions: {
-        ...(fileInputs?.length ? { fileInputs } : {}),
-        ...(fileHandoffConfirmed ? { fileHandoffConfirmed } : {}),
-        ...(workerStorageChoice ? { workerStorageChoice } : {}),
-      },
+      conditions: conditionsOf(request),
     };
   }
 

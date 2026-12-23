@@ -16,12 +16,14 @@ import {
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { readConversationPlace } from '../runtime/conversation-turns.js';
+import type { TurnAdmission } from '../runtime/turn-admission.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
 import { readConversationNavigation } from './navigation.js';
 import { listConversationTargets } from './targets.js';
+import { createWorkerMessages } from './worker-messages.js';
 
 type Operations = FamilyImplementations<typeof CONVERSATION_OPERATION_DEFINITIONS>;
 
@@ -34,10 +36,12 @@ export function createConversationOperations(
   gateway: GatewayModule,
   turns: AssistantTurns,
   execution: TurnExecution | undefined,
+  admission: TurnAdmission,
   attention: AttentionSource
 ): Pick<Operations, 'conversation.navigation' | 'conversation.targets' | 'conversation.submit'> {
   const { dataRoot, runtimeConfig } = services;
   const assistant = createAssistantReplies(services, gateway, turns);
+  const workers = createWorkerMessages(admission);
 
   const historyOf = (workspaceId: string, { caller, signal }: AdmittedOperationContext) => ({
     ...workspaceHistory(dataRoot, workspaceId, caller),
@@ -107,12 +111,13 @@ export function createConversationOperations(
         authentication: context.authentication ?? null,
         ingress: context.ingress,
       };
+      const required = () => requireTarget(targetsOf(workspaceId, context, place), request);
       // A repeat gets the first result, also when the same message would be refused by now.
-      if (!(await assistant.isRepeat(message))) {
-        requireTarget(targetsOf(workspaceId, context, place), request);
-        if (request.targetRef !== ASSISTANT_TARGET_REF)
-          throw conflict('target_unavailable', 'This target takes no message from here now.');
+      if (request.targetRef !== ASSISTANT_TARGET_REF) {
+        context.observeSuccessStatus?.(202);
+        return workers.give(message, place.workerTurn?.agentId ?? null, required);
       }
+      if (!(await assistant.isRepeat(message))) required();
       const turn = await assistant.reply(message);
       return answered(turn, workspaceId, request.targetRef);
     },
@@ -125,7 +130,7 @@ function requireTarget(
   request: Parameters<Operations['conversation.submit']>[0] extends infer R
     ? Omit<R, 'workspaceId'>
     : never
-): void {
+): ConversationTargetCatalog['targets'][number] {
   const target = targets.find(({ targetRef }) => targetRef === request.targetRef);
   if (!target) throw conflict('target_missing', 'Conversation target no longer exists.');
   if (target.availability !== 'available')
@@ -139,7 +144,7 @@ function requireTarget(
       'model_not_allowed',
       'The selected logical model is not admitted for this target.'
     );
-  if (workerStorageChoice && target.kind !== 'new-task-worker')
+  if (workerStorageChoice && !['new-task-worker', 'warm-worker'].includes(target.kind))
     throw conflict(
       'worker_storage_choice_not_applicable',
       'Worker environment choice is not accepted for this conversation target.'
@@ -150,6 +155,7 @@ function requireTarget(
       'This server cannot take files with a message now. The message was not sent.',
       503
     );
+  return target;
 }
 
 /**

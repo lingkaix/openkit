@@ -1,3 +1,4 @@
+import { createTurnAdmission } from '../runtime/turn-admission.js';
 import type { SteerDeliveries } from '../runtime/turn-steer.js';
 import { createAgentsModule } from './agents.js';
 import { createAppUpdateModule } from './app-update.js';
@@ -43,6 +44,12 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     execution.capturedCall,
     () => [...steerDeliveries.keys()]
   );
+  const admission = createTurnAdmission(services, {
+    providerCredentialConfigured: gateway.providerCredentialConfigured,
+    subscriptionAccounts: gateway.providerSubscriptionAccountManager,
+    assistantTurns: assistant.turns,
+    execution: execution.turnExecution,
+  });
   const owners: readonly CoreModule[] = [
     createIdentityModule(services),
     createWorkspaceModule(services),
@@ -64,12 +71,19 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createEvaluationModule(services),
     createSupplyModule(services),
     assistant,
-    createTurnsModule(services, gateway, assistant.turns, execution.turnExecution, steerDeliveries),
+    createTurnsModule(
+      services,
+      admission,
+      assistant.turns,
+      execution.turnExecution,
+      steerDeliveries
+    ),
     createConversationsModule(
       services,
       gateway,
       assistant.turns,
       execution.turnExecution,
+      admission,
       history.attention
     ),
   ];

@@ -2,7 +2,7 @@ import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { listGates } from '../runtime/gate.js';
 import { projectTask } from '../runtime/task-projection.js';
-import { createTurnAdmission } from '../runtime/turn-admission.js';
+import type { TurnAdmission } from '../runtime/turn-admission.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import { createTurnSteering, type SteerDeliveries } from '../runtime/turn-steer.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
@@ -10,23 +10,16 @@ import { createWorkerOutcomeDelivery } from '../runtime/worker-outcome-delivery.
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { projectProductTurn } from '../turn-error-presentation.js';
 import type { CoreModule, CoreServices } from './core-module.js';
-import type { GatewayModule } from './gateway.js';
 import { authorityOf } from './history.js';
 
 /** Turn commands: they join History, the Agents, Worker execution and the Assistants. */
 export function createTurnsModule(
   services: CoreServices,
-  gateway: GatewayModule,
+  admission: TurnAdmission,
   assistantTurns: AssistantTurns,
   execution: TurnExecution | undefined,
   steerDeliveries: SteerDeliveries
 ): CoreModule {
-  const admission = createTurnAdmission(services, {
-    providerCredentialConfigured: gateway.providerCredentialConfigured,
-    subscriptionAccounts: gateway.providerSubscriptionAccountManager,
-    assistantTurns,
-    execution,
-  });
   const steerTurn = createTurnSteering(services, {
     assistantTurns,
     execution,

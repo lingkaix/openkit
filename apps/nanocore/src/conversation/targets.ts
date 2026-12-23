@@ -18,9 +18,23 @@ import { ASSISTANT_ROLE_ID, ASSISTANT_TARGET_REF } from './assistant-reply.js';
 type Target = ConversationTargetCatalog['targets'][number];
 
 export const NEW_TASK_TARGET_REF = 'new-task-worker';
+/** How the reference of a Worker of the Workspace begins. Its Agent and profile follow. */
+const WORKSPACE_WORKER = 'warm-worker';
+/** How the reference of the Worker of a Thread begins. The Thread and the Agent follow. */
+const THREAD_WORKER = 'running-worker';
 
 const NO_MODEL = 'No admitted logical model is configured.';
 const NO_WORKER = 'This server cannot run a Worker now.';
+
+/** Whether a reference names the Worker of a Thread. Every other Worker target starts a new Task. */
+export const isThreadWorker = (targetRef: string): boolean =>
+  targetRef.startsWith(`${THREAD_WORKER}:`);
+
+/** The Agent that the reference of a Worker of the Workspace names, or null for a new Task. */
+export function agentOfWorkspaceWorker(targetRef: string): string | null {
+  const [kind, agentId] = targetRef.split(':');
+  return kind === WORKSPACE_WORKER && agentId ? decodeURIComponent(agentId) : null;
+}
 
 /** This target runs nothing, so it cannot receive an instruction while it works. */
 const NOT_STEERABLE = {
@@ -79,7 +93,7 @@ export function listConversationTargets(
   };
 
   /** What an Agent offers here, and why it cannot start when it cannot. */
-  const workerSupply = (agentId: string | null | undefined) => {
+  const workerSupply = (agentId: string | null | undefined, selectedProfileId?: string | null) => {
     const manifest = snapshot.agentManifests.find(({ id }) => id === agentId);
     if (!manifest) return null;
     const { setup, diagnostics } = resolveAgentSetup(manifest, {
@@ -88,6 +102,7 @@ export function listConversationTargets(
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured,
       subscriptionAccounts: providerSubscriptionAccountManager,
+      selectedProfileId: selectedProfileId ?? null,
       workspaceId,
       ...(workspaceConfig ? { workspaceConfig } : {}),
       ...(userConfig ? { userConfig } : {}),
@@ -126,14 +141,30 @@ export function listConversationTargets(
     return [
       {
         ...facts,
-        targetRef: `warm-worker:${encodeURIComponent(agentId)}:${encodeURIComponent(facts.profileId ?? '')}`,
+        targetRef: `${WORKSPACE_WORKER}:${encodeURIComponent(agentId)}:${encodeURIComponent(facts.profileId ?? '')}`,
         kind: 'warm-worker',
         label: manifest.displayName,
         description: 'Reusable Worker supply configured for this Workspace.',
       },
     ];
   });
-  const running = place && runningWorker(place, execution, request);
+  const { workerTurn } = place ?? {};
+  const threadWorker = workerSupply(workerTurn?.agentId, workerTurn?.agentProfileId);
+  const ownWorker: Target[] =
+    place && threadWorker
+      ? [
+          {
+            ...threadWorker.facts,
+            // The same between messages, so that a person can write the next one while this one runs.
+            targetRef: `${THREAD_WORKER}:${encodeURIComponent(place.thread.id)}:${encodeURIComponent(threadWorker.manifest.id)}`,
+            kind: 'running-worker',
+            label: threadWorker.manifest.displayName,
+            description: 'The Worker of this Thread. It goes on with its earlier work.',
+            threadId: place.thread.id,
+            ...currentWork(place, execution, request),
+          },
+        ]
+      : [];
   const newTask: Target = {
     ...NOT_STEERABLE,
     ...availability('No default Worker is ready.'),
@@ -164,58 +195,41 @@ export function listConversationTargets(
   return {
     workspaceId,
     threadId,
-    targets: [
-      assistantTarget,
-      ...(running
-        ? [
-            {
-              ...running,
-              label:
-                snapshot.agentManifests.find(({ id }) => id === place?.activeTurn?.agentId)
-                  ?.displayName ?? 'Worker',
-            },
-          ]
-        : []),
-      ...workers,
-      newTask,
-    ],
+    targets: [assistantTarget, ...ownWorker, ...workers, newTask],
     defaultTargetRef: assistant ? ASSISTANT_TARGET_REF : NEW_TASK_TARGET_REF,
     ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
   };
 }
 
 /**
- * The Worker that runs in this Thread now. It takes no message of its own while it works, but a person
- * may be able to send an instruction into its Turn.
+ * What the Worker of a Thread does now. While the Thread has work it takes no message of its own, but a
+ * person may be able to send an instruction into its Turn.
  */
-function runningWorker(
-  { thread, activeTurn }: ConversationPlace,
+function currentWork(
+  { thread, activeTurn, workerTurn }: ConversationPlace,
   execution: TurnExecution | undefined,
   { workspaceId, maySteer }: { readonly workspaceId: string; readonly maySteer: boolean }
-): Omit<Target, 'label'> | null {
-  if (!execution || activeTurn?.status !== 'running' || !activeTurn.agentId) return null;
+): Partial<Target> {
+  if (!activeTurn) return {};
+  const busy = {
+    availability: 'busy',
+    unavailableReason: 'This Worker works on a Turn. Wait for its end, or send it an instruction.',
+  } as const;
   const turnId = activeTurn.id;
-  const state = execution.steerability({ workspaceId, threadId: thread.id, turnId });
-  // Core itself runs the Turns of its Assistants.
-  if (state === 'unavailable') return null;
+  const state = execution?.steerability({ workspaceId, threadId: thread.id, turnId });
+  // The Assistant works in the Thread, or no Worker has started yet.
+  if (turnId !== workerTurn?.id || !state || state === 'unavailable')
+    return { ...busy, unavailableReason: 'This Thread is busy. Wait for the end of its Turn.' };
   const reason = !maySteer
     ? 'workspace_access_denied'
     : state === 'available'
       ? null
       : STEER_REFUSALS[state].code;
   return {
-    targetRef: `running-worker:${thread.id}:${turnId}`,
-    kind: 'running-worker',
-    description: 'The Worker that runs in this Thread now.',
-    availability: 'busy',
-    unavailableReason: 'This Worker works on a Turn. Wait for its end, or send it an instruction.',
-    threadId: thread.id,
-    profileId: activeTurn.agentProfileId ?? null,
+    ...busy,
     activeTurnId: turnId,
     steerAvailability: maySteer ? state : 'unavailable',
     steerUnavailableReason: reason,
-    logicalModels: [],
-    defaultLogicalModelId: null,
   };
 }
 

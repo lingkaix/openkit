@@ -6,7 +6,12 @@ import {
   conversationTurnOperations,
   type SubmitConversationInput,
 } from './conversation-turn-operations.js';
+import {
+  conversationWorkerTurnOperations,
+  type GiveToWorkerInput,
+} from './conversation-worker-turn-operations.js';
 import type { TurnMetadata } from './history-records.js';
+import type { WorkerTurnFacts } from './turn-command-operations.js';
 import { type HistoryScope, historyTarget, type WorkspaceHistoryScope } from './work-history.js';
 
 /** One message as its sender gives it; the History scope adds where it goes. */
@@ -38,7 +43,7 @@ export async function isConversationTurnSubmitted(
   return (await client.findReplay(...(await submission(scope, message)))) !== null;
 }
 
-async function submission(scope: WorkspaceHistoryScope, message: ConversationMessage) {
+async function submission<T extends object>(scope: WorkspaceHistoryScope, message: T) {
   const { owner, caller, dataRoot, signal } = scope;
   return [
     (await historyTarget(scope, 'write')) as StorageDbTarget<'workspace'>,
@@ -51,6 +56,46 @@ async function submission(scope: WorkspaceHistoryScope, message: ConversationMes
       workspaceRoot: resolveDataRootPath(dataRoot, 'workspaces', owner.workspaceId),
     },
     { signal },
+  ] as const;
+}
+
+/** One message to a Worker as its sender gives it; the History scope adds where it goes. */
+export type WorkerMessage = Omit<
+  GiveToWorkerInput,
+  'owner' | 'caller' | 'contentRoot' | 'workspaceRoot' | 'facts'
+>;
+
+/** Stores the message of a person with the Worker Turn that it starts. Execution has to begin it next. */
+export async function giveToWorker(
+  scope: WorkspaceHistoryScope,
+  message: WorkerMessage,
+  facts: WorkerTurnFacts
+): Promise<TurnMetadata> {
+  const client = getCoreStorageClient(scope.dataRoot);
+  return (await client.write(...(await workerSubmission(scope, message, facts)))).value;
+}
+
+/** The Turn that this message started before, or null. The same request with other content is refused. */
+export async function findWorkerMessage(
+  scope: WorkspaceHistoryScope,
+  message: WorkerMessage
+): Promise<TurnMetadata | null> {
+  const client = getCoreStorageClient(scope.dataRoot);
+  const found = await client.findReplay(...(await workerSubmission(scope, message, null)));
+  return found && found.value;
+}
+
+async function workerSubmission(
+  scope: WorkspaceHistoryScope,
+  message: WorkerMessage,
+  facts: WorkerTurnFacts | null
+) {
+  const [target, , request, options] = await submission(scope, message);
+  return [
+    target,
+    conversationWorkerTurnOperations.ops.give,
+    { ...request, facts },
+    options,
   ] as const;
 }
 

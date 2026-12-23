@@ -74,6 +74,7 @@ export function refuse(
     | 'request_executing'
     | 'recovery_required'
     | 'shared_thread_required'
+    | 'private_artifact'
     | 'idempotency_key_conflict'
     | 'steer_target_stale'
     | 'shared_conversation_required',
