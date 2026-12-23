@@ -605,6 +605,17 @@ function syncWorkspaceConfigNameSync(input: {
   return { synced: true, changed: true };
 }
 
+/** Makes a directory, and makes each new entry on the way to it durable. */
+function makeDirectory(directory: string): void {
+  const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (created === undefined) return;
+  const last = dirname(created);
+  for (let current = directory; current !== last; ) {
+    current = dirname(current);
+    syncCanonicalDirectory(current);
+  }
+}
+
 /** Stores a file that must not exist yet. */
 function createFile(path: string, content: Uint8Array): void {
   try {
@@ -768,7 +779,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'write-atomic': {
       const targetDir = dirname(request.path);
       if (request.createDirs !== false) {
-        mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+        makeDirectory(targetDir);
       }
       if (request.createOnly) createFile(request.path, request.bytes);
       else atomicWrite(request.path, request.bytes);
@@ -781,7 +792,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'write-content-verified': {
       const targetDir = dirname(request.path);
       if (request.createDirs !== false) {
-        mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+        makeDirectory(targetDir);
       }
       if (existsSync(request.path)) {
         const existing = await readRegularFileNoFollow(request.path, STORAGE_LIMITS.contentBytes);

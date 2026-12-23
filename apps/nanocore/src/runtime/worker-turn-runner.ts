@@ -67,6 +67,11 @@ import {
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { mutateWorkerBackendSessionOffMain } from '../storage/worker-backend-session-storage-ops.js';
+import {
+  beginWorkerCheckpointOffMain,
+  bindWorkerCheckpointOffMain,
+  recordTakenContextOffMain,
+} from '../storage/worker-checkpoint-storage-ops.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import {
@@ -105,7 +110,6 @@ import {
   readEarlierSecrets,
   type WorkerCheckValues,
 } from './worker-check-values.js';
-import { beginWorkerCheckpointOffMain, bindWorkerCheckpointOffMain } from './worker-checkpoints.js';
 import {
   type ContextFile,
   inWorkspace,
@@ -132,6 +136,7 @@ import {
   readWorkerSource,
   type WorkerSource,
 } from './worker-sources.js';
+import { describeStartupRefusal } from './worker-startup-refusal.js';
 import {
   type WorkerStorageBinding,
   type WorkerStorageLayout,
@@ -2330,14 +2335,20 @@ export function createWorkerTurnRunner(deps: {
           throw place.resume
             ? new OperationError(
                 'recovery_required',
-                'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
+                describeStartupRefusal(
+                  'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
+                  sessionOpen.body.startupFailure
+                ),
                 409
               )
             : new OperationError(
                 'harness_session_open_failed',
-                source
-                  ? 'The Worker could not check out its repository or open a session.'
-                  : 'Worker Harness refused to open a session.',
+                describeStartupRefusal(
+                  source
+                    ? 'The Worker could not check out its repository or open a session.'
+                    : 'Worker Harness refused to open a session.',
+                  sessionOpen.body.startupFailure
+                ),
                 409
               );
         }
@@ -2517,7 +2528,7 @@ export function createWorkerTurnRunner(deps: {
           start.requestId
         );
         activeRunRecord.toolGrants = started.toolGrants;
-        // What the Worker can read is on record before it gets the message.
+        // What was placed for the Worker is on record before it gets the message.
         await workerContext.record(environmentPackage, {
           backendKind: 'openshell',
           backendSessionId,
@@ -2529,7 +2540,6 @@ export function createWorkerTurnRunner(deps: {
           turnId,
           workerSessionId: launchId,
           requestId: start.requestId,
-          contextDigest: workerContext.digest,
           timestamp: new Date().toISOString(),
         }).catch((error) => logRedactedErrorCause('worker_context_unbound', error));
 
@@ -2586,15 +2596,27 @@ export function createWorkerTurnRunner(deps: {
             throw error;
           });
         if (turnStartResult.disposition !== 'succeeded') {
+          // A Harness refuses before its Worker runs, so nothing ran and the outcome is known.
+          if (turnStartResult.disposition === 'refused') turnStartDispatched = false;
           throw new OperationError(
             'harness_turn_start_failed',
-            'Worker Harness refused to start the Turn.',
+            describeStartupRefusal(
+              'Worker Harness refused to start the Turn.',
+              turnStartResult.body.startupFailure
+            ),
             409
           );
         }
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
         turnStartAcknowledged = true;
         activeRunRecord.isStarted = true;
+        // The Worker runs, also when this fails: what comes back from it proves the same.
+        await recordTakenContextOffMain(dataRoot, {
+          workspaceId,
+          turnId,
+          workerSessionId: launchId,
+          contextDigest: workerContext.digest,
+        }).catch((error) => logRedactedErrorCause('worker_context_unrecorded', error));
         // Without this the next Worker gets the same Material once more, which harms nobody.
         await workerContext
           .settle()

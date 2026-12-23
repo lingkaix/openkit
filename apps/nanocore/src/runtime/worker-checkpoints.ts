@@ -66,8 +66,6 @@ export interface BindWorkerCheckpointInput {
   readonly requestId?: string;
   /** Optional monotonically non-decreasing iteration count. */
   readonly iteration?: number;
-  /** Optional updated context package digest used by the worker. */
-  readonly contextDigest?: string | null;
   /** Optional updated diagnostics summary, redacted before storage. */
   readonly diagnosticsSummary?: string | null;
   /** Optional clock used by deterministic tests. */
@@ -273,7 +271,6 @@ export async function bindWorkerCheckpoint(
     workerSessionId: input.workerSessionId,
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
     ...(input.iteration !== undefined ? { iteration: input.iteration } : {}),
-    ...(input.contextDigest !== undefined ? { contextDigest: input.contextDigest } : {}),
     ...(input.diagnosticsSummary !== undefined
       ? { diagnosticsSummary: redactOptionalText(input.diagnosticsSummary) }
       : {}),

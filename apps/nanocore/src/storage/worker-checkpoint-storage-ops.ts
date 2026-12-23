@@ -9,6 +9,7 @@ import { readThreadRow, readTurnRow, type TurnRow } from '../runtime/history-rec
 import type { WorkerTurnStage } from '../runtime/worker-stage.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type EarlierRequest,
   type StorageAuthorityDecision,
@@ -144,9 +145,24 @@ interface BindCheckpointPayload {
   readonly workerSessionId: string;
   readonly requestId?: string | undefined;
   readonly iteration?: number | undefined;
-  readonly contextDigest?: string | null | undefined;
   readonly diagnosticsSummary?: string | null | undefined;
   readonly timestamp: string;
+}
+
+interface RecordTakenContextPayload {
+  readonly caller: StorageCaller;
+  readonly workspaceId: string;
+  readonly turnId: string;
+  readonly workerSessionId: string;
+  readonly contextDigest: string;
+}
+
+/** A Turn whose Worker started with what Core placed for it. */
+export interface TakenContext {
+  readonly threadId: string;
+  readonly turnId: string;
+  /** The Context Package that this Worker started with. Null when the start itself is not on record. */
+  readonly digest: string | null;
 }
 
 interface RetryWorkerCheckpointPayload {
@@ -178,7 +194,7 @@ function encodeRetryReleasedDiagnostics(requestId: string, userId: string): stri
   });
 }
 
-export function readRetryReleasedRecord(
+function readRetryReleasedRecord(
   diagnosticsSummary: string | null
 ): { readonly requestId: string; readonly userId: string | null } | null {
   if (!diagnosticsSummary) return null;
@@ -244,7 +260,6 @@ const BIND_ALLOWED_KEYS = new Set([
   'workerSessionId',
   'requestId',
   'iteration',
-  'contextDigest',
   'diagnosticsSummary',
   'timestamp',
 ]);
@@ -935,8 +950,6 @@ function bindCheckpointInTx(
   if (nextIteration < existing.iteration) {
     conflict('iteration-regression');
   }
-  const nextContextDigest =
-    p.contextDigest === undefined ? existing.context_digest : p.contextDigest;
   const nextDiagnosticsSummary =
     p.diagnosticsSummary === undefined ? existing.diagnostics_summary : p.diagnosticsSummary;
 
@@ -945,7 +958,6 @@ function bindCheckpointInTx(
     existing.stage === 'running_worker' &&
     existing.stop_reason === null &&
     nextIteration === existing.iteration &&
-    nextContextDigest === existing.context_digest &&
     nextDiagnosticsSummary === existing.diagnostics_summary
   ) {
     return;
@@ -956,17 +968,38 @@ function bindCheckpointInTx(
      SET stage = 'running_worker',
          iteration = ?,
          worker_session_id = ?,
-         context_digest = ?,
          stop_reason = NULL,
          diagnostics_summary = ?,
          updated_at = ?
      WHERE checkpoint_id = ?`,
     nextIteration,
     p.workerSessionId,
-    nextContextDigest,
     nextDiagnosticsSummary,
     p.timestamp,
     existing.checkpoint_id
+  );
+}
+
+/**
+ * Lists the Turns whose Worker took what was placed for it.
+ *
+ * The checkpoint names the package once the Worker answered its start. Before 0.2.0 it named the
+ * request of a Task there, so for such a Turn, and after a crash around the start, it needs something
+ * that came back from the Worker: the end of its work, its transcript, or a call that it made.
+ */
+export function listTakenContextsInTx(tx: StorageReadTx, turnId?: string): TakenContext[] {
+  return tx.all<TakenContext>(
+    `SELECT t.thread_id AS threadId, t.id AS turnId, c.context_digest AS digest
+     FROM control_turns t LEFT JOIN worker_turn_checkpoints c
+       ON c.turn_id = t.id AND c.context_digest GLOB 'ctxpkg_sha256_*'
+     WHERE ${turnId === undefined ? '' : 't.id = ? AND'} (
+       c.turn_id IS NOT NULL
+       OR t.status = 'Completed'
+       OR EXISTS (SELECT 1 FROM runtime_evidence e WHERE e.turn_id = t.id
+         AND e.phase = 'transcript-collection' AND e.outcome = 'succeeded')
+       OR EXISTS (SELECT 1 FROM capability_calls a WHERE a.turn_id = t.id
+         AND a.package_snapshot_id IS NOT NULL))`,
+    ...(turnId === undefined ? [] : [turnId])
   );
 }
 
@@ -1138,9 +1171,6 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
         ...(obj.iteration !== undefined
           ? { iteration: assertNonNegativeInteger(obj.iteration, 'iteration') }
           : {}),
-        ...(obj.contextDigest !== undefined
-          ? { contextDigest: assertOptionalNullableString(obj.contextDigest, 'contextDigest') }
-          : {}),
         ...(obj.diagnosticsSummary !== undefined
           ? {
               diagnosticsSummary: assertOptionalNullableString(
@@ -1173,6 +1203,60 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
       }
       bindCheckpointInTx(ctx.tx, ctx.coreTx, p);
     },
+  },
+
+  'execution.worker-checkpoint.record-taken-context': {
+    op: 'execution.worker-checkpoint.record-taken-context',
+    kind: 'write',
+    families: ['workspace'],
+    validateInput: (payload: unknown): RecordTakenContextPayload => {
+      const obj = assertObject(payload, 'execution.worker-checkpoint.record-taken-context');
+      return {
+        caller: parseStorageCaller(obj.caller),
+        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+        turnId: assertNonEmptyString(obj.turnId, 'turnId'),
+        workerSessionId: assertNonEmptyString(obj.workerSessionId, 'workerSessionId'),
+        contextDigest: assertNonEmptyString(obj.contextDigest, 'contextDigest'),
+      };
+    },
+    bindSubject: (p: RecordTakenContextPayload) => `workspace:${p.workspaceId}`,
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as { readonly ok: true },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    // It stays true whatever became of the Turn since then.
+    handler: ({ tx }, p: RecordTakenContextPayload) => {
+      const { changes } = tx.run(
+        `UPDATE worker_turn_checkpoints SET context_digest = ?
+         WHERE workspace_id = ? AND turn_id = ? AND worker_session_id = ?`,
+        p.contextDigest,
+        p.workspaceId,
+        p.turnId,
+        p.workerSessionId
+      );
+      if (changes !== 1) conflict('checkpoint-identity');
+      return { ok: true as const };
+    },
+  },
+
+  'execution.worker-checkpoint.find-taken-context': {
+    op: 'execution.worker-checkpoint.find-taken-context',
+    kind: 'read',
+    families: ['workspace'],
+    validateInput: (payload: unknown): FindCheckpointByTurnPayload => {
+      const obj = assertObject(payload, 'execution.worker-checkpoint.find-taken-context');
+      return {
+        caller: parseStorageCaller(obj.caller),
+        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+        turnId: assertNonEmptyString(obj.turnId, 'turnId'),
+      };
+    },
+    bindSubject: (p: FindCheckpointByTurnPayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: FindCheckpointByTurnPayload) =>
+      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): TakenContext | null => value as TakenContext | null,
+    handler: ({ tx }, p: FindCheckpointByTurnPayload): TakenContext | null =>
+      listTakenContextsInTx(tx, p.turnId)[0] ?? null,
   },
 
   'execution.worker-recovery.list-workspace': {
@@ -1428,6 +1512,10 @@ export const workerCheckpointStorageOps = {
     workerCheckpointStorageOperations.ops['execution.worker-checkpoint.list-workspace'],
   begin: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.begin'],
   bind: workerCheckpointStorageOperations.ops['execution.worker-checkpoint.bind'],
+  recordTakenContext:
+    workerCheckpointStorageOperations.ops['execution.worker-checkpoint.record-taken-context'],
+  findTakenContext:
+    workerCheckpointStorageOperations.ops['execution.worker-checkpoint.find-taken-context'],
   listWorkspaceRecovery:
     workerCheckpointStorageOperations.ops['execution.worker-recovery.list-workspace'],
   retry: workerCheckpointStorageOperations.ops['execution.worker-recovery.retry'],
@@ -1519,6 +1607,34 @@ export async function bindWorkerCheckpointOffMain(
     { caller: CORE_CALLER, ...input }
   );
   return value;
+}
+
+/** Records the Context Package that a Worker started with, once that Worker answered its start. */
+export async function recordTakenContextOffMain(
+  dataRoot: string,
+  input: Omit<RecordTakenContextPayload, 'caller'>
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  await getCoreStorageClient(dataRoot).write(
+    target,
+    workerCheckpointStorageOps.recordTakenContext,
+    { caller: CORE_CALLER, ...input }
+  );
+}
+
+/** Tells whether the Worker of one Turn took what was placed for it. Null when nothing shows it. */
+export async function findTakenContextOffMain(
+  dataRoot: string,
+  { workspaceId, turnId }: { readonly workspaceId: string; readonly turnId: string },
+  signal?: AbortSignal
+): Promise<TakenContext | null> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    workerCheckpointStorageOps.findTakenContext,
+    { caller: CORE_CALLER, workspaceId, turnId },
+    signal ? { signal } : undefined
+  );
 }
 
 /**

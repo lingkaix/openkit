@@ -49,7 +49,7 @@ import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
 import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
-import { readDeliveredContext } from '../runtime/worker-context-record.js';
+import { readTakenContext } from '../runtime/worker-context-record.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin } from '../runtime/worker-login.js';
@@ -872,7 +872,7 @@ export function createExecutionModule(
 
   const readTurnFacts: ReadTurnExecutionFacts = async (input, context) => {
     const [contextPackageDigest, preparation] = await Promise.all([
-      readDeliveredContext(
+      readTakenContext(
         {
           ...workspaceHistory(dataRoot, input.workspaceId, context.caller),
           signal: context.signal,

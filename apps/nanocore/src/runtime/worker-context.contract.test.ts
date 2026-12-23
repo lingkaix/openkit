@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -302,9 +302,8 @@ it('is on record exactly as the Worker got it, without a second copy of an origi
     else expect(await conversation.file(`${place}/${path}`)).toBe(bytes.toString('utf8'));
   }
   const record = await conversation.record(turnId);
-  const { threadId, workspaceId, call } = conversation;
-  const proved = async () => (await call('turn.read', { threadId, turnId })).contextPackageDigest;
-  const contextPackageDigest = await proved();
+  const { threadId, call } = conversation;
+  const { contextPackageDigest, startedAt } = await call('turn.read', { threadId, turnId });
   expect(record).toMatchObject({
     contextPackageId: `ctxpkg_${turnId}`,
     contextPackageDigest,
@@ -322,7 +321,6 @@ it('is on record exactly as the Worker got it, without a second copy of an origi
     expect.objectContaining({ id: record.workspaceInputSnapshotId, writableRoots: [], base })
   );
   const { items: placed } = await call('sync.materialization-list');
-  const { startedAt } = await call('turn.read', { threadId, turnId });
   expect(placed).toContainEqual(
     expect.objectContaining({
       id: record.workspaceMaterializationRecordId,
@@ -332,19 +330,6 @@ it('is on record exactly as the Worker got it, without a second copy of an origi
       base,
     })
   );
-
-  // Without one of its files, or with another text in it, Core proves nothing.
-  const root = join(core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, place);
-  for (const path of ['instructions.md', 'package.json']) {
-    const kept = join(root, path);
-    await rename(kept, `${kept}.away`);
-    expect(await proved()).toBeNull();
-    await writeFile(kept, 'Paint it red.');
-    expect(await proved()).toBeNull();
-    await rm(kept);
-    await rename(`${kept}.away`, kept);
-    expect(await proved()).toBe(contextPackageDigest);
-  }
 });
 
 it('is not on record as given when the Worker did not get a place', async () => {

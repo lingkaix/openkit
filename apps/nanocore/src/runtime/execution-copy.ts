@@ -17,9 +17,8 @@ import {
 } from '../storage/recurring-portable-history.js';
 import { retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
 import {
-  readRetryReleasedRecord,
+  listTakenContextsInTx,
   readWorkerCheckpointInTx,
-  type WorkerCheckpointRecord,
 } from '../storage/worker-checkpoint-storage-ops.js';
 import {
   projected,
@@ -35,13 +34,7 @@ import {
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
-import { parseWorkerCheckpointContextAssembly } from './worker-checkpoints.js';
-import {
-  digestOfPlaced,
-  type KeptContext,
-  placedFiles,
-  readKeptContext,
-} from './worker-context-format.js';
+import { contextPathRef, readKeptContext } from './worker-context-format.js';
 import { verifyTranscriptRecord } from './worker-transcript-evidence.js';
 
 type StoredPayload = Parameters<typeof readPayload>[0];
@@ -151,101 +144,50 @@ const workers: WorkspaceRecords = {
   },
 };
 
-const CONTEXT_RECORD = /^threads\/([^/]+)\/turns\/([^/]+)\/context-package\.json$/;
 const RETRIEVAL_TRACE = /^threads\/.+\/retrieval-traces\/[^/]+\.json$/;
 
-/** Turns whose Worker took what was placed for it, because something came back from the Worker. */
-const TURNS_WITH_WORK = `
-  SELECT id AS turnId FROM control_turns WHERE status = 'Completed'
-  UNION SELECT turn_id FROM runtime_evidence
-    WHERE phase = 'transcript-collection' AND outcome = 'succeeded'
-  UNION SELECT turn_id FROM capability_calls WHERE package_snapshot_id IS NOT NULL`;
-
-/**
- * Whether a checkpoint is from a release that named the request of a Task there, and not the package.
- * Such a checkpoint names the same digest again in its summary, until somebody releases the Task.
- */
-const namesRequest = ({ contextDigest, diagnosticsSummary }: WorkerCheckpointRecord) =>
-  contextDigest !== null &&
-  (parseWorkerCheckpointContextAssembly(diagnosticsSummary)?.contextDigest === contextDigest ||
-    (contextDigest.startsWith('sha256:') && readRetryReleasedRecord(diagnosticsSummary) !== null));
-
-/** What the package of a launch says about the context that was placed for the Worker. */
-const placedContext = ({ snapshot }: { readonly snapshot: AgentEnvironmentPackage }) =>
-  snapshot.workspace.inputs.find(({ materialization }) => materialization?.slotId === 'context')
-    ?.materialization;
+/** Whether Core placed a context for the Worker of a launch. */
+const hasContext = ({ snapshot }: { readonly snapshot: AgentEnvironmentPackage }) =>
+  snapshot.workspace.inputs.some(({ materialization }) => materialization?.slotId === 'context');
 
 /**
  * What each Worker got to read, and which pages Core found for a Thread.
  *
- * Three records tell it: the launch names the files that were placed, `context-package.json` names the
- * package, and the checkpoint names the same package. Core writes the last two before the Worker
- * starts and after the files, so only a launch that no Worker took can be without them.
+ * A package counts from the moment that its Worker took it. Its record, its index and its files lie
+ * outside the database and can be lost, so a copy needs all of them with their bytes. What Core only
+ * placed for a Worker that never started is copied as it is.
  */
 const contexts: WorkspaceRecords = {
   name: 'Context Packages of Workers',
   tables: [],
   paths: ['threads'],
   verify: async (copy) => {
-    const launches = new Map(
-      (await packagesOf(copy)).map((launch) => [launch.launchId, launch] as const)
-    );
-    const given = new Map<string, KeptContext>();
-    for (const path of copy.filesBelow('threads')) {
+    for (const path of copy.filesBelow('threads'))
       if (RETRIEVAL_TRACE.test(path))
         readRetainedV1(JSON.parse(copy.readText(path)), (trace) => trace);
-      const [, threadId, turnId] = CONTEXT_RECORD.exec(path) ?? [];
-      if (!threadId || !turnId) continue;
-      const directory = path.slice(0, -'.json'.length);
+    const withContext = new Set(
+      (await packagesOf(copy)).filter(hasContext).map(({ turnId }) => turnId)
+    );
+    for (const { threadId, turnId, digest } of listTakenContextsInTx(copy.tx)) {
+      const directory = contextPathRef(threadId, turnId);
+      const path = `${directory}.json`;
+      // Some releases placed no context, and kept no record of it.
+      if (!digest && !withContext.has(turnId) && !copy.files.has(path)) continue;
       const context = readKeptContext(
         copy.readText(path),
         copy.readText(`${directory}/package.json`)
       );
-      if (context?.record.threadId !== threadId || context.record.turnId !== turnId)
-        throw new WorkspaceCopyFileError(`${path} does not describe the package beside it.`);
+      if (!context || (digest && context.digest !== digest))
+        throw new WorkspaceCopyFileError(
+          `${path} does not describe the package that the Worker of the Turn ${turnId} got.`
+        );
       for (const file of context.files) copy.requireBytes(`${directory}/${file.path}`, file);
-      const launch = launches.get(String(context.record.launchId));
-      if (
-        launch?.turnId !== turnId ||
-        launch.snapshotId !== context.record.packageSnapshotId ||
-        placedContext(launch)?.contentDigest !==
-          digestOfPlaced(placedFiles(context.files, context.sources))
-      )
-        throw new WorkspaceCopyFileError(`${path} is not what the launch of its Worker names.`);
-      given.set(turnId, context);
       const { trace } = context;
       if (!trace) continue;
       const tracePath = retrievalTraceRelativePath(trace.reference);
       // An older record names the trace and not its bytes.
       if (trace.contentDigest) copy.requireBytes(tracePath, { contentDigest: trace.contentDigest });
       else copy.requireFile(tracePath);
-    }
-
-    const withWork = new Set(
-      copy.tx.all<{ readonly turnId: string }>(TURNS_WITH_WORK).map(({ turnId }) => turnId)
-    );
-    for (const launch of launches.values())
-      if (placedContext(launch) && withWork.has(launch.turnId) && !given.has(launch.turnId))
-        throw new WorkspaceCopyFileError(
-          `The record of what the Worker of the Turn ${launch.turnId} got is missing.`
-        );
-    for (const { threadId, turnId } of copy.rows<{
-      readonly threadId: string;
-      readonly turnId: string;
-    }>('worker_turn_checkpoints', 'thread_id AS threadId, turn_id AS turnId')) {
-      const checkpoint = readWorkerCheckpointInTx(copy.tx, copy.workspaceId, threadId, turnId);
-      const launch = launches.get(checkpoint?.workerSessionId ?? '');
-      if (!checkpoint || !launch || !placedContext(launch)) continue;
-      const context = given.get(turnId);
-      if (
-        namesRequest(checkpoint)
-          ? context && context.record.launchId !== launch.launchId
-          : context?.digest !== checkpoint.contextDigest ||
-            context.record.launchId !== launch.launchId
-      )
-        throw new WorkspaceCopyFileError(
-          `The checkpoint of the Turn ${turnId} names another package than its Worker got.`
-        );
     }
   },
   exports: {

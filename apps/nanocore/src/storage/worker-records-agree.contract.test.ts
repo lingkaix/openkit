@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { renameSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -8,10 +8,12 @@ import { type Core, copyRoot, disposeCores, ok, startCore } from '../test-suppor
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
+  type OutsideHost,
   openWorkers,
   seedWorkers,
   startTask,
   type WorkerSeed,
+  type WorkerTask,
 } from '../test-support/outside-host.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
@@ -21,9 +23,9 @@ const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
 const sha256 = (text: string) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 
 /*
- * A backup certifies that its records can be read and that they agree, and a proof of what a Worker
- * got needs records that agree (docs/core/storage.md A-STO-30, A-STO-95). These cases change stored
- * records while no Core runs, as a damaged disk or a wrong edit does.
+ * A backup certifies that no record of the work of a Worker is lost, and a Turn names what its Worker
+ * got only when that Worker started with it (docs/core/storage.md A-STO-30, A-STO-95). These cases
+ * change stored files and records while no Core runs, as a damaged disk or an earlier release does.
  */
 describe('the stored records of the work of a Worker', () => {
   let provider: ModelProvider;
@@ -78,7 +80,6 @@ describe('the stored records of the work of a Worker', () => {
     const where =
       {
         runtime_evidence: `turn_id = ? AND phase = 'transcript-collection'`,
-        workspace_materialization_records: `materialization_record_id LIKE '%_context_' || ?`,
       }[table] ?? 'turn_id = ?';
     const { value } = database
       .prepare(`SELECT ${column} AS value FROM ${table} WHERE ${where}`)
@@ -104,7 +105,6 @@ describe('the stored records of the work of a Worker', () => {
     expect(await backUp(core)).toEqual(good);
     await core.stop();
 
-    const digest = ['worker_turn_checkpoints', 'context_digest'] as const;
     for (const [place, to] of [
       [
         ['runtime_evidence', 'download_manifest_json'],
@@ -112,9 +112,6 @@ describe('the stored records of the work of a Worker', () => {
       ],
       [['runtime_evidence', 'policy_digest'], lastDigit],
       [['runtime_evidence', 'launch_id'], lastDigit],
-      // What the Worker got to read: Core names it at the checkpoint and beside the files.
-      [digest, lastDigit],
-      [digest, () => sha256('another request')],
     ] as const satisfies readonly (readonly [
       readonly [string, string],
       (value: string) => string,
@@ -126,70 +123,140 @@ describe('the stored records of the work of a Worker', () => {
     expect(await backUpAfter(core, () => undefined)).toEqual(good);
   }, 180_000);
 
-  it('prove what the Worker got only while both records of its place say the same', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    const { threadId, turnId } = await (async () => {
-      const task = await startTask(core, workspaceId, owner);
-      expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
-      return task;
-    })();
-    await host.disconnect();
-    const proved = async (from: Core) =>
-      ok(await from.call('turn.read', { workspaceId, threadId, turnId }, owner.session))
-        .contextPackageDigest;
-    const digest = await proved(core);
-    expect(digest).toMatch(/^ctxpkg_sha256_/);
-    await core.stop();
-    const record = ['workspace_materialization_records', 'payload_json'] as const;
-    const another = (name: string, value: unknown) => (text: string) =>
-      JSON.stringify({ ...JSON.parse(text), [name]: value });
-    for (const [to, answer] of [
-      [another('createdAt', '2026-01-01T00:00:00.000Z'), null],
-      [another('workerSessionId', 'sbxi_other'), null],
-      [another('policyDigest', sha256('other')), null],
-      [another('readinessEvidence', []), null],
-      [(text: string) => `${text} `, digest],
-    ] as const) {
-      const undo = change(core, turnId, record, to);
-      const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-      expect(await proved(later), String(to)).toBe(answer);
-      await later.stop();
-      undo();
-    }
-  }, 180_000);
+  /** The package that a Turn names as the one of its Worker. */
+  const packageOf = (from: Core, { threadId, turnId }: WorkerTask) =>
+    from.call(
+      'turn.read',
+      { workspaceId: seed.team.workspaceId, threadId, turnId },
+      seed.team.owner.session
+    );
+  /** What a Turn and a backup say after a change that somebody made while no Core ran. */
+  const answersAfter = async (
+    core: Core,
+    task: WorkerTask,
+    changes: readonly (() => () => void)[]
+  ) => {
+    const undo = changes.map((make) => make());
+    const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    const { status, body } = await packageOf(later, task);
+    const answers = [status === 200 ? body.contextPackageDigest : status, await backUp(later)];
+    await later.stop();
+    for (const back of undo.reverse()) back();
+    return answers;
+  };
+  const contextOf = ({ dataRoot }: Core, { threadId, turnId }: WorkerTask) =>
+    join(
+      ...[dataRoot, 'workspaces', seed.team.workspaceId, 'threads', threadId, 'turns', turnId],
+      'context-package'
+    );
+  /** Puts something else, or nothing, in the place of a stored file. */
+  const replace = (path: string, put?: (path: string) => void) => () => {
+    renameSync(path, `${path}.away`);
+    put?.(path);
+    return () => {
+      rmSync(path, { recursive: true, force: true });
+      renameSync(`${path}.away`, path);
+    };
+  };
 
-  it('need the record of what the Worker got, also when the checkpoint is from an older release', async () => {
+  it.each([
+    [
+      'refused',
+      (host: OutsideHost) => {
+        host.answer = ({ operation }) =>
+          operation === 'turn.start'
+            ? {
+                body: {
+                  reasonCode: 'dependency_failed',
+                  startupFailure: {
+                    stage: 'workspace_materialization',
+                    reason: 'git_fetch_commit_unavailable',
+                  },
+                },
+                disposition: 'refused',
+              }
+            : undefined;
+      },
+      {
+        status: 'failed',
+        error: {
+          code: 'harness_turn_start_failed',
+          message: expect.stringContaining('git_fetch_commit_unavailable'),
+        },
+      },
+    ],
+    [
+      'never got',
+      (host: OutsideHost) => {
+        host.collected = () => {
+          host.harnessAsks = false;
+          return undefined;
+        };
+      },
+      { status: 'interrupted', error: { code: 'turn_interrupted' } },
+    ],
+  ])(
+    'name no package when the Worker %s its start, and hold no backup back',
+    async (_, arrange, end) => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      arrange(host);
+      const task = await startTask(core, workspaceId, owner);
+      if (end.status === 'interrupted') {
+        const kept = `${contextOf(core, task)}.json`;
+        await expect.poll(() => existsSync(kept), { timeout: 60_000 }).toBe(true);
+        expect((await packageOf(core, task)).body.contextPackageDigest).toBeNull();
+        ok(await core.call('turn.interrupt', { ...task }, owner.session));
+      }
+      expect(await endOfTask(core, host, task, owner)).toMatchObject(end);
+      expect(host.turns).toEqual([]);
+      expect((await packageOf(core, task)).body.contextPackageDigest).toBeNull();
+      await host.disconnect();
+      expect(await backUp(core)).toEqual(good);
+      await core.stop();
+      // Nobody read these files, so nothing is lost with them.
+      const lost = replace(join(contextOf(core, task), 'instructions.md'));
+      expect(await answersAfter(core, task, [lost])).toEqual([null, good]);
+    },
+    180_000
+  );
+
+  it('keep what the Worker got, or no backup is made', async () => {
+    // A-STO-30, A-STO-95
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
     const task = await startTask(core, workspaceId, owner);
     expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    const digest = ok(await packageOf(core, task)).contextPackageDigest;
+    expect(digest).toMatch(/^ctxpkg_sha256_/);
     await host.disconnect();
     await core.stop();
-    const { threadId, turnId } = task;
-    const record = join(
-      ...[core.dataRoot, 'workspaces', workspaceId, 'threads', threadId, 'turns', turnId],
-      'context-package.json'
-    );
-    const lose = () => {
-      renameSync(record, `${core.dataRoot}/lost.json`);
-      return () => renameSync(`${core.dataRoot}/lost.json`, record);
-    };
-    expect(await backUpAfter(core, lose)).toEqual(refused);
 
-    // Up to 0.2.0-rc.4 the checkpoint named the request of the Task, and once more in its summary.
-    const contextDigest = sha256('the request of the Task');
-    change(core, turnId, ['worker_turn_checkpoints', 'context_digest'], () => contextDigest);
-    change(core, turnId, ['worker_turn_checkpoints', 'diagnostics_summary'], () =>
-      JSON.stringify({
-        itemIds: [],
-        artifactIds: [],
-        contextAssembly: { contextDigest, contextRefs: [], knowledgeSelectionInput: null },
-      })
-    );
-    expect(await backUpAfter(core, () => undefined)).toEqual(good);
-    expect(await backUpAfter(core, lose)).toEqual(refused);
-  }, 180_000);
+    const context = contextOf(core, task);
+    const record = `${context}.json`;
+    const damages = [
+      replace(join(context, 'instructions.md')),
+      replace(join(context, 'instructions.md'), (path) => writeFileSync(path, 'Paint it red.')),
+      replace(join(context, 'package.json')),
+      replace(record),
+    ];
+    // The past does not change with a file that is lost now.
+    for (const damage of damages)
+      expect(await answersAfter(core, task, [damage])).toEqual([digest, refused]);
+
+    // Up to 0.2.0-rc.4 the checkpoint named the request of the Task. A crash right after the start leaves none.
+    const checkpoint = ['worker_turn_checkpoints', 'context_digest'] as const;
+    for (const said of [sha256('the request of the Task'), null]) {
+      const older = () => change(core, task.turnId, checkpoint, () => said);
+      expect(await answersAfter(core, task, [older])).toEqual([digest, good]);
+      expect(await answersAfter(core, task, [older, replace(record)])).toEqual([null, refused]);
+    }
+    const older = () => change(core, task.turnId, checkpoint, () => null);
+    const unreadable = replace(record, (path) => mkdirSync(path));
+    const [answer, backup] = await answersAfter(core, task, [older, unreadable]);
+    expect(answer).toBeGreaterThanOrEqual(400);
+    expect(backup).toEqual(refused);
+  }, 300_000);
 
   it('still name the places that an earlier release recorded', async () => {
     const { workspaceId, owner } = seed.team;

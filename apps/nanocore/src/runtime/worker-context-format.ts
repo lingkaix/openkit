@@ -89,7 +89,6 @@ export function digestOfContext(record: object, manifestBytes: Uint8Array): stri
 /** One kept package whose record and index agree. */
 export interface KeptContext {
   readonly record: Readonly<Record<string, unknown>>;
-  readonly sources: readonly OriginalEntry[];
   /** The files that must hold these bytes. */
   readonly files: readonly FileEntry[];
   /** The search that found the pages of the package. */
@@ -100,20 +99,32 @@ export interface KeptContext {
   readonly digest: string;
 }
 
-/** Reads a record with its index. Null when they do not name the same package. */
+/** Reads a record with its index. Null when they do not name one and the same package. */
 export function readKeptContext(recordText: string, manifestText: string): KeptContext | null {
-  const { contextPackageDigest: digest, ...record } = JSON.parse(recordText);
+  const recorded = parsed(recordText);
+  const manifest = parsed(manifestText);
+  if (!recorded || !Array.isArray(manifest?.fileInventory)) return null;
+  const { contextPackageDigest: digest, ...record } = recorded;
   const manifestBytes = Buffer.from(manifestText, 'utf8');
   if (digestOfContext(record, manifestBytes) !== digest) return null;
-  const manifest = JSON.parse(manifestText);
   const search = record.knowledgeSelectionInput;
   return {
     record,
-    sources: manifest.sourceFiles ?? [],
     files: keptFiles(manifest, manifestBytes),
     trace: search
       ? { reference: search.retrievalTraceRef, contentDigest: search.retrievalTraceDigest }
       : null,
     digest,
   };
+}
+
+/** The object that a stored text holds. Null when the text is damaged. */
+// biome-ignore lint/suspicious/noExplicitAny: a stored text is checked by its digest, not by its type.
+function parsed(text: string): any {
+  try {
+    const value = JSON.parse(text);
+    return value !== null && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
 }

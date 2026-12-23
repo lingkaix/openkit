@@ -49,7 +49,7 @@ export function listWorkspaceMaterializationRecords(
   );
 }
 
-/** The files that one Worker got, and the proof that they were in its place. */
+/** One input of a Worker, and the place where it was put for it. */
 export interface WorkspaceHandoff {
   readonly input: WorkspaceInputSnapshot;
   readonly materialization: WorkspaceMaterializationRecord;
@@ -58,31 +58,6 @@ export interface WorkspaceHandoff {
 interface PayloadRow {
   readonly schemaVersion: unknown;
   readonly payload_json: string;
-}
-
-/** Reads one materialization together with the input that it names. Null unless both are there. */
-export function readWorkspaceHandoff(
-  tx: StorageReadTx,
-  workspaceId: string,
-  materializationRecordId: string
-): WorkspaceHandoff | null {
-  const row = tx.get<PayloadRow>(
-    `SELECT schema_version AS schemaVersion, payload_json FROM workspace_materialization_records
-     WHERE workspace_id = ? AND materialization_record_id = ?`,
-    workspaceId,
-    materializationRecordId
-  );
-  if (!row) return null;
-  const materialization = payloadOf(row, WorkspaceMaterializationRecordReaderSchema);
-  const input = tx.get<PayloadRow>(
-    `SELECT schema_version AS schemaVersion, payload_json FROM workspace_input_snapshots
-     WHERE workspace_id = ? AND input_snapshot_id = ?`,
-    workspaceId,
-    materialization.inputSnapshotId
-  );
-  return input
-    ? { input: payloadOf(input, WorkspaceInputSnapshotReaderSchema), materialization }
-    : null;
 }
 
 /** Reads what was put into the place of the Worker that one package belongs to. */
