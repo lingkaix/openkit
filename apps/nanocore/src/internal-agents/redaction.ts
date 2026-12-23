@@ -1,6 +1,8 @@
 import { CREDENTIAL_PATTERN } from '../knowledge/credential-patterns.mjs';
 
 const REDACTED_VALUE = '[redacted]';
+/** No secret in one word is longer. */
+const LONGEST_SECRET = 8 * 1024;
 const CREDENTIAL = new RegExp(CREDENTIAL_PATTERN);
 /** Names whose value is a secret or names an account, as the words of the name. */
 const SECRET_NAMES =
@@ -20,9 +22,12 @@ function namesSecret(name: string): boolean {
   );
 }
 
-/** How much more of a value is read. What is left out has no place in what the caller shows. */
+/** How far a value is read. */
 interface Reading {
+  /** How many more characters the caller needs. */
   left: number;
+  /** Whether something was left out. */
+  isCut: boolean;
 }
 
 /**
@@ -31,12 +36,26 @@ interface Reading {
  * its results in this form.
  *
  * @param value A value of JSON.
- * @param limit How many characters the caller needs. A value that is longer ends after them; its last
- * text can end inside a secret, so a caller shows clearly less than it asks for.
  * @returns The same shape. No rule can find every secret in free text.
  */
-export function redactInternalAgentValue(value: unknown, limit = Number.POSITIVE_INFINITY) {
-  return redactValue(value, { left: limit });
+export function redactInternalAgentValue(value: unknown): unknown {
+  return redactInternalAgentBeginning(value, Number.POSITIVE_INFINITY).shown;
+}
+
+/**
+ * Redacts the beginning of a value as `redactInternalAgentValue` does, without reading all of it.
+ *
+ * @param limit How many characters are read at least. The last text can end inside a secret, so a
+ * caller shows clearly less than it asks for.
+ * @returns The beginning in the shape of the value, and whether that is the whole value.
+ */
+export function redactInternalAgentBeginning(
+  value: unknown,
+  limit: number
+): { readonly shown: unknown; readonly isWhole: boolean } {
+  const reading: Reading = { left: limit, isCut: false };
+  const shown = redactValue(value, reading);
+  return { shown, isWhole: !reading.isCut };
 }
 
 function redactValue(value: unknown, reading: Reading): unknown {
@@ -46,7 +65,7 @@ function redactValue(value: unknown, reading: Reading): unknown {
   if (Array.isArray(value)) {
     const shown: unknown[] = [];
     for (const held of value) {
-      if (reading.left <= 0) break;
+      if (isAtEnd(reading)) break;
       shown.push(redactValue(held, reading));
     }
     return shown;
@@ -56,7 +75,7 @@ function redactValue(value: unknown, reading: Reading): unknown {
   const isSecretSetting = [name, key].some((one) => typeof one === 'string' && namesSecret(one));
   const shown: [string, unknown][] = [];
   for (const [member, held] of Object.entries(value)) {
-    if (reading.left <= 0) break;
+    if (isAtEnd(reading)) break;
     reading.left -= member.length;
     shown.push([
       redactInternalAgentText(member),
@@ -68,13 +87,20 @@ function redactValue(value: unknown, reading: Reading): unknown {
   return Object.fromEntries(shown);
 }
 
+/** Whether what comes next is left out. */
+function isAtEnd(reading: Reading): boolean {
+  if (reading.left > 0) return false;
+  reading.isCut = true;
+  return true;
+}
+
 function redactShownText(text: string, reading: Reading): string {
-  const whole = redactJsonText(text, reading);
-  if (whole !== null) return whole;
+  const json = redactJsonText(text, reading);
+  if (json !== null) return json;
   // A log can hold one JSON object in each line. A line is read as a whole, because its beginning is no JSON.
-  const rest: Reading = { left: reading.left };
+  const rest: Reading = { ...reading };
   const lines: string[] = [];
-  for (let from = 0; from <= text.length && (from === 0 || rest.left > 0); ) {
+  for (let from = 0; from <= text.length && (from === 0 || !isAtEnd(rest)); ) {
     const end = text.indexOf('\n', from);
     const line = text.slice(from, end < 0 ? text.length : end);
     const before = rest.left;
@@ -83,7 +109,16 @@ function redactShownText(text: string, reading: Reading): string {
     rest.left = before - shown.length - 1;
     from = end < 0 ? text.length + 1 : end + 1;
   }
-  const beginning = lines.join('\n').slice(0, Math.max(0, reading.left));
+  const whole = lines.join('\n');
+  let beginning = whole.slice(0, Math.max(0, reading.left));
+  if (beginning.length < whole.length) {
+    rest.isCut = true;
+    // The last word can be the first part of a secret that no rule knows by its first part.
+    const word = /\S*$/.exec(beginning.slice(-LONGEST_SECRET))?.[0] ?? '';
+    if (word.length < LONGEST_SECRET)
+      beginning = beginning.slice(0, beginning.length - word.length);
+  }
+  reading.isCut = rest.isCut;
   const shown = redactNamedValues(redactInternalAgentText(beginning)).replace(
     CREDENTIAL,
     REDACTED_VALUE
@@ -104,7 +139,7 @@ function redactJsonText(text: string, reading: Reading): string | null {
     return null;
   }
   const redacted = JSON.stringify(redactValue(held, reading));
-  return reading.left > 0 && redacted === JSON.stringify(held) ? text : redacted;
+  return !reading.isCut && redacted === JSON.stringify(held) ? text : redacted;
 }
 
 /** Redacts what follows a secret name in plain text, as in `password: x`, `API_KEY=x` or `"token":"x"`. */

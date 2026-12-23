@@ -5,7 +5,11 @@ import {
   type InternalAgentProviderRequest,
   runInternalAgentLoop,
 } from './internal-agent-loop.js';
-import { redactInternalAgentText, redactInternalAgentValue } from './redaction.js';
+import {
+  redactInternalAgentBeginning,
+  redactInternalAgentText,
+  redactInternalAgentValue,
+} from './redaction.js';
 
 describe('a value that every reader of a Thread sees', () => {
   const secret = 'hunter2-real';
@@ -58,14 +62,28 @@ describe('a value that every reader of a Thread sees', () => {
       password: secret,
       setting: { key: 'token', value: secret },
     };
-    const [few, many] = [20, 5_000].map((count) => {
+    const read = (count: number, limit: number) => {
       const text = textOf(Array.from({ length: count }, () => row));
-      return JSON.stringify(redactInternalAgentValue({ content: [{ type: 'text', text }] }, 2_000));
-    }) as [string, string];
-    expect(many.slice(0, 1_000)).toBe(few.slice(0, 1_000));
-    expect(many.length).toBeGreaterThan(2_000);
-    expect(many.length).toBeLessThan(6_000);
-    expect(many).not.toContain(secret);
+      const { shown, isWhole } = redactInternalAgentBeginning(
+        { content: [{ type: 'text', text }] },
+        limit
+      );
+      return { isWhole, text: JSON.stringify(shown) };
+    };
+    const whole = read(20, 10_000);
+    const beginning = read(5_000, 2_000);
+    expect([whole.isWhole, beginning.isWhole]).toEqual([true, false]);
+    expect(beginning.text.slice(0, 1_000)).toBe(whole.text.slice(0, 1_000));
+    expect(beginning.text.length).toBeLessThan(6_000);
+    expect(beginning.text).not.toContain(secret);
+  });
+
+  it('says that something is left out when most of what was read is hidden', () => {
+    const text = `${`password=${'x'.repeat(200)}\n`.repeat(9)}open https://bob:${secret}@a.b`;
+    const { shown, isWhole } = redactInternalAgentBeginning({ text }, text.length - 5);
+    expect(isWhole).toBe(false);
+    expect(JSON.stringify(shown)).not.toContain(secret);
+    expect(JSON.stringify(shown).length).toBeLessThan(1_000);
   });
 
   it('shows no private key', () => {

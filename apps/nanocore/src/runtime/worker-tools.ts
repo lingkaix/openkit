@@ -30,7 +30,10 @@ import {
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
-import { redactInternalAgentText, redactInternalAgentValue } from '../internal-agents/redaction.js';
+import {
+  redactInternalAgentBeginning,
+  redactInternalAgentText,
+} from '../internal-agents/redaction.js';
 import { serveStatelessMcp } from '../mcp-stateless-http.js';
 import {
   OperationError,
@@ -420,10 +423,10 @@ export function createWorkerTools(
     let isSending = false;
     /** What the Thread may show of this call. Nothing in it is a credential that Core knows. */
     const shownOf = ({ status, result, isWithheld }: CallEnd): ShownCall => {
-      const checked = <T>(value: T): T | null => {
+      const checked = (value: Record<string, unknown>) => {
         try {
           createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(value).join('\n')));
-          return redactInternalAgentValue(value, READ_FOR_SHOWN) as T;
+          return redactInternalAgentBeginning(value, READ_FOR_SHOWN);
         } catch {
           return null;
         }
@@ -431,8 +434,12 @@ export function createWorkerTools(
       const asked = isRecord(input) && jsonBytes(input) <= SHOWN_BYTES ? checked(input) : null;
       const answer = status === 'succeeded' && !isWithheld ? checked(result) : null;
       return {
-        arguments: asked && jsonBytes(asked) <= SHOWN_BYTES ? asked : null,
-        result: answer && beginningOf(resultText(answer), jsonBytes(result)),
+        arguments:
+          asked?.isWhole && isRecord(asked.shown) && jsonBytes(asked.shown) <= SHOWN_BYTES
+            ? asked.shown
+            : null,
+        result:
+          answer && beginningOf(JSON.stringify(answer.shown), answer.isWhole, jsonBytes(result)),
         error: status === 'succeeded' ? null : redactInternalAgentText(String(result.message)),
       };
     };
@@ -969,9 +976,9 @@ async function callingWorker(
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /** A text as far as a Thread keeps it. It says when something is missing. */
-function beginningOf(text: string, byteLength: number): string {
+function beginningOf(text: string, isWhole: boolean, byteLength: number): string {
   const beginning = boundedJsonText(text, SHOWN_BYTES);
-  return beginning === text
+  return isWhole && beginning === text
     ? text
     : `${beginning}\n[The rest of this result is not kept. It has ${byteLength} bytes.]`;
 }
