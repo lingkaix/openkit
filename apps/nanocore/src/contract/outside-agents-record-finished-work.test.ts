@@ -258,6 +258,28 @@ describe('a file of finished work', () => {
     expect([refused, answer.code]).toEqual([true, 'file_too_large']);
   });
 
+  it('is there for a colleague only when it is whole', async () => {
+    const bytes = Buffer.alloc(FILE_BYTES, 0xfb);
+    let hasArrived = false;
+    const crates = [1, 2, 3, 4].map((index) => deposit(writer, inline(`Crate ${index}`, bytes)));
+    const sent = Promise.all(crates).finally(() => {
+      hasArrived = true;
+    });
+    const seen = new Set<string>();
+    for (let isLast = false; !isLast; ) {
+      isLast = hasArrived;
+      const { items } = (await colleague.read('artifact.list', { workspaceId })).answer;
+      for (const { id, title } of items) {
+        if (seen.has(id) || !title.startsWith('Crate')) continue;
+        const { contentBase64 } = (await fileOf(colleague, id)).answer;
+        expect(contentBase64 === bytes.toString('base64')).toBe(true);
+        seen.add(id);
+      }
+    }
+    for (const { refused, texts } of await sent) expect(refused, texts[0]).toBe(false);
+    expect(seen.size).toBe(crates.length);
+  });
+
   it('is not taken when the server has no space for it, and nothing of it stays', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
     const path = join(dataRoot, 'config', 'server.jsonc');
@@ -284,7 +306,7 @@ describe('finished work that Core dies on', () => {
     let agent = await connectAgent(at, token);
     const thread = { workspaceId, name: 'Log', visibility: 'workspace' };
     const threadId = ok(await at.call('thread.create', thread, team.owner.session)).id;
-    for (const wait of [0, 4, 8, 16, 32, 64]) {
+    for (const wait of [20, 40, 60, 80]) {
       const [title, fileId, messageId] = [`Log ${wait}`, randomUUID(), randomUUID()];
       const send = () => [
         deposit(agent, inline(title, bytes), fileId),

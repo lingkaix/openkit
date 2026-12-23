@@ -97,8 +97,8 @@ export async function toldAfter(
     await new Promise((resolve) => setTimeout(resolve, 5));
   const before = told.size;
   await change();
-  // What Core sent before the change ended is here after it answered a few times more.
-  for (let trip = 0; trip < 3; trip += 1) await core.send('/api/health', { method: 'GET' });
+  // What Core sent before the change ended is here once Core answered another request.
+  await core.send('/api/health', { method: 'GET' });
   isChanged = true;
   await asking;
   if (before < reads.length)
