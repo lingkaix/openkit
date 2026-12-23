@@ -38,6 +38,7 @@ import {
 } from './history-records.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
 import { readKeptObservation } from './turn-observations.js';
+import { settleRestoredWork } from './workspace-drain.js';
 
 const EVIDENCE = 'evidence/backend';
 
@@ -59,6 +60,11 @@ const conversations: WorkspaceRecords = {
   ],
   // Texts that are too long for their rows.
   paths: [`${EVIDENCE}/sha256`],
+  // Nothing that ran when the backup was made still runs. What it did outside stays unknown.
+  restore: ({ copy, now, restoredBy, interruptedTurnIds }) => {
+    const writer = { ...historyOf(copy), tx: copy.tx, now, requestId: null };
+    interruptedTurnIds.push(...settleRestoredWork(writer, copy.workspaceId, restoredBy.userId));
+  },
   verify: (copy) => {
     const history = historyOf(copy);
     for (const row of copy.rows<Parameters<typeof decodeThreadRow>[1]>('control_threads'))

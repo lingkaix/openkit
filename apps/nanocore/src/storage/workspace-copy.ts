@@ -26,7 +26,9 @@ export class WorkspaceCopy<T extends StorageReadTx = StorageReadTx> {
     readonly root: string,
     /** Every file of the copy except its database, relative to the root. */
     readonly files: ReadonlySet<string>,
-    readonly tx: T
+    readonly tx: T,
+    /** A restore already holds the changes that its owners make to it. A backup never does. */
+    readonly restored = false
   ) {
     this.owner = { kind: 'workspace', workspaceId };
   }
@@ -87,9 +89,13 @@ export function readPayload<T>(
 /** A restore that no reader can see yet. Its files and its database are private. */
 export interface WorkspaceRestore {
   readonly copy: WorkspaceCopy<StorageWriteTx>;
+  /** The database of the Workspace that the restore replaces. */
+  readonly replaced: StorageReadTx;
   readonly now: string;
   /** The person who asked for the restore, and the request. */
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
+  /** Turns that the backup caught at work. Their owner ends them and names them here. */
+  readonly interruptedTurnIds: string[];
 }
 
 /** The records of one owner in a Workspace that are read and restored together. */
@@ -106,7 +112,10 @@ export interface WorkspaceRecords {
   readonly leftOut?: readonly string[] | undefined;
   /** Reads every record that the owner relies on, and throws when one cannot be read. */
   readonly verify: (copy: WorkspaceCopy) => void | Promise<void>;
-  /** Changes what must not come back as it was. It runs before `verify` reads the restore. */
+  /**
+   * Changes what must not come back as it was, for example a permission that somebody took away
+   * after the backup. It runs in a write of its own, before `verify` reads the restore.
+   */
   readonly restore?: ((restore: WorkspaceRestore) => void) | undefined;
 }
 
@@ -170,10 +179,20 @@ export async function verifyWorkspaceCopy(
   }
 }
 
-/** Lets every owner change its records in a private restore. */
+/** Lets every owner change its records in a private restore, each in a write of its own. */
 export function restoreWorkspaceRecords(
   all: readonly WorkspaceRecords[],
-  restore: WorkspaceRestore
+  write: (change: (tx: StorageWriteTx) => void) => void,
+  restore: Omit<WorkspaceRestore, 'copy'> & Pick<WorkspaceCopy, 'workspaceId' | 'root' | 'files'>
 ): void {
-  for (const records of all) records.restore?.(restore);
+  const { workspaceId, root, files } = restore;
+  for (const records of all) {
+    if (!records.restore) continue;
+    write((tx) =>
+      records.restore!({
+        ...restore,
+        copy: new WorkspaceCopy(workspaceId, root, files, tx, true),
+      })
+    );
+  }
 }

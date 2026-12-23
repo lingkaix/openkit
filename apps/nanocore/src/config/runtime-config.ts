@@ -331,14 +331,12 @@ export interface RuntimeConfigManager {
   reloadRecoveredWorkspace(workspaceId: string, assertCurrent: () => void): RuntimeConfigSnapshot;
   /**
    * Installs the configuration of one restored Workspace from pre-read off-Main files without any
-   * Main-thread filesystem I/O. Optionally forces restored catalog MCP execution disabled pending
-   * current authorization.
+   * Main-thread filesystem I/O.
    */
   reloadRecoveredWorkspaceFromFiles(
     workspaceId: string,
     files: ConfigFileTreeSnapshot['workspaces'][number],
-    assertCurrent: () => void,
-    options?: { readonly disableCatalogExecution?: boolean | undefined }
+    assertCurrent: () => void
   ): RuntimeConfigSnapshot;
   /** Plans the draft or saved candidate with the same checks and live supply predicates. */
   prepareReloadCandidate(
@@ -913,7 +911,7 @@ export function createRuntimeConfigManager(
       installSnapshot(next, assertCurrent);
       return current;
     },
-    reloadRecoveredWorkspaceFromFiles: (workspaceId, files, assertCurrent, reloadOptions) => {
+    reloadRecoveredWorkspaceFromFiles: (workspaceId, files, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
       if (files.workspaceId !== workspaceId) {
         throw new Error('Recovered Workspace configuration files do not match target Workspace.');
@@ -924,16 +922,7 @@ export function createRuntimeConfigManager(
       const configs = parseWorkspaceConfigsFromTree(dataRoot, entries, diagnostics);
       if (configs.length !== 1) throw new Error('Restored Workspace configuration is unavailable.');
       const dataSources = parseWorkspaceDataSourceCatalogsFromTree(dataRoot, entries, diagnostics);
-      const rawMcpServers = parseWorkspaceMcpServerCatalogsFromTree(entries);
-      const mcpServers = reloadOptions?.disableCatalogExecution
-        ? rawMcpServers.map((entry) => ({
-            ...entry,
-            catalog: {
-              ...entry.catalog,
-              servers: entry.catalog.servers.map((server) => ({ ...server, enabled: false })),
-            },
-          }))
-        : rawMcpServers;
+      const mcpServers = parseWorkspaceMcpServerCatalogsFromTree(entries);
       const sources = new Set([
         `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
         `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,

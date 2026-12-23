@@ -7,6 +7,7 @@ import {
   WorkspaceInputSnapshotReaderSchema,
   WorkspaceMaterializationRecordReaderSchema,
 } from '@openkit/protocol/retained';
+import { pauseRestoredAutomations } from '../storage/automation-storage-ops.js';
 import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from '../storage/migrate.js';
 import { readRecurringOccurrence, readRecurringSchedule } from '../storage/recurring-records.js';
 import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
@@ -89,6 +90,7 @@ const automations: WorkspaceRecords = {
   name: 'Automations',
   tables: ['recurring_schedules', 'recurring_occurrences'],
   paths: [],
+  restore: ({ copy, now }) => pauseRestoredAutomations(copy.tx, now),
   verify: (copy) => {
     for (const row of copy.rows<StoredRecord>('recurring_schedules'))
       readRetainedV1({ schemaVersion: row.schema_version }, () =>

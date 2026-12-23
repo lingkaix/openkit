@@ -322,6 +322,27 @@ function writeScheduleRow(tx: StorageWriteTx, schedule: Schedule, isInsert: bool
   );
 }
 
+/** An Automation that a restore brings back does not run before a person turns it on. (A-STO-22) */
+export function pauseRestoredAutomations(tx: StorageWriteTx, now: string): void {
+  for (const { record_json } of tx.all<{ readonly record_json: string }>(
+    "SELECT record_json FROM recurring_schedules WHERE status = 'active'"
+  )) {
+    const schedule = readRecurringSchedule(record_json);
+    writeScheduleRow(
+      tx,
+      {
+        ...schedule,
+        status: 'paused',
+        authorization: null,
+        nextScheduledAt: null,
+        revision: schedule.revision + 1,
+        updatedAt: now,
+      },
+      false
+    );
+  }
+}
+
 interface LoadedOccurrenceRow {
   readonly occurrence: RecurringOccurrence;
   readonly rawRecord: Record<string, unknown>;

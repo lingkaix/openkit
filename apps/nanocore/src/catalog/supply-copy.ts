@@ -1,24 +1,129 @@
 import { join } from 'node:path';
-import { digestOpenKitTree } from '@openkit/config-schema';
+import { digestOpenKitTree, type ResourceCatalogDocument } from '@openkit/config-schema';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type ResolvedAgentSetupRow,
   resolvedAgentSetupFromRow,
 } from '../agents/setup-ledger-records.js';
-import type { WorkspaceRecords } from '../storage/workspace-copy.js';
-import { readResourceCatalogAt, verifySkillSnapshotAt } from './resource-catalog.js';
-import { assertCatalogTargetsConfirmed } from './supply-publication-proof.js';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
+import {
+  type CatalogTargetRef,
+  publishResourceCatalogAt,
+  readResourceCatalogAt,
+  verifySkillSnapshotAt,
+} from './resource-catalog.js';
+import {
+  assertCatalogTargetsConfirmed,
+  buildSupplyPublicationEvidence,
+  prepareTargetsAt,
+} from './supply-publication-proof.js';
 
 const CATALOG = 'catalog/catalog.json';
+
+/** The tools and connectors of a catalog that a Worker may use. */
+function enabledTargets({ mcp, connectors }: ResourceCatalogDocument): CatalogTargetRef[] {
+  return [
+    ...mcp.bindings
+      .filter((binding) => binding.enabled)
+      .map(({ entryId }) => ({ targetKind: 'mcp' as const, targetId: entryId })),
+    ...(connectors?.entries ?? [])
+      .filter(({ binding }) => binding?.enabled)
+      .map(({ id }) => ({ targetKind: 'connector' as const, targetId: id })),
+  ];
+}
+
+/** Switches a binding off. Its next revision says that it changed. */
+const switchedOff = <T extends { readonly enabled: boolean; readonly revision: number }>(
+  binding: T
+): T =>
+  binding.enabled ? { ...binding, enabled: false, revision: binding.revision + 1 } : binding;
+
+/**
+ * Switches off every tool and connector that the backup had on. Somebody may have taken one away
+ * since, so a person authorizes each again. The catalog changes as with any other command: an
+ * admission, the next revision, and a completion that continues the history of each target.
+ */
+function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
+  const { tx, workspaceId } = copy;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const path = join(copy.root, ...CATALOG.split('/'));
+  const current = readResourceCatalogAt(path, owner);
+  const targets = enabledTargets(current);
+  if (targets.length === 0) return;
+  const { previousCompletionByTargetKey } = prepareTargetsAt(tx, path, {
+    owner,
+    targets,
+    check: 'restore-deactivation',
+  });
+  const audit = {
+    workspaceId,
+    actor: { kind: 'user' as const, id: restoredBy.userId },
+    requestId: restoredBy.requestId,
+    category: 'command' as const,
+    resource: `workspace:${workspaceId}`,
+    resourceRevision: current.revision + 1,
+    outcome: 'succeeded' as const,
+    now: new Date(now),
+  };
+  const admission = prepareAuditEvent({
+    ...audit,
+    action: 'workspace.restore.supply-deactivate.admit',
+    summary: 'The restore switches off the tools and connectors of the backup.',
+  });
+  appendAuditEvent(tx, admission);
+  const published = publishResourceCatalogAt(path, {
+    owner,
+    expectedRevision: current.revision,
+    catalog: {
+      ...current,
+      mcp: { ...current.mcp, bindings: current.mcp.bindings.map(switchedOff) },
+      ...(current.connectors
+        ? {
+            connectors: {
+              ...current.connectors,
+              entries: current.connectors.entries.map((entry) => ({
+                ...entry,
+                binding: entry.binding && switchedOff(entry.binding),
+              })),
+            },
+          }
+        : {}),
+    },
+    publicationAudit: { admissionAuditEventId: admission.id, targets },
+  });
+  appendAuditEvent(
+    tx,
+    prepareAuditEvent({
+      ...audit,
+      action: 'workspace.restore.supply-deactivate',
+      supplyPublication: buildSupplyPublicationEvidence({
+        owner,
+        admissionAuditEventId: admission.id,
+        expectedInputHash: sha256CanonicalJson({ workspaceId, restoredBy, targets }),
+        baseRevision: current.revision,
+        publishedCatalog: published,
+        targets,
+        previousCompletionByTargetKey,
+        check: 'restore-deactivation',
+      }),
+      summary: 'The restore switched off the tools and connectors of the backup.',
+    })
+  );
+}
 
 /** The tools, Skills, plugins and connectors that a Workspace offers, and who switched them on. */
 const catalog: WorkspaceRecords = {
   name: 'catalog',
   tables: ['resolved_agent_setups'],
   paths: ['catalog'],
+  restore: disableTools,
   verify: (copy) => {
     const owner = { kind: 'workspace' as const, workspaceId: copy.workspaceId };
     const root = join(copy.root, 'catalog');
     const document = readResourceCatalogAt(join(root, 'catalog.json'), owner);
+    if (copy.restored && enabledTargets(document).length > 0)
+      throw new Error('A tool or connector of the backup is still on.');
     for (const version of document.skills.versions)
       if (version.contentState === 'retained') verifySkillSnapshotAt(root, version);
     for (const { entryId, digest } of document.plugins.versions) {

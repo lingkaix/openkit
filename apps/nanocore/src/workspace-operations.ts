@@ -1701,8 +1701,7 @@ export function createWorkspaceOperations(
             runtimeConfig.reloadRecoveredWorkspaceFromFiles(
               workspaceId,
               configFiles,
-              () => undefined,
-              { disableCatalogExecution: true }
+              () => undefined
             );
           },
           signal: context.signal,

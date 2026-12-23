@@ -67,7 +67,6 @@ import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
   countUnfinishedWorkInTx,
-  settleRestoredWork,
   settleWorkspaceWork,
 } from '../runtime/workspace-drain.js';
 import { lightAppsRoot } from '../storage/app-db.js';
@@ -127,15 +126,10 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import {
-  type RestoredWorkspaceInvitationSeed,
-  type RestoredWorkspaceMemberSeed,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
   readWorkspaceMemberStatusInGenerationReadOnly,
-  snapshotSqliteToPortableCopy,
   stageNewWorkspaceGeneration,
-  stageRestoredWorkspaceGeneration,
   verifyExistingWorkspaceGeneration,
-  verifyPortableSqliteIntegrity,
   withReadOnlySqliteInWorker,
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
@@ -1315,34 +1309,6 @@ const CoreRegistryQuerySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('nanohost-status') }),
 ]);
 
-const RestoredWorkspaceMemberSeedSchema = z.strictObject({
-  workspace_id: WorkspaceIdSchema,
-  user_id: UserIdSchema,
-  status: z.enum(['active', 'removed']),
-  invitation_id: z.string().min(1).nullable(),
-  joined_at: z.string().min(1),
-  removed_at: z.string().min(1).nullable(),
-  revision: z.number().int().positive(),
-  created_at: z.string().min(1),
-  updated_at: z.string().min(1),
-});
-
-const RestoredWorkspaceInvitationSeedSchema = z.strictObject({
-  invitation_id: z.string().min(1),
-  workspace_id: WorkspaceIdSchema,
-  invitee_user_id: UserIdSchema.nullable(),
-  inviter_user_id: UserIdSchema,
-  code_digest: z.string().min(1).nullable(),
-  status: z.enum(['pending', 'accepted', 'declined', 'revoked']),
-  expires_at: z.string().min(1),
-  accepted_at: z.string().min(1).nullable(),
-  declined_at: z.string().min(1).nullable(),
-  revoked_at: z.string().min(1).nullable(),
-  revision: z.number().int().positive(),
-  created_at: z.string().min(1),
-  updated_at: z.string().min(1),
-});
-
 const SealedBackupDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 
 const WorkspaceLifecycleArchiveCommitSchema = z.strictObject({
@@ -1461,7 +1427,6 @@ const WorkspaceRestorePlacementProofSchema = z.strictObject({
   w7Revision: z.number().int().positive(),
   sourceManifestDigest: SealedBackupDigestSchema,
   placedInventoryDigest: SealedBackupDigestSchema,
-  expectedInventoryFileCount: z.number().int().nonnegative(),
   liveDev: z.string().regex(/^\d+$/),
   liveIno: z.string().regex(/^\d+$/),
   dbDev: z.string().regex(/^\d+$/),
@@ -1488,32 +1453,6 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   requestId: RequestIdSchema,
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
 });
-
-const WorkspaceBackupWorkerTaskSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('snapshot'),
-    sourcePath: z.string().min(1),
-    destinationPath: z.string().min(1),
-    scrubVault: z.boolean().optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('verify'),
-    sqlitePath: z.string().min(1),
-    expectedScope: z.enum(['workspace', 'app']).optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('stage-restore'),
-    actorUserId: UserIdSchema,
-    sourcePortablePath: z.string().min(1),
-    targetGenPath: z.string().min(1),
-    stageDir: z.string().min(1),
-    workspaceId: WorkspaceIdSchema,
-    currentMembers: z.array(RestoredWorkspaceMemberSeedSchema),
-    currentInvitations: z.array(RestoredWorkspaceInvitationSeedSchema),
-    pauseAutomations: z.boolean(),
-    preCopiedUnfinished: z.boolean().optional(),
-  }),
-]);
 
 const PersonalWorkspaceReservePayloadSchema = z.strictObject({
   dataRoot: z.string().min(1).optional(),
@@ -5671,86 +5610,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
-  memberRowsRead: {
-    kind: 'read',
-    op: 'workspace.sharing.member-rows-read',
-    families: ['workspace'],
-    validateInput: (payload: unknown) => ({
-      workspaceId: requireWorkspaceId(payload),
-      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
-    }),
-    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
-      input.caller.kind === 'core' || input.caller.isDeploymentAdministrator
-        ? { allowed: true as const, grant: { caller: input.caller } }
-        : { allowed: false as const, refusal: 'deployment_admin_required' as const },
-    validateOutput: (value: unknown) => z.array(RestoredWorkspaceMemberSeedSchema).parse(value),
-    handler: (ctx, input: { readonly workspaceId: string }): RestoredWorkspaceMemberSeed[] => {
-      const rows = ctx.tx.all<WorkspaceMemberRowData>(
-        `SELECT workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
-         FROM workspace_members
-         WHERE workspace_id = ?
-         ORDER BY user_id ASC`,
-        input.workspaceId
-      );
-      return rows.map((row) => ({
-        workspace_id: row.workspace_id,
-        user_id: row.user_id,
-        status: row.status === 'removed' ? 'removed' : 'active',
-        invitation_id: row.invitation_id,
-        joined_at: row.joined_at,
-        removed_at: row.removed_at,
-        revision: row.revision,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-      }));
-    },
-  },
-
-  invitationRowsRead: {
-    kind: 'read',
-    op: 'workspace.sharing.invitation-rows-read',
-    families: ['workspace'],
-    validateInput: (payload: unknown) => ({
-      workspaceId: requireWorkspaceId(payload),
-      caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
-    }),
-    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
-      input.caller.kind === 'core' || input.caller.isDeploymentAdministrator
-        ? { allowed: true as const, grant: { caller: input.caller } }
-        : { allowed: false as const, refusal: 'deployment_admin_required' as const },
-    validateOutput: (value: unknown) => z.array(RestoredWorkspaceInvitationSeedSchema).parse(value),
-    handler: (ctx, input: { readonly workspaceId: string }): RestoredWorkspaceInvitationSeed[] => {
-      const rows = ctx.tx.all<WorkspaceInvitationRowData>(
-        `SELECT invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
-                status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
-         FROM workspace_invitations
-         WHERE workspace_id = ?
-         ORDER BY invitation_id ASC`,
-        input.workspaceId
-      );
-      return rows.map((row) => ({
-        invitation_id: row.invitation_id,
-        workspace_id: row.workspace_id,
-        invitee_user_id: row.invitee_user_id,
-        inviter_user_id: row.inviter_user_id,
-        code_digest: row.code_digest,
-        status:
-          row.status === 'accepted' || row.status === 'declined' || row.status === 'revoked'
-            ? row.status
-            : 'pending',
-        expires_at: row.expires_at,
-        accepted_at: row.accepted_at,
-        declined_at: row.declined_at,
-        revoked_at: row.revoked_at,
-        revision: row.revision,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-      }));
-    },
-  },
-
   restoreReceiptRead: {
     kind: 'read',
     op: 'workspace.lifecycle.restore-receipt-read',
@@ -5936,8 +5795,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         .strictObject({
           record: CoreWorkspaceRegistryRecordSchema,
           holdRecordIds: z.array(z.string().min(1)),
-          currentMembers: z.array(RestoredWorkspaceMemberSeedSchema),
-          currentInvitations: z.array(RestoredWorkspaceInvitationSeedSchema),
         })
         .parse(value),
     handler: (
@@ -5982,43 +5839,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       } catch {
         throw refusal('recovery_required', 'workspace-restore-preflight-hold-read', 'read');
       }
-      let currentMembers: RestoredWorkspaceMemberSeed[] = [];
-      let currentInvitations: RestoredWorkspaceInvitationSeed[] = [];
-      try {
-        withReadOnlyTxInWorker(predecessorPath, (wsTx) => {
-          const wsRow = wsTx.get<{ readonly id: string }>(
-            'SELECT id FROM control_workspaces WHERE id = ?',
-            input.preflight.workspaceId
-          );
-          if (!wsRow) {
-            throw new Error('Predecessor Workspace generation is missing control_workspaces row.');
-          }
-          currentMembers = wsTx.all<RestoredWorkspaceMemberSeed>(
-            `SELECT workspace_id, user_id, status, invitation_id, joined_at, removed_at,
-                    revision, created_at, updated_at
-             FROM workspace_members
-             WHERE workspace_id = ?
-             ORDER BY user_id ASC`,
-            input.preflight.workspaceId
-          );
-          currentInvitations = wsTx.all<RestoredWorkspaceInvitationSeed>(
-            `SELECT invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
-                    status, expires_at, accepted_at, declined_at, revoked_at, revision,
-                    created_at, updated_at
-             FROM workspace_invitations
-             WHERE workspace_id = ?
-             ORDER BY invitation_id ASC`,
-            input.preflight.workspaceId
-          );
-        });
-      } catch {
-        throw refusal('recovery_required', 'workspace-restore-preflight-db-unreadable', 'read');
-      }
       return {
         record: projectRegistryRow(row),
         holdRecordIds: [...holdRecordIds],
-        currentMembers,
-        currentInvitations,
       };
     },
   },
@@ -7093,7 +6916,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         activate.generation
       );
       try {
-        const sourceSeal = verifyServerWorkspaceBackupSealSync({
+        verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
             'server',
@@ -7108,7 +6931,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedPurposes: ['backup', 'preservation'],
           expectedManifestDigest: activate.sourceManifestDigest,
         });
-        const expectedNonDbCount = sourceSeal.manifest.inventory.length - 1;
         const proof = activate.placementProof;
         const liveStat = lstatSync(workspaceRoot, { bigint: true, throwIfNoEntry: false });
         const dbStat = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
@@ -7117,7 +6939,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           proof.w7Revision !== row.revision ||
           proof.sourceManifestDigest !== activate.sourceManifestDigest ||
           proof.placedInventoryDigest !== activate.placedInventoryDigest ||
-          proof.expectedInventoryFileCount !== expectedNonDbCount ||
           !liveStat ||
           !liveStat.isDirectory() ||
           liveStat.isSymbolicLink() ||
@@ -8312,85 +8133,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           summary: `Workspace ${input.purpose} backup ${input.backupId} sealed (${input.manifestDigest}).`,
         })
       );
-    },
-  },
-
-  backupSnapshotWorkerStage: {
-    kind: 'write',
-    op: 'workspace.backup.snapshot-stage',
-    families: ['core'],
-    validateInput: (payload: unknown) => {
-      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = WorkspaceBackupWorkerTaskSchema.safeParse(
-        (payload as { task?: unknown } | null)?.task
-      );
-      if (!parsed.success) {
-        throw refusal('invalid_request', 'workspace-backup-worker-task', 'validate');
-      }
-      return { caller, task: parsed.data };
-    },
-    bindSubject: () => 'core',
-    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
-      input.caller.kind === 'core'
-        ? { allowed: true as const, grant: { caller: input.caller } }
-        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
-    validateOutput: (value: unknown) =>
-      z
-        .strictObject({
-          ok: z.literal(true),
-          interruptedTurnIds: z.array(z.string().min(1)).optional(),
-        })
-        .parse(value),
-    answer: {
-      requested: (
-        _ctx,
-        input: { readonly task: z.infer<typeof WorkspaceBackupWorkerTaskSchema> }
-      ) => (input.task.kind === 'stage-restore' ? input.task.workspaceId : null),
-      key: (
-        _result: unknown,
-        input: { readonly task: z.infer<typeof WorkspaceBackupWorkerTaskSchema> }
-      ) => (input.task.kind === 'stage-restore' ? input.task.workspaceId : null),
-    },
-    receipt: { mode: 'none' },
-    handler: (
-      _ctx,
-      input: { readonly task: z.infer<typeof WorkspaceBackupWorkerTaskSchema> }
-    ): { readonly ok: true; readonly interruptedTurnIds?: readonly string[] } => {
-      const { task } = input;
-      switch (task.kind) {
-        case 'snapshot':
-          snapshotSqliteToPortableCopy(task.sourcePath, task.destinationPath, {
-            scrubVault: task.scrubVault,
-          });
-          return { ok: true };
-        case 'verify':
-          verifyPortableSqliteIntegrity(task.sqlitePath, task.expectedScope);
-          return { ok: true };
-        case 'stage-restore': {
-          const staged = stageRestoredWorkspaceGeneration({
-            sourcePortablePath: task.sourcePortablePath,
-            targetGenPath: task.targetGenPath,
-            workspaceId: task.workspaceId,
-            currentMembers: task.currentMembers,
-            currentInvitations: task.currentInvitations,
-            pauseAutomations: task.pauseAutomations,
-            preCopiedUnfinished: task.preCopiedUnfinished,
-            afterStage: (tx, now) =>
-              settleRestoredWork(
-                {
-                  tx,
-                  now,
-                  owner: { kind: 'workspace', workspaceId: task.workspaceId },
-                  contentRoot: join(task.stageDir, 'evidence', 'backend'),
-                  requestId: null,
-                },
-                task.workspaceId,
-                task.actorUserId
-              ),
-          });
-          return { ok: true, interruptedTurnIds: staged.interruptedTurnIds };
-        }
-      }
     },
   },
 });

@@ -2,10 +2,8 @@ import { spawn } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
   existsSync,
   fsyncSync,
-  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -750,15 +748,46 @@ export function stageNewWorkspaceGeneration(
   for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`]) {
     rmSync(file, { force: true });
   }
-  const sqlite = new Database(unfinished);
-  try {
-    configureOwnedSqlite(sqlite);
-    applyNativeScopeMigrations(sqlite, 'workspace');
+  finishWorkspaceGeneration(targetPath, new Database(unfinished), (sqlite) => {
     sqlite
       .transaction(() => {
         seed(createStagingWriteTx(sqlite));
       })
       .immediate();
+  });
+  return { dbPath: targetPath, reused: false };
+}
+
+/**
+ * Changes the copy of a backup database at `<targetPath>.creating` and gives it its final name.
+ * A backup of an older Core gets the current form first. Each `write` is one transaction.
+ */
+export function finishRestoredWorkspaceGeneration(
+  targetPath: string,
+  change: (write: (work: (tx: StorageWriteTx) => void) => void) => void
+): void {
+  for (const suffix of ['', '-wal', '-shm', '-journal', '.creating-wal', '.creating-shm'])
+    if (existsSync(`${targetPath}${suffix}`))
+      throw new Error(`Another database is at the place of the restore: ${targetPath}${suffix}`);
+  const copied = new Database(`${targetPath}.creating`, { fileMustExist: true });
+  finishWorkspaceGeneration(targetPath, copied, (sqlite) => {
+    const store = controlStoreFor(sqlite);
+    change((work) => store.write(work));
+  });
+}
+
+/** Builds one database at `<targetPath>.creating` and publishes it whole, or leaves nothing. */
+function finishWorkspaceGeneration(
+  targetPath: string,
+  sqlite: Database.Database,
+  build: (sqlite: Database.Database) => void
+): void {
+  const unfinished = `${targetPath}.creating`;
+  const sidecars = [`${unfinished}-wal`, `${unfinished}-shm`, `${unfinished}-journal`];
+  try {
+    configureOwnedSqlite(sqlite);
+    applyNativeScopeMigrations(sqlite, 'workspace');
+    build(sqlite);
     const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
       readonly busy: number;
       readonly log: number;
@@ -775,24 +804,20 @@ export function stageNewWorkspaceGeneration(
     if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
       throw new Error('Staged Workspace generation requires clean DELETE journal closure.');
     }
+    if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error('Staged Workspace generation failed integrity check.');
+    }
   } catch (error) {
     try {
       sqlite.close();
     } catch {
       // Preserve original creation error.
     }
-    for (const file of [
-      unfinished,
-      `${unfinished}-wal`,
-      `${unfinished}-shm`,
-      `${unfinished}-journal`,
-    ]) {
-      rmSync(file, { force: true });
-    }
+    for (const file of [unfinished, ...sidecars]) rmSync(file, { force: true });
     throw error;
   }
   sqlite.close();
-  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`, `${unfinished}-journal`]) {
+  for (const sidecar of sidecars) {
     if (existsSync(sidecar)) {
       throw new Error(`Staged Workspace generation left unclean SQLite sidecar: ${sidecar}`);
     }
@@ -800,7 +825,6 @@ export function stageNewWorkspaceGeneration(
   syncPathFs(unfinished);
   renameSync(unfinished, targetPath);
   syncPathFs(dirname(targetPath));
-  return { dbPath: targetPath, reused: false };
 }
 
 /** Verifies an unpublished staged Workspace generation read-only without creating any file. */
@@ -882,36 +906,6 @@ export function isSqliteDatabasePath(relPath: string): boolean {
   return relPath.endsWith('.sqlite');
 }
 
-/** Current live membership row carried forward into a restored Workspace generation (A-POL-35). */
-export interface RestoredWorkspaceMemberSeed {
-  readonly workspace_id: string;
-  readonly user_id: string;
-  readonly status: 'active' | 'removed';
-  readonly invitation_id: string | null;
-  readonly joined_at: string;
-  readonly removed_at: string | null;
-  readonly revision: number;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
-/** Current live invitation row carried forward into a restored Workspace generation (A-POL-26/35). */
-export interface RestoredWorkspaceInvitationSeed {
-  readonly invitation_id: string;
-  readonly workspace_id: string;
-  readonly invitee_user_id: string | null;
-  readonly inviter_user_id: string;
-  readonly code_digest: string | null;
-  readonly status: 'pending' | 'accepted' | 'declined' | 'revoked';
-  readonly expires_at: string;
-  readonly accepted_at: string | null;
-  readonly declined_at: string | null;
-  readonly revoked_at: string | null;
-  readonly revision: number;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
 /**
  * Captures one SQLite database into a standalone DELETE-journal portable file using `VACUUM INTO`.
  * Runs off-Main inside the storage worker while the source database handle is held/checkpointed.
@@ -988,266 +982,6 @@ export function verifyPortableSqliteIntegrity(
   } finally {
     db.close();
   }
-}
-
-/**
- * Stages a brand-new unpublished Workspace generation from a verified portable backup DB:
- * applies live invitation revocation and membership reconciliation (A-POL-26/35), pauses active
- * recurring schedules (A-STO-22), and interrupts captured non-terminal Turns (A-STO-32) off-Main
- * before publishing the generation file.
- */
-export function stageRestoredWorkspaceGeneration(input: {
-  readonly sourcePortablePath: string;
-  readonly targetGenPath: string;
-  readonly workspaceId: string;
-  readonly currentMembers: readonly RestoredWorkspaceMemberSeed[];
-  readonly currentInvitations: readonly RestoredWorkspaceInvitationSeed[];
-  readonly pauseAutomations: boolean;
-  readonly preCopiedUnfinished?: boolean | undefined;
-  readonly afterStage?: ((tx: StorageWriteTx, nowIso: string) => readonly string[]) | undefined;
-}): { readonly interruptedTurnIds: readonly string[] } {
-  mkdirSync(dirname(input.targetGenPath), { recursive: true });
-  const unfinished = `${input.targetGenPath}.creating`;
-  // Exclusive destination: never overwrite an existing generation file or leftover staging artifact (gaps-ws-restore-1222.md).
-  const forbiddenPaths = [
-    input.targetGenPath,
-    `${input.targetGenPath}-wal`,
-    `${input.targetGenPath}-shm`,
-    `${input.targetGenPath}-journal`,
-    ...(input.preCopiedUnfinished ? [] : [unfinished]),
-    `${unfinished}-wal`,
-    `${unfinished}-shm`,
-    `${unfinished}-journal`,
-  ];
-  for (const existing of forbiddenPaths) {
-    if (existsSync(existing)) {
-      throw new Error(`Staged restore destination collision: ${existing}`);
-    }
-  }
-  if (input.preCopiedUnfinished) {
-    const preStat = lstatSync(unfinished, { throwIfNoEntry: false });
-    if (!preStat || !preStat.isFile() || preStat.isSymbolicLink() || preStat.size === 0) {
-      throw new Error(`Pre-copied staged Workspace database is missing or invalid: ${unfinished}`);
-    }
-    chmodSync(unfinished, 0o600);
-  } else {
-    copyFileSync(input.sourcePortablePath, unfinished);
-    chmodSync(unfinished, 0o600);
-  }
-  const sqlite = new Database(unfinished, { fileMustExist: true });
-  let interruptedTurnIds: readonly string[] = [];
-  const nowIso = new Date().toISOString();
-  try {
-    configureOwnedSqlite(sqlite);
-    assertSupportedNativeLedger(sqlite, 'workspace');
-    sqlite
-      .transaction(() => {
-        // Carry current live invitation revocations and decisions forward (A-POL-26/35).
-        const currentInvById = new Map(
-          input.currentInvitations.map((inv) => [inv.invitation_id, inv])
-        );
-        const existingInvs = sqlite
-          .prepare(
-            `SELECT invitation_id, status, revision
-             FROM workspace_invitations
-             WHERE workspace_id = ?`
-          )
-          .all(input.workspaceId) as Array<{
-          readonly invitation_id: string;
-          readonly status: string;
-          readonly revision: number;
-        }>;
-        const revokeMissingInv = sqlite.prepare(
-          `UPDATE workspace_invitations
-           SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-           WHERE workspace_id = ? AND invitation_id = ? AND status = 'pending'`
-        );
-        const reconcileExistingInv = sqlite.prepare(
-          `UPDATE workspace_invitations
-           SET invitee_user_id = ?,
-               status = ?,
-               expires_at = ?,
-               accepted_at = ?,
-               declined_at = ?,
-               revoked_at = ?,
-               revision = ?,
-               updated_at = ?
-           WHERE workspace_id = ? AND invitation_id = ?`
-        );
-        for (const existing of existingInvs) {
-          const current = currentInvById.get(existing.invitation_id);
-          if (!current) {
-            if (existing.status === 'pending') {
-              revokeMissingInv.run(nowIso, nowIso, input.workspaceId, existing.invitation_id);
-            }
-            continue;
-          }
-          if (current.status !== existing.status || current.revision > existing.revision) {
-            reconcileExistingInv.run(
-              current.invitee_user_id,
-              current.status,
-              current.expires_at,
-              current.accepted_at,
-              current.declined_at,
-              current.revoked_at,
-              Math.max(current.revision, existing.revision),
-              current.updated_at,
-              input.workspaceId,
-              existing.invitation_id
-            );
-          }
-        }
-        const insertMissingInv = sqlite.prepare(
-          `INSERT OR IGNORE INTO workspace_invitations (
-             invitation_id, workspace_id, invitee_user_id, inviter_user_id, code_digest,
-             status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
-        for (const current of input.currentInvitations) {
-          if (current.status === 'pending') continue;
-          insertMissingInv.run(
-            current.invitation_id,
-            current.workspace_id,
-            current.invitee_user_id,
-            current.inviter_user_id,
-            current.code_digest,
-            current.status,
-            current.expires_at,
-            current.accepted_at,
-            current.declined_at,
-            current.revoked_at,
-            current.revision,
-            current.created_at,
-            current.updated_at
-          );
-        }
-
-        // Carry current live membership forward without deleting tombstones (A-POL-35, workspace_member_tombstone_delete_guard).
-        const currentByUser = new Map(
-          input.currentMembers.map((member) => [member.user_id, member])
-        );
-        const existingRows = sqlite
-          .prepare('SELECT user_id, status FROM workspace_members WHERE workspace_id = ?')
-          .all(input.workspaceId) as Array<{ readonly user_id: string; readonly status: string }>;
-        const markRemoved = sqlite.prepare(
-          `UPDATE workspace_members
-           SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-           WHERE workspace_id = ? AND user_id = ?`
-        );
-        for (const existing of existingRows) {
-          if (!currentByUser.has(existing.user_id) && existing.status === 'active') {
-            markRemoved.run(nowIso, nowIso, input.workspaceId, existing.user_id);
-          }
-        }
-        const hasInvitation = sqlite.prepare(
-          'SELECT 1 FROM workspace_invitations WHERE invitation_id = ? LIMIT 1'
-        );
-        const upsertMember = sqlite.prepare(
-          `INSERT INTO workspace_members (
-             workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(workspace_id, user_id) DO UPDATE SET
-             status = excluded.status,
-             invitation_id = COALESCE(excluded.invitation_id, workspace_members.invitation_id),
-             joined_at = excluded.joined_at,
-             removed_at = excluded.removed_at,
-             revision = CASE
-               WHEN excluded.revision > workspace_members.revision THEN excluded.revision
-               ELSE workspace_members.revision
-             END,
-             updated_at = excluded.updated_at`
-        );
-        for (const member of input.currentMembers) {
-          const safeInvitationId =
-            member.invitation_id && hasInvitation.get(member.invitation_id)
-              ? member.invitation_id
-              : null;
-          upsertMember.run(
-            member.workspace_id,
-            member.user_id,
-            member.status,
-            safeInvitationId,
-            member.joined_at,
-            member.removed_at,
-            member.revision,
-            member.created_at,
-            member.updated_at
-          );
-        }
-        // Restored schedules require explicit human re-enablement before running again; clear EVERY
-        // enable authorization (including on already-paused rows) per design-ws-restore-1222.md (A-STO-22, A-POL-35).
-        if (input.pauseAutomations) {
-          sqlite
-            .prepare(
-              `UPDATE recurring_schedules
-               SET status = CASE WHEN status = 'active' THEN 'paused' ELSE status END,
-                   revision = revision + 1,
-                   next_scheduled_at = NULL,
-                   record_json = json_set(
-                     record_json,
-                     '$.authorization', NULL,
-                     '$.status', CASE WHEN status = 'active' THEN 'paused' ELSE status END,
-                     '$.revision', revision + 1,
-                     '$.nextScheduledAt', NULL
-                   )
-               WHERE status = 'active' OR json_extract(record_json, '$.authorization') IS NOT NULL`
-            )
-            .run();
-        }
-      })
-      .immediate();
-    if (input.afterStage) {
-      const store = controlStoreFor(sqlite);
-      interruptedTurnIds = store.write((tx) => input.afterStage!(tx, nowIso));
-    }
-    const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
-      readonly busy: number;
-      readonly log: number;
-      readonly checkpointed: number;
-    }>;
-    if (
-      !Array.isArray(checkpoint) ||
-      checkpoint.length !== 1 ||
-      checkpoint[0]!.busy !== 0 ||
-      checkpoint[0]!.log !== checkpoint[0]!.checkpointed
-    ) {
-      throw new Error('Staged restored Workspace generation failed truncating WAL checkpoint.');
-    }
-    if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
-      throw new Error(
-        'Staged restored Workspace generation requires clean DELETE journal closure.'
-      );
-    }
-    if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
-      throw new Error('Staged restored Workspace generation failed integrity check.');
-    }
-  } catch (error) {
-    try {
-      sqlite.close();
-    } catch {
-      // Preserve original staging error.
-    }
-    for (const file of [
-      unfinished,
-      `${unfinished}-wal`,
-      `${unfinished}-shm`,
-      `${unfinished}-journal`,
-    ]) {
-      rmSync(file, { force: true });
-    }
-    throw error;
-  }
-  sqlite.close();
-  for (const sidecar of [`${unfinished}-wal`, `${unfinished}-shm`, `${unfinished}-journal`]) {
-    if (existsSync(sidecar)) {
-      throw new Error(`Staged restored Workspace generation left unclean sidecar: ${sidecar}`);
-    }
-  }
-  syncPathFs(unfinished);
-  renameSync(unfinished, input.targetGenPath);
-  syncPathFs(dirname(input.targetGenPath));
-  verifyPortableSqliteIntegrity(input.targetGenPath, 'workspace');
-  return { interruptedTurnIds };
 }
 
 /**

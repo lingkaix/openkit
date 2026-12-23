@@ -196,6 +196,15 @@ export function accepted({ status, text }: HostReply): void {
   if (status !== 200) throw new Error(`Core refused the Worker: ${status} ${text}`);
 }
 
+/** The result of one tool call. A tool reports its own refusal inside an accepted reply. */
+export function toolResult(reply: HostReply) {
+  accepted(reply);
+  const event = reply.text.split('\n').find((line) => line.startsWith('data:'));
+  const { error, result } = JSON.parse(event?.slice('data:'.length) ?? reply.text);
+  if (error || result.isError) throw new Error(`The tool refused the Worker: ${reply.text}`);
+  return result.structuredContent;
+}
+
 /** One command of Core to the Harness of a Sandbox. */
 export interface HarnessCommand {
   readonly harnessInstanceId: string;

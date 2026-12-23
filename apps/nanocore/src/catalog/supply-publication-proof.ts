@@ -25,6 +25,7 @@ import {
   computeCatalogTargetDigest,
   loadResourceCatalog,
   prepareCatalogDigestView,
+  readResourceCatalogAt,
   resourceCatalogDocumentPath,
 } from './resource-catalog.js';
 
@@ -490,21 +491,32 @@ function dedupeTargets(targets: readonly CatalogTargetRef[]): CatalogTargetRef[]
  */
 export function prepareTargetsForPublication(
   tx: StorageReadTx,
-  input: {
-    readonly dataRoot: string;
-    readonly owner: ResourceCatalogOwner;
-    readonly targets: readonly CatalogTargetRef[];
-    readonly check: string;
-    readonly stage?: 'load' | 'handler';
-  }
-): {
+  input: TargetsForPublication & { readonly dataRoot: string }
+): PreparedTargets {
+  return prepareTargetsAt(tx, resourceCatalogDocumentPath(input.dataRoot, input.owner), input);
+}
+
+interface TargetsForPublication {
+  readonly owner: ResourceCatalogOwner;
+  readonly targets: readonly CatalogTargetRef[];
+  readonly check: string;
+  readonly stage?: 'load' | 'handler';
+}
+
+interface PreparedTargets {
   readonly currentCatalog: ResourceCatalogDocument;
   readonly previousCompletionByTargetKey: ReadonlyMap<CatalogTargetKey, string | null>;
-} {
+}
+
+/** Does the same for the file that holds a catalog. A restore uses it for its private copy. */
+export function prepareTargetsAt(
+  tx: StorageReadTx,
+  catalogPath: string,
+  input: TargetsForPublication
+): PreparedTargets {
   const stage = input.stage ?? 'handler';
   const targets = dedupeTargets(input.targets);
   const targetKeys = new Set(targets.map((target) => catalogTargetKey(target)));
-  const catalogPath = resourceCatalogDocumentPath(input.dataRoot, input.owner);
 
   let currentCatalog: ResourceCatalogDocument;
   if (!existsSync(catalogPath)) {
@@ -514,7 +526,7 @@ export function prepareTargetsForPublication(
     currentCatalog = { ...EMPTY_RESOURCE_CATALOG, scope: input.owner.kind };
   } else {
     try {
-      currentCatalog = loadResourceCatalog(input.dataRoot, input.owner);
+      currentCatalog = prepareCatalogDigestView(readResourceCatalogAt(catalogPath, input.owner));
     } catch (error) {
       recoveryRequired(`${input.check}-catalog-corrupt`, stage, error);
     }

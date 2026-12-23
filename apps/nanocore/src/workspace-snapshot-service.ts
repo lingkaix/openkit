@@ -33,7 +33,6 @@ import {
 } from './storage/file-worker-client.js';
 import type { RawWorkspaceConfigFiles } from './storage/file-worker-protocol.js';
 import { resolveDataRootPath, workspaceRestoreSlotDir } from './storage/fs-layout.js';
-import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from './storage/migrate.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import {
   assertWorkspaceArchiveFilePath,
@@ -764,7 +763,6 @@ export async function restoreWorkspaceBackupOffMain(
           let w7Revision: number | null = null;
           let previousGeneration: number | null = preflight.record.activeDbGeneration;
           let w1Dispatched = false;
-          let stagedInterruptedTurnIds: readonly string[] = [];
 
           const finishCommittedW1 = async (
             committedW7Rev: number,
@@ -911,76 +909,41 @@ export async function restoreWorkspaceBackupOffMain(
               );
             }
 
-            // Step B + C: Reserve destination capacity covering ALL files INCLUDING portable DB copy
-            // and keep reservation held through actual DB placement & sanitation (review2-n1-b3b95754f B1).
+            // The restore needs room for the backup and for the changes that its owners make.
             assertBudgetRemaining();
             const slotDir = workspaceRestoreSlotDir(dataRoot, input.workspaceId, w7Revision);
-            const dbReserveSlack = Math.max(4 * 1024 * 1024, verified.totalBytes);
+            const changesReserve = Math.max(4 * 1024 * 1024, verified.totalBytes);
             const reservation = input.fileAdmission
               ? await input.fileAdmission.forPath(slotDir).reserveAsync(
                   {
                     stagingBytes: BigInt(verified.totalBytes),
                     extractionBytes: 0n,
                     derivativeBytes: 0n,
-                    publicationBytes: BigInt(verified.totalBytes + dbReserveSlack),
+                    publicationBytes: BigInt(verified.totalBytes + changesReserve),
                   },
                   { signal: budgetedSignal() }
                 )
               : null;
-            let stagedTree: Awaited<ReturnType<typeof fileWorkerStageWorkspaceRestoreTree>>;
+            let staged: Awaited<ReturnType<typeof fileWorkerStageWorkspaceRestoreTree>>;
             try {
-              stagedTree = await fileWorkerStageWorkspaceRestoreTree(
+              staged = await fileWorkerStageWorkspaceRestoreTree(
                 {
                   dataRoot,
                   workspaceId: input.workspaceId,
                   backupId: input.backupId,
                   w7Revision,
+                  previousGeneration,
                   nextGeneration,
+                  restoredBy: { userId: restoreCaller.userId, requestId },
                   expectedPurposes: ['backup', 'preservation'],
-                  ...(reservation ? { maxAllowedBytes: verified.totalBytes + dbReserveSlack } : {}),
+                  ...(reservation ? { maxAllowedBytes: verified.totalBytes + changesReserve } : {}),
                 },
                 budgetedSignal()
               );
-              reservation?.recordWritten(stagedTree.totalBytes);
-
-              // Step C: Sanitize the file-worker pre-copied candidate DB using ONLY S/content (no bulk copy on storage worker).
-              assertBudgetRemaining();
-              const stagedDb = await client.write(
-                core,
-                workspaceStorageOperations.ops.backupSnapshotWorkerStage,
-                {
-                  caller: CORE_CALLER,
-                  task: {
-                    kind: 'stage-restore',
-                    actorUserId: restoreCaller.userId,
-                    sourcePortablePath: join(
-                      verified.bundleDir,
-                      PORTABLE_WORKSPACE_DB_RELATIVE_PATH
-                    ),
-                    targetGenPath: stagedTree.targetGenPath,
-                    stageDir: stagedTree.stageDir,
-                    workspaceId: input.workspaceId,
-                    currentMembers: preflight.currentMembers,
-                    currentInvitations: preflight.currentInvitations,
-                    pauseAutomations: true,
-                    preCopiedUnfinished: true,
-                  },
-                }
-              );
-              stagedInterruptedTurnIds = [...(stagedDb.value.interruptedTurnIds ?? [])];
+              reservation?.recordWritten(staged.totalBytes);
             } finally {
               reservation?.release();
             }
-
-            // Pre-validate candidate Workspace configuration & catalog off-Main BEFORE touching live L (A1).
-            await fileWorkerReadWorkspaceConfigFiles(
-              {
-                dataRoot,
-                workspaceId: input.workspaceId,
-                rootDir: stagedTree.stageDir,
-              },
-              budgetedSignal()
-            );
 
             // Step D: Atomic whole-root swap off-Main (L -> P, sync both; S -> L, sync both).
             assertBudgetRemaining();
@@ -995,7 +958,7 @@ export async function restoreWorkspaceBackupOffMain(
               budgetedSignal()
             );
 
-            // Step D2: Verify complete placed inventory & reference closure at L off-Main before W1 (A3, B2).
+            // The restore at its place is the one that was built, and its owners can read it.
             const placedProof = await fileWorkerVerifyPlacedWorkspaceRestore(
               {
                 dataRoot,
@@ -1005,6 +968,7 @@ export async function restoreWorkspaceBackupOffMain(
                 predecessorGeneration: previousGeneration,
                 nextGeneration,
                 expectedManifestDigest: verified.manifestDigest,
+                expectedInventoryDigest: staged.inventoryDigest,
                 expectedPurposes: ['backup', 'preservation'],
               },
               budgetedSignal()
@@ -1033,7 +997,7 @@ export async function restoreWorkspaceBackupOffMain(
                   generation: nextGeneration,
                   expectedRegistryRevision: w7Revision,
                   requestId,
-                  interruptedTurnIds: [...stagedInterruptedTurnIds],
+                  interruptedTurnIds: [...staged.interruptedTurnIds],
                 },
               }
             );
@@ -1041,7 +1005,7 @@ export async function restoreWorkspaceBackupOffMain(
               committedW7Rev: w7Revision,
               committedPrevGen: previousGeneration,
               currentRevision: activated.value.registryRevision,
-              interruptedTurnIds: stagedInterruptedTurnIds,
+              interruptedTurnIds: staged.interruptedTurnIds,
             };
           } catch (error) {
             // Ordered Core readback behind the storage worker inside the SAME freeze for BOTH

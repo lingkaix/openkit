@@ -1,0 +1,103 @@
+import Database from 'better-sqlite3';
+import { afterEach, expect, it } from 'vitest';
+import { controlStoreFor } from '../storage/control-store.js';
+import { applyNativeScopeMigrations } from '../storage/migrate.js';
+import { restoreWorkspaceRecords } from '../storage/workspace-copy.js';
+import { membershipCopy } from './membership-copy.js';
+
+const open: Database.Database[] = [];
+afterEach(() => {
+  for (const database of open.splice(0)) database.close();
+});
+
+const AT = '2026-12-01T00:00:00.000Z';
+
+/** A Workspace database with members and invitations: each is a name, a status and a revision. */
+function people(
+  members: ReadonlyArray<readonly [string, 'active' | 'removed', number]>,
+  invitations: ReadonlyArray<readonly [string, 'pending' | 'accepted' | 'revoked', number]>
+) {
+  const sqlite = new Database(':memory:');
+  open.push(sqlite);
+  applyNativeScopeMigrations(sqlite, 'workspace');
+  sqlite.pragma('foreign_keys = OFF');
+  const member = sqlite.prepare(
+    `INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at,
+       removed_at, revision, created_at, updated_at) VALUES ('ws', ?, ?, NULL, ?, ?, ?, ?, ?)`
+  );
+  for (const [id, status, revision] of members)
+    member.run(id, status, AT, status === 'removed' ? AT : null, revision, AT, AT);
+  const invitation = sqlite.prepare(
+    `INSERT INTO workspace_invitations (invitation_id, workspace_id, invitee_user_id,
+       inviter_user_id, code_digest, status, expires_at, accepted_at, declined_at, revoked_at,
+       revision, created_at, updated_at)
+     VALUES (?, 'ws', ?, 'owner', NULL, ?, ?, ?, NULL, ?, ?, ?, ?)`
+  );
+  for (const [id, status, revision] of invitations)
+    invitation.run(
+      ...[id, `for-${id}`, status, AT, status === 'accepted' ? AT : null],
+      ...[status === 'revoked' ? AT : null, revision, AT, AT]
+    );
+  const list = (table: string, id: string) =>
+    sqlite.prepare(`SELECT ${id} AS id, status, revision FROM ${table} ORDER BY ${id}`).all();
+  return {
+    sqlite,
+    tx: {
+      get: <T>(sql: string, ...params: unknown[]) => sqlite.prepare(sql).get(...params) as T,
+      all: <T>(sql: string, ...params: unknown[]) => sqlite.prepare(sql).all(...params) as T[],
+    },
+    members: () => list('workspace_members', 'user_id'),
+    invitations: () => list('workspace_invitations', 'invitation_id'),
+  };
+}
+
+it('keeps the people and invitations that the Workspace has now, whatever the backup says', () => {
+  // A-POL-26, A-POL-35
+  const backup = people(
+    [
+      ['owner', 'active', 1],
+      ['removed-since', 'active', 1],
+      ['unknown-now', 'active', 4],
+    ],
+    [
+      ['revoked-since', 'pending', 1],
+      ['unknown-now', 'pending', 1],
+      ['used-long-ago', 'accepted', 2],
+    ]
+  );
+  const now = people(
+    [
+      ['owner', 'active', 1],
+      ['removed-since', 'removed', 2],
+      ['joined-since', 'active', 1],
+    ],
+    [
+      ['revoked-since', 'revoked', 2],
+      ['sent-since', 'pending', 1],
+      ['used-long-ago', 'accepted', 2],
+    ]
+  );
+  const store = controlStoreFor(backup.sqlite);
+  restoreWorkspaceRecords(membershipCopy, (change) => store.write(change), {
+    workspaceId: 'ws',
+    root: '/nowhere',
+    files: new Set(),
+    replaced: now.tx,
+    now: '2026-12-22T00:00:00.000Z',
+    restoredBy: { userId: 'owner', requestId: 'request' },
+    interruptedTurnIds: [],
+  });
+
+  expect(backup.members()).toEqual([
+    { id: 'joined-since', status: 'active', revision: 1 },
+    { id: 'owner', status: 'active', revision: 1 },
+    { id: 'removed-since', status: 'removed', revision: 2 },
+    { id: 'unknown-now', status: 'removed', revision: 5 },
+  ]);
+  expect(backup.invitations()).toEqual([
+    { id: 'revoked-since', status: 'revoked', revision: 2 },
+    { id: 'sent-since', status: 'pending', revision: 1 },
+    { id: 'unknown-now', status: 'revoked', revision: 2 },
+    { id: 'used-long-ago', status: 'accepted', revision: 2 },
+  ]);
+});

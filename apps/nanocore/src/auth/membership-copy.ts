@@ -1,5 +1,6 @@
 import { WorkspaceInvitationSchema, WorkspaceMemberSchema } from '@openkit/protocol/retained';
-import type { WorkspaceRecords } from '../storage/workspace-copy.js';
+import type { StorageWriteTx } from '../storage/control-store.js';
+import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
 import {
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
@@ -7,11 +8,70 @@ import {
   type WorkspaceMemberRowData,
 } from './workspace-membership-context.js';
 
+/**
+ * Keeps the people that the Workspace has now. A backup never brings back a person who was removed
+ * or an invitation that was used or taken back since. (A-POL-26, A-POL-35)
+ */
+function keepCurrentPeople({ copy, replaced, now }: WorkspaceRestore): void {
+  const { workspaceId, tx } = copy;
+  const invitations = replaced.all<WorkspaceInvitationRowData>(
+    'SELECT * FROM workspace_invitations WHERE workspace_id = ?',
+    workspaceId
+  );
+  const current = JSON.stringify(invitations.map((row) => row.invitation_id));
+  tx.run(
+    `UPDATE workspace_invitations
+     SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+     WHERE status = 'pending' AND invitation_id NOT IN (SELECT value FROM json_each(?))`,
+    now,
+    now,
+    current
+  );
+  for (const row of invitations) upsert(tx, 'workspace_invitations', ['invitation_id'], row);
+
+  const members = replaced.all<WorkspaceMemberRowData>(
+    'SELECT * FROM workspace_members WHERE workspace_id = ?',
+    workspaceId
+  );
+  tx.run(
+    `UPDATE workspace_members
+     SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
+     WHERE status = 'active' AND user_id NOT IN (SELECT value FROM json_each(?))`,
+    now,
+    now,
+    JSON.stringify(members.map((row) => row.user_id))
+  );
+  for (const row of members) upsert(tx, 'workspace_members', ['workspace_id', 'user_id'], row);
+}
+
+/** Writes a current row over the row of the backup. A revision never goes back. */
+function upsert(
+  tx: StorageWriteTx,
+  table: 'workspace_invitations' | 'workspace_members',
+  key: readonly string[],
+  row: WorkspaceInvitationRowData | WorkspaceMemberRowData
+): void {
+  const columns = Object.keys(row);
+  const changes = columns
+    .filter((column) => !key.includes(column))
+    .map((column) =>
+      column === 'revision'
+        ? `revision = MAX(excluded.revision, ${table}.revision)`
+        : `${column} = excluded.${column}`
+    );
+  tx.run(
+    `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})
+     ON CONFLICT(${key.join(', ')}) DO UPDATE SET ${changes.join(', ')}`,
+    ...Object.values(row)
+  );
+}
+
 /** Who belonged to the Workspace, and who was invited. */
 const people: WorkspaceRecords = {
   name: 'members and invitations',
   tables: ['workspace_members', 'workspace_invitations'],
   paths: [],
+  restore: keepCurrentPeople,
   verify: (copy) => {
     // Which member owns the Workspace is decided outside a copy.
     for (const row of copy.rows<WorkspaceMemberRowData>('workspace_members'))

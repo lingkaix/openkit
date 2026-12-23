@@ -29,12 +29,13 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { importArtifact, withUploadedFile } from './artifacts.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
+import { createCatalogOperationImplementations } from './catalog/catalog-operations.js';
 import {
   importWorkspaceSkill,
   readWorkspaceResourceCatalog,
   replaceWorkspaceEffectiveMcpCatalog,
-  updateMcpBinding,
 } from './catalog/resource-catalog.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from './config/runtime-config.js';
 import { createKernelOperations } from './generative-kernel/commands.js';
@@ -1851,37 +1852,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       });
       const w7Rev = w7.value.registryRevision;
-      const staged = await fileWorkerClient.fileWorkerStageWorkspaceRestoreTree({
+      await fileWorkerClient.fileWorkerStageWorkspaceRestoreTree({
         dataRoot,
         workspaceId: ws.id,
         backupId: bakId,
         w7Revision: w7Rev,
+        previousGeneration: 1,
         nextGeneration: 2,
+        restoredBy: { userId: adminId, requestId: reqId },
         expectedPurposes: ['backup', 'preservation'],
-      });
-      await freshClient.write(core, workspaceStorageOperations.ops.backupSnapshotWorkerStage, {
-        caller: CORE_CALLER,
-        task: {
-          kind: 'stage-restore',
-          actorUserId: adminId,
-          sourcePortablePath: join(
-            dataRoot,
-            'server',
-            'backups',
-            'workspaces',
-            ws.id,
-            bakId,
-            'db',
-            'workspace.sqlite'
-          ),
-          targetGenPath: staged.targetGenPath,
-          stageDir: staged.stageDir,
-          workspaceId: ws.id,
-          currentMembers: pre.currentMembers,
-          currentInvitations: pre.currentInvitations,
-          pauseAutomations: true,
-          preCopiedUnfinished: true,
-        },
       });
       return { workspaceId: ws.id, w7Rev, wsRoot, bakId, cap };
     };
@@ -2649,16 +2628,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       acknowledgeLostSafety: true,
       reloadRecoveredWorkspace: (id, configFiles) => {
-        configManager.reloadRecoveredWorkspaceFromFiles(id, configFiles, () => undefined, {
-          disableCatalogExecution: true,
-        });
+        configManager.reloadRecoveredWorkspaceFromFiles(id, configFiles, () => undefined);
       },
     });
     expect(restored.disposition).toBe('restored');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(true);
-    // review2-n1-2625ed8bb A1 + review2-primary-cbe08939a A1: single authority in staged
-    // catalog/catalog.json (no sibling restore-execution-hold.json); backup bundle stays verbatim
-    // while restored catalog preserves all entries/declarations with every mcp binding disabled.
+    // The backup stays as it is. The restore keeps every declaration and switches the servers off.
     const backupCatalogPath = join(
       dataRoot,
       'server',
@@ -2670,20 +2645,19 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       'catalog.json'
     );
     expect(readFileSync(backupCatalogPath, 'utf8')).toBe(backedUpCatalogBytes);
-    expect(
-      existsSync(join(workspaceLiveDir(dataRoot, ws.id), 'catalog', 'restore-execution-hold.json'))
-    ).toBe(false);
-    const backedUpDoc = JSON.parse(backedUpCatalogBytes) as {
-      mcp: { bindings: Array<Record<string, unknown>> };
-    };
-    const restoredDoc = JSON.parse(readFileSync(catalogPath, 'utf8')) as {
-      mcp: { bindings: Array<Record<string, unknown>> };
-    };
-    expect(restoredDoc).toEqual({
-      ...backedUpDoc,
+    const catalogOf = (text: string) =>
+      JSON.parse(text) as { mcp: { bindings: Array<{ readonly revision: number }> } };
+    const { mcp: backedUpMcp, ...backedUp } = catalogOf(backedUpCatalogBytes);
+    expect(catalogOf(readFileSync(catalogPath, 'utf8'))).toMatchObject({
+      ...backedUp,
+      revision: expect.any(Number),
       mcp: {
-        ...backedUpDoc.mcp,
-        bindings: backedUpDoc.mcp.bindings.map((binding) => ({ ...binding, enabled: false })),
+        ...backedUpMcp,
+        bindings: backedUpMcp.bindings.map((binding) => ({
+          ...binding,
+          enabled: false,
+          revision: binding.revision + 1,
+        })),
       },
     });
     expect(
@@ -2745,21 +2719,32 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // RuntimeConfig AND Worker package selection while leaving mcp-beta refused.
     const currentCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
     const echoBinding = currentCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
-    const reauthorizedCatalog = updateMcpBinding({
-      dataRoot,
-      owner: { kind: 'workspace', workspaceId: ws.id },
-      entryId: 'mcp-echo',
-      expectedRevision: currentCatalog.revision,
-      binding: {
-        allowedTools: echoBinding.allowedTools,
-        credentialBindings: echoBinding.credentialBindings,
-        enabled: true,
-        pinnedSchemaSnapshotId: echoBinding.pinnedSchemaSnapshotId,
-        revision: echoBinding.revision,
-        schemaPolicy: echoBinding.schemaPolicy,
-        timeoutMs: echoBinding.timeoutMs,
-      },
-    });
+    await withWorkerWorkspaceMembership(
+      { dataRoot },
+      { mode: 'workspace', workspaceId: ws.id, memberUserIds: [adminId] },
+      () =>
+        createCatalogOperationImplementations({ dataRoot, runtimeConfig: configManager })[
+          'catalog.mcp-binding'
+        ](
+          {
+            workspaceId: ws.id,
+            requestId: randomUUID(),
+            mcpId: 'mcp-echo',
+            expectedRevision: currentCatalog.revision,
+            bindingRevision: echoBinding.revision,
+            allowedTools: echoBinding.allowedTools,
+            enabled: true,
+            schemaPolicy: echoBinding.schemaPolicy,
+            timeoutMs: echoBinding.timeoutMs,
+          },
+          {
+            ...makeAdmittedContext(adminId, true),
+            actor: { kind: 'local', userId: adminId, role: 'admin' },
+            scope: { kind: 'workspace', workspaceId: ws.id },
+          } as AdmittedOperationContext
+        )
+    );
+    const reauthorizedCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
     const afterReauthManager = createRuntimeConfigManager({ dataRoot });
     const afterReauth = afterReauthManager.current();
     expect(

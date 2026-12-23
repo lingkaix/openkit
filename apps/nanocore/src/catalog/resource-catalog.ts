@@ -575,20 +575,29 @@ export function readWorkspaceResourceCatalog(
   return readResourceCatalog(dataRoot, { kind: 'workspace', workspaceId });
 }
 
-/** Publishes through the single revision-protected catalog writer. */
-function publishResourceCatalog(input: {
+interface ResourceCatalogPublication {
   readonly catalog: ResourceCatalogDocument;
-  readonly dataRoot: string;
   readonly expectedRevision: number;
   readonly owner: ResourceCatalogOwner;
   readonly publicationAudit?: CatalogPublicationAuditStamp | undefined;
-}): ResourceCatalogDocument {
-  const path = resourceCatalogDocumentPath(input.dataRoot, input.owner);
+}
+
+function publishResourceCatalog(
+  input: ResourceCatalogPublication & { readonly dataRoot: string }
+): ResourceCatalogDocument {
+  return publishResourceCatalogAt(resourceCatalogDocumentPath(input.dataRoot, input.owner), input);
+}
+
+/** The single revision-protected catalog writer. A restore uses it for its private copy. */
+export function publishResourceCatalogAt(
+  path: string,
+  input: ResourceCatalogPublication
+): ResourceCatalogDocument {
   // First publication follows immutable payload installation. Existing mutators read authority before installing those payloads.
   const current =
     !existsSync(path) && input.expectedRevision === 0
       ? { ...EMPTY_RESOURCE_CATALOG, scope: input.owner.kind }
-      : readResourceCatalog(input.dataRoot, input.owner);
+      : readResourceCatalogAt(path, input.owner);
   if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   assertCatalogScope(input.catalog, input.owner);
   const publicationAuditRefs = mergePublicationAuditRefs(
@@ -607,7 +616,7 @@ function publishResourceCatalog(input: {
   validateConnectors(next, input.owner);
   ensureCanonicalDirectory(dirname(path), 0o777);
   writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-  const readBack = readResourceCatalog(input.dataRoot, input.owner);
+  const readBack = readResourceCatalogAt(path, input.owner);
   if (readBack.revision !== next.revision) {
     throw new CatalogIntegrityError('Catalog publication read-back revision mismatch.');
   }

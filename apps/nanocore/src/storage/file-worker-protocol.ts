@@ -306,7 +306,9 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
       readonly backupId: string;
       readonly w7Revision: number;
+      readonly previousGeneration: number;
       readonly nextGeneration: number;
+      readonly restoredBy: { readonly userId: string; readonly requestId: string };
       readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
       readonly maxAllowedBytes?: number | undefined;
     }
@@ -352,6 +354,7 @@ export type FileWorkerRequest =
       readonly predecessorGeneration: number;
       readonly nextGeneration: number;
       readonly expectedManifestDigest: string;
+      readonly expectedInventoryDigest: string;
       readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
     }
   | {
@@ -501,9 +504,11 @@ export interface FileWorkerWorkspaceBackupVerifyResult {
 /** Result of off-Main whole-root candidate staging inside `workspaces/.restore/<ws>/<w7Rev>/candidate`. */
 export interface FileWorkerStageWorkspaceRestoreResult {
   readonly stageDir: string;
-  readonly targetGenPath: string;
+  /** Digest of every file and directory of the restore. The placed tree must have the same one. */
+  readonly inventoryDigest: string;
   readonly totalBytes: number;
   readonly fileCount: number;
+  readonly interruptedTurnIds: readonly string[];
 }
 
 /** Result of atomic whole-root swap (`L -> P`, `S -> L`). */
@@ -531,7 +536,6 @@ export interface FileWorkerRestorePlacementProof {
   readonly w7Revision: number;
   readonly sourceManifestDigest: string;
   readonly placedInventoryDigest: string;
-  readonly expectedInventoryFileCount: number;
   readonly liveDev: string;
   readonly liveIno: string;
   readonly dbDev: string;

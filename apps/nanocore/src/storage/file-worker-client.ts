@@ -891,7 +891,9 @@ export function fileWorkerStageWorkspaceRestoreTree(
     readonly workspaceId: string;
     readonly backupId: string;
     readonly w7Revision: number;
+    readonly previousGeneration: number;
     readonly nextGeneration: number;
+    readonly restoredBy: { readonly userId: string; readonly requestId: string };
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
     readonly maxAllowedBytes?: number | undefined;
   },
@@ -969,6 +971,7 @@ export function fileWorkerVerifyPlacedWorkspaceRestore(
     readonly predecessorGeneration: number;
     readonly nextGeneration: number;
     readonly expectedManifestDigest: string;
+    readonly expectedInventoryDigest: string;
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
   },
   signal?: AbortSignal
