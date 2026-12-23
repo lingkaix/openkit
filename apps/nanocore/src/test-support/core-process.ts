@@ -16,10 +16,14 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { onTestFailed, vi } from 'vitest';
 
-/** A case that starts, ends and restarts real processes needs more time than an ordinary one. */
-vi.setConfig({ testTimeout: 120_000, hookTimeout: 180_000 });
+/** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
+const vitest = await import('vitest')
+  .then((module) => {
+    module.vi.setConfig({ testTimeout: 120_000, hookTimeout: 180_000 });
+    return module;
+  })
+  .catch(() => null);
 
 /** The parsed reply of one public operation. */
 export interface Reply {
@@ -198,7 +202,7 @@ export async function startCore(options: {
       output += String(chunk);
     });
   try {
-    onTestFailed(() => {
+    vitest?.onTestFailed(() => {
       // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
       // A case can look for secrets in the rest.
       const records = output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];

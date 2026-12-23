@@ -21,11 +21,21 @@ import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
+import type { OutsideHost } from '../../../nanocore/src/test-support/outside-host.js';
 import { type LocalDemoSetup, setupLocalDemo } from './demo-data.js';
 import {
   seedSimulatorInferenceConfig,
   startFixtureAssistantProvider,
 } from './simulator-inference.js';
+import {
+  configureStandInHost,
+  reconnectStandInHost,
+  type StandInOwner,
+  type StandInWorkers,
+  seedStandInModel,
+  startStandInModel,
+  startStandInWorkers,
+} from './stand-in-workers.js';
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const repoRoot = resolve(webRoot, '../..');
@@ -74,8 +84,12 @@ export interface IsolatedWebStack {
   coreUrl: string;
   /** Temporary NanoCore data root. */
   dataRoot: string;
-  /** Demo Workspace created through the running local Core, when the stack is local. */
+  /** Demo Workspace created through the running Core. */
   demo: LocalDemoSetup | null;
+  /** Stand-in Host that runs Worker Turns, when the stack prepared one. */
+  host: OutsideHost | null;
+  /** Owner session of a server-mode stack that prepared Workers. */
+  owner: StandInOwner | null;
   /** Web HTTP base URL. */
   webUrl: string;
   /** Positive process id recorded when this fixture spawned the Web server launcher. */
@@ -102,6 +116,12 @@ export interface IsolatedWebStackOptions {
   withAssistant?: boolean;
   /** Seed the same Gateway routes as the demo without creating a local identity. */
   withGateway?: boolean;
+  /**
+   * Server mode only. Bootstraps the owner, enrolls a stand-in Host, and prepares the Worker
+   * environment so a Task Turn can run. Existing server cases that still own first bootstrap
+   * leave this unset.
+   */
+  withWorkers?: boolean;
 }
 
 /** Owner identity created by the disposable server bootstrap ceremony. */
@@ -152,7 +172,12 @@ export async function startIsolatedWebStack(
   let coreUrl = `http://127.0.0.1:${corePort}`;
   let webUrl = webUrls[0]!;
   let demo: LocalDemoSetup | null = null;
+  let workers: StandInWorkers | null = null;
   let assistantProvider: Awaited<ReturnType<typeof startFixtureAssistantProvider>> | undefined;
+  const prepareWorkers = options.withWorkers === true;
+  if (prepareWorkers && mode !== 'server') {
+    throw new Error('A Worker Host needs a server-mode Core.');
+  }
   const writeServerConfig = async (): Promise<void> => {
     await writeFile(
       join(dataRoot, 'config', 'server.jsonc'),
@@ -289,9 +314,11 @@ export async function startIsolatedWebStack(
 
   /** Stops and replaces only NanoCore while preserving the stack's port and data-root owners. */
   const restartCore = async (): Promise<void> => {
+    if (workers) await workers.host.disconnect();
     await stopProcess(core);
     core = spawnCore();
     await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
+    if (workers) await reconnectStandInHost(workers);
     if (mode === 'local') {
       demo = await setupLocalDemo(coreUrl);
     }
@@ -304,6 +331,7 @@ export async function startIsolatedWebStack(
       ...(web ? [stopProcess(web, useWebProcessGroup ? web.pid : undefined)] : []),
     ]);
     await Promise.all([
+      ...(workers ? [workers.stop()] : []),
       ...(assistantProvider ? [assistantProvider.stop()] : []),
       ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
     ]);
@@ -327,6 +355,16 @@ export async function startIsolatedWebStack(
         if (mode === 'server' && !options.dataRoot) await writeServerConfig();
         core = spawnCore();
       }
+    }
+    if (prepareWorkers) {
+      await stopProcess(core);
+      const provider = await startStandInModel();
+      await seedStandInModel(dataRoot, provider);
+      const place = await configureStandInHost(dataRoot);
+      core = spawnCore();
+      await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
+      workers = await startStandInWorkers(coreUrl, dataRoot, place, provider, webUrls[0]!);
+      demo = await setupLocalDemo(coreUrl, workers.owner.session);
     }
     if (mode === 'local') {
       demo = await setupLocalDemo(coreUrl);
@@ -403,6 +441,8 @@ export async function startIsolatedWebStack(
     coreUrl,
     dataRoot,
     demo,
+    host: workers?.host ?? null,
+    owner: workers?.owner ?? null,
     webPid: web.pid,
     webUrl,
     restartCore,

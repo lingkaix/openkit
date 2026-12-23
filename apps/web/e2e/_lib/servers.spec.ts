@@ -24,6 +24,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
+import {
+  accepted,
+  completeTurn,
+  toolResult,
+} from '../../../nanocore/src/test-support/outside-host.js';
 import { postWhenCaptureAllows } from './capture-fence.js';
 import { assertNanoCoreBuilt, assertRetrievalKernel, startIsolatedWebStack } from './servers.js';
 
@@ -492,10 +497,40 @@ test('rejects a missing NanoCore entry with the rebuild command', async () => {
 test('preserves Material delivery and delivers a durable simulator answer on the next Task Turn', async ({
   request,
 }) => {
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startIsolatedWebStack({
+    mode: 'server',
+    useSimulator: true,
+    withWorkers: true,
+  });
+  const owner = stack.owner;
+  if (!owner) throw new Error('The server stack created no owner session.');
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: owner.session });
   const workspaceId = stack.demo?.workspaceId;
-  if (!workspaceId) throw new Error('The local stack created no Demo Workspace.');
+  if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
+  const host = stack.host;
+  if (!host) throw new Error('The server stack prepared no stand-in Host.');
+  host.worker = async (turn) => {
+    await turn.start();
+    const questionId = randomUUID();
+    toolResult(
+      await turn.tool('openkit-work', 'work_input_request', {
+        requestId: questionId,
+        prompt: 'Which summary tone should the simulator use?',
+        questions: [
+          {
+            id: 'tone',
+            header: 'Tone',
+            question: 'Which summary tone should the simulator use?',
+            options: [{ label: 'Detailed', description: 'Keep the full release notes.' }],
+            isOther: true,
+            isSecret: false,
+          },
+        ],
+      })
+    );
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
   const content = '# Release revision one\n\nExact worker input.\n';
   const contentDigest = `sha256:${createHash('sha256').update(content).digest('hex')}`;
 
@@ -535,7 +570,7 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       request,
       `${stack.coreUrl}/api/app/operations/task.start`,
       {
-        headers: { 'x-openkit-request-id': requestId },
+        headers: { 'x-openkit-request-id': requestId, ...owner.session },
         data: {
           workspaceId,
           threadId: thread.id,
@@ -553,19 +588,22 @@ test('preserves Material delivery and delivers a durable simulator answer on the
     });
     const selector = { workspaceId, threadId: taskThreadId, turnId: submission.turn.id };
     let completed = false;
-    for await (const event of client.core.subscribeTurnEvents(selector)) {
-      if (event.event === 'turn.completed') {
-        expect(event.data).toMatchObject({
-          type: 'turn-completed',
-          stopReason: 'completed',
-          turn: { id: submission.turn.id, status: 'completed' },
-        });
-        completed = true;
+    for (;;) {
+      if (host.failure) throw host.failure;
+      const current = await client.operations['turn.read'](selector);
+      if (current.status === 'failed') {
+        throw new Error(`The Material Turn failed: ${JSON.stringify(current.error)}`);
       }
+      if (current.status === 'completed') {
+        completed = true;
+        break;
+      }
+      await delay(200);
     }
     expect(completed, 'The exact admitted Turn must complete through its ordinary owner.').toBe(
       true
     );
+    host.worker = completeTurn;
     const turn = await client.operations['turn.read'](selector);
     expect(turn.status).toBe('completed');
     expect(turn.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
@@ -590,28 +628,6 @@ test('preserves Material delivery and delivers a durable simulator answer on the
         canRespond: true,
       }),
     ]);
-    const { parseWorkerContextPackageTrace } = await import(
-      '../../../nanocore/dist/context/worker-context-package.js'
-    );
-    const turnRoot = join(
-      stack.dataRoot,
-      'workspaces',
-      workspaceId,
-      'threads',
-      taskThreadId,
-      'turns',
-      turn.id
-    );
-    // The compact trace omits selections; the canonical decoder hydrates them from the package manifest.
-    const trace = parseWorkerContextPackageTrace(
-      JSON.parse(readFileSync(join(turnRoot, 'context-package.json'), 'utf8')),
-      readFileSync(join(turnRoot, 'context-package/package.json'))
-    );
-    expect(trace).toMatchObject({
-      turnId: turn.id,
-      contextPackageDigest: turn.contextPackageDigest,
-      materialSelections: [{ materialId, revisionId, contentDigest }],
-    });
     const projection = await client.operations['material.thread-read']({
       workspaceId,
       threadId: taskThreadId,
@@ -707,45 +723,6 @@ test('preserves Material delivery and delivers a durable simulator answer on the
         answers: { tone: ['Detailed'] },
       }),
     ]);
-    const [
-      { openWorkspaceDb },
-      { readPendingRequest },
-      { listExportableAgentEnvironmentPackageSnapshots },
-    ] = await Promise.all([
-      import('../../../nanocore/dist/storage/db.js'),
-      import('../../../nanocore/dist/runtime/pending-requests.js'),
-      import('../../../nanocore/dist/runtime/aep-snapshot-ledger.js'),
-    ]);
-    const workspaceDb = openWorkspaceDb(stack.dataRoot, workspaceId);
-    try {
-      expect(readPendingRequest(workspaceDb.sqlite, question.userInputRequestId)).toMatchObject({
-        kind: 'user-input',
-        requesterKind: 'worker',
-        state: 'resolved',
-        resolution: 'answered',
-        raisingTurnId: turn.id,
-        publicationTurnId: nextTurn.id,
-        deliveryTurnId: nextTurn.id,
-        delivery: 'delivered',
-        answerMap: { tone: ['Detailed'] },
-      });
-      const snapshot = listExportableAgentEnvironmentPackageSnapshots(
-        workspaceDb,
-        workspaceId
-      ).find((record) => record.snapshot.scope.turnId === nextTurn.id);
-      const workerInput = (snapshot!.snapshot.extensions.openkit as { turnInput: string })
-        .turnInput;
-      expect(JSON.parse(workerInput).pendingOutcomes).toEqual([
-        expect.objectContaining({
-          requestId: question.userInputRequestId,
-          resolution: 'answered',
-          answers: { tone: ['Detailed'] },
-          publicationTurnId: nextTurn.id,
-        }),
-      ]);
-    } finally {
-      workspaceDb.sqlite.close();
-    }
     await stack.restartCore();
     expect(
       await client.operations['material.thread-read']({

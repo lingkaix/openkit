@@ -23,8 +23,11 @@ const DEMO_WORKSPACE_NAME = 'Demo Workspace';
  * @param coreUrl HTTP base URL of the running local Core.
  * @returns Identifiers that the browser cases use.
  */
-export async function setupLocalDemo(coreUrl: string): Promise<LocalDemoSetup> {
-  const listed = await postOperation(coreUrl, 'workspace.list', {});
+export async function setupLocalDemo(
+  coreUrl: string,
+  headers: Record<string, string> = {}
+): Promise<LocalDemoSetup> {
+  const listed = await postOperation(coreUrl, 'workspace.list', {}, headers);
   const items = listed.items as Array<{
     workspace?: { id?: string; name?: string; kind?: string };
   }>;
@@ -35,25 +38,35 @@ export async function setupLocalDemo(coreUrl: string): Promise<LocalDemoSetup> {
   const workspaceId =
     existing?.id ??
     (
-      (await postOperation(coreUrl, 'workspace.create', {
-        name: DEMO_WORKSPACE_NAME,
-        requestId: randomUUID(),
-      })) as { id: string }
+      (await postOperation(
+        coreUrl,
+        'workspace.create',
+        {
+          name: DEMO_WORKSPACE_NAME,
+          requestId: randomUUID(),
+        },
+        headers
+      )) as { id: string }
     ).id;
 
-  const threads = (await postOperation(coreUrl, 'thread.list', { workspaceId })) as {
+  const threads = (await postOperation(coreUrl, 'thread.list', { workspaceId }, headers)) as {
     items?: Array<{ id?: string; name?: string }>;
   };
   const existingThread = threads.items?.find((thread) => thread.name === 'Demo Thread');
   const threadId =
     existingThread?.id ??
     (
-      (await postOperation(coreUrl, 'thread.create', {
-        workspaceId,
-        name: 'Demo Thread',
-        visibility: 'workspace',
-        requestId: randomUUID(),
-      })) as { id: string }
+      (await postOperation(
+        coreUrl,
+        'thread.create',
+        {
+          workspaceId,
+          name: 'Demo Thread',
+          visibility: 'workspace',
+          requestId: randomUUID(),
+        },
+        headers
+      )) as { id: string }
     ).id;
 
   return {
@@ -68,7 +81,8 @@ export async function setupLocalDemo(coreUrl: string): Promise<LocalDemoSetup> {
 async function postOperation(
   coreUrl: string,
   operation: string,
-  input: Record<string, unknown>
+  input: Record<string, unknown>,
+  headers: Record<string, string> = {}
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + 20_000;
   for (;;) {
@@ -81,6 +95,7 @@ async function postOperation(
       headers: {
         'content-type': 'application/json',
         'x-openkit-request-id': requestId,
+        ...headers,
       },
       body: JSON.stringify(input),
     });

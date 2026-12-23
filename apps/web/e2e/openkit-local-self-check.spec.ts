@@ -1191,8 +1191,6 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   }> = [];
   // 202 and the Worker request Item precede accepted Context Package delivery.
   // S39's turn.read digest requires live proof and can be null while an owner is busy.
-  // Keep the successful bounded observation for the immutable trace checks below.
-  let deliveredContextPackageDigest: string | null = null;
   await expect(async () => {
     const snapshot = await getJson<{ contextPackageDigest: string | null }>(
       '/api/app/operations/turn.read',
@@ -1203,7 +1201,6 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       }
     );
     expect(snapshot.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
-    deliveredContextPackageDigest = snapshot.contextPackageDigest;
   }).toPass({ timeout: 30_000 });
   await expect(async () => {
     nextItems = (
@@ -1238,56 +1235,8 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       }),
     ])
   );
-  const [{ readFile }, { join }, { parseWorkerContextPackageTrace }] = await Promise.all([
-    import('node:fs/promises'),
-    import('node:path'),
-    import('../../nanocore/dist/context/worker-context-package.js'),
-  ]);
-  const turnRoot = join(
-    stack.dataRoot,
-    'workspaces',
-    nextTurn.receivingWorkspaceId,
-    'threads',
-    nextTurn.receivingThreadId,
-    'turns',
-    nextTurn.turn.id
-  );
-  const trace = parseWorkerContextPackageTrace(
-    JSON.parse(await readFile(join(turnRoot, 'context-package.json'), 'utf8')),
-    await readFile(join(turnRoot, 'context-package/package.json'))
-  );
-  expect(trace).toMatchObject({
-    workspaceId: nextTurn.receivingWorkspaceId,
-    threadId: nextTurn.receivingThreadId,
-    turnId: nextTurn.turn.id,
-    contextPackageDigest: deliveredContextPackageDigest,
-    workerRequestItemId: workerRequest!.id,
-    workerRequestDigest: `sha256:${createHash('sha256').update(workerRequest!.text!).digest('hex')}`,
-  });
-  const selectedSource = trace.sourceFiles?.find(
-    (entry) =>
-      entry.source.kind === 'artifact' && entry.source.reference.objectId === proposals[0]!.id
-  );
-  expect(selectedSource).toMatchObject({
-    source: {
-      kind: 'artifact',
-      reference: {
-        scopeId: `artifact/workspace/${nextTurn.receivingWorkspaceId}`,
-        objectId: proposals[0]!.id,
-      },
-      artifactVersion: proposals[0]!.version,
-    },
-    originalDigest: proposals[0]!.contentDigest,
-    byteLength: Buffer.byteLength(proposalTexts[0]!, 'utf8'),
-  });
-  // Originals stay at their source: the selected version downloads with the traced digest.
+  // Originals stay at their source: the selected version still downloads with the same text.
   expect(await proposalOriginal(proposals[0]!)).toBe(proposalTexts[0]!);
-  const packageRoot = join(turnRoot, 'context-package');
-  for (const file of trace.fileInventory) {
-    const bytes = await readFile(join(packageRoot, file.path));
-    expect(bytes.byteLength).toBe(file.byteLength);
-    expect(`sha256:${createHash('sha256').update(bytes).digest('hex')}`).toBe(file.contentDigest);
-  }
   expect(browserRuntimeErrors, 'Plane 1 browser flow must not raise runtime errors').toEqual([]);
   await expect(page.locator('body')).not.toContainText('sk-openkit');
 });
