@@ -99,7 +99,7 @@ describe('the stored records of the work of a Worker', () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
     const task = await startTask(core, workspaceId, owner);
-    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
     await host.disconnect();
     expect(await backUp(core)).toEqual(good);
     await core.stop();
@@ -131,7 +131,7 @@ describe('the stored records of the work of a Worker', () => {
     const { core, host } = await openWorkers(seed);
     const { threadId, turnId } = await (async () => {
       const task = await startTask(core, workspaceId, owner);
-      expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+      expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
       return task;
     })();
     await host.disconnect();
@@ -163,7 +163,7 @@ describe('the stored records of the work of a Worker', () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
     const task = await startTask(core, workspaceId, owner);
-    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
     await host.disconnect();
     await core.stop();
     const { threadId, turnId } = task;
