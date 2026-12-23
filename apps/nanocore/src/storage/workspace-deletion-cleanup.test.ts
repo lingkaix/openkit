@@ -194,6 +194,37 @@ it('finishes a removal that a crash interrupted', async () => {
   expect(await cleanUp()).toEqual({ removed: false });
 });
 
+/** Puts a database at the name of the one of the deleted Workspace. It says to which Workspace it belongs. */
+function putDatabaseOf(workspaceId: string | null): void {
+  mkdirSync(join(place, 'db'), { recursive: true });
+  const stranger = new Database(database);
+  stranger.pragma('journal_mode = WAL');
+  if (workspaceId === null) stranger.exec(`CREATE TABLE kept (id TEXT)`);
+  else {
+    stranger.exec(`CREATE TABLE control_workspaces (id TEXT)`);
+    stranger.prepare(`INSERT INTO control_workspaces VALUES (?)`).run(workspaceId);
+  }
+  stranger.close();
+}
+
+it.each([
+  ['another Workspace', 'ws_00000000-0000-7000-8000-000000000009'],
+  ['another program', null],
+])(
+  'keeps the database of %s, also when no record says that the Workspace is gone',
+  async (_whose, owner) => {
+    // A-STO-101. A Core of before this record leaves none, and so does a crash after the removal.
+    await cleanUp();
+    putDatabaseOf(owner);
+    const bytes = readFileSync(database);
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+    expect(readFileSync(database)).toEqual(bytes);
+
+    rmSync(place, { recursive: true });
+    expect((await requestDeletion()).phase).toBe('cleaned');
+  }
+);
+
 it('keeps what somebody puts at the place after the Workspace is gone', async () => {
   // A-STO-101
   await cleanUp();
@@ -201,10 +232,7 @@ it('keeps what somebody puts at the place after the Workspace is gone', async ()
   // Core stopped before it could record that. It does so when it starts again.
   await recoverWorkspaceLifecyclesOffMain(dataRoot);
 
-  mkdirSync(join(place, 'db'), { recursive: true });
-  const stranger = new Database(database);
-  stranger.exec(`CREATE TABLE kept (id TEXT); INSERT INTO kept VALUES ('mine')`);
-  stranger.close();
+  putDatabaseOf(victim.workspaceId);
   const bytes = readFileSync(database);
   await recoverWorkspaceLifecyclesOffMain(dataRoot);
   expect(readFileSync(database)).toEqual(bytes);
