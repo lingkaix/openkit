@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { assistantHandoffTaskThreadId } from '../models/item.js';
 import {
   allocateEntityId,
   canonicalIdentifierName,
@@ -20,6 +21,12 @@ describe('canonical entity identifiers', () => {
     );
     expect(() => entityIdPattern('constructor' as (typeof ENTITY_KINDS)[number])).toThrow(
       'Unknown entity kind'
+    );
+  });
+
+  it('keeps the Thread ID of a confirmed Task, which stored Threads have', () => {
+    expect(assistantHandoffTaskThreadId('0b9f3c1e-6a52-5f0e-9d43-1c7a2f8e4b60')).toBe(
+      'th_b43484c5-9ac2-56eb-911a-38e7f9dcdd98'
     );
   });
 

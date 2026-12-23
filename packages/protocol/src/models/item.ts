@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { deriveEntityId, type EntityId } from '../common/entity-id.js';
 import {
   AgentIdSchema,
   ArtifactIdSchema,
@@ -249,6 +250,15 @@ export const AssistantHandoffSchema = z.discriminatedUnion('kind', [
 
 /** Immutable selected work carried by the existing pending request owner. */
 export type AssistantHandoff = z.infer<typeof AssistantHandoffSchema>;
+
+/**
+ * The Thread of the Task that a confirmed proposal starts. It follows from the request that the person
+ * confirmed, so Core starts the Task once, and a client can ask Core for exactly this Thread. Stored
+ * Threads have this ID: it must not change.
+ */
+export function assistantHandoffTaskThreadId(requestId: string): EntityId<'th'> {
+  return deriveEntityId('th', ['assistant-handoff', requestId]);
+}
 
 /**
  * Product-visible agent question request item.

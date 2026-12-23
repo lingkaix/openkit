@@ -1,4 +1,8 @@
-import { type AssistantHandoff, deriveEntityId } from '@openkit/protocol';
+import {
+  type AssistantHandoff,
+  assistantHandoffTaskThreadId,
+  deriveEntityId,
+} from '@openkit/protocol';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 
 /*
@@ -30,7 +34,7 @@ export function handoffIds(requestId: string) {
   return {
     requestItemId: deriveEntityId('it', [requestId, 'request']),
     /** The Task that starts, and its first Worker Turn. */
-    taskThreadId: deriveEntityId('th', ['assistant-handoff', requestId]),
+    taskThreadId: assistantHandoffTaskThreadId(requestId),
     taskTurnId: deriveEntityId('tu', ['assistant-handoff', requestId]),
     /** The command that creates the Goal. A person sees the request, but never gives this one. */
     goalRequestId: uuidv5(JSON.stringify(['assistant-handoff-goal', requestId])),

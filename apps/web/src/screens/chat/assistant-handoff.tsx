@@ -1,5 +1,5 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import type { AssistantHandoff } from '@openkit/protocol';
+import { type AssistantHandoff, assistantHandoffTaskThreadId } from '@openkit/protocol';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
@@ -26,6 +26,11 @@ export interface AssistantHandoffTarget {
 
 function isNotFound(error: unknown): boolean {
   return error instanceof ApiCallError && error.status === 404;
+}
+
+/** Core answers a reader without access and a missing record in ways that look alike to a person. */
+function isClosed(error: unknown): boolean {
+  return isNotFound(error) || (error instanceof ApiCallError && error.status === 403);
 }
 
 /** The reserved Worker Turn can be named before Core admits it. A 404 is not proof it is absent. */
@@ -92,12 +97,46 @@ async function readOutcomeResponses(
   }
 }
 
+/**
+ * Finds the Task in another Workspace. Core creates its Thread with an ID that follows from the
+ * confirmed request, and `turn.read` decides whether this person may see it. A Task of an earlier
+ * release has another ID and names the conversation as its parent.
+ *
+ * @returns null when Core shows this person no such Task, whatever the reason is.
+ */
+async function findRemoteThread(
+  client: CoreClient,
+  { workspaceId, requestId }: ConfirmedTask,
+  parentThreadId: string,
+  turnId: string
+): Promise<AssistantHandoffTarget | null> {
+  const threadId = assistantHandoffTaskThreadId(requestId);
+  try {
+    await client.operations['turn.read']({ workspaceId, threadId, turnId });
+    return { workspaceId, threadId };
+  } catch (error) {
+    if (!isClosed(error)) throw error;
+  }
+  try {
+    return (await findReceivingThread(client, workspaceId, parentThreadId, turnId)).target;
+  } catch (error) {
+    if (isClosed(error)) return null;
+    throw error;
+  }
+}
+
+/** The request that a person confirmed, and the Workspace that it names for the Task. */
+interface ConfirmedTask {
+  readonly workspaceId: string;
+  readonly requestId: string;
+}
+
 /** Resolves the confirmed request item and returns its structured receiving Workspace. */
-async function readConfirmedTargetWorkspace(
+async function readConfirmedTask(
   client: CoreClient,
   workspaceId: string,
   item: StatusItem
-): Promise<string | null> {
+): Promise<ConfirmedTask | null> {
   for (const response of await readOutcomeResponses(client, workspaceId, item)) {
     if (response.answers.handoff?.[0] !== 'Confirm exact handoff') continue;
     const anchored = await client.operations['thread.timeline']({
@@ -119,7 +158,10 @@ async function readConfirmedTargetWorkspace(
       body.item.userInputRequestId === response.userInputRequestId &&
       body.item.assistantHandoff?.kind === 'task'
     ) {
-      return body.item.assistantHandoff.targetWorkspaceId;
+      return {
+        workspaceId: body.item.assistantHandoff.targetWorkspaceId,
+        requestId: response.userInputRequestId,
+      };
     }
   }
   return null;
@@ -128,10 +170,10 @@ async function readConfirmedTargetWorkspace(
 /**
  * Resolves a Task handoff without parsing display copy.
  *
- * The status item's causation is the first worker Turn. Parent Thread membership proves the
- * receiving Thread candidate, and `turn.read` proves that exact Turn belongs to it. Same-Workspace
- * direct handoffs need no question read; confirmed cross-Workspace handoffs use the structured
- * `assistantHandoff` carried by the answered request.
+ * The status item's causation is the first worker Turn. In the same Workspace, parent Thread
+ * membership proves the receiving Thread candidate, and `turn.read` proves that exact Turn belongs to
+ * it, with no question read. A Task in another Workspace has no parent there: the answered request
+ * names its Workspace and gives its Thread.
  */
 export async function resolveAssistantTaskHandoffTarget(
   client: CoreClient,
@@ -148,19 +190,10 @@ export async function resolveAssistantTaskHandoffTarget(
     item.causationId
   );
   if (local.target) return local.target;
-  const targetWorkspaceId = await readConfirmedTargetWorkspace(client, originWorkspaceId, item);
-  if (!targetWorkspaceId || targetWorkspaceId === originWorkspaceId) {
-    if (local.turnMissing) throw new UnprovenReceivingTurn();
-    return null;
-  }
-  const remote = await findReceivingThread(
-    client,
-    targetWorkspaceId,
-    item.threadId,
-    item.causationId
-  );
-  if (remote.target) return remote.target;
-  if (local.turnMissing || remote.turnMissing) throw new UnprovenReceivingTurn();
+  const confirmed = await readConfirmedTask(client, originWorkspaceId, item);
+  if (confirmed && confirmed.workspaceId !== originWorkspaceId)
+    return findRemoteThread(client, confirmed, item.threadId, item.causationId);
+  if (local.turnMissing) throw new UnprovenReceivingTurn();
   return null;
 }
 

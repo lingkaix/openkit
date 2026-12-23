@@ -1,8 +1,8 @@
 import type { CoreClient } from '@openkit/core-client';
 import { ApiCallError } from '@openkit/core-client';
-import { ItemSchema } from '@openkit/protocol';
+import { assistantHandoffTaskThreadId, ItemSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitForElementToBeRemoved } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
@@ -315,6 +315,56 @@ describe('Assistant handoff presentation', () => {
     expect(turnRead).toHaveBeenCalledWith(
       expect.objectContaining({ threadId: WRONG_THREAD, turnId: WORKER_TURN })
     );
+  });
+
+  /** Core as a person sees it who confirmed a Task for another Workspace. */
+  function confirmedElsewhere(turnRead: (input: { threadId: string }) => Promise<object>) {
+    if (statusItem.type !== 'status') throw new Error('status fixture');
+    const threadList = vi.fn(async (_input: { workspaceId: string }) => ({ items: [] }));
+    const operations = {
+      'thread.timeline': vi.fn(async (input: Record<string, unknown>) =>
+        input.view === 'items'
+          ? {
+              items: [{ detail: { kind: 'complete', value: responseItem } }],
+              beforeCursor: null,
+              afterCursor: null,
+            }
+          : { anchor: { turnId: REQUEST_TURN, itemId: REQUEST_ITEM }, runs: [] }
+      ),
+      'thread.item-body': vi.fn(async () => ({ item: requestItem })),
+      'thread.list': threadList,
+      'turn.read': vi.fn(turnRead),
+    };
+    renderWithQuery(
+      <MemoryRouter>
+        <ItemView item={statusItem} />
+      </MemoryRouter>,
+      { operations }
+    );
+    return threadList;
+  }
+
+  it('links a Task in another Workspace that names no parent, and searches nothing there', async () => {
+    const receiving = assistantHandoffTaskThreadId('uir_handoff');
+    const threadList = confirmedElsewhere(async ({ threadId }) => {
+      if (threadId === receiving) return {};
+      throw new ApiCallError(404, 'Turn not found.');
+    });
+    const link = await screen.findByRole('link', { name: 'Open the receiving Thread' });
+    expect(link).toHaveAttribute('href', `/w/${TARGET_WORKSPACE}/t/${receiving}`);
+    expect(threadList.mock.calls.map(([input]) => input.workspaceId)).toEqual([ORIGIN_WORKSPACE]);
+  });
+
+  it.each([
+    [403, 'Workspace access denied.'],
+    [404, 'Turn not found.'],
+  ])('shows no link and no reason when Core answers %i for that Task', async (status, message) => {
+    confirmedElsewhere(async () => {
+      throw new ApiCallError(status, message);
+    });
+    await waitForElementToBeRemoved(() => screen.queryByText('Finding the receiving Thread…'));
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+    expect(screen.queryByText(/find the receiving Thread/)).not.toBeInTheDocument();
   });
 
   it('shows a handoff that carries both an Agent and a model by name', async () => {
