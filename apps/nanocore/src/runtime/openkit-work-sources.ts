@@ -614,17 +614,15 @@ async function matchLines(
     resourceLimits: { maxOldGenerationSizeMb: SEARCH.heapMb },
   });
   const ended = AbortSignal.any([signal, AbortSignal.timeout(SEARCH.timeoutMs)]);
-  try {
-    const [found] = await once(worker, 'message', { signal: ended });
-    return found;
-  } catch (cause) {
-    throw unavailable(
-      signal.aborted ? 'cancelled' : ended.aborted ? 'search took too long' : 'search failed',
-      { cause }
-    );
-  } finally {
-    void worker.terminate();
-  }
+  const [found] = await once(worker, 'message', { signal: ended })
+    .catch((cause: unknown) => {
+      throw unavailable(
+        signal.aborted ? 'cancelled' : ended.aborted ? 'search took too long' : 'search failed',
+        { cause }
+      );
+    })
+    .finally(() => worker.terminate());
+  return found;
 }
 
 /** The matcher of `matchLines`. It reads only what it is given and answers once. */
