@@ -186,6 +186,25 @@ it('asks the Host again when it could not send the files', async () => {
   expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
 });
 
+it('keeps the reason of the Host when it cannot read the files, and does not ask again', async () => {
+  const { core, host } = await openWorkersWithSecret();
+  const { workspaceId, owner } = seed.team;
+  const refusal = { outcome: 'recovery_required', cause: 'snapshot_unavailable' };
+  host.collected = (mode) => (mode === 'capture' ? refusal : undefined);
+  const task = await startTask(core, workspaceId, owner);
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({
+    status: 'failed',
+    error: {
+      code: 'workspace_collection_failed',
+      message: expect.stringContaining('snapshot_unavailable'),
+    },
+  });
+  await staysHeld(core);
+  // The stored answer gives the same reason to the operator as the first reply gave to the person.
+  expect(core.output()).toContain('Its reason is snapshot_unavailable.');
+  expect(host.checks).toHaveLength(2);
+});
+
 it('does not start a Worker whose repository contains a secret that it would get', async () => {
   const { core, host } = await openWorkersWithSecret();
   host.collected = (mode) => (mode === 'baseline' ? { outcome: 'credential_hit' } : undefined);

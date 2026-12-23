@@ -856,8 +856,17 @@ function hasFinalStatus(
 /** The longest exponent of the time between two requests, which is a little more than an hour. */
 const CAPTURE_WAIT_MAX_EXPONENT = 12;
 
-/** What the Host can answer for good. After any other report Core asks again. */
-const CAPTURE_ANSWERS: readonly unknown[] = ['candidate', 'empty', 'no_new_head', 'credential_hit'];
+/**
+ * What the Host can answer for good. The same request gets the same answer, so Core does not repeat it.
+ * After any other report, such as `effect_failed`, Core asks again.
+ */
+const CAPTURE_ANSWERS: readonly unknown[] = [
+  'candidate',
+  'empty',
+  'no_new_head',
+  'credential_hit',
+  'recovery_required',
+];
 
 function endedWithoutAnswer({ lastStatus }: StoredNanoHostDesiredObject): boolean {
   if (lastStatus?.phase === 'succeeded')

@@ -7,6 +7,7 @@ import {
   filesSyncStorageOperations,
 } from '../storage-operations/files.js';
 import {
+  WorkspaceCollectionRecoveryCauseSchema,
   type WorkspaceSnapshotPair,
   WorkspaceSnapshotPairSchema,
 } from './workspace-collect-wire.js';
@@ -56,7 +57,7 @@ export async function acceptFirstFiles(
       { signal }
     );
   await publish({ action: 'initialize', identity });
-  const { outcome, head } = await collect();
+  const { outcome, head, cause } = await collect();
   if (outcome === 'credential_hit')
     throw new OperationError(
       'workspace_collection_failed',
@@ -64,12 +65,14 @@ export async function acceptFirstFiles(
       409
     );
   const first = WorkspaceSnapshotPairSchema.safeParse(head);
-  if (outcome !== 'baseline' || !first.success)
+  if (outcome !== 'baseline' || !first.success) {
+    const reason = WorkspaceCollectionRecoveryCauseSchema.safeParse(cause);
     throw new OperationError(
       'workspace_collection_failed',
-      'The Host could not read the directory of the Worker, so the Worker did not start.',
+      `The Host could not read the directory of the Worker, so the Worker did not start.${reason.success ? ` Its reason is ${reason.data}.` : ''}`,
       409
     );
+  }
   if (commit === null && first.data.tree !== EMPTY_TREE)
     throw unknownStart('The new directory of the Worker already had files.');
   await publish({

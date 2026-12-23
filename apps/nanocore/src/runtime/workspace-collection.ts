@@ -5,6 +5,7 @@ import {
 } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import type { HostTransferObjectSpec } from '@openkit/worker-protocol';
+import type { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -28,6 +29,7 @@ import {
 } from './nanohost-object-exchange.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import type { WorkerCheckValues } from './worker-check-values.js';
+import { WorkspaceCollectionRecoveryCauseSchema } from './workspace-collect-wire.js';
 import { WorkspaceCaptureObservationSchema } from './workspace-snapshot-chain.js';
 
 /*
@@ -58,20 +60,31 @@ const NOT_TAKEN = {
   credential_in_files: `The files of the Worker contain one of its credentials. ${HELD}`,
   check_values_gone: `Core no longer has a credential that the Worker had, for example because its secret was revoked or its grant ended, so it cannot look for it in the files of the Worker. ${HELD}`,
   host_sent_nothing: 'The Host did not send the files of the Worker. Core asks it again.',
+  host_refused: `The Host cannot read the files of the Worker. ${HELD}`,
 } as const;
+
+type HostReason = z.output<typeof WorkspaceCollectionRecoveryCauseSchema>;
+const notTaken = (reason: keyof typeof NOT_TAKEN, hostReason?: HostReason) =>
+  hostReason
+    ? `The Host cannot read the files of the Worker. Its reason is ${hostReason}. ${HELD}`
+    : NOT_TAKEN[reason];
 
 /** Why Core does not have the files of a Worker yet. The operator reads the same reason in the log. */
 class FilesNotTakenError extends OperationError {
+  /** @param hostReason What the Host gave as its reason, from its closed list. */
   constructor(
     readonly reason: keyof typeof NOT_TAKEN,
-    cause?: unknown
+    { hostReason, cause }: { readonly hostReason?: HostReason; readonly cause?: unknown } = {}
   ) {
-    super('workspace_collection_failed', NOT_TAKEN[reason], 409, { cause });
+    super('workspace_collection_failed', notTaken(reason, hostReason), 409, { cause });
+    this.hostReason = hostReason;
   }
+  readonly hostReason: HostReason | undefined;
 }
 registerOperatorCauseProjector(FilesNotTakenError, (error) => {
   const reason = readOperatorCauseField(error, 'reason') as keyof typeof NOT_TAKEN;
-  return { class: 'FilesNotTakenError', code: reason, message: NOT_TAKEN[reason] };
+  const hostReason = readOperatorCauseField(error, 'hostReason') as HostReason | undefined;
+  return { class: 'FilesNotTakenError', code: reason, message: notTaken(reason, hostReason) };
 });
 
 function settledResult(transfer: StoredNanoHostDesiredObject | null): HostResult | null {
@@ -188,6 +201,10 @@ export async function collectWorkerFiles(
       result = await requestFiles(worker, request, { collectionId, cursor, askHost, signal });
     if (!result) return null;
     if (result.outcome === 'credential_hit') throw new FilesNotTakenError('credential_in_files');
+    if (result.outcome === 'recovery_required') {
+      const hostReason = WorkspaceCollectionRecoveryCauseSchema.parse(result.cause);
+      throw new FilesNotTakenError('host_refused', { hostReason });
+    }
     await publish(dataRoot, worker, collectionId, result, signal);
   }
   const handoff = await recordSandboxReleaseHandoffOffMain(
@@ -241,7 +258,7 @@ async function requestFiles(
     });
   } catch (error) {
     signal.throwIfAborted();
-    throw new FilesNotTakenError('host_sent_nothing', error);
+    throw new FilesNotTakenError('host_sent_nothing', { cause: error });
   }
 }
 
