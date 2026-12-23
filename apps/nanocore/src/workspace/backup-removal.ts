@@ -1,3 +1,4 @@
+import { WorkspaceBackupIdSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
@@ -201,12 +202,20 @@ export async function removeWorkspaceBackup(
       const core = coreTarget(dataRoot);
       await client.findReplay(core, backupRemovalRequest, command, { signal });
       const { ofRequest, latest } = await client.read(core, backupRemovalRead, command, { signal });
-      // Another backup can have got the same ID since. A repeat never removes that one.
-      if (ofRequest === 'succeeded' || (ofRequest && latest === 'succeeded'))
-        return answer('removed');
-      if (await isOnShelf(backup, signal)) await requireRemovable(backup, signal);
+      if (ofRequest === 'removed') return answer('removed');
+      if (await isOnShelf(backup, signal)) {
+        // The ID can be used again, so nothing proves that this is the backup which the request meant.
+        // One request takes a backup off its shelf at most once.
+        if (ofRequest === 'started')
+          throw new OperationError(
+            'conflict',
+            'This request started before and has not removed the backup that has this ID now. It can be a later backup. Send a new request to remove it.',
+            409
+          );
+        await requireRemovable(backup, signal);
+      }
       // Without it, only a removal that started and has no result yet is left to be settled.
-      else if (latest !== 'unknown')
+      else if (ofRequest === null && latest !== 'unknown')
         throw new OperationError('not_found', 'Workspace backup was not found.', 404);
       await client.write(core, backupRemovalRequest, command);
       return answer(
@@ -233,7 +242,19 @@ export async function remainingBackupIds(
 ): Promise<{ readonly remainingBackupIds?: string[] }> {
   try {
     const { backups, unreadable } = await fileWorkerListWorkspaceBackups({ dataRoot, workspaceId });
-    return { remainingBackupIds: [...backups.map(({ backupId }) => backupId), ...unreadable] };
+    // Somebody can put another directory there. It is no backup of Core, and Core does not remove it.
+    const isBackup = (name: string) => WorkspaceBackupIdSchema.safeParse(name).success;
+    const strays = unreadable.filter((name) => !isBackup(name));
+    if (strays.length > 0)
+      console.warn(
+        `Workspace ${workspaceId}: Core did not make what stands among its backups: ${JSON.stringify(strays)}.`
+      );
+    return {
+      remainingBackupIds: [
+        ...backups.map(({ backupId }) => backupId),
+        ...unreadable.filter(isBackup),
+      ],
+    };
   } catch (error) {
     logRedactedErrorCause('workspace_remaining_backups_unknown', error, { workspaceId });
     return {};

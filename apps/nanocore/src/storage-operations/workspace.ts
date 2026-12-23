@@ -1817,7 +1817,12 @@ const readBackupRemovalsOfRequest = (
     caller.userId
   );
 
-const BackupRemovalOutcomeSchema = z.enum(['succeeded', 'failed', 'unknown']).nullable();
+const WorkspaceBackupRemovalStateSchema = z.strictObject({
+  /** Whether this request started, and whether the backup that it meant is proved gone since then. */
+  ofRequest: z.enum(['started', 'removed']).nullable(),
+  /** The outcome of the last removal of a backup with this ID, by anybody. */
+  latest: z.enum(['succeeded', 'failed', 'unknown']).nullable(),
+});
 
 function createOwnershipTransferSpec<TOp extends string>(
   op: TOp,
@@ -7994,29 +7999,34 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     bindSubject: () => 'core',
     authorize: (ctx, { caller }: WorkspaceBackupRemovalInput) =>
       authorizeAdministrator(ctx, caller),
-    validateOutput: (value: unknown) =>
-      z
-        .strictObject({
-          ofRequest: BackupRemovalOutcomeSchema,
-          latest: BackupRemovalOutcomeSchema,
-        })
-        .parse(value),
+    validateOutput: (value: unknown) => WorkspaceBackupRemovalStateSchema.parse(value),
     handler: (ctx, input: WorkspaceBackupRemovalInput) => {
       const resource = `workspace-backup:${input.backupId}`;
-      const latest = ctx.tx.get<{ readonly outcome: string }>(
-        `SELECT outcome FROM audit_events
+      const removals = ctx.tx.all<{
+        readonly outcome: string;
+        readonly requestId: string | null;
+        readonly actorKind: string | null;
+        readonly actorId: string | null;
+      }>(
+        `SELECT outcome, request_id AS requestId, json_extract(actor_json, '$.kind') AS actorKind,
+                json_extract(actor_json, '$.id') AS actorId
+         FROM audit_events
          WHERE workspace_id = ? AND action = 'workspace.backup-remove' AND resource = ?
-         ORDER BY rowid DESC LIMIT 1`,
+         ORDER BY rowid`,
         input.workspaceId,
         resource
       );
-      const ofRequest = readBackupRemovalsOfRequest(ctx.tx, input).findLast(
-        (event) => event.resource === resource
+      const start = removals.findIndex(
+        ({ requestId, actorKind, actorId }) =>
+          requestId === input.requestId && actorKind === 'user' && actorId === input.caller.userId
       );
-      return {
-        ofRequest: BackupRemovalOutcomeSchema.parse(ofRequest?.outcome ?? null),
-        latest: BackupRemovalOutcomeSchema.parse(latest?.outcome ?? null),
-      };
+      // A success of anybody after the start proves it: at that moment no backup with this ID was left.
+      const isGone =
+        start >= 0 && removals.slice(start).some(({ outcome }) => outcome === 'succeeded');
+      return WorkspaceBackupRemovalStateSchema.parse({
+        ofRequest: start < 0 ? null : isGone ? 'removed' : 'started',
+        latest: removals.at(-1)?.outcome ?? null,
+      });
     },
   },
 

@@ -31,7 +31,7 @@ export const RemainingBackupIdsSchema = z
   .array(WorkspaceBackupIdSchema)
   .optional()
   .describe(
-    'The backups that are left of the deleted Workspace, the newest first. Each stays until an administrator removes it. Absent when Core could not list them.'
+    'The backups that are left of the deleted Workspace, the newest first. Each stays until an administrator removes it. Another file or directory that somebody put there is not named. Absent when Core could not list them.'
   );
 
 /** Safe progress projection for one Workspace deletion request. */

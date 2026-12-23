@@ -35,7 +35,7 @@ Engineering Doctrine D-P6, D-P13 and D-P15. Core anchors A-STO-101 and A-FLT-57.
 
 ## Premises
 
-1. The ID of a backup can be used again after its removal. So a repeated request answers from the audit and never removes a backup that came later.
+1. The ID of a backup can be used again after its removal. So one request takes a backup off its shelf at most once. A repeat answers from the audit or settles what is already off the shelf. When a backup with the ID stands on the shelf again, the repeat is refused, and only a new request can remove that one.
 2. The first step of a removal takes the whole backup off its shelf. So a removal that stopped leaves no backup that somebody could restore in part.
 
 ## Effects

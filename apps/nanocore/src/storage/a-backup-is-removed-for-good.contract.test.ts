@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readdir, rename, stat } from 'node:fs/promises';
+import { chmod, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -127,6 +127,10 @@ describe('a backup that an administrator removes', () => {
       ({ workspace }: { workspace: { id: string } }) => workspace.id === team.workspaceId
     );
     const deletion = randomUUID();
+    // A damaged backup is still one that is left. A directory that somebody else put there is none.
+    const shelf = join(core.dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
+    await rm(join(shelf, OTHER, 'manifest.json'));
+    await mkdir(join(shelf, 'copy by hand'));
     const erase = async () =>
       ok(
         await call(
@@ -142,11 +146,14 @@ describe('a backup that an administrator removes', () => {
       ).deletion;
     const { recoveryBackupId, remainingBackupIds } = await erase();
     expect(remainingBackupIds).toEqual(expect.arrayContaining([recoveryBackupId, BACKUP, OTHER]));
+    expect(remainingBackupIds).not.toContain('copy by hand');
+    expect((await erase()).remainingBackupIds).toEqual(remainingBackupIds);
     for (const backupId of remainingBackupIds) {
       expect(ok(await remove(core, backupId))).toEqual(removed(backupId));
       expect(await filesOf(core.dataRoot, backupId)).toEqual([]);
     }
     expect((await erase()).remainingBackupIds).toEqual([]);
+    expect(await readdir(shelf)).toEqual(['copy by hand']);
 
     await core.stop();
     core = await start(core.dataRoot);
@@ -208,15 +215,7 @@ describe('a removal that Core cannot prove', () => {
   it('is never told as removed, and the same request finishes it later', async () => {
     let core = await resume();
     const requestId = randomUUID();
-    const backups = join(core.dataRoot, 'server', 'backups');
-    const staging = join(backups, '.staging', 'workspaces', team.workspaceId);
-    await fillPath(join(backups, 'workspaces', team.workspaceId, BACKUP, 'deep'));
-    const { disposition } = ok(await remove(core, BACKUP, requestId));
-    // The rest of the case, and the clean-up of this file, need the short path again.
-    const left = (await readdir(staging)).filter((name) => name.includes(BACKUP));
-    for (const name of left)
-      await rename(join(staging, name, 'deep'), join(await fixtureRoot(), 'deep'));
-    expect([disposition, left.length]).toEqual(['unknown', 1]);
+    await removeWithoutProof(core, requestId);
     expect(await verify(core, BACKUP)).toBe(404);
     const { userId } = team.administrator;
     for (const act of await recorded(core, BACKUP)) expect(act).toEqual(['unknown', userId]);
@@ -227,7 +226,43 @@ describe('a removal that Core cannot prove', () => {
     expect(await filesOf(core.dataRoot, BACKUP)).toEqual([]);
     expect((await recorded(core, BACKUP)).at(-1)).toEqual(['succeeded', userId]);
   });
+
+  it('never takes a later backup that got the same ID', async () => {
+    let core = await resume();
+    const first = randomUUID();
+    const captureAgain = async () => {
+      await core.kill();
+      core = await start(core.dataRoot);
+      ok(await call(core, 'workspace.backup-capture', { backupId: BACKUP, purpose: 'backup' }));
+    };
+    await removeWithoutProof(core, first);
+    await captureAgain();
+    const repeated = await remove(core, BACKUP, first);
+    expect([repeated.status, repeated.body.code]).toEqual([409, 'conflict']);
+    expect(await verify(core, BACKUP)).toBe(200);
+
+    // A new request removes the later one. That proves the first one gone too, whatever comes after.
+    expect(ok(await remove(core, BACKUP))).toEqual(removed(BACKUP));
+    await captureAgain();
+    await removeWithoutProof(core, randomUUID());
+    await captureAgain();
+    expect(ok(await remove(core, BACKUP, first))).toEqual(removed(BACKUP));
+    expect(await verify(core, BACKUP)).toBe(200);
+  });
 });
+
+/** Asks for a removal that takes the backup off its shelf and then cannot remove all of its files. */
+async function removeWithoutProof(core: Core, requestId: string): Promise<void> {
+  const backups = join(core.dataRoot, 'server', 'backups');
+  const staging = join(backups, '.staging', 'workspaces', team.workspaceId);
+  await fillPath(join(backups, 'workspaces', team.workspaceId, BACKUP, 'deep'));
+  const { disposition } = ok(await remove(core, BACKUP, requestId));
+  // The rest of the case, and the clean-up of this file, need the short path again.
+  const left = (await readdir(staging)).filter((name) => name.includes(BACKUP));
+  for (const name of left)
+    await rename(join(staging, name, 'deep'), join(await fixtureRoot(), 'deep'));
+  expect([disposition, left.length]).toEqual(['unknown', 1]);
+}
 
 /** Makes directories in each other until the path is so long that it has no room at a longer place. */
 async function fillPath(top: string): Promise<void> {
