@@ -1,20 +1,20 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OperationError } from '../operation-error.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   approvedCommandOperations,
   type CommandEffect,
   runApprovedCommand,
   settleInterruptedCommands,
-} from './approved-commands.js';
-import { createGate, respondGate } from './gate.js';
-import { workspaceHistory } from './work-history.js';
-import { createThread, createTurn } from './work-history-writes.js';
+} from '../runtime/approved-commands.js';
+import { createGate, respondGate } from '../runtime/gate.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn } from '../runtime/work-history-writes.js';
+import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
 const TIME = '2026-12-22T00:00:00.000Z';
