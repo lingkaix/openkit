@@ -31,28 +31,25 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { configureOwnedSqlite } from '../storage/control-store-config.js';
-import {
-  shutdownAllCoreStorageClients,
-  shutdownCoreStorageClient,
-} from '../storage/core-write-entry.js';
-import { bindWorkspaceSqlite, openCoreDb, type UserDb } from '../storage/db.js';
-import { userDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
-import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
-import { preparePolicyConfiguration } from './configuration.js';
-import { PolicyInterception } from './interception.js';
+import { preparePolicyConfiguration } from '../policy/configuration.js';
+import { PolicyInterception } from '../policy/interception.js';
 import {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
   readPolicyStatementUseCountOffMain,
   recordBootPolicySelfCheckDecisions,
   recordProductPermissionDecision,
-} from './permission-decisions.js';
+} from '../policy/permission-decisions.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
-} from './worker-lineage-authorizer.js';
+} from '../policy/worker-lineage-authorizer.js';
+import { configureOwnedSqlite } from './control-store-config.js';
+import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
+import { bindWorkspaceSqlite, openCoreDb, type UserDb } from './db.js';
+import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
 
 const roots: string[] = [];
 const handles: Database.Database[] = [];
