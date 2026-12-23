@@ -975,21 +975,40 @@ describe('the key of a provider', () => {
       expect(await core.planned()).toBe('applied');
     }));
 
-  it('has to be withdrawn before its profile is removed, also while it waits for an unlock', () =>
+  it.each<[when: string, disturb: (core: ReturnType<typeof runningCore>) => Promise<unknown>]>([
+    [
+      'it waits for an unlock',
+      async () => {
+        await failFileStep('publish', Number.POSITIVE_INFINITY);
+        await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
+      },
+    ],
+    ['the Vault is locked', async () => vault.lock()],
+    [
+      'the secrets cannot be checked',
+      async (core) => {
+        await failFileStep('check-all', Number.POSITIVE_INFINITY);
+        expect(await core.shown()).toBe('provider_api_key_missing');
+      },
+    ],
+  ])('has to be withdrawn before its profile is removed, also while %s', (_when, disturb) =>
     asAdministrator(async () => {
       await setKey(FIRST);
       const { referenceId } = await key();
       const core = runningCore();
-      await failFileStep('publish', Number.POSITIVE_INFINITY);
-      await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
+      await disturb(core);
       profile().remove();
+      expect(await core.planned()).toBe('requires-restart');
+      vi.mocked(fileWorkerVault).mockReset();
+      await vault.unlock({ masterKey: MASTER_KEY });
       expect(await core.planned()).toBe('requires-restart');
       await revokeVaultProviderCredential(
         { coreDb: { dataRoot: fixture.dataRoot }, vaultBackend: () => vault.backend() },
         `vault://${referenceId}`
       );
       expect(await core.planned()).toBe('applied');
-    }));
+    })
+  );
 
   it('works from a store of v0.2.0-rc.4, and stays closed only when a fault put its file ahead', () =>
     asAdministrator(async () => {
