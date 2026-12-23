@@ -21,18 +21,15 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { OperationError } from '../operation-error.js';
-import { configureOwnedSqlite } from '../storage/control-store-config.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { openCoreDb } from '../storage/db.js';
-import { coreDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
-import { applyMigrations, applyNativeScopeMigrations } from '../storage/migrate.js';
-import { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } from './access-token.js';
-import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
-import { runOpenKitOperatorCli } from './admin-recovery.js';
-import { createBetterAuth } from './better-auth.js';
-import { ensureServerBootstrapTokenForStartup } from './bootstrap-ensure.js';
-import { consumeServerBootstrapToken } from './bootstrap-token.js';
+import {
+  createOpenKitAccessTokenSecret,
+  hashOpenKitAccessTokenSecret,
+} from '../auth/access-token.js';
+import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
+import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import { createBetterAuth } from '../auth/better-auth.js';
+import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
+import { consumeServerBootstrapToken } from '../auth/bootstrap-token.js';
 import {
   applyAccessTokenLifecycleOffMain,
   applyAdminRecoveryOffMain,
@@ -43,8 +40,14 @@ import {
   readWorkspaceMembershipOffMain,
   sessionExistsOffMain,
   writeBetterAuthOffMain,
-} from './identity-storage.js';
-import { requireWorkspaceMembershipWriter } from './workspace-membership-context.js';
+} from '../auth/identity-storage.js';
+import { requireWorkspaceMembershipWriter } from '../auth/workspace-membership-context.js';
+import { OperationError } from '../operation-error.js';
+import { configureOwnedSqlite } from './control-store-config.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
 
 const roots: string[] = [];
 const openHandles: Database.Database[] = [];
