@@ -67,6 +67,8 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
     });
     expect(archived.status, await archived.text()).toBe(200);
 
+    await page.reload();
+    await expect(displayName).toHaveValue(demo.workspaceName);
     await page.getByRole('button', { name: 'Delete Workspace' }).click();
     const archivedDialog = page.getByRole('dialog', { name: 'Delete Workspace' });
     await expect(archivedDialog).toBeVisible();

@@ -72,11 +72,15 @@ async function postOperation(
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + 20_000;
   for (;;) {
+    const requestId =
+      typeof input.requestId === 'string' && input.requestId.length > 0
+        ? input.requestId
+        : randomUUID();
     const response = await fetch(`${coreUrl}/api/app/operations/${operation}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-openkit-request-id': randomUUID(),
+        'x-openkit-request-id': requestId,
       },
       body: JSON.stringify(input),
     });

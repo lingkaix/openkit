@@ -22,9 +22,14 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   const coreUrl = stack.coreUrl;
 
   const operation = async (name: string, input: unknown) => {
+    const body = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+    const requestId =
+      typeof body.requestId === 'string' && body.requestId.length > 0
+        ? body.requestId
+        : randomUUID();
     const response = await fetch(`${coreUrl}/api/app/operations/${name}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-openkit-request-id': randomUUID() },
+      headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
       body: JSON.stringify(input),
     });
     const bodyText = await response.text();
