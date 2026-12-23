@@ -24,7 +24,7 @@
     "administration.cleanup-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:2b24493747b96987594f6842289adfcaa3d48a84f57adf02536ce67bd9e73462"
+      "digest": "sha256:fbe18569220cc5fa172c6145a55f299e9be7e8855147e92f782ff5169aa65a9b"
     },
     "administration.configuration-apply": {
       "stability": "settled",

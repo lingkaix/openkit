@@ -37,6 +37,7 @@ import {
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
   type StorageReadTx,
+  type StorageWriteTx,
 } from './core-write-operation-table.js';
 import {
   onlineHostSubject,
@@ -815,6 +816,33 @@ function readCoreReleaseHandoffsForSandbox(
   return byMemberKey;
 }
 
+/** Whether the files that one attempt left in a Sandbox were collected and published. */
+export function hasSandboxReleaseHandoff(
+  coreTx: StorageReadTx,
+  sandboxRuntimeId: string,
+  attemptId: string
+): boolean {
+  return [...readCoreReleaseHandoffsForSandbox(coreTx, sandboxRuntimeId).values()].some(
+    (handoff) => handoff.attemptId === attemptId
+  );
+}
+
+/** Closes one attempt for good. The first cause of its end stays. */
+export function closeAttemptRow(
+  tx: Pick<StorageWriteTx, 'run'>,
+  attemptId: string,
+  terminalCause: string | null
+): void {
+  tx.run(
+    `UPDATE scheduler_execution_attempts
+     SET phase = 'closed',
+         terminal_cause = COALESCE(terminal_cause, ?)
+     WHERE attempt_id = ? AND phase <> 'closed'`,
+    terminalCause,
+    attemptId
+  );
+}
+
 function participantSubjectKey(row: ParticipantRow): SandboxParticipantSubjectKey {
   return {
     workspaceId: row.workspaceId,
@@ -1267,14 +1295,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         return { attemptId: input.attemptId, phase: 'closed' };
       }
       if (current.phase !== 'closed') {
-        ctx.tx.run(
-          `UPDATE scheduler_execution_attempts
-           SET phase = 'closed',
-               terminal_cause = COALESCE(terminal_cause, ?)
-           WHERE attempt_id = ? AND phase <> 'closed'`,
-          input.terminalCause ?? null,
-          input.attemptId
-        );
+        closeAttemptRow(ctx.tx, input.attemptId, input.terminalCause ?? null);
         const closeAuditId = deriveEntityId(
           'aud',
           canonicalJsonText({ kind: 'execution-attempt-closed', attemptId: input.attemptId })

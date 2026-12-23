@@ -176797,6 +176797,60 @@
                         "target"
                       ],
                       "additionalProperties": false
+                    },
+                    "abandonment": {
+                      "type": "object",
+                      "properties": {
+                        "expectedRevision": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "scopes": {
+                          "minItems": 1,
+                          "maxItems": 5,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "scopeRef": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 512
+                              },
+                              "missingHandoffRefs": {
+                                "maxItems": 4,
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 512
+                                }
+                              }
+                            },
+                            "required": [
+                              "scopeRef",
+                              "missingHandoffRefs"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "remainingScopeRefs": {
+                          "maxItems": 5,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 512
+                          }
+                        }
+                      },
+                      "required": [
+                        "expectedRevision",
+                        "scopes",
+                        "remainingScopeRefs"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
@@ -191398,5 +191452,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:46977d63c86e81fe10dc14afbac5cf1a7c5d68e97fbd61b95f420b5e33eb1f1c"
+  "x-openkit-source-digest": "sha256:1e4de7fd0f9684a3fa55e53eba2d248a977d93c9a4e1e84345d5c8d6ed1c4394"
 }

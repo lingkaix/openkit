@@ -1,26 +1,26 @@
+import { AttemptAbandonmentScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { AdministratorCleanupReadResponseSchema } from './administrator-cleanup.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 const sandboxHoldRef = z.string().regex(/^sandbox-release-refusal:sha256:[a-f0-9]{64}$/u);
 
-const attemptAbandonmentScope = z
-  .object({
-    scopeRef: z.string().min(1).max(512),
-    missingHandoffRefs: z.array(z.string().min(1).max(512)).max(4),
-  })
-  .strict();
-
-/** Explicit scoped abandonment input; the server derives every proof from its owning records. */
+/**
+ * Explicit scoped abandonment. `administration.cleanup-read` shows the revision and the complete
+ * scopes of each attempt that can be abandoned; the request repeats exactly what it showed.
+ */
 export const AdministratorAttemptAbandonInputSchema = z
   .object({
     attemptId: z.string().min(1).max(256),
     expectedRevision: z.number().int().positive().safe(),
-    scopes: z.array(attemptAbandonmentScope).min(1).max(5),
+    scopes: z.array(AttemptAbandonmentScopeSchema).min(1).max(5),
   })
   .strict();
 
-/** Public receipt projection; internal proof and cleanup evidence never leave the owning records. */
+/**
+ * What the abandonment did. The receipt names the attempt and the Audit event that proves it. The
+ * remaining scopes are physical claims that stay held until the Host proves their end.
+ */
 export const AdministratorAttemptAbandonOutputSchema = z
   .object({
     receipt: z

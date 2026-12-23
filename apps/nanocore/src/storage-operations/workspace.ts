@@ -2317,6 +2317,46 @@ function archivedDeleteIntent(
   return start;
 }
 
+/** One deletion of a Workspace that a person asked for and that is not finished. */
+export interface UnfinishedDeletion {
+  readonly workspaceId: string;
+  readonly phase: 'requested' | 'deleting';
+  readonly updatedAt: string;
+  /** Null when the record of the request is missing or damaged. */
+  readonly requestId: string | null;
+}
+
+/** Lists the deletions that people asked for and that are not finished, oldest first. */
+export function listUnfinishedDeletions(tx: StorageReadTx, limit: number): UnfinishedDeletion[] {
+  const requestOf = (row: RawWorkspaceRegistryRow): string | null => {
+    const { workspace_id, revision, active_db_generation, lifecycle_state } = row;
+    try {
+      return lifecycle_state === 'archiving'
+        ? archiveStart(tx, row).requestId
+        : archivedDeleteIntent(tx, workspace_id, revision, active_db_generation).requestId;
+    } catch (error) {
+      if (error instanceof StorageOperationRefusalError) return null;
+      throw error;
+    }
+  };
+  return tx
+    .all<RawWorkspaceRegistryRow & { readonly updated_at: string }>(
+      `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
+              delete_after, revision, updated_at
+       FROM workspace_registry
+       WHERE delete_after = 1 AND lifecycle_state IN ('archiving', 'archived')
+       ORDER BY updated_at, workspace_id
+       LIMIT ?`,
+      limit
+    )
+    .map((row) => ({
+      workspaceId: row.workspace_id,
+      phase: row.lifecycle_state === 'archiving' ? 'requested' : 'deleting',
+      updatedAt: row.updated_at,
+      requestId: requestOf(row),
+    }));
+}
+
 function currentDeleteOrigin(ctx: StorageReadContext, workspaceId: string, revision: number) {
   const row = readRegistryRow(ctx.tx, workspaceId);
   if (

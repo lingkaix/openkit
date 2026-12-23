@@ -44,6 +44,8 @@ export {
   type AdministratorCleanupWorkspaceDeletionItem,
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
+  type AttemptAbandonment,
+  AttemptAbandonmentScopeSchema,
   type RetryInterruptedWorkerCheckpointResponse,
   RetryInterruptedWorkerCheckpointResponseSchema,
   THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES,

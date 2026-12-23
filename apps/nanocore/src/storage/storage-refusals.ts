@@ -266,6 +266,16 @@ export const APPROVED_STORAGE_REFUSALS = {
     message:
       'Legacy idempotent-command wrapper is retired; declare receipt on the registered storage operation.',
   },
+  attempt_not_stopped: {
+    status: 409,
+    message:
+      'This attempt still runs or has ended. Only a stopped attempt that still waits for its Host can be abandoned.',
+  },
+  attempt_scopes_mismatch: {
+    status: 409,
+    message:
+      'Name every scope and every missing handoff that administration.cleanup-read shows for this attempt, and no others.',
+  },
   scheduler_admission_conflict: {
     status: 409,
     message: 'Scheduler admission conflicts with current state.',

@@ -638,6 +638,16 @@ Direct Task admission preserves the actual authenticated User or MCP Integration
 
 Worker MCP authority reads the exact retained admission credential through the original Token lineage owner. Its current owner and issuer facts constrain the existing I16 gate and Tool-condition selectors through the original Policy pipeline; rotations cannot replace the initiating credential or widen that inheritance.
 
+## Work That A Lost Worker Left Behind
+
+Core can stop, or lose its Host, while a Worker runs. The Turn then ends as interrupted with an unknown outcome, and its attempt stays `closing` until the Host proves the stop. Until then the Thread takes no new Turn, because two Workers could otherwise change the same files (`A-FLT-54`).
+
+`administration.cleanup-read` shows an administrator what is still held. It takes the Epoch of the Host from the live connection and not from the last stored report, so without a connected Host the state of a Sandbox is shown as unknown. For each attempt that is `closing` it also gives what an abandonment has to name: a revision, the logical scopes (the Turn, the Thread and the session) with everything that never arrived for them, and the Sandboxes and Volumes that stay held.
+
+`administration.attempt-abandon` closes the attempt when the request repeats that view exactly. The revision covers the state of the attempt, of its Sandboxes and of its Volumes, so a decision on an older view is refused with `revision_conflict`. The Audit event `scheduler.scoped-abandonment` is written in the same transaction; it keeps the released scopes, the waived handoffs, the claims that stay held and the unchanged outcome, and every repeat of the request is answered from it (`A-FLT-80`). The abandonment never releases a Sandbox or a Volume (`A-FLT-30`), so the next Turn of the Thread can still wait for a free place.
+
+`stopped-work.contract.test.ts` proves both operations with a stand-in Host.
+
 ## Task Entry Index: Build A Core Recovery Fix
 
 Use this repository-controlled reading order; it adds no rule.

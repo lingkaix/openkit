@@ -151,6 +151,22 @@ export const AdministratorCleanupWorkspaceDeletionItemSchema = cleanupItemSchema
   }
 );
 
+/** One scope that an abandonment frees, and what never arrived for it. */
+export const AttemptAbandonmentScopeSchema = z
+  .object({
+    scopeRef: z.string().min(1).max(512),
+    missingHandoffRefs: z.array(z.string().min(1).max(512)).max(4),
+  })
+  .strict();
+
+/** What an administrator has to name to abandon one attempt in its current state. */
+export const AttemptAbandonmentSchema = z.object({
+  expectedRevision: z.number().int().positive().safe(),
+  scopes: z.array(AttemptAbandonmentScopeSchema).min(1).max(5),
+  /** Physical claims. They stay held after the abandonment, until the Host proves their end. */
+  remainingScopeRefs: z.array(z.string().min(1).max(512)).max(5),
+});
+
 /** Attempt coordination facts; closed product work does not establish physical cleanup. */
 export const AdministratorCleanupExecutionAttemptItemSchema = cleanupItemSchema(
   'execution-attempt',
@@ -166,7 +182,10 @@ export const AdministratorCleanupExecutionAttemptItemSchema = cleanupItemSchema(
     phase: z.enum(['open', 'closing', 'closed']),
     disposition: z.enum(['not_accepted', 'accepted', 'unknown']),
   }
-);
+).safeExtend({
+  /** Present only for an attempt that is closing, when Core can read everything that it holds. */
+  abandonment: AttemptAbandonmentSchema.optional(),
+});
 
 /** Backend-owned cleanup and handoff observations, excluding native handles and Epoch values. */
 export const AdministratorCleanupBackendSessionItemSchema = cleanupItemSchema(
@@ -264,6 +283,8 @@ export type AdministratorCleanupWorkspaceDeletionItem = z.infer<
 export type AdministratorCleanupExecutionAttemptItem = z.infer<
   typeof AdministratorCleanupExecutionAttemptItemSchema
 >;
+/** What an administrator has to name to abandon one attempt in its current state. */
+export type AttemptAbandonment = z.infer<typeof AttemptAbandonmentSchema>;
 /** Safe projection of one backend cleanup anchor. */
 export type AdministratorCleanupBackendSessionItem = z.infer<
   typeof AdministratorCleanupBackendSessionItemSchema

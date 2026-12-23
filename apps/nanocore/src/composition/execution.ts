@@ -40,6 +40,7 @@ import { createExecutionAttentionSource } from '../runtime/execution-attention.j
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
+import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
 import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
 import { admitStartedTurn, recordInputConsumed } from '../runtime/turn-commands.js';
@@ -657,6 +658,7 @@ export function createExecutionModule(
   });
   const readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'] = (scope) =>
     findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown);
+  const stoppedWork = createStoppedWorkOperations(dataRoot, hosts.readCurrentReadiness);
   const workerHarnessBroker = createWorkerHarnessBroker({
     dataRoot,
     gateway,
@@ -892,6 +894,7 @@ export function createExecutionModule(
       ...createRecoveryOperationImplementations({
         dataRoot,
       }),
+      ...stoppedWork.operations,
       ...createEnvironmentOperationImplementations({
         dataRoot,
       }),
@@ -919,6 +922,7 @@ export function createExecutionModule(
         return agentId && authority ? { agentId, authority } : null;
       },
       automation: (automationId) => automationStore.getAutomationLineage(automationId),
+      attempt: stoppedWork.attempt,
       recoveryCheckpoint: async (workspaceId, turnId) => {
         const checkpoint = await findWorkerCheckpointByTurnOffMain(dataRoot, workspaceId, turnId);
         if (!checkpoint) {
