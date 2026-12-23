@@ -186,6 +186,56 @@ it('keeps a committed generation when the publication reply is lost', async () =
   }
 });
 
+it('publishes the current pages when a failed publication left an earlier index', async () => {
+  const first = notebookOf(1);
+  expect((await retrieveKnowledge(asker(), { query: 'ferry' }, first)).selected).toHaveLength(1);
+  const original = RetrievalService.prototype.publish;
+  let publishes = 0;
+  RetrievalService.prototype.publish = async function (view, expected, signal) {
+    publishes += 1;
+    if (publishes === 1) throw new RetrievalServiceError('unavailable', true);
+    return original.call(this, view, expected, signal);
+  };
+  try {
+    const found = await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(2));
+    expect(found.selected).toHaveLength(2);
+    expect(publishes).toBeGreaterThan(1);
+  } finally {
+    RetrievalService.prototype.publish = original;
+  }
+});
+
+it('keeps a good index when the question is cancelled during the search', async () => {
+  expect(
+    (await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(1))).selected
+  ).toHaveLength(1);
+  const current = readdirSync(indexes())
+    .map((name) => join(indexes(), name, 'CURRENT'))
+    .find((path) => existsSync(path));
+  expect(current).toBeDefined();
+  const before = readFileSync(current!, 'utf8');
+  const original = RetrievalService.prototype.search;
+  const controller = new AbortController();
+  RetrievalService.prototype.search = async function (request, signal) {
+    controller.abort();
+    return original.call(this, request, signal ?? controller.signal);
+  };
+  try {
+    const cancelled = asker();
+    await expect(
+      retrieveKnowledge(
+        { ...cancelled, scope: { ...cancelled.scope, signal: controller.signal } },
+        { query: 'ferry' },
+        notebookOf(1)
+      )
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(existsSync(current!)).toBe(true);
+    expect(readFileSync(current!, 'utf8')).toBe(before);
+  } finally {
+    RetrievalService.prototype.search = original;
+  }
+});
+
 it('writes no index while the Workspace is frozen', async () => {
   const notebook = notebookOf(1);
   // A freeze closes the database, which another open connection would prevent.

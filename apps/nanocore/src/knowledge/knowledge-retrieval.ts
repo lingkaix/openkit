@@ -215,27 +215,38 @@ async function rank(
         try {
           return await run();
         } catch (error) {
+          signal?.throwIfAborted();
           if (!(error instanceof RetrievalServiceError) || error.code !== 'unavailable')
             throw error;
-          // A lost publication reply is not damage: inspect the committed pointer before any retry.
-          if (error.uncertain) {
+          // Inspect the committed pointer. Publish the current view unless the running Kernel
+          // says that pointer cannot be used. A cancelled question or a lost Kernel is not damage.
+          try {
+            const generation = await service.inspect(partition, signal);
+            if (generation !== null) {
+              const found = await service.search(
+                { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
+                signal
+              );
+              if (found.coverage.admitted_objects === documents.length) return found;
+            }
+            await service.publish(view, generation, signal);
+            return await service.search(
+              { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
+              signal
+            );
+          } catch (inspectError) {
+            signal?.throwIfAborted();
+            if (
+              !(inspectError instanceof RetrievalServiceError) ||
+              inspectError.code !== 'unavailable'
+            )
+              throw inspectError;
             try {
-              const generation = await service.inspect(partition, signal);
-              if (generation !== null)
-                return service.search(
-                  { mode: 'lexical', query, scopes: [view], limit: MAX_MATCHES },
-                  signal
-                );
-              return await run();
-            } catch (inspectError) {
-              if (
-                !(inspectError instanceof RetrievalServiceError) ||
-                inspectError.code !== 'unavailable'
-              )
-                throw inspectError;
+              await service.health();
+            } catch {
+              throw inspectError;
             }
           }
-          // A damaged derived pointer keeps search closed until that scope is rebuilt once.
           await fileWorkerRemoveDerivedTree(
             join(ownerRoot, 'indexes', 'retrieval', sha256Hex(partition))
           );
