@@ -78,6 +78,10 @@ test('compares two retained versions and sends the selected older candidate expl
         response.request().method() === 'POST'
     );
     await newTask.getByRole('button', { name: 'Start Task', exact: true }).click();
+    await page
+      .getByRole('dialog', { name: 'Confirm this message for Worker' })
+      .getByRole('button', { name: 'Confirm and send' })
+      .click();
     const createdResponse = await provisionalThread;
     expect(createdResponse.status()).toBe(200);
     const createdRequest = createdResponse.request().postDataJSON();

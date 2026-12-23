@@ -1705,6 +1705,55 @@ describe('P3 review: New Task admission and Workspace scope', () => {
     );
   });
 
+  it('confirms a private brief with no files before a Worker submission', async () => {
+    const user = userEvent.setup();
+    const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Ship the notes'));
+    const submitConversation = vi
+      .fn()
+      .mockResolvedValue(
+        chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef)
+      );
+    const client = makeClient({
+      navigation: [navigationRow(RECEIVING_THREAD_ID, 'Task', 'task')],
+      createThread,
+      submitConversation,
+      targets: {
+        ...targetCatalog(),
+        targets: [
+          ASSISTANT_TARGET,
+          {
+            ...NEW_TASK_TARGET,
+            requiresFileHandoffConfirmation: true,
+            label: 'New Task',
+          },
+        ],
+      },
+    });
+    renderAt('/needs-you', client);
+
+    const dialog = await openDesktopNewTask(user);
+    await user.type(within(dialog).getByRole('textbox', { name: 'Brief' }), 'Ship the notes');
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+
+    const confirmation = await screen.findByRole('dialog', {
+      name: 'Confirm this message for Worker',
+    });
+    expect(within(confirmation).getByText('Alpha', { exact: true })).toBeInTheDocument();
+    expect(within(confirmation).getByLabelText('Work brief')).toHaveTextContent('Ship the notes');
+    expect(within(confirmation).queryByLabelText('Files to share')).not.toBeInTheDocument();
+    expect(submitConversation).not.toHaveBeenCalled();
+    expect(createThread).not.toHaveBeenCalled();
+
+    await user.click(within(confirmation).getByRole('button', { name: 'Confirm and send' }));
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
+    expect(submitConversation.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        input: 'Ship the notes',
+        fileHandoffConfirmed: true,
+      })
+    );
+  });
+
   it('does not show the catalog Shard label for the default New Task target', async () => {
     const user = userEvent.setup();
     const client = makeClient({

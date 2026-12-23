@@ -657,7 +657,7 @@ export function Composer({
       draft,
       workspaceId,
     });
-    if (files.length && selectedTarget?.requiresFileHandoffConfirmation && !previouslyConfirmed) {
+    if (selectedTarget?.requiresFileHandoffConfirmation && !previouslyConfirmed) {
       setFileHandoff({
         draft,
         workspaceId,
@@ -1104,30 +1104,48 @@ export function Composer({
           if (!open) dismissFileHandoff();
         }}
       >
-        <ConfirmationDialog title="Share selected files with Worker">
-          <p>This work brief and the selected inputs will enter shared Worker work in:</p>
+        <ConfirmationDialog
+          title={
+            (fileHandoff?.draft.files?.length ?? 0) > 0 || (fileHandoff?.artifacts.length ?? 0) > 0
+              ? 'Share selected files with Worker'
+              : 'Confirm this message for Worker'
+          }
+        >
+          <p>
+            {(fileHandoff?.draft.files?.length ?? 0) > 0 || (fileHandoff?.artifacts.length ?? 0) > 0
+              ? 'This work brief and the selected inputs will enter shared Worker work in:'
+              : 'The whole Workspace can see a Task. This message will enter shared Worker work in:'}
+          </p>
           <p className="font-bold">{fileHandoff?.workspaceLabel}</p>
           <section aria-label="Work brief">
             <pre className="whitespace-pre-wrap break-words rounded-ok bg-overlay p-3">
               {fileHandoff?.draft.input}
             </pre>
           </section>
-          <ul aria-label="Files to share">
-            {fileHandoff?.draft.files?.map((file, ordinal) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: this read-only list displays the immutable draft order.
-              <li key={ordinal}>{file.name}</li>
-            ))}
-            {fileHandoff?.artifacts.map((artifact) => (
-              <li key={`${artifact.id}:${artifact.version}`}>
-                {artifact.label} · Version {artifact.version}
-              </li>
-            ))}
-          </ul>
+          {(fileHandoff?.draft.files?.length ?? 0) > 0 ||
+          (fileHandoff?.artifacts.length ?? 0) > 0 ? (
+            <ul aria-label="Files to share">
+              {fileHandoff?.draft.files?.map((file, ordinal) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: this read-only list displays the immutable draft order.
+                <li key={ordinal}>{file.name}</li>
+              ))}
+              {fileHandoff?.artifacts.map((artifact) => (
+                <li key={`${artifact.id}:${artifact.version}`}>
+                  {artifact.label} · Version {artifact.version}
+                </li>
+              ))}
+            </ul>
+          ) : null}
           <DialogFooter>
             <Button variant="secondary" onPress={dismissFileHandoff}>
               Cancel
             </Button>
-            <Button onPress={confirmFileHandoff}>Share files and send</Button>
+            <Button onPress={confirmFileHandoff}>
+              {(fileHandoff?.draft.files?.length ?? 0) > 0 ||
+              (fileHandoff?.artifacts.length ?? 0) > 0
+                ? 'Share files and send'
+                : 'Confirm and send'}
+            </Button>
           </DialogFooter>
         </ConfirmationDialog>
       </Modal>

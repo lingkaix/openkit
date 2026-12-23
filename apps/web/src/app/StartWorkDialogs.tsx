@@ -308,7 +308,7 @@ export function NewTaskDialog({
         : {}),
     };
     const consented = sameFileConsent(confirmed.current, draft, workspaceId);
-    if (files.length > 0 && selected.requiresFileHandoffConfirmation && !consented) {
+    if (selected.requiresFileHandoffConfirmation && !consented) {
       setHandoff(draft);
       return;
     }
@@ -462,25 +462,39 @@ export function NewTaskDialog({
           if (!next) setHandoff(null);
         }}
       >
-        <Dialog title="Share selected files with Worker">
-          <p>This work brief and the selected inputs will enter shared Worker work in:</p>
+        <Dialog
+          title={
+            (handoff?.files?.length ?? 0) > 0
+              ? 'Share selected files with Worker'
+              : 'Confirm this message for Worker'
+          }
+        >
+          <p>
+            {(handoff?.files?.length ?? 0) > 0
+              ? 'This work brief and the selected inputs will enter shared Worker work in:'
+              : 'The whole Workspace can see a Task. This message will enter shared Worker work in:'}
+          </p>
           <p className="font-bold">{workspaceLabel}</p>
           <section aria-label="Work brief">
             <pre className="whitespace-pre-wrap break-words rounded-ok bg-overlay p-3">
               {handoff?.input}
             </pre>
           </section>
-          <ul aria-label="Files to share">
-            {handoff?.files?.map((file, ordinal) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: this read-only list displays the immutable draft order.
-              <li key={ordinal}>{file.name}</li>
-            ))}
-          </ul>
+          {(handoff?.files?.length ?? 0) > 0 ? (
+            <ul aria-label="Files to share">
+              {handoff?.files?.map((file, ordinal) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: this read-only list displays the immutable draft order.
+                <li key={ordinal}>{file.name}</li>
+              ))}
+            </ul>
+          ) : null}
           <DialogFooter>
             <Button variant="secondary" onPress={() => setHandoff(null)}>
               Cancel
             </Button>
-            <Button onPress={confirmHandoff}>Share files and send</Button>
+            <Button onPress={confirmHandoff}>
+              {(handoff?.files?.length ?? 0) > 0 ? 'Share files and send' : 'Confirm and send'}
+            </Button>
           </DialogFooter>
         </Dialog>
       </Modal>

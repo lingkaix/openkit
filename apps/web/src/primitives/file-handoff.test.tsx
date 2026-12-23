@@ -88,3 +88,24 @@ it('keeps unsent files after dismissing a handoff and does not reuse consent for
   expect(screen.getByRole('dialog', { name: 'Share selected files with Worker' })).toBeVisible();
   expect(submit).toHaveBeenCalledTimes(2);
 });
+
+it('asks before a private message with no files leaves for shared Worker work', async () => {
+  const user = userEvent.setup();
+  const submit = vi.fn().mockResolvedValue(undefined);
+  const brief = 'Ship the notes';
+  render(
+    <Composer targetCatalog={catalog} fileWorkspaceLabel="Receiving Workspace" onSubmit={submit} />
+  );
+  await user.type(screen.getByRole('textbox', { name: 'Message' }), brief);
+  await user.click(screen.getByRole('button', { name: 'Send message' }));
+  const dialog = screen.getByRole('dialog', { name: 'Confirm this message for Worker' });
+  expect(within(dialog).getByText('Receiving Workspace', { exact: true })).toBeInTheDocument();
+  expect(within(dialog).getByLabelText('Work brief').textContent).toBe(brief);
+  expect(within(dialog).queryByLabelText('Files to share')).not.toBeInTheDocument();
+  expect(submit).not.toHaveBeenCalled();
+  await user.click(within(dialog).getByRole('button', { name: 'Confirm and send' }));
+  expect(submit).toHaveBeenCalledOnce();
+  expect(submit.mock.calls[0]![0]).toEqual(
+    expect.objectContaining({ input: brief, fileHandoffConfirmed: true })
+  );
+});
