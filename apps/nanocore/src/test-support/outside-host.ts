@@ -417,6 +417,8 @@ export class OutsideHost {
   readonly #place: HostPlace;
   #epoch: string;
   readonly #receiptStoreId: string;
+  /** What this Host reported so far, for the message of a case that waits in vain. */
+  readonly reported: string[] = [];
   readonly #inventory = new Map<string, HostObjectStatus>();
   readonly #sandboxes = new Map<string, Sandbox>();
   readonly #volumes = new Map<string, Volume>();
@@ -574,7 +576,10 @@ export class OutsideHost {
 
   /** Sends the complete inventory of the Host and returns what Core wants from it. */
   async #exchange(...updates: HostObjectStatus[]): Promise<readonly HostDesiredObject[]> {
-    for (const update of updates) this.#inventory.set(update.id, update);
+    for (const update of updates) {
+      this.#inventory.set(update.id, update);
+      this.reported.push(`${update.kind} ${update.phase}`);
+    }
     this.#sequence += 1;
     const { status, text } = await this.#post('/api/nanohost/transport/objects/exchange', {
       schemaVersion: 1,
@@ -1109,7 +1114,11 @@ export async function eventually<T>(
     const value = await read();
     if (value !== undefined) return value;
     if (host?.failure) throw host.failure;
-    if (Date.now() > deadline) throw new Error(`Waited 60 s for ${what}.`);
+    if (Date.now() > deadline) {
+      const { reported, commands } = host ?? { reported: [], commands: [] };
+      const done = [...reported, ...commands.map(({ operation }) => operation)].join(', ');
+      throw new Error(`Waited 60 s for ${what}. The Host did: ${done || 'nothing'}.`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }

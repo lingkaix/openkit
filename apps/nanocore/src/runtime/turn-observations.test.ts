@@ -58,9 +58,16 @@ async function recordAll(
   turnId: string,
   given: readonly Given[]
 ): Promise<ObservationIntake> {
-  const told = await Promise.all(
-    given.map((observation) => recordTurnObservation(scope, turnId, observation))
-  );
+  const told: ObservationIntake[] = [];
+  // A Worker sends a few at a time. A whole Turn at once would wait longer than one write may wait.
+  for (let next = 0; next < given.length; next += 64)
+    told.push(
+      ...(await Promise.all(
+        given
+          .slice(next, next + 64)
+          .map((observation) => recordTurnObservation(scope, turnId, observation))
+      ))
+    );
   return told.at(-1)!;
 }
 const listed = async (turnId: string) =>
@@ -206,7 +213,7 @@ it('fills a Turn to the last observation, says what crossed, and lets the Turn g
   expect(await recordAll(core, id, [seen('crossing')])).toBe('full');
   expect(await recordAll(core, id, [seen('after')])).toBe('ended');
   expect(await cutoffOf(id)).toEqual({ ...summary, requiredFeatures });
-});
+}, 120_000);
 
 /** What is stored for one Turn, as the database measures it. */
 const storedOf = (turnId: string) =>
