@@ -101,12 +101,12 @@ interface Original extends MediaByteSource {
   readonly mediaType: string;
 }
 
-const unavailable = (reason: string, cause?: unknown) =>
+const unavailable = (reason: string, options?: { readonly cause: unknown }) =>
   new OperationError(
     'source_unavailable',
     `This source cannot be given now (${reason}). Nothing of it was shown.`,
     409,
-    { cause }
+    options
   );
 
 /** The index of the Context Package that this Worker got, as Core kept it. */
@@ -188,7 +188,7 @@ export function createWorkSourceTools(services: CoreServices) {
       authority,
     }).catch((error: unknown) => {
       logRedactedErrorCause('work_source_not_admitted', error);
-      throw unavailable('the person of this work may not read it now', error);
+      throw unavailable('the person of this work may not read it now', { cause: error });
     });
     const scope = { ...workspaceHistory(dataRoot, workspaceId, caller), signal: use.signal };
     return { scope, caller, isOwnOpen };
@@ -229,7 +229,7 @@ export function createWorkSourceTools(services: CoreServices) {
     if (selected.kind === 'knowledge') {
       const { knowledgePageId, contentDigest, notebookRevision } = selected.entry;
       const notebook = await readNotebookPages(scope, threadId).catch((cause: unknown) => {
-        throw unavailable('the notebook is not readable now', cause);
+        throw unavailable('the notebook is not readable now', { cause });
       });
       const page = notebook.pages.get(knowledgePageId);
       if (!page?.isOpen || page.isSensitive) throw unavailable('not open for this Worker');
@@ -259,7 +259,7 @@ export function createWorkSourceTools(services: CoreServices) {
         revisionId,
         caller
       ).catch((cause: unknown) => {
-        throw unavailable('not readable for this work any more', cause);
+        throw unavailable('not readable for this work any more', { cause });
       });
       const bytes = Buffer.from(revision.content, 'utf8');
       if (revision.contentDigest !== entry.originalDigest) throw unavailable('changed');
@@ -281,7 +281,7 @@ export function createWorkSourceTools(services: CoreServices) {
       const person = caller.kind === 'user' ? { ...caller, closed: undefined } : caller;
       const turn = await getTurnMetadata({ ...scope, caller: person }, turnId).catch(
         (cause: unknown) => {
-          throw unavailable('not readable for this work any more', cause);
+          throw unavailable('not readable for this work any more', { cause });
         }
       );
       const file = turn.fileInputs?.[ordinal];
@@ -303,7 +303,7 @@ export function createWorkSourceTools(services: CoreServices) {
     const { artifactVersion } = entry.source;
     const record = await readArtifact(scope, artifactId, artifactVersion).catch(
       (cause: unknown) => {
-        throw unavailable('not readable for this work any more', cause);
+        throw unavailable('not readable for this work any more', { cause });
       }
     );
     if (record.artifact.contentDigest !== entry.originalDigest) throw unavailable('changed');
@@ -564,10 +564,12 @@ export function createWorkSourceTools(services: CoreServices) {
     view,
     /** Whether the package of this Worker has a source for these Tools. Without one they are not offered. */
     hasSources: async (environment: AgentEnvironmentPackage, signal: AbortSignal) => {
-      const { sources, knowledge } = await packageOf(dataRoot, environment, signal).catch(() => ({
-        sources: [],
-        knowledge: [],
-      }));
+      const { sources, knowledge } = await packageOf(dataRoot, environment, signal).catch(
+        (error) => {
+          logRedactedErrorCause('work_source_index_unreadable', error);
+          return { sources: [], knowledge: [] };
+        }
+      );
       return sources.length + knowledge.length > 0;
     },
   };
@@ -618,7 +620,7 @@ async function matchLines(
   } catch (cause) {
     throw unavailable(
       signal.aborted ? 'cancelled' : ended.aborted ? 'search took too long' : 'search failed',
-      cause
+      { cause }
     );
   } finally {
     void worker.terminate();
