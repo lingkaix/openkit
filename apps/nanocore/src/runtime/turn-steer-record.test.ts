@@ -210,7 +210,8 @@ it('answers a repeat only while the evidence about the first request is whole', 
   const [receipt] = workspace
     .prepare("SELECT * FROM idempotency_requests WHERE command_name = 'task.steer'")
     .all() as [Record<string, unknown>];
-  const past = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const now = Date.now();
+  const past = (ms: number) => new Date(now - ms).toISOString();
   workspace
     .prepare('UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_key = ?')
     .run(past(DEFAULT_IDEMPOTENCY_TTL_MS), past(0), receipt.request_key);
