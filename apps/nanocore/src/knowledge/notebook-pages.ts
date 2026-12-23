@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { formatReferenceUri, type KnowledgeOwnerScope } from '@openkit/protocol';
+import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type { KnowledgeRetrievalExclusion } from '@openkit/protocol/retained';
 import { readOpenSources, type WorkSources } from '../runtime/source-lineage-read.js';
 import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
@@ -418,10 +418,9 @@ export function openNotebook(
     if (errors.length > 0) return lower('validation_errors');
     const field = (name: string) => stringFrontmatterField(document, name);
     const state = field('openkit_status') as PageState;
-    const reference = formatReferenceUri({ scopeId: pageScopeId, objectId: page.id });
     if (
       state === 'active' &&
-      (contradicted.has(reference) ||
+      (contradicted.has(page.id) ||
         (['Claim', 'Observation'].includes(field('type') ?? '') &&
           field('conflict_status') === 'unresolved'))
     )

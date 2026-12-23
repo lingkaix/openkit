@@ -1,4 +1,4 @@
-import { formatReferenceUri, parseReferenceUri } from '@openkit/protocol';
+import { parseReferenceUri } from '@openkit/protocol';
 import { type OkfDocument, stringListFrontmatterField } from './okf.js';
 
 /**
@@ -7,7 +7,7 @@ import { type OkfDocument, stringListFrontmatterField } from './okf.js';
  * A page that the Observation only cites as evidence is not one of them. An Observation about exact
  * bytes says nothing about other bytes of the same page.
  *
- * @returns References of the contradicted pages, without a digest.
+ * @returns Page ids of the contradicted pages.
  */
 export function unresolvedNotebookSubjects(
   pages: ReadonlyMap<
@@ -29,7 +29,7 @@ export function unresolvedNotebookSubjects(
       if (subject?.reference.scopeId !== pageScopeId) continue;
       const about = subject.contentDigest;
       if (about === undefined || pages.get(subject.reference.objectId)?.contentDigest === about)
-        subjects.add(formatReferenceUri(subject.reference));
+        subjects.add(subject.reference.objectId);
     }
   }
   return subjects;
