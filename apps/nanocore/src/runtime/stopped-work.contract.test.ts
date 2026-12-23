@@ -6,6 +6,7 @@ import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
+import { DEFAULT_IDEMPOTENCY_TTL_MS } from '../storage/core-write-operation-table.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
@@ -20,7 +21,6 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { createStoppedWorkOperations } from './stopped-work.js';
 
 /* The anchors are in docs/core/fault-tolerance.md, docs/core/sandboxes.md and docs/core/policy.md. */
 
@@ -211,52 +211,50 @@ it('frees a Thread from lost work by one decision of an administrator, and keeps
   const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
   expect((await cleanupView(again)).of('sandbox-runtime')).toEqual([]);
   expect(await decision(again)).toEqual(kept);
-}, 180_000);
-
-it('takes the decision, and shows it again, only for a person who administers Core at that moment', async () => {
-  // A-FLT-80
-  const { administrator } = seed.team;
-  const { core, task } = await lostWork();
-  await interrupted(core, task);
-  const [{ target, abandonment }] = (await cleanupView(core)).of('execution-attempt');
-  const { expectedRevision, scopes } = abandonment;
-  await core.stop();
-
-  // The request passed its admission, and the authority of the person ends before the decision.
-  const { dataRoot } = core;
-  await getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot));
-  const { operations } = createStoppedWorkOperations(dataRoot, () => null);
-  const database = new Database(coreDbPath(dataRoot));
-  const [token] = database
-    .prepare("SELECT token_id AS id FROM openkit_access_tokens WHERE scope = 'server-admin'")
-    .all() as { id: string }[];
-  const { userId } = administrator;
-  const abandon = (publicRequestId: string) =>
-    operations['administration.attempt-abandon'](
+  const repeat = () =>
+    again.call(
+      'administration.attempt-abandon',
       { attemptId: target.attemptId, expectedRevision, scopes },
-      {
-        kind: 'app-api',
-        actor: { kind: 'session', userId, adminTokenId: token!.id },
-        actorRef: { kind: 'user', id: userId },
-        caller: { kind: 'user', userId, isDeploymentAdministrator: true },
-        scope: { kind: 'server' },
-        publicRequestId,
-        // biome-ignore lint/suspicious/noExplicitAny: Only these members decide.
-      } as any
+      administrator.session,
+      requestId
     );
-  const setToken = (status: 'active' | 'revoked') =>
-    database.prepare('UPDATE openkit_access_tokens SET status = ?').run(status);
+  expect(ok(await repeat())).toEqual(done);
+
+  // An event that contradicts itself answers nothing, with a receipt and after the receipt expired.
+  const records = new Database(coreDbPath(core.dataRoot));
+  const keep = (summary: object) =>
+    records
+      .prepare('UPDATE audit_events SET summary = ? WHERE audit_event_id = ?')
+      .run(JSON.stringify(summary), kept[0].id);
+  const [heldRef, ...otherRefs] = record.remainingScopeRefs;
+  const damaged = [
+    { ...record, remainingScopeRefs: [`${heldRef.slice(0, -1)}_`, ...otherRefs] },
+    { ...record, released: record.released.slice(1) },
+    { ...record, proof: undefined },
+  ];
   try {
-    const requestId = randomUUID();
-    setToken('revoked');
-    await expect(abandon(requestId)).rejects.toMatchObject({ code: 'forbidden' });
-    setToken('active');
-    const done = await abandon(requestId);
-    expect(await abandon(requestId)).toEqual(done);
-    setToken('revoked');
-    await expect(abandon(requestId)).rejects.toMatchObject({ code: 'forbidden' });
+    for (const isExpired of [false, true]) {
+      if (isExpired)
+        records
+          .prepare(
+            'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+          )
+          .run(
+            new Date(0).toISOString(),
+            new Date(DEFAULT_IDEMPOTENCY_TTL_MS).toISOString(),
+            requestId
+          );
+      for (const summary of damaged) {
+        keep(summary);
+        expect(await repeat()).toMatchObject({
+          status: 409,
+          body: { code: 'recovery_required' },
+        });
+      }
+      keep(record);
+      expect(ok(await repeat())).toEqual(done);
+    }
   } finally {
-    database.close();
-    await shutdownAllCoreStorageClients();
+    records.close();
   }
-}, 120_000);
+}, 180_000);

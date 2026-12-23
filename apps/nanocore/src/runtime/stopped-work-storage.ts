@@ -86,14 +86,18 @@ const ATTEMPT_COLUMNS = `attempt_id AS attemptId, workspace_id AS workspaceId, t
 const MAX_SCOPES = 5;
 
 /** The physical claims of one attempt, as their owner recorded them. */
-interface HeldClaims {
-  readonly sandboxes: readonly { readonly id: string; readonly state: string }[];
-  readonly volumes: readonly {
-    readonly storageRef: string;
-    readonly state: string;
-    readonly revision: number;
-  }[];
-}
+const HeldClaimsSchema = z.object({
+  sandboxes: z.array(z.object({ id: z.string().min(1), state: z.string().min(1) })),
+  volumes: z.array(
+    z.object({ storageRef: z.string().min(1), state: z.string().min(1), revision: z.number() })
+  ),
+});
+type HeldClaims = z.output<typeof HeldClaimsSchema>;
+
+const refsOf = ({ sandboxes, volumes }: HeldClaims): string[] => [
+  ...sandboxes.map(({ id }) => `sandbox:${id}`),
+  ...volumes.map(({ storageRef }) => `volume:${storageRef}`),
+];
 
 /**
  * Reads what an abandonment of this attempt frees, what never arrived, and what stays held.
@@ -155,10 +159,7 @@ function abandonmentOf(
     },
     ...(launchId === null ? [] : [{ scopeRef: `session:${launchId}`, missingHandoffRefs: [] }]),
   ];
-  const remainingScopeRefs = [
-    ...sandboxes.map(({ id }) => `sandbox:${id}`),
-    ...volumes.map(({ storageRef }) => `volume:${storageRef}`),
-  ];
+  const remainingScopeRefs = refsOf({ sandboxes, volumes });
   if (remainingScopeRefs.length > MAX_SCOPES)
     refuse('recovery_required', 'attempt-abandon.remaining-scopes', 'load');
   const facts = { attemptId, phase, disposition, terminalCause, scopes, sandboxes, volumes };
@@ -553,6 +554,12 @@ function readCleanupView(
 
 // --- The abandonment ---------------------------------------------------------------------------------
 
+const EndedTurnSchema = z.object({
+  turnId: z.string().min(1),
+  status: TurnStatusSchema.refine(isSealedTurnTerminal),
+  completedAt: z.iso.datetime().nullable(),
+});
+
 const AbandonInputSchema = z.strictObject({
   /** The credential of the person who decides. The Core owner checks what it allows at this moment. */
   credential: ControlCoreSharingActorSchema,
@@ -563,13 +570,7 @@ const AbandonInputSchema = z.strictObject({
   expectedRevision: z.number().int().positive(),
   scopes: z.array(AttemptAbandonmentScopeSchema).min(1).max(MAX_SCOPES),
   /** How the Turn ended. Its Workspace never changes an ended Turn. Null only to find a decision. */
-  endedTurn: z
-    .strictObject({
-      turnId: z.string().min(1),
-      status: TurnStatusSchema.refine(isSealedTurnTerminal),
-      completedAt: z.iso.datetime().nullable(),
-    })
-    .nullable(),
+  endedTurn: EndedTurnSchema.nullable(),
 });
 /** One abandonment that an administrator asks for. */
 export type AbandonAttemptInput = z.output<typeof AbandonInputSchema>;
@@ -580,39 +581,35 @@ export type AbandonAttemptInput = z.output<typeof AbandonInputSchema>;
  * The rows that it was decided on change later: a Host proves the end of a Sandbox, and the cleanup
  * goes on. So the event keeps what they said at the decision.
  */
-interface AbandonmentRecord {
-  readonly attemptId: string;
-  /** The digest of everything that the request decides. */
-  readonly requested: string;
-  /** Each scope that is free now, what never arrived for it, and which fact below ended its writer. */
-  readonly released: readonly {
-    readonly scopeRef: string;
-    readonly missingHandoffRefs: readonly string[];
-    readonly endedBy: 'turn' | 'attempt';
-  }[];
-  readonly proof: {
-    /** An ended Turn takes no more output, whatever its Worker still does. */
-    readonly turn: NonNullable<AbandonAttemptInput['endedTurn']>;
-    /** Core admits calls of a Worker only while its attempt is open. */
-    readonly attempt: Pick<AttemptRow, 'phase' | 'disposition' | 'terminalCause'>;
-    /** What was known of the Worker process. It frees nothing. Null when no process was recorded. */
-    readonly workerSession: {
-      readonly state: string;
-      readonly workspaceHandoffState: string;
-      readonly updatedAt: string;
-    } | null;
-  };
-  /** The physical claims that stay held, as they were. */
-  readonly held: HeldClaims;
-  readonly remainingScopeRefs: readonly string[];
-}
-
-/** What a repeat needs of the record. */
-const EarlierAbandonmentSchema = z.object({
+const AbandonmentRecordSchema = z.object({
   attemptId: z.string().min(1),
+  /** The digest of everything that the request decides. */
   requested: z.string().min(1),
+  /** Each scope that is free now, what never arrived for it, and which fact below ended its writer. */
+  released: z.array(AttemptAbandonmentScopeSchema.extend({ endedBy: z.enum(['turn', 'attempt']) })),
+  proof: z.object({
+    /** An ended Turn takes no more output, whatever its Worker still does. */
+    turn: EndedTurnSchema,
+    /** Core admits calls of a Worker only while its attempt is open. */
+    attempt: z.object({
+      phase: z.literal('closing'),
+      disposition: z.enum(['not_accepted', 'accepted', 'unknown']),
+      terminalCause: z.string().nullable(),
+    }),
+    /** What was known of the Worker process. It frees nothing. Null when no process was recorded. */
+    workerSession: z
+      .object({
+        state: z.string().min(1),
+        workspaceHandoffState: z.string().min(1),
+        updatedAt: z.string().min(1),
+      })
+      .nullable(),
+  }),
+  /** The physical claims that stay held, as they were. */
+  held: HeldClaimsSchema,
   remainingScopeRefs: z.array(z.string().min(1)),
 });
+type AbandonmentRecord = z.output<typeof AbandonmentRecordSchema>;
 
 /** One abandonment that is done. */
 export interface AttemptAbandonmentReceipt {
@@ -635,21 +632,61 @@ const inOrder = (scopes: AttemptAbandonment['scopes']) =>
     }))
     .sort((a, b) => (a.scopeRef < b.scopeRef ? -1 : 1));
 
+type AbandonDecision = Pick<
+  AbandonAttemptInput,
+  'actor' | 'attemptId' | 'expectedRevision' | 'scopes'
+>;
+
 /** Everything that the request decides, and who decided it. */
-const requestedBy = ({ actor, attemptId, expectedRevision, scopes }: AbandonAttemptInput) => ({
+const decisionOf = ({ actor, attemptId, expectedRevision, scopes }: AbandonDecision) => ({
   actor,
   attemptId,
   expectedRevision,
   scopes: inOrder(scopes),
 });
+const requestedBy = (decision: AbandonDecision) => sha256CanonicalJson(decisionOf(decision));
 
-function readAbandonment(tx: StorageReadTx, auditEventId: string) {
-  const row = tx.get<{ readonly summary: string }>(
-    'SELECT summary FROM audit_events WHERE audit_event_id = ? AND action = ?',
+/**
+ * The decision of an earlier request, or null when there is none.
+ *
+ * Its Audit event answers for it alone, because the live rows go on. So the event has to be whole: what
+ * it says was requested, freed and still held has to agree with its own evidence. Otherwise nobody can
+ * vouch for the answer.
+ */
+function readAbandonment(tx: StorageReadTx, auditEventId: string): AbandonmentRecord | null {
+  const row = tx.get<{
+    readonly actor: string | null;
+    readonly expectedRevision: number;
+    readonly summary: string;
+  }>(
+    `SELECT actor_json AS actor, resource_revision AS expectedRevision, summary
+     FROM audit_events WHERE audit_event_id = ? AND action = ?`,
     auditEventId,
     ABANDONMENT_ACTION
   );
-  return row ? EarlierAbandonmentSchema.parse(JSON.parse(row.summary)) : null;
+  if (!row) return null;
+  const damaged = () => refuse('recovery_required', 'attempt-abandon.record', 'load');
+  const actor = ActorRefSchema.safeParse(readJson(row.actor));
+  const parsed = AbandonmentRecordSchema.safeParse(readJson(row.summary));
+  if (!actor.success || !parsed.success) return damaged();
+  const { attemptId, requested, released, proof, held, remainingScopeRefs } = parsed.data;
+  const { expectedRevision } = row;
+  const isWhole =
+    requested ===
+      requestedBy({ actor: actor.data, attemptId, expectedRevision, scopes: released }) &&
+    released.every(
+      ({ scopeRef, endedBy }) => (endedBy === 'turn') === (scopeRef === `turn:${proof.turn.turnId}`)
+    ) &&
+    sha256CanonicalJson(remainingScopeRefs) === sha256CanonicalJson(refsOf(held));
+  return isWhole ? parsed.data : damaged();
+}
+
+function readJson(text: string | null): unknown {
+  try {
+    return text === null ? null : JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 /** Only a person who administers the deployment at this moment decides, and reads the decision again. */
@@ -747,7 +784,9 @@ export const stoppedWorkStorageOperations = defineOwnerStorageOperations('Execut
         const record =
           readAbandonment(tx, auditEventId) ??
           refuse('recovery_required', 'attempt-abandon.audit', 'load');
-        const { attemptId, remainingScopeRefs } = record;
+        const { attemptId, requested, remainingScopeRefs } = record;
+        if (requested !== requestedBy(input))
+          refuse('recovery_required', 'attempt-abandon.request', 'load');
         return { attemptId, auditEventId, remainingScopeRefs };
       },
     },
@@ -757,7 +796,7 @@ export const stoppedWorkStorageOperations = defineOwnerStorageOperations('Execut
       keyFromInput: (input: AbandonAttemptInput) => ({
         requestId: input.requestId,
         scope: { kind: 'server' },
-        semanticInput: requestedBy(input),
+        semanticInput: decisionOf(input),
         responseKind: 'audit-event',
         responseId: abandonmentAuditId(input),
       }),
@@ -771,11 +810,7 @@ export const stoppedWorkStorageOperations = defineOwnerStorageOperations('Execut
         const auditEventId = abandonmentAuditId(input);
         const earlier = readAbandonment(tx, auditEventId);
         return earlier
-          ? compareWithEarlier(
-              auditEventId,
-              earlier.requested,
-              sha256CanonicalJson(requestedBy(input))
-            )
+          ? compareWithEarlier(auditEventId, earlier.requested, requestedBy(input))
           : onlyReceiptTells(expired);
       },
     },
@@ -800,7 +835,7 @@ export const stoppedWorkStorageOperations = defineOwnerStorageOperations('Execut
         attempt;
       const record: AbandonmentRecord = {
         attemptId,
-        requested: sha256CanonicalJson(requestedBy(input)),
+        requested: requestedBy(input),
         released: inOrder(current.scopes).map((scope) => ({
           ...scope,
           endedBy: scope.scopeRef === `turn:${turnId}` ? 'turn' : 'attempt',

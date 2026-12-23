@@ -359,9 +359,9 @@
       "predecessorOwner": "docs/core/fault-tolerance.md, A-FLT-80; docs/core/evidence.md",
       "class": "canonical replay authority",
       "versionMarkerOrIdentity": "Audit action scheduler.scoped-abandonment; the audit event ID follows from the request ID",
-      "readerBoundary": "C/runtime/stopped-work-storage.ts reads attemptId, requested (the SHA-256 of what the request decides) and remainingScopeRefs from the JSON in the summary, and ignores other members. They answer every repeat, also after the receipt expires. released, proof and held are evidence for a reader: each scope with its missing handoffs and the fact that ended its writer, the end of the Turn, the phase and cause of the attempt, the Worker session, and each Sandbox and Volume that stayed held.",
+      "readerBoundary": "C/runtime/stopped-work-storage.ts reads the JSON in the summary to answer every repeat, also after the receipt expires. It reads attemptId; requested, the SHA-256 of what the request decides; released, each scope with its missing handoffs and the fact that ended its writer; proof, the end of the Turn, the phase and cause of the attempt and the Worker session; held, each Sandbox and Volume that stayed held; and remainingScopeRefs. The digest has to agree with the actor, the revision and the scopes of the event, and the remaining scopes with what was held. Otherwise the repeat gets recovery_required. Members that it does not know are ignored.",
       "fixtureSources": "C/runtime/stopped-work.contract.test.ts",
-      "gapOrLimit": "A prerelease event without proof still answers a repeat. It does not show what the decision rested on."
+      "gapOrLimit": "A prerelease event without proof does not answer a repeat."
     },
     {
       "family": "User command and Thread read receipts",
