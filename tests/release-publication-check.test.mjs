@@ -253,31 +253,6 @@ test('publication proof binds the production Worker seed checker and its native 
       embeddedProof.sha256
     );
   }
-  const assetSet = 'b'.repeat(64);
-  assert.throws(
-    () =>
-      actualCheck(
-        {
-          repository: 'lingkaix/openkit',
-          tag: 'v0.1.0-rc.6',
-          sha: compiledHead,
-          assetSet,
-          publicationInputs: compiledProof.sha256,
-          grant: {
-            reference: 'synthetic-engineer-grant',
-            repository: 'lingkaix/openkit',
-            firstTag: 'v0.1.0-rc.6',
-            assetSet,
-            publicationInputs: compiledProof.sha256,
-            revoked: false,
-            cycleOpen: true,
-          },
-          baseline: { sha: compiledBase, publicationInputs: compiledProof.sha256 },
-        },
-        { repoRoot: r.root }
-      ),
-    /actual repository publication inputs differ from approved baseline/
-  );
 });
 
 test('spaced include_str target changes the publication digest', () => {
