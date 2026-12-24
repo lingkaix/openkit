@@ -30,6 +30,8 @@ const THREAD_WORKER = 'running-worker';
 
 const NO_MODEL = 'No admitted logical model is configured.';
 const NO_WORKER = 'This server cannot run a Worker now.';
+const RESULT_WAITS =
+  'The Worker is done. OpenKit stores its result as soon as the storage takes it.';
 const BUSY_THREAD = 'This Thread is busy. Wait for the end of its Turn.';
 const ARCHIVED_THREAD = 'This Thread is archived. Make it active again, or write in another one.';
 const THREAD_OF_CORE = 'This Thread shows work of Core. Write in a conversation.';
@@ -297,7 +299,10 @@ function currentWork(
   const state = execution?.steerability({ workspaceId, threadId: thread.id, turnId });
   // The Assistant works in the Thread, or no Worker has started yet.
   if (turnId !== workerTurn?.id || !state || state === 'unavailable')
-    return { ...busy, unavailableReason: BUSY_THREAD };
+    return {
+      ...busy,
+      unavailableReason: execution?.endedAt(turnId) ? RESULT_WAITS : BUSY_THREAD,
+    };
   const reason = !maySteer
     ? 'workspace_access_denied'
     : state === 'available'

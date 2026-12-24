@@ -70,6 +70,8 @@ export interface LiveFacts
   > {
   /** Tells whether every configured model can answer now. */
   readonly modelsAvailable?: (() => boolean) | undefined;
+  /** Counts the Turns that are over and whose result the storage did not take yet. */
+  readonly waitingTurnResults?: (() => number) | undefined;
 }
 
 /** The HTTP application that receives the routes. Authentication already runs before them. */

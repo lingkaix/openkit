@@ -249,6 +249,25 @@ export function computeBootReadinessSnapshot(input: BootReadinessInput): BootRea
   };
 }
 
+/** The storage does not work as it should while it refuses the result of a Turn that is over. */
+function withWaitingResults(
+  storage: BootReadinessSnapshot['subsystems']['storage'],
+  waiting: number
+): BootReadinessSnapshot['subsystems']['storage'] {
+  if (waiting === 0) return storage;
+  return {
+    state: storage.state === 'failed' ? 'failed' : 'degraded',
+    reasons: [
+      ...storage.reasons,
+      {
+        code: 'storage.turn_results_waiting',
+        message: `The storage does not take the result of ${waiting} finished Turn(s). OpenKit tries again until it does. Check the free space and the write access of the data directory.`,
+        blocks: ['turn.result'],
+      },
+    ],
+  };
+}
+
 /**
  * Derives readiness from current subsystem facts without probing or retaining another health state.
  *
@@ -259,6 +278,8 @@ export function computeCurrentReadiness(input: {
   readonly snapshot: BootReadinessSnapshot;
   readonly vaultHealth: 'available' | 'locked' | 'unavailable';
   readonly llmGatewayAvailable: boolean;
+  /** How many Turns are over while the storage does not take their result. */
+  readonly waitingTurnResults?: number;
   readonly dataRoot: string;
   /** Active peer leaf expiry for the secure dedicated NanoHost listener, or null when plaintext/absent. */
   readonly nanoHostListenerCertificateNotAfter?: string | null;
@@ -269,6 +290,7 @@ export function computeCurrentReadiness(input: {
     bootId: input.snapshot.bootId,
     subsystems: {
       ...input.snapshot.subsystems,
+      storage: withWaitingResults(input.snapshot.subsystems.storage, input.waitingTurnResults ?? 0),
       vault:
         input.vaultHealth === 'available'
           ? readySubsystem()

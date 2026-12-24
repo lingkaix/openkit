@@ -64,6 +64,7 @@ import {
   WAITING_TURN_LIMIT,
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { canStoreLater, untilStored } from '../storage/until-stored.js';
 import { mutateWorkerBackendSessionOffMain } from '../storage/worker-backend-session-storage-ops.js';
 import {
   beginWorkerCheckpointOffMain,
@@ -228,6 +229,8 @@ const WITHDRAWAL_PROOF_MS = 60_000;
 const WITHDRAWAL_POLL_MS = 250;
 /** How long Core waits until the Host proves the new version of a secret file. */
 const SECRET_FILE_ANSWER_MS = 20_000;
+/** How long a stop of Core waits for a storage that does not take the ending of a Turn. */
+const LAST_ENDINGS_MS = 6_000;
 /** How often a Turn that waits for the end of a pause of agent work looks at the configuration. */
 const PAUSE_POLL_MS = 1_000;
 
@@ -358,6 +361,8 @@ interface ActiveWorkerRun {
 /** Public Execution runtime controls wired into `composition/execution.ts`. */
 export interface WorkerTurnRunner {
   readonly turnExecution: TurnExecution;
+  /** How many Turns are over while the storage does not take their result. */
+  readonly waitingResults: () => number;
   beginAutomationTurn(input: {
     readonly workspaceId: string;
     readonly threadId: string;
@@ -498,6 +503,13 @@ export function createWorkerTurnRunner(deps: {
     waitsForCapacity || queue.length > 0 || turnsBeforeClaim > 0 || isCredentialEnded;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
+  /** The Turns that are over while the storage does not take their ending: since when, and the attempts. */
+  const waitingEndings = new Map<
+    string,
+    { readonly since: string; readonly stored: Promise<void> }
+  >();
+  /** Ends the attempts when a stop of Core cannot wait longer for the storage. */
+  const endingsOver = new AbortController();
   let reconcileAllInFlight: Promise<void> | null = null;
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   let reconcileRetryDelayMs = RECONCILE_RETRY_MS;
@@ -935,18 +947,24 @@ export function createWorkerTurnRunner(deps: {
     await delivery;
   }
 
+  /**
+   * Ends a Turn. An ending that the storage cannot take now is stored as soon as it can: only this
+   * process has the answer of the Worker, and its Thread takes no other work before that. Nobody waits
+   * for the later attempts, because other Turns do not need them.
+   */
   async function safeEndTurn(
     workspaceId: string,
     turnId: string,
     ending: Parameters<typeof endTurn>[2]
   ): Promise<void> {
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
-    try {
+    const store = async (): Promise<void> => {
       await endTurn(history, turnId, ending);
       const { outcome, error } = ending;
       if (outcome !== 'completed')
         console.warn('worker_turn_ended', { workspaceId, turnId, outcome, code: error?.code });
-    } catch (error) {
+    };
+    const giveUp = async (error: unknown): Promise<void> => {
       try {
         const current = await getTurnMetadata(history, turnId);
         if (isTurnTerminalStatus(current.status)) return;
@@ -954,6 +972,16 @@ export function createWorkerTurnRunner(deps: {
         // Ignore secondary read failure when logging the original error.
       }
       logRedactedErrorCause('worker_turn_end_failed', error, { workspaceId, turnId });
+    };
+    try {
+      await store();
+    } catch (error) {
+      if (!canStoreLater(error)) return giveUp(error);
+      logRedactedErrorCause('worker_turn_end_waits', error, { workspaceId, turnId });
+      const stored = untilStored(store, endingsOver.signal)
+        .catch(giveUp)
+        .finally(() => waitingEndings.delete(turnId));
+      waitingEndings.set(turnId, { since: ending.completedAt ?? new Date().toISOString(), stored });
     }
   }
 
@@ -2108,9 +2136,11 @@ export function createWorkerTurnRunner(deps: {
         const problem = signal.aborted
           ? {
               code: 'workspace_collection_failed',
-              message: isHostReplaced
-                ? 'The Host restarted before it sent the files of the Worker. They stay in the directory of the Thread.'
-                : 'Workspace collection exceeded the Turn budget. The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.',
+              message: shutdown.aborted
+                ? 'Core stopped before it stored the files of the Worker. They stay in the directory of the Thread, and Core gets them after its start.'
+                : isHostReplaced
+                  ? 'The Host restarted before it sent the files of the Worker. They stay in the directory of the Thread.'
+                  : 'Workspace collection exceeded the Turn budget. The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.',
             }
           : {
               code: 'workspace_publication_failed',
@@ -2120,6 +2150,35 @@ export function createWorkerTurnRunner(deps: {
       }
       return settledFiles;
     };
+
+    /** Whether this process has what the Worker said, and a later Core would not get it again. */
+    const hasAnswer = () => finalItems.length > 0 || transcriptCheck?.problem === null;
+    /** Ends the Turn with everything that this process knows of its Worker. */
+    async function storeEnding(
+      outcome: TurnEnding['outcome'],
+      error: TurnEnding['error']
+    ): Promise<void> {
+      // The files of a Worker that ran and was stopped are gone. Its evidence says so.
+      if (turnStartDispatched)
+        transcriptCheck ??= {
+          ...transcriptIdentity,
+          files: uncollectedTranscript('failed', 'worker_stopped'),
+          problem: {
+            code: 'worker_transcript_missing',
+            message: 'The Worker was stopped before its transcript could be collected.',
+          },
+        };
+      await safeEndTurn(workspaceId, turnId, {
+        outcome,
+        completedAt: new Date().toISOString(),
+        ...(error ? { error } : {}),
+        ...(finalItems.length > 0 ? { items: finalItems } : {}),
+        ...(transcriptCheck ? { transcript: transcriptCheck } : {}),
+        ...(sandboxReleased ? { sandboxReleased: true } : {}),
+        ...(sandboxPlaced ? { packageSnapshotId, launchId } : {}),
+        requestId: start.requestId,
+      });
+    }
 
     try {
       // Recheck durable Turn cancellation immediately before the first Host Sandbox effect. From here on
@@ -3010,9 +3069,15 @@ export function createWorkerTurnRunner(deps: {
         };
     } catch (error) {
       if (shutdown.aborted) {
-        // Core is shutting down; leave durable state for boot recovery.
+        // Core is shutting down; leave durable state for boot recovery. No later Core gets the answer again.
         broker.unregisterWorkerSession(packageSnapshotId);
         broker.unregisterHarness(sandboxBindingRef);
+        if (hasAnswer())
+          await storeEnding('interrupted', {
+            code: 'worker_outcome_unknown',
+            message:
+              'Core stopped before it stored everything that the Worker left. The answer of the Worker is here. Its other results are not confirmed.',
+          });
         endRun(turnId);
         runDone.resolve();
         return;
@@ -3109,6 +3174,7 @@ export function createWorkerTurnRunner(deps: {
 
     if (shutdown.aborted) {
       broker.unregisterHarness(sandboxBindingRef);
+      if (hasAnswer()) await storeEnding(finalOutcome, finalError);
       endRun(turnId);
       runDone.resolve();
       return;
@@ -3375,29 +3441,7 @@ export function createWorkerTurnRunner(deps: {
     // terminal Turn can immediately reconcile or inspect any held Sandbox without a race window.
     interruptRequested.delete(turnId);
     endRun(turnId);
-    if (!shutdown.aborted) {
-      const completedAt = new Date().toISOString();
-      // The files of a Worker that ran and was stopped are gone. Its evidence says so.
-      if (turnStartDispatched && !transcriptCheck)
-        transcriptCheck = {
-          ...transcriptIdentity,
-          files: uncollectedTranscript('failed', 'worker_stopped'),
-          problem: {
-            code: 'worker_transcript_missing',
-            message: 'The Worker was stopped before its transcript could be collected.',
-          },
-        };
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: finalOutcome,
-        completedAt,
-        ...(finalError ? { error: finalError } : {}),
-        ...(finalItems.length > 0 ? { items: finalItems } : {}),
-        ...(transcriptCheck ? { transcript: transcriptCheck } : {}),
-        ...(sandboxReleased ? { sandboxReleased: true } : {}),
-        ...(sandboxPlaced ? { packageSnapshotId, launchId } : {}),
-        requestId: start.requestId,
-      });
-    }
+    if (!shutdown.aborted || hasAnswer()) await storeEnding(finalOutcome, finalError);
 
     if (cleanupNeedsReconcile && !shutdown.aborted) {
       scheduleReconcileRetry();
@@ -3464,6 +3508,7 @@ export function createWorkerTurnRunner(deps: {
     },
     steerability,
     steer,
+    endedAt: (turnId) => waitingEndings.get(turnId)?.since ?? null,
 
     async begin(turn, start) {
       const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
@@ -3592,6 +3637,12 @@ export function createWorkerTurnRunner(deps: {
     const starting = sandboxOfJob.get(turn.turnId);
     if (starting) {
       starting.placement.abort();
+      return;
+    }
+
+    // The Turn is over, and its ending is on its way.
+    if (waitingEndings.has(turn.turnId)) {
+      interruptRequested.delete(turn.turnId);
       return;
     }
 
@@ -3758,6 +3809,7 @@ export function createWorkerTurnRunner(deps: {
 
   return {
     turnExecution,
+    waitingResults: () => waitingEndings.size,
     beginAutomationTurn,
 
     secretsOf: (turnId) => activeRuns.get(turnId)?.secrets ?? [],
@@ -4110,7 +4162,11 @@ export function createWorkerTurnRunner(deps: {
         await Promise.race([reconcileAllInFlight, delay(2_000)]);
       }
       const ends = [...threadHolds].map(({ end }) => end);
+      const deadline = deadlineFromTimeoutMs(LAST_ENDINGS_MS);
       await Promise.race([Promise.all([pumpPromise, ...ends]), delay(2_000)]);
+      const endings = [...waitingEndings.values()].map(({ stored }) => stored);
+      await Promise.race([Promise.all(endings), delay(remainingTimeMs(deadline))]);
+      endingsOver.abort();
     },
   };
 }

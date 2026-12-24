@@ -5,7 +5,9 @@ import { removePrivateTree } from '@openkit/storage';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { fileWorkerReadWorkerTranscript } from '../storage/file-worker-client.js';
+import { untilStored } from '../storage/until-stored.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type TranscriptFile,
@@ -17,6 +19,9 @@ import type {
   TranscriptFileFacts,
   TranscriptSubject,
 } from './worker-transcript-reading.js';
+
+/** How long the end of a Turn waits for a storage that cannot take its transcript now. */
+const KEEP_MS = 60_000;
 
 /** One transcript file after its transfer. */
 export interface TransferredTranscript {
@@ -166,21 +171,27 @@ export async function keepTranscript(
   );
   let failure: string | null = null;
   try {
+    // The copies that arrived are the only ones once the Sandbox ends.
     if (kept.length > 0)
-      await getCoreStorageClient(dataRoot).write(
-        // A Workspace that is archiving still lets its running Turns end, and the storage worker decides that.
-        await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
-        workerTranscriptOperations.ops.keep,
-        {
-          caller: { kind: 'core' },
-          ...scope,
-          launchId,
-          packageSnapshotId,
-          contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId }).root,
-          verified: problem === null,
-          files: kept,
-        },
-        { signal }
+      await untilStored(
+        async () =>
+          getCoreStorageClient(dataRoot).write(
+            // A Workspace that is archiving still lets its running Turns end, and the storage worker decides that.
+            await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+            workerTranscriptOperations.ops.keep,
+            {
+              caller: { kind: 'core' },
+              ...scope,
+              launchId,
+              packageSnapshotId,
+              contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId }).root,
+              verified: problem === null,
+              files: kept,
+            },
+            { signal }
+          ),
+        signal,
+        deadlineFromTimeoutMs(KEEP_MS)
       );
   } catch (error) {
     if (signal.aborted) throw error;

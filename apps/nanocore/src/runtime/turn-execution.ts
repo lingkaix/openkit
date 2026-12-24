@@ -78,6 +78,8 @@ export interface TurnExecution {
   readonly stop: (turn: AdmittedTurn) => Promise<void>;
   /** Whether the Worker of a Turn could take an instruction now. A later `steer` checks again. */
   readonly steerability: (turn: AdmittedTurn) => Steerability;
+  /** When a Turn ended whose result the storage did not take yet, or null for any other Turn. */
+  readonly endedAt: (turnId: string) => string | null;
   /**
    * Sends one instruction into a running Worker, at most once.
    *

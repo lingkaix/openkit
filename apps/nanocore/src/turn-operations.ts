@@ -16,6 +16,7 @@ import { projectProductTurn } from './turn-error-presentation.js';
 export interface TurnExecutionFacts {
   readonly contextPackageDigest: string | null;
   readonly preparation?: OperationOutput<'turn.read'>['preparation'];
+  readonly resultStorage?: OperationOutput<'turn.read'>['resultStorage'];
 }
 
 export type ReadTurnExecutionFacts = (
@@ -58,11 +59,15 @@ export function createTurnOperations(
       const turn = await foundRecord(getTurn(historyOf(input.workspaceId, context), input.turnId));
       if (turn.threadId !== input.threadId)
         throw new OperationError('not_found', `Turn not found: ${input.turnId}`, 404);
-      const { contextPackageDigest, preparation } = await readExecutionFacts(input, context);
+      const { contextPackageDigest, preparation, resultStorage } = await readExecutionFacts(
+        input,
+        context
+      );
       return {
         ...projectProductTurn(turn),
         contextPackageDigest,
         ...(preparation ? { preparation } : {}),
+        ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
       };
     },
     'turn.feedback': async ({ turnId, ...submission }, context) => {

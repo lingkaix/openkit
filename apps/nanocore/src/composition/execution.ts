@@ -907,9 +907,11 @@ export function createExecutionModule(
         )
         .catch(() => undefined),
     ]);
+    const endedAt = turnRunner.turnExecution.endedAt(input.turnId);
     return {
       contextPackageDigest,
       ...(preparation ? { preparation } : {}),
+      ...(endedAt ? { resultStorage: { state: 'waiting' as const, endedAt } } : {}),
     };
   };
 
@@ -920,6 +922,7 @@ export function createExecutionModule(
     stopWorkersOf: turnRunner.stopWorkersOf,
     replaceSecretFile: turnRunner.replaceSecretFile,
     owner: 'Execution',
+    facts: { waitingTurnResults: turnRunner.waitingResults },
     commandIntentChecks: {
       [DEFINITION_REVIEW]: async ({ workspaceId, governedIntent }, actor) => {
         if (!isCurrentDeploymentAdministrator(admission, actor))

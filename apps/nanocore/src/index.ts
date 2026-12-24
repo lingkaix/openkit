@@ -53,7 +53,8 @@ import {
 import { shutdownTelemetry, startTelemetry } from './telemetry.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 
-const SHUTDOWN_DEADLINE_MS = 5_000;
+/** Below the 10 s after which a container runtime kills a process that does not stop. */
+const SHUTDOWN_DEADLINE_MS = 9_000;
 /** How long a stop lets file work go on that already runs. A longer copy is cut. */
 const FILE_WORK_DRAIN_MS = 1_000;
 
@@ -261,6 +262,7 @@ function compose(): CoreComposition {
           snapshot: readiness,
           vaultHealth: vault.backend().health().state,
           llmGatewayAvailable: facts.modelsAvailable?.() ?? false,
+          waitingTurnResults: facts.waitingTurnResults?.() ?? 0,
           dataRoot,
           nanoHostListenerCertificateNotAfter: listeners?.nanoHostCertificateNotAfter() ?? null,
         }),

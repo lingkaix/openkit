@@ -140,6 +140,10 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
           basename(name),
           readVerifiedFile(stagingPath, { contentDigest, byteLength })
         );
+      // The answer of an earlier attempt can be lost. What it stored stays as it is.
+      const arrived = files.map((file) => ({ ...file, state: 'delivered' as const, reason: null }));
+      if (describeFiles(ctx.tx, turnId, id, arrived).every(({ state }) => state === 'kept'))
+        return null;
       recordEvidenceBundleInTx(ctx.tx, {
         id,
         workspaceId,

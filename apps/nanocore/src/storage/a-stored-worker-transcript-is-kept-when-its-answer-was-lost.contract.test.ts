@@ -134,8 +134,23 @@ it('says the files are kept when the Turn ends as if the answer was lost', async
       })),
     },
   });
-  expect((await listRuntimeEvidence(history())).map((record) => record.transcriptSummary)).toEqual([
+  const checks = (await listRuntimeEvidence(history())).filter(
+    ({ phase }) => phase === 'transcript-collection'
+  );
+  expect(checks.map((record) => record.transcriptSummary)).toEqual([
     `events.jsonl: kept. items.jsonl: kept. Package ${packageSnapshotId}.`,
   ]);
+  const bundles = await listEvidenceBundles(history());
+  expect(bundles.filter(({ sourceKind }) => sourceKind === 'worker-transcript')).toEqual(stored);
+});
+
+it('keeps the same files once when Core repeats the write', async () => {
+  const files = [stage('events.jsonl', 'one line\n'), stage('items.jsonl', 'the answer\n')];
+  await keep(files);
+  const stored = await listEvidenceBundles(history());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await keep(files);
+  expect(await listEvidenceBundles(history())).toEqual(stored);
+  await expect(keep([stage('events.jsonl', 'another line\n')])).rejects.toThrow();
   expect(await listEvidenceBundles(history())).toEqual(stored);
 });
