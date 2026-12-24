@@ -345,6 +345,8 @@ const ReceiptCreateInputSchema = z
     revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
     auditEventId: z.string().nullable().optional(),
     expectedVersion: z.number().int().positive().optional(),
+    /** Time of this receipt. Absent means the worker judges the grant on its own clock. */
+    now: z.string().min(1).optional(),
     audit: PreparedAuditSchema.optional(),
   })
   .strict();
@@ -779,9 +781,12 @@ function assertLiveSupplyInTx(
     readonly grantId: string;
     readonly origin: VaultSupplyOrigin;
     readonly expectedMaterialVersion?: number | undefined;
+    /** When the caller names the time of this write. Absent means this worker's clock. */
+    readonly atMs?: number | undefined;
   }
 ): { readonly materialVersion: number } {
   const { grantId, origin, expectedMaterialVersion } = input;
+  const at = input.atMs ?? Date.now();
   if (origin.scope === 'server') {
     const grant = readVaultGrantInTx(coreTx, { ownerScope: 'server' }, grantId);
     if (!grant) refuse('vault_grant_not_found', 'server-grant-exists');
@@ -798,7 +803,7 @@ function assertLiveSupplyInTx(
       reference.login?.quarantined ||
       !Number.isSafeInteger(reference.currentVersion) ||
       reference.currentVersion < 1 ||
-      (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now()))
+      (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > at))
     ) {
       refuse('vault_grant_not_active', 'server-supply-inactive');
     }
@@ -840,7 +845,7 @@ function assertLiveSupplyInTx(
     !grant ||
     grant.issuance !== 'target' ||
     grant.status !== 'active' ||
-    (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now()))
+    (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > at))
   ) {
     refuse('vault_grant_not_active', 'owner-grant-inactive');
   }
@@ -1100,10 +1105,12 @@ function insertVaultReceiptInTx(
     ) {
       refuse('vault_grant_not_active', 'receipt-origin-mismatch');
     }
+    const judged = payload.now !== undefined ? Date.parse(payload.now) : Number.NaN;
     assertLiveSupplyInTx(tx, ownerTx, {
       grantId: payload.grantId,
       origin: planOrigin,
       expectedMaterialVersion: payload.expectedVersion ?? planRow.material_version,
+      ...(Number.isFinite(judged) ? { atMs: judged } : {}),
     });
   }
 
@@ -4166,6 +4173,7 @@ async function receiptInput(
     ...(input.capabilityCallId !== undefined ? { capabilityCallId: input.capabilityCallId } : {}),
     backendSummary: input.backendSummary,
     injectedAt: input.injectedAt,
+    ...(input.now !== undefined ? { now: input.now } : {}),
     ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
     ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
     ...(input.exposureClass !== undefined ? { exposureClass: input.exposureClass } : {}),

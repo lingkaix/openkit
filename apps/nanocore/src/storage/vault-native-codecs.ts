@@ -1042,6 +1042,8 @@ export interface CreateVaultInjectionReceiptInput {
   readonly backendSummary: string;
   /** ISO timestamp when injection happened. */
   readonly injectedAt: string;
+  /** ISO time used to judge the grant. Absent means the worker's own clock. */
+  readonly now?: string;
   /** ISO timestamp when injected material expires. */
   readonly expiresAt?: string | null;
   /** Original attempt selected by the consuming authority. */

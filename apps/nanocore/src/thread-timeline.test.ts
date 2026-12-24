@@ -244,13 +244,23 @@ it('shows the answer, the plan and the numbers of a run, and pages through its s
 });
 
 it('stays inside its size limit when every run holds long texts', async () => {
+  // Each text is past one preview. A full page of the stored texts is past the response.
+  const questionText = 'Q'.repeat(6_000);
+  const answerText = 'é"'.repeat(2_500);
   for (let index = 0; index < 31; index += 1) {
-    await finishedTurn((id) => [question(id, 'Q'.repeat(20_000)), answer(id, 'é"'.repeat(20_000))]);
+    await finishedTurn((id) => [question(id, questionText), answer(id, answerText)]);
   }
-  // The response schema refuses an answer that is larger than the limit.
   const { runs } = await timeline();
   expect(runs).toHaveLength(31);
   expect(runs.every(({ finalItemId }) => finalItemId !== null)).toBe(true);
+  const shown = JSON.stringify(runs);
+  expect(shown).not.toContain(questionText);
+  expect(shown).not.toContain(answerText);
+  expect(
+    runs.every((run) =>
+      run.narrative.every((entry) => entry.detail.kind === 'preview' && entry.detail.truncated)
+    )
+  ).toBe(true);
 }, 60_000);
 
 it('tells a returning reader where they stopped, what is new and what they missed', async () => {
