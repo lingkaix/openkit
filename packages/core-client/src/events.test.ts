@@ -1,6 +1,10 @@
 import { allocateEntityId, PROTOCOL_VERSION } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
-import { type EventSourceLike, subscribeTurnEvents } from './index.js';
+import {
+  type EventSourceLike,
+  subscribeTurnEvents,
+  subscribeWorkspaceTurnOutcomes,
+} from './index.js';
 
 const workspaceId = allocateEntityId('ws');
 const threadId = allocateEntityId('th');
@@ -318,4 +322,61 @@ it('delivers a bounded Item preview and exact body selector without fetching the
   expect(received[0]?.data).toEqual(preview);
   expect(received).toHaveLength(2);
   expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it('N8-A1: resets the outcome stream cursor downward on a lower primed cursor after restore and delivers subsequent outcomes', async () => {
+  const turn2Id = allocateEntityId('tu');
+  const outcomeFrame = (cursor: number, id: string) => ({
+    type: 'turn-outcome' as const,
+    cursor,
+    workspaceId,
+    threadId,
+    threadName: 'Restored thread',
+    turnId: id,
+    outcome: 'failed' as const,
+    status: 'failed' as const,
+    title: 'Run failed',
+    summary: null,
+    completedAt: timestamp,
+    viewerWaitsOn: true,
+  });
+
+  const requestedUrls: string[] = [];
+  let callCount = 0;
+  const fetcher = vi.fn<typeof fetch>(async (input) => {
+    requestedUrls.push(String(input));
+    callCount += 1;
+    if (callCount === 1) {
+      return new Response(`data: ${JSON.stringify({ type: 'primed', cursor: 10 })}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
+    if (callCount === 2) {
+      return new Response(
+        `data: ${JSON.stringify({ type: 'primed', cursor: 10 })}\n\ndata: ${JSON.stringify(outcomeFrame(11, turnId))}\n\ndata: ${JSON.stringify(outcomeFrame(12, turn2Id))}\n\n`,
+        { headers: { 'content-type': 'text/event-stream' } }
+      );
+    }
+    return new Response(null, { status: 204 });
+  });
+
+  const controller = new AbortController();
+  const received = [];
+  for await (const event of subscribeWorkspaceTurnOutcomes({
+    baseUrl: 'https://core.test',
+    workspaceId,
+    since: 500,
+    fetch: fetcher,
+    signal: controller.signal,
+  })) {
+    received.push(event);
+    if (event.type === 'turn-outcome' && event.cursor === 12) {
+      controller.abort();
+    }
+  }
+
+  expect(requestedUrls[0]).toContain('since=500');
+  expect(requestedUrls[1]).toContain('since=10');
+  const outcomes = received.filter((event) => event.type === 'turn-outcome');
+  expect(outcomes.map((event) => event.cursor)).toEqual([11, 12]);
 });

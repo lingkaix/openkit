@@ -608,7 +608,7 @@ export function subscribeWorkspaceTurnOutcomes(
       }
       const event = parsed.data;
       if (event.type === 'primed') {
-        if (lastCursor === undefined || event.cursor > lastCursor) lastCursor = event.cursor;
+        lastCursor = event.cursor;
         values.push(event);
         wake();
         return;
