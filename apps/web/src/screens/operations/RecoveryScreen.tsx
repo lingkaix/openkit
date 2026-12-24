@@ -401,7 +401,7 @@ export function RecoveryScreen() {
           writeSchedulerOwner(originWorkspaceId, {
             ...owner,
             settled: true,
-            message: schedulerActionMessage(error, 'cancel'),
+            message: schedulerActionMessage(error),
           });
         }
       );
@@ -590,6 +590,12 @@ export function RecoveryScreen() {
                       <p className="text-sm font-bold text-fg-strong">{row.requestedAgentId}</p>
                     </div>
                     <div className="flex flex-wrap gap-2">
+                      {row.status === 'denied' ? (
+                        <p className="text-sm text-fg-muted">
+                          {row.denialReason ? `Denied: ${row.denialReason}. ` : null}
+                          This entry will never run. Cancel it, then send the work again.
+                        </p>
+                      ) : null}
                       <Button
                         variant="secondary"
                         size="sm"

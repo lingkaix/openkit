@@ -40,6 +40,7 @@ export type RecoveryAdmissionRow = {
   workspaceId: string;
   requestedAgentId: string;
   status: 'queued' | 'denied';
+  denialReason: string | null;
 };
 
 /** Product-safe app search hit projected for shell navigation. */
@@ -109,10 +110,9 @@ export function workerActionMessage(error: unknown): string {
  * Maps a scheduler mutation failure to public action copy.
  *
  * @param error Unknown mutation failure.
- * @param action Cancel that produced the failure.
  * @returns Safe message with no private server text.
  */
-export function schedulerActionMessage(error: unknown, action: 'cancel'): string {
+export function schedulerActionMessage(error: unknown): string {
   if (error instanceof ApiCallError && error.code === 'workspace_access_denied') {
     return 'Access denied.';
   }
@@ -260,6 +260,7 @@ export function useSchedulerAdmissions(workspaceId: string | null) {
                 workspaceId: safeText(item.workspaceId),
                 requestedAgentId: safeText(item.requestedAgentId),
                 status: item.status,
+                denialReason: item.denialReason ?? null,
               },
             ];
           });

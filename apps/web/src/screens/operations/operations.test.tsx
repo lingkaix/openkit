@@ -1595,7 +1595,13 @@ describe('Recovery and search', () => {
     );
 
     const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
+    // The denied row shows its reason and tells the person what to do instead of offering a retry.
     expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
+    const deniedRow = rowFor(scheduler, 'Denied');
+    expect(deniedRow.textContent).toContain('authority-denied');
+    expect(deniedRow.textContent).toContain(
+      'This entry will never run. Cancel it, then send the work again.'
+    );
 
     const cancel = within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' });
     await user.click(cancel);
