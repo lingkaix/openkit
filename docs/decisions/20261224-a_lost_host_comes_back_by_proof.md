@@ -3,8 +3,8 @@ status: Accepted
 id: a_lost_host_comes_back_by_proof
 date: "2026-12-24"
 level: L2
-decider: "SUPERVISOR 2a9b2532, with the question before the engineer and this answer as the default"
-ruling: "SUPERVISOR 2026-12-24 11:45Z on A-FLT-54 and transition H2, in line with the engineer ruling FENCE-RECLAIM of 2026-11-26. The text lands with sprint rc7-S1 unless the engineer objects before that."
+decider: engineer
+ruling: "Ruled by the engineer, ENG-HOST-RETURN-1224, 2026-12-24 11:48Z: the proposal is adopted, judged by product capability and user experience. Transition H2 stays and A-FLT-54 is corrected in sprint rc7-S1. In line with the engineer ruling FENCE-RECLAIM of 2026-11-26."
 supersedes: none
 discussion: "Sprint rc7-S1, recovery after a loss; found by the test author a7ef53db while writing the cases of a lost Host"
 ---
