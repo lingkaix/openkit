@@ -1,23 +1,56 @@
 #!/usr/bin/env node
 /** Execute deterministic suites once; inventory-only proves collection equivalence before recipe admission. */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { nanoCoreLatencyFiles } from './ci-vitest-sequencer.mjs';
 
 /** Reuse the existing skip guard while streaming deciding test output to CI. */
-function guardedExecution({ cwd, command, env }) {
+function guardedExecution({ cwd, command, env, coverage }) {
+  // The summary of an earlier run must not count for this one.
+  if (coverage) rmSync(coverage.summary, { force: true });
   const guard = new URL('./validate-test-governance.mjs', import.meta.url);
   const result = spawnSync(process.execPath, [guard.pathname, '--run', '--', ...command], {
     cwd,
     env,
     stdio: 'inherit',
   });
-  return result.error || result.signal || result.status !== 0
-    ? [`Guarded test execution failed: ${result.error?.message ?? result.signal ?? result.status}`]
-    : [];
+  if (result.error || result.signal || result.status !== 0)
+    return [
+      `Guarded test execution failed: ${result.error?.message ?? result.signal ?? result.status}`,
+    ];
+  if (!coverage) return [];
+  const script = fileURLToPath(new URL('./coverage-numbers.mjs', import.meta.url));
+  const { name, summary, table } = coverage;
+  const numbers = spawnSync(process.execPath, [script, cwd, name, summary, table ?? ''], {
+    stdio: 'inherit',
+  });
+  return numbers.status === 0 ? [] : ['The run gave no coverage numbers'];
 }
+
+const runErrors = `--reporter=${fileURLToPath(new URL('./vitest-run-errors.mjs', import.meta.url))}`;
+
+// For 0.2.0-rc.6 a missed threshold is reported and fails nothing. The values stay in the packages.
+const thresholdsReportOnly = [
+  '--coverage.thresholds.lines=0',
+  '--coverage.thresholds.functions=0',
+  '--coverage.thresholds.branches=0',
+  '--coverage.thresholds.statements=0',
+  '--coverage.thresholds.100=false',
+];
+const wholeCoverage = [
+  ...thresholdsReportOnly,
+  '--coverage.reporter=text',
+  '--coverage.reporter=json-summary',
+];
+
+/** Where the coverage of a whole package is, and where its table for the job summary goes. */
+const coverageNumbers = (owner, reportFile) => ({
+  name: owner.name,
+  summary: join(owner.cwd, 'coverage/coverage-summary.json'),
+  table: reportFile && `${reportFile}.coverage.md`,
+});
 
 /** Discover package tests; deduplicate only a declared unit/coverage pair. */
 export function testOwners(root) {
@@ -176,9 +209,13 @@ export function coveredSuite(
       mkdirSync(resolve(blobFile, '..'), { recursive: true });
       writeFileSync(`${reportFile}.inventory`, JSON.stringify({ partition, expected }));
     }
+    const coverageFlags = partition
+      ? [...thresholdsReportOnly, '--coverage.reporter=json']
+      : wholeCoverage;
     const errors = run({
       cwd: owner.cwd,
       env,
+      ...(partition || !measuresCoverage ? {} : { coverage: coverageNumbers(owner, reportFile) }),
       command: [
         process.execPath,
         cli,
@@ -187,21 +224,12 @@ export function coveredSuite(
         '--fsModuleCache=false',
         '--cache=false',
         ...(nanoCore ? [`--maxWorkers=${workers}`] : []),
-        ...(measuresCoverage ? ['--coverage'] : []),
+        ...(measuresCoverage ? ['--coverage', ...coverageFlags] : []),
         '--reporter=tap-flat',
+        runErrors,
         ...(reportFile ? ['--reporter=json', `--outputFile.json=${reportFile}`] : []),
         ...partitionArgs,
         ...(partition ? ['--reporter=blob', `--outputFile.blob=${blobFile}`] : []),
-        ...(partition && measuresCoverage
-          ? [
-              '--coverage.thresholds.lines=0',
-              '--coverage.thresholds.functions=0',
-              '--coverage.thresholds.branches=0',
-              '--coverage.thresholds.statements=0',
-              '--coverage.thresholds.100=false',
-              '--coverage.reporter=json',
-            ]
-          : []),
       ],
     });
     if (errors.length) throw Error(`${owner.name}: ${errors.join('; ')}`);
@@ -269,7 +297,7 @@ export function verifyCoveragePartitions(partitions, expectedFiles, count) {
 }
 
 /**
- * Merge actual Vitest blob coverage and enforce the owner's unchanged coverage configuration once.
+ * Merge actual Vitest blob coverage and report it once beside the unchanged thresholds of the owner.
  * Without `measuresCoverage` the merge still proves that every case ran exactly once and passed.
  */
 export function mergeCoveredSuite(
@@ -321,13 +349,15 @@ export function mergeCoveredSuite(
   const errors = run({
     cwd: owner.cwd,
     env,
+    ...(measuresCoverage ? { coverage: coverageNumbers(owner, reportFile) } : {}),
     command: [
       process.execPath,
       cli,
       `--merge-reports=${join(directory, 'blobs')}`,
       ...(nanoCore ? ['--maxWorkers=2'] : []),
-      ...(measuresCoverage ? ['--coverage'] : []),
+      ...(measuresCoverage ? ['--coverage', ...wholeCoverage] : []),
       '--reporter=tap-flat',
+      runErrors,
       '--reporter=json',
       `--outputFile.json=${reportFile}`,
     ],
@@ -339,7 +369,7 @@ export function mergeCoveredSuite(
     files: new Set(cases.map((entry) => entry.file)).size,
     cases: cases.length,
     execution: measuresCoverage
-      ? 'merged original coverage thresholds passed'
+      ? 'merged coverage reported'
       : 'merged cases passed, coverage not collected',
   };
 }

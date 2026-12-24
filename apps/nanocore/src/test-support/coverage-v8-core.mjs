@@ -1,95 +1,114 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import v8Runtime from '@vitest/coverage-v8';
 import { V8CoverageProvider } from '@vitest/coverage-v8/dist/provider.js';
+import { collectReports, startReports, testBuildDirectory } from './coverage-reports.ts';
 import { absoluteSourceMap } from './test-build-source-maps.mjs';
 
+const PROCESSES = 'processes-';
+
 /**
- * Coverage provider that maps a started Core, and the workers that exit with it, onto TypeScript.
+ * Coverage provider that also counts the compiled Core that a case starts, with its workers.
  *
- * Vitest drops files outside this project before it reads a source map. The test build lives in a
- * temporary directory, so the compiled scripts are remapped here and the temporary JavaScript is left out.
+ * Vitest drops files outside this project before it reads a source map. The test build is in a
+ * temporary directory, so its scripts are mapped onto their TypeScript here.
  */
 export class CoreCoverageProvider extends V8CoverageProvider {
-  /**
-   * Keeps a remapped source only when it is a real file the existing coverage exclude still accepts.
-   *
-   * @param {string} filename Absolute path of one remapped source.
-   * @returns {boolean} Whether the gate should count the file.
-   */
-  keepMappedSource(filename) {
-    return existsSync(filename) && this.isIncluded(filename);
+  /** Keeps `custom`. Vitest would write `v8` here, and a test process would then not load this file. */
+  resolveOptions() {
+    return { ...super.resolveOptions(), provider: 'custom' };
   }
 
-  /**
-   * @param {string} url Coverage script URL.
-   * @returns {string | null} Absolute JavaScript path when a sibling source map exists.
-   */
-  compiledScriptPath(url) {
-    if (!url?.startsWith('file:')) return null;
-    let filename;
-    try {
-      filename = fileURLToPath(url);
-    } catch {
-      return null;
-    }
-    return existsSync(`${filename}.map`) ? filename : null;
+  /** Whether one script is of the test build, and so not a source of its own. */
+  isCompiled(url) {
+    return url.startsWith('file:') && fileURLToPath(url).startsWith(`${testBuildDirectory()}/`);
   }
 
-  /**
-   * @param {{ url: string, functions: unknown[], startOffset?: number }} script One extended V8 script.
-   * @returns {Promise<import('@vitest/istanbul-lib-coverage').CoverageMap | Record<string, never>>}
-   */
   async remapCompiledScript(script) {
-    const filename = this.compiledScriptPath(script.url);
-    if (!filename) return {};
+    const filename = fileURLToPath(script.url);
     const mapPath = `${filename}.map`;
     const [code, rawMap] = await Promise.all([
       readFile(filename, 'utf8'),
       readFile(mapPath, 'utf8'),
     ]);
     const map = absoluteSourceMap(JSON.parse(rawMap), mapPath);
-    return this.remapCoverage(script.url, script.startOffset || 0, { code, map }, script.functions);
+    return this.remapCoverage(script.url, 0, { code, map }, script.functions);
   }
 
-  /**
-   * @param {{ result: { url: string, functions: unknown[], startOffset?: number, isExtendedContext?: boolean }[] }} coverage
-   * @param {unknown} [project]
-   * @param {string} [environment]
-   */
   async convertCoverage(coverage, project, environment) {
-    const extended = [];
+    const compiled = [];
     const ordinary = [];
-    for (const script of coverage.result) {
-      if (script.isExtendedContext && this.compiledScriptPath(script.url)) extended.push(script);
-      else ordinary.push(script);
-    }
+    for (const script of coverage.result)
+      (this.isCompiled(script.url) ? compiled : ordinary).push(script);
     const coverageMap = await super.convertCoverage({ result: ordinary }, project, environment);
-    for (const chunk of this.toSlices(extended, this.options.processingConcurrency)) {
-      await Promise.all(
-        chunk.map(async (script) => {
-          try {
-            coverageMap.merge(await this.remapCompiledScript(script));
-          } catch (error) {
-            this.ctx.logger.error(
-              `Failed to remap ${script.url}. Excluding it from coverage.\n`,
-              error
-            );
-          }
-        })
-      );
-    }
-    coverageMap.filter((filename) => this.keepMappedSource(filename));
+    for (const chunk of this.toSlices(compiled, this.options.processingConcurrency))
+      for (const mapped of await Promise.all(
+        chunk.map((script) => this.remapCompiledScript(script))
+      ))
+        coverageMap.merge(mapped);
+    coverageMap.filter((filename) => existsSync(filename) && this.isIncluded(filename));
     return coverageMap;
+  }
+
+  /** Says which processes the number counts and which it leaves out, so that no loss is silent. */
+  async logProcesses() {
+    const total = { counted: 0, killed: 0, lost: [] };
+    const names = await readdir(this.coverageFilesDirectory).catch(() => []);
+    for (const name of names.filter((name) => name.startsWith(PROCESSES))) {
+      const one = JSON.parse(await readFile(join(this.coverageFilesDirectory, name), 'utf8'));
+      total.counted += one.counted;
+      total.killed += one.killed;
+      total.lost.push(...one.lost.map((reason) => `${one.testFile}: ${reason}`));
+    }
+    console.error(
+      `Coverage counts ${total.counted} processes that ended by themselves. It leaves out ${total.killed} that a case killed on purpose, and ${total.lost.length} reports are lost.`
+    );
+    for (const reason of total.lost) console.error(`  Lost: ${reason}`);
+  }
+
+  async generateCoverage({ allTestsRun }) {
+    await this.logProcesses();
+    // One shard sees only a part. The merge of all shards adds the sources that nothing loaded.
+    return super.generateCoverage({ allTestsRun: allTestsRun && !this.ctx.config.shard });
+  }
+
+  /** Adds the sources that no shard loaded. Without them a lost report could make the number better. */
+  async mergeReports(coverageMaps) {
+    const merged = this.createCoverageMap();
+    for (const coverage of coverageMaps) merged.merge(coverage);
+    merged.merge(await this.getCoverageMapForUncoveredFiles(merged.files()));
+    await super.mergeReports([merged]);
   }
 }
 
-const runtime = {
-  ...v8Runtime,
+// Vitest evaluates this file again between start and take, so it holds no state: `v8Runtime` and
+// `coverage-reports.ts` do.
+export default {
+  async startCoverage(options) {
+    // The workers of this test process report as well. What it starts does not see the variable.
+    process.env.NODE_V8_COVERAGE = startReports();
+    await import('./coverage-hides-its-variable.mjs');
+    await v8Runtime.startCoverage(options);
+  },
+  async takeCoverage(options) {
+    const filename = await v8Runtime.takeCoverage(options);
+    const { scripts, ...processes } = await collectReports();
+    if (scripts.length > 0) {
+      const own = JSON.parse(await readFile(filename, 'utf8'));
+      await writeFile(filename, JSON.stringify({ result: [...own.result, ...scripts] }));
+    }
+    if (processes.counted + processes.killed + processes.lost.length > 0)
+      await writeFile(
+        join(dirname(filename), `${PROCESSES}${randomUUID()}.json`),
+        JSON.stringify({ testFile: globalThis.__vitest_worker__?.filepath ?? '', ...processes })
+      );
+    return filename;
+  },
+  stopCoverage: (options) => v8Runtime.stopCoverage(options),
   async getProvider() {
     return new CoreCoverageProvider();
   },
 };
-
-export default runtime;

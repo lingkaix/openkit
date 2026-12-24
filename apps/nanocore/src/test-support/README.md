@@ -12,6 +12,10 @@ This directory owns explicit reusable NanoCore test fixtures and no production b
 
 - `worker-files.ts` runs one Task whose Worker leaves a changed file, and reads through public operations which Sandboxes still hold a place and what became of the files, on top of `outside-host.ts`.
 
+- `core-process.ts` starts the compiled Core for a case. `stop` is the shutdown that an operator asks for, and `kill` is an immediate SIGKILL for a case about a crash. `stopCores` and `disposeCores` stop every Core that is left in the ordinary way; a Core that has not ended after ten seconds, or thirty in a coverage run, is killed and fails the case.
+
+- Coverage of a started Core: `coverage-v8-core.mjs` is the coverage provider of the NanoCore Vitest configuration, and `coverage-reports.ts` keeps one report directory for each process that `core-process.ts` starts. A process counts, with its workers, when it ended by itself. `coverage-hides-its-variable.mjs` runs in that process before Core, in a coverage run only, so that Core and its children see no coverage variable. The end of a run prints how many processes were counted, how many a case killed, and each report that is lost. The number leaves out killed processes and the tools that Core starts, so it is a lower bound for that code.
+
 - `worker-secret.ts` stores one secret in the Vault of a seeded deployment and starts Core with an Agent whose Workers get it, on top of `outside-host.ts`.
 
 What arranges or reads rows directly belongs to the storage owner, in [`../storage/test-support/`](../storage/test-support/README.md). Support here uses public operations or an operation of an owner; `scripts/validate-test-governance.mjs` checks that.

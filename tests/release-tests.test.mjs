@@ -292,6 +292,16 @@ test('actual single coverage execution propagates a deliberate Vitest assertion 
   assert.match(result.stdout, /not ok 1 - subject.test.js > failure/);
   assert.match(result.stderr, /Guarded test execution failed/);
 });
+test('an error of the run outside every case fails it and is readable', (t) => {
+  const fixture = vitestFixture(
+    t,
+    'test("success",()=>{ setTimeout(()=>{ throw Error("late and outside") },0); return new Promise((done)=>setTimeout(done,50)); });'
+  );
+  const result = runAdmissionFixture(`coveredSuite(${JSON.stringify(fixture)});`);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /^ok 1 /m);
+  assert.match(result.stderr, /Error of the test run, outside every case: Error: late and outside/);
+});
 test('actual single coverage execution refuses a deliberate undeclared Vitest skip', (t) => {
   const fixture = vitestFixture(
     t,
@@ -458,7 +468,7 @@ test('explicit three/four-worker probes agree in collection flags, execution fla
     );
 });
 
-test('merged coverage preserves original thresholds and propagates the deciding command failure', (t) => {
+test('a merge measures the whole owner and propagates the deciding command failure', (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'release-merge-command-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(path.join(dir, 'blobs'));
@@ -476,7 +486,7 @@ test('merged coverage preserves original thresholds and propagates the deciding 
     writeFileSync(path.join(dir, `${name}-execution.report`), JSON.stringify(entry.report));
     writeFileSync(path.join(dir, 'blobs', `${name}.json`), '{}');
   }
-  let command, collectionCommand;
+  let command, collectionCommand, measured;
   const environments = [];
   assert.throws(
     () =>
@@ -496,23 +506,24 @@ test('merged coverage preserves original thresholds and propagates the deciding 
               ),
             };
           },
-          run: ({ command: args, env }) => {
+          run: ({ command: args, env, coverage }) => {
             command = args;
+            measured = coverage;
             environments.push(env);
-            return ['original threshold failed'];
+            return ['a test file is missing'];
           },
         }
       ),
-    /original threshold failed/
+    /a test file is missing/
   );
   assert(command.includes('--coverage'));
   assert(collectionCommand.includes('--maxWorkers=2'));
   assert(command.includes('--maxWorkers=2'));
   for (const env of environments) assert.equal(env?.VITEST_MAX_WORKERS, '2');
   assert(command.some((arg) => arg.startsWith('--merge-reports=')));
-  assert(!command.some((arg) => arg.startsWith('--coverage.thresholds')));
+  assert.equal(measured.summary, path.join(dir, 'coverage/coverage-summary.json'));
 });
-test('eight actual partition blobs merge to original coverage and unchanged thresholds refuse lost coverage', (t) => {
+test('eight actual partition blobs merge to the coverage of the owner, and a missed threshold is named without failing', (t) => {
   const owner = vitestFixture(
     t,
     'test("first branch",()=>{ expect(process.env.VITEST_MAX_WORKERS).toBe("2"); expect(value(1)).toBe(1); });'
@@ -554,6 +565,8 @@ test('eight actual partition blobs merge to original coverage and unchanged thre
   const report = JSON.parse(readFileSync(path.join(directory, 'merged.report')));
   assert.equal(report.numPassedTests, 8);
   assert.equal(report.testResults.length, 8);
+  assert.match(complete.stdout, /branches: 100 % \(6 of 6\), threshold 100\n/);
+  assert.doesNotMatch(complete.stdout, /MISSED/);
   // Keep the original 100% thresholds and eight passing tests, but leave the final branch uncovered.
   writeFileSync(
     path.join(owner.cwd, 'fourth.test.js'),
@@ -567,8 +580,17 @@ test('eight actual partition blobs merge to original coverage and unchanged thre
     assert.equal(result.status, 0, result.stdout + result.stderr);
   }
   const belowThreshold = runAdmissionFixture(call);
-  assert.equal(belowThreshold.status, 1, belowThreshold.stdout + belowThreshold.stderr);
-  assert.match(belowThreshold.stderr, /merged coverage failed/);
+  assert.equal(belowThreshold.status, 0, belowThreshold.stdout + belowThreshold.stderr);
+  assert.match(belowThreshold.stdout, /branches: 83.33 % \(5 of 6\), threshold 100, MISSED/);
+  assert.match(
+    readFileSync(path.join(directory, 'merged.report.coverage.md'), 'utf8'),
+    /\| branches \| 83.33 % \| 5 of 6 \| 100 \| \*\*missed\*\* \|/
+  );
+  // A merge that cannot measure is no result.
+  rmSync(path.join(directory, 'blobs', 'part-8.json'));
+  const incomplete = runAdmissionFixture(call);
+  assert.equal(incomplete.status, 1, incomplete.stdout + incomplete.stderr);
+  assert.match(incomplete.stderr, /missing or extra coverage blob/);
 });
 
 test('without collected coverage every partition and its merge still decide on the cases', (t) => {

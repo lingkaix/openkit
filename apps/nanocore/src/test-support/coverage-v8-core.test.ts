@@ -1,309 +1,171 @@
 // openkit-test-platform: posix
 import { spawn } from 'node:child_process';
-import {
-  linkSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { afterEach, describe, expect, it } from 'vitest';
-import { coreProcessEnv, flushChildCoverage } from './core-process.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  collectReports,
+  reportEnvironment,
+  reportOfProcess,
+  startReports,
+  testBuildDirectory,
+} from './coverage-reports.js';
 import { CoreCoverageProvider } from './coverage-v8-core.mjs';
 import { rewriteTestBuildSourceMaps } from './test-build-source-maps.mjs';
 
-const roots: string[] = [];
-const savedCoverage = process.env.NODE_V8_COVERAGE;
+/*
+ * The coverage number says which product code the cases run. So a process that ends by itself counts
+ * with its workers, a process that a signal ends is named, and what a process starts notices nothing.
+ */
 
-afterEach(() => {
-  if (savedCoverage === undefined) delete process.env.NODE_V8_COVERAGE;
-  else process.env.NODE_V8_COVERAGE = savedCoverage;
-  for (const root of roots.splice(0).reverse()) rmSync(root, { recursive: true, force: true });
+const key = Symbol.for('openkit.coverage-reports');
+const registry = globalThis as unknown as Record<symbol, unknown>;
+let root: string;
+let ofThisRun: unknown;
+
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), 'coverage-v8-core-'));
+  vi.stubEnv('TMPDIR', root);
+  // The run of this file can count coverage itself.
+  ofThisRun = registry[key];
+  delete registry[key];
 });
 
-function temporary(): string {
-  const root = mkdtempSync(join(tmpdir(), 'coverage-v8-core-'));
-  roots.push(root);
-  return root;
+afterEach(() => {
+  registry[key] = ofThisRun;
+  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
+});
+
+const SOURCES = {
+  'main.ts': `import { spawnSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
+const next = (name: string) => new Promise<void>((resolve) => {
+  const worker = new Worker(new URL('./' + name + '.js', import.meta.url));
+  worker.once('message', () => void (name === 'terminated' ? worker.terminate().then(() => resolve()) : resolve()));
+});
+await next('terminated');
+await next('running');
+process.env.KEPT = 'kept';
+const show = 'console.log(JSON.stringify([process.env.NODE_V8_COVERAGE, process.env.NODE_OPTIONS, process.env.KEPT]))';
+for (const env of [{ KEPT: 'exact' }, undefined])
+  console.log(String(spawnSync(process.execPath, ['-e', show], { env }).stdout).trim());
+console.log('ready');
+if (process.argv[2] === 'stays') setInterval(() => {}, 1000);
+else process.exit(0);
+`,
+  'terminated.ts': worker(),
+  'running.ts': worker(),
+};
+function worker() {
+  return `import { parentPort } from 'node:worker_threads';
+function used(input: number): number { return input > 0 ? 1 : 2; }
+export function unused(): number { return 3; }
+parentPort!.postMessage(used(1));
+setInterval(() => {}, 1000);
+`;
 }
 
-function providerFor(root: string): CoreCoverageProvider {
-  const provider = new CoreCoverageProvider();
-  provider.roots = [root];
-  provider.options = {
-    allowExternal: false,
-    exclude: ['dist/**', 'src/index.ts'],
-    include: undefined,
-    processingConcurrency: 1,
-    ignoreClassMethods: [],
-  };
-  provider.ctx = { logger: { error() {}, log() {}, warn() {} } };
-  return provider;
+/** Compiles the program like the Vitest setup compiles Core. */
+async function compile(): Promise<string> {
+  const src = join(root, 'src');
+  mkdirSync(src);
+  for (const [name, text] of Object.entries(SOURCES)) writeFileSync(join(src, name), text);
+  const outdir = testBuildDirectory();
+  mkdirSync(outdir, { recursive: true });
+  writeFileSync(join(outdir, 'package.json'), '{"type":"module"}');
+  await build({
+    entryPoints: Object.keys(SOURCES).map((name) => join(src, name)),
+    outdir,
+    format: 'esm',
+    target: 'node24',
+    sourcemap: true,
+  });
+  rewriteTestBuildSourceMaps(outdir);
+  return join(outdir, 'main.js');
 }
 
-function coverageUrls(directory: string): string[] {
-  return readdirSync(directory)
-    .filter((name) => name.endsWith('.json'))
-    .flatMap((name) => {
-      const json = JSON.parse(readFileSync(join(directory, name), 'utf8')) as {
-        result?: { url: string }[];
-      };
-      return (json.result ?? []).map((entry) => entry.url);
-    });
+/** Runs the program, and with a signal ends it when it is ready. */
+async function run(entry: string, signal?: 'SIGKILL') {
+  const report = reportOfProcess(entry);
+  const env = { PATH: process.env.PATH, ...reportEnvironment(report, undefined) };
+  const child = spawn(process.execPath, [entry, ...(signal ? ['stays'] : [])], { env });
+  let output = '';
+  child.stdout.on('data', (chunk) => {
+    output += String(chunk);
+    if (signal && output.includes('ready')) child.kill(signal);
+  });
+  const ended = await new Promise<string | null>((resolve) =>
+    child.once('close', (_code, by) => resolve(by))
+  );
+  return { report, output, ended };
 }
 
-describe('Core coverage', () => {
-  it('passes the coverage directory through and keeps an earlier import in front', () => {
-    const directory = temporary();
-    process.env.NODE_V8_COVERAGE = directory;
-    const env = coreProcessEnv({ dataRoot: directory, daysLater: 1 }, 9);
-    const flush = fileURLToPath(new URL('./coverage-flush.mjs', import.meta.url));
-    expect(env.NODE_V8_COVERAGE).toBe(directory);
-    expect(env.NODE_OPTIONS).toContain(`--import=${flush}`);
-    expect(env.NODE_OPTIONS?.indexOf('--import=data:')).toBeLessThan(
-      env.NODE_OPTIONS?.indexOf(flush) ?? -1
-    );
-    expect(env.HOME).toBe(directory);
-  });
+describe('the coverage of the processes that a case starts', () => {
+  it('counts a process that ends by itself with its workers, and shows its children nothing', async () => {
+    const entry = await compile();
+    const plain = await run(entry);
+    expect(plain.report).toBeUndefined();
+    startReports();
+    const { report, output } = await run(entry);
+    // Without coverage the children see the same, except the import that a child inherits.
+    const lines = (text: string) => text.trim().split('\n');
+    expect(lines(output)[0]).toBe(lines(plain.output)[0]);
+    expect(JSON.parse(lines(output)[1]!)).toEqual([null, expect.any(String), 'kept']);
+    report!.state = 'ended';
+    const { scripts, ...processes } = await collectReports();
+    expect(processes).toEqual({ counted: 1, killed: 0, lost: [] });
 
-  it('leaves the child environment unchanged when this run is not counting coverage', () => {
-    delete process.env.NODE_V8_COVERAGE;
-    const env = coreProcessEnv({ dataRoot: temporary() }, 9);
-    expect(env.NODE_V8_COVERAGE).toBeUndefined();
-    expect(env.NODE_OPTIONS).toBeUndefined();
-  });
-
-  it('keeps the main isolate of a hard kill and loses the worker', async () => {
-    const root = temporary();
-    const directory = join(root, 'cov');
-    mkdirSync(directory);
-    const worker = join(root, 'worker.mjs');
-    const parent = join(root, 'parent.mjs');
-    writeFileSync(
-      worker,
-      'function work(n) { if (n > 0) return n + 1; return 0; }\nsetInterval(() => work(2), 40);\n'
+    const provider = new CoreCoverageProvider();
+    provider.roots = [root];
+    provider.options = {
+      allowExternal: false,
+      include: ['src/**/*.ts'],
+      exclude: [],
+      processingConcurrency: 1,
+      ignoreClassMethods: [],
+    } as never;
+    const map = await provider.convertCoverage({ result: scripts as never }, {} as never);
+    expect(map.files().sort()).toEqual(
+      ['main.ts', 'running.ts', 'terminated.ts'].map((name) => join(root, 'src', name))
     );
-    writeFileSync(
-      parent,
-      "import { Worker } from 'node:worker_threads';\nnew Worker(new URL('./worker.mjs', import.meta.url));\nsetInterval(() => {}, 1000);\n"
-    );
-    process.env.NODE_V8_COVERAGE = directory;
-    const env = coreProcessEnv({ dataRoot: root }, 1);
-    const child = spawn(process.execPath, [parent], { env, stdio: 'ignore' });
-    const signal = await new Promise<NodeJS.Signals | null>((resolve, reject) => {
-      child.once('error', reject);
-      child.once('close', (_code, closed) => resolve(closed));
-      setTimeout(() => {
-        void flushChildCoverage(child, env.NODE_V8_COVERAGE).then(() => child.kill('SIGKILL'));
-      }, 200);
-    });
-    const urls = coverageUrls(directory);
-    expect(signal).toBe('SIGKILL');
-    expect(urls.some((url) => url.endsWith('/parent.mjs'))).toBe(true);
-    expect(urls.some((url) => url.endsWith('/worker.mjs'))).toBe(false);
-  });
-
-  it('keeps waiting for the main isolate when a worker of that process exits', async () => {
-    const root = temporary();
-    const directory = join(root, 'cov');
-    mkdirSync(directory);
-    const worker = join(root, 'worker.mjs');
-    const parent = join(root, 'parent.mjs');
-    writeFileSync(
-      worker,
-      [
-        "import { writeSync } from 'node:fs';",
-        'function work(n) { if (n > 0) return n + 1; return 0; }',
-        "setTimeout(() => { work(2); writeSync(1, 'worker-out\\n'); }, 200);",
-        '',
-      ].join('\n')
-    );
-    writeFileSync(
-      parent,
-      [
-        "import { Worker } from 'node:worker_threads';",
-        "import { writeSync } from 'node:fs';",
-        "writeSync(1, 'ready\\n');",
-        "new Worker(new URL('./worker.mjs', import.meta.url));",
-        'const end = Date.now() + 700;',
-        'while (Date.now() < end) {}',
-        "writeSync(1, 'loop-done\\n');",
-        'setInterval(() => {}, 1000);',
-        '',
-      ].join('\n')
-    );
-    process.env.NODE_V8_COVERAGE = directory;
-    const env = coreProcessEnv({ dataRoot: root }, 1);
-    const child = spawn(process.execPath, [parent], { env, stdio: ['ignore', 'pipe', 'ignore'] });
-    let buf = '';
-    const ready = new Promise<void>((resolve, reject) => {
-      child.stdout?.on('data', (chunk: Buffer) => {
-        buf += String(chunk);
-        if (buf.includes('ready')) resolve();
-      });
-      child.once('error', reject);
-      child.once('exit', () => reject(new Error('exited before ready')));
-    });
-    try {
-      await ready;
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      await flushChildCoverage(child, env.NODE_V8_COVERAGE);
-      child.kill('SIGKILL');
-      await new Promise<void>((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) resolve();
-        else child.once('close', () => resolve());
-      });
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    for (const name of ['running.ts', 'terminated.ts']) {
+      const { fnMap, f } = map.fileCoverageFor(join(root, 'src', name));
+      const names = fnMap as Record<string, { readonly name: string }>;
+      const calls = Object.entries(names).map(([id, { name: called }]) => [called, f[id]]);
+      expect(calls).toEqual(
+        expect.arrayContaining([
+          ['used', 1],
+          ['unused', 0],
+        ])
+      );
     }
-    const urls = coverageUrls(directory);
-    expect(buf.includes('loop-done')).toBe(true);
-    expect(child.signalCode).toBe('SIGKILL');
-    expect(urls.some((url) => url.endsWith('/parent.mjs'))).toBe(true);
-    expect(urls.some((url) => url.endsWith('/worker.mjs'))).toBe(true);
   });
 
-  it('waits for each process when two Cores share the coverage directory', async () => {
-    const root = temporary();
-    const directory = join(root, 'cov');
-    mkdirSync(directory);
-    const first = join(root, 'first.mjs');
-    const second = join(root, 'second.mjs');
-    writeFileSync(
-      first,
-      "import { writeSync } from 'node:fs';\nwriteSync(1, 'ready\\n');\nsetInterval(() => {}, 1000);\n"
-    );
-    writeFileSync(
-      second,
-      [
-        "import { writeSync } from 'node:fs';",
-        "writeSync(1, 'busy\\n');",
-        'const end = Date.now() + 800;',
-        'while (Date.now() < end) {}',
-        'setInterval(() => {}, 1000);',
-        '',
-      ].join('\n')
-    );
-    process.env.NODE_V8_COVERAGE = directory;
-    const env = coreProcessEnv({ dataRoot: root }, 1);
-    const start = (script: string) =>
-      spawn(process.execPath, [script], { env, stdio: ['ignore', 'pipe', 'ignore'] });
-    const a = start(first);
-    const b = start(second);
-    const ready = (child: ReturnType<typeof spawn>, text: string) =>
-      new Promise<void>((resolve, reject) => {
-        let buf = '';
-        child.stdout?.on('data', (chunk: Buffer) => {
-          buf += String(chunk);
-          if (buf.includes(text)) resolve();
-        });
-        child.once('error', reject);
-        child.once('exit', () => reject(new Error(`${text} exited before the flush`)));
-      });
-    const ended = (child: ReturnType<typeof spawn>) =>
-      new Promise<void>((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) resolve();
-        else child.once('close', () => resolve());
-      });
-    try {
-      await ready(a, 'ready');
-      await ready(b, 'busy');
-      await Promise.all([
-        flushChildCoverage(a, env.NODE_V8_COVERAGE).then(() => a.kill('SIGKILL')),
-        flushChildCoverage(b, env.NODE_V8_COVERAGE).then(() => b.kill('SIGKILL')),
-      ]);
-      await Promise.all([ended(a), ended(b)]);
-    } finally {
-      if (a.exitCode === null && a.signalCode === null) a.kill('SIGKILL');
-      if (b.exitCode === null && b.signalCode === null) b.kill('SIGKILL');
-    }
-    const names = readdirSync(directory);
-    expect(names.some((name) => name.startsWith(`coverage-${a.pid}-`))).toBe(true);
-    expect(names.some((name) => name.startsWith(`coverage-${b.pid}-`))).toBe(true);
-    const urls = coverageUrls(directory);
-    expect(urls.some((url) => url.endsWith('/first.mjs'))).toBe(true);
-    expect(urls.some((url) => url.endsWith('/second.mjs'))).toBe(true);
-  });
-
-  it('maps a compiled hit onto the TypeScript source and drops the excluded entry', async () => {
-    const root = temporary();
-    const source = join(root, 'src', 'demo.ts');
-    mkdirSync(join(root, 'src'));
-    writeFileSync(
-      source,
-      [
-        'export function covered(n: number): number {',
-        '  if (n > 0) return n + 1;',
-        '  return 0;',
-        '}',
-        'console.log(covered(2));',
-        'setInterval(() => {}, 1000);',
-        '',
-      ].join('\n')
-    );
-    const built = join(root, 'built');
-    await build({
-      absWorkingDir: root,
-      entryPoints: ['src/demo.ts'],
-      outbase: 'src',
-      outdir: built,
-      bundle: false,
-      platform: 'node',
-      format: 'esm',
-      target: 'node24',
-      sourcemap: true,
-      sourcesContent: true,
+  it('names what it leaves out and what is lost', async () => {
+    const entry = await compile();
+    startReports();
+    const killed = await run(entry, 'SIGKILL');
+    expect(killed.ended).toBe('SIGKILL');
+    killed.report!.state = 'killed';
+    const cut = await run(entry, 'SIGKILL');
+    cut.report!.state = 'cut';
+    const half = await run(entry);
+    half.report!.state = 'ended';
+    writeFileSync(join(half.report!.directory, 'coverage-1-1-9.json'), '{"result":[{"url":"fi');
+    const none = reportOfProcess(entry)!;
+    none.state = 'ended';
+    const { scripts: _scripts, ...processes } = await collectReports();
+    expect(processes).toEqual({
+      counted: 0,
+      killed: 1,
+      lost: [
+        'main.js did not end by itself',
+        'main.js ended by itself without a complete report',
+        'main.js ended by itself without a complete report',
+      ],
     });
-    rewriteTestBuildSourceMaps(built);
-    const moved = join(root, 'layout');
-    mkdirSync(moved);
-    linkSync(join(built, 'demo.js'), join(moved, 'demo.js'));
-    linkSync(join(built, 'demo.js.map'), join(moved, 'demo.js.map'));
-    const directory = join(root, 'cov');
-    mkdirSync(directory);
-    process.env.NODE_V8_COVERAGE = directory;
-    const env = coreProcessEnv({ dataRoot: root }, 1);
-    const child = spawn(process.execPath, [join(moved, 'demo.js')], { env, stdio: 'ignore' });
-    await new Promise<void>((resolve, reject) => {
-      child.once('error', reject);
-      child.once('close', () => resolve());
-      setTimeout(() => {
-        void flushChildCoverage(child, env.NODE_V8_COVERAGE).then(() => child.kill('SIGKILL'));
-      }, 200);
-    });
-    const jsonName = readdirSync(directory).find((name) => name.endsWith('.json'));
-    expect(jsonName).toBeTruthy();
-    const json = JSON.parse(readFileSync(join(directory, jsonName ?? ''), 'utf8')) as {
-      result: {
-        url: string;
-        functions: unknown[];
-        startOffset?: number;
-        isExtendedContext?: boolean;
-      }[];
-    };
-    const script = json.result.find((entry) => entry.url.endsWith('/demo.js'));
-    expect(script).toBeTruthy();
-    script!.isExtendedContext = true;
-    const provider = providerFor(root);
-    const mapped = await provider.convertCoverage({ result: [script!] }, {}, undefined);
-    expect(mapped.files()).toContain(source);
-    expect(mapped.files().some((file) => file.endsWith('.js'))).toBe(false);
-    const branches = Object.values(mapped.fileCoverageFor(source).b) as number[][];
-    expect(
-      branches.some((sides) => sides.some((hit) => hit > 0) && sides.some((hit) => hit === 0))
-    ).toBe(true);
-    const appRoot = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
-    const gate = providerFor(appRoot);
-    const outside = join(root, 'outside.ts');
-    writeFileSync(outside, 'export const value = 1;\n');
-    expect(gate.keepMappedSource(join(appRoot, 'src/index.ts'))).toBe(false);
-    expect(gate.keepMappedSource(join(appRoot, 'src/test-support/core-process.ts'))).toBe(true);
-    expect(gate.keepMappedSource(outside)).toBe(false);
   });
 });

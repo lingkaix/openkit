@@ -727,6 +727,7 @@ jobs:
         run: |
           chown -R node:node "${GITHUB_WORKSPACE}" "${HOME}" "/pnpm/store"
           runuser -u node -- env HOME="${HOME}" node scripts/ci-l0-l2.mjs --merge-coverage "${SHARD_ID}"
+          cat "temp/ci-shards/${SHARD_ID}/${SHARD_ID}-merged-execution.report.coverage.md" >> "${GITHUB_STEP_SUMMARY}"
       - name: Retain successful coverage evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -734,6 +735,7 @@ jobs:
           path: |
             temp/ci-shards/${{ matrix.id }}-coverage.json
             temp/ci-shards/${{ matrix.id }}/${{ matrix.id }}-merged-execution.report
+            temp/ci-shards/${{ matrix.id }}/${{ matrix.id }}-merged-execution.report.coverage.md
           if-no-files-found: error
 
   l0-l2:

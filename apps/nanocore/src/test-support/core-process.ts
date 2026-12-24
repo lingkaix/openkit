@@ -15,7 +15,8 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
 const vitest = await import('vitest')
@@ -52,6 +53,8 @@ export const WEB_ORIGIN = 'https://web.example.invalid';
 export const PASSWORD = 'correct-horse-battery-staple-7';
 
 const running = new Set<Core>();
+/** The Cores that did not end after they were asked to stop. */
+const hung = new WeakSet<Core>();
 const roots = new Set<string>();
 /** What each reply answered, for the message about an unexpected refusal. */
 const requested = new WeakMap<Reply, string>();
@@ -218,16 +221,26 @@ export async function fixtureRoot(): Promise<string> {
   return root;
 }
 
-/** Ends every process that this file started, and keeps the directories. A case calls it so that no Core of an earlier case takes memory. */
+/**
+ * Ends every process that this file started through its ordinary shutdown, and keeps the directories.
+ * A case calls it so that no Core of an earlier case takes memory. A Core that does not end is killed
+ * after ten seconds, and then this fails.
+ */
 export async function stopCores(): Promise<void> {
-  await Promise.all([...running].map((core) => core.kill()));
+  const cores = [...running];
+  await Promise.all(cores.map((core) => core.stop()));
+  const count = cores.filter((core) => hung.has(core)).length;
+  if (count > 0) throw new Error(`${count} Core did not end in time after it was asked to stop.`);
 }
 
 /** Ends every process and removes every directory that this file started or created. */
 export async function disposeCores(): Promise<void> {
-  await stopCores();
-  await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
-  roots.clear();
+  try {
+    await stopCores();
+  } finally {
+    await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
+    roots.clear();
+  }
 }
 
 /** Copies one stopped Data Root, so that each case starts from the same retained state. */
@@ -257,7 +270,7 @@ function compiledCore(identified: boolean): Promise<string> {
     const repository = fileURLToPath(new URL('../../../..', import.meta.url));
     const root = await mkdtemp(join(tmpdir(), 'openkit-core-layout-'));
     const app = join(root, 'apps', 'nanocore');
-    const build = join(tmpdir(), 'nanocore-worker', 'dist');
+    const build = testBuildDirectory();
     for (const entry of await readdir(build, { recursive: true, withFileTypes: true })) {
       if (!entry.isFile()) continue;
       const source = join(entry.parentPath, entry.name);
@@ -337,15 +350,14 @@ export interface CoreStart {
   readonly shorterWaits?: { readonly overMs: number; readonly by: number };
 }
 
-const coverageFlush = fileURLToPath(new URL('./coverage-flush.mjs', import.meta.url));
-
 /**
- * Environment of one Core process.
- *
- * When this run is counting coverage, the child receives that directory and a test-only import that
- * flushes the main isolate. The import is appended so a clock or a shortened timer stays in front of it.
+ * Environment of one Core process. When this run counts coverage, Node also counts this process.
  */
-export function coreProcessEnv(options: CoreStart, port: number): NodeJS.ProcessEnv {
+export function coreProcessEnv(
+  options: CoreStart,
+  port: number,
+  report?: ReturnType<typeof reportOfProcess>
+): NodeJS.ProcessEnv {
   const before = [
     ...(options.daysLater ? [laterClock(options.daysLater)] : []),
     ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
@@ -366,87 +378,7 @@ export function coreProcessEnv(options: CoreStart, port: number): NodeJS.Process
       : {}),
     ...options.env,
   };
-  if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = process.env.NODE_V8_COVERAGE;
-  if (env.NODE_V8_COVERAGE) {
-    const flag = `--import=${coverageFlush}`;
-    env.NODE_OPTIONS = env.NODE_OPTIONS ? `${env.NODE_OPTIONS} ${flag}` : flag;
-  }
-  return env;
-}
-
-/** The script this process was started with, in the form Node writes as a coverage `url`. */
-function startedScriptUrl(child: ReturnType<typeof spawn>): string | undefined {
-  const script = child.spawnargs.find((arg, index) => index > 0 && !arg.startsWith('-'));
-  return script === undefined ? undefined : pathToFileURL(script).href;
-}
-
-/**
- * True when this file is the main isolate's finished report.
- * False when the file is complete and belongs to another isolate. Null while the write is still open.
- */
-async function mainIsolateReport(
-  directory: string,
-  name: string,
-  entry: string | undefined
-): Promise<boolean | null> {
-  let text: string;
-  try {
-    text = await readFile(join(directory, name), 'utf8');
-  } catch {
-    return null;
-  }
-  let json: { result?: { url?: string }[] };
-  try {
-    json = JSON.parse(text) as { result?: { url?: string }[] };
-  } catch {
-    return null;
-  }
-  if (!entry) return false;
-  return (json.result ?? []).some((script) => script.url === entry);
-}
-
-/**
- * Asks this Core to write the main isolate's coverage, then returns once that report is visible.
- *
- * Node names every isolate's file `coverage-<pid>-<time>-<n>.json`. A worker shares the process id
- * and writes that prefix when it exits. The main report lists the script this process was started with.
- * Another Core's file does not count: `stopCores` kills every Core at once. A hard kill follows.
- * Two seconds with no main report means this process contributes nothing.
- */
-export async function flushChildCoverage(
-  child: ReturnType<typeof spawn>,
-  directory: string | undefined
-): Promise<void> {
-  const pid = child.pid;
-  if (!directory || pid === undefined || child.exitCode !== null || child.signalCode !== null)
-    return;
-  const own = `coverage-${pid}-`;
-  const entry = startedScriptUrl(child);
-  let before: Set<string>;
-  try {
-    before = new Set(await readdir(directory));
-  } catch {
-    before = new Set();
-  }
-  const other = new Set<string>();
-  child.kill('SIGUSR2');
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    let names: string[] = [];
-    try {
-      names = await readdir(directory);
-    } catch {
-      names = [];
-    }
-    for (const name of names) {
-      if (!name.startsWith(own) || !name.endsWith('.json') || before.has(name) || other.has(name))
-        continue;
-      const report = await mainIsolateReport(directory, name, entry);
-      if (report === true) return;
-      if (report === false) other.add(name);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+  return { ...env, ...reportEnvironment(report, env.NODE_OPTIONS) };
 }
 
 /**
@@ -458,10 +390,11 @@ export async function startCore(options: CoreStart) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const app = await compiledCore(options.identified ?? false);
-  const childEnv = coreProcessEnv(options, port);
-  const child = spawn(process.execPath, [join(app, 'dist', 'index.js')], {
+  const entry = join(app, 'dist', 'index.js');
+  const report = reportOfProcess(entry);
+  const child = spawn(process.execPath, [entry], {
     cwd: app,
-    env: childEnv,
+    env: coreProcessEnv(options, port, report),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -484,8 +417,9 @@ export async function startCore(options: CoreStart) {
   }
   let ended = false;
   const exited = new Promise<number | null>((resolve) => {
-    child.once('close', (code) => {
+    child.once('close', (code, signal) => {
       ended = true;
+      if (report?.state === 'runs') report.state = signal === null ? 'ended' : 'cut';
       resolve(code);
     });
     child.once('error', (error) => {
@@ -494,9 +428,14 @@ export async function startCore(options: CoreStart) {
       resolve(null);
     });
   });
+  // Core ends its own shutdown within nine seconds. After that Node writes the coverage reports.
+  const limitMs = report ? 30_000 : 10_000;
   const end = async (signal: NodeJS.Signals): Promise<number | null> => {
     if (!ended) child.kill(signal);
-    const overdue = setTimeout(() => child.kill('SIGKILL'), 10_000);
+    const overdue = setTimeout(() => {
+      if (signal === 'SIGTERM') hung.add(core);
+      child.kill('SIGKILL');
+    }, limitMs);
     try {
       return await exited;
     } finally {
@@ -530,8 +469,8 @@ export async function startCore(options: CoreStart) {
     /** Sends one raw request and reads the complete reply. */
     request,
     /** Ends the process without any shutdown work, as a power loss or a crash does. */
-    kill: async () => {
-      await flushChildCoverage(child, childEnv.NODE_V8_COVERAGE);
+    kill: () => {
+      if (!ended && report) report.state = 'killed';
       return end('SIGKILL');
     },
     /** Ends the process through its ordinary shutdown. */
@@ -585,9 +524,16 @@ export async function startCore(options: CoreStart) {
  */
 export async function runRestoreCommand(...args: readonly string[]) {
   const app = await compiledCore(true);
-  const child = spawn(process.execPath, [join(app, 'dist', 'openkit-restore.js'), ...args], {
+  const entry = join(app, 'dist', 'openkit-restore.js');
+  const report = reportOfProcess(entry);
+  const child = spawn(process.execPath, [entry, ...args], {
     cwd: app,
-    env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: tmpdir() },
+    env: {
+      PATH: process.env.PATH,
+      TMPDIR: tmpdir(),
+      HOME: tmpdir(),
+      ...reportEnvironment(report, undefined),
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -597,7 +543,10 @@ export async function runRestoreCommand(...args: readonly string[]) {
     });
   const code = await new Promise<number | null>((resolve, reject) => {
     child.once('error', reject);
-    child.once('close', resolve);
+    child.once('close', (code, signal) => {
+      if (report) report.state = signal === null ? 'ended' : 'cut';
+      resolve(code);
+    });
   });
   return { code, output };
 }

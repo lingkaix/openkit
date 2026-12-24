@@ -29,12 +29,13 @@ export default defineConfig({
       : {}),
     ...(slotWorkers > 0 ? { maxWorkers: slotWorkers } : {}),
     coverage: {
-      exclude: ['dist/**', 'src/index.ts'],
+      // The whole product, also what no case loads. A report that is lost can then only lower the number.
+      include: ['src/**/*.ts'],
+      exclude: ['src/**/test-support/**', 'src/**/*.test-support.ts', 'src/**/*.test-d.ts'],
       provider: 'custom',
       customProviderModule: fileURLToPath(
         new URL('./src/test-support/coverage-v8-core.mjs', import.meta.url)
       ),
-      autoAttachSubprocess: true,
       thresholds: {
         lines: 70,
         functions: 70,
