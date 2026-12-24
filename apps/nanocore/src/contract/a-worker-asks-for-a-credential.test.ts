@@ -269,7 +269,9 @@ describe('a credential that a program of a Worker asks for', () => {
       expect(left.body).toMatchObject({
         code: 'credential_containment_unresolved',
         message: expect.stringMatching(
-          new RegExp(`is withdrawn.*credential program.*Stop its Turn.*${turn.lineage.turnId}`)
+          new RegExp(
+            `is withdrawn.*credential program.*until its Turn ends.*${turn.lineage.turnId}`
+          )
         ),
       });
       expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);

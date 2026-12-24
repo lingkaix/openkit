@@ -157,6 +157,20 @@ describe('a stored secret that a Worker needs as a file', () => {
     });
     expect(host.given).toEqual([]);
   });
+
+  it.each(['vault.grant-revoke', 'vault.secret-revoke'] as const)(
+    'is taken away by %s, which succeeds only after the Worker is stopped',
+    async (operation) => {
+      const { core, host, task } = await workerAtWork();
+      ok(await withdrawSecret(core, seed, secret, operation));
+      expect(await countOpenSandboxes(core, seed)).toBe(0);
+      expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
+        status: 'interrupted',
+        error: { code: 'credential_withdrawn' },
+      });
+    },
+    120_000
+  );
 });
 
 describe('a rotated secret for a Worker that has the earlier one in a file', () => {

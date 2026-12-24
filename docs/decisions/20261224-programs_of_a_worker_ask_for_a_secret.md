@@ -20,7 +20,7 @@ An Agent can declare a stored secret for a credential program (Git, Docker, AWS,
 - Open the secret when the Worker starts, and keep it for the programs. Rejected. The value would be in the Sandbox without a need, and a rotation would not reach the program.
 - Open the secret for each request, decided anew. Chosen.
 - Keep the version of the start for the whole Turn. Rejected. Nothing of the credential is in the Sandbox before a request, so nothing speaks for an old version.
-- Stop the Worker when the grant ends, as for an environment value or a file. Rejected. A-VLT-13 ends this authority at the fence of the grant, without stopping the Sandbox.
+- Stop the Worker when the grant ends, as for an environment value or a file. Rejected. A-VLT-13 ends this authority at the fence of the grant, without stopping the Sandbox. The engineer confirmed the anchor (ENG-CRED-WITHDRAW-1224): an operation that stops every Worker with the value is a separate unit after 0.2.0.
 - Require that the Host names the Sandbox of each request, as for a login. Not now. The Host names it only on the requests of the Harness and of a login, and this change makes no change of the Host.
 
 ## Criteria

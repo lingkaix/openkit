@@ -231,7 +231,7 @@ async function requireNoneAtWork(dataRoot: string, launchIds: ReadonlySet<string
   if (turns.length === 0) return;
   throw new OperationError(
     UNPROVED,
-    `A Worker that still works can have it from a credential program, and OpenKit does not stop the Worker for that. Stop its Turn to end this: Turn ${turns.join(', Turn ')}.`,
+    `A Worker can still have it from a credential program and keeps it until its Turn ends. OpenKit does not stop the Worker for that, but you can stop its Turn: Turn ${turns.join(', Turn ')}.`,
     409
   );
 }

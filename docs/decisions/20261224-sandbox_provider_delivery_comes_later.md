@@ -41,3 +41,7 @@ The accepted text still binds the later unit, and this record retires nothing.
 
 - `apps/nanocore/src/runtime/worker-secrets.ts`: the reason of the refusal.
 - `apps/nanocore/src/contract/a-worker-that-does-not-start-says-why.test.ts`: the case that proves the refusal.
+
+## Reasoning
+
+The delivery keeps a secret out of the Sandbox, so it is worth having. A half of it is not: without a grant that a person can give nobody reaches it, and without a run against a real OpenShell nobody knows whether the placeholder holds. A clear refusal costs one sentence and promises nothing.
