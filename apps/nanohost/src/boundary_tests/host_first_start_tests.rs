@@ -1,0 +1,63 @@
+//! A first start of the Host that was cut off never blocks the next start.
+
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use super::session_test_peer::FixtureRoot;
+use crate::epoch_runtime::EpochCoordinator;
+use crate::exec_core::ReceiptStore;
+
+fn leave_private_file(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn a_cut_off_first_start_goes_on_and_a_store_with_history_does_not_begin_again() {
+    let root = FixtureRoot::new("host-first-start");
+    let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
+    let (host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let open = |receipts: &Path| {
+        ReceiptStore::open(
+            receipts,
+            &root.0.join("no-volumes"),
+            &inputs.rebuild_marker,
+            &inputs.selection_context,
+            host.physical_epoch(),
+        )
+    };
+    for (name, left_behind) in [
+        ("lock-only", None),
+        ("empty-draft", Some(&b""[..])),
+        ("half-draft", Some(&b"{\"schemaVersion\":1,"[..])),
+    ] {
+        // A real first start makes the folder. Then only what the cut left stays.
+        let receipts = root.0.join(name);
+        drop(open(&receipts).expect("first start"));
+        fs::remove_file(receipts.join(".store-identity.json")).unwrap();
+        if let Some(bytes) = left_behind {
+            leave_private_file(&receipts.join(".store-identity.tmp"), bytes);
+        }
+
+        let store = open(&receipts).expect("the start after the cut");
+        let instance = store.instance_id().to_owned();
+        drop(store);
+        assert_eq!(
+            open(&receipts).expect("a later start").instance_id(),
+            instance
+        );
+    }
+
+    // Here the identity was lost after work: a new one would hide the receipts of that work.
+    let receipts = root.0.join("with-history");
+    drop(open(&receipts).expect("first start"));
+    fs::remove_file(receipts.join(".store-identity.json")).unwrap();
+    leave_private_file(&receipts.join(format!("{}.json", "a".repeat(64))), b"{}");
+    assert!(open(&receipts).is_err());
+}

@@ -12,6 +12,7 @@ pub(crate) mod epoch_rebuild_tests;
 mod epoch_scenario_tests;
 #[path = "../filesystem_capacity_tests.rs"]
 pub(crate) mod filesystem_capacity_tests;
+mod host_first_start_tests;
 #[path = "../image_import_tests.rs"]
 pub(crate) mod image_import_tests;
 #[path = "../live_inspection_tests.rs"]

@@ -887,7 +887,6 @@ impl ReceiptStore {
             .open(root)?;
         check_mode(&directory, 0o700, true)?;
         directory.sync_all()?;
-        let fresh_lock = is_missing(&root.join(".lock"))?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -917,11 +916,15 @@ impl ReceiptStore {
                 identity
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if !fresh_lock
-                    || !is_missing(rebuild_marker)?
+                // A first start that was cut off leaves the lock and at most the staged identity.
+                let mut names = fs::read_dir(root)?;
+                if !is_missing(rebuild_marker)?
                     || !directory_empty_or_missing(volume_root)?
-                    || fs::read_dir(root)?
-                        .any(|entry| entry.is_err() || entry.unwrap().file_name() != ".lock")
+                    || names.any(|entry| {
+                        entry.map_or(true, |entry| {
+                            entry.file_name() != ".lock" && entry.file_name() != IDENTITY_STAGING
+                        })
+                    })
                 {
                     return Err(invalid());
                 }
@@ -953,6 +956,10 @@ impl ReceiptStore {
             reconnect_gate: None,
         };
         if store.fs.is_missing(&root.join(IDENTITY))? {
+            let staging = root.join(IDENTITY_STAGING);
+            if !store.fs.is_missing(&staging)? {
+                store.discard_staging(&staging)?;
+            }
             store.write_identity(store.identity.clone())?;
         } else {
             store.discard_uncommitted_identity()?;
