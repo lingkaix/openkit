@@ -158,6 +158,18 @@ export function isOpenToEveryMember(thread: ThreadReaders, caller: StorageCaller
 }
 
 /**
+ * Whether what one Thread holds may go into another that the Workspace can see: everybody who reads
+ * there may read it here too. A private conversation passes nothing on.
+ */
+export function mayPassOn(from: ThreadReaders, to: ThreadReaders, caller: StorageCaller): boolean {
+  const restricted = caller.kind === 'user' ? (caller.closed?.restrictedThreadIds ?? []) : [];
+  return (
+    from.visibility !== 'private' &&
+    restricted.every((id) => !isOneOf([id], from) || isOneOf([id], to))
+  );
+}
+
+/**
  * Whether a caller may read a Thread and everything that belongs to it.
  *
  * A private Thread is open to its owner and to an administrator, every other Thread to each admitted

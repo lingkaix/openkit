@@ -16,6 +16,7 @@ import {
   parseMessageContent,
   personMessage,
   publishMessageFiles,
+  requireSharable,
   selectedArtifacts,
   selectionItemIds,
   selectionItems,
@@ -23,12 +24,7 @@ import {
 import { conversationMessageId } from './core-run-turns.js';
 import { putItems } from './history-items.js';
 import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
-import {
-  readThreadRow,
-  readTurnRow,
-  type ThreadRow,
-  type TurnMetadata,
-} from './history-records.js';
+import { readTurnRow, type ThreadRow, type TurnMetadata } from './history-records.js';
 import { createThread, createTurn, endTurn } from './history-turns.js';
 import {
   audit,
@@ -94,20 +90,6 @@ function writtenThread(tx: StorageReadTx, input: GiveToWorkerInput): ThreadRow {
   if (visibility === 'private' && privateOwnerUserId !== input.userId)
     return refuse('not_found', 'thread-owner');
   return entryPath === 'conversation' ? row : refuse('invalid_request', 'thread-entry-path');
-}
-
-/** An Artifact of a private conversation stays there (`A-POL-53`). */
-function requireSharable(
-  tx: StorageReadTx,
-  { owner }: GiveToWorkerInput,
-  artifacts: ReturnType<typeof selectedArtifacts>
-): void {
-  for (const { origin } of artifacts)
-    if (
-      origin.kind === 'turn-output' &&
-      readThreadRow(tx, owner, origin.threadId)?.thread.visibility !== 'workspace'
-    )
-      refuse('private_artifact', 'artifact-thread');
 }
 
 /**
@@ -211,8 +193,14 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
       const written = writtenThread(tx, input);
       const { threadId, turnId, originTurnId } = placesOf(input);
       const artifacts = selectedArtifacts(tx, input);
-      if (originTurnId || written.thread.visibility === 'workspace')
-        requireSharable(tx, input, artifacts);
+      requireSharable(
+        tx,
+        input,
+        artifacts,
+        originTurnId
+          ? taskThread(owner, undefined, written.thread.id, threadId, now)
+          : written.thread
+      );
 
       if (originTurnId) {
         createTurn(writer, written, {

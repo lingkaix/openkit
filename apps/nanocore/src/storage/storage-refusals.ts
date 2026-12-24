@@ -110,7 +110,8 @@ export const APPROVED_STORAGE_REFUSALS = {
   },
   private_artifact: {
     status: 409,
-    message: 'This Artifact is from a private conversation, so a Task cannot get it.',
+    message:
+      'More people could read this Artifact here than where it comes from. To share it, add it to the files of the Workspace.',
   },
   steer_target_stale: {
     status: 409,

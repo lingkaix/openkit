@@ -1,14 +1,15 @@
-import type {
-  CONVERSATION_OPERATION_DEFINITIONS,
-  ConversationTargetCatalog,
-  SubmitConversationResponse,
+import {
+  type CONVERSATION_OPERATION_DEFINITIONS,
+  type ConversationTargetCatalog,
+  OPERATION_DEFINITIONS,
+  type SubmitConversationResponse,
 } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
 import type { AttentionSource } from '../attention.js';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
-import { type AssistantTurns, assistantResultItem } from '../internal-agents/assistant-turn.js';
+import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -24,7 +25,13 @@ import type { AssistantHandoffs } from './assistant-handoffs.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
 import { type CheckMessage, createMessageFileBody, sendWithoutBytes } from './message-files.js';
 import { readConversationNavigation } from './navigation.js';
-import { listConversationTargets } from './targets.js';
+import { requireResult } from './person-message.js';
+import { createRoleMessages } from './role-messages.js';
+import {
+  isGoalCoordinator,
+  KNOWLEDGE_MANAGER_TARGET_REF,
+  listConversationTargets,
+} from './targets.js';
 import { createWorkerMessages } from './worker-messages.js';
 
 type Operations = FamilyImplementations<typeof CONVERSATION_OPERATION_DEFINITIONS>;
@@ -49,6 +56,7 @@ export function createConversationOperations(
 } {
   const { dataRoot, runtimeConfig } = services;
   const assistant = createAssistantReplies(services, gateway, turns, handoffs);
+  const roles = createRoleMessages(services, turns);
   const workers = createWorkerMessages(admission, gateway.nameNewThread);
 
   const historyOf = (workspaceId: string, { caller, signal }: AdmittedOperationContext) => ({
@@ -64,12 +72,15 @@ export function createConversationOperations(
       workspaceId,
       userId: publicOperationActor(context).userId,
       place,
-      maySteer: Boolean(
-        authorizeWorkspace(services.admission, publicOperationActor(context), workspaceId, {
-          mutating: true,
-          policyOperation: 'turn.run',
-        })
-      ),
+      may: (operationId) => {
+        const { mutating, policyOperation } = OPERATION_DEFINITIONS[operationId];
+        return (
+          authorizeWorkspace(services.admission, publicOperationActor(context), workspaceId, {
+            mutating,
+            policyOperation,
+          }) !== null
+        );
+      },
     });
 
   /** Checks a message against the facts of this moment. It stores nothing. */
@@ -103,6 +114,12 @@ export function createConversationOperations(
     };
     // A repeat gets the first result, also when the same message would be refused by now.
     const required = () => requireTarget(targetsOf(workspaceId, context, place), request);
+    if (request.targetRef === KNOWLEDGE_MANAGER_TARGET_REF)
+      return roles.checkQuestion(message, required);
+    if (isGoalCoordinator(request.targetRef)) {
+      context.observeSuccessStatus?.(202);
+      return roles.checkIntent(message, place.goal, required);
+    }
     if (request.targetRef !== ASSISTANT_TARGET_REF) {
       context.observeSuccessStatus?.(202);
       return workers.check(message, place.workerTurn?.agentId ?? null, required);
@@ -162,11 +179,17 @@ function requireTarget(
       target.availability === 'busy' ? 'thread_busy' : 'target_unavailable',
       target.unavailableReason ?? 'Conversation target is unavailable.'
     );
-  const { logicalModelId, workerStorageChoice } = request;
+  const { logicalModelId, reasoningEffort, workerStorageChoice } = request;
   if (logicalModelId && !target.logicalModels.some(({ id }) => id === logicalModelId))
     throw conflict(
       'model_not_allowed',
       'The selected logical model is not admitted for this target.'
+    );
+  // Each of these roles has the model of its configuration, so nothing here could use the effort.
+  if (reasoningEffort && ['knowledge-manager', 'goal-coordinator'].includes(target.kind))
+    throw conflict(
+      'model_not_allowed',
+      'A reasoning effort is not accepted for this conversation target.'
     );
   if (workerStorageChoice && !['new-task-worker', 'warm-worker'].includes(target.kind))
     throw conflict(
@@ -177,21 +200,11 @@ function requireTarget(
 }
 
 /**
- * Tells the person what became of the message. Only an answer is a success, also when it asks the
- * person to confirm work, which has not started then. A Turn that ended without an answer is
- * reported with its stored reason, on each repeat of the request too.
+ * Tells the person what the Assistant did with the message. Only an answer is a success, also when it
+ * asks the person to confirm work, which has not started then.
  */
 function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
-  const item = assistantResultItem(turn);
-  if (turn.status !== 'completed' || !item) {
-    const code = turn.error?.code ?? 'internal_agent_aborted';
-    const message = turn.error?.message ?? 'The request ended without an answer.';
-    throw new OperationError(
-      code,
-      message,
-      code === 'context_permission_denied' ? 403 : turn.status === 'failed' ? 502 : 409
-    );
-  }
+  const item = requireResult(turn);
   return {
     ...(item.type === 'user-input-request'
       ? {

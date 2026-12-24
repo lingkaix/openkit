@@ -1,5 +1,6 @@
 import {
   type ConversationTargetCatalog,
+  type OperationId,
   RouteUnavailableReasonSchema,
 } from '@openkit/app-api-schemas';
 import { agentNotReadyMessage, computeReadiness } from '../agents/readiness.js';
@@ -10,14 +11,18 @@ import { resolveDefaultAgentId } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { selectRoleModel } from '../internal-agents/assistant-answer.js';
 import { type ResolvedLogicalModel, resolveTranscriptionRoute } from '../llm/logical-models.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { ConversationPlace } from '../runtime/conversation-turn-operations.js';
+import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import { STEER_REFUSALS, type TurnExecution } from '../runtime/turn-execution.js';
 import { ASSISTANT_ROLE_ID, ASSISTANT_TARGET_REF } from './assistant-reply.js';
 
 type Target = ConversationTargetCatalog['targets'][number];
 
 export const NEW_TASK_TARGET_REF = 'new-task-worker';
+export const KNOWLEDGE_MANAGER_TARGET_REF = 'internal-role:knowledge-manager';
+/** How the reference of the Coordinator of a Goal begins. The Goal follows. */
+const GOAL_COORDINATOR = 'goal-coordinator';
 /** How the reference of a Worker of the Workspace begins. Its Agent and profile follow. */
 const WORKSPACE_WORKER = 'warm-worker';
 /** How the reference of the Worker of a Thread begins. The Thread and the Agent follow. */
@@ -25,10 +30,15 @@ const THREAD_WORKER = 'running-worker';
 
 const NO_MODEL = 'No admitted logical model is configured.';
 const NO_WORKER = 'This server cannot run a Worker now.';
+const BUSY_THREAD = 'This Thread is busy. Wait for the end of its Turn.';
 
 /** Whether a reference names the Worker of a Thread. Every other Worker target starts a new Task. */
 export const isThreadWorker = (targetRef: string): boolean =>
   targetRef.startsWith(`${THREAD_WORKER}:`);
+
+/** Whether a reference names the Coordinator of a Goal. */
+export const isGoalCoordinator = (targetRef: string): boolean =>
+  targetRef.startsWith(`${GOAL_COORDINATOR}:`);
 
 /** The Agent that the reference of a Worker of the Workspace names, or null for a new Task. */
 export function agentOfWorkspaceWorker(targetRef: string): string | null {
@@ -57,11 +67,11 @@ export function listConversationTargets(
     readonly workspaceId: string;
     readonly userId: string;
     readonly place: ConversationPlace | null;
-    /** Whether this person may send an instruction into a running Turn. */
-    readonly maySteer: boolean;
+    /** Whether this person may call an operation in this Workspace. */
+    readonly may: (operationId: OperationId) => boolean;
   }
 ): ConversationTargetCatalog {
-  const { workspaceId, userId, place } = request;
+  const { workspaceId, userId, place, may } = request;
   const threadId = place?.thread.id ?? null;
   const snapshot = services.runtimeConfig.current();
   const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
@@ -91,6 +101,54 @@ export function listConversationTargets(
     logicalModels: assistant?.logicalModels.map(modelChoice) ?? [],
     defaultLogicalModelId: assistant?.logicalModel.id ?? null,
   };
+
+  /** Core stores a message to one of its own roles in this Thread, which takes one Turn at a time. */
+  const roleSupply = (reason: string | null) =>
+    place?.activeTurn
+      ? ({ availability: 'busy', unavailableReason: BUSY_THREAD } as const)
+      : availability(reason);
+  const knowledgeManager: Target = {
+    ...NOT_STEERABLE,
+    targetRef: KNOWLEDGE_MANAGER_TARGET_REF,
+    kind: 'knowledge-manager',
+    label: 'Knowledge Manager',
+    description: 'Answers from the Knowledge of this Workspace, in a Thread of its own.',
+    ...roleSupply(
+      !may('knowledge.ask')
+        ? WORKSPACE_ACCESS_DENIED.message
+        : selectRoleModel(services, gateway, {
+              roleId: KNOWLEDGE_MANAGER_AGENT_ID,
+              userId,
+              workspaceId,
+            })
+          ? null
+          : NO_MODEL
+    ),
+    threadId,
+    profileId: null,
+    // Its role has one model, which the configuration names. A message does not choose another.
+    logicalModels: [],
+    defaultLogicalModelId: null,
+  };
+  const coordinator: Target[] = place?.goal
+    ? [
+        {
+          ...NOT_STEERABLE,
+          steerAvailability: 'unsupported',
+          steerUnavailableReason: STEER_REFUSALS.unsupported.code,
+          targetRef: `${GOAL_COORDINATOR}:${encodeURIComponent(place.goal.goalId)}`,
+          kind: 'goal-coordinator',
+          label: 'Goal Coordinator',
+          description:
+            'Your message becomes the current intent of this Goal. The Coordinator then considers it.',
+          ...roleSupply(may('goal.intent.revise') ? null : WORKSPACE_ACCESS_DENIED.message),
+          threadId,
+          profileId: null,
+          logicalModels: [],
+          defaultLogicalModelId: null,
+        },
+      ]
+    : [];
 
   /** What an Agent offers here, and why it cannot start when it cannot. */
   const workerSupply = (agentId: string | null | undefined, selectedProfileId?: string | null) => {
@@ -163,7 +221,7 @@ export function listConversationTargets(
             label: threadWorker.manifest.displayName,
             description: 'The Worker of this Thread. It goes on with its earlier work.',
             threadId: place.thread.id,
-            ...currentWork(place, execution, request),
+            ...currentWork(place, execution, workspaceId, may('task.steer')),
           },
         ]
       : [];
@@ -197,7 +255,7 @@ export function listConversationTargets(
   return {
     workspaceId,
     threadId,
-    targets: [assistantTarget, ...ownWorker, ...workers, newTask],
+    targets: [assistantTarget, knowledgeManager, ...coordinator, ...ownWorker, ...workers, newTask],
     defaultTargetRef: assistant ? ASSISTANT_TARGET_REF : NEW_TASK_TARGET_REF,
     ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
   };
@@ -210,7 +268,8 @@ export function listConversationTargets(
 function currentWork(
   { thread, activeTurn, workerTurn }: ConversationPlace,
   execution: TurnExecution | undefined,
-  { workspaceId, maySteer }: { readonly workspaceId: string; readonly maySteer: boolean }
+  workspaceId: string,
+  maySteer: boolean
 ): Partial<Target> {
   if (!activeTurn) return {};
   const busy = {
@@ -221,7 +280,7 @@ function currentWork(
   const state = execution?.steerability({ workspaceId, threadId: thread.id, turnId });
   // The Assistant works in the Thread, or no Worker has started yet.
   if (turnId !== workerTurn?.id || !state || state === 'unavailable')
-    return { ...busy, unavailableReason: 'This Thread is busy. Wait for the end of its Turn.' };
+    return { ...busy, unavailableReason: BUSY_THREAD };
   const reason = !maySteer
     ? 'workspace_access_denied'
     : state === 'available'

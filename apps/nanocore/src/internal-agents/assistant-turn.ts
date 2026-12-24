@@ -56,6 +56,14 @@ export type AssistantOutcome =
       readonly proposal?: ProposedHandoff | null;
     }
   | {
+      /** The message went to the owner of what it asks for, and had its effect there. */
+      readonly kind: 'passed-on';
+      readonly title: string;
+      readonly text: string;
+      /** What it led to there. */
+      readonly causationId: string;
+    }
+  | {
       readonly kind: 'refused';
       readonly code: string;
       readonly explanation: string;
@@ -127,6 +135,25 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       createdAt: at,
       completedAt: at,
     } as const;
+    /** Ends the Turn with a line that tells where the message went. */
+    const passedOn = async ({
+      title,
+      text,
+      causationId,
+    }: Extract<AssistantOutcome, { kind: 'passed-on' }>): Promise<null> => {
+      const line: Item = {
+        ...base,
+        id: conversationAnswerId(turn.id),
+        type: 'status',
+        ingress: 'core',
+        level: 'info',
+        title,
+        summary: text,
+        causationId,
+      };
+      await endTurn(history, turn.id, { outcome: 'completed', completedAt: at, items: [line] });
+      return null;
+    };
     /** Ends the Turn with an answer. A question that cannot be asked leaves no answer either. */
     const answered = async ({
       maintenance,
@@ -172,7 +199,12 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       }
     };
     try {
-      const refused = outcome.kind === 'answered' ? await answered(outcome) : outcome;
+      const refused =
+        outcome.kind === 'answered'
+          ? await answered(outcome)
+          : outcome.kind === 'passed-on'
+            ? await passedOn(outcome)
+            : outcome;
       if (!refused) return;
       const { code, explanation } = refused;
       const refusal: Item = {
@@ -225,8 +257,9 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
             explanation: `${role.name} was interrupted because the server stopped.`,
           }
         : null;
-    // A stop that arrives after the answer was complete still counts: nothing was published yet.
-    await (stopped
+    // A stop that arrives after the answer was complete still counts: nothing was published yet. What
+    // was passed on had its effect, so its Turn says that.
+    await (stopped && outcome.kind !== 'passed-on'
       ? end(input.turn, role.name, { kind: 'refused', ...stopped }, stop.as)
       : end(input.turn, role.name, outcome, 'failed'));
   }
@@ -307,11 +340,16 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         for (const turn of turns)
           await end(
             turn,
-            CORE_AGENT_NAMES.get(turn.agentId ?? '') ?? 'Assistant',
+            turn.agentId === null
+              ? 'The Goal'
+              : (CORE_AGENT_NAMES.get(turn.agentId ?? '') ?? 'Assistant'),
             {
               kind: 'refused',
               code: SERVER_STOPPED,
-              explanation: 'The server stopped before this request had its answer.',
+              explanation:
+                turn.agentId === null
+                  ? 'The server stopped while the Goal took this message. Read the Goal before you send it again: it can have the new intent already.'
+                  : 'The server stopped before this request had its answer.',
             },
             'interrupted'
           );
