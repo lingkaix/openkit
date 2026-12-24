@@ -1482,7 +1482,6 @@ describe('createCoreClient', () => {
     expect(client.app).toBeDefined();
     expect('runtimeConfig' in client).toBe(false);
     expect(client.auth.email).toBeDefined();
-    expect(client.capabilities).toBeDefined();
     expect(client).not.toHaveProperty('agents');
     expect(client.operations['agent.list']).toBeTypeOf('function');
     expect('actionCenter' in client).toBe(false);
@@ -4841,30 +4840,6 @@ describe('createCoreClient', () => {
       requestId,
       status: 404,
     } satisfies Partial<ApiCallError>);
-  });
-
-  it('exposes first-class capability discovery helpers', async () => {
-    const { client } = createFakeClient({
-      'GET /api/meta': {
-        body: {
-          protocolVersion: PROTOCOL_VERSION,
-          capabilities: ['core.questions'],
-          eventFamilies: ['turn.started', 'turn.completed'],
-        },
-      },
-    });
-
-    expect(client.capabilities.snapshot()).toBeNull();
-    expect(client.capabilities.supports('core.questions')).toBe(false);
-
-    await client.capabilities.refresh();
-
-    expect(client.capabilities.snapshot()?.capabilities).toEqual(['core.questions']);
-    expect(client.capabilities.supports('core.questions')).toBe(true);
-    expect(() => client.capabilities.require('core.questions')).not.toThrow();
-    expect(() => client.capabilities.require('core.unknown')).toThrow(
-      'Capability is not supported'
-    );
   });
 
   it('uses explicit EventSource for composed turn SSE while HTTP keeps the supplied fetch', async () => {

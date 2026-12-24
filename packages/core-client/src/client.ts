@@ -3,8 +3,6 @@ import { createAppApiClient } from './app.js';
 import { type ArtifactFileClient, createArtifactFileClient } from './artifact-files.js';
 import type { EmailAuthClient } from './auth.js';
 import { createEmailAuthClient } from './auth.js';
-import type { CapabilitiesClient } from './capabilities.js';
-import { createCapabilitiesClient } from './capabilities.js';
 import { type ConversationFileClient, createConversationFileClient } from './conversation-files.js';
 import type { CoreProjectionClient } from './core.js';
 import { createCoreProjectionClient } from './core.js';
@@ -38,8 +36,6 @@ export interface CoreClient {
     /** Better Auth email/password client. */
     readonly email: EmailAuthClient;
   };
-  /** First-class capability discovery helper backed by `/api/meta`. */
-  readonly capabilities: CapabilitiesClient;
 }
 
 /** Creates a composed OpenKit client from one shared HTTP/SSE transport. */
@@ -48,7 +44,6 @@ export function createCoreClient(options: CreateCoreClientOptions): CoreClient {
   const core = createCoreProjectionClient(transport, options.eventSource);
   const app = createAppApiClient(transport);
   const email = createEmailAuthClient(transport);
-  const capabilities = createCapabilitiesClient(core.meta);
 
   return {
     operations: createOperationClient(transport),
@@ -56,7 +51,6 @@ export function createCoreClient(options: CreateCoreClientOptions): CoreClient {
     conversationFiles: createConversationFileClient(transport),
     app,
     auth: { email },
-    capabilities,
     core,
   };
 }

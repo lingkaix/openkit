@@ -3,9 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   ApiCallError,
-  CapabilityRequiredError,
   createClientTransport,
-  createCoreClient,
   createRequestId,
   ProtocolValidationError,
   parseJsonResponse,
@@ -229,7 +227,7 @@ describe('contract identity admission before effects', () => {
   });
 });
 
-describe('HTTP error parsing, request identity, capability guard, and sharing error helpers', () => {
+describe('HTTP error parsing, request identity, and sharing error helpers', () => {
   it('trims plain-text HTTP error bodies and falls back to the status line for blank or non-protocol bodies', async () => {
     const schema = z.object({ ok: z.boolean() });
 
@@ -323,32 +321,6 @@ describe('HTTP error parsing, request identity, capability guard, and sharing er
       code: 'workspace_access_denied',
       message: 'Workspace access denied.',
       path: ['workspaceId'],
-    });
-  });
-
-  it('throws CapabilityRequiredError with the missing flag when require is called before refresh', () => {
-    const client = createCoreClient({
-      baseUrl: 'https://core.test',
-      fetch: async () =>
-        Response.json({
-          protocolVersion: PROTOCOL_VERSION,
-          capabilities: ['core.questions'],
-          eventFamilies: [],
-        }),
-    });
-
-    expect(client.capabilities.snapshot()).toBeNull();
-    let caught: unknown;
-    try {
-      client.capabilities.require('core.questions');
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(CapabilityRequiredError);
-    expect(caught).toMatchObject({
-      name: 'CapabilityRequiredError',
-      capability: 'core.questions',
-      message: 'Capability is not supported by the active NanoCore server: core.questions',
     });
   });
 });

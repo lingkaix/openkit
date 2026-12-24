@@ -50,7 +50,6 @@ Workspace snapshot capture and verification use the composed JSON operations. `c
 - `client.operations[id]`: the `runtime.*` configuration editor and reload operations.
 - `client.operations[id]`: the `provider-subscription.*` operations for fixed provider inventory plus provider-scoped account, device-code login, logout, quota, and auto-top-up routes. Quota and auto-top-up omit missing percentages and monetary fields rather than inferring zero; a successful quota with no percentage is Provider did not report usage.
 - `client.auth.email`: Better Auth registration by invitation with `completeRegistration`, email sign-up, sign-in, sign-out, and `getSession` reads. The session read validates the active user or returns null when no session exists; it supplies identity when administrator Workspace discovery contains multiple owners.
-- `client.capabilities`: `refresh`, `snapshot`, `supports`, and `require` helpers over `/api/meta`.
 - `client.operations`: Canonical Agent inventory, detail and health refresh operations.
 - `client.operations['attention.list']`: definition-derived unified Human Attention read model with one selector object.
 
