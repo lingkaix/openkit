@@ -1,6 +1,6 @@
 import { ApiCallError, type CoreClient, parseWorkspaceSharingError } from '@openkit/core-client';
 import { useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
@@ -229,9 +229,22 @@ export function useWorkspaceMemberManagement() {
       effectiveWorkspace?.accessCause === 'administrator') &&
     effectiveWorkspace.workspace.kind !== 'personal';
 
+  // The invitations panel unmounts when this refusal removes the Workspace from the list.
+  // Keep the message on the Account page until the person starts another sharing action.
+  const [actionRefusal, setActionRefusal] = useState<{
+    readonly message: string;
+    readonly workspaceId: string;
+  } | null>(null);
+
   function refreshAccess(error: WorkspaceSharingFailure) {
     if (needsAccessCheck(error)) {
       void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+    }
+  }
+
+  function rememberAccessRefusal(error: WorkspaceSharingFailure, workspaceId: string) {
+    if (error.message === 'Workspace access denied.') {
+      setActionRefusal({ message: error.message, workspaceId });
     }
   }
 
@@ -251,7 +264,9 @@ export function useWorkspaceMemberManagement() {
           throw safeSharingFailure(error);
         }
       },
+      onMutate: () => setActionRefusal(null),
       onError: async (error, workspaceId) => {
+        rememberAccessRefusal(error, workspaceId);
         refreshAccess(error);
         if (error.code === 'unknown') {
           await queryClient.invalidateQueries({
@@ -306,7 +321,9 @@ export function useWorkspaceMemberManagement() {
           : current
       );
     },
+    onMutate: () => setActionRefusal(null),
     onError: (error, variables) => {
+      rememberAccessRefusal(error, variables.workspaceId);
       refreshAccess(error);
       if (error.code === 'unknown')
         void queryClient.invalidateQueries({
@@ -359,7 +376,9 @@ export function useWorkspaceMemberManagement() {
           : current
       );
     },
+    onMutate: () => setActionRefusal(null),
     onError: (error, variables) => {
+      rememberAccessRefusal(error, variables.workspaceId);
       refreshAccess(error);
       if (error.code === 'unknown')
         void queryClient.invalidateQueries({
@@ -423,7 +442,9 @@ export function useWorkspaceMemberManagement() {
       }
     },
     onSuccess: ({ workspace }) => settleOwnership(workspace),
-    onError: (error) => {
+    onMutate: () => setActionRefusal(null),
+    onError: (error, variables) => {
+      rememberAccessRefusal(error, variables.workspaceId);
       refreshAccess(error);
       if (error.code === 'unknown')
         void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
@@ -452,6 +473,7 @@ export function useWorkspaceMemberManagement() {
   });
 
   return {
+    actionRefusal,
     createInvitation,
     sendInvitation(inviteeEmail: string, onSuccess: () => void) {
       if (

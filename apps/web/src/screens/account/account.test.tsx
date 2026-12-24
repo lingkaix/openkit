@@ -2842,6 +2842,38 @@ describe('selected-Workspace member management', () => {
       expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
     }
   );
+
+  it('keeps the access denial after the refused Workspace leaves the list', async () => {
+    let accessEnded = false;
+    const createWorkspaceInvitation = vi.fn().mockImplementation(async () => {
+      accessEnded = true;
+      throw new ApiCallError(403, 'Workspace access denied.', {
+        code: 'workspace_access_denied',
+      });
+    });
+    const { client, listAuthorizedWorkspaces } = makeSharingClient({
+      methods: { createWorkspaceInvitation },
+    });
+    listAuthorizedWorkspaces.mockImplementation(async () =>
+      accessEnded ? { items: [] } : OWNER_WORKSPACES
+    );
+    useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' });
+    renderApp('/settings/account', client);
+
+    await screen.findByText(/Workspace access:/i);
+    const invitations = screen.getByRole('region', { name: 'Workspace invitations' });
+    const email = await within(invitations).findByRole('textbox', { name: /invitee email/i });
+    await userEvent.type(email, EMAIL);
+    await userEvent.click(
+      within(invitations).getByRole('button', { name: /create invitation|invite/i })
+    );
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Workspace access denied.');
+    expect(await screen.findByText(/No Workspace selected/)).toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: /invitee email/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(EMAIL)).not.toBeInTheDocument();
+    expect(createWorkspaceInvitation).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('account-level My invitations', () => {
