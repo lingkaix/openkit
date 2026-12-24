@@ -41,7 +41,7 @@ function guardedExecution({ cwd, command, env, coverage }) {
 
 const runErrors = `--reporter=${fileURLToPath(new URL('./vitest-run-errors.mjs', import.meta.url))}`;
 
-// For 0.2.0-rc.6 a missed threshold is reported and fails nothing. The values stay in the packages.
+// A missed threshold is reported and fails nothing. The values stay in the packages.
 const thresholdsReportOnly = [
   '--coverage.thresholds.lines=0',
   '--coverage.thresholds.functions=0',
