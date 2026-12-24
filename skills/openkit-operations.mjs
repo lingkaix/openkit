@@ -539,6 +539,13 @@ export const operationExclusions = [
       'The CLI has no event subscription mode; bounded durable reads and workspace.archive-download remain available.',
     owner: 'legacy:docs/specs/20260910-agent_operator_skill.md',
   },
+  {
+    source: 'core-projection',
+    name: 'subscribeWorkspaceTurnOutcomes',
+    reason:
+      'The CLI has no event subscription mode; thread.dashboard and turn.read answer how each Turn ended.',
+    owner: 'legacy:docs/specs/20260910-agent_operator_skill.md',
+  },
 ];
 
 /**
