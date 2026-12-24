@@ -47,7 +47,7 @@ Root `package.json` owns every repository command below:
 - **Composites:** `pnpm run verify:l0-l2` (and alias `pnpm verify`), `pnpm run verify:release` (`verify:l0-l2` + `test:e2e:nano` + `test:smoke`), `pnpm run verify:full` (`verify:release` + `test:e2e:web`).
 - **Native Rust scopes:** NanoHost tests run through `apps/nanohost` Cargo targets (see `apps/nanohost/README.md` and `docs/cookbooks/openshell-upgrade.md`); Retrieval Kernel builds follow `packages/retrieval-kernel/README.md`.
 
-The ignored Linux test `epoch_runtime::epoch_coordinator::tests::nhc_imp_5o_private_member_resolver_mount_drives_real_dns` is **unqualified**. It needs an authorized isolated root environment with network and mount namespace privileges, bind mounts, loopback configuration and a free `127.0.0.1:53` UDP socket in the private namespace. Ordinary Cargo results give no privileged coverage. See the [NanoHost commands and historical evidence](../../apps/nanohost/README.md#commands).
+The ignored Linux test `epoch_runtime::epoch_coordinator::tests::nhc_imp_5o_private_member_resolver_mount_drives_real_dns` is **unqualified**. It needs an authorized isolated root environment with network and mount namespace privileges, bind mounts, loopback configuration and a free `127.0.0.1:53` UDP socket in the private namespace. Ordinary Cargo results give no privileged coverage. See the [NanoHost commands](../../apps/nanohost/README.md#commands).
 
 Record the tested Git revision, command and exit status for `pnpm check:repo`. The final Test Anything Protocol (TAP) counts cover only the last suite. The chain prints its exit status and stops at the first failed command. Credit only checks that ran.
 
