@@ -161,6 +161,31 @@ describe('the storage of a Worker', () => {
     expect(host.storages).toBe(1);
   });
 
+  it('is given to no new work of a person who may not read the Thread of that work any more', async () => {
+    // A-POL-71, A-STO-99
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const threadOf = async (person: Person, name: string): Promise<string> => {
+      const place = { workspaceId, name, visibility: 'workspace' };
+      return ok(await core.call('thread.create', place, person.session)).id;
+    };
+    const closed = await threadOf(owner, 'Closed later');
+    const task = await startTask(core, workspaceId, administrator, closed);
+    expect((await endOfTask(core, host, task, administrator)).status).toBe('completed');
+    const [{ storageRef, revision }] = await seenBy(core, administrator);
+    await restrictThread(core, workspaceId, owner, { target: closed, readers: [member] });
+    expect(await seenBy(core, administrator)).toEqual([]);
+
+    const threadId = await threadOf(administrator, 'Other work');
+    const choice = { kind: 'selected', purpose: 'work', storageRef, expectedRevision: revision };
+    const input = { workspaceId, threadId, input: 'Go on there.', workerStorageChoice: choice };
+    const { turn } = ok(await core.call('task.start', input, administrator.session));
+    const next = { workspaceId, threadId, turnId: turn.id };
+    const end = await endOfTask(core, host, next, administrator);
+    expect(end).toMatchObject({ status: 'failed', error: { code: 'worker_storage_unavailable' } });
+    expect(host.turns).toHaveLength(1);
+  });
+
   it('is given to new work only when that person did all the work in it', async () => {
     // A-STO-81
     const { workspaceId, administrator, owner, member } = seed.team;
