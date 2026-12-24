@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 const root = process.cwd();
-const { addOpaqueGateway } = await import(
+const { addOpaqueGateway, artifactSource, assertSbom } = await import(
   pathToFileURL(join(root, 'scripts/release-sbom.mjs')).href
 );
 const native = {
@@ -135,6 +135,47 @@ test('opaque Gateway projection refuses invalid targets, malformed artifact hash
       () => addOpaqueGateway(bom(), { release, platform }),
       Error,
       'Unreviewed opaque vendor version must refuse'
+    );
+  }
+});
+
+test('the reviewed vendor entry is found beside the packages that the Gateway binary lists itself', () => {
+  const crate = (name) => ({
+    type: 'library',
+    name,
+    version: '0.1.10',
+    purl: `pkg:cargo/${name}@0.1.10`,
+    'bom-ref': `pkg:cargo/${name}@0.1.10`,
+  });
+  for (const platform of ['linux/amd64', 'linux/arm64']) {
+    const identity = {
+      kind: 'archive',
+      id: 'nanohost',
+      platform,
+      sha: 'b'.repeat(40),
+      reference: `sha256:${'c'.repeat(64)}`,
+    };
+    const inventory = {
+      ...bom(),
+      metadata: {
+        properties: [
+          {
+            name: 'openkit:artifact-source',
+            value: artifactSource(identity.kind, identity.id, platform),
+          },
+          { name: 'openkit:platform', value: platform },
+          { name: 'openkit:source-commit', value: identity.sha },
+          { name: 'openkit:artifact-reference', value: identity.reference },
+        ],
+      },
+      components: [crate('openshell-gateway'), crate('nanohost')],
+    };
+    const complete = addOpaqueGateway(inventory, { release: releaseFixture(), platform });
+    assert.equal(assertSbom(complete, identity), complete);
+    assert.throws(
+      () => assertSbom(inventory, identity),
+      /opaque Gateway coverage/u,
+      'The crate of the same name must not stand for the reviewed vendor entry'
     );
   }
 });
