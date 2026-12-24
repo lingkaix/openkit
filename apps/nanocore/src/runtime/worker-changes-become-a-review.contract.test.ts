@@ -3,8 +3,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { openWorkspaceDb } from '../storage/db.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { recordWorkspaceApplyPlanInDb } from '../storage/workspace-apply-plan-records.js';
+import { recordWorkspaceApplyResult } from '../storage/workspace-apply-result-records.js';
 import { parseWorkspaceCandidateDiff } from '../storage/workspace-candidate-diff.js';
+import {
+  recordWorkspaceInputSnapshot,
+  recordWorkspaceMaterializationRecord,
+} from '../storage/workspace-materialization-records.js';
+import { recordWorkspaceSyncReview } from '../storage/workspace-stage-review-records.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
@@ -694,5 +702,179 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
         )
       ).id
     ).toBe(applyResultId);
+  }, 120_000);
+
+  it('fails closed on workspace sync records whose producing Thread cannot be determined (B3 + S-2)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner, member, administrator } = seed.team;
+    const now = new Date().toISOString();
+    const inputSnapshotId = 'wis_orphan_unknown_01';
+    const materializationId = 'wmr_orphan_unknown_01';
+    const changeSetId = 'wcs_orphan_unknown_01';
+    const reviewId = 'wsr_orphan_unknown_01';
+    const applyPlanId = 'wsp_orphan_unknown_01';
+    const applyResultId = 'war_orphan_unknown_01';
+    const artifactId = allocateEntityId('ar');
+
+    // Seed orphan sync records with no collection, no artifact origin, and no Thread evidence.
+    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    try {
+      const tx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).all(...params) as T[],
+        run: (sql: string, ...params: unknown[]) => wsDb.sqlite.prepare(sql).run(...params),
+      };
+      recordWorkspaceInputSnapshot(tx, {
+        id: inputSnapshotId,
+        workspaceId,
+        resourceId: 'work-slot:orphan',
+        resourceKind: 'filesystem',
+        strategy: 'filesystem',
+        pathScope: [],
+        writableRoots: [],
+        ignoredPaths: [],
+        generatedFiles: [],
+        base: { commit: null, contentDigest: 'a'.repeat(40) },
+        backend: { kind: 'openshell', label: 'NanoHost Sandbox', capabilitySummary: [] },
+        createdAt: now,
+      });
+      recordWorkspaceMaterializationRecord(tx, {
+        id: materializationId,
+        inputSnapshotId,
+        workspaceId,
+        backendKind: 'openshell',
+        packageSnapshotId: 'pkg_orphan',
+        workerSessionId: 'sbx_orphan',
+        strategy: 'filesystem',
+        materializedRootRef: 'work-slot://orphan',
+        base: { commit: null, contentDigest: 'a'.repeat(40) },
+        policyDigest: `sha256:${'0'.repeat(64)}`,
+        readinessEvidence: [],
+        createdAt: now,
+      });
+      recordWorkspaceSyncReview(wsDb, {
+        item: {
+          artifactId,
+          changeSet: {
+            id: changeSetId,
+            materializationRecordId: materializationId,
+            inputSnapshotId,
+            workspaceId,
+            resourceId: 'work-slot:orphan',
+            strategy: 'filesystem',
+            base: { commit: null, contentDigest: 'a'.repeat(40) },
+            head: { commit: null, contentDigest: 'b'.repeat(40) },
+            changedPaths: [{ path: 'unknown/secret.txt', status: 'added', binary: false }],
+            patch: null,
+            bundle: null,
+            artifactIds: [artifactId],
+            evidenceRefs: [],
+            redaction: { status: 'no-sensitive-content-found', notes: [] },
+            createdAt: now,
+          },
+          patchPayload: null,
+          review: {
+            id: reviewId,
+            changeSetId,
+            workspaceId,
+            status: 'pending',
+            staging: { strategy: 'filesystem_staging', ref: 'orphan-ref' },
+            diffSummary: { filesChanged: 1, additions: 1, deletions: 0 },
+            riskSummary: 'Orphan change with unknown thread.',
+            validation: [],
+            actionCenterRowId: `workspace-review:${reviewId}`,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      });
+      recordWorkspaceApplyPlanInDb(wsDb, {
+        id: applyPlanId,
+        workspaceId,
+        reviewId,
+        changeSetId,
+        strategy: 'filesystem',
+        approvalState: 'approved',
+        plannedWrites: ['unknown/secret.txt'],
+        baselineChecks: [],
+        pathConflicts: [],
+        binaryRisks: [],
+        permissionChanges: [],
+        policyChecks: [],
+        createdAt: now,
+      });
+      recordWorkspaceApplyResult(wsDb, {
+        requestId: randomUUID(),
+        result: {
+          id: applyResultId,
+          workspaceId,
+          reviewId,
+          changeSetId,
+          status: 'applied',
+          appliedPaths: ['unknown/secret.txt'],
+          skippedPaths: [],
+          conflictRecords: [],
+          verification: [],
+          commitIds: [],
+          appliedAt: now,
+        },
+      });
+    } finally {
+      wsDb.sqlite.close();
+    }
+
+    // No user caller (member, owner, or administrator) may read or decide records with unknown Thread.
+    for (const person of [member, owner, administrator]) {
+      expect(
+        ok(await core.call('sync.review-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      expect(
+        ok(await core.call('sync.staged-review-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      expect(
+        ok(await core.call('sync.change-set-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      expect(
+        ok(await core.call('sync.output-manifest-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      expect(
+        ok(await core.call('sync.input-snapshot-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      expect(
+        ok(await core.call('sync.materialization-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      expect(
+        ok(await core.call('sync.apply-plan-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      expect(
+        ok(await core.call('sync.apply-result-list', { workspaceId }, person.session)).items
+      ).toEqual([]);
+      const attention = ok(await core.call('attention.list', { workspaceId }, person.session));
+      expect(
+        attention.items.some(
+          (row: { source?: { reviewId?: string } }) => row.source?.reviewId === reviewId
+        )
+      ).toBe(false);
+      expect([403, 404]).toContain(
+        (await core.call('sync.review-read', { workspaceId, reviewId }, person.session)).status
+      );
+      expect([403, 404]).toContain(
+        (await core.call('sync.apply-result-read', { workspaceId, applyResultId }, person.session))
+          .status
+      );
+      const decideReqId = randomUUID();
+      expect([403, 404]).toContain(
+        (
+          await core.call(
+            'sync.review-decide',
+            { workspaceId, reviewId, decision: 'rejected', requestId: decideReqId },
+            person.session,
+            decideReqId
+          )
+        ).status
+      );
+    }
   }, 120_000);
 });

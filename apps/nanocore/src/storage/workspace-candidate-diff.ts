@@ -644,6 +644,11 @@ export function readCollectionByChangeSetId(
 /**
  * One read-transaction visibility filter for workspace sync records, delegating every Thread check
  * directly to `mayReadThreadRecord`.
+ *
+ * Every real record in the workspace sync tables (collections, change sets, reviews, apply plans,
+ * apply results, output manifests, input snapshots, and materializations) is produced by a Worker
+ * Turn on a Thread. For confidentiality (S-2), any non-Core read of a record whose producing Thread
+ * cannot be determined fails closed.
  */
 export function createWorkspaceSyncVisibilityFilter(
   tx: StorageReadTx,
@@ -662,6 +667,10 @@ export function createWorkspaceSyncVisibilityFilter(
     | {
         readonly byInputSnapshotId: ReadonlyMap<string, readonly string[]>;
         readonly byMaterializationId: ReadonlyMap<string, readonly string[]>;
+        readonly evidenceRefsByChangeSetId: ReadonlyMap<
+          string,
+          readonly { readonly kind: string; readonly ref: string }[]
+        >;
       }
     | undefined;
   let reviewById:
@@ -708,12 +717,18 @@ export function createWorkspaceSyncVisibilityFilter(
     if (changeSetMaps) return changeSetMaps;
     const byInputSnapshotId = new Map<string, string[]>();
     const byMaterializationId = new Map<string, string[]>();
+    const evidenceRefsByChangeSetId = new Map<
+      string,
+      readonly { readonly kind: string; readonly ref: string }[]
+    >();
     const rows = tx.all<{
+      readonly schemaVersion: unknown;
       readonly change_set_id: string;
       readonly input_snapshot_id: string;
       readonly materialization_record_id: string;
+      readonly payload_json: string;
     }>(
-      `SELECT change_set_id, input_snapshot_id, materialization_record_id
+      `SELECT schema_version AS schemaVersion, change_set_id, input_snapshot_id, materialization_record_id, payload_json
        FROM workspace_change_sets
        WHERE workspace_id = ?`,
       workspaceId
@@ -725,8 +740,18 @@ export function createWorkspaceSyncVisibilityFilter(
       const byMat = byMaterializationId.get(row.materialization_record_id) ?? [];
       byMat.push(row.change_set_id);
       byMaterializationId.set(row.materialization_record_id, byMat);
+      const parsed = readRetainedV1(
+        row,
+        () =>
+          JSON.parse(row.payload_json) as {
+            readonly evidenceRefs?: readonly { readonly kind: string; readonly ref: string }[];
+          }
+      );
+      if (Array.isArray(parsed.evidenceRefs) && parsed.evidenceRefs.length > 0) {
+        evidenceRefsByChangeSetId.set(row.change_set_id, parsed.evidenceRefs);
+      }
     }
-    changeSetMaps = { byInputSnapshotId, byMaterializationId };
+    changeSetMaps = { byInputSnapshotId, byMaterializationId, evidenceRefsByChangeSetId };
     return changeSetMaps;
   };
 
@@ -784,7 +809,14 @@ export function createWorkspaceSyncVisibilityFilter(
       }
     }
     const fromEvidence = threadIdsFromEvidence(evidenceRefs);
-    return fromEvidence[0] ?? null;
+    if (fromEvidence[0]) return fromEvidence[0];
+    if (changeSetId) {
+      const fromStoredChangeSet = threadIdsFromEvidence(
+        loadChangeSets().evidenceRefsByChangeSetId.get(changeSetId)
+      );
+      if (fromStoredChangeSet[0]) return fromStoredChangeSet[0];
+    }
+    return null;
   };
 
   const canReadChangeSet = (
@@ -794,7 +826,7 @@ export function createWorkspaceSyncVisibilityFilter(
   ): boolean => {
     if (caller.kind === 'core') return true;
     const threadId = resolveThreadId(changeSetId, artifactIds, evidenceRefs);
-    return threadId === null ? true : canReadThread(threadId);
+    return threadId !== null && canReadThread(threadId);
   };
 
   const canReadReview = (
@@ -807,11 +839,12 @@ export function createWorkspaceSyncVisibilityFilter(
     const resolvedChangeSetId = changeSetId ?? stored?.changeSetId ?? null;
     const resolvedArtifactId = artifactId ?? stored?.artifactId ?? null;
     const threadId = resolveThreadId(resolvedChangeSetId, [resolvedArtifactId]);
-    return threadId === null ? true : canReadThread(threadId);
+    return threadId !== null && canReadThread(threadId);
   };
 
-  const canReadChangeSetIds = (ids: readonly string[] | undefined): boolean => {
-    if (caller.kind === 'core' || !ids || ids.length === 0) return true;
+  const canReadKnownChangeSetIds = (ids: readonly string[] | undefined): boolean => {
+    if (caller.kind === 'core') return true;
+    if (!ids || ids.length === 0) return false;
     return ids.every((id) => canReadChangeSet(id));
   };
 
@@ -820,16 +853,19 @@ export function createWorkspaceSyncVisibilityFilter(
     canReadChangeSet,
     canReadReview,
     canReadInputSnapshot: (inputSnapshotId: string): boolean =>
-      canReadChangeSetIds(loadChangeSets().byInputSnapshotId.get(inputSnapshotId)),
+      canReadKnownChangeSetIds(loadChangeSets().byInputSnapshotId.get(inputSnapshotId)),
     canReadMaterialization: (
       materializationRecordId: string,
       readinessEvidence?: readonly { readonly kind: string; readonly ref: string }[]
     ): boolean => {
       if (caller.kind === 'core') return true;
-      if (!canReadChangeSetIds(loadChangeSets().byMaterializationId.get(materializationRecordId))) {
+      const linkedIds = loadChangeSets().byMaterializationId.get(materializationRecordId);
+      const evidenceThreads = threadIdsFromEvidence(readinessEvidence);
+      if ((!linkedIds || linkedIds.length === 0) && evidenceThreads.length === 0) return false;
+      if (linkedIds && linkedIds.length > 0 && !linkedIds.every((id) => canReadChangeSet(id))) {
         return false;
       }
-      return threadIdsFromEvidence(readinessEvidence).every(canReadThread);
+      return evidenceThreads.every(canReadThread);
     },
     canReadOutputManifest: (manifest: {
       readonly inputSnapshotId: string;
@@ -838,19 +874,23 @@ export function createWorkspaceSyncVisibilityFilter(
       readonly evidenceRefs: readonly { readonly kind: string; readonly ref: string }[];
     }): boolean => {
       if (caller.kind === 'core') return true;
-      if (
-        !canReadChangeSetIds(
-          loadChangeSets().byMaterializationId.get(manifest.materializationRecordId)
-        ) ||
-        !canReadChangeSetIds(loadChangeSets().byInputSnapshotId.get(manifest.inputSnapshotId))
-      ) {
+      const matIds = loadChangeSets().byMaterializationId.get(manifest.materializationRecordId);
+      const inputIds = loadChangeSets().byInputSnapshotId.get(manifest.inputSnapshotId);
+      const artifactThreads = manifest.artifactIds
+        .map((artifactId) => artifactOriginThread(tx, artifactId))
+        .filter((origin): origin is string => typeof origin === 'string' && origin.length > 0);
+      const evidenceThreads = threadIdsFromEvidence(manifest.evidenceRefs);
+      const hasAnyLineage =
+        (matIds !== undefined && matIds.length > 0) ||
+        (inputIds !== undefined && inputIds.length > 0) ||
+        artifactThreads.length > 0 ||
+        evidenceThreads.length > 0;
+      if (!hasAnyLineage) return false;
+      if (matIds && matIds.length > 0 && !matIds.every((id) => canReadChangeSet(id))) return false;
+      if (inputIds && inputIds.length > 0 && !inputIds.every((id) => canReadChangeSet(id))) {
         return false;
       }
-      for (const artifactId of manifest.artifactIds) {
-        const origin = artifactOriginThread(tx, artifactId);
-        if (typeof origin === 'string' && origin.length > 0 && !canReadThread(origin)) return false;
-      }
-      return threadIdsFromEvidence(manifest.evidenceRefs).every(canReadThread);
+      return artifactThreads.every(canReadThread) && evidenceThreads.every(canReadThread);
     },
   };
 }

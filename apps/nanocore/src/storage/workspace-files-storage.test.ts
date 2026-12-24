@@ -101,7 +101,42 @@ function createFilesFixture() {
 
 describe('Files sync storage operations', () => {
   it('records and reads apply plans off-Main and denies unauthorized callers', async () => {
-    const { dataRoot, workspaceId, ownerId, outsiderId, now } = createFilesFixture();
+    const { dataRoot, workspaceId, ownerId, outsiderId, threadId, now } = createFilesFixture();
+    const wsDb = openWorkspaceDb(dataRoot, workspaceId);
+    try {
+      wsDb.sqlite
+        .prepare(
+          `INSERT INTO workspace_change_sets (
+             change_set_id, workspace_id, input_snapshot_id, materialization_record_id,
+             resource_id, strategy, payload_json, created_at, updated_at, schema_version
+           ) VALUES (?, ?, 'wis_01', 'wmr_01', 'res_fs_01', 'filesystem', ?, ?, ?, 1)`
+        )
+        .run(
+          'wcs_change_01',
+          workspaceId,
+          JSON.stringify({
+            id: 'wcs_change_01',
+            workspaceId,
+            inputSnapshotId: 'wis_01',
+            materializationRecordId: 'wmr_01',
+            resourceId: 'res_fs_01',
+            strategy: 'filesystem',
+            base: { commit: null, contentDigest: `sha256:${'0'.repeat(64)}` },
+            head: { commit: null, contentDigest: `sha256:${'1'.repeat(64)}` },
+            changedPaths: [{ path: 'README.md', status: 'modified', binary: false }],
+            patch: null,
+            bundle: null,
+            artifactIds: [],
+            evidenceRefs: [{ kind: 'thread', ref: threadId }],
+            redaction: { status: 'no-sensitive-content-found', notes: [] },
+            createdAt: now,
+          }),
+          now,
+          now
+        );
+    } finally {
+      wsDb.sqlite.close();
+    }
     const ownerCaller = {
       kind: 'user' as const,
       userId: ownerId,
@@ -156,7 +191,7 @@ describe('Files sync storage operations', () => {
   });
 
   it('decides staged Workspace sync reviews off-Main while enforcing the person caller (A3, B2)', async () => {
-    const { dataRoot, workspaceId, ownerId, outsiderId, now } = createFilesFixture();
+    const { dataRoot, workspaceId, ownerId, outsiderId, threadId, now } = createFilesFixture();
     const reviewId = 'wsr_review_off_main_01';
     const changeSetId = 'wcs_change_off_main_01';
     const artifactId = allocateEntityId('ar');
@@ -198,7 +233,7 @@ describe('Files sync storage operations', () => {
             patch: null,
             bundle: null,
             artifactIds: [artifactId],
-            evidenceRefs: [],
+            evidenceRefs: [{ kind: 'thread', ref: threadId }],
             redaction: { status: 'no-sensitive-content-found', notes: [] },
             createdAt: now,
           }),
