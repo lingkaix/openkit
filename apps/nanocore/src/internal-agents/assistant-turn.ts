@@ -334,9 +334,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     recover: async (): Promise<void> => {
       const endLeft = async (history: HistoryScope) => {
         const { turns, damaged } = await listUnfinishedCoreTurns(history);
-        // A damaged Turn holds its own Thread.
-        for (const place of damaged)
-          console.error('turn_record_damaged', { owner: history.owner, ...place });
+        // A Turn that cannot be ended holds only its own Thread.
         for (const turn of turns)
           await end(
             turn,
@@ -352,11 +350,24 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
                   : 'The server stopped before this request had its answer.',
             },
             'interrupted'
+          ).catch((cause) =>
+            logRedactedErrorCause('assistant_turn_not_ended', cause, {
+              threadId: turn.threadId,
+              turnId: turn.id,
+            })
           );
+        return damaged;
       };
-      await endLeft(serverHistory(dataRoot, CORE_CALLER));
-      await recoverWorkspaces(dataRoot, 'assistant-turn-recovery', undefined, (workspaceId) =>
-        endLeft(workspaceHistory(dataRoot, workspaceId, CORE_CALLER))
+      // The recovery of the Workers names each damaged Turn of a Workspace, whoever ran it.
+      for (const place of await endLeft(serverHistory(dataRoot, CORE_CALLER)))
+        console.error('turn_record_damaged', place);
+      await recoverWorkspaces(
+        dataRoot,
+        'assistant-turn-recovery',
+        undefined,
+        async (workspaceId) => {
+          await endLeft(workspaceHistory(dataRoot, workspaceId, CORE_CALLER));
+        }
       );
     },
     /** Waits until every run has ended. `shutdown` has asked them to. */

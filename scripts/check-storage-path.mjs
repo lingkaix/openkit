@@ -59,7 +59,7 @@ const RULES = {
     owners: ['storage/app-database.ts', 'storage/migrate.ts', 'storage/user-database.ts'],
   },
   'test-support': {
-    find: /\bfrom '[^']*\/test-support\//g,
+    find: /\b(?:from|import)\s*\(?\s*'[^']*\/test-support\//g,
     say: 'production code uses no test support; this check does not read those directories',
     owners: [],
   },

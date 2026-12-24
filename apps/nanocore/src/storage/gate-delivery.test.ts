@@ -314,6 +314,7 @@ it('finds the conversation Turn that a stopped process left', async () => {
     captureCoverage: { scope: 'server', value: 'off' },
   });
   expect(await listUnfinishedCoreTurns(core())).toMatchObject({
-    ...{ turns: [{ id: turn.id }], damaged: [] },
+    turns: [{ id: turn.id }],
+    damaged: [],
   });
 });

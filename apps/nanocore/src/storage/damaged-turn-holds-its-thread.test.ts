@@ -46,15 +46,19 @@ afterAll(async () => {
   await provider?.close();
 });
 
-/** Leaves nothing of the stored record of one Turn but its row. Core must have stopped. */
-function damage(dataRoot: string, { workspaceId, turnId }: WorkerTask): void {
+/** Leaves nothing of the stored record of a Turn, or of its Thread, but the row. Core must have stopped. */
+function damage(
+  dataRoot: string,
+  { workspaceId, threadId, turnId }: WorkerTask,
+  record: 'turn' | 'thread' = 'turn'
+): void {
   const live = workspaceLiveDir(dataRoot, workspaceId);
   const database = new Database(workspaceGenerationPath(live, workspaceId, 1), {
     fileMustExist: true,
   });
   const { changes } = database
-    .prepare(`UPDATE control_turns SET record_json = '{}' WHERE id = ?`)
-    .run(turnId);
+    .prepare(`UPDATE control_${record}s SET record_json = '{}' WHERE id = ?`)
+    .run(record === 'turn' ? turnId : threadId);
   database.close();
   expect(changes).toBe(1);
 }
@@ -83,33 +87,39 @@ describe('a Turn that did not end before Core stopped, and whose record is damag
     await next.stop();
   });
 
-  it('holds its own Thread, and the other questions to the Assistant end', async () => {
-    const { workspaceId, owner, member } = team;
-    const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
-    provider.answer = () => ({ text: 'Forty', hold: true });
-    /** A person asks in their private conversation, and the model does not finish its answer. */
-    const ask = async ({ session }: Person, asked: number) => {
-      const open = { workspaceId, name: 'Talk' };
-      const { id: threadId } = ok(await core.call('thread.create', open, session));
-      const question = { workspaceId, threadId, targetRef: ASSISTANT, input: 'What is it?' };
-      void core.call('conversation.submit', question, session).catch(() => undefined);
-      await expect.poll(() => provider.waiting(), { timeout: 20_000 }).toBe(asked);
-      const place = { workspaceId, threadId, limit: 100 };
-      const [{ turnId }] = ok(await core.call('thread.items', place, session)).items;
-      return { workspaceId, threadId, turnId };
-    };
-    const damaged = await ask(owner, 1);
-    const left = await ask(member, 2);
-    await core.kill();
-    provider.answer = () => ({ text: 'Forty-two.' });
-    damage(core.dataRoot, damaged);
+  it.each([
+    ['turn', 'turn_record_damaged'],
+    ['thread', 'assistant_turn_not_ended'],
+  ] as const)(
+    'holds its own Thread, and the other questions to the Assistant end (%s)',
+    async (record, logged) => {
+      const { workspaceId, owner, member } = team;
+      const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+      provider.answer = () => ({ text: 'Forty', hold: true });
+      /** A person asks in their private conversation, and the model does not finish its answer. */
+      const ask = async ({ session }: Person, asked: number) => {
+        const open = { workspaceId, name: 'Talk' };
+        const { id: threadId } = ok(await core.call('thread.create', open, session));
+        const question = { workspaceId, threadId, targetRef: ASSISTANT, input: 'What is it?' };
+        void core.call('conversation.submit', question, session).catch(() => undefined);
+        await expect.poll(() => provider.waiting(), { timeout: 20_000 }).toBe(asked);
+        const place = { workspaceId, threadId, limit: 100 };
+        const [{ turnId }] = ok(await core.call('thread.items', place, session)).items;
+        return { workspaceId, threadId, turnId };
+      };
+      const damaged = await ask(owner, 1);
+      const left = await ask(member, 2);
+      await core.kill();
+      provider.answer = () => ({ text: 'Forty-two.' });
+      damage(core.dataRoot, damaged, record);
 
-    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-    expect(ok(await next.call('turn.read', left, member.session))).toMatchObject({
-      status: 'interrupted',
-    });
-    expect(await next.call('turn.read', damaged, owner.session)).toMatchObject(RECOVERY);
-    expect(next.output()).toMatch(new RegExp(`turn_record_damaged[^}]*${damaged.turnId}`));
-    await next.stop();
-  });
+      const next = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+      expect(ok(await next.call('turn.read', left, member.session))).toMatchObject({
+        status: 'interrupted',
+      });
+      expect(await next.call('turn.read', damaged, owner.session)).toMatchObject(RECOVERY);
+      expect(next.output()).toMatch(new RegExp(`${logged}[^]*${damaged.turnId}`));
+      await next.stop();
+    }
+  );
 });
