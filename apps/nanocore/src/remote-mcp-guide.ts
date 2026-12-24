@@ -42,7 +42,7 @@ Use a Chat for a short question to an assistant of OpenKit. Read conversation.ta
 
 A Task needs a Thread that the whole Workspace can read; if there is none, open one with thread.create and visibility "workspace". Call task_start with the objective, the limits and the inputs. The answer says that the Task was accepted, not that it is done. Read the Turn with turn_read until it ends, with a limit on how long you wait, and read attention.list for what waits for a person. If you disconnect, the Task continues.
 
-When the Turn has ended, show the person its evidence: what turn_read gives, and the Artifacts and reviews of the work from artifact.list and sync.review-list. Start the next Task only after you read this one, and ask the person first when the next step has an effect outside OpenKit or when something waits for a decision.
+When the Turn has ended, show the person its evidence: what turn_read gives, the changed files of the Task reviewed through sync.review-list (non-Git Workspace changes; Git sources are read-only via sync.turn-changes), and each version review of an Artifact through artifact.review-list with the artifactId from artifact.list. A person decides these reviews in OpenKit, not the agent. Start the next Task only after you read this one, and ask the person first when the next step has an effect outside OpenKit or when something waits for a decision.
 
 ## Work on a Goal
 
@@ -54,7 +54,7 @@ Stop at each of these points and tell the person what to look at in OpenKit:
 2. A linked Turn ended. Review that one step: read the Turn with its own threadId, and compare its evidence with the Plan.
 3. A completion waits for acceptance. Show what the evidence proves and what stays unresolved. Only the person accepts it.
 
-There is no operation that pauses or resumes a Goal. Its Coordinator works again by itself after each change or decision, so after a stop read goal.read again and continue from what it shows. The intent belongs to the person, who changes it in OpenKit. When the person asks you to end the Goal, use goal.cancel, with the changeRevision that you just read as expectedRevision. An approved Plan gives you no permission for anything else.
+There is no operation that pauses or resumes a Goal. Its Coordinator works again by itself after each change or decision, so after a stop read goal.read again and continue from what it shows. The intent belongs to the person, who changes it in OpenKit. When the person asks you to end the Goal, use goal.cancel, with the changeRevision that you just read as expectedRevision; if work is still running, Core refuses it and the person must confirm the cancellation in OpenKit Web. An approved Plan gives you no permission for anything else.
 
 ## Leave decisions to the person
 
