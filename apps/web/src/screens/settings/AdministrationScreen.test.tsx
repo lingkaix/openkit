@@ -545,7 +545,10 @@ describe('Administration', () => {
   });
 
   it('keeps an existing administration conversation visible while the first dashboard read is still in flight', async () => {
-    const fixture = timelineFixture(QUICK_CHAT.id, ADMIN_THREAD.id);
+    const fixture = timelineFixture(
+      'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28',
+      'th_00000000-0000-79b7-9009-e76cfeceddee'
+    );
     const turnId = 'tu_00000000-0000-7e13-bcb6-acb21b36a45c';
     const timeline = fixture.page([
       fixture.run(1, turnId, [
@@ -558,8 +561,10 @@ describe('Administration', () => {
     const dashboardReady = new Promise<void>((resolve) => {
       releaseDashboard = resolve;
     });
-    const getThreadDashboard = vi.fn(() =>
-      dashboardReady.then(() => fixture.dashboard([fixture.run(1, turnId, [])]))
+    const getThreadDashboard = vi.fn().mockImplementation(() =>
+      dashboardReady.then(() => ({
+        turns: [{ id: turnId, status: 'completed', items: [] }],
+      }))
     );
     renderScreen(
       makeClient(
