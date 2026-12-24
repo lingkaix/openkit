@@ -436,6 +436,8 @@ export class OutsideHost {
   openImages = 0;
   /** Whether the Host answers what Core asks about a storage. */
   answersStorage = true;
+  /** Whether the Host answers after it removed a storage. Otherwise it removes it, and says nothing. */
+  reportsRemovals = true;
   /** How many Sandboxes this Host says it can run at a time. */
   capacity: 1 | 2 = 1;
   /** What the Worker software in the image says it can do. */
@@ -622,6 +624,11 @@ export class OutsideHost {
           continue;
         }
         if (kind === 'storage' && object.want === 'run' && !this.answersStorage) {
+          this.#unanswered.add(object.id);
+          continue;
+        }
+        if (kind === 'storage' && object.want === 'run' && !this.reportsRemovals) {
+          if (spec.operation === 'purge') this.#storage(spec);
           this.#unanswered.add(object.id);
           continue;
         }

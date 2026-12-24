@@ -1,8 +1,6 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   arrangeActionRules,
@@ -81,16 +79,10 @@ const withSources =
   };
 
 /** A person gives a Thread one more Task. A refusal shows what the Turns before it still hold. */
-async function goOn(
-  core: Core,
-  host: OutsideHost,
-  threadId: string,
-  more: object = {},
-  person = seed.team.owner
-) {
-  const { workspaceId, administrator } = seed.team;
+async function goOn(core: Core, host: OutsideHost, threadId: string, more: object = {}) {
+  const { workspaceId, administrator, owner } = seed.team;
   const input = { workspaceId, threadId, input: 'Go on.', ...more };
-  const reply = await core.call('task.start', input, person.session);
+  const reply = await core.call('task.start', input, owner.session);
   if (reply.status > 299) {
     const held = await core.call('administration.cleanup-read', {}, administrator.session);
     const did = host.reported.slice(-12).join(', ');
@@ -108,16 +100,11 @@ async function outcomeOf(core: Core, host: OutsideHost, task: WorkerTask) {
 }
 
 /** A person gives one more Task, in the same Thread when the case names one, and waits for its end. */
-async function work(
-  core: Core,
-  host: OutsideHost,
-  threadId?: string,
-  more: object = {},
-  person = seed.team.owner
-) {
+async function work(core: Core, host: OutsideHost, threadId?: string, more: object = {}) {
+  const { workspaceId, owner } = seed.team;
   const task = threadId
-    ? await goOn(core, host, threadId, more, person)
-    : await startTask(core, seed.team.workspaceId, person);
+    ? await goOn(core, host, threadId, more)
+    : await startTask(core, workspaceId, owner);
   return outcomeOf(core, host, task);
 }
 
@@ -286,95 +273,6 @@ describe('the storage of a Thread', () => {
     expect(storageOf(turn)).toBe(storageOf(first.turn));
     expect(resumeOf(turn)).toMatchObject({ locator: first.turn.lineage.launchId });
   });
-
-  /** A Thread whose storage the Host has, and for which Core planned Sandboxes that were never made. */
-  async function withSandboxesNeverMade(planned: number, person = seed.team.owner) {
-    const { core, host } = await openWorkers(seed);
-    const { threadId } = await work(core, host, undefined, {}, person);
-    host.creates = false;
-    for (let count = 0; count < planned; count += 1)
-      expect((await work(core, host, threadId, {}, person)).end.status).toBe('failed');
-    expect(host.turns).toHaveLength(1);
-    expect(host.storages).toBe(1);
-    return { core, host };
-  }
-
-  /** The owner of a Workspace archives it and deletes it for good. */
-  async function deleteWorkspace(core: Core) {
-    const { workspaceId, owner } = seed.team;
-    const call = async (operation: string, input: object = {}) =>
-      ok(await core.call(operation, input, owner.session));
-    await call('workspace.archive', { workspaceId });
-    const { items } = await call('workspace.list');
-    const { registryRevision: expectedRegistryRevision } = items.find(
-      ({ workspace }: { workspace: { id: string } }) => workspace.id === workspaceId
-    );
-    const confirmation = `permanently-delete-workspace:${workspaceId}:${expectedRegistryRevision}`;
-    await call('workspace.delete', { workspaceId, expectedRegistryRevision, confirmation });
-  }
-
-  /** The Host removes the storage of the deleted Workspace, before Core stops to ask for it. */
-  const isGone = (host: OutsideHost) =>
-    expect.poll(() => host.storages, { timeout: 60_000 }).toBe(0);
-
-  it.each([0, 1, 2])(
-    'can be read and removed after %i Sandboxes that the Host never made',
-    async (planned) => {
-      // A-FLT-50, A-POL-69
-      const { workspaceId, administrator } = seed.team;
-      const { core, host } = await withSandboxesNeverMade(planned, administrator);
-      const call = async (operation: string, input: object = {}) =>
-        ok(await core.call(operation, { workspaceId, ...input }, administrator.session));
-      const { items } = await call('worker-environment.list');
-      expect(items).toHaveLength(1);
-      const [{ storageRef, revision: expectedRevision }] = items;
-      const { storage } = await call('worker-environment.status', { storageRef });
-      expect(storage).toMatchObject({ state: 'available', attachment: null });
-      expect(storage.targets).not.toHaveLength(0);
-
-      const confirmation = workerEnvironmentPurgeConfirmation({ storageRef, expectedRevision });
-      const requestId = randomUUID();
-      const purge = { workspaceId, storageRef, expectedRevision, confirmation, requestId };
-      const session = administrator.session;
-      for (const _ of ['the request', 'its repeat']) {
-        const reply = await core.call('worker-environment.purge', purge, session, requestId);
-        expect(ok(reply)).toMatchObject({ outcome: 'purged', environment: null });
-      }
-      expect(host.storages).toBe(0);
-      expect((await call('worker-environment.list')).items).toEqual([]);
-    }
-  );
-
-  it.each([0, 1])(
-    'is removed from the Host with its Workspace, after %i Sandboxes that the Host never made',
-    async (planned) => {
-      // W8, V5, V7
-      const { core, host } = await withSandboxesNeverMade(planned);
-      await deleteWorkspace(core);
-      await isGone(host);
-    },
-    120_000
-  );
-
-  it('is removed from a Host that was away when a person deleted the Workspace', async () => {
-    // W8, V5, V7
-    const { core, host } = await withSandboxesNeverMade(0);
-    await host.disconnect();
-    await deleteWorkspace(core);
-    await host.connect();
-    await isGone(host);
-  }, 120_000);
-
-  it('is removed also when Core stopped before the Host could remove it', async () => {
-    // W8, V5, V7
-    const { core, host } = await withSandboxesNeverMade(0);
-    await host.disconnect();
-    await deleteWorkspace(core);
-    await core.stop();
-    await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-    await host.connect();
-    await isGone(host);
-  }, 120_000);
 
   it('is free again after a Turn that ended while it waited for the Host', async () => {
     const { core, host } = await openWorkers(seed);

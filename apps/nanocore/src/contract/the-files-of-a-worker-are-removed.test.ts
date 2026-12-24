@@ -1,0 +1,302 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  startCore,
+} from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  endOfTask,
+  type OutsideHost,
+  openWorkers,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+/*
+ * The files that Workers wrote stay in a storage on the Host. An administrator can remove one storage,
+ * and the deletion of a Workspace removes all of them.
+ */
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+let everybody: Readonly<Record<'administrator' | 'owner' | 'member', Person>>;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  everybody = seed.team;
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+/** These people give Tasks in one Thread. The Host made the Sandbox of the first one only. */
+async function storageOf(people: readonly Person[]) {
+  const { workspaceId } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  let threadId: string | undefined;
+  for (const person of people) {
+    const task = await startTask(core, workspaceId, person, threadId);
+    expect((await endOfTask(core, host, task, person)).status).toBe('completed');
+    threadId = task.threadId;
+  }
+  expect(host.storages).toBe(1);
+  return { core, host, threadId: threadId as string };
+}
+
+/** Plans Sandboxes for the storage of a Thread that the Host never makes. */
+async function planInVain(
+  { core, host, threadId }: Awaited<ReturnType<typeof storageOf>>,
+  person: Person,
+  count: number
+) {
+  host.creates = false;
+  for (let planned = 0; planned < count; planned += 1) {
+    const task = await startTask(core, seed.team.workspaceId, person, threadId);
+    expect((await endOfTask(core, host, task, person)).status).toBe('failed');
+  }
+  host.creates = true;
+}
+
+/** The storages that one person sees in the Workspace. */
+async function seenBy(core: Core, { session }: Person) {
+  const { workspaceId } = seed.team;
+  return ok(await core.call('worker-environment.list', { workspaceId }, session)).items;
+}
+
+/** One request of a person to remove a storage. */
+function removalOf({ storageRef, revision }: { storageRef: string; revision: number }) {
+  const { workspaceId } = seed.team;
+  const requestId = randomUUID();
+  const expectedRevision = revision;
+  const confirmation = workerEnvironmentPurgeConfirmation({ storageRef, expectedRevision });
+  const input = { workspaceId, storageRef, expectedRevision, confirmation, requestId };
+  return (core: Core, { session }: Person) =>
+    core.call('worker-environment.purge', input, session, requestId);
+}
+
+describe('the storage of a Worker', () => {
+  it.each([
+    ['only the administrator worked', ['administrator'], 0],
+    ['another person worked', ['member'], 0],
+    ['two people worked, and Sandboxes were never made', ['owner', 'member'], 2],
+  ] as const)('can be removed by an administrator when %s', async (_who, people, planned) => {
+    // A-FLT-50, A-POL-69, A-STO-81
+    const { workspaceId, administrator } = seed.team;
+    const work = people.map((name) => everybody[name]);
+    const opened = await storageOf(work);
+    const { core, host } = opened;
+    await planInVain(opened, work[0], planned);
+
+    const [storage, ...others] = await seenBy(core, administrator);
+    expect(others).toEqual([]);
+    const { storageRef } = storage;
+    const read = { workspaceId, storageRef };
+    const { storage: found } = ok(
+      await core.call('worker-environment.status', read, administrator.session)
+    );
+    expect(found).toMatchObject({ state: 'available', attachment: null });
+    expect(found.targets).not.toHaveLength(0);
+
+    const remove = removalOf(storage);
+    for (const _ of ['the request', 'its repeat'])
+      expect(ok(await remove(core, administrator))).toMatchObject({
+        ...{ outcome: 'purged', environment: null },
+      });
+    expect(host.storages).toBe(0);
+    expect(await seenBy(core, administrator)).toEqual([]);
+  });
+
+  it('is removed by nobody who is no administrator, also when this person alone worked in it', async () => {
+    // A-POL-69
+    const { administrator, owner, member } = seed.team;
+    const { core, host } = await storageOf([owner]);
+    const [storage] = await seenBy(core, administrator);
+    for (const person of [owner, member])
+      expect((await removalOf(storage)(core, person)).status).toBe(403);
+    expect(host.storages).toBe(1);
+    expect(await seenBy(core, administrator)).toEqual([storage]);
+  });
+
+  it('stays while a Worker works in it', async () => {
+    // A-STO-81
+    const { workspaceId, administrator, member } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const task = await startTask(core, workspaceId, member);
+    const worker = await workerTurn(host, task);
+    const [storage] = await seenBy(core, administrator);
+    const refused = await removalOf(storage)(core, administrator);
+    expect(refused).toMatchObject({ status: 409, body: { code: 'purge_blocked' } });
+    expect(host.storages).toBe(1);
+    worker.say('The work is done.');
+    await worker.finish();
+    expect((await endOfTask(core, host, task, member)).status).toBe('completed');
+  });
+
+  it('is hidden from an administrator who may not read a Thread that used it', async () => {
+    // A-POL-30, A-STO-81
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const { core, host, threadId } = await storageOf([owner, member]);
+    const [storage] = await seenBy(core, administrator);
+    await restrictThread(core, workspaceId, owner, { target: threadId, readers: [member] });
+    expect(await seenBy(core, administrator)).toEqual([]);
+    const { storageRef } = storage;
+    const read = { workspaceId, storageRef };
+    for (const reply of [
+      await core.call('worker-environment.status', read, administrator.session),
+      await removalOf(storage)(core, administrator),
+    ])
+      expect(reply).toMatchObject({ status: 404, body: { code: 'not_found' } });
+    expect(host.storages).toBe(1);
+  });
+
+  it('is given to new work only when that person did all the work in it', async () => {
+    // A-STO-81
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const { core, host, threadId: first } = await storageOf([member]);
+    const place = { workspaceId, name: 'Other work', visibility: 'workspace' };
+    /** A person begins a Thread in the storage of the first one, or in one that was never there. */
+    const beginThere = async (person: Person, change = (ref: string) => ref) => {
+      const { storageRef, revision } = (await seenBy(core, administrator)).at(-1);
+      const workerStorageChoice = {
+        ...{ kind: 'selected', purpose: 'work', storageRef: change(storageRef) },
+        expectedRevision: revision,
+      };
+      const { id: threadId } = ok(await core.call('thread.create', place, person.session));
+      const input = { workspaceId, threadId, input: 'Go on there.', workerStorageChoice };
+      const { turn } = ok(await core.call('task.start', input, person.session));
+      return endOfTask(core, host, { workspaceId, threadId, turnId: turn.id }, person);
+    };
+    const refused = { status: 'failed', error: { code: 'worker_storage_unavailable' } };
+    const teammate = await beginThere(administrator);
+    expect(teammate).toMatchObject(refused);
+    // The answer tells nothing about the work of the other person.
+    const nothing = await beginThere(administrator, (ref) => ref.replace(/.{12}$/, '0'.repeat(12)));
+    const { code, message } = teammate.error;
+    expect(nothing.error).toMatchObject({ code, message });
+    expect(host.turns).toHaveLength(1);
+    expect(await beginThere(member)).toMatchObject({ status: 'completed', error: null });
+
+    const more = await startTask(core, workspaceId, owner, first);
+    expect((await endOfTask(core, host, more, owner)).status).toBe('completed');
+    expect(host.storages).toBe(1);
+    for (const person of [member, owner]) expect(await beginThere(person)).toMatchObject(refused);
+    expect(host.turns).toHaveLength(3);
+  });
+});
+
+describe('the deletion of a Workspace', () => {
+  /** The owner archives the Workspace and gets one request that deletes it for good. */
+  async function deletionOf(core: Core) {
+    const { workspaceId, owner } = seed.team;
+    const { session } = owner;
+    ok(await core.call('workspace.archive', { workspaceId }, session));
+    const { items } = ok(await core.call('workspace.list', {}, session));
+    const { registryRevision: expectedRegistryRevision } = items.find(
+      ({ workspace }: { workspace: { id: string } }) => workspace.id === workspaceId
+    );
+    const confirmation = `permanently-delete-workspace:${workspaceId}:${expectedRegistryRevision}`;
+    const input = { workspaceId, expectedRegistryRevision, confirmation };
+    const requestId = randomUUID();
+    return async (running: Core) =>
+      ok(await running.call('workspace.delete', input, session, requestId)).deletion.phase;
+  }
+  const startAgain = ({ dataRoot }: Core) =>
+    startCore({ dataRoot, mode: 'server', identified: true });
+
+  it.each([0, 1])(
+    'removes the storages of its Workers, also after %i Sandboxes that the Host never made',
+    async (planned) => {
+      // A-STO-99, A-STO-101
+      const opened = await storageOf([seed.team.owner]);
+      const { core, host } = opened;
+      await planInVain(opened, seed.team.owner, planned);
+      const phaseOf = await deletionOf(core);
+      await phaseOf(core);
+      await expect.poll(() => phaseOf(core), { timeout: 30_000 }).toBe('cleaned');
+      expect(host.storages).toBe(0);
+    }
+  );
+
+  it.each([
+    ['is away then', async (core: Core) => core],
+    // An earlier version of Core left a storage in the same state.
+    [
+      'is away until Core started again',
+      async (core: Core) => {
+        await core.stop();
+        return startAgain(core);
+      },
+    ],
+  ])(
+    'removes them from a Host that %s',
+    async (_when, before) => {
+      // A-STO-99, A-STO-101
+      const { core, host } = await storageOf([seed.team.owner]);
+      await host.disconnect();
+      const phaseOf = await deletionOf(core);
+      expect(await phaseOf(core)).toBe('deleted');
+      const running = await before(core);
+      await host.connect();
+      await expect.poll(() => phaseOf(running), { timeout: 60_000 }).toBe('cleaned');
+      expect(host.storages).toBe(0);
+    },
+    120_000
+  );
+
+  it.each([
+    [
+      'the connection ends',
+      async (core: Core, host: OutsideHost) => {
+        await host.disconnect();
+        host.reportsRemovals = true;
+        await host.connect();
+        return core;
+      },
+    ],
+    [
+      'the Host ends',
+      async (core: Core, host: OutsideHost) => {
+        host.reportsRemovals = true;
+        await host.restart();
+        return core;
+      },
+    ],
+    [
+      'Core and the Host end',
+      async (core: Core, host: OutsideHost) => {
+        await core.kill();
+        await host.disconnect();
+        host.reportsRemovals = true;
+        const next = await startAgain(core);
+        await host.restart();
+        return next;
+      },
+    ],
+  ])(
+    'ends also when %s after the removal and before Core knows of it',
+    async (_what, lose) => {
+      // A-STO-99, A-STO-101
+      const { core, host } = await storageOf([seed.team.owner]);
+      host.reportsRemovals = false;
+      const phaseOf = await deletionOf(core);
+      expect(await phaseOf(core)).toBe('deleted');
+      await expect.poll(() => host.storages, { timeout: 30_000 }).toBe(0);
+      expect(await phaseOf(core)).toBe('deleted');
+      const running = await lose(core, host);
+      await expect.poll(() => phaseOf(running), { timeout: 90_000 }).toBe('cleaned');
+    },
+    180_000
+  );
+});
