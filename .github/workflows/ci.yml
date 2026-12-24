@@ -503,6 +503,8 @@ jobs:
     env:
       # Incremental artifacts are never reused here and exhaust runner disk.
       CARGO_INCREMENTAL: "0"
+      # Every case and guard runs; only the collection of coverage is off (docs/decisions/20261224-rc6_ci_collects_no_coverage.md).
+      OPENKIT_CI_COVERAGE: "off"
     permissions:
       contents: read
       packages: read
@@ -636,6 +638,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Bound hung installs while retaining every in-case test deadline.
     timeout-minutes: 120
+    env:
+      # Without collected coverage the merge proves that every case ran exactly once and passed.
+      OPENKIT_CI_COVERAGE: "off"
     permissions:
       contents: read
       packages: read

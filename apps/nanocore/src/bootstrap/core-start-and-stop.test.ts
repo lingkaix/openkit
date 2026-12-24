@@ -1,16 +1,8 @@
 // openkit-test-platform: posix
 import { open, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import {
-  copyRoot,
-  disposeCores,
-  fixtureRoot,
-  startCore,
-  stopCaseCores,
-} from '../test-support/core-process.js';
-
-afterEach(stopCaseCores);
+import { afterAll, describe, expect, it } from 'vitest';
+import { copyRoot, disposeCores, fixtureRoot, startCore } from '../test-support/core-process.js';
 
 afterAll(disposeCores);
 

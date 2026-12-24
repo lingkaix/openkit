@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BirdApp } from '../test-support/app-actions.js';
 import { type ActionRule, arrangeActionRules } from '../test-support/conversation-policy.js';
 import {
@@ -13,7 +13,6 @@ import {
   removeMember,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   type ModelProvider,
@@ -29,8 +28,6 @@ import {
   type Issue,
   issueToken,
 } from '../test-support/outside-agent.js';
-
-afterEach(stopCaseCores);
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 /** The model with which the administrator prepares a change of the Policy. */

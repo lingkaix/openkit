@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { setTimeout } from 'node:timers/promises';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -15,6 +16,7 @@ import {
 } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  endOfTask,
   type OutsideHost,
   openWorkers,
   seedWorkers,
@@ -51,23 +53,26 @@ afterEach(async () => {
   await expect.poll(() => provider.waiting()).toBe(0);
 });
 
-/** A person watches the live events of one Turn from its first event. */
+/** A person watches the live events of one Turn from its first event, until the page is closed. */
 async function watch(
   turn: { workspaceId: string; threadId: string; turnId: string },
-  { session }: Person
+  { session }: Person,
+  page = new AbortController()
 ) {
   const response = await core.send(
     `/api/workspaces/${turn.workspaceId}/threads/${turn.threadId}/events?turnId=${turn.turnId}&since=0`,
-    { method: 'GET' },
+    { method: 'GET', signal: page.signal },
     session
   );
   expect(response.status).toBe(200);
-  const seen = { text: '', ended: false };
+  const seen: { text: string; ended: boolean; failure?: unknown } = { text: '', ended: false };
   void (async () => {
     const decoder = new TextDecoder();
     for await (const chunk of response.body!) seen.text += decoder.decode(chunk, { stream: true });
     seen.ended = true;
-  })().catch(() => {});
+  })().catch((error) => {
+    seen.failure = error;
+  });
   return seen;
 }
 
@@ -75,22 +80,29 @@ async function watch(
 async function askAndWatch(person: Person) {
   const { workspaceId } = team;
   const { session } = person;
+  const page = new AbortController();
   const input = `Question ${randomUUID()}`;
   const { id: threadId } = ok(
     await core.call('thread.create', { workspaceId, name: 'Question' }, session)
   );
-  const reply = core.call(
-    'conversation.submit',
-    { workspaceId, threadId, input, targetRef: 'internal-role:assistant' },
+  const reply = core.send(
+    '/api/app/operations/conversation.submit',
+    {
+      headers: { 'content-type': 'application/json', 'x-openkit-request-id': randomUUID() },
+      body: JSON.stringify({ workspaceId, threadId, input, targetRef: 'internal-role:assistant' }),
+      signal: page.signal,
+    },
     session
   );
+  // A page that is closed gets no answer.
+  reply.catch(() => undefined);
   await expect.poll(() => provider.waiting(), { timeout: 20_000 }).toBe(1);
   const { items } = ok(
     await core.call('thread.items', { workspaceId, threadId, limit: 100 }, session)
   );
   const { turnId } = items.find((item: { text?: string }) => item.text === input);
   const turn = { workspaceId, threadId, turnId };
-  return { turn, reply, seen: await watch(turn, person) };
+  return { turn, reply, page, seen: await watch(turn, person, page) };
 }
 
 /** The last record of a stream, which alone tells a reader that the Turn is over. */
@@ -120,6 +132,44 @@ describe('a person who watches a running Turn of the Assistant', () => {
   });
 });
 
+describe('a person who closes the page while the work runs', () => {
+  it('finds the complete answer of the Assistant later', async () => {
+    // A-FLT-85
+    const { turn, page } = await askAndWatch(team.owner);
+    page.abort();
+    // Core learns of a closed connection a moment later, and the answer must outlive that moment.
+    await setTimeout(1000);
+    expect(provider.waiting()).toBe(1);
+    provider.settle('complete');
+
+    const { session } = team.owner;
+    const status = async () => ok(await core.call('turn.read', turn, session)).status;
+    await expect.poll(status, { timeout: 20_000 }).toBe('completed');
+    const { workspaceId, threadId } = turn;
+    const { items } = ok(await core.call('thread.items', { workspaceId, threadId }, session));
+    expect(JSON.stringify(items)).toContain(ANSWER);
+  });
+
+  it('finds the complete answer of a Worker later', async () => {
+    // A-FLT-85
+    const { workspaceId, owner } = team;
+    host.worker = async (turn) => turn.start();
+    const task = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, task);
+    const page = new AbortController();
+    const seen = await watch(task, owner, page);
+    await expect.poll(() => seen.text).not.toBe('');
+    page.abort();
+    await setTimeout(1000);
+
+    worker.say(ANSWER);
+    accepted(await worker.finish());
+    const ended = await endOfTask(core, host, task, owner);
+    expect(ended).toMatchObject({ status: 'completed', error: null });
+    expect(JSON.stringify(ended.items)).toContain(ANSWER);
+  });
+});
+
 describe('two people who watch the same running Worker', () => {
   it('learn how it ended, but the one who was removed meanwhile receives nothing more', async () => {
     // A-POL-23, A-POL-26, A-PRT-42
@@ -140,6 +190,8 @@ describe('two people who watch the same running Worker', () => {
       event: 'turn.completed',
       data: { turn: { status: 'completed' } },
     });
-    expect(memberSees.text).toBe(before);
+    // Core ends the stream of the one who was removed, so nothing can still be on its way.
+    await expect.poll(() => memberSees.ended, { timeout: 20_000 }).toBe(true);
+    expect(memberSees).toEqual({ text: before, ended: true });
   });
 });

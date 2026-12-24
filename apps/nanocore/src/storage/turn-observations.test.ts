@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
@@ -12,9 +11,10 @@ import {
   recordTurnObservation,
 } from '../runtime/turn-observations.js';
 import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { endTurn } from '../runtime/work-history-writes.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { startPrivateTurn } from './test-support/running-turn.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
@@ -74,38 +74,12 @@ const listed = async (turnId: string) =>
   (await listTurnObservations(as(OWNER), turnId))!.observations;
 
 /** A running Turn in a private Thread, admitted with this capture setting. */
-async function runningTurn(value: 'on' | 'off' | 'unknown' = 'on') {
-  const owner = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
-  const thread = await createThread(as(OWNER), {
-    id: allocateEntityId('th'),
-    owner,
-    name: 'A Thread',
-    preview: 'A Thread',
-    status: 'active',
-    entryPath: 'conversation',
-    visibility: 'private',
-    privateOwnerUserId: OWNER.userId,
-    createdAt: TIME,
-    updatedAt: TIME,
-  } as never);
-  const turn = await createTurn(as(OWNER), {
-    turn: {
-      id: allocateEntityId('tu'),
-      owner,
-      threadId: thread.id,
-      triggerActor: { kind: 'user', id: OWNER.userId },
-      error: null,
-      configVersion: null,
-      startedAt: null,
-      completedAt: null,
-      durationMs: null,
-    },
-    preview: 'Do it',
-    start: true,
-    ...(value === 'unknown' ? {} : { captureCoverage: { scope: 'server', value } }),
-  });
-  return turn;
-}
+const runningTurn = (value: 'on' | 'off' | 'unknown' = 'on') =>
+  startPrivateTurn(
+    as(OWNER),
+    OWNER.userId,
+    value === 'unknown' ? undefined : { scope: 'server', value }
+  );
 
 const seen = (id: string, text = 'seen', obs: 'nanocore' | 'worker-shim' = 'nanocore') => ({
   id,
@@ -181,7 +155,8 @@ it('fills a Turn to the last observation, says what crossed, and lets the Turn g
   const { units: rows } = TURN_OBSERVATION_LIMITS;
   const many = Array.from({ length: rows }, (_, n) => seen(`o${n}`));
   expect(await recordAll(core, id, many)).toBe('open');
-  expect((await cutoffOf(id)).requiredFeatures).toBeUndefined();
+  const { requiredFeatures: ofEachTurn } = await cutoffOf(id);
+  expect(ofEachTurn).toEqual(['openkit.turn-knowledge.v1']);
   expect((await listTurnObservations(as(OWNER), id))!.truncation).toBeNull();
   expect(await recordAll(core, id, [many[0]!])).toBe('known');
   expect(await recordAll(core, id, [seen('crossing')])).toBe('full');
@@ -193,6 +168,7 @@ it('fills a Turn to the last observation, says what crossed, and lets the Turn g
     tail: 'unknown',
   };
   const requiredFeatures = [
+    ...ofEachTurn,
     'openkit.work-observations.v1',
     'openkit.work-observations.truncation.v1',
   ];

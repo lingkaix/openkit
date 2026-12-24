@@ -205,6 +205,7 @@ The following table mirrors the required features in the shared registry. The re
 | `agent.resource-catalog.v1` | active | Workspace export includes the Skill, MCP, and Agent Plugin portable catalog projection. |
 | `audit.retention.legal-hold` | active | Audit retention is controlled by a legal-hold policy. |
 | `openkit.turn-files.given.v1` | active | The bytes of the files that a Turn names lie beside another Turn, which its fileInputsTurn names. |
+| `openkit.turn-knowledge.v1` | active | A Turn names the retrieval trace, with its digest, of everything that it was given of Knowledge. |
 | `openkit.work-observations.v1` | active | Turn-scoped work observations, restricted content publication and exact portable reference closure. |
 | `openkit.work-observations.truncation.v1` | active | A Turn states that its record of observations is incomplete, with one bounded omission summary. |
 | `openkit.server-threads.v1` | active | Thread, Turn and Item history has an immutable Server owner without a Workspace anchor. |

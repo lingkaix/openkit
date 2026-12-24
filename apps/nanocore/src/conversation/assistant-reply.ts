@@ -1,5 +1,5 @@
-import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { Item, Thread, Turn } from '@openkit/protocol';
+import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import type { Thread, Turn } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -13,13 +13,17 @@ import {
   selectRoleModel,
 } from '../internal-agents/assistant-answer.js';
 import { createAssistantTools } from '../internal-agents/assistant-tools.js';
-import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
+import type {
+  AssistantRun,
+  AssistantTurns,
+  MaintenanceOutcome,
+} from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createHistoryReader } from '../internal-agents/history-tool.js';
-import { InternalAgentProviderError } from '../internal-agents/internal-agent-loop.js';
-import { internalContextDigest } from '../internal-agents/rolling-context.js';
+import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { createSkillReadTool } from '../internal-agents/skill-tool.js';
-import { assertTurnRetrievalTracesCurrent } from '../knowledge/knowledge-retrieval.js';
+import { openGivenKnowledge, recordGivenPages } from '../knowledge/knowledge-given.js';
+import { OVERVIEW_PAGE_ID } from '../knowledge/notebook-pages.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
@@ -88,6 +92,8 @@ export function createAssistantReplies(
       signal: callSignal,
       queryContext: { threadId: thread.id, turnId: turn.id },
     });
+    const knowledge = openGivenKnowledge({ ...history, signal }, thread.id, actor.userId);
+    const running = knowledge.follow({ threadId: thread.id, turnId: turn.id });
     const reader = createHistoryReader({
       turnId: turn.id,
       outputThreadId: thread.id,
@@ -98,7 +104,28 @@ export function createAssistantReplies(
           use({ ...workspaceHistory(dataRoot, workspaceId, caller), signal: callSignal })
         );
       },
+      openGiven: (readable) => openGivenKnowledge(readable, thread.id, actor.userId),
+      recordGiven: async (query, pages) => {
+        const asker = {
+          scope: { ...history, signal },
+          actor: actorRef,
+          serverId: services.deploymentId,
+          caller: 'assistant' as const,
+          work: { threadId: thread.id, turnId: turn.id },
+        };
+        // The answers that rest on them are published already.
+        running.ignore(await recordGivenPages(asker, query, pages));
+      },
     });
+    const invokeAsPerson = async (id: JsonOperationId, value: unknown, callSignal: AbortSignal) => {
+      const result = await invoke(id, value, asPerson(callSignal));
+      const told = id === 'knowledge.tell' ? 'workspace' : id === 'memory.tell' ? 'user' : null;
+      if (told) {
+        const { notebookRevision, outcome } = result as MaintenanceOutcome;
+        if (outcome === 'published') running.published(told, notebookRevision);
+      }
+      return result;
+    };
     const outcome = await answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef,
@@ -118,7 +145,7 @@ export function createAssistantReplies(
         turnId: turn.id,
         privateConversation: thread.visibility === 'private',
         // Each call is admitted again, and never counts as one that a person made.
-        invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
+        invoke: invokeAsPerson,
         history: reader.tool,
         handoff: work.tools,
         skill: createSkillReadTool({
@@ -128,7 +155,12 @@ export function createAssistantReplies(
               ?.resources?.skillIds ?? [],
           invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
         }),
-      }),
+      }).map(
+        (tool): AgentTool => ({
+          ...tool,
+          execute: (value, options) => running.call(() => tool.execute(value, options)),
+        })
+      ),
       // The question says it all when the model adds nothing to its proposal.
       readAnswer: (messages) =>
         lastAnswerText(messages) ||
@@ -142,28 +174,33 @@ export function createAssistantReplies(
             403
           );
       },
-      readEvidence: async (items: readonly Item[], readSignal: AbortSignal) => {
-        const turns = [
-          ...new Map(
-            items.map((item) => [item.turnId, { threadId: item.threadId, turnId: item.turnId }])
-          ).values(),
-        ];
-        try {
-          const traces = await assertTurnRetrievalTracesCurrent(
-            { ...history, signal: readSignal },
-            turns,
-            actor.userId
-          );
-          return internalContextDigest({ version: 1, entries: traces });
-        } catch (error) {
-          throw new InternalAgentProviderError(
-            'internal_agent_context_source_unavailable',
-            error instanceof OperationError
-              ? 'Required internal context source verification failed: assertKnowledgeRetrievalTraceReadable.'
-              : 'Required internal context source verification failed: readTurnRetrievalTraces.',
-            { cause: error }
-          );
-        }
+      staleAnswer: async () => {
+        const changes = await running.stale();
+        if (changes.length === 0) return null;
+        const named = changes.slice(0, 10);
+        const names = named
+          .map(({ pageId }) => (pageId === OVERVIEW_PAGE_ID ? 'the overview' : `"${pageId}"`))
+          .join(', ');
+        return {
+          // A page that is gone cannot be read again.
+          remind: changes.some(({ state }) => state === 'withdrawn')
+            ? null
+            : () => {
+                running.told(named);
+                return `These Knowledge pages were changed after you got them: ${names}. Ask Knowledge or Memory about them again. Then answer from what they say now.`;
+              },
+          refusal: refused(
+            'knowledge_changed',
+            `Knowledge behind this answer was changed or removed while the Assistant wrote it: ${names}. Send the message again.`
+          ),
+        };
+      },
+      readEvidence: async (items) => {
+        const places = new Map(
+          items.map(({ threadId, turnId }) => [turnId, { threadId, turnId }] as const)
+        );
+        const known = await knowledge.knowledgeOf(places.values());
+        return [...known].map(([turnId, given]) => ({ turnId, ...given }));
       },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === 'context_permission_denied'

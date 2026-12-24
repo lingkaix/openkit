@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, stopCaseCores } from '../test-support/core-process.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -15,8 +15,6 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
-
-afterEach(stopCaseCores);
 
 const AGENT_FILE = 'agents/codex.agent.jsonc';
 

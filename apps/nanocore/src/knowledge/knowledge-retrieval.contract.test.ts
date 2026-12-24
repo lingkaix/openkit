@@ -2,7 +2,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -11,12 +11,9 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { page } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 /* What a person finds in the notebook of a Workspace, by the promises of docs/core/knowledge.md. */
 

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { prepareNativeCredentialHelper } from '../../tests/support/native-credential-helper.mjs';
 import { buildControlStoreWorker, buildFileWorker } from './scripts/build-control-store-worker.mjs';
+import { rewriteTestBuildSourceMaps } from './src/test-support/test-build-source-maps.mjs';
 
 /** Compile the single generic off-Main storage worker once per Vitest invocation. */
 export default async function setup() {
@@ -63,6 +64,9 @@ export default async function setup() {
       target: 'node24',
       format: 'esm',
       logLevel: 'warning',
+      // The shipped build stays without these maps. Coverage reads only this temporary test build.
+      sourcemap: true,
+      sourcesContent: true,
     }),
     buildControlStoreWorker(join(root, 'dist', 'storage', 'storage-worker-entry.bundle.mjs')),
     buildFileWorker(join(root, 'dist', 'storage', 'file-worker-entry.bundle.mjs')),
@@ -77,4 +81,5 @@ export default async function setup() {
       outfile: join(root, 'dist', 'storage', 'file-worker-entry.mjs'),
     }),
   ]);
+  rewriteTestBuildSourceMaps(join(root, 'dist'));
 }

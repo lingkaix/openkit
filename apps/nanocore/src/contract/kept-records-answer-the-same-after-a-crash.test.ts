@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -15,7 +15,6 @@ import {
   partOfSetup,
   runningCore,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { DiscordSender } from '../test-support/discord-sender.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -49,8 +48,6 @@ import {
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 /** One public read, and a text by which its reply shows the record that a case wrote. */
 interface Kept {

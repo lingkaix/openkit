@@ -1,17 +1,14 @@
 // openkit-test-platform: posix
 import { join } from 'node:path';
-import { afterAll, afterEach, expect, it } from 'vitest';
+import { afterAll, expect, it } from 'vitest';
 import {
   disposeCores,
   fixtureRoot,
   ok,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { openOperator } from '../test-support/stored-credentials.js';
-
-afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

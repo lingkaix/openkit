@@ -2,19 +2,17 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Reply,
+  runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { openNotebook } from '../test-support/notebook.js';
-
-afterEach(stopCaseCores);
 
 /* The people of a Workspace name pages that nobody changes without a Review. */
 
@@ -27,6 +25,11 @@ beforeAll(async () => {
   team = await seedTeam();
   core = await start();
   notebook = openNotebook(() => core, team.workspaceId, team.owner);
+});
+
+// A case that changes the protection starts Core again, and that Core ends with the case.
+beforeEach(async () => {
+  core = await runningCore(core);
 });
 
 afterAll(disposeCores);

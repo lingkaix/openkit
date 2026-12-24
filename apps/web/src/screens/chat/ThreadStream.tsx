@@ -1450,6 +1450,37 @@ export function ThreadStream({
   useEffect(() => {
     if (missingRequest) void refreshDashboard({ cancelRefetch: false });
   }, [missingRequest, refreshDashboard]);
+  const windowHasRuns = Boolean(windowRuns?.length);
+  const dashboardHasTurns = (dashboard?.turns.length ?? 0) > 0;
+  const [dashboardCaughtUp, setDashboardCaughtUp] = useState(false);
+  const dashboardCatchUpScope = `${workspaceId}:${threadId}`;
+  const dashboardCatchUpScopeRef = useRef(dashboardCatchUpScope);
+  if (dashboardCatchUpScopeRef.current !== dashboardCatchUpScope) {
+    dashboardCatchUpScopeRef.current = dashboardCatchUpScope;
+    if (dashboardCaughtUp) setDashboardCaughtUp(false);
+  }
+  // The timeline window can learn a run before the dashboard poll. Read the
+  // dashboard once for that first window so the first paint has the names and
+  // the divider. A later window change must keep the runs already on screen.
+  // A timeline that the dashboard never lists still paints after that read.
+  useEffect(() => {
+    if (!windowHasRuns || dashboardHasTurns || live.isError || !dashboard || dashboardCaughtUp)
+      return;
+    let cancelled = false;
+    void refreshDashboard({ cancelRefetch: false }).finally(() => {
+      if (!cancelled) setDashboardCaughtUp(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    dashboard,
+    dashboardCaughtUp,
+    dashboardHasTurns,
+    live.isError,
+    refreshDashboard,
+    windowHasRuns,
+  ]);
   if (holdContent) {
     return (
       <div className="flex min-h-dvh flex-col gap-5" aria-busy="true">
@@ -1812,11 +1843,13 @@ export function ThreadStream({
     chromeOutside && chromeHost && chrome ? createPortal(chrome, chromeHost) : chrome;
   const inlineLens: LensName = phone ? 'work' : lens;
 
-  // The timeline window can learn a finished run before the dashboard poll.
-  // Painting then shows placeholder names, and the later dashboard read moves the list.
-  // Keep the empty conversation until that dashboard read is here.
+  // A dashboard that has not answered yet is loading, not an empty conversation.
   const awaitingDashboard =
-    Boolean(windowRuns?.length) && (dashboard?.turns.length ?? 0) === 0 && !live.isError;
+    windowHasRuns &&
+    Boolean(dashboard) &&
+    !dashboardHasTurns &&
+    !live.isError &&
+    !dashboardCaughtUp;
 
   if ((groups.length === 0 || awaitingDashboard) && !live.isError) {
     if (unavailableTurn)

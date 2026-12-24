@@ -1,9 +1,9 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { appendFile, cp, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -18,7 +18,6 @@ import {
   runRestoreCommand,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -29,12 +28,11 @@ import {
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import {
   type ContentRead,
+  IMPORTED_BYTES,
   page,
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -93,16 +91,20 @@ async function filesIn(root: string): Promise<string[]> {
     .map(({ parentPath, name }) => join(parentPath, name));
 }
 
-/** The largest database and the largest other file of a backup that hold accepted content. */
+/** The largest database of a backup, and the file that holds the bytes of the imported file. */
 async function contentFiles(root: string): Promise<string[]> {
   const largest = new Map<boolean, { readonly path: string; readonly size: number }>();
   for (const path of await filesIn(root)) {
     const bytes = await readFile(path);
     const database = bytes.subarray(0, 15).toString() === 'SQLite format 3';
-    if (!database && !content.some(({ marker }) => bytes.includes(marker))) continue;
+    if (!database && !bytes.includes(IMPORTED_BYTES)) continue;
     if (bytes.length > (largest.get(database)?.size ?? -1))
       largest.set(database, { path: relative(root, path), size: bytes.length });
   }
+  expect([...largest.keys()].sort(), 'a database and a file with imported bytes').toEqual([
+    false,
+    true,
+  ]);
   return [...largest.values()].map(({ path }) => path);
 }
 
@@ -171,7 +173,6 @@ describe('a backup of the whole deployment', () => {
   it.each(['changed', 'missing'])('is refused when one of its files is %s', async (how) => {
     // A-FLT-58, A-STO-31
     const paths = await contentFiles(made.backupRoot);
-    expect(paths).not.toEqual([]);
     for (const path of paths) {
       const target = await workCopy();
       const file = join(target.backupRoot, path);
@@ -184,6 +185,26 @@ describe('a backup of the whole deployment', () => {
       expect(retry.code, retry.output).toBe(0);
     }
   });
+
+  it.each(['changed', 'missing'])(
+    'is not called intact by the running server when one of its files is %s',
+    async (how) => {
+      // A-FLT-58
+      const core = await start(await copyRoot(made.dataRoot));
+      const backupId = basename(made.backupRoot);
+      const backupRoot = join(`${core.dataRoot}.backups`, backupId);
+      await cp(made.backupRoot, backupRoot, { recursive: true, preserveTimestamps: true });
+      ok(await call(core, 'backup.verify', { backupId }));
+      for (const path of await contentFiles(backupRoot)) {
+        const file = join(backupRoot, path);
+        const original = await readFile(file);
+        await (how === 'changed' ? appendFile(file, 'x') : unlink(file));
+        const reply = await call(core, 'backup.verify', { backupId });
+        expect(reply.status, `${path}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
+        await writeFile(file, original);
+      }
+    }
+  );
 
   it('is not made of a deployment with a damaged database, and the refusal names what is damaged', async () => {
     // A-STO-34, A-STO-30
@@ -342,25 +363,34 @@ describe('a backup of the whole deployment', () => {
     }
   });
 
-  it.each([20, 60, 120])(
-    'that a crash interrupts after %i ms does not stop the next start, and is never restored as complete',
-    async (delay) => {
+  it.each([
+    ['interrupts after 20 ms', 20],
+    ['interrupts after 60 ms', 60],
+    ['interrupts after 120 ms', 120],
+    ['follows at once', undefined],
+  ])(
+    'that a crash %s does not stop the next start, and is restored whole or refused',
+    async (_when, delay) => {
       // A-FLT-57, A-FLT-59
       const dataRoot = await copyRoot(made.dataRoot);
       let core = await start(dataRoot);
       const answer = call(core, 'backup.create', {}).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      await (delay === undefined ? answer : new Promise((resolve) => setTimeout(resolve, delay)));
       await core.kill();
-      const completed = (await answer)?.status === 200;
+      const reply = await answer;
+      const acknowledged = reply?.status === 200 ? ok(reply).backupId : undefined;
       core = await start(dataRoot);
       expect(await readContent(core)).toEqual(original);
       await core.stop();
       const backups = `${dataRoot}.backups`;
-      for (const name of existsSync(backups) ? await readdir(backups) : []) {
+      const names = existsSync(backups) ? await readdir(backups) : [];
+      if (delay === undefined) expect(acknowledged).toBeDefined();
+      if (acknowledged !== undefined) expect(names).toContain(acknowledged);
+      for (const name of names) {
         const target = join(dirname(dataRoot), `restored-${name}`);
         const { code } = await restore({ backupRoot: join(backups, name), dataRoot: target });
         // A backup that Core never reported as complete is either whole or refused.
-        if (completed) expect(code).toBe(0);
+        if (name === acknowledged) expect(code).toBe(0);
         if (code !== 0) {
           expect(await filesIn(target)).toEqual([]);
           continue;

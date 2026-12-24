@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -9,11 +9,8 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
-
-afterEach(stopCaseCores);
 
 const NAME = 'Shared siskin';
 

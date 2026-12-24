@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { createGate, getGate } from '../runtime/gate.js';
@@ -32,6 +32,7 @@ import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
   recoverWorkspaceLifecyclesOffMain,
+  stopWorkspaceLifecycles,
   unarchiveWorkspaceOffMain,
 } from '../workspace-lifecycle-service.js';
 import { createWorkspaceOperations } from '../workspace-operations.js';
@@ -39,6 +40,7 @@ import { createWorkspaceOffMain } from '../workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
+  withWorkspacePublisherGate,
 } from '../workspace-snapshot-service.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -687,6 +689,144 @@ it('W5 resumes after boot before the T13 deadline without a new archive command'
     { id: item.id, status: 'failed', error: expect.stringContaining('unknown') },
   ]);
 }, 10000);
+
+/** Lets the next pass begin, and keeps its step `op` from the storage until `release`. */
+function holdNextPass(op: string = workspaceStorageOperations.ops.drainWorkspaceWork.op) {
+  const client = getCoreStorageClient(dataRoot);
+  const { promise: begun, resolve: begin } = Promise.withResolvers<void>();
+  const { promise: released, resolve: release } = Promise.withResolvers<void>();
+  const write = client.write.bind(client);
+  const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+    if (args[1].op === op) {
+      begin();
+      await released;
+    }
+    return write(...args);
+  });
+  onTestFinished(() => writes.mockRestore());
+  return { begun, release };
+}
+
+describe('the stop of Core', () => {
+  const endOf = (turnId: string) => endTurn(history(), turnId, { outcome: 'completed' });
+
+  function startCoreWork() {
+    const shutdown = new AbortController();
+    return { shutdown, recovered: recoverWorkspaceLifecyclesOffMain(dataRoot, shutdown.signal) };
+  }
+
+  /** Starts the background work, and archives while these Turns still have an open call. */
+  async function archiveDuring(...turnIds: readonly string[]) {
+    const { shutdown, recovered } = startCoreWork();
+    await recovered;
+    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    for (const turnId of turnIds) expect((await getTurn(history(), turnId)).completedAt).toBeNull();
+    return shutdown;
+  }
+
+  /** Stops the background work while a pass is held, and tells whether that waited for the pass. */
+  async function stopDuring(pass: ReturnType<typeof holdNextPass>, shutdown: AbortController) {
+    await pass.begun;
+    shutdown.abort();
+    let hasStopped = false;
+    const stopped = stopWorkspaceLifecycles(dataRoot).then(() => {
+      hasStopped = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const waited = !hasStopped;
+    pass.release();
+    await stopped;
+    return waited;
+  }
+
+  it.each([
+    [
+      'the end of its Turn',
+      async () => {
+        const { turnId } = await openCall();
+        const shutdown = await archiveDuring(turnId);
+        const pass = holdNextPass();
+        await endOf(turnId);
+        return { pass, shutdown };
+      },
+    ],
+    [
+      'the time limit of its Turn',
+      async () => {
+        const { turnId } = await openCall();
+        const abortDeadlineAt = new Date(Date.now() + 2_500).toISOString();
+        await cancelTurn(history(), turnId, { outcome: 'interrupted', abortDeadlineAt });
+        const shutdown = await archiveDuring(turnId);
+        return { pass: holdNextPass(), shutdown };
+      },
+    ],
+    [
+      'the start of Core',
+      async () => {
+        const { turnId } = await openCall();
+        (await archiveDuring(turnId)).abort();
+        await shutdownAllCoreStorageClients();
+        await endOf(turnId);
+        const pass = holdNextPass();
+        return { pass, shutdown: startCoreWork().shutdown };
+      },
+    ],
+  ])('waits for a pass over an archive that %s woke', async (_what, wake) => {
+    const { pass, shutdown } = await wake();
+    expect(await stopDuring(pass, shutdown)).toBe(true);
+    // The storage closes after the stop, so the pass has done its last write before.
+    expect(await lifecycleState()).toBe('archived');
+  });
+
+  it('does not wait for other work that keeps a pass from its begin', async () => {
+    const { turnId } = await openCall();
+    const shutdown = await archiveDuring(turnId);
+    const { promise: released, resolve: release } = Promise.withResolvers<void>();
+    const other = withWorkspacePublisherGate(dataRoot, workspaceId, () => released);
+    await endOf(turnId);
+    shutdown.abort();
+    await stopWorkspaceLifecycles(dataRoot);
+    release();
+    await other;
+    // The pass gets its turn now and leaves the archive to the next start.
+    await withWorkspacePublisherGate(dataRoot, workspaceId, async () => undefined);
+    expect(await lifecycleState()).toBe('archiving');
+  });
+
+  it('begins no removal of a deleted Workspace, and the next start removes it', async () => {
+    await stageDeletion();
+    await shutdownAllCoreStorageClients();
+    const { lifecycleArchiveDelete, goneWorkspaceRecord } = workspaceStorageOperations.ops;
+    const deletion = holdNextPass(lifecycleArchiveDelete.op);
+    expect(await stopDuring(deletion, startCoreWork().shutdown)).toBe(true);
+    const place = join(dataRoot, 'workspaces', workspaceId);
+    expect(await lifecycleState()).toBe('deleted');
+    expect(existsSync(place)).toBe(true);
+
+    await shutdownAllCoreStorageClients();
+    const removal = holdNextPass(goneWorkspaceRecord.op);
+    expect(await stopDuring(removal, startCoreWork().shutdown)).toBe(true);
+    expect(existsSync(place)).toBe(false);
+  });
+
+  it('leaves nothing that a Turn can wake, and the next start goes on with the archive', async () => {
+    const [first, second] = [await openCall(), await openCall()];
+    const shutdown = await archiveDuring(first.turnId, second.turnId);
+    const pass = holdNextPass();
+    const listens = vi.spyOn(getCoreStorageClient(dataRoot), 'onTurnStreamGrowth');
+    onTestFinished(() => listens.mockRestore());
+    await endOf(first.turnId);
+    await stopDuring(pass, shutdown);
+    // This pass still found the second Turn, and nobody may wait for it any more.
+    expect(listens).not.toHaveBeenCalled();
+    await endOf(second.turnId);
+    expect(await lifecycleState()).toBe('archiving');
+
+    await shutdownAllCoreStorageClients();
+    await startCoreWork().recovered;
+    expect(await lifecycleState()).toBe('archived');
+  });
+});
 
 it.each(['pruned', 'expired', 'missing original'] as const)(
   'archive replay fails closed on %s proof before another W4',

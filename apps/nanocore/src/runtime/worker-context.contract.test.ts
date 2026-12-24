@@ -7,7 +7,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, stopCores } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
   type OutsideHost,
@@ -151,6 +155,51 @@ describe('a Worker', () => {
     );
     expect(given.text(selected?.packagePath)).toContain('walnut oil');
     expect(given.overview).toMatch(/^<knowledge_overviews>.*<\/knowledge_overviews>$/s);
+    expect(given.overview).toContain('"truncated":false');
+  });
+
+  it('A-POL-59: tells the Assistant that an answer of a Worker rests on an overview that says something else', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { call, work } = await openThread(core, host);
+    const writeOverview = async (line: string) => {
+      const { notebookRevision: baseRevision } = await call('knowledge.notebook.list');
+      const content = `---\nokf_version: "0.2"\n---\n# Overview\n\n${line}\n`;
+      const changes = [{ path: 'index.md', content }];
+      await call('knowledge.notebook.update', { baseRevision, summary: 'Change it.', changes });
+    };
+    const talk = await call('thread.create', { name: 'Talk', visibility: 'private' });
+    /** What the Assistant finds of the answer when a person asks for it. */
+    const found = async () => {
+      let result: unknown;
+      provider.answer = (request) => {
+        result = lastToolResult(request);
+        const query = 'cobalt';
+        return result === undefined
+          ? { toolCalls: [{ name: 'thread_history_read', arguments: { query } }] }
+          : { text: 'Read.' };
+      };
+      await call('conversation.submit', {
+        ...{ threadId: talk.id, targetRef: 'internal-role:assistant', input: 'What color is it?' },
+      });
+      const { items } = result as { items: { text: string; knowledge?: object }[] };
+      return items.map(({ text, knowledge }) => ({ text, knowledge }));
+    };
+
+    await writeOverview('The gate is painted in cobalt.');
+    const works = host.worker;
+    host.worker = async (turn) => {
+      await turn.start();
+      turn.say('The gate is cobalt.');
+      await turn.finish();
+    };
+    const { given } = await work('Which color has the gate?');
+    host.worker = works;
+    expect(given.overview).toContain('cobalt');
+    const text = 'The gate is cobalt.';
+    expect(await found()).toEqual([{ text }]);
+    await writeOverview('The gate is not painted.');
+    const pages = [{ notebook: 'workspace', pageId: 'index', state: 'changed' }];
+    expect(await found()).toEqual([{ text, knowledge: { pages } }]);
   });
 
   it('gets nothing of a closed conversation through the notebook', async () => {

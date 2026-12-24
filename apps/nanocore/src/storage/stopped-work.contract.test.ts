@@ -1,14 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  startCore,
-  stopCaseCores,
-} from '../test-support/core-process.js';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   completeTurn,
@@ -24,8 +18,6 @@ import {
 } from '../test-support/outside-host.js';
 import { DEFAULT_IDEMPOTENCY_TTL_MS } from './core-write-operation-table.js';
 import { coreDbPath } from './fs-layout.js';
-
-afterEach(stopCaseCores);
 
 /* The anchors are in docs/core/fault-tolerance.md, docs/core/sandboxes.md and docs/core/policy.md. */
 

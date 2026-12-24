@@ -36,7 +36,8 @@ import {
 
 const SECRET = 'value-of-the-secret-of-one-worker-52fd';
 const PATIENCE = { timeout: 45_000, interval: 200 };
-const REMOVED = 'A person took a secret back from one Worker, and OpenKit stops that Worker.';
+const REMOVED =
+  'A person revoked the use of a secret by one Worker. The Worker can have the value until the stop of its Sandbox is proved.';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -120,6 +121,25 @@ describe('a secret that a person takes back from one Worker', () => {
     },
     120_000
   );
+
+  it('is named by the receipt that counts, also after the Worker is stopped', async () => {
+    const { core, revocation } = await workerAtWork();
+    const { referenceId } = secrets.get('runtime-file')!;
+    ok(await call(core, 'vault.secret-rotate', { referenceId, material: `${SECRET}-rotated` }));
+    const replacement = { ...revocation, materialVersion: 2, requestId: randomUUID() };
+    const { receiptId } = ok(await call(core, 'vault.binding-replace', replacement));
+    const current = { ...revocation, expectedReceiptId: receiptId };
+    const refusesTheEarlierOne = async () => {
+      const refused = await call(core, 'vault.binding-revoke', revocation);
+      expect(refused.status).toBe(409);
+      expect(refused.body.code).toBe('credential_binding_changed');
+    };
+    await refusesTheEarlierOne();
+    const removed = { planId: revocation.planId, receiptId, state: 'removed', fenceRef: null };
+    expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual(removed);
+    await refusesTheEarlierOne();
+    expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual(removed);
+  }, 120_000);
 
   it('is not said to be gone while nobody proved that the Worker is stopped', async () => {
     const { core, host, task, revocation } = await workerAtWork();

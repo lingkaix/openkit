@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -11,7 +11,6 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   admitConversations,
@@ -20,8 +19,6 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 /** One accepted change: how it is requested, and how many times its content exists afterwards. */
 interface Change {
@@ -235,6 +232,52 @@ describe('one request identity has one effect', () => {
   );
 });
 
+describe('two people who send the same request identity', () => {
+  type Session = typeof team.owner.session;
+  /** What belongs to one person alone until that person shares it. */
+  const OWNED = [
+    {
+      name: 'a private Thread',
+      send: (session: Session, requestId: string, name: string) =>
+        core.call('thread.create', { workspaceId: team.workspaceId, name }, session, requestId),
+      ids: async (session: Session): Promise<string[]> =>
+        ok(await core.call('thread.list', { workspaceId: team.workspaceId }, session)).items.map(
+          ({ id }: { id: string }) => id
+        ),
+    },
+    {
+      name: 'a new Workspace',
+      send: (session: Session, requestId: string, name: string) =>
+        core.call('workspace.create', { name }, session, requestId),
+      ids: async (session: Session): Promise<string[]> =>
+        ok(await core.call('workspace.list', {}, session)).items.map(
+          ({ workspace }: { workspace: { id: string } }) => workspace.id
+        ),
+    },
+  ];
+
+  it.each(OWNED)('do not get $name of each other', async ({ name, send, ids }) => {
+    // A-POL-26, A-POL-28
+    const { owner, member } = team;
+    const requestId = randomUUID();
+    const text = `Same identity for ${name}`;
+    const first = ok(await send(owner.session, requestId, text));
+    const before = await ids(owner.session);
+    expect(before).toContain(first.id);
+
+    // The second person gets something of their own, or a refusal; never the result of the first.
+    const second = await send(member.session, requestId, text);
+    expect(second.raw).not.toContain(first.id);
+    if (second.status < 300) expect(await ids(member.session)).toContain(second.body.id);
+    else expect(second.status, second.raw).toBeLessThan(500);
+    expect(await ids(member.session)).not.toContain(first.id);
+
+    // Nothing changed for the first person, and the identity still names the first result.
+    expect(ok(await send(owner.session, requestId, text))).toEqual(first);
+    expect(await ids(owner.session)).toEqual(before);
+  });
+});
+
 /** A receipt of a request lasts seven days. */
 const DAYS = 8;
 
@@ -244,6 +287,7 @@ describe('a request that comes again after its receipt ended', () => {
   const rename = (name: string, requestId: string) => call('workspace.update', { name }, requestId);
 
   beforeAll(async () => {
+    core = await runningCore(core);
     for (const { name, prepare, send } of CHANGES)
       sent.set(
         name,
@@ -276,12 +320,15 @@ describe('a request that comes again after its receipt ended', () => {
   });
 
   it('does not undo a later change of the same Workspace', async () => {
-    // A-PRT-104
-    const reply = await rename('First name', renames.first);
-    expect(reply.status, reply.raw).toBeLessThan(500);
-    const { items } = ok(await core.call('workspace.list', {}, team.owner.session));
-    const names = items.map(({ workspace }: { workspace: { name: string } }) => workspace.name);
-    expect(names).toContain('Later name');
-    expect(names).not.toContain('First name');
+    // A-PRT-104, A-PRT-103
+    // The same request again, and another change that uses its identity.
+    for (const name of ['First name', 'Another name']) {
+      const reply = await rename(name, renames.first);
+      expect(reply.status, reply.raw).toBeLessThan(500);
+      const { items } = ok(await core.call('workspace.list', {}, team.owner.session));
+      const names = items.map(({ workspace }: { workspace: { name: string } }) => workspace.name);
+      expect(names).toContain('Later name');
+      expect(names).not.toContain(name);
+    }
   });
 });

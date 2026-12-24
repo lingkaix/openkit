@@ -541,7 +541,7 @@ describe('the Knowledge Manager', () => {
       // Without both, the record says that the files lie beside its own Turn.
       [
         ['"fileInputsTurn":', '"fileInputsTuro":'],
-        [`"requiredFeatures":["${GIVEN_FILES}"]`, `"requiredFeaturez":["${GIVEN_FILES}"]`],
+        [`,"${GIVEN_FILES}"]`, ',"openkit.turn-knowledge.v1"  ]'],
       ],
     ];
     for (const damage of damages) {

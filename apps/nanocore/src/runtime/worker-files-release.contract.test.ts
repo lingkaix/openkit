@@ -1,12 +1,12 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
-import { type Core, disposeCores, ok, stopCaseCores } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -26,8 +26,6 @@ import {
 import * as files from '../test-support/worker-files.js';
 import { crash, PATIENCE, restart } from '../test-support/worker-files.js';
 import { workerPlaceStorageOperations } from './worker-work-place.js';
-
-afterEach(stopCaseCores);
 
 /*
  * A Turn and its Sandbox end separately, and each Worker that may have changed files ends with one

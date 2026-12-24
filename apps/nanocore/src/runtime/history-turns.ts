@@ -13,7 +13,12 @@ import {
   writeThreadRecord,
 } from '../storage/lifecycle-commit-p03.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
-import { GIVEN_TURN_FILES_FEATURE, type TurnState } from '../storage/retained-work-metadata-v1.js';
+import {
+  GIVEN_TURN_FILES_FEATURE,
+  type StoredKnowledgeTrace,
+  TURN_KNOWLEDGE_FEATURE,
+  type TurnState,
+} from '../storage/retained-work-metadata-v1.js';
 import {
   type ObservationCutoff,
   WORK_OBSERVATION_TRUNCATION_FEATURE,
@@ -152,14 +157,14 @@ export function createTurn(
         record: {
           ...input.turn,
           schemaVersion: 1,
+          knowledgeTraces: [],
           ...(input.captureCoverage ? { captureCoverage: input.captureCoverage } : {}),
-          // Another place of the bytes changes how `fileInputs` is read, so no older reader may guess it.
-          ...(input.fileInputsTurn
-            ? {
-                fileInputsTurn: input.fileInputsTurn,
-                requiredFeatures: [GIVEN_TURN_FILES_FEATURE],
-              }
-            : {}),
+          ...(input.fileInputsTurn ? { fileInputsTurn: input.fileInputsTurn } : {}),
+          // An older reader may guess neither where the files are nor that nothing was given.
+          requiredFeatures: [
+            TURN_KNOWLEDGE_FEATURE,
+            ...(input.fileInputsTurn ? [GIVEN_TURN_FILES_FEATURE] : []),
+          ],
         },
       },
     }),
@@ -201,6 +206,26 @@ export function updateTurnFacts(writer: HistoryWriter, turnId: string, facts: Tu
     refuseHistoryConflict('influence-cleared');
   }
   writeTurnFacts(writer, row, facts);
+}
+
+/** Whether a Turn already names this trace with these bytes. */
+export function namesKnowledgeTrace({ stored }: TurnRow, trace: StoredKnowledgeTrace): boolean {
+  return (stored.knowledgeTraces ?? []).some((known) => isDeepStrictEqual(known, trace));
+}
+
+/** Names a trace on a live Turn, which is given what the trace holds from now on. */
+export function addKnowledgeTrace(
+  writer: HistoryWriter,
+  turnId: string,
+  trace: StoredKnowledgeTrace
+): void {
+  const row = requireTurn(writer, turnId);
+  const { knowledgeTraces } = row.stored;
+  // What an unknown list leaves out would look complete with this one in it.
+  if (!knowledgeTraces) refuseHistoryConflict('knowledge-traces-unknown');
+  if (namesKnowledgeTrace(row, trace)) return;
+  if (knowledgeTraces.some(({ id }) => id === trace.id)) refuseHistoryConflict('knowledge-trace');
+  writeTurnFacts(writer, row, { knowledgeTraces: [...knowledgeTraces, trace] });
 }
 
 /** Says for good which observation of a live Turn was the first that its record had no room for. */

@@ -49,6 +49,8 @@ export async function createMcpHttpStub(
     readonly echoStructured?: boolean;
     readonly callFaults?: boolean;
     readonly failInitialization?: () => boolean;
+    /** Holds the answer to the first request of a new connection. */
+    readonly beforeInitialize?: () => Promise<void>;
     readonly listChanged?: boolean;
     readonly catalogDescription?: string;
     readonly catalogTtlMs?: number;
@@ -257,6 +259,7 @@ export async function createMcpHttpStub(
     observed.push(
       `${context.req.header('authorization') ?? ''}|${url.searchParams.get('token') ?? ''}|${context.req.method}|${method}`
     );
+    if (method === 'initialize') await options.beforeInitialize?.();
     if (method === 'initialize' && options.failInitialization?.())
       return new Response('Unavailable', { status: 503 });
     if (

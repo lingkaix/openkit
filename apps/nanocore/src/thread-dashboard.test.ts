@@ -1,19 +1,11 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, expect, it } from 'vitest';
-import {
-  disposeCores,
-  ok,
-  seedTeam,
-  startCore,
-  stopCaseCores,
-} from './test-support/core-process.js';
+import { afterAll, expect, it } from 'vitest';
+import { disposeCores, ok, seedTeam, startCore } from './test-support/core-process.js';
 import {
   lastToolResult,
   startModelProvider,
   useModelProvider,
 } from './test-support/model-provider-stub.js';
-
-afterEach(stopCaseCores);
 
 const providers: Awaited<ReturnType<typeof startModelProvider>>[] = [];
 afterAll(async () => {

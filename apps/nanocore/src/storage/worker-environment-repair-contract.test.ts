@@ -2598,6 +2598,39 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
     );
   });
 
+  it('V8: the end of the deletion of one Volume names the time limit of another one that is still open', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, workThreadId } = env;
+    const targetId = 'nh_two_limits';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, physicalEpoch, STORE_ID);
+    const deleteUntil = async (deleteDeadlineAt: string): Promise<string> => {
+      const { storageRef, revision } = await seedMaterializedIdleVolume({
+        ...{ fixture, dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId },
+        ...{ threadId: workThreadId, userId: env.adminUserId, receiptStoreId: STORE_ID },
+        ...{ targetId, deploymentId, physicalEpoch },
+      });
+      await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        ...{ kind: 'purge-pending', storageRef, expectedRevision: revision },
+        ...{ deleteRequestId: randomUUID(), deleteDeadlineAt, now: '2026-12-22T03:00:00.000Z' },
+      });
+      return storageRef;
+    };
+    const first = await deleteUntil('2026-12-22T03:00:05.000Z');
+    const second = await deleteUntil('2026-12-22T03:05:00.000Z');
+    const settle = (storageRef: string, now: string) =>
+      settleExpiredWorkerStoragePurgesOffMain(fixture.dataRoot, { storageRef, now });
+    expect(await settle(first, '2026-12-22T03:00:10.000Z')).toMatchObject({
+      settled: [{ storageRef: first, state: 'unknown' }],
+      nextDeadlineAt: '2026-12-22T03:05:00.000Z',
+    });
+    expect(await settle(second, '2026-12-22T03:05:10.000Z')).toMatchObject({
+      settled: [{ storageRef: second, state: 'unknown' }],
+      nextDeadlineAt: null,
+    });
+  });
+
   it('review2-n2-902a53aa8 A2d & B1 (restart recovery + zero in-memory proof cache): recovers expired and timely Deleting Volumes across full Core restart and resolves durable proof after exchange replacement', async () => {
     const env = await setupAdminFixture();
     const { fixture, admission, workThreadId } = env;

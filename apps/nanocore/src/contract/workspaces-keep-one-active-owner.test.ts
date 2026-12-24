@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   copyRoot,
@@ -9,11 +9,8 @@ import {
   type Reply,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { type ContentRead, writeWorkspaceContent } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 let core: Core;
 let team: Awaited<ReturnType<typeof seedTeam>>;

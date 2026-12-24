@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok, startCore, stopCaseCores } from '../test-support/core-process.js';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -27,8 +27,6 @@ import {
 } from '../test-support/worker-tools.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { workspaceTarget } from './workspace-target.js';
-
-afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

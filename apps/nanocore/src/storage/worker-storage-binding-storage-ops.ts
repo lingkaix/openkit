@@ -2119,16 +2119,11 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
                ORDER BY storage_ref ASC`,
               input.now
             );
-        const nextRow = input.storageRef
-          ? tx.get<{ readonly delete_deadline_at: string | null }>(
-              `SELECT delete_deadline_at FROM worker_storage_bindings
-               WHERE storage_ref = ? AND state = 'purge-pending' AND delete_deadline_at IS NOT NULL`,
-              input.storageRef
-            )
-          : tx.get<{ readonly delete_deadline_at: string | null }>(
-              `SELECT MIN(delete_deadline_at) AS delete_deadline_at FROM worker_storage_bindings
-               WHERE state = 'purge-pending' AND delete_deadline_at IS NOT NULL`
-            );
+        // One timer waits for all Volumes, so the answer about one Volume names the next limit of any.
+        const nextRow = tx.get<{ readonly delete_deadline_at: string | null }>(
+          `SELECT MIN(delete_deadline_at) AS delete_deadline_at FROM worker_storage_bindings
+           WHERE state = 'purge-pending' AND delete_deadline_at IS NOT NULL`
+        );
         return {
           scopeKey: input.storageRef ?? '*',
           settled: settledRows.map((row) => ({

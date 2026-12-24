@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { HostDesiredSetSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import {
   disposeCores,
   ok,
@@ -24,11 +24,8 @@ import {
   setUpAdministrator,
   startCore,
   startEmptyDeployment,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { serverStoragePath } from './fs-layout.js';
-
-afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

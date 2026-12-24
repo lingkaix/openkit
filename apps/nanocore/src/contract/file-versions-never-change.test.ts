@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -11,11 +11,8 @@ import {
   type Reply,
   runningCore,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { contentDigest, downloadFile, importFile } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 let core: Core;
 beforeEach(async () => {

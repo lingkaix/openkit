@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { arrangeSwitchedOff } from '../test-support/conversation-policy.js';
-import { disposeCores, stopCaseCores } from '../test-support/core-process.js';
+import { disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -15,8 +15,6 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { useTool as use } from '../test-support/worker-tools.js';
-
-afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

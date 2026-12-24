@@ -1,16 +1,7 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, expect, it } from 'vitest';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  seedTeam,
-  startCore,
-  stopCaseCores,
-} from '../test-support/core-process.js';
+import { afterAll, expect, it } from 'vitest';
+import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { writeLightApp } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

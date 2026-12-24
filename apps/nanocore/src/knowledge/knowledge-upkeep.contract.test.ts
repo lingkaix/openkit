@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
@@ -16,12 +16,9 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { contentDigest, page } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 /* How a person looks after the notebook of a Workspace: its indexes, its health and its Scope Schema. */
 
@@ -326,7 +323,7 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
   const ferry = pages.find(({ id }: { id: string }) => id === 'ferry');
   const sourceScope = `page/workspace/${workspaceId}/${knowledgeBaseId}`;
   const actor = { kind: 'user', id: team.owner.userId } as const;
-  const trace = await writeRetrievalTrace(core.dataRoot, {
+  const { reference: trace } = await writeRetrievalTrace(core.dataRoot, {
     traceId: allocateEntityId('krt'),
     queryContext: { serverId: 'dep_test', workspaceId, actor, threadId },
     sourceScope,

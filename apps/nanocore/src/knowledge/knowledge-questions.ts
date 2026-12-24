@@ -24,6 +24,7 @@ import { fileWorkerExists } from '../storage/file-worker-client.js';
 import { serverKnowledgeRoot } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { assertAnswerLength } from './knowledge-answer.js';
+import { givenPagesOf, recordGivenPages } from './knowledge-given.js';
 import {
   agentTool,
   guidance,
@@ -233,6 +234,9 @@ export function createKnowledgeQuestionOperations(
       const notebook = await asked.read(asker.scope, direct.work?.threadId ?? null);
       await receiveNotebookInfluence(asker.scope, turnId, notebook);
       const reading = openQuestion(asker, notebook, question, maxPages);
+      const { overview } = notebook;
+      if (overview && reading.overview.length > 0)
+        await recordGivenPages(asker, question, givenPagesOf(notebook, [overview]));
       const unavailableSources = await asked.unavailableSources(run.signal);
       const outcome = await answerWithModel(services, gateway, run, {
         name: KNOWLEDGE_MANAGER,

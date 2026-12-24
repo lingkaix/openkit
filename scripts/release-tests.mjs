@@ -101,7 +101,10 @@ export function runLatencyTests(root = process.cwd(), files = nanoCoreLatencyFil
   }
 }
 
-/** Either prove inventory admission or execute the admitted coverage recipe with the existing skip guard. */
+/**
+ * Either prove inventory admission or execute the admitted coverage recipe with the existing skip guard.
+ * Without `measuresCoverage` the same cases run under the same guards and no coverage is collected.
+ */
 export function coveredSuite(
   owner,
   {
@@ -110,6 +113,7 @@ export function coveredSuite(
     reportFile,
     partition,
     blobFile,
+    measuresCoverage = true,
     spawn = spawnSync,
     run = guardedExecution,
   } = {}
@@ -146,7 +150,7 @@ export function coveredSuite(
         // Partition collection only builds a case inventory. Let those files share one module graph;
         // isolated coverage execution still decides the actual inventory and any mismatch fails closed.
         ...(nanoCore && partition ? ['--no-isolate'] : []),
-        ...(coverage ? ['--coverage'] : []),
+        ...(coverage && measuresCoverage ? ['--coverage'] : []),
         ...(filesOnly ? ['--filesOnly'] : []),
         ...partitionArgs,
       ],
@@ -183,14 +187,13 @@ export function coveredSuite(
         '--fsModuleCache=false',
         '--cache=false',
         ...(nanoCore ? [`--maxWorkers=${workers}`] : []),
-        '--coverage',
+        ...(measuresCoverage ? ['--coverage'] : []),
         '--reporter=tap-flat',
         ...(reportFile ? ['--reporter=json', `--outputFile.json=${reportFile}`] : []),
         ...partitionArgs,
-        ...(partition
+        ...(partition ? ['--reporter=blob', `--outputFile.blob=${blobFile}`] : []),
+        ...(partition && measuresCoverage
           ? [
-              '--reporter=blob',
-              `--outputFile.blob=${blobFile}`,
               '--coverage.thresholds.lines=0',
               '--coverage.thresholds.functions=0',
               '--coverage.thresholds.branches=0',
@@ -217,7 +220,11 @@ export function coveredSuite(
         : reportFile
           ? 'execution files equal'
           : 'not collected',
-    execution: inventoryOnly ? 'not run' : 'coverage passed',
+    execution: inventoryOnly
+      ? 'not run'
+      : measuresCoverage
+        ? 'coverage passed'
+        : 'passed, coverage not collected',
   };
 }
 /** Refuse an incomplete or overlapping partition set before admitting whole-owner coverage. */
@@ -261,10 +268,20 @@ export function verifyCoveragePartitions(partitions, expectedFiles, count) {
   return cases;
 }
 
-/** Merge actual Vitest blob coverage and enforce the owner's unchanged coverage configuration once. */
+/**
+ * Merge actual Vitest blob coverage and enforce the owner's unchanged coverage configuration once.
+ * Without `measuresCoverage` the merge still proves that every case ran exactly once and passed.
+ */
 export function mergeCoveredSuite(
   owner,
-  { directory, reportFile, count = 8, spawn = spawnSync, run = guardedExecution } = {}
+  {
+    directory,
+    reportFile,
+    count = 8,
+    measuresCoverage = true,
+    spawn = spawnSync,
+    run = guardedExecution,
+  } = {}
 ) {
   const cli = join(owner.cwd, 'node_modules/vitest/vitest.mjs');
   // Vitest's environment overrides CLI worker limits; keep NanoCore's actual child cap exact.
@@ -281,7 +298,7 @@ export function mergeCoveredSuite(
       '--filesOnly',
       `--maxWorkers=${nanoCore ? 2 : 4}`,
       '--pool=threads',
-      '--coverage',
+      ...(measuresCoverage ? ['--coverage'] : []),
     ],
     { cwd: owner.cwd, env, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024 }
   );
@@ -309,7 +326,7 @@ export function mergeCoveredSuite(
       cli,
       `--merge-reports=${join(directory, 'blobs')}`,
       ...(nanoCore ? ['--maxWorkers=2'] : []),
-      '--coverage',
+      ...(measuresCoverage ? ['--coverage'] : []),
       '--reporter=tap-flat',
       '--reporter=json',
       `--outputFile.json=${reportFile}`,
@@ -321,7 +338,9 @@ export function mergeCoveredSuite(
     name: owner.name,
     files: new Set(cases.map((entry) => entry.file)).size,
     cases: cases.length,
-    execution: 'merged original coverage thresholds passed',
+    execution: measuresCoverage
+      ? 'merged original coverage thresholds passed'
+      : 'merged cases passed, coverage not collected',
   };
 }
 

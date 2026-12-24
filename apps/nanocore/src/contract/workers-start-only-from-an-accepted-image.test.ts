@@ -1,17 +1,18 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, stopCaseCores } from '../test-support/core-process.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  activateImage,
   endOfTask,
+  eventually,
   openWorkers,
+  preparationOfTheImage,
   prepareImage,
   seedWorkers,
   startTask,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
-
-afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -41,6 +42,37 @@ describe('a prepared Worker image', () => {
     host.image = image;
     const task = await startTask(core, workspaceId, owner);
     expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+  });
+
+  it('comes to a visible end after a crash in its preparation, and a new one is ready for Workers', async () => {
+    // A-FLT-57, A-FLT-58
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { session } = administrator;
+    const input = await preparationOfTheImage(core, administrator);
+    const accepted = ok(await core.call('worker-environment.prepare', input, session));
+    await core.kill();
+    await host.disconnect();
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const interrupted = {
+      workspaceId: accepted.workspaceId,
+      threadId: input.administrationThreadId,
+      turnId: accepted.turnId,
+    };
+    await eventually(
+      'the end of the interrupted preparation',
+      async () => {
+        const { preparation } = ok(await next.call('turn.read', interrupted, session));
+        return preparation && preparation.state !== 'pending' ? preparation : undefined;
+      },
+      host
+    );
+    const { result } = await prepareImage(next, host, administrator);
+    ok(await activateImage(next, administrator, result));
+    const task = await startTask(next, workspaceId, owner);
+    expect((await endOfTask(next, host, task, owner)).status).toBe('completed');
   });
 });
 

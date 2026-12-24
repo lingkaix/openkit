@@ -15,7 +15,7 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
 const vitest = await import('vitest')
@@ -118,30 +118,56 @@ async function releaseHelpers(scope: object): Promise<string[]> {
   return stuck;
 }
 
-/** Stops what this case or this file left running, and names a Core that outlived its case. */
+/** True once the process has closed. `stop` resolves only after that close. */
+async function processEnded(core: Core): Promise<boolean> {
+  let ended = false;
+  void core.exited.then(() => {
+    ended = true;
+  });
+  await Promise.resolve();
+  return ended;
+}
+
+/**
+ * The helper that started these Cores ends them here.
+ * A case stays green when its Core was still up: this stop is the whole rule.
+ * The case fails only when the process is still up after that stop.
+ */
 async function endStartedBy(scope: object): Promise<void> {
   const cores = coresOf(scope);
+  const stopped = await Promise.all(
+    cores.map(async (core) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finished = await Promise.race([
+        core.stop().then(
+          () => true,
+          () => false
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 20_000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      return finished && (await processEnded(core));
+    })
+  );
+  const survived = stopped.filter((ended) => !ended).length;
   const stuck = await releaseHelpers(scope);
-  if (cores.length === 0 && stuck.length === 0) return;
-  await Promise.all(cores.map((core) => core.stop()));
+  if (survived === 0 && stuck.length === 0) return;
   const lines: string[] = [];
-  if (cores.length > 0) {
-    if (scope === fileScope)
-      lines.push(
-        `A Core started outside a case was still running when its file ended (${cores.length}).`
-      );
-    else {
-      const count = cores.length > 1 ? ` (${cores.length})` : '';
-      lines.push(
-        `A Core started by "${caseLabel(scope)}" was still running when that case ended.${count}`
-      );
-    }
+  if (survived > 0) {
+    const count = survived > 1 ? ` (${survived})` : '';
+    lines.push(
+      scope === fileScope
+        ? `A Core started outside a case did not end after it was stopped${count}.`
+        : `A Core started by "${caseLabel(scope)}" did not end after it was stopped${count}.`
+    );
   }
   for (const label of stuck)
     lines.push(
       scope === fileScope
-        ? `A ${label} started outside a case was still running when its file ended.`
-        : `A ${label} started by "${caseLabel(scope)}" was still running when that case ended.`
+        ? `A ${label} started outside a case did not end after it was stopped.`
+        : `A ${label} started by "${caseLabel(scope)}" did not end after it was stopped.`
     );
   throw new Error(lines.join('\n'));
 }
@@ -167,13 +193,6 @@ export function endsWhenItsCaseEnds(
   stop: () => Promise<void>
 ): void {
   helpers.push({ label, scope: scopeNow(), alive, stop });
-}
-
-/** Ends every Core that the current case started. A Core that a hook started stays until its file ends. */
-export async function stopCaseCores(): Promise<void> {
-  const scope = scopeNow();
-  if (scope === fileScope) return;
-  await Promise.all(coresOf(scope).map((core) => core.kill()));
 }
 
 /**
@@ -318,6 +337,118 @@ export interface CoreStart {
   readonly shorterWaits?: { readonly overMs: number; readonly by: number };
 }
 
+const coverageFlush = fileURLToPath(new URL('./coverage-flush.mjs', import.meta.url));
+
+/**
+ * Environment of one Core process.
+ *
+ * When this run is counting coverage, the child receives that directory and a test-only import that
+ * flushes the main isolate. The import is appended so a clock or a shortened timer stays in front of it.
+ */
+export function coreProcessEnv(options: CoreStart, port: number): NodeJS.ProcessEnv {
+  const before = [
+    ...(options.daysLater ? [laterClock(options.daysLater)] : []),
+    ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
+  ];
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    TMPDIR: tmpdir(),
+    HOME: options.dataRoot,
+    OPENKIT_DATA_ROOT: options.dataRoot,
+    OPENKIT_CORE_MODE: options.mode ?? 'local',
+    OPENKIT_BIND_HOST: '127.0.0.1',
+    PORT: String(port),
+    ...(options.mode === 'server'
+      ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
+      : {}),
+    ...(before.length > 0
+      ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
+      : {}),
+    ...options.env,
+  };
+  if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = process.env.NODE_V8_COVERAGE;
+  if (env.NODE_V8_COVERAGE) {
+    const flag = `--import=${coverageFlush}`;
+    env.NODE_OPTIONS = env.NODE_OPTIONS ? `${env.NODE_OPTIONS} ${flag}` : flag;
+  }
+  return env;
+}
+
+/** The script this process was started with, in the form Node writes as a coverage `url`. */
+function startedScriptUrl(child: ReturnType<typeof spawn>): string | undefined {
+  const script = child.spawnargs.find((arg, index) => index > 0 && !arg.startsWith('-'));
+  return script === undefined ? undefined : pathToFileURL(script).href;
+}
+
+/**
+ * True when this file is the main isolate's finished report.
+ * False when the file is complete and belongs to another isolate. Null while the write is still open.
+ */
+async function mainIsolateReport(
+  directory: string,
+  name: string,
+  entry: string | undefined
+): Promise<boolean | null> {
+  let text: string;
+  try {
+    text = await readFile(join(directory, name), 'utf8');
+  } catch {
+    return null;
+  }
+  let json: { result?: { url?: string }[] };
+  try {
+    json = JSON.parse(text) as { result?: { url?: string }[] };
+  } catch {
+    return null;
+  }
+  if (!entry) return false;
+  return (json.result ?? []).some((script) => script.url === entry);
+}
+
+/**
+ * Asks this Core to write the main isolate's coverage, then returns once that report is visible.
+ *
+ * Node names every isolate's file `coverage-<pid>-<time>-<n>.json`. A worker shares the process id
+ * and writes that prefix when it exits. The main report lists the script this process was started with.
+ * Another Core's file does not count: `stopCores` kills every Core at once. A hard kill follows.
+ * Two seconds with no main report means this process contributes nothing.
+ */
+export async function flushChildCoverage(
+  child: ReturnType<typeof spawn>,
+  directory: string | undefined
+): Promise<void> {
+  const pid = child.pid;
+  if (!directory || pid === undefined || child.exitCode !== null || child.signalCode !== null)
+    return;
+  const own = `coverage-${pid}-`;
+  const entry = startedScriptUrl(child);
+  let before: Set<string>;
+  try {
+    before = new Set(await readdir(directory));
+  } catch {
+    before = new Set();
+  }
+  const other = new Set<string>();
+  child.kill('SIGUSR2');
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    let names: string[] = [];
+    try {
+      names = await readdir(directory);
+    } catch {
+      names = [];
+    }
+    for (const name of names) {
+      if (!name.startsWith(own) || !name.endsWith('.json') || before.has(name) || other.has(name))
+        continue;
+      const report = await mainIsolateReport(directory, name, entry);
+      if (report === true) return;
+      if (report === false) other.add(name);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 /**
  * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
  *
@@ -327,28 +458,10 @@ export async function startCore(options: CoreStart) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const app = await compiledCore(options.identified ?? false);
-  const before = [
-    ...(options.daysLater ? [laterClock(options.daysLater)] : []),
-    ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
-  ];
+  const childEnv = coreProcessEnv(options, port);
   const child = spawn(process.execPath, [join(app, 'dist', 'index.js')], {
     cwd: app,
-    env: {
-      PATH: process.env.PATH,
-      TMPDIR: tmpdir(),
-      HOME: options.dataRoot,
-      OPENKIT_DATA_ROOT: options.dataRoot,
-      OPENKIT_CORE_MODE: options.mode ?? 'local',
-      OPENKIT_BIND_HOST: '127.0.0.1',
-      PORT: String(port),
-      ...(options.mode === 'server'
-        ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
-        : {}),
-      ...(before.length > 0
-        ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
-        : {}),
-      ...options.env,
-    },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -417,7 +530,10 @@ export async function startCore(options: CoreStart) {
     /** Sends one raw request and reads the complete reply. */
     request,
     /** Ends the process without any shutdown work, as a power loss or a crash does. */
-    kill: () => end('SIGKILL'),
+    kill: async () => {
+      await flushChildCoverage(child, childEnv.NODE_V8_COVERAGE);
+      return end('SIGKILL');
+    },
     /** Ends the process through its ordinary shutdown. */
     stop: () => end('SIGTERM'),
     /** Calls one public JSON operation; every call is a new request unless the case names one. */

@@ -118,6 +118,12 @@ export const REQUIRED_FEATURE_REGISTRY = {
     description:
       'The bytes of the files that a Turn names lie beside another Turn, which its fileInputsTurn names.',
   },
+  'openkit.turn-knowledge.v1': {
+    id: 'openkit.turn-knowledge.v1',
+    status: 'active',
+    description:
+      'A Turn names the retrieval trace, with its digest, of everything that it was given of Knowledge.',
+  },
   'openkit.work-observations.v1': {
     id: 'openkit.work-observations.v1',
     status: 'active',

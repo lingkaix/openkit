@@ -157,7 +157,8 @@ export function removeTree(root: string, last?: string): void {
     for (const name of readdirSync(path)) remove(join(path, name), except);
     if (!except?.startsWith(`${path}${sep}`)) rmdirSync(path);
   };
-  if (last) {
+  // Without it an earlier removal came as far as the empty directories.
+  if (last && lstatSync(last, { throwIfNoEntry: false })) {
     remove(root, last);
     for (let path = dirname(last); path.startsWith(root); path = dirname(path))
       syncCanonicalDirectory(path);

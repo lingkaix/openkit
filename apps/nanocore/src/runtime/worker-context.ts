@@ -15,6 +15,7 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { objectiveOf } from '../internal-agents/delegation.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { givenPagesOf, recordGivenPages } from '../knowledge/knowledge-given.js';
 import {
   receiveNotebookInfluence,
   retrieveKnowledge,
@@ -504,7 +505,13 @@ function beginningOf(first: Uint8Array, byteLength: number, limit = PREVIEW): Bu
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes, {
       stream: bytes.byteLength < byteLength,
     });
-    return Buffer.from(text.split(/(?<=\n)/, limit.lines).join(''), 'utf8');
+    return Buffer.from(
+      text
+        .split(/(?<=\n)/)
+        .slice(0, limit.lines)
+        .join(''),
+      'utf8'
+    );
   } catch {
     return null;
   }
@@ -764,7 +771,6 @@ async function selectKnowledge(
     missing('worker_context_notebook_unavailable')
   );
   const overview = notebook?.overview;
-  const isShown = overview?.isOpen === true && !overview.isSensitive;
   const asker: WorkspaceKnowledgeAsker = {
     scope,
     actor: triggerActor,
@@ -774,6 +780,16 @@ async function selectKnowledge(
     toModel: true,
     assertCurrent: async () => scope.signal?.throwIfAborted(),
   };
+  // The result of the Worker can rest on the overview, so its Turn records it like a selected page.
+  const isShown =
+    notebook !== null &&
+    overview?.isOpen === true &&
+    !overview.isSensitive &&
+    (await getCoreStorageClient(dataRoot)
+      .asFileWriter(() =>
+        recordGivenPages(asker, objectiveOf(input.text), givenPagesOf(notebook, [overview]))
+      )
+      .then(() => true, missing('worker_context_overview_unavailable'))) === true;
   const found =
     notebook &&
     (await getCoreStorageClient(dataRoot)

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { expect, it, onTestFinished } from 'vitest';
@@ -125,15 +126,31 @@ it('keeps a credential out of the answer, and does not take bytes that are no te
   });
 });
 
-it('reads a transcript of many megabytes without holding up Core', async () => {
+it('reads a transcript of many megabytes while other work still gets turns', async () => {
   const live = Array.from({ length: 30_000 }, (_, index) => delta(index + 1, 'x'.repeat(600)));
   const last = live.length + 1;
   const events = await arrived('events.jsonl', [...live, completed(last)].join('\n'));
   const items = await arrived('items.jsonl', answer(1, 'Done.'));
   const about = subject(live, last);
-  const read = await readTransferredTranscript({ events, items }, ['open-sesame'], about);
+  const turns: number[] = [];
+  let reading = true;
+  const others = (async () => {
+    while (reading) {
+      const from = performance.now();
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      turns.push(performance.now() - from - 2);
+    }
+  })();
+  let read: Awaited<ReturnType<typeof readTransferredTranscript>>;
+  try {
+    read = await readTransferredTranscript({ events, items }, ['open-sesame'], about);
+  } finally {
+    reading = false;
+    await others;
+  }
   expect(read).toMatchObject({ messages: [{ text: 'Done.' }], problem: null });
   expect(read.files[0]!.file.byteLength).toBeGreaterThan(20 * 1024 * 1024);
+  expect(turns.length).toBeGreaterThan(20);
 
   // One event that Core did not take while the Worker ran is found among all the others.
   const other = subject(live.with(20_000, delta(20_001, 'another text')), last);

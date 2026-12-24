@@ -1,4 +1,4 @@
-import type { Item, Thread, Turn } from '@openkit/protocol';
+import { type Item, isSealedTurnTerminal, type Thread, type Turn } from '@openkit/protocol';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { CONTENT_BODY_LIMITS, type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
@@ -153,6 +153,23 @@ export async function getTurnFilesKeeper(
   turnId: string
 ): Promise<TurnRead['filesKeptBy']> {
   return (await readTurn(scope, turnId, false)).filesKeptBy;
+}
+
+/**
+ * Reads whether one Turn ended, and which traces hold what it was given of Knowledge. A Turn from
+ * before the list has null, and so has one that lost it. Neither says that it was given nothing.
+ */
+export async function getTurnKnowledge(
+  scope: HistoryScope,
+  turnId: string
+): Promise<{
+  readonly isEnded: boolean;
+  readonly isLost: boolean;
+  readonly traces: TurnRead['knowledgeTraces'];
+}> {
+  const { isKnowledgeLost, knowledgeTraces, turn } = await readTurn(scope, turnId, false);
+  const isEnded = isSealedTurnTerminal(turn.status);
+  return { isEnded, isLost: isKnowledgeLost, traces: knowledgeTraces };
 }
 
 async function readTurn(

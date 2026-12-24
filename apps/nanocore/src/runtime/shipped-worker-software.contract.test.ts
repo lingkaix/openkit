@@ -7,7 +7,7 @@ import {
   WORKER_OBSERVATION_CHUNK_MAX_BYTES,
   workerSessionInputPaths,
 } from '@openkit/worker-protocol';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   type SandboxIntegrationClient,
   type WorkerAdapterResult,
@@ -17,7 +17,7 @@ import {
 } from '../../../../packages/worker-shim/src/index.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { disposeCores, ok, stopCaseCores } from '../test-support/core-process.js';
+import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -32,8 +32,6 @@ import {
 import { released } from '../test-support/worker-files.js';
 import { listTurnObservations } from './turn-observations.js';
 import { workspaceHistory } from './work-history.js';
-
-afterEach(stopCaseCores);
 
 /*
  * The Worker software of `packages/worker-shim` with a running Core. The other files use the Worker of

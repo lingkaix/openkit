@@ -1,20 +1,14 @@
 // openkit-test-platform: posix
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   arrangeActionRules,
   arrangeConversationPolicy,
   arrangeSwitchedOff,
   arrangeToolRestriction,
 } from '../test-support/conversation-policy.js';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  startCore,
-  stopCaseCores,
-} from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -27,8 +21,6 @@ import {
   type WorkerTask,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
-
-afterEach(stopCaseCores);
 
 /*
  * What a Worker works on: its directory, the repository of the Workspace, and the conversation that the

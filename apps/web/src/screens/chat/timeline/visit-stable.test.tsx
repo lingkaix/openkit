@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -6,6 +6,7 @@ import { ThreadStream } from '../ThreadStream';
 import {
   B,
   client,
+  dashboard,
   EARLY,
   Frame,
   note,
@@ -220,4 +221,43 @@ it('does not add a catch-up divider after the thread opened without one', async 
   });
   await screen.findByRole('button', { name: 'Mark read' });
   expect(screen.queryByRole('group', { name: dividerName })).not.toBeInTheDocument();
+});
+
+it('keeps a populated conversation visible while the first dashboard read is still in flight', async () => {
+  const cache = ownedCache();
+  let releaseDashboard = () => {};
+  const dashboardReady = new Promise<void>((resolve) => {
+    releaseDashboard = resolve;
+  });
+  releases.push(() => releaseDashboard());
+  renderChat(
+    {
+      'thread.timeline': async () => page([run([note('Boundary note B')])]),
+      'thread.dashboard': () => dashboardReady.then(() => dashboard()),
+    },
+    cache
+  );
+  expect(await screen.findByText('Boundary note B')).toBeVisible();
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  await act(async () => {
+    releaseDashboard();
+  });
+  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  expect(screen.getByText('Boundary note B')).toBeVisible();
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+});
+
+it('paints a timeline run after the dashboard answers with no turns', async () => {
+  const cache = ownedCache();
+  const readDashboard = vi.fn(async () => ({ ...dashboard(), turns: [] }));
+  renderChat(
+    {
+      'thread.timeline': async () => page([run([note('Boundary note B')])]),
+      'thread.dashboard': readDashboard,
+    },
+    cache
+  );
+  await waitFor(() => expect(readDashboard.mock.calls.length).toBeGreaterThan(1));
+  await waitFor(() => expect(screen.getByText('Boundary note B')).toBeVisible());
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
 });
