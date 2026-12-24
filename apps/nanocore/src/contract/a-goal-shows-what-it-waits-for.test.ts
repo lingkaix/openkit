@@ -52,16 +52,21 @@ describe('a Goal whose Worker lacks a permission', () => {
         title: string;
         summary: string;
         threadId: string;
-        source: { type: string; approvalRequestId?: string; threadId?: string };
+        source: { type: string; approvalRequestId?: string; threadId?: string; turnId?: string };
       }[];
     };
-    const row = items.find((item) => item.source.approvalRequestId === requestId);
-    expect(row).toMatchObject({
+    const matches = items.filter((item) => item.source.approvalRequestId === requestId);
+    expect(matches).toHaveLength(1);
+    expect(matches[0]).toMatchObject({
       kind: 'approval',
       threadId: worker.lineage.threadId,
       title: `Allow one use of ${SUBMIT}`,
       summary: `The Agent asks to use the Tool ${SUBMIT} once, with exactly the arguments of this request.`,
-      source: { type: 'approval', threadId: worker.lineage.threadId },
+      source: {
+        type: 'approval',
+        threadId: worker.lineage.threadId,
+        turnId: worker.lineage.turnId,
+      },
     });
   }, 240_000);
 });
