@@ -388,7 +388,7 @@ CapabilityCall terminalization writes the call and linked AuditEvent atomically 
 
 Pi-ai-routed requests observe one provider-native terminal usage payload before public OpenAI normalization. Workspace-attributed calls write positive input, output, cache-read, and cache-write token rows plus one `unit: "usd"` cost-estimate row when reported; that estimate is telemetry, not billing truth. Public responses, SSE, errors, and diagnostics keep the existing OpenAI-compatible vocabulary and never expose raw cost objects or prompt-cache keys.
 
-Deployment-wide diagnostics at `GET /api/diagnostics`, `diagnostics.app`, and `diagnostics.setup` accept the implicit local actor, a presented `server-admin` Token, or a Better Auth session with currently resolved Token-derived deployment-admin authority. Workspace-scoped Tokens cannot read deployment provider-subscription, runtime-config, storage, or readiness projections.
+Deployment-wide diagnostics at `diagnostics.app` and `diagnostics.setup` accept the implicit local actor, a presented `server-admin` Token, or a Better Auth session with currently resolved Token-derived deployment-admin authority. Workspace-scoped Tokens cannot read deployment provider-subscription, runtime-config, storage, or readiness projections.
 
 Provider API key presence checks the server Vault after the configured fallback. A Workspace hold stays visible in boot diagnostics without blocking that check. A Vault search across owners still requires complete evidence before it reports a missing reference.
 

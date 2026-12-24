@@ -52,7 +52,12 @@ import {
 import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from './composition/core-module.js';
 import { findWorkspaceConfig } from './config/workspace-config-lookup.js';
-import { loadNotebookForHead, readHeadOffMain } from './knowledge/workspace-knowledge-service.js';
+import { mayRead } from './knowledge/notebook-audience.js';
+import {
+  loadNotebookForHead,
+  readHeadOffMain,
+  viewOf,
+} from './knowledge/workspace-knowledge-service.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import { registerAppApiRoute } from './openapi.js';
 import { prepareOperation } from './operation-admission.js';
@@ -68,6 +73,7 @@ import {
 } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
+  fileWorkerListNotebookPages,
   fileWorkerSyncWorkspaceConfigName,
   withTrackedFileWork,
 } from './storage/file-worker-client.js';
@@ -117,6 +123,36 @@ const WORKSPACE_INVITATION_LINK_PATH = '/invite/workspace';
 const WORKSPACE_INVITATION_CODE_DOMAIN = 'openkit/workspace-invite-code/v1\0';
 const WORKSPACE_INVITATION_CODE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const WORKSPACE_INVITATION_MAX_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Pages `knowledge.notebook.list` returns. A missing head is zero; a failed notebook read throws. */
+async function countListedNotebookPages(
+  dataRoot: string,
+  workspaceId: string,
+  caller: UserStorageCaller,
+  signal?: AbortSignal
+): Promise<number> {
+  const head = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
+  if (!head.head) return 0;
+  const loaded = await loadNotebookForHead(
+    resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
+    head.head,
+    signal
+  );
+  const view = viewOf(dataRoot, loaded, { caller, signal });
+  const pages = await fileWorkerListNotebookPages(
+    {
+      repoPath: view.repoPath,
+      revision: loaded.head.notebookCommit,
+      identity: view.identity,
+    },
+    signal
+  );
+  const readable = await mayRead(
+    view.scope,
+    pages.map(({ origins }) => origins)
+  );
+  return readable.filter(Boolean).length;
+}
 
 function accessDenied(): OperationError {
   return new OperationError(
@@ -516,11 +552,24 @@ export function createWorkspaceOperations(
       try {
         const actor = publicOperationActor(context);
         await context.recheckAdmission?.();
-        return await createWorkspaceOffMain(dataRoot, {
-          caller: userCaller(actor, context),
+        const caller = userCaller(actor, context);
+        const created = await createWorkspaceOffMain(dataRoot, {
+          caller,
           name: input.name,
           requestId: input.requestId,
           publishWorkspaceConfiguration: publishConfig,
+        });
+        return WorkspaceRecordSchema.parse({
+          ...created,
+          counts: {
+            ...created.counts,
+            knowledgeEntryCount: await countListedNotebookPages(
+              dataRoot,
+              created.id,
+              caller,
+              context.signal
+            ),
+          },
         });
       } catch (error) {
         throwWorkspaceError(error);
@@ -565,7 +614,12 @@ export function createWorkspaceOperations(
                   workspace: WorkspaceRecordSchema.parse({
                     ...projection.metadata,
                     counts: {
-                      knowledgeEntryCount: 0,
+                      knowledgeEntryCount: await countListedNotebookPages(
+                        dataRoot,
+                        workspaceId,
+                        caller,
+                        context.signal
+                      ),
                       threadCount: projection.totalThreadCount ?? 0,
                       artifactCount: projection.totalArtifactCount ?? 0,
                     },
@@ -653,7 +707,12 @@ export function createWorkspaceOperations(
         const workspaceRecord = WorkspaceRecordSchema.parse({
           ...projection.metadata,
           counts: {
-            knowledgeEntryCount: 0,
+            knowledgeEntryCount: await countListedNotebookPages(
+              dataRoot,
+              workspaceId,
+              caller,
+              context.signal
+            ),
             threadCount: projection.visibleThreadCount ?? 0,
             artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
           },
@@ -846,7 +905,12 @@ export function createWorkspaceOperations(
             return WorkspaceRecordSchema.parse({
               ...projection.metadata,
               counts: {
-                knowledgeEntryCount: 0,
+                knowledgeEntryCount: await countListedNotebookPages(
+                  dataRoot,
+                  workspaceId,
+                  caller,
+                  context.signal
+                ),
                 threadCount: projection.visibleThreadCount ?? 0,
                 artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
               },
@@ -893,7 +957,12 @@ export function createWorkspaceOperations(
         const counts = {
           threadCount: projection.visibleThreadCount ?? 0,
           artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
-          knowledgeEntryCount: 0,
+          knowledgeEntryCount: await countListedNotebookPages(
+            dataRoot,
+            workspaceId,
+            caller,
+            context.signal
+          ),
         };
         return WorkspaceDashboardResponseSchema.parse({
           workspace: WorkspaceRecordSchema.parse({ ...projection.metadata, counts }),
@@ -904,7 +973,12 @@ export function createWorkspaceOperations(
           defaultContext: {
             agentId: wsConfig?.workspace.defaultAgentId ?? null,
           },
-          agentHealth: [],
+          agentHealth: projectAgentCatalogEntries(snapshot.agentManifests).map(
+            ({ id, health }) => ({
+              ...health,
+              agentId: id,
+            })
+          ),
           recentThreads: projection.dashboard?.recentThreads ?? [],
           activeWork: [...(projection.dashboard?.activeWork ?? [])],
           recentCompletions: [...(projection.dashboard?.recentCompletions ?? [])],
@@ -1513,7 +1587,12 @@ export function createWorkspaceOperations(
         const workspace = WorkspaceRecordSchema.parse({
           ...projection.metadata,
           counts: {
-            knowledgeEntryCount: 0,
+            knowledgeEntryCount: await countListedNotebookPages(
+              dataRoot,
+              workspaceId,
+              caller,
+              context.signal
+            ),
             threadCount: projection.totalThreadCount ?? 0,
             artifactCount: projection.totalArtifactCount ?? 0,
           },

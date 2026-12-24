@@ -558,13 +558,7 @@ function actionChange(app: AppMetadataRow, input: ActionCall) {
 }
 
 export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
-  get: appRead('kernel.apps.get', definitions['kernel.apps.get'], (_tx, app) => {
-    const result = projectApp(app);
-    const references = result.schema?.references;
-    if (references?.length)
-      result.meaning = references.map((reference) => ({ reference, status: 'unavailable' }));
-    return result;
-  }),
+  get: appRead('kernel.apps.get', definitions['kernel.apps.get'], (_tx, app) => projectApp(app)),
   listRecords: appRead('kernel.records.list', definitions['kernel.records.list'], listRecords),
   getRecord: appRead('kernel.records.get', definitions['kernel.records.get'], getRecord),
   createRecord: appWrite('kernel.records.create', definitions['kernel.records.create'], {

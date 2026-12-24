@@ -7,6 +7,7 @@ import {
   type GetLightAppResponse,
   LIGHT_APP_CAPABILITIES,
   type LightAppCatalogItem,
+  type LightAppMeaningResolution,
 } from '@openkit/protocol/retained';
 import {
   type AdmittedOperationContext,
@@ -32,6 +33,7 @@ import {
 } from './app-operations.js';
 
 import { KernelCommandError } from './errors.js';
+import { resolveLightAppMeaning } from './meaning.js';
 import { withSnapshot } from './schema-update.js';
 import type { SnapshotProof } from './snapshots.js';
 import { allocateAppId } from './uuid.js';
@@ -280,7 +282,25 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
         })
       );
     },
-    'kernel.apps.get': (input, context) => inspect(scope(input.workspaceId, context), input.appId),
+    'kernel.apps.get': async (input, context) => {
+      const access = scope(input.workspaceId, context);
+      const app = await inspect(access, input.appId);
+      const references = app.schema?.references;
+      if (!references?.length) return app;
+      const meaning: LightAppMeaningResolution[] = [];
+      for (const reference of references) {
+        meaning.push(
+          await resolveLightAppMeaning({
+            dataRoot,
+            workspaceId: input.workspaceId,
+            caller: access.caller,
+            reference,
+            signal: access.signal,
+          })
+        );
+      }
+      return { ...app, meaning };
+    },
     'kernel.apps.retire': async (input, context) =>
       (
         await client().write(

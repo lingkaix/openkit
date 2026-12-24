@@ -632,6 +632,29 @@ export function fileWorkerReadNotebookOrigins(
   return sharedFileWorker.call({ kind: 'read-notebook-origins', ...input }, signal);
 }
 
+/** The same page list, plus the parent commit, so an older pin can be read off Main. */
+export function fileWorkerListNotebookRevision(
+  input: {
+    readonly repoPath: string;
+    readonly revision: string;
+    readonly identity: NotebookIdentity;
+  },
+  signal?: AbortSignal
+): Promise<{
+  readonly pages: readonly FileWorkerNotebookListPage[];
+  readonly parentRevision: string | null;
+}> {
+  return sharedFileWorker.call(
+    {
+      kind: 'list-notebook-pages',
+      repoPath: input.repoPath,
+      revision: input.revision,
+      identity: input.identity,
+    },
+    signal
+  );
+}
+
 export function fileWorkerReadNotebookPages(
   input: {
     readonly repoPath: string;

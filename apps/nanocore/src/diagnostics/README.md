@@ -18,7 +18,7 @@ Run `pnpm --filter @openkit/nanocore exec vitest run src/diagnostics src/bootstr
 
 See [NanoCore Bootstrap And Readiness](legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md).
 
-`diagnostics-operations.ts` joins the JSON `diagnostics.app` and `diagnostics.setup` definitions to the existing samples and setup owner. Common admission requires deployment-administrator authority in server mode before sampling. Raw `GET /api/diagnostics` keeps its support-binding authentication and response outside operation discovery.
+`diagnostics-operations.ts` joins the JSON `diagnostics.app` and `diagnostics.setup` definitions to the existing samples and setup owner. Common admission requires deployment-administrator authority in server mode before sampling. Those two operations are the diagnostics surface. Core does not serve a separate raw diagnostics route.
 
 `diagnostics.app` projects the secure NanoHost listener leaf expiry only through the existing boot readiness Config reasons owned by `../bootstrap/readiness.ts`; it adds no readiness wire field and no independent certificate probe.
 

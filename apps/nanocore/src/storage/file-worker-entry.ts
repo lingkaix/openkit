@@ -1015,7 +1015,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         });
       }
       pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      const answer: { readonly pages: readonly FileWorkerNotebookListPage[] } = { pages };
+      const answer: {
+        readonly pages: readonly FileWorkerNotebookListPage[];
+        readonly parentRevision: string | null;
+      } = { pages, parentRevision: snapshot.parentRevision };
       return answer;
     }
 
