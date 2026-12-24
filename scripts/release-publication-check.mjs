@@ -8,7 +8,6 @@ import { pathToFileURL } from 'node:url';
 import {
   directStableGrant,
   isDirectStableTag,
-  parseVersionTag,
   readReleaseAssessment,
   validateCandidateQualification,
 } from './release-preflight.mjs';
@@ -50,24 +49,6 @@ export const publicationJobs = [
 ];
 const commit = /^[a-f0-9]{40}$/;
 const hash = /^[a-f0-9]{64}$/;
-const legacyFirstTag = 'v0.1.0-rc.6';
-const trainFirstTag = 'v0.1.1-rc.1';
-const prereleaseTag = /^v0\.1\.(0|[1-9]\d*)-rc\.([1-9]\d*)$/u;
-
-/** The approved first tag selects the former RC cycle or its 0.1.x successor. */
-export function grantCoversPrerelease(tag, firstTag) {
-  if (firstTag !== legacyFirstTag && firstTag !== trainFirstTag) return false;
-  const match = typeof tag === 'string' ? prereleaseTag.exec(tag) : null;
-  if (!match) return false;
-  const [, patch, candidate] = match;
-  if (firstTag === trainFirstTag) return patch !== '0';
-  const releaseCandidate = Number(candidate);
-  const firstCandidate = Number(prereleaseTag.exec(firstTag)[2]);
-  return (
-    patch === '0' && Number.isSafeInteger(releaseCandidate) && releaseCandidate >= firstCandidate
-  );
-}
-
 /** Fail closed on a missing publication predicate. */
 function requireFact(holds, name) {
   if (!holds) throw Error(`Release Management: publication refused: ${name}`);
@@ -532,13 +513,15 @@ function successfulJobs(run, names) {
     })
   );
 }
-/** Check every standing-grant predicate; this does not collect evidence or create a tag. */
+/**
+ * Check every predicate of an authorized direct stable publication; this does not collect evidence or
+ * create a tag. No prerelease is checked here: for `v0.2.0-rc.N` the tag workflow decides.
+ */
 export function checkPublication(e, { now = new Date(), repoRoot = process.cwd() } = {}) {
   requireFact(e && typeof e === 'object', 'evidence');
   const g = e.grant;
-  const direct = isDirectStableTag(e.tag);
-  const approved = direct ? directStableGrant(e.tag, e.sha, g?.exactGrant) : undefined;
-  if (!direct) requireFact(grantCoversPrerelease(e.tag, g?.firstTag), 'covered prerelease tag');
+  requireFact(isDirectStableTag(e.tag), 'direct stable tag');
+  const approved = directStableGrant(e.tag, e.sha, g?.exactGrant);
   requireFact(commit.test(e.sha ?? ''), 'exact P');
   requireFact(
     g?.reference &&
@@ -550,17 +533,9 @@ export function checkPublication(e, { now = new Date(), repoRoot = process.cwd()
   );
   requireFact(hash.test(e.assetSet ?? '') && e.assetSet === g.assetSet, 'approved asset set');
   const actual = publicationInputsAt(repoRoot, e.sha);
-  const baselineInputs = direct ? undefined : publicationInputsAt(repoRoot, e.baseline?.sha);
   requireFact(
-    e.publicationInputs === actual.sha256 &&
-      (direct
-        ? g.publicationInputs === actual.sha256
-        : actual.sha256 === baselineInputs.sha256 &&
-          g.publicationInputs === baselineInputs.sha256 &&
-          e.baseline.publicationInputs === baselineInputs.sha256),
-    direct
-      ? 'actual repository publication inputs differ from exact grant'
-      : 'actual repository publication inputs differ from approved baseline'
+    e.publicationInputs === actual.sha256 && g.publicationInputs === actual.sha256,
+    'actual repository publication inputs differ from exact grant'
   );
   const start = Date.parse(e.observedAt),
     end = Date.parse(e.validUntil);
@@ -576,95 +551,32 @@ export function checkPublication(e, { now = new Date(), repoRoot = process.cwd()
   const c = e.candidate;
   requireFact(
     c?.sha === e.sha &&
-      (!direct ||
-        (c.runId === approved.runId &&
-          c.attempt === approved.attempt &&
-          c.ref === 'refs/heads/main')) &&
-      Number.isSafeInteger(c.attempt) &&
-      c.attempt > 0 &&
-      ((c.event === 'push' &&
-        c.ref === 'refs/heads/main' &&
-        ['release-gate', 'full'].includes(c.gate)) ||
-        (c.event === 'workflow_dispatch' && ['release-gate', 'full'].includes(c.gate))) &&
+      c.runId === approved.runId &&
+      c.attempt === approved.attempt &&
+      c.ref === 'refs/heads/main' &&
+      ['push', 'workflow_dispatch'].includes(c.event) &&
+      ['release-gate', 'full'].includes(c.gate) &&
       successfulJobs(c, [
         ...candidateJobs,
-        ...(direct ? directCandidateJobs : []),
+        ...directCandidateJobs,
         ...(actual.candidateImageIds ?? []).map((id) => `Candidate index (${id})`),
       ]),
     'successful exact-P candidate run and jobs'
   );
-  if (direct) {
-    const proof = e.directProof;
-    requireFact(
-      proof?.repository === e.repository &&
-        proof.sha === e.sha &&
-        proof.tag === e.tag &&
-        proof.runId === c.runId &&
-        proof.attempt === c.attempt &&
-        proof.inputs === actual.sha256 &&
-        hash.test(proof.checksums ?? '') &&
-        now.getTime() < Date.parse(proof.validUntil),
-      'current direct stable publication proof'
-    );
-    const assessment =
-      e.tag === 'v0.2.0' ? readReleaseAssessment(repoRoot, e.tag, e.sha) : undefined;
-    validateCandidateQualification(proof.qualification, { tag: e.tag, source: e.sha, assessment });
-  } else {
-    let baselineVersion;
-    try {
-      baselineVersion = parseVersionTag(e.baseline?.tag ?? '');
-    } catch {
-      baselineVersion = undefined;
-    }
-    const baselineJobNames = actual.jobs['smoke-app-native']
-      ? [
-          ...publicationJobs,
-          'Read app candidate',
-          'Smoke App native (linux/amd64)',
-          'Smoke App native (linux/arm64)',
-        ]
-      : publicationJobs;
-    requireFact(
-      baselineVersion &&
-        e.baseline.publicationInputs === e.publicationInputs &&
-        successfulJobs(e.baseline, baselineJobNames),
-      'successful real-tag unchanged-publication baseline'
-    );
-    const baseline = e.baseline,
-      approvedBaseline = g.baseline;
-    const baselineIdentityFields = ['repository', 'tag', 'sha', 'workflow', 'runId', 'attempt'];
-    requireFact(
-      approvedBaseline &&
-        typeof approvedBaseline === 'object' &&
-        !Array.isArray(approvedBaseline) &&
-        Object.keys(approvedBaseline).length === baselineIdentityFields.length + 1 &&
-        Object.hasOwn(approvedBaseline, 'kind') &&
-        ((approvedBaseline.kind === 'production-tag' &&
-          approvedBaseline.repository === e.repository) ||
-          (approvedBaseline.kind === 'scratch-rehearsal' &&
-            approvedBaseline.repository === 'notrucked/openkit' &&
-            baselineVersion.includes('-'))) &&
-        approvedBaseline.workflow === '.github/workflows/ci.yml' &&
-        baselineIdentityFields.every(
-          (field) =>
-            Object.hasOwn(approvedBaseline, field) && baseline[field] === approvedBaseline[field]
-        ) &&
-        baseline.event === 'push' &&
-        baseline.ref === `refs/tags/${baseline.tag}` &&
-        baseline.resolvedTagSha === baseline.sha &&
-        Number.isSafeInteger(baseline.attempt) &&
-        baseline.attempt > 0 &&
-        baseline.jobs
-          .filter((job) => baselineJobNames.includes(job.name))
-          .every(
-            (job) =>
-              job.runId === baseline.runId &&
-              job.attempt === baseline.attempt &&
-              job.sha === baseline.sha
-          ),
-      'approved publication baseline identity and tag-push provenance'
-    );
-  }
+  const proof = e.directProof;
+  requireFact(
+    proof?.repository === e.repository &&
+      proof.sha === e.sha &&
+      proof.tag === e.tag &&
+      proof.runId === c.runId &&
+      proof.attempt === c.attempt &&
+      proof.inputs === actual.sha256 &&
+      hash.test(proof.checksums ?? '') &&
+      now.getTime() < Date.parse(proof.validUntil),
+    'current direct stable publication proof'
+  );
+  const assessment = e.tag === 'v0.2.0' ? readReleaseAssessment(repoRoot, e.tag, e.sha) : undefined;
+  validateCandidateQualification(proof.qualification, { tag: e.tag, source: e.sha, assessment });
   if (actual.candidateImageIds?.length) {
     const r = e.registry;
     requireFact(
@@ -724,7 +636,7 @@ export function checkPublication(e, { now = new Date(), repoRoot = process.cwd()
     );
     requireFact(
       !(issue.applicable && issue.state === 'open' && issue.blocker),
-      `open ${direct ? 'release' : 'prerelease'} blocker #${issue.number}`
+      `open release blocker #${issue.number}`
     );
     if (issue.applicable && issue.state === 'open')
       requireFact(
@@ -733,22 +645,15 @@ export function checkPublication(e, { now = new Date(), repoRoot = process.cwd()
       );
   }
   requireFact(
-    e.flags?.prerelease === !direct &&
-      e.flags.githubLatest === direct &&
-      e.flags.ghcrLatest === direct,
-    direct ? 'stable flags and Latest' : 'prerelease flags and unchanged Latest'
+    e.flags?.prerelease === false && e.flags.githubLatest === true && e.flags.ghcrLatest === true,
+    'stable flags and Latest'
   );
   return {
     tag: e.tag,
     sha: e.sha,
     grant: g.reference,
     status: 'eligible',
-    publicationProof: {
-      candidate: actual,
-      ...(direct
-        ? { scope: e.directProof }
-        : { baseline: baselineInputs, baselineCommit: e.baseline.sha }),
-    },
+    publicationProof: { candidate: actual, scope: e.directProof },
     observedAt: e.observedAt,
   };
 }

@@ -5,10 +5,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { observePublication, validateRun } from '../scripts/release-observe.mjs';
-import { parseVersionTag } from '../scripts/release-preflight.mjs';
+import { validateRun } from '../scripts/release-observe.mjs';
 import {
   checkPublication as actualCheck,
+  candidateJobs,
   directCandidateJobs,
   publicationInputsAt,
 } from '../scripts/release-publication-check.mjs';
@@ -731,14 +731,7 @@ test('offline admission refuses a missing candidate index even when every prior 
   const r = repository({ moved: true });
   const input = evidence();
   const proof = publicationInputsAt(r.root, r.head);
-  input.sha = input.review.sha = input.main.sha = input.candidate.sha = r.head;
-  input.baseline.sha = input.baseline.resolvedTagSha = r.baseline;
-  for (const job of input.baseline.jobs) job.sha = r.baseline;
-  approveBaseline(input);
-  input.publicationInputs =
-    input.grant.publicationInputs =
-    input.baseline.publicationInputs =
-      proof.sha256;
+  bindSource(input, r.head, proof.sha256);
   assert.throws(
     () => actualCheck(input, { repoRoot: r.root, now: new Date('2026-10-14T00:10:00Z') }),
     /candidate run and jobs/
@@ -767,7 +760,7 @@ test('offline admission refuses a missing candidate index even when every prior 
   input.identities.registryEvidenceSha256 = input.registry.recordSha256;
   for (const change of [
     { sha: 'd'.repeat(40) },
-    { tag: 'v0.1.0-rc.9' },
+    { tag: 'v0.2.2' },
     { inputs: 'd'.repeat(64) },
     { artifactId: 0 },
     { checkedAt: '2026-10-13T00:00:00Z' },
@@ -795,20 +788,18 @@ const repo = repository(),
 function checkPublication(input, options) {
   return actualCheck(input, { ...options, repoRoot: repo.root });
 }
-/** Complete synthetic observations, never a live authorization source. */
+/** Complete synthetic observations of a direct stable release, never a live authorization source. */
 function evidence() {
   const input = {
     repository: 'lingkaix/openkit',
-    tag: 'v0.1.0-rc.6',
+    tag: 'v0.2.1',
     sha,
     observedAt: '2026-10-14T00:00:00Z',
     validUntil: '2026-10-14T01:00:00Z',
     grant: {
       reference: 'synthetic-engineer-grant',
       repository: 'lingkaix/openkit',
-      firstTag: 'v0.1.0-rc.6',
       assetSet: hash,
-      publicationInputs: publicationHash,
       revoked: false,
       cycleOpen: true,
     },
@@ -824,66 +815,37 @@ function evidence() {
       ref: 'refs/heads/main',
       runId: 1,
       attempt: 1,
-      jobs: [
-        'L0-L2 static, unit, contract',
-        'L3 NanoCore e2e',
-        'L4 Web e2e',
-        'L5 smoke',
-        'L5 app-image stopped-server recovery',
-        'NanoHost installer fixed-path gate (ubuntu-24.04)',
-        'NanoHost installer fixed-path gate (ubuntu-26.04)',
-        'Smoke worker-common (linux/amd64)',
-        'Smoke worker-common (linux/arm64)',
-        'Smoke worker-runtimes (linux/amd64)',
-        'Smoke worker-runtimes (linux/arm64)',
-      ].map((name) => ({ name, conclusion: 'success', id: 1 })),
+      jobs: [...candidateJobs, ...directCandidateJobs].map((name) => ({
+        name,
+        conclusion: 'success',
+        id: 1,
+      })),
     },
-    baseline: {
-      sha: repo.baseline,
-      tag: 'v0.1.0-rc.5',
-      conclusion: 'success',
-      runId: 2,
-      publicationInputs: publicationHash,
-      jobs: [
-        'Publish app image',
-        'Publish worker-common image',
-        'Publish worker-runtimes image',
-        'Publish GitHub Release',
-        'Verify published release',
-      ].map((name) => ({ name, conclusion: 'success', id: 2 })),
+    directProof: {
+      repository: 'lingkaix/openkit',
+      tag: 'v0.2.1',
+      runId: 1,
+      attempt: 1,
+      checksums: hash,
+      validUntil: '2026-10-14T01:00:00Z',
+      qualification: {
+        workerReadiness: { conclusion: 'success', evidenceSha256: '1'.repeat(64) },
+      },
     },
     identities: { state: 'unused', tagUnused: true, imagesUnused: true },
     triage: { label: 'release-blocker', reconciled: true, complete: true, issues: [] },
-    flags: { prerelease: true, githubLatest: false, ghcrLatest: false },
+    flags: { prerelease: false, githubLatest: true, ghcrLatest: true },
   };
-  input.baseline.repository = 'lingkaix/openkit';
-  input.baseline.workflow = '.github/workflows/ci.yml';
-  input.baseline.attempt = 1;
-  input.baseline.event = 'push';
-  input.baseline.ref = `refs/tags/${input.baseline.tag}`;
-  input.baseline.resolvedTagSha = input.baseline.sha;
-  for (const job of input.baseline.jobs) {
-    job.runId = input.baseline.runId;
-    job.attempt = input.baseline.attempt;
-    job.sha = input.baseline.sha;
-  }
-  approveBaseline(input);
+  bindSource(input, sha, publicationHash);
   return input;
 }
-/** A separate synthetic approval, never an authorization collected from a live workflow. */
-function approveBaseline(input, kind = 'production-tag') {
-  input.grant.baseline = { kind };
-  for (const field of ['repository', 'tag', 'sha', 'workflow', 'runId', 'attempt'])
-    input.grant.baseline[field] = input.baseline[field];
-}
-/** The exact real scratch tag grammar with isolated synthetic Git and run identities. */
-function scratchEvidence() {
-  const input = evidence();
-  input.baseline.repository = 'notrucked/openkit';
-  input.baseline.tag = 'v0.0.0-rc8-native.20261016.2';
-  input.baseline.ref = `refs/tags/${input.baseline.tag}`;
-  approveBaseline(input, 'scratch-rehearsal');
-  return input;
+/** Names one commit and its publication inputs in every place that has to agree on them. */
+function bindSource(input, source, inputs) {
+  for (const part of [input, input.review, input.main, input.candidate, input.directProof])
+    part.sha = source;
+  input.directProof.qualification.workerReadiness.sourceCommit = source;
+  input.grant.exactGrant = `${input.tag}@${source}:1:1`;
+  input.publicationInputs = input.grant.publicationInputs = input.directProof.inputs = inputs;
 }
 const now = new Date('2026-10-14T00:30:00Z');
 for (const name of evidence().candidate.jobs.map((job) => job.name)) {
@@ -923,8 +885,13 @@ test('complete observed main-push evidence passes admission without relabeling i
   assert.equal(checkPublication(input, { now }).status, 'eligible');
 });
 
-test('first covered prerelease passes a complete mechanical publication check', () => {
-  assert.equal(checkPublication(evidence(), { now }).tag, 'v0.1.0-rc.6');
+test('a complete direct stable release passes the publication check', () => {
+  assert.equal(checkPublication(evidence(), { now }).tag, 'v0.2.1');
+});
+
+test('the publication check is for a direct stable tag only', () => {
+  for (const tag of ['v0.2.0-rc.8', 'v0.1.1-rc.2', 'v0.1.2', 'v1.0.0', '0.2.1', undefined])
+    assert.throws(() => checkPublication({ ...evidence(), tag }, { now }), /direct stable tag/);
 });
 
 test('v0.2.0 is eligible only with the reviewed fitness reports on exact C', () => {
@@ -944,16 +911,7 @@ test('v0.2.0 is eligible only with the reviewed fitness reports on exact C', () 
   r.git('add', '.');
   r.git('commit', '-m', 'reviewed recovery assessment');
   const source = r.git('rev-parse', 'HEAD');
-  input.sha = input.review.sha = input.main.sha = input.candidate.sha = source;
-  input.grant.exactGrant = `${input.tag}@${source}:1:1`;
-  input.publicationInputs = input.grant.publicationInputs = publicationInputsAt(
-    r.root,
-    source
-  ).sha256;
-  input.candidate.jobs.push(
-    ...directCandidateJobs.map((name) => ({ name, id: 2, conclusion: 'success' }))
-  );
-  input.flags = { prerelease: false, githubLatest: true, ghcrLatest: true };
+  bindSource(input, source, publicationInputsAt(r.root, source).sha256);
   const report = (evidenceSha256) => ({
     sourceCommit: source,
     conclusion: 'success',
@@ -965,16 +923,7 @@ test('v0.2.0 is eligible only with the reviewed fitness reports on exact C', () 
     storageSchema: report('2'.repeat(64)),
     storageDegraded: report('3'.repeat(64)),
   };
-  const proof = {
-    tag: input.tag,
-    repository: input.repository,
-    sha: source,
-    runId: 1,
-    attempt: 1,
-    inputs: input.publicationInputs,
-    checksums: hash,
-    validUntil: input.validUntil,
-  };
+  const proof = { ...input.directProof, tag: input.tag };
   const admit = (value) =>
     actualCheck(
       { ...input, directProof: { ...proof, qualification: value } },
@@ -1036,78 +985,9 @@ test('v0.2.0 is eligible only with the reviewed fitness reports on exact C', () 
     /reviewed recovery assessment required/u
   );
 });
-test('the successor prerelease grant admits 0.1.x candidates with an equal-input scratch baseline', () => {
-  const input = scratchEvidence();
-  input.grant.firstTag = 'v0.1.1-rc.1';
-  for (const tag of ['v0.1.1-rc.1', 'v0.1.1-rc.2', 'v0.1.2-rc.1']) {
-    const result = checkPublication({ ...input, tag }, { now });
-    assert.equal(result.status, 'eligible');
-    assert.equal(result.tag, tag);
-  }
-});
-
-test('the successor grant excludes the former series, stable and other release series', () => {
-  const input = scratchEvidence();
-  input.grant.firstTag = 'v0.1.1-rc.1';
-  for (const tag of [
-    'v0.1.0-rc.5',
-    'v0.1.0-rc.6',
-    'v0.1.1',
-    'v0.2.0-rc.1',
-    'v0.1.1-rc.0',
-    'v0.1.01-rc.1',
-    'v0.1.1-rc.01',
-  ])
-    assert.throws(() => checkPublication({ ...input, tag }, { now }), /covered prerelease tag/);
-});
-
-test('only the approved grant floors can select their respective prerelease series', () => {
-  const input = evidence();
-  assert.throws(
-    () => checkPublication({ ...input, tag: 'v0.1.1-rc.1' }, { now }),
-    /covered prerelease tag/
-  );
-  input.grant.firstTag = 'v0.1.0-rc.5';
-  assert.throws(() => checkPublication(input, { now }), /covered prerelease tag/);
-  input.grant.firstTag = 'v0.1.2-rc.1';
-  assert.throws(
-    () => checkPublication({ ...input, tag: 'v0.1.2-rc.1' }, { now }),
-    /covered prerelease tag/
-  );
-});
-
-test('the exact successful rc.8 scratch tag is admitted as a publication baseline', () => {
-  assert.equal(checkPublication(scratchEvidence(), { now }).status, 'eligible');
-});
-for (const tag of [
-  undefined,
-  null,
-  '',
-  '0.0.0-rc8-native.20261016.2',
-  'v00.0.0-rc8-native.20261016.2',
-  'v00.0.0-rc.1',
-  'v0.0.0-rc.01',
-  'v0.0.0-rc8-native.20261016.02',
-  'v0.0.0-RC8-native.20261016.2',
-  'v0.0.0-rc8-native..20261016.2',
-  'v0.0.0-',
-  'v0.0.0-rc8-native.20261016.2.---.',
-])
-  test(`malformed publication baseline tag is refused: ${tag}`, () => {
-    assert.throws(() => parseVersionTag(tag), /Release tag must match/);
-    const input = evidence();
-    input.baseline.tag = tag;
-    assert.throws(
-      () => checkPublication(input, { now }),
-      /successful real-tag unchanged-publication baseline/
-    );
-  });
 test('self-consistent false publication fingerprints cannot prove repository bytes', () => {
   const input = evidence();
-  input.publicationInputs =
-    input.grant.publicationInputs =
-    input.baseline.publicationInputs =
-      'f'.repeat(64);
+  bindSource(input, sha, 'f'.repeat(64));
   assert.throws(() => checkPublication(input, { now }));
 });
 for (const key of Object.keys(evidence()))
@@ -1118,15 +998,15 @@ for (const key of Object.keys(evidence()))
   });
 for (const [name, change] of [
   [
-    'stable',
+    'a grant for another tag',
     (e) => {
-      e.tag = 'v0.1.0';
+      e.grant.exactGrant = `v0.2.2@${e.sha}:1:1`;
     },
   ],
   [
-    'earlier tag',
+    'a grant for another candidate attempt',
     (e) => {
-      e.tag = 'v0.1.0-rc.5';
+      e.grant.exactGrant = `${e.tag}@${e.sha}:1:2`;
     },
   ],
   [
@@ -1190,12 +1070,6 @@ for (const [name, change] of [
     },
   ],
   [
-    'missing baseline job',
-    (e) => {
-      e.baseline.jobs.pop();
-    },
-  ],
-  [
     'unreviewed P',
     (e) => {
       e.review.reference = '';
@@ -1240,7 +1114,7 @@ for (const [name, change] of [
   [
     'Latest',
     (e) => {
-      e.flags.ghcrLatest = true;
+      e.flags.ghcrLatest = false;
     },
   ],
 ])
@@ -1255,7 +1129,7 @@ test('declared freshness longer than one hour is admitted for the exact commit',
   input.validUntil = '2026-10-15T00:00:00Z';
   assert.equal(checkPublication(input, { now }).status, 'eligible');
 });
-test('changed transitive publication bytes refuse even when all snapshot hashes agree', () => {
+test('changed transitive publication bytes refuse the inputs that were approved', () => {
   writeFileSync(
     path.join(repo.root, 'scripts/publication-helper.mjs'),
     'export const fixture = 2;\n'
@@ -1264,314 +1138,13 @@ test('changed transitive publication bytes refuse even when all snapshot hashes 
   repo.git('commit', '-m', 'synthetic changed publication implementation');
   const input = evidence(),
     changed = repo.git('rev-parse', 'HEAD');
-  input.sha = input.candidate.sha = input.review.sha = input.main.sha = changed;
-  const actual = publicationInputsAt(repo.root, changed);
-  assert.notEqual(actual.sha256, publicationHash);
-  input.publicationInputs =
-    input.grant.publicationInputs =
-    input.baseline.publicationInputs =
-      actual.sha256;
+  assert.notEqual(publicationInputsAt(repo.root, changed).sha256, publicationHash);
+  bindSource(input, changed, publicationHash);
   assert.throws(() => checkPublication(input, { now }), /actual repository publication inputs/);
 });
-test('missing repository commit and missing baseline identity cannot prove publication inputs', () => {
+test('a commit that the repository does not have cannot prove publication inputs', () => {
   assert.throws(
     () => publicationInputsAt(repo.root, 'f'.repeat(40)),
     /repository publication proof/
   );
-  const input = evidence();
-  delete input.baseline.sha;
-  assert.throws(() => checkPublication(input, { now }), /publication proof exact commit/);
 });
-
-test('native publication admission requires exact rendered App job names and both successful legs', () => {
-  const native = repository();
-  const file = path.join(native.root, '.github/workflows/ci.yml');
-  writeFileSync(
-    file,
-    readFileSync(file, 'utf8') +
-      ['container-image-matrix', 'build-app-candidate', 'smoke-app-native', 'publish-app-image']
-        .map((name) => `  ${name}:\n    steps:\n      - run: node scripts/release-notes.mjs\n`)
-        .join('')
-  );
-  native.git('add', '.');
-  native.git('commit', '-m', 'synthetic native publication baseline');
-  const baseline = native.git('rev-parse', 'HEAD');
-  writeFileSync(path.join(native.root, 'README.md'), 'New reviewed candidate.\n');
-  native.git('add', '.');
-  native.git('commit', '-m', 'synthetic exact candidate');
-  const source = native.git('rev-parse', 'HEAD');
-  const input = evidence();
-  input.sha = input.review.sha = input.main.sha = input.candidate.sha = source;
-  input.baseline.sha = baseline;
-  input.baseline.tag = 'v0.0.0-rc8-native.20261016.2';
-  input.baseline.repository = 'notrucked/openkit';
-  input.baseline.ref = `refs/tags/${input.baseline.tag}`;
-  input.baseline.resolvedTagSha = baseline;
-  const fingerprint = publicationInputsAt(native.root, source).sha256;
-  input.publicationInputs =
-    input.grant.publicationInputs =
-    input.baseline.publicationInputs =
-      fingerprint;
-  input.baseline.jobs.push(
-    ...[
-      'Read app candidate',
-      'Smoke App native (linux/amd64)',
-      'Smoke App native (linux/arm64)',
-    ].map((name, i) => ({ name, id: 100 + i, conclusion: 'success' }))
-  );
-  for (const job of input.baseline.jobs) {
-    job.runId = input.baseline.runId;
-    job.attempt = input.baseline.attempt;
-    job.sha = baseline;
-  }
-  approveBaseline(input, 'scratch-rehearsal');
-  const check = (value) =>
-    actualCheck(value, { repoRoot: native.root, now: new Date('2026-10-14T00:10:00Z') });
-  const run = {
-    id: input.baseline.runId,
-    run_attempt: input.baseline.attempt,
-    repository: { full_name: input.baseline.repository },
-    head_sha: baseline,
-    head_branch: input.baseline.tag,
-    event: 'push',
-    status: 'completed',
-    conclusion: 'success',
-    path: '.github/workflows/ci.yml',
-  };
-  const jobs = input.baseline.jobs.map((job, index) => ({
-    ...job,
-    id: index + 1,
-    status: 'completed',
-    run_id: run.id,
-    run_attempt: run.run_attempt,
-    head_sha: baseline,
-  }));
-  const tagObject = { ref: input.baseline.ref, object: { type: 'commit', sha: baseline } };
-  const read = (endpoint) =>
-    endpoint.includes('/jobs?')
-      ? [{ total_count: jobs.length, jobs }]
-      : endpoint.includes('/git/ref/tags/')
-        ? tagObject
-        : run;
-  input.baseline = {
-    ...input.baseline,
-    ...observePublication(
-      {
-        repository: input.baseline.repository,
-        tag: input.baseline.tag,
-        sha: baseline,
-        runId: run.id,
-      },
-      { read }
-    ),
-  };
-  assert.equal(check(input).status, 'eligible');
-  for (const name of [
-    'Read app candidate',
-    'Smoke App native (linux/amd64)',
-    'Smoke App native (linux/arm64)',
-    'Publish app image',
-  ]) {
-    for (const change of ['missing', 'skipped', 'failure', 'duplicate', 'expanded-name']) {
-      const bad = structuredClone(input);
-      const index = bad.baseline.jobs.findIndex((job) => job.name === name);
-      if (change === 'missing') bad.baseline.jobs.splice(index, 1);
-      else if (change === 'duplicate') bad.baseline.jobs.push({ ...bad.baseline.jobs[index] });
-      else if (change === 'expanded-name')
-        bad.baseline.jobs[index].name += ' (unexpected matrix suffix...)';
-      else bad.baseline.jobs[index].conclusion = change;
-      assert.throws(
-        () => check(bad),
-        /successful real-tag unchanged-publication baseline/,
-        `${name}: ${change}`
-      );
-    }
-  }
-});
-
-test('an approved earlier real production tag remains a valid unchanged-publication baseline', () => {
-  const input = evidence();
-  input.baseline.tag = 'v0.0.9';
-  input.baseline.ref = `refs/tags/${input.baseline.tag}`;
-  approveBaseline(input);
-  assert.equal(checkPublication(input, { now }).status, 'eligible');
-});
-for (const field of [
-  'repository',
-  'tag',
-  'sha',
-  'workflow',
-  'runId',
-  'attempt',
-  'event',
-  'ref',
-  'resolvedTagSha',
-])
-  test(`baseline authority refuses missing observed ${field}`, () => {
-    const input = scratchEvidence();
-    delete input.baseline[field];
-    assert.throws(() => checkPublication(input, { now }));
-  });
-for (const field of ['repository', 'tag', 'sha', 'workflow', 'runId', 'attempt']) {
-  test(`baseline authority refuses missing approved ${field}`, () => {
-    const input = scratchEvidence();
-    delete input.grant.baseline[field];
-    assert.throws(() => checkPublication(input, { now }), /approved publication baseline identity/);
-  });
-  test(`baseline authority refuses mismatched approved ${field}`, () => {
-    const input = scratchEvidence();
-    input.grant.baseline[field] = typeof input.grant.baseline[field] === 'number' ? 99 : 'other';
-    assert.throws(() => checkPublication(input, { now }), /approved publication baseline identity/);
-  });
-}
-for (const [name, change] of [
-  [
-    'missing approval',
-    (e) => {
-      delete e.grant.baseline;
-    },
-  ],
-  [
-    'missing approval kind',
-    (e) => {
-      delete e.grant.baseline.kind;
-    },
-  ],
-  [
-    'unknown approval kind',
-    (e) => {
-      e.grant.baseline.kind = 'unapproved';
-    },
-  ],
-  [
-    'wrong scratch owner',
-    (e) => {
-      e.baseline.repository = 'other/openkit';
-      approveBaseline(e, 'scratch-rehearsal');
-    },
-  ],
-  [
-    'wrong scratch repository',
-    (e) => {
-      e.baseline.repository = 'notrucked/other';
-      approveBaseline(e, 'scratch-rehearsal');
-    },
-  ],
-  [
-    'branch push',
-    (e) => {
-      e.baseline.ref = 'refs/heads/main';
-    },
-  ],
-  [
-    'manual run',
-    (e) => {
-      e.baseline.event = 'workflow_dispatch';
-    },
-  ],
-  [
-    'missing tag-push event',
-    (e) => {
-      delete e.baseline.event;
-    },
-  ],
-  [
-    'missing tag ref',
-    (e) => {
-      delete e.baseline.ref;
-    },
-  ],
-  [
-    'substituted tag',
-    (e) => {
-      e.baseline.tag = 'v0.0.0-other.1';
-      e.baseline.ref = `refs/tags/${e.baseline.tag}`;
-    },
-  ],
-  [
-    'run source differs from the approved source',
-    (e) => {
-      e.baseline.sha = repo.head;
-    },
-  ],
-  [
-    'mismatched resolved source',
-    (e) => {
-      e.baseline.resolvedTagSha = 'c'.repeat(40);
-    },
-  ],
-  [
-    'missing resolved source',
-    (e) => {
-      delete e.baseline.resolvedTagSha;
-    },
-  ],
-  [
-    'stable scratch tag',
-    (e) => {
-      e.baseline.tag = 'v0.0.0';
-      e.baseline.ref = 'refs/tags/v0.0.0';
-      approveBaseline(e, 'scratch-rehearsal');
-    },
-  ],
-  [
-    'unapproved workflow',
-    (e) => {
-      e.baseline.workflow = '.github/workflows/other.yml';
-      approveBaseline(e, 'scratch-rehearsal');
-    },
-  ],
-  [
-    'missing attempt',
-    (e) => {
-      delete e.baseline.attempt;
-    },
-  ],
-  [
-    'zero attempt',
-    (e) => {
-      e.baseline.attempt = 0;
-      approveBaseline(e, 'scratch-rehearsal');
-    },
-  ],
-  [
-    'production approval for scratch',
-    (e) => {
-      approveBaseline(e);
-    },
-  ],
-  [
-    'scratch approval for production',
-    (e) => {
-      e.baseline.repository = 'lingkaix/openkit';
-      approveBaseline(e, 'scratch-rehearsal');
-    },
-  ],
-])
-  test(`baseline authority refuses ${name}`, () => {
-    const input = scratchEvidence();
-    change(input);
-    assert.throws(() => checkPublication(input, { now }), /approved publication baseline identity/);
-  });
-for (const approval of [null, [], true, 'approval', 7])
-  test(`baseline authority refuses a non-object approval: ${JSON.stringify(approval)}`, () => {
-    const input = scratchEvidence();
-    input.grant.baseline = approval;
-    assert.throws(() => checkPublication(input, { now }), /approved publication baseline identity/);
-  });
-test('baseline authority refuses an unknown approval field', () => {
-  const input = scratchEvidence();
-  input.grant.baseline.requiredApproval = 'engineer-only';
-  assert.throws(() => checkPublication(input, { now }), /approved publication baseline identity/);
-});
-for (const field of ['runId', 'attempt', 'sha'])
-  for (const change of ['missing', 'mismatched'])
-    test(`baseline authority refuses ${change} required-job ${field}`, () => {
-      const input = scratchEvidence();
-      if (change === 'missing') delete input.baseline.jobs[0][field];
-      else input.baseline.jobs[0][field] = field === 'sha' ? 'c'.repeat(40) : 99;
-      assert.throws(
-        () => checkPublication(input, { now }),
-        /approved publication baseline identity/
-      );
-    });

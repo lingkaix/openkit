@@ -10,7 +10,6 @@ import {
   commitAt,
   githubJson,
   observeIssues,
-  observePublication,
   observeRun,
   requireOrigin,
   validateShaReferences,
@@ -20,7 +19,6 @@ import {
   candidateJobs,
   checkPublication,
   directCandidateJobs,
-  grantCoversPrerelease,
   publicationInputsAt,
 } from './release-publication-check.mjs';
 import { readRegistryEvidence } from './release-registry-evidence.mjs';
@@ -48,7 +46,7 @@ export function decisionIssueDigest(snapshot, rows) {
 }
 
 /** Bind authored classifications to the complete freshly observed backlog, not label absence. */
-export function reconcileTriage(triage, snapshot, { direct = false } = {}) {
+export function reconcileTriage(triage, snapshot) {
   if (
     triage?.complete !== true ||
     triage.reconciled !== true ||
@@ -58,11 +56,7 @@ export function reconcileTriage(triage, snapshot, { direct = false } = {}) {
   )
     throw Error('Current complete reviewed issue reconciliation required');
   const rows = triage.issues;
-  if (
-    direct
-      ? triage.decisionSha256 !== decisionIssueDigest(snapshot, rows)
-      : triage.snapshotSha256 !== snapshot.sha256
-  )
+  if (triage.decisionSha256 !== decisionIssueDigest(snapshot, rows))
     throw Error('Current complete reviewed issue reconciliation required');
   if (new Set(rows.map((i) => i.number)).size !== rows.length)
     throw Error('Duplicate issue dispositions');
@@ -108,7 +102,6 @@ export function collectAdmission(
     read = githubJson,
     issues = observeIssues,
     candidate = observeRun,
-    publication = observePublication,
     registry = readRegistryEvidence,
     directAdmission = readDirectAdmission,
     onSnapshot = () => {},
@@ -116,13 +109,9 @@ export function collectAdmission(
 ) {
   noSecrets(authored);
   const e = structuredClone(authored);
-  const direct = isDirectStableTag(e.tag);
-  if (
-    e.repository !== 'lingkaix/openkit' ||
-    (!direct && !grantCoversPrerelease(e.tag, e.grant?.firstTag))
-  )
-    throw Error('Coordinator requires a real direct stable or prerelease grant');
-  const approved = direct ? directStableGrant(e.tag, e.sha, e.grant?.exactGrant) : undefined;
+  if (e.repository !== 'lingkaix/openkit' || !isDirectStableTag(e.tag))
+    throw Error('Coordinator requires a real direct stable grant');
+  const approved = directStableGrant(e.tag, e.sha, e.grant?.exactGrant);
   requireOrigin(e.repository, { run });
   if (run('git', ['status', '--porcelain', '--untracked-files=normal']))
     throw Error('Admission requires committed inputs');
@@ -133,29 +122,17 @@ export function collectAdmission(
   // Authored grant and approved fingerprint remain unchanged: collection cannot approve new implementation bytes.
   if (e.publicationInputs !== inputs.sha256)
     throw Error('Authored publication inputs differ from exact P');
-  if (!direct) {
-    const baselineRepository = e.baseline?.repository ?? e.repository;
-    if (![e.repository, 'notrucked/openkit'].includes(baselineRepository))
-      throw Error('Baseline is outside the standing publication proof');
-    const proved = publication({
-      repository: baselineRepository,
-      tag: e.baseline.tag,
-      sha: e.baseline.sha,
-      runId: e.baseline.runId,
-    });
-    e.baseline = { ...e.baseline, ...proved };
-  }
   const required = [
     ...candidateJobs,
-    ...(direct ? directCandidateJobs : []),
+    ...directCandidateJobs,
     ...(inputs.candidateImageIds ?? []).map((id) => `Candidate index (${id})`),
   ];
   e.candidate = candidate({
     repository: e.repository,
     sha: e.sha,
-    runId: approved?.runId ?? e.candidate?.runId,
+    runId: approved.runId,
     required,
-    ...(direct ? { branch: 'main' } : {}),
+    branch: 'main',
   });
   const main = read(`repos/${e.repository}/git/ref/heads/main`).object.sha;
   run('git', ['fetch', 'origin', 'main']);
@@ -163,7 +140,7 @@ export function collectAdmission(
   e.main = { sha: e.sha, contained: true, observedHead: main };
   const snapshot = issues(e.repository);
   onSnapshot(snapshot);
-  e.triage = reconcileTriage(e.triage, snapshot, { direct });
+  e.triage = reconcileTriage(e.triage, snapshot);
   const tag = read(`repos/${e.repository}/git/ref/tags/${e.tag}`, { allowMissing: true });
   const images = JSON.parse(run('git', ['show', `${e.sha}:containers/images.json`])).images.filter(
     (i) => i.release
@@ -174,25 +151,23 @@ export function collectAdmission(
     tag: e.tag,
     inputs: inputs.sha256,
     candidate: e.candidate,
-    registryRunId: direct ? e.candidate.runId : (e.registry?.runId ?? e.candidate.runId),
+    registryRunId: e.candidate.runId,
     images,
     notBefore: e.observedAt,
     validUntil: e.validUntil,
   });
-  if (direct) {
-    const setting = read(`repos/${e.repository}/actions/variables/OPENKIT_STABLE_RELEASE`);
-    if (setting?.value !== e.grant.exactGrant)
-      throw Error('Configured stable publication grant differs from the reviewed exact candidate');
-    if (e.candidate.attempt !== approved.attempt) throw Error('Approved candidate attempt changed');
-    e.directProof = directAdmission({
-      candidate: e.candidate,
-      registry: e.registry,
-      repository: e.repository,
-      tag: e.tag,
-      source: e.sha,
-      inputs: inputs.sha256,
-    });
-  }
+  const setting = read(`repos/${e.repository}/actions/variables/OPENKIT_STABLE_RELEASE`);
+  if (setting?.value !== e.grant.exactGrant)
+    throw Error('Configured stable publication grant differs from the reviewed exact candidate');
+  if (e.candidate.attempt !== approved.attempt) throw Error('Approved candidate attempt changed');
+  e.directProof = directAdmission({
+    candidate: e.candidate,
+    registry: e.registry,
+    repository: e.repository,
+    tag: e.tag,
+    source: e.sha,
+    inputs: inputs.sha256,
+  });
   const states = e.registry.images.map(({ state }) => ({
     ...state,
     present: String(state.present),

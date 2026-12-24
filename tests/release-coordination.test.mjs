@@ -281,7 +281,6 @@ test('admission collection refuses incomplete or stale triage and cannot erase a
   const triage = {
     complete: true,
     reconciled: true,
-    snapshotSha256: snapshot.sha256,
     issues: [
       {
         number: 1,
@@ -294,19 +293,26 @@ test('admission collection refuses incomplete or stale triage and cannot erase a
       },
     ],
   };
+  triage.decisionSha256 = decisionIssueDigest(snapshot, triage.issues);
   assert.equal(reconcileTriage(triage, snapshot).label, 'release-blocker');
   for (const change of [
     { issues: [] },
     { complete: false },
-    { snapshotSha256: 'b'.repeat(64) },
+    { decisionSha256: 'b'.repeat(64) },
     { issues: [...triage.issues, ...triage.issues] },
   ])
     assert.throws(() => reconcileTriage({ ...triage, ...change }, snapshot));
-  assert.throws(() =>
-    reconcileTriage(triage, {
-      ...snapshot,
-      issues: [{ ...snapshot.issues[0], labels: ['release-blocker'] }],
-    })
+  const labelled = {
+    ...snapshot,
+    issues: [{ ...snapshot.issues[0], labels: ['release-blocker'] }],
+  };
+  assert.throws(
+    () =>
+      reconcileTriage(
+        { ...triage, decisionSha256: decisionIssueDigest(labelled, triage.issues) },
+        labelled
+      ),
+    /blocker label conflicts/
   );
 });
 
@@ -335,8 +341,7 @@ test('direct admission ignores unrelated edits and refuses material issue or dis
     issues: [row],
     decisionSha256: decisionIssueDigest(snapshot, [row]),
   };
-  const recheck = (issues, reviewed = triage) =>
-    reconcileTriage(reviewed, { ...snapshot, issues }, { direct: true });
+  const recheck = (issues, reviewed = triage) => reconcileTriage(reviewed, { ...snapshot, issues });
   assert.equal(
     recheck([{ ...issue, labels: ['feature'], updatedAt: '2026-11-20T10:05:00Z' }]).label,
     'release-blocker'
@@ -464,26 +469,23 @@ test('admission accepts whole-image absence on permitted retry and refuses unobs
     assert.throws(() => admissionIdentities(permission, observedTag, states, source));
 });
 
-test('the coordinator collects only prereleases covered by the selected grant', () => {
+test('the coordinator collects only for a direct stable tag with its exact grant', () => {
   const repository = 'lingkaix/openkit';
   const input = {
     repository,
-    tag: 'v0.1.1-rc.1',
-    grant: { firstTag: 'v0.1.1-rc.1' },
+    tag: 'v0.2.1',
+    sha: 'a'.repeat(40),
+    grant: { exactGrant: `v0.2.1@${'a'.repeat(40)}:1:1` },
   };
   const run = (_exe, args) =>
     args[0] === 'remote' ? `https://github.com/${repository}.git` : 'uncommitted fixture';
   assert.throws(() => collectAdmission(input, { run }), /Admission requires committed inputs/);
   assert.throws(
-    () =>
-      collectAdmission(
-        { ...input, tag: 'v0.1.0-rc.6', grant: { firstTag: 'v0.1.0-rc.6' } },
-        { run }
-      ),
-    /Admission requires committed inputs/
+    () => collectAdmission({ ...input, grant: {} }, { run }),
+    /Exact stable tag, source and candidate attempt grant required/
   );
-  for (const tag of ['v0.1.0-rc.5', 'v0.1.1', 'v0.2.0-rc.1'])
-    assert.throws(() => collectAdmission({ ...input, tag }, { run }), /prerelease grant/);
+  for (const tag of ['v0.2.0-rc.8', 'v0.1.1-rc.2', 'v0.1.2'])
+    assert.throws(() => collectAdmission({ ...input, tag }, { run }), /direct stable grant/);
 });
 
 test('tag coordination refuses changed or failed admission before any tag effect', () => {
@@ -609,14 +611,12 @@ test('preparation generates private facts from actual Git objects without changi
         tag: 'v0.1.0-rc.99',
         previousTag: 'v0.1.0-rc.6',
         previous,
-        baselineSha: head,
         output,
         root: fixture,
       },
       { issues: () => snapshot, read: () => ({ published_at: '2026-10-14T00:00:00Z' }) }
     );
     assert.equal(result.sourceCommit, head);
-    assert.equal(result.publicationInputsEqual, true);
     const facts = JSON.parse(readFileSync(join(output, 'preparation.json'), 'utf8'));
     assert.ok(facts.commits.length > 0);
     assert.ok(facts.commits.every((c) => commitAt(c.sha, { cwd: fixture }) === c.sha));

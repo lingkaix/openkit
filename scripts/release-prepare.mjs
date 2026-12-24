@@ -73,7 +73,7 @@ export function notesDraft({ commits, closedIssues, knownIssues }) {
 
 /** Produce an exclusive private bundle; every source SHA comes from an actual Git commit object. */
 export function prepareRelease(
-  { repository, tag, previousTag, previous, baselineSha, output, root = process.cwd() },
+  { repository, tag, previousTag, previous, output, root = process.cwd() },
   { issues = observeIssues, read = githubJson } = {}
 ) {
   requireRepository(repository);
@@ -86,7 +86,6 @@ export function prepareRelease(
     throw Error('Explicit lowercase release range required');
   const source = commitAt('HEAD', { cwd: root });
   const previousCommit = commitAt(`refs/tags/${previousTag}`, { cwd: root });
-  const baseline = direct ? undefined : commitAt(baselineSha, { cwd: root });
   const raw = command(
     'git',
     ['log', '--no-merges', '--format=%H%x00%s', `${previousCommit}..${source}`],
@@ -133,22 +132,16 @@ export function prepareRelease(
   ).split('## Known issues\n')[1];
   const draft = notesDraft({ commits, closedIssues, knownIssues });
   validateShaReferences(draft, { cwd: root });
-  const candidate = publicationInputsAt(root, source);
-  const proved = baseline ? publicationInputsAt(root, baseline) : undefined;
   const facts = {
     repository,
     tag,
     sourceCommit: source,
     previousTag,
     previousCommit,
-    ...(baseline ? { baselineCommit: baseline } : {}),
     snapshotSha256: snapshot.sha256,
     commits,
     closedIssues,
-    publicationInputs: {
-      candidate,
-      ...(proved ? { baseline: proved, equal: candidate.sha256 === proved.sha256 } : {}),
-    },
+    publicationInputs: { candidate: publicationInputsAt(root, source) },
     delta,
     status: 'draft-requires-meaning-and-disposition-review',
   };
@@ -168,7 +161,6 @@ export function prepareRelease(
     sourceCommit: source,
     issues: snapshot.issues.length,
     changedIssues: delta.length,
-    ...(proved ? { publicationInputsEqual: candidate.sha256 === proved.sha256 } : {}),
     factsSha256: sha(canonical(facts)),
     status: facts.status,
   };
@@ -182,7 +174,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         tag: { type: 'string' },
         'previous-tag': { type: 'string' },
         'previous-record': { type: 'string' },
-        'baseline-sha': { type: 'string' },
         output: { type: 'string' },
         validate: { type: 'string' },
       },
@@ -195,13 +186,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       );
     else {
       if (
-        ['repository', 'tag', 'previous-tag', 'previous-record', 'output'].some(
-          (k) => !values[k]
-        ) ||
-        (!isDirectStableTag(values.tag) && !values['baseline-sha'])
+        ['repository', 'tag', 'previous-tag', 'previous-record', 'output'].some((k) => !values[k])
       )
         throw Error(
-          'Release preparation needs repository, tag, previous-tag, previous-record and a new output directory. A prerelease also needs baseline-sha.'
+          'Release preparation needs repository, tag, previous-tag, previous-record and a new output directory.'
         );
       console.log(
         JSON.stringify(
@@ -210,7 +198,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
             tag: values.tag,
             previousTag: values['previous-tag'],
             previous: previousIssues(readFileSync(values['previous-record'], 'utf8')),
-            baselineSha: values['baseline-sha'],
             output: values.output,
           })
         )
