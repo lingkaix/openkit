@@ -144,7 +144,6 @@ if (import.meta.main) {
 function allowances() {
   return `
 administration/mcp-discovery-preview.ts 5ec5e8559136642f | Preview cleanup preserves a preceding unknown commit outcome.
-auth/admin-recovery.ts f55b6bb17b78fad2 f55b6bb17b78fad2 f55b6bb17b78fad2 f55b6bb17b78fad2 | The owner reports a recovery requirement via a factory with domain-specific diagnostic options.
 catalog/skill-ecosystem-source.ts 8cf2a66a23e71d78 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-local-source.ts 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-source.ts 8cf2a66a23e71d78 8cf2a66a23e71d78 8cf2a66a23e71d78 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.

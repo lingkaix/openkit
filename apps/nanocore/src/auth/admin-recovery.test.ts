@@ -12,7 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hono } from 'hono';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { acquireDataRootLock, DataRootLockError, dataRootLockPath } from '../bootstrap/lock.js';
 import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
@@ -595,6 +595,50 @@ describe('stopped-server administrator recovery', () => {
     } finally {
       coreDb.sqlite.close();
     }
+  });
+
+  it('reports the redacted cause of an unreadable inactive envelope', async () => {
+    const dataRoot = createRecoveryDataRoot();
+    const outputPath = join(dataRoot, 'unreadable-inactive.json');
+    const args = recoveryArgs(dataRoot, outputPath);
+
+    await expect(
+      runOpenKitOperatorCli(args, {
+        now: () => NOW,
+        onPhase(phase) {
+          if (phase === 'file-published') throw new Error('injected file-first crash');
+        },
+        write() {},
+      })
+    ).rejects.toThrow('injected file-first crash');
+    const original = JSON.parse(readFileSync(outputPath, 'utf8')) as { token: string };
+    writeFileSync(outputPath, `{"token":"${original.token}",`, 'utf8');
+    const damaged = readFileSync(outputPath, 'utf8');
+    const operatorEvents: unknown[][] = [];
+    const consoleError = vi.spyOn(console, 'error').mockImplementation((...args) => {
+      operatorEvents.push(args);
+    });
+
+    let failure: unknown;
+    try {
+      failure = await runOpenKitOperatorCli(args, { now: () => NOW, write() {} }).catch(
+        (error) => error
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
+
+    expect(failure).toMatchObject({ code: 'recovery_required' });
+    expect((failure as Error).cause).toBeInstanceOf(SyntaxError);
+    expect(readFileSync(outputPath, 'utf8')).toBe(damaged);
+    expect(operatorEvents).toHaveLength(1);
+    expect(operatorEvents[0]?.[0]).toBe('admin_recovery_replaced_error');
+    expect(operatorEvents[0]?.[1]).toMatchObject({
+      causes: [{ class: 'SyntaxError', code: null, message: '[redacted]' }],
+      stage: 'parse-envelope',
+    });
+    expect(JSON.stringify(operatorEvents)).not.toContain(original.token);
+    expect(JSON.stringify(operatorEvents)).not.toContain(outputPath);
   });
 
   it('fails closed for contradictory Token, Audit, file, and retry-input states', async () => {

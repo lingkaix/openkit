@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { deriveEntityId, isEntityId, isRecord } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { OperationError } from '../operation-error.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
@@ -44,6 +45,21 @@ const RECOVERY_ENVELOPE_KEYS = [
   'token',
   'tokenId',
 ] as const;
+
+type RecoveryReplacementStage =
+  | 'create-envelope'
+  | 'inspect-envelope'
+  | 'open-envelope'
+  | 'parse-envelope';
+
+/** Reports a bounded cause without changing the fixed recovery refusal if diagnostics fail. */
+function logAdminRecoveryReplacement(stage: RecoveryReplacementStage, error: unknown): void {
+  try {
+    logRedactedErrorCause('admin_recovery_replaced_error', error, { stage });
+  } catch {
+    // Optional diagnostics cannot replace the original recovery refusal.
+  }
+}
 
 /** Operator-safe active canonical User projection. */
 export interface AdminRecoveryUser {
@@ -426,7 +442,8 @@ function openExistingRecoveryFile(path: string): number | null {
     if (fileDescriptor !== null) closeSync(fileDescriptor);
     if (isNodeError(error, 'ENOENT')) return null;
     if (error instanceof AdminRecoveryError) throw error;
-    throw recoveryRequired();
+    logAdminRecoveryReplacement('open-envelope', error);
+    throw new AdminRecoveryError('recovery_required', ADMIN_RECOVERY_REQUIRED, { cause: error });
   }
 }
 
@@ -438,8 +455,9 @@ function createRecoveryFile(path: string): number {
       constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW,
       0o600
     );
-  } catch {
-    throw recoveryRequired();
+  } catch (error) {
+    logAdminRecoveryReplacement('create-envelope', error);
+    throw new AdminRecoveryError('recovery_required', ADMIN_RECOVERY_REQUIRED, { cause: error });
   }
 }
 
@@ -492,8 +510,9 @@ function readRecoveryEnvelope(fileDescriptor: number, path: string): AdminRecove
   let value: unknown;
   try {
     value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  } catch {
-    throw recoveryRequired();
+  } catch (error) {
+    logAdminRecoveryReplacement('parse-envelope', error);
+    throw new AdminRecoveryError('recovery_required', ADMIN_RECOVERY_REQUIRED, { cause: error });
   }
   if (!isRecord(value)) throw recoveryRequired();
   const keys = Object.keys(value).sort();
@@ -525,8 +544,9 @@ function assertRecoveryFileIdentity(fileDescriptor: number, path: string): void 
   try {
     descriptor = fstatSync(fileDescriptor);
     target = lstatSync(path);
-  } catch {
-    throw recoveryRequired();
+  } catch (error) {
+    logAdminRecoveryReplacement('inspect-envelope', error);
+    throw new AdminRecoveryError('recovery_required', ADMIN_RECOVERY_REQUIRED, { cause: error });
   }
   if (
     !descriptor.isFile() ||
