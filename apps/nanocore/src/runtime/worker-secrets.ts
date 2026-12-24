@@ -7,6 +7,7 @@ import {
   type WorkerCredentialReceipt,
   WorkerCredentialReceiptSchema,
 } from '@openkit/config-schema';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -89,8 +90,15 @@ export interface OpenedWorkerSecrets {
   ) => Promise<WorkerCredentialReceipt>;
 }
 
-const UNKNOWN_REPLACEMENT =
-  'OpenKit does not know whether the Worker got the new version of this secret, so it stops the Worker. The next Worker gets the current version.';
+/** Nobody knows which value the file of a running Worker has. */
+class SecretFileUnknownError extends VaultChangeUnknownError {
+  constructor(options: ErrorOptions) {
+    super(
+      options,
+      'OpenKit does not know whether the Worker got the new version of this secret, so it stops the Worker. The next Worker gets the current version.'
+    );
+  }
+}
 
 /** The ways to hand over a secret that an Agent can declare and this Core does not have. */
 const WITHOUT_ROUTE = {
@@ -455,14 +463,14 @@ export async function openWorkerSecrets(
         );
       }
       // The file can have the earlier value, the new one or a part of it, so no receipt tells the truth.
-      const ended = await Promise.allSettled([
-        endVaultInjectionReceiptsOffMain(dataRoot, [expectedReceiptId, receiptId], 'stale-session'),
-      ]);
-      const unread = ended.flatMap((end) => (end.status === 'rejected' ? [end.reason] : []));
-      throw new VaultChangeUnknownError(
-        { cause: unread.length > 0 ? new AggregateError([cause, ...unread]) : cause },
-        UNKNOWN_REPLACEMENT
+      await endVaultInjectionReceiptsOffMain(
+        dataRoot,
+        [expectedReceiptId, receiptId],
+        'stale-session'
+      ).catch((error: unknown) =>
+        logRedactedErrorCause('worker.secret_file.receipts_not_ended', error, { launchId })
       );
+      throw new SecretFileUnknownError({ cause });
     }
   }
 
