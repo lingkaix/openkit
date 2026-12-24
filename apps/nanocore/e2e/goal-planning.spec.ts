@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
+import type { CascadePreviewResponse, ThreadDashboardResponse } from '@openkit/app-api-schemas';
 import { isSealedTurnTerminal } from '@openkit/protocol';
 import { type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -63,8 +63,9 @@ describe('Goal atomic cutover e2e', () => {
     );
     expect(origin.status).toBe(200);
     const originThreadId = ((await origin.json()) as { id: string }).id;
-    async function operation<T = GoalView>(id: string, input: Record<string, unknown>): Promise<T> {
-      const requestId = id === 'goal.read' ? undefined : randomUUID();
+    const isRead = (id: string) => id === 'goal.read' || id === 'work.cascade-preview';
+    async function call(id: string, input: Record<string, unknown>) {
+      const requestId = isRead(id) ? undefined : randomUUID();
       const readApprovalFingerprint =
         id === 'goal.plan.approve' ? harness!.startStderrFingerprint() : undefined;
       const send = readApprovalFingerprint ? fetch : fetchWhenCaptureAllows;
@@ -83,8 +84,42 @@ describe('Goal atomic cutover e2e', () => {
         const outcome = await readApprovalOutcome(harness!.baseUrl, input);
         diagnostic = `\n${id} request ${requestId}: ${outcome}\nApproval stderr: ${fingerprint}`;
       }
-      expect(response.status, message + diagnostic).toBe(200);
+      return { response, message: message + diagnostic };
+    }
+    async function operation<T = GoalView>(id: string, input: Record<string, unknown>): Promise<T> {
+      const { response, message } = await call(id, input);
+      expect(response.status, message).toBe(200);
       return (await response.json()) as T;
+    }
+    /**
+     * Cancels the Goal as the client of a person does: it reads what stops with it, and confirms that
+     * when work runs. The Coordinator can begin or end a Turn in between; Core then changes nothing, and
+     * the person confirms what stops now.
+     */
+    async function cancelGoal(input: Record<string, unknown>): Promise<GoalView> {
+      const { expectedRevision, reason, ...goal } = input;
+      for (let attempt = 1; ; attempt += 1) {
+        const preview = await operation<CascadePreviewResponse>('work.cascade-preview', {
+          ...goal,
+          action: 'goal.cancel',
+        });
+        const { response, message } = await call('goal.cancel', {
+          ...goal,
+          expectedRevision,
+          reason,
+          ...(preview.confirmationRequired
+            ? { confirmCascadeDigest: preview.confirmationDigest }
+            : {}),
+        });
+        if (response.status === 200) return (await response.json()) as GoalView;
+        const refusal = (await response.json()) as { code?: string };
+        expect(refusal.code, message).toBe('cascade_confirmation_required');
+        expect(attempt, message).toBeLessThan(5);
+        expect((await operation('goal.read', goal)).goal).toMatchObject({
+          disposition: null,
+          stopping: null,
+        });
+      }
     }
     const created = await operation('goal.create', {
       workspaceId,
@@ -202,7 +237,7 @@ describe('Goal atomic cutover e2e', () => {
     expect(granted.goal!.activePlanVersionId).toBe(version.planVersionId);
     expect(granted.versions[0]!.bytes).toBe(version.bytes);
     expect(granted.tasks).toEqual([]);
-    const ended = await operation('goal.cancel', {
+    const ended = await cancelGoal({
       ...scope,
       expectedRevision: granted.goal!.changeRevision,
       reason: 'Person stops the outcome',
