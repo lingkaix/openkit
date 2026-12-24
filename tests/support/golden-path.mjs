@@ -2,6 +2,7 @@
 /** Hosted-only real-artifact L3 proof. Only the external model is scripted. */
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
@@ -33,6 +34,8 @@ let ownerCookie;
 let selector;
 let phase = 'setup';
 let calls = 0;
+/** The model requests of a Worker that get no answer, because a loss is to meet them. */
+let waitingRequests = 0;
 const observedThreads = [];
 const observedTurns = [];
 
@@ -339,6 +342,11 @@ async function stub() {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString());
+      if (phase === 'lost-turn') {
+        waitingRequests++;
+        await once(response, 'close');
+        return;
+      }
       const tools = body.tools?.map((tool) => tool.function.name) ?? [];
       let tool;
       let text;
@@ -671,23 +679,31 @@ const fileMessage = (label) =>
     ? `Write ${filename} with ${marker} in the retained Workspace. Copy that actual file to your admitted default output root and submit it with work_artifact_submit as kind file, media type text/plain and title ${filename}. Wait for its acknowledged Artifact id, then answer.`
     : `Read the existing ${filename} without rewriting it, then answer.`;
 
-/** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
-async function turn(label, expected, input = fileMessage(label)) {
+/** Start one ordinary Turn with the configured default Worker. */
+async function startTurn(label, input) {
   phase = label;
-  const admitted = await operation('turn.start', {
-    ...selector,
-    requestId: randomUUID(),
-    input,
-  });
+  const admitted = await operation('turn.start', { ...selector, requestId: randomUUID(), input });
   const observed = { ...selector, turnId: admitted.id };
   observedTurns.push(observed);
+  return observed;
+}
+
+/** Wait for the public end of one Turn. */
+async function endOfTurn(label, observed) {
+  const { workspaceId, threadId, turnId } = observed;
   const turn = await until(
     label,
-    () => operation('turn.read', { ...selector, turnId: admitted.id }),
+    () => operation('turn.read', { workspaceId, threadId, turnId }),
     (value) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status),
     180_000
   );
   observed.turnError = turn.error ?? null;
+  return turn;
+}
+
+/** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
+async function turn(label, expected, input = fileMessage(label)) {
+  const turn = await endOfTurn(label, await startTurn(label, input));
   assert.equal(turn.status, 'completed', `${label} must complete`);
   assert.equal(turn.agentId, 'agent_pi', 'The configured default Worker must execute');
   const items = await operation('thread.items', { ...selector, limit: 200 });
@@ -703,6 +719,32 @@ async function turn(label, expected, input = fileMessage(label)) {
     'Exact assistant reply must be publicly readable'
   );
   return turn;
+}
+
+/**
+ * Lose one process while a Worker waits for its model. The Turn ends and names the loss, and the next
+ * Turn of the same Thread works on the same retained file: nothing stays taken.
+ */
+async function lostTurn(name, reason, lose) {
+  waitingRequests = 0;
+  const observed = await startTurn('lost-turn', 'Wait for the model.');
+  await until(
+    `${name}: the model request of the Worker`,
+    async () => waitingRequests,
+    (requests) => requests > 0,
+    180_000
+  );
+  await lose();
+  const lost = await endOfTurn(name, observed);
+  assert.equal(lost.status, 'interrupted', `${name} must end the Turn as interrupted`);
+  assert.equal(lost.error?.code, 'worker_outcome_unknown');
+  assert.match(lost.error.message, reason, 'The end must name what was lost');
+  await until(
+    'NanoHost return',
+    () => operation('nanohost.runtime-target'),
+    (value) => value.ready
+  );
+  await turn('second-turn', 'GOLDEN SECOND OK');
 }
 
 /** Create one ordinary public Workspace and Thread, without a configuration reload. */
@@ -865,6 +907,21 @@ async function run() {
     await command('host-restart', 'systemctl', ['start', 'openkit-nanohost.service']);
     await readiness();
     await turn('second-turn', 'GOLDEN SECOND OK');
+    await lostTurn('core-loss', /^Core restarted while the Worker was running/, async () => {
+      await command('app-kill', 'docker', ['kill', '--signal', 'KILL', 'golden-path-app']);
+      await command('app-start-after-kill', 'docker', ['start', 'golden-path-app']);
+      await health();
+    });
+    await lostTurn('host-loss', /^The Host restarted while the Worker was running/, async () => {
+      const service = 'openkit-nanohost.service';
+      await command('host-kill', 'systemctl', [
+        'kill',
+        '--signal=KILL',
+        '--kill-whom=main',
+        service,
+      ]);
+      await command('host-start-after-kill', 'systemctl', ['restart', service]);
+    });
     const after = (await operation('worker-environment.list', { workspaceId: w1.workspaceId }))
       .items;
     assert.equal(after.length, 1);
@@ -906,6 +963,7 @@ async function run() {
     ])
       await command(name, exe, args).catch(() => {});
     await save(path.join(evidence, 'observed-turns.json'), observedTurns, secrets);
+    server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     await scan(evidence, secrets);
     await fs.chmod(evidence, 0o755);
@@ -913,7 +971,7 @@ async function run() {
   }
   if (failure) throw failure;
   console.log(
-    'Golden path PASS: fresh Worker Turn, same-association restart Turn, Worker with a whole setup'
+    'Golden path PASS: fresh Worker Turn, same-association restart Turn, a killed Core and a killed Host during a Turn, Worker with a whole setup'
   );
 }
 
