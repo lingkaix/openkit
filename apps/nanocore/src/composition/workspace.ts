@@ -1,7 +1,10 @@
 import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
 import { createDailyWorkspaceBackups } from '../workspace/daily-backups.js';
 import { searchWorkspaceName } from '../workspace/workspace-search.js';
-import { recoverWorkspaceLifecyclesOffMain } from '../workspace-lifecycle-service.js';
+import {
+  recoverWorkspaceLifecyclesOffMain,
+  stopWorkspaceLifecycles,
+} from '../workspace-lifecycle-service.js';
 import { createWorkspaceOperations, registerWorkspaceRoutes } from '../workspace-operations.js';
 import { ensurePersonalWorkspace, recoverRestoringWorkspaces } from '../workspace-provisioning.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -33,7 +36,10 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
       await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown, { fileAdmission });
     },
     start: dailyBackups.start,
-    stop: dailyBackups.stop,
+    stop: async () => {
+      await dailyBackups.stop();
+      await stopWorkspaceLifecycles(dataRoot);
+    },
     routes: (app) => {
       registerWorkspaceRoutes(app, { admission, dataRoot });
     },

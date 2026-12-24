@@ -4231,7 +4231,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         confirmation: `permanently-delete-workspace:${ws.id}:${rev1}`,
         requestId: deleteReqId,
       })
-    ).rejects.toThrow('Injected failure before closure stage.');
+    ).rejects.toMatchObject({
+      code: 'recovery_required',
+      cause: { message: 'Injected failure before closure stage.' },
+    });
     failOnceSpy.mockRestore();
 
     const backupsAfterFail = readdirSync(

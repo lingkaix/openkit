@@ -176,7 +176,7 @@ function foreignFiles(
 
 /**
  * Removes what is left of a deleted Workspace: the states that were kept as they were found, and
- * the files at its place. Core repeats this when it starts, so each step can follow a crash. After
+ * the files at its place. Core repeats this until it is done, so each step can follow a fault or a crash. After
  * Core has recorded that nothing is left, whatever stands at the place belongs to somebody else.
  */
 export async function removeDeletedWorkspace(
