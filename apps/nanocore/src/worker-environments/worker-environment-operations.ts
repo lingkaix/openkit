@@ -758,88 +758,109 @@ export function createWorkerEnvironmentOperations(
         const commitContext: WorkerEnvironmentOperationContext = context.signal?.aborted
           ? { actor: context.actor, caller: context.caller, workspaceId: context.workspaceId }
           : context;
-        const readCurrentForCommit = async () => {
-          try {
-            return await readAuthorizedBinding(commitContext, storageRef, true);
-          } catch (error) {
-            if (
-              error instanceof WorkerEnvironmentOperationError ||
-              error instanceof WorkerStorageBindingError
-            ) {
-              throw error;
+        const settle = async (): Promise<{
+          readonly settled: WorkerStorageBinding;
+          readonly responseOutcome: PurgeResult['outcome'];
+        }> => {
+          const readCurrentForCommit = async () => {
+            try {
+              return await readAuthorizedBinding(commitContext, storageRef, true);
+            } catch (error) {
+              if (
+                error instanceof WorkerEnvironmentOperationError ||
+                error instanceof WorkerStorageBindingError
+              ) {
+                throw error;
+              }
+              throw new WorkerEnvironmentOperationError(
+                'unavailable',
+                'Worker environment purge deciding storage is unavailable.',
+                { cause: error }
+              );
             }
-            throw new WorkerEnvironmentOperationError(
-              'unavailable',
-              'Worker environment purge deciding storage is unavailable.',
-              { cause: error }
-            );
+          };
+          if (context.signal?.aborted) {
+            const current = await readCurrentForCommit();
+            if (
+              current.state !== 'purge-pending' ||
+              current.revision !== pending.revision ||
+              current.attachmentGeneration !== pending.attachmentGeneration ||
+              current.runtimeTargetId !== pending.runtimeTargetId ||
+              current.deploymentId !== pending.deploymentId ||
+              current.hostStoreId !== pending.hostStoreId ||
+              current.scopeDigest !== pending.scopeDigest ||
+              current.layoutDigest !== pending.layoutDigest
+            ) {
+              throw purgeRevisionConflict();
+            }
+          } else if (!(await authorizeCallerAndBinding())) {
+            throw refusal;
           }
-        };
-        if (context.signal?.aborted) {
-          const current = await readCurrentForCommit();
-          if (
-            current.state !== 'purge-pending' ||
-            current.revision !== pending.revision ||
-            current.attachmentGeneration !== pending.attachmentGeneration ||
-            current.runtimeTargetId !== pending.runtimeTargetId ||
-            current.deploymentId !== pending.deploymentId ||
-            current.hostStoreId !== pending.hostStoreId ||
-            current.scopeDigest !== pending.scopeDigest ||
-            current.layoutDigest !== pending.layoutDigest
-          ) {
-            throw purgeRevisionConflict();
-          }
-        } else if (!(await authorizeCallerAndBinding())) {
-          throw refusal;
-        }
 
-        const v8DeadlineExpired = isPurgeDeadlineExpired(pending);
-        const hasTimelyProof =
-          outcome === 'purged' &&
-          verifiedErasureProof !== null &&
-          pinnedTarget !== null &&
-          isTimelyVolumeErasureProof(pending, verifiedErasureProof);
-        let settled: WorkerStorageBinding;
-        let responseOutcome: 'purged' | 'retained' | 'unknown';
-        if (hasTimelyProof || v8DeadlineExpired || hostFenced) {
-          responseOutcome = hasTimelyProof ? 'purged' : 'unknown';
-          try {
-            settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
-              kind: 'purge-settle',
-              storageRef,
-              expectedRevision: pending.revision,
-              outcome: responseOutcome,
-              settlementRequestId: input.requestId,
-              deleteRequestId: pending.deleteRequestId ?? input.requestId,
-              ...(responseOutcome === 'purged' && verifiedErasureProof
-                ? {
-                    erasureProof: verifiedErasureProof,
-                    physicalEpoch: verifiedErasureProof.physicalEpoch,
-                    receiptStoreId: verifiedErasureProof.receiptStoreId,
-                  }
-                : {}),
-            });
-            monotonicPurgeDeadlines.delete(storageRef);
-          } catch (error) {
-            if (
-              error instanceof WorkerEnvironmentOperationError ||
-              error instanceof WorkerStorageBindingError ||
-              (error instanceof ControlStoreWorkerError &&
-                (error.commit === 'unknown' ||
-                  !['busy', 'owner-recovery-required', 'unavailable'].includes(error.code)))
-            ) {
-              throw error;
+          const v8DeadlineExpired = isPurgeDeadlineExpired(pending);
+          const hasTimelyProof =
+            outcome === 'purged' &&
+            verifiedErasureProof !== null &&
+            pinnedTarget !== null &&
+            isTimelyVolumeErasureProof(pending, verifiedErasureProof);
+          if (hasTimelyProof || v8DeadlineExpired || hostFenced) {
+            const responseOutcome = hasTimelyProof ? 'purged' : 'unknown';
+            try {
+              const settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
+                kind: 'purge-settle',
+                storageRef,
+                expectedRevision: pending.revision,
+                outcome: responseOutcome,
+                settlementRequestId: input.requestId,
+                deleteRequestId: pending.deleteRequestId ?? input.requestId,
+                ...(responseOutcome === 'purged' && verifiedErasureProof
+                  ? {
+                      erasureProof: verifiedErasureProof,
+                      physicalEpoch: verifiedErasureProof.physicalEpoch,
+                      receiptStoreId: verifiedErasureProof.receiptStoreId,
+                    }
+                  : {}),
+              });
+              return { settled, responseOutcome };
+            } catch (error) {
+              if (
+                error instanceof WorkerEnvironmentOperationError ||
+                error instanceof WorkerStorageBindingError ||
+                (error instanceof ControlStoreWorkerError &&
+                  (error.commit === 'unknown' ||
+                    !['busy', 'owner-recovery-required', 'unavailable'].includes(error.code)))
+              ) {
+                throw error;
+              }
+              throw new WorkerEnvironmentOperationError(
+                'unavailable',
+                'Worker environment purge deciding storage is unavailable.',
+                { cause: error }
+              );
             }
-            throw new WorkerEnvironmentOperationError(
-              'unavailable',
-              'Worker environment purge deciding storage is unavailable.',
-              { cause: error }
-            );
           }
-        } else {
-          settled = pending;
-          responseOutcome = outcome;
-        }
+          return { settled: pending, responseOutcome: outcome };
+        };
+        // Core also records the end by itself, as soon as the proof of the Host arrives or the time is
+        // up. The request then answers with that end.
+        const readRecordedEnd = async () => {
+          const settled = await readWorkerStorageBindingOffMain(dataRoot, storageRef);
+          if (
+            !settled ||
+            settled.deleteRequestId !== pending.deleteRequestId ||
+            (settled.state !== 'purged' && settled.state !== 'unknown')
+          ) {
+            return null;
+          }
+          await requireOperationAuthority(commitContext, true);
+          return { settled, responseOutcome: settled.state };
+        };
+        const { settled, responseOutcome } = await settle().catch(async (error: unknown) => {
+          const recorded = await readRecordedEnd();
+          if (!recorded) throw error;
+          return recorded;
+        });
+        if (settled.state !== 'purge-pending') monotonicPurgeDeadlines.delete(storageRef);
 
         const response = purgeResponse(input.requestId, settled, responseOutcome);
         await recordWorkerEnvironmentPurgeReceiptOffMain(dataRoot, {
