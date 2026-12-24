@@ -144,27 +144,52 @@ it('MG1: an outside agent over /mcp follows openkit_guide to find both the chang
   });
 
   // 4. Decisions belong to a person in OpenKit, not the outside agent.
+  // Send exact valid inputs for both review-decision operations and prove Core refuses both
+  // with `workspace_access_denied` while leaving both reviews undecided.
   const decideFileAttempt = await agent.call(
     'sync.review-decide',
     {
       workspaceId,
       reviewId: fileReview!.review.id,
-      decision: 'accept',
-      note: 'Attempted by outside agent',
+      decision: 'accepted',
     },
     randomUUID()
   );
   expect(decideFileAttempt.refused).toBe(true);
+  expect(decideFileAttempt.answer).toMatchObject({ code: 'workspace_access_denied' });
 
   const decideArtifactAttempt = await agent.call(
-    'artifact.review-decide',
+    'artifact.review.decide',
     {
       workspaceId,
       artifactId: handedIn.artifactId,
-      reviewId: versionReview!.id,
-      decision: 'accept',
+      artifactVersion: 1,
+      decision: 'accepted',
     },
     randomUUID()
   );
   expect(decideArtifactAttempt.refused).toBe(true);
+  expect(decideArtifactAttempt.answer).toMatchObject({ code: 'workspace_access_denied' });
+
+  const syncReviewsAfter = await agent.read('sync.review-list', { workspaceId });
+  expect(syncReviewsAfter.refused, syncReviewsAfter.texts[0]).toBe(false);
+  const fileReviewAfter = (
+    syncReviewsAfter.answer as {
+      items: Array<{ review: { id: string; status: string } }>;
+    }
+  ).items.find((item) => item.review.id === fileReview!.review.id);
+  expect(fileReviewAfter?.review).toMatchObject({ status: 'pending' });
+
+  const artifactReviewsAfter = await agent.read('artifact.review-list', {
+    workspaceId,
+    artifactId: artifact!.id,
+  });
+  expect(artifactReviewsAfter.refused, artifactReviewsAfter.texts[0]).toBe(false);
+  expect(
+    (
+      artifactReviewsAfter.answer as {
+        reviews: Array<{ id: string; decision: string | null }>;
+      }
+    ).reviews.find((item) => item.id === versionReview!.id)
+  ).toMatchObject({ decision: null });
 }, 120_000);
