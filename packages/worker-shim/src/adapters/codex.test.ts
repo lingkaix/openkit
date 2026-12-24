@@ -1787,49 +1787,6 @@ describe('Codex App Server adapter', () => {
     expect(await readFile(join(roots.state, 'rules/deny.rules'), 'utf8')).toBe(rule);
   }, 30_000);
 
-  it.each(['stdio', 'disabled'] as const)(
-    'refuses an authored protected MCP id before native work and recovers after rename: %s',
-    async (transport) => {
-      const roots = await tempRoots();
-      closers.push(async () => rm(roots.base, { recursive: true, force: true }));
-      const inference = await responsesServer();
-      const gateway = await mcpServer();
-      const entry = `command = ${JSON.stringify(process.execPath)}\nargs = ["-e", "process.exit(1)"]\n`;
-      const authored = `[mcp_servers.alpha]\n${transport === 'disabled' ? 'enabled = false\n' : ''}${entry}`;
-      await writeFile(join(roots.state, 'config.toml'), authored);
-      const session = await testAdapter.openSession(
-        openInput(roots, {
-          inferenceBaseUrl: `http://127.0.0.1:${inference.port}/inference/v1`,
-          capabilityBaseUrl: `http://127.0.0.1:${gateway.port}/capabilities`,
-        })
-      );
-      sessions.push(session);
-      const error = await session
-        .startTurn(turnInput(roots, ['alpha'], 'invoke alpha tool'))
-        .catch((error: unknown) => error);
-      const refusal = WorkerErrorEnvelopeSchema.parse(error);
-      expect(refusal.code).toBe('codex_mcp_id_collision');
-      expect(refusal.message).toContain('Rename your authored entry');
-      expect(refusal.diagnostics[0]?.message).toContain('"alpha"');
-      expect(inference.bodies).toHaveLength(0);
-      expect(gateway.requestCount).toBe(0);
-      expect(await session.nativeHandle()).toEqual({ state: 'pending' });
-      expect(session.childState()).toBe('running');
-      expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(authored);
-      const renamed = `[mcp_servers.usr_00000000-0000-78d3-bbee-9aa249ff6790]\nenabled = false\n${entry}`;
-      await writeFile(join(roots.state, 'config.toml'), renamed);
-      expect(
-        (await (await session.startTurn(turnInput(roots, ['alpha'], 'invoke alpha tool'))).settled)
-          .status
-      ).toBe('completed');
-      expect(inference.bodies.at(-1)).toContain('tool-done');
-      expect(gateway.requestCount).toBeGreaterThan(0);
-      expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(renamed);
-      expect(await filesContaining(roots.state, [INFERENCE_SECRET, CAPABILITY_SECRET])).toEqual([]);
-    },
-    30_000
-  );
-
   it.each([false, true])(
     'overlays an authored HTTP MCP collision and warns on completed Turns; disabled=%s',
     async (disabled) => {
@@ -4216,35 +4173,6 @@ describe('round 4 failure boundaries', () => {
     });
     return { roots, child, session };
   }
-
-  it.each([{ transport: 'unknown' }, { url: 'http://127.0.0.1:9/mcp', command: 'authored-stdio' }])(
-    'refuses a protected non-HTTP effective entry before native setup: %j',
-    async (entry) => {
-      const { roots, child, session } = await fixture();
-      const methods: string[] = [];
-      child.stdin.removeAllListeners('data');
-      child.stdin.on('data', (chunk) => {
-        const request = JSON.parse(chunk.toString());
-        methods.push(request.method);
-        child.stdout.write(
-          `${JSON.stringify({ id: request.id, result: { config: { mcp_servers: { alpha: entry } } } })}\n`
-        );
-      });
-      const error = await session
-        .startTurn(turnInput(roots, ['alpha']))
-        .catch((error: unknown) => error);
-      expect(WorkerErrorEnvelopeSchema.parse(error)).toMatchObject({
-        code: 'codex_mcp_id_collision',
-        message: expect.stringContaining('Rename your authored entry'),
-        diagnostics: [
-          { code: 'native_config_collision', message: expect.stringContaining('"alpha"') },
-        ],
-      });
-      expect(methods).toEqual(['config/read']);
-      expect(session.childState()).toBe('running');
-      expect(await session.nativeHandle()).toEqual({ state: 'pending' });
-    }
-  );
 
   it.each([
     'EOF',

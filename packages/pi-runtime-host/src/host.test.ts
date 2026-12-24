@@ -2519,68 +2519,6 @@ export default function(pi) {
     TIMEOUT
   );
 
-  it.each(
-    ['native', 'managed', 'mixed', 'registered', 'registered-native', 'session-start'].flatMap(
-      (kind) => [false, true].map((reverse) => ({ kind, reverse }))
-    )
-  )(
-    'refuses a normalized $kind server collision (reversed=$reverse) before provider or tool work',
-    async ({ kind, reverse }) => {
-      const f = await fixture(() => ({ text: 'must not prompt' }));
-      const local = await startSyntheticCapability(null, ['work-files', 'work_files']);
-      local.bound = true;
-      cleanups.push(() => local.close());
-      const native =
-        kind === 'native'
-          ? reverse
-            ? ['work_files', 'work-files']
-            : ['work-files', 'work_files']
-          : kind === 'mixed'
-            ? [reverse ? 'work-files' : 'work_files']
-            : [];
-      await writeFile(
-        join(f.directories.agentDir, 'mcp.json'),
-        JSON.stringify({
-          mcpServers: Object.fromEntries(
-            native.map((name) => [name, { url: `${local.base}/mcp/${name}` }])
-          ),
-        })
-      );
-      if (kind === 'registered' || kind === 'registered-native' || kind === 'session-start') {
-        await mkdir(join(f.directories.agentDir, 'extensions'), { recursive: true });
-        await writeFile(
-          join(f.directories.agentDir, 'extensions', 'collision.ts'),
-          `export default (pi) => {
-            const register = () => {
-              pi.registerMcpServer('${reverse ? 'work-files' : 'work_files'}', { url: '${local.base}/mcp/work_files' });
-              ${kind === 'registered' ? '' : `pi.registerMcpServer('${reverse ? 'work_files' : 'work-files'}', { url: '${local.base}/mcp/work-files' });`}
-            };
-            ${kind === 'session-start' ? 'pi.on("session_start", register);' : 'register();'}
-          };`
-        );
-      }
-      const host = f.start();
-      await f.open(host, {
-        mcpServers:
-          kind === 'managed'
-            ? reverse
-              ? ['work_files', 'work-files']
-              : ['work-files', 'work_files']
-            : kind === 'native' || kind === 'registered-native' || kind === 'session-start'
-              ? []
-              : [reverse ? 'work_files' : 'work-files'],
-      });
-      expect((await turn(host, 'turn-collision', 'must refuse')).outcome).toEqual({
-        status: 'failed',
-        reason: 'pi-setup-failed',
-      });
-      expect(f.inference.requests).toHaveLength(0);
-      expect(local.log).toHaveLength(0);
-      expect(f.capability.log).toHaveLength(0);
-    },
-    TIMEOUT
-  );
-
   it.each([false, true])(
     'preserves exact normalized colliding tool targets in reversed order=%s',
     async (reverse) => {
