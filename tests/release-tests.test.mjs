@@ -579,6 +579,16 @@ test('eight actual partition blobs merge to the coverage of the owner, and a mis
     );
     assert.equal(result.status, 0, result.stdout + result.stderr);
   }
+  const counts = (index) => path.join(directory, `part-${index}-execution.report.processes`);
+  for (const index of [1, 2, 3, 4, 5, 6, 7, 8])
+    writeFileSync(
+      counts(index),
+      JSON.stringify({
+        counted: 2,
+        killed: 1,
+        lost: index === 3 ? ['a.test.ts: index.js was still running'] : [],
+      })
+    );
   const belowThreshold = runAdmissionFixture(call);
   assert.equal(belowThreshold.status, 0, belowThreshold.stdout + belowThreshold.stderr);
   assert.match(belowThreshold.stdout, /branches: 83.33 % \(5 of 6\), threshold 100, MISSED/);
@@ -586,6 +596,17 @@ test('eight actual partition blobs merge to the coverage of the owner, and a mis
     readFileSync(path.join(directory, 'merged.report.coverage.md'), 'utf8'),
     /\| branches \| 83.33 % \| 5 of 6 \| 100 \| \*\*missed\*\* \|/
   );
+  for (const text of [
+    belowThreshold.stdout,
+    readFileSync(path.join(directory, 'merged.report.coverage.md'), 'utf8'),
+  ]) {
+    assert.match(text, /16 counted, 8 left out because a case killed them, 1 with a lost report/);
+    assert.match(text, /Lost: a\.test\.ts: index\.js was still running/);
+  }
+  rmSync(counts(8));
+  const uncounted = runAdmissionFixture(call);
+  assert.equal(uncounted.status, 1, uncounted.stdout + uncounted.stderr);
+  assert.match(uncounted.stderr, /does not say which processes it counted/);
   // A merge that cannot measure is no result.
   rmSync(path.join(directory, 'blobs', 'part-8.json'));
   const incomplete = runAdmissionFixture(call);

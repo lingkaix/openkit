@@ -33,7 +33,8 @@ D-P11 and D-P13. The number says which product code the cases run. A lost report
 - In a coverage run only, the process loads one test file that hides the variable `NODE_V8_COVERAGE` from the product. Node copies that variable into every child even when the product passes an exact environment. So a child of Core starts as it does without coverage. The test process never has the variable. Nothing of this is reachable from an entry point of the product.
 - `kill()` is an immediate SIGKILL. `stopCores()` and `disposeCores()` ask each Core to stop as an operator does and wait ten seconds, or thirty in a coverage run, because the reports are written after the shutdown. A Core that has not ended then is killed, and the case fails with that reason.
 - The list of sources is fixed: every file under `apps/nanocore/src` except test support, now with `src/index.ts`. A source that nothing loaded counts as not covered. Shards leave this to the merge.
-- Each run prints how many processes it counted, how many a case killed on purpose, and each report that is lost, with its test file.
+- Each run prints how many processes it counted, how many a case killed on purpose, and each report that is lost, with its test file. A shard passes these counts on, and the merge prints their sum beside the numbers. A lost report does not fail the run; a shard that gives no counts does, when the other shards give them.
+- Node loads the files of the coverage provider, and Vitest does not. A merge restores the modules of the shards without their code. In the same checkout the provider itself was one of them, so every merge in CI would have failed, and a loaded source without a report would have counted zero lines. The merge therefore drops the restored modules before it adds the sources that nothing covered.
 
 What the number leaves out, so that it is a lower bound for this code:
 

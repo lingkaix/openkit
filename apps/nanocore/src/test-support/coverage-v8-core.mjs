@@ -5,8 +5,7 @@ import v8Runtime from '@vitest/coverage-v8';
 import { collectReports, startReports } from './coverage-reports.ts';
 
 // What Vitest loads into each test process of a run that counts coverage. The numbers are made in
-// `coverage-v8-core-provider.mjs`. Vitest evaluates this file again between start and take, so it holds no state: `v8Runtime` and
-// `coverage-reports.ts` do.
+// `coverage-v8-core-provider.mjs`.
 export default {
   async startCoverage(options) {
     startReports();

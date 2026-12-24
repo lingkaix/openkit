@@ -30,6 +30,7 @@ D-P5, D-P11 and D-P13. A check may block only for what it can decide. A loss of 
 
 - CI prints lines, functions, branches and statements of every package with coverage, each with its threshold, and writes `MISSED` beside each miss. A miss is also a warning of the workflow run. The merge job of a package with shards puts the same table into its summary.
 - A miss fails nothing. These still fail: a case that fails or is missing, a skip that is not declared, an error of the run outside every case, a missing shard, report or blob, and a run or a merge that gives no number.
+- A started process whose coverage report is lost fails nothing either. It is an observation that the number lacks, and a loss can only lower the number. The run names it, and the merge adds the lost reports of all shards and puts them beside the numbers in the log and in the summary. That is not the same as a missing execution report, inventory, blob or process count of a shard, which fails.
 - The values stay where they are: 70 lines, 70 functions, 60 branches and 70 statements in `apps/nanocore`, `packages/core-client`, `packages/config-schema`, `packages/policy-kernel`, `packages/protocol` and `packages/storage`. `vitest run --coverage` in a package still fails below them.
 - This holds for 0.2.0-rc.6. After it the engineer decides whether the thresholds block again.
 
@@ -40,7 +41,7 @@ D-P5, D-P11 and D-P13. A check may block only for what it can decide. A loss of 
 
 ## Effects
 
-- `scripts/release-tests.mjs` (`coveredSuite`, `mergeCoveredSuite`), `scripts/coverage-numbers.mjs`, `scripts/vitest-run-errors.mjs`, and the coverage merge job of `.github/workflows/ci.yml`.
+- `tests/nanocore-coverage-merge.test.mjs`, `scripts/release-tests.mjs` (`coveredSuite`, `mergeCoveredSuite`), `scripts/coverage-numbers.mjs`, `scripts/vitest-run-errors.mjs`, and the coverage merge job of `.github/workflows/ci.yml`.
 
 ## Reasoning
 

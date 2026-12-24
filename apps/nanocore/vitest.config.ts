@@ -22,6 +22,9 @@ export default defineConfig({
       ...(process.env.OPENKIT_NANOCORE_COVERAGE_PARTITIONS === '1' ? nanoCoreLatencyFiles : []),
     ],
     include: ['src/**/*.test.ts'],
+    // Node loads the coverage provider itself. A merge restores the modules of the shards without their
+    // code, and a provider that is one of them would be empty.
+    server: { deps: { external: [/\/src\/test-support\/coverage-v8-core[^/]*\.mjs$/] } },
     testTimeout: 30_000,
     // CI collection and execution already share --shard; ordinary local runs keep Vitest defaults.
     ...(process.argv.some((arg) => arg.startsWith('--shard='))

@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 /** Execute deterministic suites once; inventory-only proves collection equivalence before recipe admission. */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { nanoCoreLatencyFiles } from './ci-vitest-sequencer.mjs';
@@ -22,10 +30,12 @@ function guardedExecution({ cwd, command, env, coverage }) {
     ];
   if (!coverage) return [];
   const script = fileURLToPath(new URL('./coverage-numbers.mjs', import.meta.url));
-  const { name, summary, table } = coverage;
-  const numbers = spawnSync(process.execPath, [script, cwd, name, summary, table ?? ''], {
-    stdio: 'inherit',
-  });
+  const { name, summary, table, processes } = coverage;
+  const numbers = spawnSync(
+    process.execPath,
+    [script, cwd, name, summary, table ?? '', ...processes.filter(existsSync)],
+    { stdio: 'inherit' }
+  );
   return numbers.status === 0 ? [] : ['The run gave no coverage numbers'];
 }
 
@@ -45,11 +55,15 @@ const wholeCoverage = [
   '--coverage.reporter=json-summary',
 ];
 
+/** What a package that also counts started processes says about them. Other packages write no such file. */
+const processCounts = (owner) => join(owner.cwd, 'coverage/processes.json');
+
 /** Where the coverage of a whole package is, and where its table for the job summary goes. */
-const coverageNumbers = (owner, reportFile) => ({
+const coverageNumbers = (owner, reportFile, processes = [processCounts(owner)]) => ({
   name: owner.name,
   summary: join(owner.cwd, 'coverage/coverage-summary.json'),
   table: reportFile && `${reportFile}.coverage.md`,
+  processes,
 });
 
 /** Discover package tests; deduplicate only a declared unit/coverage pair. */
@@ -212,6 +226,7 @@ export function coveredSuite(
     const coverageFlags = partition
       ? [...thresholdsReportOnly, '--coverage.reporter=json']
       : wholeCoverage;
+    rmSync(processCounts(owner), { force: true });
     const errors = run({
       cwd: owner.cwd,
       env,
@@ -233,6 +248,9 @@ export function coveredSuite(
       ],
     });
     if (errors.length) throw Error(`${owner.name}: ${errors.join('; ')}`);
+    // The merge of the shards runs in another job and has only these files.
+    if (partition && existsSync(processCounts(owner)))
+      copyFileSync(processCounts(owner), `${reportFile}.processes`);
     if (reportFile) {
       const report = JSON.parse(readFileSync(reportFile, 'utf8'));
       verifyExecutionInventory(expected, report);
@@ -346,14 +364,22 @@ export function mergeCoveredSuite(
     names.some((name) => !blobs.includes(name.replace('-execution.report.inventory', '.json')))
   )
     throw Error('Test Strategy: missing or extra coverage blob');
+  const processes = names
+    .map((name) => join(directory, name.replace(/\.inventory$/, '.processes')))
+    .filter(existsSync);
+  if (processes.length > 0 && processes.length < count)
+    throw Error('Test Strategy: a coverage partition does not say which processes it counted');
   const errors = run({
     cwd: owner.cwd,
     env,
-    ...(measuresCoverage ? { coverage: coverageNumbers(owner, reportFile) } : {}),
+    ...(measuresCoverage ? { coverage: coverageNumbers(owner, reportFile, processes) } : {}),
     command: [
       process.execPath,
       cli,
       `--merge-reports=${join(directory, 'blobs')}`,
+      // A cache of earlier runs hides what a merge in a new checkout does.
+      '--fsModuleCache=false',
+      '--cache=false',
       ...(nanoCore ? ['--maxWorkers=2'] : []),
       ...(measuresCoverage ? ['--coverage', ...wholeCoverage] : []),
       '--reporter=tap-flat',

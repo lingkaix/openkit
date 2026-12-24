@@ -16,6 +16,17 @@ export function compareCoverage(name, total, thresholds = {}) {
   });
 }
 
+/** Adds what each run says about the processes that it started. */
+export function addProcesses(files) {
+  const total = { counted: 0, killed: 0, lost: [] };
+  for (const { counted, killed, lost } of files) {
+    total.counted += counted;
+    total.killed += killed;
+    total.lost.push(...lost);
+  }
+  return total;
+}
+
 /** Reads the thresholds from the package itself, because the command line of CI sets them to zero. */
 async function configuredThresholds(root) {
   const vitest = createRequire(join(root, 'package.json')).resolve('vitest/node');
@@ -24,7 +35,7 @@ async function configuredThresholds(root) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [root, name, summary, table] = process.argv.slice(2);
+  const [root, name, summary, table, ...counts] = process.argv.slice(2);
   const { total } = JSON.parse(readFileSync(summary, 'utf8'));
   const rows = compareCoverage(name, total, await configuredThresholds(root));
   console.log(`Coverage of ${name}. A missed threshold is reported and does not fail the run:`);
@@ -32,6 +43,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     console.log(
       `  ${metric}: ${pct} % (${covered} of ${all}), threshold ${threshold}${missed ? ', MISSED' : ''}`
     );
+  const notes = [];
+  if (counts.length) {
+    const { counted, killed, lost } = addProcesses(
+      counts.map((file) => JSON.parse(readFileSync(file, 'utf8')))
+    );
+    notes.push(
+      `Started processes: ${counted} counted, ${killed} left out because a case killed them, ${lost.length} with a lost report${lost.length ? ', so the coverage is too low' : ''}.`,
+      ...lost.map((reason) => `- Lost: ${reason}`)
+    );
+  }
+  for (const note of notes) console.log(`  ${note}`);
   const missed = rows.filter((row) => row.missed);
   if (missed.length && process.env.GITHUB_ACTIONS)
     console.log(
@@ -47,6 +69,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
           (row) =>
             `| ${row.name} | ${row.metric} | ${row.pct} % | ${row.covered} of ${row.all} | ${row.threshold} | ${row.missed ? '**missed**' : 'not missed'} |`
         ),
+        '',
+        ...notes,
         '',
       ].join('\n')
     );

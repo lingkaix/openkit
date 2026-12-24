@@ -34,7 +34,7 @@ export interface ProcessReport {
   state: 'runs' | 'ended' | 'killed' | 'cut';
 }
 
-// Vitest evaluates this file more than once in one test process. The list must stay the same one.
+// Node loads this file for the coverage provider and Vitest loads it for the cases. Both need one list.
 const key = Symbol.for('openkit.coverage-reports');
 const registry = globalThis as { [key]?: { root: string; processes: ProcessReport[] } };
 
