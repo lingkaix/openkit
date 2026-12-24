@@ -1056,6 +1056,8 @@ function insertVaultReceiptInTx(
   assertReceiptActorInTx(tx, payload, mapVaultInjectionPlanRow(planRow));
   if (
     !isReplacement &&
+    // A program that asks again gets the version that is current then, under the plan of the start.
+    planRow.backend_capability_requirement !== 'worker-control' &&
     payload.expectedVersion !== undefined &&
     payload.expectedVersion !== planRow.material_version
   ) {

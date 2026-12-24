@@ -30,7 +30,13 @@ export interface DeclaredSecret {
   readonly id: string;
   readonly material: string;
   /** How the Agent declares it, without its name and its grant. */
-  readonly way: { readonly visibility: 'runtime-file'; readonly targetPath: string };
+  readonly way:
+    | {
+        readonly visibility: 'runtime-token' | 'external-handle';
+        readonly consumer: string;
+        readonly helper?: object;
+      }
+    | { readonly visibility: 'runtime-file'; readonly targetPath: string };
 }
 
 /** A secret in the Vault of the seeded Workspace, and a grant that gives it to Workers in one way. */
@@ -85,6 +91,27 @@ export async function storeSecret(
   return { injectionPath, referenceId, grantId };
 }
 
+/** The owner of the Workspace asks for a grant, and an administrator approves and issues it. */
+async function requestGrant(
+  core: Core,
+  { team: { workspaceId, owner, administrator } }: WorkerSeed,
+  use: { readonly referenceId: string; readonly injectionPath: string }
+): Promise<{ readonly grantId: string }> {
+  const thread = { workspaceId, name: 'Secrets', visibility: 'workspace' };
+  const { id: threadId } = ok(await core.call('thread.create', thread, owner.session));
+  const requestId = randomUUID();
+  const terms = { ...use, ownerScope: 'workspace', lifetime: 'workspace' };
+  const request = { workspaceId, threadId, requestId, terms };
+  const { approvalRequestId, raisingTurnId: turnId } = ok(
+    await core.call('vault.grant-request', request, owner.session, requestId)
+  );
+  const asked = { workspaceId, threadId, approvalRequestId };
+  const decisionId = randomUUID();
+  const decision = { ...asked, turnId, requestId: decisionId, decision: 'granted' };
+  ok(await core.call('approval.respond', decision, administrator.session, decisionId));
+  return ok(await core.call('vault.grant-issue', asked, administrator.session));
+}
+
 /** Starts Core with an Agent that declares these secrets, each under its own grant. */
 export async function openWorkersWithSecrets(
   seed: WorkerSeed,
@@ -107,8 +134,10 @@ export async function openWorkersWithSecrets(
   for (const { id, material, way } of declared) {
     const secret = { secretKind: id, material };
     const { referenceId } = await call('vault.secret-create', secret);
-    const terms = { referenceId, injectionPath: way.visibility };
-    const { grantId } = await call('vault.grant-create', terms);
+    const { grantId } =
+      way.visibility === 'runtime-file'
+        ? await call('vault.grant-create', { referenceId, injectionPath: way.visibility })
+        : await requestGrant(before, seed, { referenceId, injectionPath: way.visibility });
     stored.set(id, { referenceId, grantId });
   }
   await before.stop();

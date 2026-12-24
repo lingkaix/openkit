@@ -1,0 +1,273 @@
+// openkit-test-platform: posix
+import { createPublicKey, generateKeyPairSync, randomUUID, verify } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
+import { type Core, copyRoot, disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  accepted,
+  endOfTask,
+  type OutsideHost,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  type WorkerTurn,
+  workerTurn,
+} from '../test-support/outside-host.js';
+import {
+  type DeclaredSecret,
+  openWorkersWithSecrets,
+  WORKER_ARCHIVE,
+} from '../test-support/worker-secret.js';
+
+/*
+ * A program in the Sandbox of a Worker can ask for a stored credential when it needs one: the
+ * credential programs of Git, Docker, AWS, Kubernetes and Google, and the SSH agent. The anchors are
+ * A-VLT-9 to A-VLT-15 and A-VLT-17 to A-VLT-20 in docs/core/vault.md.
+ */
+
+const SECRET = 'value-behind-the-credential-program-7c21';
+const ROTATED = 'value-after-the-rotation-0e84';
+const JWT = 'urn:ietf:params:oauth:token-type:jwt';
+const KUBERNETES = 'client.authentication.k8s.io/v1';
+const KEY = generateKeyPairSync('ed25519');
+
+const program = (id: string, helper: object, credential: object): DeclaredSecret => ({
+  id,
+  material: JSON.stringify(credential),
+  way: { visibility: 'runtime-token', consumer: 'credential-helper', helper },
+});
+const git = (password: string) => ({ username: 'the-build-user', password });
+const CREDENTIALS = {
+  git: git(SECRET),
+  docker: { Username: 'the-registry-user', Secret: `${SECRET}-docker` },
+  aws: { Version: 1, AccessKeyId: 'the-access-key', SecretAccessKey: `${SECRET}-aws` },
+  kubernetes: {
+    ...{ apiVersion: KUBERNETES, kind: 'ExecCredential' },
+    status: { token: `${SECRET}-kubernetes` },
+  },
+  google: { version: 1, success: true, token_type: JWT, id_token: `${SECRET}-google` },
+};
+const GIT = program(
+  'git',
+  { protocol: 'git', scheme: 'https', host: 'git.example.test' },
+  CREDENTIALS.git
+);
+const PROGRAMS = [
+  GIT,
+  program(
+    'docker',
+    { protocol: 'docker', serverUrl: 'https://images.example.test' },
+    CREDENTIALS.docker
+  ),
+  program('aws', { protocol: 'aws' }, CREDENTIALS.aws),
+  program('kubernetes', { protocol: 'kubernetes', apiVersion: KUBERNETES }, CREDENTIALS.kubernetes),
+  program(
+    'google',
+    { protocol: 'google', audience: 'the-audience', subjectTokenType: JWT },
+    CREDENTIALS.google
+  ),
+];
+const PRIVATE_KEY = KEY.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+const SSH: DeclaredSecret = {
+  id: 'ssh',
+  material: PRIVATE_KEY,
+  way: { visibility: 'external-handle', consumer: 'ssh-agent' },
+};
+const ASK_GIT = {
+  ...{ protocol: 'git', operation: 'get' },
+  attributes: { protocol: 'https', host: 'git.example.test' },
+};
+const REQUESTS: Readonly<Record<string, object>> = {
+  git: ASK_GIT,
+  docker: { protocol: 'docker', operation: 'get', target: 'https://images.example.test' },
+  aws: { protocol: 'aws', operation: 'get' },
+  kubernetes: {
+    ...{ protocol: 'kubernetes', operation: 'get' },
+    ...{ apiVersion: KUBERNETES, interactive: false },
+  },
+  google: {
+    ...{ protocol: 'google', operation: 'get' },
+    ...{ audience: 'the-audience', subjectTokenType: JWT },
+  },
+};
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+
+afterEach(stopCores);
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+/** Asks Core as the Worker software does for a program in its Sandbox. */
+async function ask(turn: WorkerTurn, declarationId: string, request: object, place = {}) {
+  const lineage = { ...turn.lineage, ...place };
+  const { status, text } = await turn.control('credential-helper', {
+    ...{ lineage, declarationId, request },
+  });
+  return { status, body: JSON.parse(text) };
+}
+
+const asAdministrator = async (core: Core, operation: string, input = {}) => {
+  const { workspaceId, administrator } = seed.team;
+  const requestId = randomUUID();
+  return ok(
+    await core.call(operation, { workspaceId, ...input }, administrator.session, requestId)
+  );
+};
+const receiptsOf = async (core: Core) =>
+  (await asAdministrator(core, 'vault.injection-receipt-list')).items;
+
+/** Runs one Task whose Worker does `work`, and gives how it ended. */
+async function runWorker(
+  { core, host }: { readonly core: Core; readonly host: OutsideHost },
+  work: (turn: WorkerTurn) => Promise<void>
+) {
+  const { workspaceId, owner } = seed.team;
+  let failure: unknown;
+  host.worker = async (turn) => {
+    await turn.start();
+    await work(turn).catch((error: unknown) => {
+      failure = error;
+    });
+    host.leave(turn, WORKER_ARCHIVE);
+    accepted(await turn.finish());
+  };
+  const task = await startTask(core, workspaceId, owner);
+  const turn = await workerTurn(host, task);
+  const end = await endOfTask(core, host, task, owner);
+  if (failure) throw failure;
+  return { task, turn, end };
+}
+
+const REFUSED = {
+  status: 403,
+  body: { code: 'credential_helper_unavailable', message: 'Credential unavailable.' },
+};
+
+describe('a credential that a program of a Worker asks for', () => {
+  it('goes to the program in its own form, and the Host then looks for it in the files', async () => {
+    const opened = await openWorkersWithSecrets(seed, PROGRAMS);
+    const { core, host } = opened;
+    const answers: Record<string, unknown> = {};
+    const { turn, end } = await runWorker(opened, async (turn) => {
+      for (const [id, request] of Object.entries(REQUESTS))
+        answers[id] = await ask(turn, id, request);
+    });
+    expect(end).toMatchObject({ status: 'completed' });
+    for (const [id, credential] of Object.entries(CREDENTIALS))
+      expect(answers[id]).toMatchObject({ status: 200, body: { credential } });
+
+    const { spec, session, files } = turn.place;
+    for (const given of [turn.package, turn.input, spec, session, [...files.values()].map(String)])
+      expect(JSON.stringify(given)).not.toContain(SECRET);
+    expect(core.output()).not.toContain(SECRET);
+    // The first look is before the Worker starts, and the second one after it asked.
+    const [before, after] = host.checks.map(({ runtimeEnv }) => runtimeEnv);
+    expect(before).toEqual([]);
+    expect(after).toEqual(
+      expect.arrayContaining(
+        ['', '-docker', '-aws', '-kubernetes', '-google'].map((end) => SECRET + end)
+      )
+    );
+    const receipts = await receiptsOf(core);
+    expect(receipts).toHaveLength(PROGRAMS.length);
+    for (const receipt of receipts)
+      expect(receipt).toMatchObject({
+        ...{ exposureClass: 'guest-direct-bytes', revocationStatus: 'active' },
+        launchId: turn.lineage.launchId,
+      });
+  });
+
+  it('lets the SSH agent sign with a key that never leaves Core', async () => {
+    const opened = await openWorkersWithSecrets(seed, [SSH]);
+    const { core, host } = opened;
+    const data = Buffer.from('the challenge of an SSH server');
+    const sign = (keyBlob: string) => ({
+      protocol: 'ssh-agent',
+      operation: 'sign',
+      flags: 0,
+      keyBlob,
+      data: data.toString('base64'),
+    });
+    const { end } = await runWorker(opened, async (turn) => {
+      const listed = await ask(turn, 'ssh', { protocol: 'ssh-agent', operation: 'identities' });
+      expect(listed).toMatchObject({ status: 200, body: { identities: [{}] } });
+      const [{ keyBlob }] = listed.body.identities;
+      const signed = await ask(turn, 'ssh', sign(keyBlob));
+      expect(signed.status).toBe(200);
+      const signature = Buffer.from(signed.body.signature, 'base64').subarray(-64);
+      expect(verify(null, data, createPublicKey(KEY.privateKey), signature)).toBe(true);
+      expect(JSON.stringify([listed, signed])).not.toContain('PRIVATE KEY');
+      const otherKey = Buffer.from(keyBlob, 'base64');
+      otherKey[otherKey.length - 1]! ^= 1;
+      expect(await ask(turn, 'ssh', sign(otherKey.toString('base64')))).toEqual(REFUSED);
+    });
+    expect(end).toMatchObject({ status: 'completed' });
+    expect(host.checks.map(({ runtimeEnv }) => runtimeEnv)).toEqual([[], []]);
+    expect(await receiptsOf(core)).toMatchObject([
+      { exposureClass: 'mediated-handle' },
+      { exposureClass: 'mediated-handle' },
+    ]);
+  });
+
+  it('is refused with one answer for another target, another name, another Turn or no caller', async () => {
+    const opened = await openWorkersWithSecrets(seed, [GIT]);
+    const { core } = opened;
+    let ended: WorkerTurn | undefined;
+    await runWorker(opened, async (turn) => {
+      ended = turn;
+      const other = { ...ASK_GIT, attributes: { protocol: 'https', host: 'other.example.test' } };
+      expect(await ask(turn, 'git', other)).toEqual(REFUSED);
+      expect(await ask(turn, 'docker', REQUESTS.docker ?? {})).toEqual(REFUSED);
+      expect(await ask(turn, 'git', REQUESTS.aws ?? {})).toEqual(REFUSED);
+      const otherTurn = `tu_${randomUUID()}`;
+      expect(await ask(turn, 'git', ASK_GIT, { turnId: otherTurn })).toEqual(REFUSED);
+    });
+    expect(await ask(ended as WorkerTurn, 'git', ASK_GIT)).toEqual(REFUSED);
+    expect(await receiptsOf(core)).toEqual([]);
+  });
+
+  it('is the rotated one after a rotation, and none after the grant ended', async () => {
+    const opened = await openWorkersWithSecrets(seed, [GIT]);
+    const { core, host, stored } = opened;
+    const { referenceId, grantId } = stored.get('git') ?? {};
+    const { end } = await runWorker(opened, async (turn) => {
+      expect((await ask(turn, 'git', ASK_GIT)).body.credential).toEqual(git(SECRET));
+      const material = JSON.stringify(git(ROTATED));
+      await asAdministrator(core, 'vault.secret-rotate', { referenceId, material });
+      expect((await ask(turn, 'git', ASK_GIT)).body.credential).toEqual(git(ROTATED));
+      // The next request is refused, and the Worker goes on.
+      await asAdministrator(core, 'vault.grant-revoke', { grantId });
+      expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
+    });
+    expect(end).toMatchObject({ status: 'completed' });
+    expect(host.checks.at(-1)?.runtimeEnv).toEqual(expect.arrayContaining([SECRET, ROTATED]));
+    const receipts = await receiptsOf(core);
+    expect(receipts).toHaveLength(2);
+    for (const { revocationStatus } of receipts) expect(revocationStatus).toBe('revoked');
+  });
+
+  it('is refused when the saved Policy wants a check that cannot run', async () => {
+    const { workspaceId, owner } = seed.team;
+    const dataRoot = await copyRoot(seed.team.dataRoot);
+    await arrangeMissingCheck(dataRoot, seed.team.administrator.userId, {
+      ...{ workspaceId, operation: 'vault.binding-deliver', right: 'vault.use' },
+      userId: owner.userId,
+    });
+    const opened = await openWorkersWithSecrets({ ...seed, team: { ...seed.team, dataRoot } }, [
+      GIT,
+    ]);
+    await runWorker(opened, async (turn) => {
+      expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
+    });
+    expect(await receiptsOf(opened.core)).toEqual([]);
+  });
+});

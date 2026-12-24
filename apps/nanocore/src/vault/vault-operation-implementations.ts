@@ -54,7 +54,6 @@ import type {
 } from '../storage/vault-native-codecs.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
-import type { GovernedCredentialHelperUse } from './credential-helper-use.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import {
   isVaultRefusal,
@@ -331,8 +330,6 @@ export function createVaultOperationImplementations(dependencies: {
   readonly policyInterception?: PolicyInterception | undefined;
   readonly readRuntimePolicy?: (() => PolicyDocumentV1 | undefined) | undefined;
   readonly closeMcpCredentialGrants?: ((grantIds: readonly string[]) => Promise<void>) | undefined;
-  /** Request-local Core effect only; ordinary operation results remain reference-only. */
-  readonly credentialHelperUse?: GovernedCredentialHelperUse | undefined;
 }) {
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
   const coreDb: AuthorityDataRoot | undefined =

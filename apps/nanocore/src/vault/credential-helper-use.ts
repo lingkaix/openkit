@@ -1,48 +1,30 @@
 import { Buffer } from 'node:buffer';
 import { createHash, createPrivateKey, createPublicKey, sign, timingSafeEqual } from 'node:crypto';
-import type {
-  AgentEnvironmentCredentialDeclaration,
-  AgentEnvironmentPackage,
-} from '@openkit/config-schema';
+import type { AgentEnvironmentCredentialDeclaration } from '@openkit/config-schema';
 import {
+  credentialHelperComparisonValues,
   WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES,
   WORKER_CREDENTIAL_HELPER_NATIVE_MAX_BYTES,
   type WorkerCredentialHelperCommand,
   type WorkerCredentialHelperReply,
-  WorkerCredentialHelperReplySchema,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
-import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import type {
-  VaultGrantRecord,
-  VaultInjectionReceiptRecord,
-  VaultReferenceRecord,
-} from '../storage/vault-native-codecs.js';
-import type { VaultBackend } from './vault-backend.js';
-import { createVaultInjectionReceiptOffMain } from './vault-storage.js';
-import { createVaultUseAuditedBackend } from './vault-use-audited-backend.js';
 
-/** Authorized inputs supplied by the existing governed binding operation, not the Worker body. */
-export interface CredentialHelperUseEffectInput {
-  readonly coreDb: CoreDb;
-  readonly db: WorkspaceDb;
-  readonly packageSnapshot: AgentEnvironmentPackage;
-  readonly declaration: AgentEnvironmentCredentialDeclaration;
-  readonly grant: VaultGrantRecord;
-  readonly reference: VaultReferenceRecord;
-  readonly planId: string;
-  readonly receiptId: string;
-  readonly materialVersion: number;
-  readonly recheckAuthority: () => Promise<void>;
-}
+/*
+ * What a program in a Sandbox gets when it asks for a stored credential: the credential itself, in the
+ * form of its own protocol, or a signature of an SSH key that stays here. The functions only compare,
+ * read and sign. `worker-secrets.ts` decides whether the Worker may have it, and records it.
+ */
 
-/** A single request-local effect; its operation result contains receipt metadata only. */
-export interface GovernedCredentialHelperUse {
-  readonly declarationId: string;
-  readonly command: WorkerCredentialHelperCommand;
-  readonly run: (input: CredentialHelperUseEffectInput) => Promise<VaultInjectionReceiptRecord>;
-}
+const CREDENTIAL_PROTOCOLS = ['git', 'docker', 'aws', 'kubernetes', 'google'] as const;
+
+/** The digest that Node needs for each SSH signature. Ed25519 has its own. */
+const SIGNATURE_DIGEST = {
+  'ssh-ed25519': null,
+  'rsa-sha2-256': 'sha256',
+  'rsa-sha2-512': 'sha512',
+} as const;
 
 const text = z.string().min(1).max(WORKER_CREDENTIAL_HELPER_NATIVE_MAX_BYTES);
 const timestamp = z.string().datetime({ offset: true });
@@ -121,7 +103,7 @@ function signingInput(command: Extract<WorkerCredentialHelperCommand, { operatio
   const length = key.readUInt32BE(0);
   if (length > key.length - 4) unavailable();
   const type = key.subarray(4, 4 + length).toString('ascii');
-  const algorithm =
+  const algorithm: keyof typeof SIGNATURE_DIGEST =
     type === 'ssh-ed25519' && command.flags === 0
       ? 'ssh-ed25519'
       : type === 'ssh-rsa' && command.flags === 2
@@ -295,122 +277,70 @@ function publicKeyBlob(key: ReturnType<typeof createPrivateKey>): Buffer {
   return unavailable();
 }
 
+/** The answer to one request, without the names of its record. */
+export interface CredentialHelperAnswer {
+  readonly body: WorkerCredentialHelperReply extends infer Reply
+    ? Reply extends unknown
+      ? Omit<Reply, 'receiptId' | 'materialGeneration'>
+      : never
+    : never;
+  /** The earlier end of the grant and of the credential itself, when one is known. */
+  readonly expiresAt: string | null;
+}
+
 /**
- * Resolve once under the existing Vault Use/Audit owner, perform the private effect, then publish its receipt.
- * The caller must invoke this only inside the standard governed Vault binding operation.
- * @param input The operation's authenticated package, selected grant/reference and currentness check.
- * @param backend Actual app-owned unlocked Vault backend, with no request-local credential cache.
- * @param command Exact already-matched native request.
- * @param attemptId Original attempt authenticated by the Worker control gateway.
- * @returns Private reply and reference-only receipt; no key material crosses the operation result surface.
+ * Makes the answer to one request from the material of its secret. The material and the key live only
+ * in this call. An SSH request gets the public key or a signature, never the private key.
+ *
+ * @throws OperationError with one text for every reason, because the reason can contain the secret.
  */
-export async function performCredentialHelperUse(
-  input: CredentialHelperUseEffectInput,
-  backend: VaultBackend,
+export function answerCredentialHelper(
   command: WorkerCredentialHelperCommand,
-  attemptId: string
-): Promise<{ receipt: VaultInjectionReceiptRecord; reply: WorkerCredentialHelperReply }> {
+  material: string,
+  { displayName, grantExpiresAt }: { displayName: string; grantExpiresAt: string | null }
+): CredentialHelperAnswer {
   try {
-    assertCredentialHelperTarget(input.declaration, command);
-    const ownerScope = input.grant.ownerScope;
-    if (ownerScope !== 'workspace' && ownerScope !== 'server') unavailable();
-    if (
-      input.reference.backendKind !== backend.kind ||
-      input.reference.currentVersion !== input.materialVersion
-    )
-      unavailable();
-    await input.recheckAuthority();
-    const material = await createVaultUseAuditedBackend({
-      backend,
-      db: ownerScope === 'workspace' ? input.db : input.coreDb,
-      ownerScope,
-      ...(ownerScope === 'workspace'
-        ? { workspaceId: input.packageSnapshot.scope.workspaceId! }
-        : {}),
-      consumerWorkspaceId: input.packageSnapshot.scope.workspaceId!,
-      actor: input.packageSnapshot.scope.triggerActor,
-      grantId: input.grant.grantId,
-      planId: input.planId,
-      receiptId: input.receiptId,
-      launchId: input.packageSnapshot.scope.launchId,
-      resolvingPath: 'plan',
-    }).resolve({
-      referenceId: input.reference.referenceId,
-      version: input.materialVersion,
-      reference: input.reference,
-    });
-    await input.recheckAuthority();
-    const value =
-      typeof material === 'string'
-        ? material
-        : new TextDecoder('utf-8', { fatal: true }).decode(material);
-    if (
-      Buffer.byteLength(value) >
-      (command.protocol === 'ssh-agent'
-        ? WORKER_CREDENTIAL_HELPER_NATIVE_MAX_BYTES
-        : WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES)
-    )
-      unavailable();
-    const now = new Date().toISOString();
-    let expiresAt = expiry(input.grant.expiresAt, undefined, now);
-    let reply: WorkerCredentialHelperReply;
-    const completed = { receiptId: input.receiptId, materialGeneration: input.materialVersion };
-    if (command.protocol === 'ssh-agent') {
-      // KeyObject and PEM are request-local and never retained, returned or cached.
-      const key = createPrivateKey(value);
-      const publicBlob = publicKeyBlob(key);
-      if (command.operation === 'identities') {
-        reply = {
-          ...completed,
-          identities: [
-            { keyBlob: publicBlob.toString('base64'), comment: input.reference.displayName },
-          ],
-        };
-      } else {
-        const request = signingInput(command);
-        if (publicBlob.length !== request.key.length || !timingSafeEqual(publicBlob, request.key))
-          unavailable();
-        const signature = sign(
-          request.algorithm === 'ssh-ed25519'
-            ? null
-            : request.algorithm === 'rsa-sha2-256'
-              ? 'sha256'
-              : 'sha512',
-          request.data,
-          key
-        );
-        reply = {
-          ...completed,
-          signature: Buffer.concat([sshString(request.algorithm), sshString(signature)]).toString(
-            'base64'
-          ),
-        };
-      }
-    } else {
-      const result = processCredential(value, command, input.grant.expiresAt, now);
-      expiresAt = result.expiresAt;
-      reply = { ...completed, credential: result.credential };
+    if (command.protocol !== 'ssh-agent') {
+      if (Buffer.byteLength(material) > WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES) unavailable();
+      const now = new Date().toISOString();
+      const { credential, expiresAt } = processCredential(material, command, grantExpiresAt, now);
+      return { body: { credential }, expiresAt };
     }
-    const validated = WorkerCredentialHelperReplySchema.parse(reply);
-    if (Buffer.byteLength(JSON.stringify(validated)) > WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES)
+    if (Buffer.byteLength(material) > WORKER_CREDENTIAL_HELPER_NATIVE_MAX_BYTES) unavailable();
+    const expiresAt = expiry(grantExpiresAt, undefined, new Date().toISOString());
+    const key = createPrivateKey(material);
+    const publicBlob = publicKeyBlob(key);
+    if (command.operation === 'identities') {
+      const identity = { keyBlob: publicBlob.toString('base64'), comment: displayName };
+      return { body: { identities: [identity] }, expiresAt };
+    }
+    const request = signingInput(command);
+    if (publicBlob.length !== request.key.length || !timingSafeEqual(publicBlob, request.key))
       unavailable();
-    await input.recheckAuthority();
-    const receipt = await createVaultInjectionReceiptOffMain(input.coreDb.dataRoot, {
-      receiptId: input.receiptId,
-      planId: input.planId,
-      grantId: input.grant.grantId,
-      launchId: input.packageSnapshot.scope.launchId,
-      backendSummary: `credential-helper:${command.protocol}:${command.operation}-produced`,
-      injectedAt: new Date().toISOString(),
-      expiresAt,
-      attemptId,
-      exposureClass: command.protocol === 'ssh-agent' ? 'mediated-handle' : 'guest-direct-bytes',
-      revocationStatus: 'active',
-      expectedVersion: input.materialVersion,
-    });
-    await input.recheckAuthority();
-    return { receipt, reply: validated };
+    const signature = sign(SIGNATURE_DIGEST[request.algorithm], request.data, key);
+    const signed = Buffer.concat([sshString(request.algorithm), sshString(signature)]);
+    return { body: { signature: signed.toString('base64') }, expiresAt };
   } catch {
     return unavailable();
   }
+}
+
+/** Every secret that a credential program can have got from this material, for whichever protocol. */
+export function secretsForCredentialHelpers(material: string): readonly string[] {
+  let credential: unknown;
+  try {
+    credential = JSON.parse(material);
+  } catch {
+    // The Worker got no answer from a text that is not JSON.
+    return [];
+  }
+  const parsed = z.record(z.string(), z.unknown()).safeParse(credential);
+  if (!parsed.success) return [];
+  return CREDENTIAL_PROTOCOLS.flatMap((protocol) => {
+    try {
+      return credentialHelperComparisonValues({ protocol }, { credential: parsed.data });
+    } catch {
+      return [];
+    }
+  });
 }

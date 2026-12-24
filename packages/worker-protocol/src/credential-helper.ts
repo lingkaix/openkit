@@ -95,8 +95,8 @@ export type WorkerCredentialHelperReply = z.infer<typeof WorkerCredentialHelperR
 
 /** Project only credential fields into the existing confidentiality comparison owner, never serving storage. */
 export function credentialHelperComparisonValues(
-  command: WorkerCredentialHelperCommand,
-  reply: WorkerCredentialHelperReply
+  command: { readonly protocol: WorkerCredentialHelperCommand['protocol'] },
+  reply: WorkerCredentialHelperReply | { readonly credential: Readonly<Record<string, unknown>> }
 ): readonly string[] {
   if (command.protocol === 'ssh-agent') return [];
   if (!('credential' in reply)) throw new Error('Credential unavailable.');

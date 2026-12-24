@@ -131,6 +131,7 @@ import {
   type WorkerContext,
 } from './worker-context.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
+import type { WorkerHelperRun } from './worker-credential-helper.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import { acceptFirstFiles } from './worker-first-files.js';
 import {
@@ -349,6 +350,8 @@ interface ActiveWorkerRun {
     replacement: SecretFileReplacement,
     beforeSubmit: () => Promise<void>
   ) => ReturnType<ReplaceSecretFile>;
+  /** Answers one request of a credential program or of the SSH agent of the Worker. */
+  readonly useCredentialHelper: WorkerHelperRun['useCredentialHelper'];
   readonly done: Promise<void>;
 }
 
@@ -366,6 +369,8 @@ export interface WorkerTurnRunner {
   readonly secretsOf: WorkerToolPorts['secretsOf'];
   readonly toolGrantOf: ReadToolGrant;
   readonly loginRunOf: WorkerLoginPorts['runOf'];
+  /** The run whose credential programs can ask now. */
+  readonly helperRunOf: (turnId: string) => WorkerHelperRun | null;
   /**
    * Stops the Workers of these launches, because a credential that they got was withdrawn. It returns
    * when the Sandbox of each of them is proved to have ended, and fails when the time for that is over.
@@ -2399,6 +2404,15 @@ export function createWorkerTurnRunner(deps: {
                 runSecrets.push(value);
               }
             ),
+          useCredentialHelper: (declarationId, command, requireRun) =>
+            workerSecrets.useCredentialHelper(declarationId, command, requireRun, (values) => {
+              // A program asks often, and mostly gets what the Worker already has.
+              for (const value of values) {
+                if (runSecrets.includes(value)) continue;
+                checkValues = withNewSecret(checkValues ?? collected, value);
+                runSecrets.push(value);
+              }
+            }),
           done: runDone.promise,
         };
         activeRuns.set(turnId, activeRunRecord);
@@ -3756,6 +3770,11 @@ export function createWorkerTurnRunner(deps: {
         deadline: run.executionDeadline,
         keepSecret: (secret) => void run.secrets.push(secret),
       };
+    },
+
+    helperRunOf(turnId) {
+      const run = activeRuns.get(turnId);
+      return run?.executionDeadline ? { ...run, deadline: run.executionDeadline } : null;
     },
 
     toolGrantOf({ scope: { turnId, launchId }, snapshotId }, serverId) {

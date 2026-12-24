@@ -51,6 +51,7 @@ import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-hist
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { readTakenContext } from '../runtime/worker-context-record.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
+import { createWorkerCredentialHelper } from '../runtime/worker-credential-helper.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin } from '../runtime/worker-login.js';
@@ -743,6 +744,11 @@ export function createExecutionModule(
     runOf: turnRunner.loginRunOf,
   });
 
+  const workerCredentialHelper = createWorkerCredentialHelper({
+    gateway: workerHarnessBroker.gateway,
+    runOf: turnRunner.helperRunOf,
+  });
+
   const resolveAutomationSelection = async (
     occurrence: Parameters<Parameters<typeof runAutomationScanOnce>[0]['resolveSelection']>[0]
   ): Promise<AutomationSelectionOutcome> => {
@@ -934,6 +940,7 @@ export function createExecutionModule(
       workerHarnessBroker.mountRoutes(app);
       workerTools.mountRoutes(app);
       workerLogin.mountRoutes(app);
+      workerCredentialHelper.mountRoutes(app);
     },
     operations: {
       ...createAutomationOperationImplementations({

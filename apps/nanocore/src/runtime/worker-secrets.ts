@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   type AgentEnvironmentPackage,
   WORKER_CREDENTIAL_FILE_REQUIREMENT,
@@ -8,6 +8,13 @@ import {
   WorkerCredentialReceiptSchema,
 } from '@openkit/config-schema';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import {
+  credentialHelperComparisonValues,
+  WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES,
+  type WorkerCredentialHelperCommand,
+  type WorkerCredentialHelperReply,
+  WorkerCredentialHelperReplySchema,
+} from '@openkit/worker-protocol';
 import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -16,6 +23,10 @@ import {
   currentSchedulerAdmissionWorkspaceAuthority,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
+import {
+  answerCredentialHelper,
+  assertCredentialHelperTarget,
+} from '../vault/credential-helper-use.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
 import { VaultChangeUnknownError, vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
@@ -34,7 +45,8 @@ import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 
 /*
  * The stored secrets of a Workspace that a Worker gets in its Sandbox: as environment values of its
- * session, or as files that are there before the session starts.
+ * session, as files that are there before the session starts, or by asking for them when a program
+ * needs one.
  *
  * A secret goes into one Sandbox, which serves one Turn and is never used again. Every Turn asks the
  * Vault anew, so an ended grant or a revoked secret keeps the next Worker from starting. A withdrawal
@@ -43,12 +55,23 @@ import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
  * Only a file can get a newer version of its secret while the Worker works. The programs in the Sandbox
  * see the replacement of the file as it goes on, so they can read an incomplete value and have to read
  * again. Core writes a receipt only for a file whose whole value the Host compared.
+ *
+ * A credential program or an SSH agent gets nothing at the start. Core opens the current version for each
+ * request, and the end of the grant refuses the next one without stopping the Worker.
  */
 
 type Declaration = AgentEnvironmentPackage['credentials']['declarations'][number];
 type EnvironmentSecret = Extract<Declaration, { visibility: 'runtime-env' }>;
 type FileSecret = Extract<Declaration, { visibility: 'runtime-file' }>;
 type HandedSecret = EnvironmentSecret | FileSecret;
+/** A secret that a program of the Worker asks for, each time that it needs it. */
+type AskedSecret = Extract<
+  Declaration,
+  { consumer: 'credential-helper' } | { visibility: 'external-handle' }
+>;
+type RoutedSecret = HandedSecret | AskedSecret;
+const isAsked = (declaration: RoutedSecret): declaration is AskedSecret =>
+  declaration.visibility === 'runtime-token' || declaration.visibility === 'external-handle';
 /** What a package says about its secrets: their names and grants, never their values. */
 export type WorkerSecretSupply = Pick<AgentEnvironmentPackage, 'credentials' | 'vault'>;
 
@@ -88,6 +111,19 @@ export interface OpenedWorkerSecrets {
     beforeSubmit: () => Promise<void>,
     keep: (value: string) => void
   ) => Promise<WorkerCredentialReceipt>;
+  /**
+   * Answers one request of a credential program or of the SSH agent with the current version.
+   *
+   * @param requireRun Fails when the run ended or has no time left.
+   * @param keep Gets the values before they leave Core, so that the Host looks for them later.
+   * @throws When the Worker may not have it now. The reason stays in Core.
+   */
+  readonly useCredentialHelper: (
+    declarationId: string,
+    command: WorkerCredentialHelperCommand,
+    requireRun: () => Promise<void>,
+    keep: (values: readonly string[]) => void
+  ) => Promise<WorkerCredentialHelperReply>;
 }
 
 /** Nobody knows which value the file of a running Worker has. */
@@ -103,17 +139,16 @@ class SecretFileUnknownError extends VaultChangeUnknownError {
 /** The ways to hand over a secret that an Agent can declare and this Core does not have. */
 const WITHOUT_ROUTE = {
   'codex-login': 'as a Codex login',
-  'credential-helper': 'through a credential helper',
-  'external-handle': 'through an SSH agent',
   'sandbox-provider': 'through a provider of the Sandbox',
 } as const;
 
 const refused = (message: string, cause?: unknown) =>
   new OperationError('worker-secret-unavailable', message, 409, { cause });
 
-function requireRoute(declaration: Declaration): HandedSecret {
-  if (declaration.visibility === 'runtime-env' || declaration.visibility === 'runtime-file')
-    return declaration;
+function requireRoute(declaration: Declaration): RoutedSecret {
+  if (declaration.visibility === 'runtime-token') {
+    if (declaration.consumer === 'credential-helper') return declaration;
+  } else if (declaration.visibility !== 'sandbox-provider') return declaration;
   const way =
     declaration.visibility === 'runtime-token' ? declaration.consumer : declaration.visibility;
   throw refused(
@@ -125,7 +160,7 @@ function requireRoute(declaration: Declaration): HandedSecret {
 async function requireCurrent(
   dataRoot: string,
   worker: { readonly workspaceId: string; readonly agentId: string; readonly launchId: string },
-  { id, vaultGrantId, visibility }: HandedSecret
+  { id, vaultGrantId, visibility }: RoutedSecret
 ) {
   const { workspaceId } = worker;
   const owner = { ownerScope: 'workspace', workspaceId } as const;
@@ -143,6 +178,9 @@ async function requireCurrent(
     throw refused(`This Agent needs the secret ${id}, and no current grant gives it.`);
   return { grant, reference };
 }
+
+/** Marks the plan of a secret that programs ask Core for. The Worker has nothing of it at the start. */
+export const ASKED_AT_CORE = 'worker-control';
 
 /** The names of one use of a secret: the plan before it, and the receipt after it. */
 const usesOf = (packageSnapshotId: string, declarationId: string) => ({
@@ -264,7 +302,7 @@ export async function openWorkerSecrets(
   if (declarations.length > 0 && runtime.session?.reuse !== 'never')
     throw refused('A Worker with a secret needs a Sandbox that is not used again.');
 
-  const current = (declaration: HandedSecret) =>
+  const current = (declaration: RoutedSecret) =>
     withWorkerWorkspaceMembership({ dataRoot }, selectorForSchedulerAdmission(authority), () => {
       if (!currentSchedulerAdmissionWorkspaceAuthority({ dataRoot }, authority, 'vault.use', true))
         throw refused(
@@ -278,14 +316,14 @@ export async function openWorkerSecrets(
     });
 
   /** Fails unless the Worker may have exactly this version now. */
-  const requireVersion = async (declaration: HandedSecret, version: number): Promise<void> => {
+  const requireVersion = async (declaration: RoutedSecret, version: number): Promise<void> => {
     if ((await current(declaration)).reference.currentVersion !== version)
       throw refused(`The secret ${declaration.id} of this Agent changed on its way to the Worker.`);
   };
 
   /** Opens one version under a plan that is stored, and checks again that the Worker may have it. */
   async function open(
-    declaration: HandedSecret,
+    declaration: RoutedSecret,
     { grant, reference }: Awaited<ReturnType<typeof current>>,
     planId: string,
     receiptId?: string
@@ -341,6 +379,23 @@ export async function openWorkerSecrets(
     const binding = files.find(({ declarationId }) => declarationId === id);
     // The Host already prepared the file for one version of one secret.
     const isFile = declaration.visibility === 'runtime-file';
+    const plan = {
+      planId,
+      grantId,
+      grantOwner: { ownerScope: 'workspace' as const, workspaceId },
+      packageSnapshotId: snapshotId,
+      injectionVisibility: declaration.visibility,
+      expirationBehavior: expiresAt ? `expires-at:${expiresAt}` : 'grant-lifetime',
+      redactionRule: 'exact-resolved-material',
+    };
+    if (isAsked(declaration)) {
+      await createVaultInjectionPlanOffMain(dataRoot, {
+        ...plan,
+        revocationBehavior: 'refuse-next-request',
+        backendCapabilityRequirement: ASKED_AT_CORE,
+      });
+      continue;
+    }
     if (
       isFile &&
       (binding?.material.referenceId !== reference.referenceId ||
@@ -348,17 +403,11 @@ export async function openWorkerSecrets(
     )
       throw refused(`The secret ${id} of this Agent changed while its Worker started.`);
     await createVaultInjectionPlanOffMain(dataRoot, {
-      planId,
-      grantId,
-      grantOwner: { ownerScope: 'workspace', workspaceId },
-      packageSnapshotId: snapshotId,
-      injectionVisibility: declaration.visibility,
+      ...plan,
       ...(isFile
         ? { targetPath: declaration.targetPath }
         : { targetEnvVarName: declaration.targetEnvVarName }),
-      expirationBehavior: expiresAt ? `expires-at:${expiresAt}` : 'grant-lifetime',
       revocationBehavior: isFile ? 'revoke-binding-or-fence-placement' : 'stale-session',
-      redactionRule: 'exact-resolved-material',
       backendCapabilityRequirement: isFile
         ? JSON.stringify(WORKER_CREDENTIAL_FILE_REQUIREMENT)
         : 'runtime-env',
@@ -475,9 +524,51 @@ export async function openWorkerSecrets(
     }
   }
 
+  async function useCredentialHelper(
+    declarationId: string,
+    command: WorkerCredentialHelperCommand,
+    requireRun: () => Promise<void>,
+    keep: (values: readonly string[]) => void
+  ): Promise<WorkerCredentialHelperReply> {
+    const declaration = declarations.find(({ id }) => id === declarationId);
+    if (!declaration || !isAsked(declaration))
+      throw refused('A program asked for a secret that its Agent does not declare for programs.');
+    assertCredentialHelperTarget(declaration, command);
+    const supply = await current(declaration);
+    const { grant, reference } = supply;
+    const { currentVersion: version, displayName } = reference;
+    const { planId } = usesOf(snapshotId, declarationId);
+    const receiptId = `receipt_${randomUUID()}`;
+    const material = await open(declaration, supply, planId, receiptId);
+    const { body, expiresAt } = answerCredentialHelper(command, material, {
+      displayName,
+      grantExpiresAt: grant.expiresAt,
+    });
+    const reply = WorkerCredentialHelperReplySchema.parse({
+      ...{ receiptId, materialGeneration: version },
+      ...body,
+    });
+    if (Buffer.byteLength(JSON.stringify(reply)) > WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES)
+      throw refused(`The answer for the secret ${declarationId} is too long.`);
+    if ('credential' in reply) keep(credentialHelperComparisonValues(command, reply));
+    // The run or the right can have ended while the Vault opened the secret.
+    await requireRun();
+    await requireVersion(declaration, version);
+    const { protocol, operation } = command;
+    await createVaultInjectionReceiptOffMain(dataRoot, {
+      ...receiptOf(planId, grant),
+      ...{ receiptId, expiresAt, expectedVersion: version },
+      exposureClass: protocol === 'ssh-agent' ? 'mediated-handle' : 'guest-direct-bytes',
+      backendSummary: `credential-helper:${protocol}:${operation}-produced`,
+      injectedAt: new Date().toISOString(),
+    });
+    return reply;
+  }
+
   return {
     environment,
     values,
+    useCredentialHelper,
     deliverFiles,
     replaceFile,
     delivered: async () => {
