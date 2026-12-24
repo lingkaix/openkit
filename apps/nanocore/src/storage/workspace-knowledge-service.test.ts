@@ -20,6 +20,14 @@ import { getCoreStorageClient } from './core-write-entry.js';
 import { fileWorkerExists, shutdownFileWorker } from './file-worker-client.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
+// A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
+vi.mock('../knowledge/notebook-validation.js', async (original) => ({
+  ...(await original<typeof import('../knowledge/notebook-validation.js')>()),
+  validateNotebookCandidate: () => {
+    throw new Error('A notebook was validated on the main thread.');
+  },
+}));
+
 const fixtures: StorageFixture[] = [];
 
 afterEach(async () => {

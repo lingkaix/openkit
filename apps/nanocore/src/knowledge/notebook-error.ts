@@ -5,10 +5,16 @@ export interface NotebookLinkDiagnostic {
   readonly target: string;
 }
 
+export type NotebookErrorCode =
+  | 'invalid_request'
+  | 'conflict'
+  | 'recovery_required'
+  | 'review_required';
+
 /** Closed content-owner failure; host and Git diagnostics stay private. */
 export class NotebookError extends Error {
   constructor(
-    readonly code: 'invalid_request' | 'conflict' | 'recovery_required' | 'review_required',
+    readonly code: NotebookErrorCode,
     readonly currentRevision?: string,
     /** Native validation codes only; transient feedback, never authored text or publication authority. */
     readonly diagnostics?: readonly string[],

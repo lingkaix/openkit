@@ -8,7 +8,9 @@ import type {
   ConfigSaveInput,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type { KnowledgePackageContent } from '../knowledge/knowledge-package-remint.js';
 import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
+import type { NotebookErrorCode } from '../knowledge/notebook-error.js';
 import type { NotebookComparison, NotebookIdentity } from '../knowledge/notebook-origins.js';
 import type {
   KnowledgeConformance,
@@ -170,6 +172,22 @@ export type FileWorkerRequest =
       readonly registeredSources: Readonly<Record<string, string | null>>;
       readonly resolvedReferences: Readonly<Record<string, readonly string[]>>;
       readonly suppressedPageIds?: readonly string[];
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'validate-memory-candidate';
+      readonly userId: string;
+      readonly pageScopeId: string;
+      readonly baseFiles: Readonly<Record<string, string>>;
+      readonly candidateFiles: Readonly<Record<string, string>>;
+      readonly scopeSchemaText: string;
+      /** Digest of each Source that this memory registers. Pages may cite only these. */
+      readonly sourceDigests: ReadonlyMap<string, string>;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'remint-knowledge-package';
+      readonly content: KnowledgePackageContent;
     }
   | {
       readonly id: number;
@@ -778,6 +796,11 @@ export interface FileWorkerNotebookValidation {
     readonly target?: string;
   }[];
   readonly diagnosticsTruncated: boolean;
+}
+
+/** Content that its owner refuses. The asking thread throws the same Notebook error. */
+export interface FileWorkerNotebookRefusal {
+  readonly refused: NotebookErrorCode;
 }
 
 /** One stored notebook page, parsed and hashed inside the file worker. */

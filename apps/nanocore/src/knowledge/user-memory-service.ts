@@ -64,8 +64,10 @@ import {
   fileWorkerReadVerifiedText,
   fileWorkerSyncTree,
   fileWorkerUserKnowledgeConfig,
+  fileWorkerValidateMemoryCandidate,
   fileWorkerWriteAtomic,
 } from '../storage/file-worker-client.js';
+import type { FileWorkerNotebookValidation } from '../storage/file-worker-protocol.js';
 import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { threadSegmentHead } from '../storage/thread-segmentation.js';
@@ -82,6 +84,7 @@ import {
   knowledgeProposalId,
   type UserMemoryProposalReviewRecord,
 } from './knowledge-records.js';
+import { admitMemoryPageSources } from './memory-page-sources.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   KnowledgeNotebook,
@@ -90,7 +93,6 @@ import {
   validateNotebookFiles,
 } from './notebook.js';
 import { withNotebookGate } from './notebook-gate.js';
-import { validateNotebookCandidate } from './notebook-validation.js';
 import {
   attributedNotebookPageBytes,
   createDefaultScopeKnowledgeSchemaText,
@@ -614,42 +616,46 @@ export async function decodeUserSourcePointers(input: {
   return result;
 }
 
-function admitUserPageSources(
+const digestsOf = (pointers: ReadonlyMap<string, SourcePointer>): ReadonlyMap<string, string> =>
+  new Map([...pointers.values()].map(({ source }) => [source.id, source.contentDigest]));
+
+const admitUserPageSources = (
   files: Readonly<Record<string, string>>,
   pointers: ReadonlyMap<string, SourcePointer>
-): {
-  readonly registeredSources: Map<string, string | null>;
-  readonly sourceFingerprints: readonly string[];
-} {
-  const registeredSources = new Map<string, string | null>();
-  const fingerprints = new Set<string>();
-  const availableDigests = new Map<string, string | null>(
-    [...pointers.values()].map(({ source }) => [source.id, source.contentDigest])
+) => admitMemoryPageSources(files, digestsOf(pointers));
+
+/** Checks all pages of a candidate in the file worker. @throws NotebookError when one is not valid. */
+async function validateMemoryCandidate(input: {
+  readonly userId: string;
+  readonly loaded: { readonly knowledgeBaseId: string; readonly scopeSchemaText: string };
+  readonly baseFiles: Readonly<Record<string, string>>;
+  readonly candidateFiles: Readonly<Record<string, string>>;
+  readonly pointers: ReadonlyMap<string, SourcePointer>;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<FileWorkerNotebookValidation> {
+  const { userId, loaded, baseFiles, candidateFiles, pointers, signal } = input;
+  const validation = await fileWorkerValidateMemoryCandidate(
+    {
+      userId,
+      pageScopeId: `page/user/${userId}/${loaded.knowledgeBaseId}`,
+      baseFiles,
+      candidateFiles,
+      scopeSchemaText: loaded.scopeSchemaText,
+      sourceDigests: digestsOf(pointers),
+    },
+    signal
   );
-  for (const [path, content] of Object.entries(files)) {
-    if (path.startsWith('@sources/')) continue;
-    const parsed = parseOkfDocument({ path, content });
-    if (!parsed.ok) throw new NotebookError('invalid_request');
-    const references = stringListFrontmatterField(parsed.document, 'source_refs');
-    if (references === null) {
-      if (!parsed.document.reserved || Object.hasOwn(parsed.document.frontmatter, 'source_refs')) {
-        throw new NotebookError('invalid_request');
-      }
-      continue;
-    }
-    for (const reference of references) {
-      const resolved = resolveRegisteredKnowledgeSourceReference(reference, availableDigests);
-      if (!resolved.targetId || !resolved.resolved) throw new NotebookError('invalid_request');
-      const pointer = pointers.get(resolved.targetId);
-      if (!pointer) throw new NotebookError('invalid_request');
-      registeredSources.set(pointer.source.id, pointer.source.contentDigest);
-      fingerprints.add(`source:${pointer.source.id}@${pointer.source.contentDigest}`);
-    }
+  if ('refused' in validation) throw new NotebookError(validation.refused);
+  if (validation.errors.length > 0) {
+    throw new NotebookError(
+      validation.errors.some((entry) => entry.code === 'review_required')
+        ? 'review_required'
+        : 'invalid_request',
+      undefined,
+      validation.errors.map(({ code }) => code)
+    );
   }
-  return {
-    registeredSources,
-    sourceFingerprints: [...fingerprints].sort(compareCodeUnits),
-  };
+  return validation;
 }
 
 /**
@@ -1428,31 +1434,11 @@ async function validateUserProposalCandidateAsync(input: {
       throw new NotebookError('invalid_request');
     }
   }
-  const { registeredSources } = admitUserPageSources(candidateFiles, pointers);
   const changedPages = filesAt(candidateFiles, changedPaths);
   if (await citesForgottenSource(loaded.memoryRoot, userId, changedPages, pointers, signal)) {
     throw new NotebookError('invalid_request', undefined, ['source_not_available']);
   }
-  const ownerScope = { kind: 'user' as const, userId };
-  const pageScopeId = `page/user/${userId}/${loaded.knowledgeBaseId}`;
-  const validation = validateNotebookCandidate({
-    ownerScope,
-    pageScopeId,
-    base: { files: baseFiles },
-    candidate: { files: candidateFiles },
-    scopeSchemaText: loaded.scopeSchemaText,
-    registeredSources,
-    resolvedReferences: new Map(),
-  });
-  if (validation.errors.length > 0) {
-    throw new NotebookError(
-      validation.errors.some((entry) => entry.code === 'review_required')
-        ? 'review_required'
-        : 'invalid_request',
-      undefined,
-      validation.errors.map(({ code }) => code)
-    );
-  }
+  await validateMemoryCandidate({ userId, loaded, baseFiles, candidateFiles, pointers, signal });
 }
 
 function digestProposalChanges(
@@ -1930,7 +1916,6 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       candidateFiles[path] = normalized;
     }
 
-    const { registeredSources } = admitUserPageSources(candidateFiles, pointers);
     const changedPages = filesAt(candidateFiles, changedPaths);
     // A person may write anew what they once forgot. The Knowledge Manager may not.
     if (
@@ -1945,25 +1930,14 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     ) {
       throw new NotebookError('invalid_request', undefined, ['source_not_available']);
     }
-    const pageScopeId = `page/user/${userId}/${loaded.knowledgeBaseId}`;
-    const validation = validateNotebookCandidate({
-      ownerScope,
-      pageScopeId,
-      base: { files: baseFiles },
-      candidate: { files: candidateFiles },
-      scopeSchemaText: loaded.scopeSchemaText,
-      registeredSources,
-      resolvedReferences: new Map(),
+    const validation = await validateMemoryCandidate({
+      userId,
+      loaded,
+      baseFiles,
+      candidateFiles,
+      pointers,
+      signal: context.signal,
     });
-    if (validation.errors.length > 0) {
-      throw new NotebookError(
-        validation.errors.some((entry) => entry.code === 'review_required')
-          ? 'review_required'
-          : 'invalid_request',
-        undefined,
-        validation.errors.map(({ code }) => code)
-      );
-    }
 
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
     // Who decides the exact pages knows their Sources. For an edit made in advance, the record says them.
@@ -2511,30 +2485,20 @@ export function createUserMemoryOperationImplementations(dependencies: {
           if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
 
           // A fresh User scope has no registered Sources yet; refuse dangling source_refs before init.
-          const { registeredSources } = admitUserPageSources({ [path]: normalized }, new Map());
           const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
           const knowledgeBaseId = await ensureUserConfigKnowledgeBaseIdAsync(
             dataRoot,
             userId,
             context.signal
           );
-          const pageScopeId = `page/user/${userId}/${knowledgeBaseId}`;
-          const validation = validateNotebookCandidate({
-            ownerScope,
-            pageScopeId,
-            base: { files: { 'index.md': DEFAULT_NOTEBOOK_INDEX } },
-            candidate: { files: { 'index.md': DEFAULT_NOTEBOOK_INDEX, [path]: normalized } },
-            scopeSchemaText,
-            registeredSources,
-            resolvedReferences: new Map(),
+          await validateMemoryCandidate({
+            userId,
+            loaded: { knowledgeBaseId, scopeSchemaText },
+            baseFiles: { 'index.md': DEFAULT_NOTEBOOK_INDEX },
+            candidateFiles: { 'index.md': DEFAULT_NOTEBOOK_INDEX, [path]: normalized },
+            pointers: new Map(),
+            signal: context.signal,
           });
-          if (validation.errors.length > 0) {
-            throw new NotebookError(
-              validation.errors.some((entry) => entry.code === 'review_required')
-                ? 'review_required'
-                : 'invalid_request'
-            );
-          }
 
           const schemaPath = userScopeSchemaPath(dataRoot, userId);
           await fileWorkerWriteAtomic(schemaPath, scopeSchemaText, { signal: context.signal });

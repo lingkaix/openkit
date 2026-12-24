@@ -32,6 +32,14 @@ import {
 } from './test-support/storage-fixture.js';
 import { userTarget, workspaceTarget } from './workspace-target.js';
 
+// A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
+vi.mock('../knowledge/notebook-validation.js', async (original) => ({
+  ...(await original<typeof import('../knowledge/notebook-validation.js')>()),
+  validateNotebookCandidate: () => {
+    throw new Error('A notebook was validated on the main thread.');
+  },
+}));
+
 function makeUserMemoryPage(
   userId: string,
   title: string,

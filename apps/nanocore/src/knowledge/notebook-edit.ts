@@ -42,6 +42,31 @@ export function extractPageSourceRefs(path: string, content: string): readonly s
 const digestsOf = (sources: ReadonlyMap<string, SourcePointer>): ReadonlyMap<string, string> =>
   new Map([...sources].map(([id, { source }]) => [id, source.contentDigest]));
 
+/** Validates all pages of a candidate in the file worker, because it parses each of them. */
+export function validateNotebookOffMain(
+  input: {
+    readonly ownerScope: KnowledgeOwnerScope;
+    readonly pageScopeId: string;
+    readonly baseFiles: Readonly<Record<string, string>>;
+    readonly candidateFiles: Readonly<Record<string, string>>;
+    readonly scopeSchemaText: string;
+    readonly registeredSources: ReadonlyMap<string, string>;
+    readonly resolvedReferences: ReadonlyMap<string, ReadonlySet<string>>;
+  },
+  signal?: AbortSignal
+) {
+  return fileWorkerValidateNotebookCandidate(
+    {
+      ...input,
+      registeredSources: Object.fromEntries(input.registeredSources),
+      resolvedReferences: Object.fromEntries(
+        [...input.resolvedReferences].map(([pageId, references]) => [pageId, [...references]])
+      ),
+    },
+    signal
+  );
+}
+
 /**
  * Resolves everything that these pages refer to.
  *
@@ -190,19 +215,14 @@ export async function checkNotebookEdit(input: {
   });
   if (invalidReferences.length > 0)
     throw new NotebookError('invalid_request', undefined, ['unresolved_reference']);
-  const registeredSourceRecord: Record<string, string | null> = {};
-  for (const [id, digest] of registeredSources) registeredSourceRecord[id] = digest;
-  const resolvedReferenceRecord: Record<string, readonly string[]> = {};
-  for (const [pageId, references] of resolvedReferences)
-    resolvedReferenceRecord[pageId] = [...references];
-  const validation = await fileWorkerValidateNotebookCandidate({
+  const validation = await validateNotebookOffMain({
     ownerScope,
     pageScopeId,
     baseFiles,
     candidateFiles,
     scopeSchemaText,
-    registeredSources: registeredSourceRecord,
-    resolvedReferences: resolvedReferenceRecord,
+    registeredSources,
+    resolvedReferences,
   });
   if (validation.errors.length > 0)
     throw new NotebookError(

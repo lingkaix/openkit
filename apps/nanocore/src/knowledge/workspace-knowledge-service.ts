@@ -93,9 +93,10 @@ import {
   extractPageSourceRefs,
   type ReadableWork,
   resolveReferenceChecks,
+  validateNotebookOffMain,
 } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
-import { pageDigest, validateNotebookCandidate } from './notebook-validation.js';
+import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
@@ -2228,15 +2229,18 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
           }
 
-          const validation = validateNotebookCandidate({
-            ownerScope,
-            pageScopeId,
-            base: { files: baseFiles },
-            candidate: { files: candidateFiles },
-            scopeSchemaText: loaded.scopeSchemaText,
-            registeredSources: readableSourceDigests,
-            resolvedReferences: refCheck.resolvedReferences,
-          });
+          const validation = await validateNotebookOffMain(
+            {
+              ownerScope,
+              pageScopeId,
+              baseFiles,
+              candidateFiles,
+              scopeSchemaText: loaded.scopeSchemaText,
+              registeredSources: readableSourceDigests,
+              resolvedReferences: refCheck.resolvedReferences,
+            },
+            context.signal
+          );
           if (validation.errors.length > 0) {
             throw new NotebookError(
               'invalid_request',
@@ -2827,15 +2831,18 @@ export function createKnowledgeOperationImplementations(dependencies: {
           if (refCheck.invalidReferences.length > 0) {
             throw new NotebookError('invalid_request');
           }
-          const validation = validateNotebookCandidate({
-            ownerScope,
-            pageScopeId,
-            base: { files: currentFiles },
-            candidate: { files: candidateFiles },
-            scopeSchemaText: loaded.scopeSchemaText,
-            registeredSources: readableSourceDigests,
-            resolvedReferences: refCheck.resolvedReferences,
-          });
+          const validation = await validateNotebookOffMain(
+            {
+              ownerScope,
+              pageScopeId,
+              baseFiles: currentFiles,
+              candidateFiles,
+              scopeSchemaText: loaded.scopeSchemaText,
+              registeredSources: readableSourceDigests,
+              resolvedReferences: refCheck.resolvedReferences,
+            },
+            context.signal
+          );
           if (validation.errors.length > 0) {
             throw new NotebookError(
               'invalid_request',

@@ -1,19 +1,12 @@
-import { join, posix } from 'node:path';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { isDeepStrictEqual } from 'node:util';
 import {
   KnowledgePackageImportResponseSchema,
   OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import { type KnowledgeMount, KnowledgeMountsSchema } from '@openkit/config-schema';
-import {
-  allocateEntityId,
-  formatReferenceUri,
-  KnowledgeBaseIdSchema,
-  type KnowledgeNotebookAdmission,
-  KnowledgeOwnerScopeSchema,
-  parseReferenceUri,
-} from '@openkit/protocol';
+import type { KnowledgeMount } from '@openkit/config-schema';
+import type { KnowledgeNotebookAdmission } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { createPrivateMetadataDirectory } from '@openkit/storage';
 import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
@@ -45,6 +38,7 @@ import {
   fileWorkerMeasureFiles,
   fileWorkerReadText,
   fileWorkerReadWorkspaceKnowledgeMounts,
+  fileWorkerRemintKnowledgePackage,
   fileWorkerRemovePackageFiles,
   fileWorkerSyncTree,
   fileWorkerVerifyKnowledgePackageFormat,
@@ -64,11 +58,10 @@ import type {
   KnowledgePackageFile,
   KnowledgePackageManifest,
 } from '../storage/knowledge-package/format.js';
-import { remintKnowledgeMarkdown } from '../storage/knowledge-package/markdown.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { knowledgeStorageOperations } from '../storage-operations/knowledge.js';
-import { pageBytesContainCredentialPattern } from './credential-review.js';
+import type { PackageOriginal } from './knowledge-package-remint.js';
 import type { ControlKnowledgeHead } from './knowledge-records.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
@@ -78,20 +71,10 @@ import {
 } from './notebook.js';
 import { mayRead, originsAtRevision } from './notebook-audience.js';
 import {
-  importedWorkspaceNotebookReferences,
-  pageDigest,
-  pinnedNotebookPage,
-  validateNotebookCandidate,
-} from './notebook-validation.js';
-import {
   createDefaultScopeKnowledgeSchemaText,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
-  parseOkfDocument,
   parseScopeKnowledgeSchema,
-  stringListFrontmatterField,
-  updateOkfFrontmatter,
 } from './okf.js';
-import { decodeSourcePointer } from './source-pointers.js';
 import {
   assertNoReviewRequired,
   decodeWorkspaceSourcePointers,
@@ -105,15 +88,6 @@ import {
   withWorkspaceKnowledgeWrite,
   writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
-
-function assertManagedRawPath(path: string): void {
-  if (
-    !path.startsWith('sources/') ||
-    path.split('/').some((part) => !part || part === '.' || part === '..' || part.includes('\\'))
-  ) {
-    throw new NotebookError('invalid_request');
-  }
-}
 
 const FILE_ADMISSION_STATUS = {
   file_too_large: 413,
@@ -245,282 +219,27 @@ function requireCreationManagedMount(source: string, knowledgeBaseId: string): J
   return mountsNode;
 }
 
-function remintSingleNotebookPage(input: {
-  readonly path: string;
-  readonly content: string;
-  readonly sourceWorkspaceId: string;
-  readonly targetWorkspaceId: string;
-  readonly rewriteReferences: (references: readonly string[]) => readonly string[];
-}): string {
-  const parsed = parseOkfDocument({ path: input.path, content: input.content });
-  if (!parsed.ok) throw new NotebookError('invalid_request');
-  if (parsed.document.reserved) return input.content;
-  const sourceReferences = stringListFrontmatterField(parsed.document, 'source_refs');
-  if (sourceReferences === null) throw new NotebookError('invalid_request');
-  const scope = KnowledgeOwnerScopeSchema.safeParse(parsed.document.frontmatter.scope);
-  if (
-    !scope.success ||
-    scope.data.kind !== 'workspace' ||
-    scope.data.workspaceId !== input.sourceWorkspaceId
-  ) {
-    throw new NotebookError('invalid_request');
-  }
-  const rewritten = input.rewriteReferences(sourceReferences);
-  const subjects =
-    parsed.document.frontmatter.type === 'Observation'
-      ? stringListFrontmatterField(parsed.document, 'subject_refs')
-      : null;
-  const rewrittenSubjects = subjects === null ? null : input.rewriteReferences(subjects);
-  const scopeChanged = input.sourceWorkspaceId !== input.targetWorkspaceId;
-  const sourcesChanged = rewritten.some((ref, index) => ref !== sourceReferences[index]);
-  const subjectsChanged = subjects?.some((ref, index) => ref !== rewrittenSubjects?.[index]);
-  if (!scopeChanged && !sourcesChanged && !subjectsChanged) return input.content;
-  return updateOkfFrontmatter({
-    path: input.path,
-    content: input.content,
-    updates: {
-      ...(scopeChanged
-        ? { scope: { kind: 'workspace', workspaceId: input.targetWorkspaceId } }
-        : {}),
-      ...(sourcesChanged ? { source_refs: [...rewritten] } : {}),
-      ...(subjectsChanged ? { subject_refs: rewrittenSubjects } : {}),
-    },
-  });
-}
-
-function remintPackagePages(input: {
-  readonly pages: Readonly<Record<string, string>>;
-  readonly sourceWorkspaceId: string;
-  readonly targetWorkspaceId: string;
-  readonly sourceKnowledgeBaseId: string;
-  readonly targetKnowledgeBaseId: string;
-  readonly rewriteReference: (ref: string) => string;
-  readonly rawPaths: ReadonlyMap<string, string>;
-}): Readonly<Record<string, string>> {
-  const sourceScope = `page/workspace/${input.sourceWorkspaceId}/${KnowledgeBaseIdSchema.parse(input.sourceKnowledgeBaseId)}`;
-  const targetScope = `page/workspace/${input.targetWorkspaceId}/${KnowledgeBaseIdSchema.parse(input.targetKnowledgeBaseId)}`;
-  const reminted = new Map<string, string>();
-  const active = new Set<string>();
-  const remint = (path: string): string => {
-    const existing = reminted.get(path);
-    if (existing !== undefined) return existing;
-    if (active.has(path)) throw new NotebookError('invalid_request');
-    active.add(path);
-    const rewriteRef = (reference: string): string => {
-      const pageId = pinnedNotebookPage(reference, input.pages, sourceScope);
-      return pageId === null
-        ? input.rewriteReference(reference)
-        : formatReferenceUri(
-            { scopeId: targetScope, objectId: pageId },
-            pageDigest(remint(`${pageId}.md`))
-          );
-    };
-    const frontmatterRewritten = remintSingleNotebookPage({
-      path,
-      content: input.pages[path]!,
-      sourceWorkspaceId: input.sourceWorkspaceId,
-      targetWorkspaceId: input.targetWorkspaceId,
-      rewriteReferences: (refs) => refs.map(rewriteRef),
-    });
-    const parsed = parseOkfDocument({ path, content: frontmatterRewritten });
-    if (!parsed.ok) throw new NotebookError('invalid_request');
-    const body = remintKnowledgeMarkdown(parsed.document.body, (href) => {
-      let target = rewriteRef(href);
-      if (target === href && !/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('/')) {
-        const resolved = posix.normalize(posix.join('pages', posix.dirname(path), decodeURI(href)));
-        const replacement = resolved.startsWith('raw/')
-          ? input.rawPaths.get(resolved.slice(4))
-          : undefined;
-        if (replacement) {
-          target = encodeURI(
-            posix.relative(posix.join('pages', posix.dirname(path)), `raw/${replacement}`)
-          );
-        }
-      }
-      return target;
-    });
-    const replaced =
-      frontmatterRewritten.slice(0, frontmatterRewritten.length - parsed.document.body.length) +
-      body;
-    const finalContent =
-      parsed.document.reserved || parsed.document.frontmatter.review_state === 'user-authored'
-        ? replaced
-        : updateOkfFrontmatter({
-            path,
-            content: replaced,
-            updates: { review_state: 'user-authored' },
-          });
-    reminted.set(path, finalContent);
-    active.delete(path);
-    return finalContent;
-  };
-  for (const path of Object.keys(input.pages)) remint(path);
-  return Object.fromEntries(reminted);
-}
-
-async function remintPackageSourcesAsync(input: {
-  readonly sourceFiles: ReadonlyMap<string, string>;
-  readonly rawPayloadFiles: ReadonlyMap<string, string>;
-  readonly scopeSchemaText: string;
-  readonly mounts: readonly {
-    readonly name: string;
-    readonly backend: string;
-    readonly root: string;
-    readonly default: boolean;
-    readonly knowledgeBaseId: string;
-  }[];
-  readonly sourceWorkspaceId: string;
-  readonly targetWorkspaceId: string;
-  readonly sourceKnowledgeBaseId: string;
-  readonly targetKnowledgeBaseId: string;
-  readonly signal?: AbortSignal | undefined;
-}) {
-  const sourceScope = { kind: 'workspace' as const, workspaceId: input.sourceWorkspaceId };
-  const targetScope = { kind: 'workspace' as const, workspaceId: input.targetWorkspaceId };
-  const mounts = KnowledgeMountsSchema.parse(input.mounts);
-  if (mounts.some((mount) => mount.knowledgeBaseId !== input.sourceKnowledgeBaseId)) {
-    throw new NotebookError('invalid_request');
-  }
-  const sourcePins = new Map<string, string>();
-  const rawPaths = new Map<string, string>();
-  const references = new Map<string, string>();
-  const pointers: Record<string, string> = Object.create(null);
-  const registeredSources = new Map<string, string>();
-  const installItems: Array<{
-    readonly relativePath: string;
-    readonly sourcePath: string;
-    readonly expectedByteLength: number;
-    readonly expectedDigest: string;
-  }> = [];
-  const consumed = new Set<string>();
-
-  for (const [id, content] of input.sourceFiles) {
-    const pointer = decodeSourcePointer({
-      ownerScope: sourceScope,
-      knowledgeBaseId: input.sourceKnowledgeBaseId,
-      scopeSchemaText: input.scopeSchemaText,
-      id,
-      content,
-    });
-    if (pointer.source.originatingThreadId !== null || pointer.source.originatingTurnId !== null) {
+/** Refuses a package whose staged originals are not the bytes that its Source records promise. */
+async function assertPackageOriginals(
+  installItems: readonly PackageOriginal[],
+  signal?: AbortSignal
+): Promise<void> {
+  if (installItems.length === 0) return;
+  const measured = await fileWorkerMeasureFiles(
+    installItems.map((item) => item.sourcePath),
+    signal
+  );
+  for (let i = 0; i < installItems.length; i += 1) {
+    const item = installItems[i]!;
+    const actual = measured[i];
+    if (
+      !actual ||
+      actual.byteLength !== item.expectedByteLength ||
+      actual.contentDigest !== item.expectedDigest
+    ) {
       throw new NotebookError('invalid_request');
     }
-    const targetId = allocateEntityId('ks');
-    sourcePins.set(`source:${id}`, `source:${targetId}`);
-    sourcePins.set(
-      `source:${id}@${pointer.source.contentDigest}`,
-      `source:${targetId}@${pointer.source.contentDigest}`
-    );
-
-    const ref = pointer.fields.contentRef;
-    const mount = mounts.find((entry) => entry.name === ref.locator.mount);
-    if (!mount) throw new NotebookError('invalid_request');
-    const originalPath = ref.locator.path;
-    const targetPath = mount.default
-      ? originalPath
-          .split('/')
-          .map((segment) => (segment === id ? targetId : segment))
-          .join('/')
-      : originalPath;
-    if (mount.default) {
-      assertManagedRawPath(originalPath);
-      if (
-        mounts.some(
-          (candidate) => !candidate.default && originalPath.startsWith(`${candidate.name}/`)
-        )
-      ) {
-        throw new NotebookError('invalid_request');
-      }
-    }
-    if (mount.default && ref.availability === 'available') {
-      if (mount.backend !== 'local' || mount.root !== 'raw') {
-        throw new NotebookError('invalid_request');
-      }
-      const originalFile = input.rawPayloadFiles.get(originalPath);
-      if (!originalFile || consumed.has(originalPath)) {
-        throw new NotebookError('invalid_request');
-      }
-      consumed.add(originalPath);
-      installItems.push({
-        relativePath: `knowledge/raw/${targetPath}`,
-        sourcePath: originalFile,
-        expectedByteLength: pointer.fields.byteLength,
-        expectedDigest: pointer.fields.contentRef.contentDigest,
-      });
-    }
-
-    const targetRef = {
-      ...ref,
-      knowledgeBaseId: input.targetKnowledgeBaseId,
-      locator: { ...ref.locator, ownerScope: targetScope, path: targetPath },
-    };
-    const targetContent = updateOkfFrontmatter({
-      path: `sources/${id}.md`,
-      content,
-      updates: {
-        scope: targetScope,
-        contentRef: targetRef,
-        originatingThreadId: null,
-        originatingTurnId: null,
-        uri: pointer.source.uri,
-      },
-    });
-    const decodedTarget = decodeSourcePointer({
-      ownerScope: targetScope,
-      knowledgeBaseId: input.targetKnowledgeBaseId,
-      scopeSchemaText: input.scopeSchemaText,
-      id: targetId,
-      content: targetContent,
-    });
-    pointers[targetId] = targetContent;
-    registeredSources.set(targetId, decodedTarget.source.contentDigest);
-    rawPaths.set(originalPath, targetPath);
-    references.set(
-      formatReferenceUri(
-        {
-          scopeId: `raw/workspace/${input.sourceWorkspaceId}/${input.sourceKnowledgeBaseId}`,
-          objectId: originalPath,
-        },
-        pointer.source.contentDigest
-      ),
-      formatReferenceUri(
-        {
-          scopeId: `raw/workspace/${input.targetWorkspaceId}/${input.targetKnowledgeBaseId}`,
-          objectId: targetPath,
-        },
-        decodedTarget.source.contentDigest
-      )
-    );
   }
-  if (consumed.size !== input.rawPayloadFiles.size) {
-    throw new NotebookError('invalid_request');
-  }
-  // Verify all staged original files off the Main thread before touching any Workspace files.
-  if (installItems.length > 0) {
-    const measured = await fileWorkerMeasureFiles(
-      installItems.map((item) => item.sourcePath),
-      input.signal
-    );
-    for (let i = 0; i < installItems.length; i += 1) {
-      const item = installItems[i]!;
-      const actual = measured[i];
-      if (
-        !actual ||
-        actual.byteLength !== item.expectedByteLength ||
-        actual.contentDigest !== item.expectedDigest
-      ) {
-        throw new NotebookError('invalid_request');
-      }
-    }
-  }
-  return {
-    pointers,
-    registeredSources,
-    installItems,
-    sourcePins,
-    rawPaths,
-    references,
-  };
 }
 
 async function verifyExportDisclosureOffMain(input: {
@@ -965,69 +684,26 @@ export async function importKnowledgePackageOffMain(input: {
       }
     }
 
-    const transfer = await remintPackageSourcesAsync({
-      sourceFiles,
-      rawPayloadFiles,
-      scopeSchemaText: schema,
-      mounts: manifest.mounts.map((mount) => ({
-        ...mount,
-        root: mount.default ? 'raw' : mount.root,
-        knowledgeBaseId: manifest.knowledgeBaseId,
-      })),
-      sourceWorkspaceId,
-      targetWorkspaceId: workspaceId,
-      sourceKnowledgeBaseId: manifest.knowledgeBaseId,
-      targetKnowledgeBaseId: knowledgeBaseId,
-      signal,
-    });
-
-    const replacements = new Map([...transfer.sourcePins, ...transfer.references]);
-    const sourcePageScope = `page/workspace/${sourceWorkspaceId}/${manifest.knowledgeBaseId}`;
-    const targetPageScope = `page/workspace/${workspaceId}/${knowledgeBaseId}`;
-    const sourceRawScope = `raw/workspace/${sourceWorkspaceId}/${manifest.knowledgeBaseId}`;
-    const targetRawScope = `raw/workspace/${workspaceId}/${knowledgeBaseId}`;
-
-    const rewriteReference = (reference: string): string => {
-      const exact = replacements.get(reference);
-      if (exact) return exact;
-      const parsed = parseReferenceUri(reference);
-      if (parsed?.reference.scopeId === sourcePageScope) {
-        return formatReferenceUri(
-          { scopeId: targetPageScope, objectId: parsed.reference.objectId },
-          parsed.contentDigest
-        );
-      }
-      if (parsed?.reference.scopeId === sourceRawScope) {
-        const mapped = transfer.rawPaths.get(parsed.reference.objectId);
-        if (mapped) {
-          return formatReferenceUri(
-            { scopeId: targetRawScope, objectId: mapped },
-            parsed.contentDigest
-          );
-        }
-      }
-      return reference;
-    };
-
-    const finalFiles = remintPackagePages({
-      pages: pageFiles,
-      sourceWorkspaceId,
-      targetWorkspaceId: workspaceId,
-      sourceKnowledgeBaseId: manifest.knowledgeBaseId,
-      targetKnowledgeBaseId: knowledgeBaseId,
-      rewriteReference,
-      rawPaths: transfer.rawPaths,
-    });
-
-    const validation = validateNotebookCandidate({
-      ownerScope: { kind: 'workspace', workspaceId },
-      pageScopeId: targetPageScope,
-      scopeSchemaText: schema,
-      registeredSources: transfer.registeredSources,
-      resolvedReferences: importedWorkspaceNotebookReferences(finalFiles, targetPageScope),
-      base: seed,
-      candidate: { files: finalFiles },
-    });
+    const reminted = await fileWorkerRemintKnowledgePackage(
+      {
+        from: { workspaceId: sourceWorkspaceId, knowledgeBaseId: manifest.knowledgeBaseId },
+        to: { workspaceId, knowledgeBaseId },
+        scopeSchemaText: schema,
+        mounts: manifest.mounts.map((mount) => ({
+          ...mount,
+          root: mount.default ? 'raw' : mount.root,
+          knowledgeBaseId: manifest.knowledgeBaseId,
+        })),
+        sourceFiles,
+        rawPayloadFiles,
+        pageFiles,
+        baseFiles: seed.files,
+      },
+      signal
+    );
+    if ('refused' in reminted) throw new NotebookError(reminted.refused);
+    const { installItems, files: finalFiles, validation } = reminted;
+    await assertPackageOriginals(installItems, signal);
     if (validation.errors.length > 0) {
       throw new NotebookError(
         'invalid_request',
@@ -1036,10 +712,8 @@ export async function importKnowledgePackageOffMain(input: {
       );
     }
     assertNoReviewRequired(reviewRequiredPageIds(), validation.changedPaths);
-    for (const [path, text] of Object.entries(finalFiles)) {
-      if (pageBytesContainCredentialPattern(text))
-        throw new NotebookError('review_required', undefined, [path]);
-    }
+    if (reminted.credentialPath !== null)
+      throw new NotebookError('review_required', undefined, [reminted.credentialPath]);
 
     const replacementMounts = manifest.mounts.map((mount) => ({
       ...mount,
@@ -1095,10 +769,10 @@ export async function importKnowledgePackageOffMain(input: {
     try {
       await recheckAdmission?.();
       signal?.throwIfAborted();
-      if (transfer.installItems.length > 0) {
+      if (installItems.length > 0) {
         const installed = await fileWorkerInstallPackageFiles({
           workspaceRoot,
-          files: transfer.installItems,
+          files: installItems,
         });
         copied.push(...installed.copied);
         createdDirectories.push(...installed.createdDirectories);
@@ -1151,7 +825,7 @@ export async function importKnowledgePackageOffMain(input: {
         baseRevision: seed.revision,
         changes,
         metadata,
-        sourcePointers: transfer.pointers,
+        sourcePointers: reminted.pointers,
       });
       await loaded.notebook.verifyCandidateForPublishAsync({
         baseRevision: seed.revision,

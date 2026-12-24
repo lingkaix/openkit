@@ -51,6 +51,7 @@ import {
   writePrivateTreeFile,
 } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
+import { ZodError } from 'zod';
 import { parseLoadedResourceCatalogText } from '../catalog/resource-catalog.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount, readKnowledgeMounts } from '../config/knowledge-base.js';
@@ -61,7 +62,10 @@ import {
   readConfigTreeSync,
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
+import { remintKnowledgePackage } from '../knowledge/knowledge-package-remint.js';
+import { admitMemoryPageSources } from '../knowledge/memory-page-sources.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { NotebookError } from '../knowledge/notebook-error.js';
 import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
@@ -91,6 +95,7 @@ import type {
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerNotebookListPage,
+  FileWorkerNotebookRefusal,
   FileWorkerNotebookValidation,
   FileWorkerReply,
   FileWorkerRequest,
@@ -853,6 +858,17 @@ async function readPinnedNotebookPage(input: {
   return { content: null, origins: null };
 }
 
+/** Keeps the refusal of an owner apart from a failure of this worker. */
+function orRefusal<T>(work: () => T): T | FileWorkerNotebookRefusal {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof NotebookError) return { refused: error.code };
+    if (error instanceof ZodError) return { refused: 'invalid_request' };
+    throw error;
+  }
+}
+
 async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
   switch (request.kind) {
     case 'exists':
@@ -1213,6 +1229,24 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       });
       return answer;
     }
+
+    case 'validate-memory-candidate':
+      return orRefusal((): FileWorkerNotebookValidation => {
+        const { userId, pageScopeId, baseFiles, candidateFiles, scopeSchemaText } = request;
+        const { registeredSources } = admitMemoryPageSources(candidateFiles, request.sourceDigests);
+        return validateNotebookCandidate({
+          ownerScope: { kind: 'user', userId },
+          pageScopeId,
+          base: { files: baseFiles },
+          candidate: { files: candidateFiles },
+          scopeSchemaText,
+          registeredSources,
+          resolvedReferences: new Map(),
+        });
+      });
+
+    case 'remint-knowledge-package':
+      return orRefusal(() => remintKnowledgePackage(request.content));
 
     case 'config-list':
       return listConfigFilesSync(request.input);

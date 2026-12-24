@@ -21,6 +21,10 @@ import type {
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type {
+  KnowledgePackageContent,
+  RemintedKnowledgePackage,
+} from '../knowledge/knowledge-package-remint.js';
+import type {
   NotebookChange,
   NotebookComparison,
   NotebookIdentity,
@@ -51,6 +55,7 @@ import type {
   FileWorkerKnowledgeSearchMatch,
   FileWorkerNotebookListPage,
   FileWorkerNotebookPageOrigin,
+  FileWorkerNotebookRefusal,
   FileWorkerNotebookValidation,
   FileWorkerPinnedNotebookPage,
   FileWorkerReply,
@@ -112,6 +117,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'remint-knowledge-package' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read-tree' }>, 'id'>
@@ -713,6 +720,22 @@ export function fileWorkerValidateNotebookCandidate(
     },
     signal
   );
+}
+
+/** Checks which Sources the pages of a personal memory cite, and then its whole candidate. */
+export function fileWorkerValidateMemoryCandidate(
+  input: Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id' | 'kind'>,
+  signal?: AbortSignal
+): Promise<FileWorkerNotebookValidation | FileWorkerNotebookRefusal> {
+  return sharedFileWorker.call({ kind: 'validate-memory-candidate', ...input }, signal);
+}
+
+/** Makes the content of a package the content of another Workspace. It writes nothing. */
+export function fileWorkerRemintKnowledgePackage(
+  content: KnowledgePackageContent,
+  signal?: AbortSignal
+): Promise<RemintedKnowledgePackage | FileWorkerNotebookRefusal> {
+  return sharedFileWorker.call({ kind: 'remint-knowledge-package', content }, signal);
 }
 
 export function fileWorkerListConfigFiles(
