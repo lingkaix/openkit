@@ -504,7 +504,6 @@ test('preserves Material delivery and delivers a durable simulator answer on the
 }) => {
   const stack = await startIsolatedWebStack({
     mode: 'server',
-    useSimulator: true,
     withWorkers: true,
   });
   if (!stack.owner) throw new Error('The server stack created no owner session.');
@@ -672,6 +671,14 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       (await client.operations['thread.dashboard']({ workspaceId, threadId: taskThreadId }))
         .pendingRequests
     ).toEqual(dashboard.pendingRequests);
+    const turnsBeforeAnswer = new Set(
+      (
+        await client.operations['thread.dashboard']({
+          workspaceId,
+          threadId: taskThreadId,
+        })
+      ).turns.map((entry) => entry.id)
+    );
     await client.operations['question.answer']({
       workspaceId,
       threadId: taskThreadId,
@@ -679,44 +686,26 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       requestId: randomUUID(),
       answers: { tone: ['Detailed'] },
     });
-    // The answer stays for the next Turn. Current Core does not start that Turn itself.
-    const nextRequestId = randomUUID();
-    const nextStarted = await postWhenCaptureAllows(
-      request,
-      `${stack.coreUrl}/api/app/operations/task.start`,
-      {
-        headers: { 'x-openkit-request-id': nextRequestId, ...ownerCookie(stack) },
-        data: {
-          workspaceId,
-          threadId: taskThreadId,
-          input: 'Use the answer and the saved Material revision.',
-          requestId: nextRequestId,
-        },
+    // Core starts the Turn that receives the answer. Nobody writes a second start.
+    let nextTurnId = '';
+    for (;;) {
+      if (host.failure) throw host.failure;
+      const dashboard = await client.operations['thread.dashboard']({
+        workspaceId,
+        threadId: taskThreadId,
+      });
+      const delivered = dashboard.turns.filter((entry) => !turnsBeforeAnswer.has(entry.id));
+      if (delivered.length === 1 && delivered[0]!.status === 'completed') {
+        nextTurnId = delivered[0]!.id;
+        break;
       }
-    );
-    expect(nextStarted.status(), await nextStarted.text()).toBe(202);
-    const nextSubmission = StartTaskModeResponseSchema.parse(await nextStarted.json());
-    const nextTurn = nextSubmission.turn;
-    expect(nextTurn.id).not.toBe(turn.id);
-    let answerTurnCompleted = false;
-    for await (const event of client.core.subscribeTurnEvents({
-      workspaceId,
-      threadId: taskThreadId,
-      turnId: nextTurn.id,
-    })) {
-      if (event.event === 'turn.completed') {
-        expect(event.data).toMatchObject({
-          stopReason: 'completed',
-          turn: { status: 'completed' },
-        });
-        answerTurnCompleted = true;
-      }
+      await delay(200);
     }
-    expect(answerTurnCompleted).toBe(true);
+    expect(nextTurnId).not.toBe(turn.id);
     const answerTurn = await client.operations['turn.read']({
       workspaceId,
       threadId: taskThreadId,
-      turnId: nextTurn.id,
+      turnId: nextTurnId,
     });
     expect(answerTurn.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
     const deliveredMaterial = await client.operations['material.thread-read']({
@@ -735,7 +724,7 @@ test('preserves Material delivery and delivers a durable simulator answer on the
     });
     expect(answeredItems.items.filter((item) => item.type === 'user-input-response')).toEqual([
       expect.objectContaining({
-        turnId: nextTurn.id,
+        turnId: nextTurnId,
         userInputRequestId: question.userInputRequestId,
         answers: { tone: ['Detailed'] },
       }),
@@ -752,7 +741,7 @@ test('preserves Material delivery and delivers a durable simulator answer on the
         await client.operations['turn.read']({
           workspaceId,
           threadId: taskThreadId,
-          turnId: nextTurn.id,
+          turnId: nextTurnId,
         })
       ).contextPackageDigest
     ).toBe(answerTurn.contextPackageDigest);

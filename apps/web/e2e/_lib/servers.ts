@@ -503,7 +503,7 @@ export async function completeServerBootstrap(
 
 /** Starts a server-mode stack whose stand-in Host can run Worker Turns. */
 export function startWorkerWebStack(): Promise<IsolatedWebStack> {
-  return startIsolatedWebStack({ mode: 'server', useSimulator: true, withWorkers: true });
+  return startIsolatedWebStack({ mode: 'server', withWorkers: true });
 }
 
 /** Cookie of the owner that a Worker stack bootstrapped. */

@@ -748,8 +748,46 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   if (!threadId) throw new Error('The server stack created no Demo Thread.');
   const host = stack.host;
   if (!host) throw new Error('The server stack prepared no stand-in Host.');
+  const proposeReceived = async (turn: Parameters<WorkerScript>[0]) => {
+    const manifest = JSON.parse(
+      turn.place.files
+        .get(`context/${turn.lineage.launchId}/context/package.json`)
+        ?.toString('utf8') ?? 'null'
+    ) as {
+      materialSelections?: Array<{
+        materialId: string;
+        revisionId: string;
+        contentDigest: string;
+      }>;
+    } | null;
+    const selected = manifest?.materialSelections?.[0];
+    if (!selected) return;
+    for (const name of ['report.md', 'summary.md']) {
+      toolResult(
+        await turn.tool('openkit-work', 'work_artifact_submit', {
+          requestId: randomUUID(),
+          path: `/openkit/sessions/${turn.lineage.launchId}/outputs/${name}`,
+          kind: 'report',
+          title: 'Release summary',
+          mediaType: 'text/markdown',
+          materialProposal: {
+            materialId: selected.materialId,
+            baseRevisionId: selected.revisionId,
+            baseContentDigest: selected.contentDigest,
+          },
+        })
+      );
+    }
+  };
+  const finishReceived: WorkerScript = async (turn) => {
+    await turn.start();
+    await proposeReceived(turn);
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
   const askTone: WorkerScript = async (turn) => {
     await turn.start();
+    await proposeReceived(turn);
     toolResult(
       await turn.tool('openkit-work', 'work_input_request', {
         requestId: randomUUID(),
@@ -769,6 +807,10 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     turn.say('The work is done.');
     accepted(await turn.finish());
   };
+  const proposalText = '# Release note\n\nProposed summary from the revision this Turn received.';
+  const exportProposal = (path: string, turn: { transcript(path: string): Buffer }) =>
+    path.endsWith('.md') ? Buffer.from(proposalText) : turn.transcript(path);
+  host.exported = exportProposal;
   host.worker = askTone;
   await signInStandInOwner(stack, page);
   const revisionOneContent = '# Release note\n\nRevision one.';
@@ -869,6 +911,8 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
 
   await page.goto(`${stack.webUrl}/tasks/${demoWorkspaceId()}/${threadId}`);
   await page.getByRole('textbox', { name: 'Tone' }).fill('Concise');
+  // The Turn that receives the answer may get the queued revision. It proposes that revision and asks nothing more.
+  host.worker = finishReceived;
   const beforeAnswer = await threadTurnIds(threadId);
   const answerResponse = page.waitForResponse(isQuestionAnswerResponse);
   await page.getByRole('button', { name: /^Submit answers$/ }).click();
@@ -883,13 +927,20 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   ).toHaveCount(0);
 
   await waitForAnswerTurn(threadId, beforeAnswer);
+  await expect(
+    page.getByRole('feed').getByText('Which summary tone should the simulator use?')
+  ).toHaveCount(0);
   await stack.restartCore();
-  if (stack.host) stack.host.worker = askTone;
+  if (stack.host) {
+    stack.host.exported = exportProposal;
+    stack.host.worker = askTone;
+  }
   await startTaskTurn(page, threadId, 'Use the exact queued second release revision.');
   await expect(
     page.getByRole('feed').getByText('Which summary tone should the simulator use?')
   ).toBeVisible();
   await page.getByRole('textbox', { name: 'Tone' }).fill('Concise');
+  if (stack.host) stack.host.worker = finishReceived;
   const beforeSecondAnswer = await threadTurnIds(threadId);
   const secondAnswerResponse = page.waitForResponse(isQuestionAnswerResponse);
   await page.getByRole('button', { name: /^Submit answers$/ }).click();
@@ -1097,6 +1148,10 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   expect(await proposalOriginal(retainedProposal)).toBe(proposalTexts[1]!);
 
   await stack.restartCore();
+  if (stack.host) {
+    stack.host.exported = exportProposal;
+    stack.host.worker = finishReceived;
+  }
   await page.reload();
   await expect(page.getByText('Awaiting decision.')).toBeVisible();
   await expect(page.getByRole('region', { name: /reviewed artifact proposal/i })).toContainText(
@@ -1201,6 +1256,9 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   await expect(page).toHaveURL(`${stack.webUrl}/w/${sourceWorkspaceId}/t/${threadId}`);
   await expect(page.getByRole('group', { name: 'Selected artifacts' })).toBeVisible();
   expect(await threadTurnIds(threadId)).toEqual(beforeUse);
+  await expect(
+    page.getByRole('feed').getByText('Which summary tone should the simulator use?')
+  ).toHaveCount(0);
   await page
     .getByRole('textbox', { name: 'Message', exact: true })
     .fill('Continue from this exact candidate.');
@@ -1216,6 +1274,23 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   expect(handoffPayload.artifactRefs).toEqual([
     { artifactId: proposals[0]!.id, artifactVersion: proposals[0]!.version },
   ]);
+  const nextTurn = SubmitConversationResponseSchema.parse(await nextResponse.json());
+  // conversation.submit returns 202 while the Worker Turn is still queued or running.
+  // The chosen target is available again only after that Turn ends.
+  await expect
+    .poll(
+      async () => {
+        if (stack?.host?.failure) throw stack.host.failure;
+        const snapshot = await getJson<{ status: string }>('/api/app/operations/turn.read', {
+          workspaceId: nextTurn.receivingWorkspaceId,
+          threadId: nextTurn.receivingThreadId,
+          turnId: nextTurn.turn.id,
+        });
+        return snapshot.status;
+      },
+      { timeout: 15_000 }
+    )
+    .toBe('completed');
   const handoffTargets = await getJson<{
     targets: Array<{ targetRef: string; kind: string; availability: string }>;
   }>('/api/app/operations/conversation.targets', {
@@ -1227,7 +1302,6 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   );
   expect(admittedTarget?.availability).toBe('available');
   expect(['new-task-worker', 'warm-worker', 'running-worker']).toContain(admittedTarget?.kind);
-  const nextTurn = SubmitConversationResponseSchema.parse(await nextResponse.json());
   let nextItems: Array<{
     id: string;
     type: string;
@@ -1268,20 +1342,8 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     ])
   );
   const workerRequest = nextItems.find((item) => item.type === 'user-message');
-  expect(workerRequest?.text).toBeTruthy();
-  const delegated = JSON.parse(workerRequest!.text!) as {
-    objective: string;
-    resources: Array<{ reference: string }>;
-  };
-  // S39 keeps raw intent separate from the exact original and bounded source representation.
-  expect(delegated.objective).toBe('Continue from this exact candidate.');
-  expect(delegated.resources).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        reference: `${proposals[0]!.id}:v${proposals[0]!.version}`,
-      }),
-    ])
-  );
+  // The Thread keeps the person's words. The exact candidate is the artifact-reference Item of the same Turn.
+  expect(workerRequest?.text).toBe('Continue from this exact candidate.');
   // Originals stay at their source: the selected version still downloads with the same text.
   expect(await proposalOriginal(proposals[0]!)).toBe(proposalTexts[0]!);
   expect(browserRuntimeErrors, 'Plane 1 browser flow must not raise runtime errors').toEqual([]);
