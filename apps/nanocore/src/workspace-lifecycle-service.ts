@@ -274,7 +274,7 @@ async function measureWorkspaceDrainEvidenceOffMain(
   if (hostStatus.kind !== 'nanohost-status' || hostStatus.status === 'unavailable') {
     throw new OperationError(
       'recovery_required',
-      'NanoHost extension store is unavailable; Workspace drain cannot be proved.',
+      'The archive is accepted and not finished yet, because the records of the Host cannot be read. OpenKit goes on with it by itself.',
       409
     );
   }
@@ -308,7 +308,7 @@ function throwUnfinished(error: unknown, message: string): never {
     throwWorkspaceError(error);
   } catch (known) {
     if (known instanceof OperationError) throw known;
-    throw new OperationError('recovery_required', message, 409, { cause: error });
+    throw new OperationError('recovery_required', message, 409, { cause: known });
   }
 }
 

@@ -1,10 +1,9 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, stat } from 'node:fs/promises';
+import { chmod, mkdir, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
-import { coreDbPath } from '../storage/fs-layout.js';
+import { serverStoragePath } from '../storage/fs-layout.js';
 import {
   type Core,
   copyRoot,
@@ -73,29 +72,28 @@ const isGone = (path: string) =>
     () => true
   );
 
-/** Keeps the server database from recording that the Workspace reached one state. Gives the end of the fault. */
-function keepFrom(core: Core, state: 'archived' | 'deleted'): () => void {
-  const change = (sql: string) => {
-    const db = new Database(coreDbPath(core.dataRoot));
-    db.pragma('busy_timeout = 5000');
-    db.exec(sql);
-    db.close();
-  };
-  change(
-    `CREATE TRIGGER unwritable BEFORE UPDATE ON workspace_registry WHEN NEW.lifecycle_state = '${state}' BEGIN SELECT RAISE(ABORT, 'unwritable'); END`
-  );
-  return () => change('DROP TRIGGER unwritable');
+/** Puts another file at the place of the records of the Host, without which no archive can finish. */
+async function keepFromHostRecords(core: Core): Promise<() => Promise<void>> {
+  const records = serverStoragePath(core.dataRoot, 'nanohost');
+  const aside = `${records}.aside`;
+  await rename(records, aside);
+  await writeFile(records, 'another file', { mode: 0o600 });
+  return () => rename(aside, records);
 }
 
-/** Keeps Core from making the last backup, which the deletion needs. Gives the end of the fault. */
-async function keepFromBackup(core: Core): Promise<() => Promise<void>> {
-  const backups = join(core.dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
-  await mkdir(backups, { recursive: true, mode: 0o700 });
-  await chmod(backups, 0o500);
-  const repair = () => chmod(backups, 0o700);
-  onTestFinished(repair);
-  return repair;
-}
+/** Keeps Core from writing into a directory of the Data Root. Gives the end of the fault. */
+const keepFromWriting =
+  (...path: readonly string[]) =>
+  async (core: Core): Promise<() => Promise<void>> => {
+    const directory = join(core.dataRoot, 'server', ...path, team.workspaceId);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await chmod(directory, 0o500);
+    const repair = () => chmod(directory, 0o700);
+    onTestFinished(repair);
+    return repair;
+  };
+const keepFromBackup = keepFromWriting('backups', 'workspaces');
+const keepFromClosure = keepFromWriting('exports', 'workspace-closures');
 
 /** The one request of the owner to delete the archived Workspace. */
 async function deletionOf(core: Core): Promise<() => Promise<Reply>> {
@@ -113,21 +111,21 @@ describe('the end of a Workspace that a fault interrupted', () => {
     const { workspaceId } = team;
     const requestId = randomUUID();
     const archive = () => call(core, 'workspace.archive', { workspaceId }, requestId);
-    const repair = keepFrom(core, 'archived');
+    const repair = await keepFromHostRecords(core);
     for (let count = 0; count < 2; count += 1) {
       const { status, body } = await archive();
       expect(status).toBe(409);
       expect(body.message).toMatch(/accepted and not finished yet.*goes on with it by itself/);
     }
     expect((await listed(core)).workspace.status).toBe('active');
-    repair();
+    await repair();
     await expect.poll(async () => (await listed(core)).workspace.status, PATIENCE).toBe('archived');
     expect(ok(await archive()).state).toBe('archived');
   }, 120_000);
 
   it.each([
     ['the last backup', keepFromBackup],
-    ['the record of the deletion', (core: Core) => keepFrom(core, 'deleted')],
+    ['the records that outlive the Workspace', keepFromClosure],
   ])(
     'is reached for an archive with a deletion that a fault kept from %s, without another request',
     async (_what, interrupt) => {
@@ -152,14 +150,14 @@ describe('the end of a Workspace that a fault interrupted', () => {
     const core = await start();
     ok(await call(core, 'workspace.archive', { workspaceId: team.workspaceId }));
     const remove = await deletionOf(core);
-    const repair = keepFrom(core, 'deleted');
+    const repair = await keepFromClosure(core);
     for (let count = 0; count < 2; count += 1) {
       const { status, body } = await remove();
       expect(status).toBe(409);
       expect(body.message).toMatch(/does not know whether this Workspace is deleted.*same request/);
       expect((await listed(core)).workspace.status).toBe('archived');
     }
-    repair();
+    await repair();
     expect(ok(await remove()).deletion).toMatchObject({ status: 'deleted', phase: 'cleaned' });
     expect(await listed(core)).toBeUndefined();
   }, 120_000);
