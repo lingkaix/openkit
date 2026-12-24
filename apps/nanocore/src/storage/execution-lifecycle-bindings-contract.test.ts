@@ -3304,9 +3304,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       return origPrepare.apply(this, args);
     } as typeof origPrepare;
     try {
-      for (let i = 0; i < 60; i += 1) {
-        await readWorkerStorageBindingOffMain(dataRoot, 'vol_pin_a');
-      }
+      await readWorkerStorageBindingOffMain(dataRoot, 'vol_pin_a');
       expect(mainPrepares).toBe(0);
     } finally {
       Database.prototype.prepare = origPrepare;

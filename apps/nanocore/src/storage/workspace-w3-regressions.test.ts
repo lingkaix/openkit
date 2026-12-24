@@ -1490,17 +1490,25 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     }
 
     const backupId = allocateEntityId('wsbak');
-    const turns: number[] = [];
-    let working = true;
-    const others = (async () => {
-      while (working) {
-        const from = performance.now();
-        await new Promise((resolve) => setTimeout(resolve, 2));
-        turns.push(performance.now() - from - 2);
+    const turnsDuring = async (run: () => Promise<void>) => {
+      const turns: number[] = [];
+      let working = true;
+      const others = (async () => {
+        while (working) {
+          const from = performance.now();
+          await new Promise((resolve) => setTimeout(resolve, 2));
+          turns.push(performance.now() - from - 2);
+        }
+      })();
+      try {
+        await run();
+      } finally {
+        working = false;
+        await others;
       }
-    })();
-    let streamedBytes = 0;
-    try {
+      return turns.length;
+    };
+    const captureTurns = await turnsDuring(async () => {
       const captured = await captureWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
         workspaceId,
@@ -1510,12 +1518,17 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         fileAdmission,
       });
       expect(captured.disposition).toBe('sealed');
+    });
+    const verifyTurns = await turnsDuring(async () => {
       const verified = await verifyWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
         workspaceId,
         backupId,
       });
       expect(verified.disposition).toBe('verified');
+    });
+    let streamedBytes = 0;
+    const downloadTurns = await turnsDuring(async () => {
       const downloaded = await downloadWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
         workspaceId,
@@ -1528,12 +1541,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         if (next.done) break;
         streamedBytes += next.value.byteLength;
       }
-    } finally {
-      working = false;
-      await others;
-    }
+    });
+    process.stdout.write(
+      `backup-turns capture=${captureTurns} verify=${verifyTurns} download=${downloadTurns}\n`
+    );
     expect(streamedBytes).toBeGreaterThan(4 * 1024 * 1024);
-    expect(turns.length).toBeGreaterThan(20);
+    expect(captureTurns).toBeGreaterThan(20);
+    expect(verifyTurns).toBeGreaterThan(0);
+    expect(downloadTurns).toBeGreaterThan(20);
   });
 
   it('performs whole-root restore with preservation backup, unified W7/W1 intent_json, schedule auth clearing, config reload, replay, and day-8 expiry (Commit 2B)', async () => {

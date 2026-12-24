@@ -14,7 +14,9 @@ import { page } from '../test-support/workspace-content.js';
  * Core. It reports the raw timer gap and the lateness. Lateness is the measured timer gap minus the
  * scheduled timer interval of 1 ms. The empty Node process beside it is the clock of the same
  * machine and the same duration. That empty result is shown and is not subtracted. This job reports
- * those numbers. It does not apply the 3 ms / 10 ms limit.
+ * those numbers against 20 ms at 99 % and 50 ms at 99.9 %, and against the target of 3 ms at 99 %
+ * and 10 ms at 99.9 %. The target is measured and is not yet enforced. A miss is named. The job
+ * fails only when the Core probe took no sample.
  */
 
 const probe = fileURLToPath(new URL('../test-support/main-loop-probe.mjs', import.meta.url));
@@ -55,7 +57,7 @@ async function waitForProbe(socketPath: string) {
   throw new Error(`main-loop probe did not answer on ${socketPath}`);
 }
 
-it('reports raw and lateness of the Core main loop, and does not apply a limit', async () => {
+it('reports the Core main loop against 20/50 and the target 3/10, and fails only with no sample', async () => {
   await waitForProbe(coreSocket);
   const call = (operation: string, input: object) =>
     core.call(operation, { workspaceId: team.workspaceId, ...input }, team.owner.session);
@@ -115,8 +117,14 @@ it('reports raw and lateness of the Core main loop, and does not apply a limit',
     const load = loadavg()
       .map((value) => value.toFixed(2))
       .join(' ');
+    const misses = [
+      seen.p99Ms > 20 ? 'raw p99 over 20 ms' : '',
+      seen.p999Ms > 50 ? 'raw p99.9 over 50 ms' : '',
+      seen.latenessP99Ms > 3 ? 'target lateness p99 over 3 ms' : '',
+      seen.latenessP999Ms > 10 ? 'target lateness p99.9 over 10 ms' : '',
+    ].filter(Boolean);
     process.stdout.write(
-      `main-loop-stays-free load=${load} duration_ms=${durationMs.toFixed(1)} ${line('core', seen)} ${line('empty', floor)}\n`
+      `main-loop-stays-free load=${load} duration_ms=${durationMs.toFixed(1)} ${line('core', seen)} ${line('empty', floor)} miss=${misses.join('; ') || 'none'}\n`
     );
     expect(seen.samples).toBeGreaterThan(0);
     expect(floor.samples).toBeGreaterThan(0);
