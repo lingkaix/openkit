@@ -5,6 +5,8 @@ import {
   type ActorRef,
   allocateEntityId,
   canonicalJsonText,
+  parseReferenceScope,
+  parseReferenceUri,
   RetrievalTraceReferenceSchema,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -27,8 +29,12 @@ import {
   type RetrievalResult,
   RetrievalServiceError,
 } from '../retrieval-service.js';
+import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
 import {
   type HistoryScope,
+  listThreads,
+  listThreadTurnMetadata,
+  listTurnItems,
   type WorkspaceHistoryScope,
   workspaceHistory,
 } from '../runtime/work-history.js';
@@ -325,8 +331,73 @@ export function assertPagesUnchanged(
   }
 }
 
+/** A page that an earlier Knowledge or Memory answer cited, with the bytes that it named. */
+interface CitedPage {
+  readonly id: string;
+  readonly contentDigest: string;
+  readonly scope: 'user' | 'workspace';
+  readonly threadId: string;
+}
+
+/** Reads the pinned pages named on the Sources line of one stored Knowledge answer. */
+function citedPagesOfAnswer(text: string, threadId: string): CitedPage[] {
+  const line = text.split('\n\n').find((part) => part.startsWith('Sources: '));
+  if (!line) return [];
+  return line
+    .slice('Sources: '.length)
+    .split(', ')
+    .map((uri) => {
+      const parsed = parseReferenceUri(uri);
+      const scope = parsed ? parseReferenceScope(parsed.reference.scopeId) : null;
+      if (
+        !parsed?.contentDigest ||
+        !scope ||
+        scope.family !== 'page' ||
+        (scope.kind !== 'user' && scope.kind !== 'workspace')
+      )
+        throw failed('A source of an earlier answer is not available.', 409);
+      return {
+        id: parsed.reference.objectId,
+        contentDigest: parsed.contentDigest,
+        scope: scope.kind,
+        threadId,
+      };
+    });
+}
+
 /**
- * Checks that the pages behind earlier searches of these Turns are still the ones that were read.
+ * The pages cited by Knowledge or Memory answers that these Turns asked for.
+ *
+ * A citation of the overview writes no search trace, so the stored answer is the record of that page.
+ */
+async function citedPagesOfAskingTurns(
+  history: WorkspaceHistoryScope,
+  turns: readonly { readonly threadId: string; readonly turnId: string }[]
+): Promise<CitedPage[]> {
+  const asking = new Map(turns.map(({ threadId, turnId }) => [turnId, threadId]));
+  if (asking.size === 0) return [];
+  const cited: CitedPage[] = [];
+  for (const thread of await listThreads(history)) {
+    if (thread.entryPath !== 'knowledge-manager') continue;
+    for (const turn of await listThreadTurnMetadata(history, thread.id)) {
+      const items = await listTurnItems(history, turn.id);
+      const work = items.find((item) => item.id === knowledgeWorkItemId(turn.id));
+      const askingTurnId = work && 'causationId' in work ? work.causationId : null;
+      const askingThreadId = askingTurnId ? asking.get(askingTurnId) : undefined;
+      if (!askingThreadId) continue;
+      const answer = items.find(
+        (item) => item.type === 'assistant-message' && item.status === 'completed'
+      );
+      if (answer?.type !== 'assistant-message') continue;
+      cited.push(...citedPagesOfAnswer(answer.text, askingThreadId));
+    }
+  }
+  return cited;
+}
+
+/**
+ * Checks that the pages behind earlier searches and cited answers of these Turns are still the ones
+ * that were read.
  *
  * A later answer must not use a page that was removed, changed or closed since.
  */
@@ -344,6 +415,19 @@ export async function assertTurnRetrievalTracesCurrent(
   }
   let workspace: NotebookPages | undefined;
   let memory: NotebookPages | undefined;
+  const currentOf = async (scope: 'user' | 'workspace', threadId: string | null) => {
+    if (scope === 'user') {
+      memory ??= await readMemoryPages({
+        dataRoot,
+        userId,
+        caller: history.caller,
+        signal,
+      });
+      return memory;
+    }
+    workspace ??= await readNotebookPages(history, threadId);
+    return workspace;
+  };
   for (const trace of traces) {
     const selected = trace.selected.map(({ reference, contentDigest }) => ({
       id: reference.objectId,
@@ -352,22 +436,16 @@ export async function assertTurnRetrievalTracesCurrent(
     if (selected.length === 0) continue;
     const scope = trace.retrievalParameters.sourceScope;
     if (scope === 'server') throw failed('A source of an earlier answer is not available.', 409);
-    let current: NotebookPages;
-    if (scope === 'user') {
-      memory ??= await readMemoryPages({
-        dataRoot,
-        userId,
-        caller: history.caller,
-        signal,
-      });
-      current = memory;
-    } else {
-      workspace ??= await readNotebookPages(history, trace.queryContext.threadId ?? null);
-      current = workspace;
-    }
-    assertPagesUnchanged(current, selected);
+    assertPagesUnchanged(
+      await currentOf(scope === 'user' ? 'user' : 'workspace', trace.queryContext.threadId ?? null),
+      selected
+    );
   }
-  return traces;
+  const citations = await citedPagesOfAskingTurns(history, turns);
+  for (const citation of citations) {
+    assertPagesUnchanged(await currentOf(citation.scope, citation.threadId), [citation]);
+  }
+  return [...traces, ...citations];
 }
 
 /** The pages of one notebook that were chosen for a query, and why others were not. */
