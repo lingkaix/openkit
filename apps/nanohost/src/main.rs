@@ -2008,10 +2008,15 @@ mod local_work {
                         Ok(())
                     }
                     Err(()) => {
-                        if let Some(started) = removed {
-                            let _ = EpochCoordinator::record_fence_started_at(
+                        if let Some(started) = removed
+                            && let Err(error) = EpochCoordinator::record_fence_started_at(
                                 &rebuild_marker,
                                 started,
+                            )
+                        {
+                            eprintln!(
+                                "nanohost rebuild fence marker not written again after a member failure; the next start counts from its own time: {}",
+                                error.kind()
                             );
                         }
                         Err((readiness_member_failure(), renewed_proof))

@@ -3607,7 +3607,8 @@ pub(super) async fn exchange_objects_inner(
     sender: &SessionSender,
     inventory: &crate::contract::HostObjectInventory,
 ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
-    ExecDeadline::from_std_deadline(SystemClock::std_now() + CORE_ANSWER_LIMIT)
+    let deadline = SystemClock::tokio_now() + CORE_ANSWER_LIMIT;
+    ExecDeadline::from_std_deadline(deadline.into_std())
         .run_cancellable(exchange_objects_unbounded(authority, sender, inventory))
         .await
         .unwrap_or_else(|_| {
