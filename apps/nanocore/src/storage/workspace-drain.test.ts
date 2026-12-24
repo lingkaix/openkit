@@ -19,6 +19,7 @@ import {
   endTurn,
   recordTurn,
 } from '../runtime/work-history-writes.js';
+import { previewCascadeImpact } from '../runtime/work-lineage.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
@@ -1036,7 +1037,12 @@ it('public workspace.archive with deleteAfter reserves destination space and ski
     { workspaceId, deleteAfter: true },
     makePublicArchiveContext(requestId)
   );
-  expect(result).toEqual({ workspaceId, state: 'archived', deletionPending: true });
+  expect(result).toMatchObject({
+    workspaceId,
+    state: 'archived',
+    deletionPending: true,
+    affected: { hasRunningDescendants: false },
+  });
   expect(admissionChecks).toBeGreaterThan(0);
 
   const backupDir = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
@@ -1160,9 +1166,14 @@ it('deferred watchDrain archive-delete wakeup preserves destination admission on
   });
   const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
   try {
+    const preview = await previewCascadeImpact(
+      dataRoot,
+      { workspaceId, action: 'workspace.archive' },
+      caller
+    );
     await expect(
       ops['workspace.archive']!(
-        { workspaceId, deleteAfter: true },
+        { workspaceId, deleteAfter: true, confirmCascadeDigest: preview.confirmationDigest },
         makePublicArchiveContext(randomUUID())
       )
     ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });

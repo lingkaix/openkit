@@ -1,165 +1,104 @@
 // openkit-test-platform: posix
-import {
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import type { FilesystemSnapshotManifest } from '../runtime/filesystem-workspace-sync.js';
-import {
-  getFilesystemWorkspaceStagingRoot,
-  type RecordFilesystemWorkspaceStagingRootInput,
-  recordFilesystemWorkspaceStagingRoot,
-} from '../runtime/workspace-filesystem-staging.js';
+import { getFilesystemWorkspaceStagingRoot } from '../runtime/workspace-filesystem-staging.js';
 import { openWorkspaceDb } from './db.js';
 import { applyScopedMigrations } from './migrate.js';
 
-describe('filesystem workspace staging roots', () => {
-  it('stores v1 canonical root identities and rejects replay after a root is replaced', () => {
+describe('filesystem workspace staging roots (retained reader)', () => {
+  it('reads retained v1 staging root rows with canonical root identities', () => {
     const fixtureRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-filesystem-staging-'));
     onTestFinished(() => rmSync(fixtureRoot, { force: true, recursive: true }));
     const dataRoot = join(fixtureRoot, 'data');
-    const stagingRoot = join(fixtureRoot, 'staging');
-    const stagingRootAlias = join(fixtureRoot, 'staging-alias');
-    const targetRoot = join(fixtureRoot, 'target');
-    const targetRootAlias = join(fixtureRoot, 'target-alias');
     mkdirSync(dataRoot);
-    mkdirSync(stagingRoot);
-    mkdirSync(targetRoot);
-    symlinkSync(stagingRoot, stagingRootAlias, 'dir');
-    symlinkSync(targetRoot, targetRootAlias, 'dir');
-    const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
     const before = {
       contentDigest: 'sha256:before',
       createdAt: '2026-07-05T00:00:00.000Z',
       entries: [],
       resourceId: 'fs_default',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      workspaceId,
       description: 'Retained snapshot annotation.',
     } satisfies FilesystemSnapshotManifest & { description: string };
-    const baseline = {
-      before,
-      changeSetId: 'wcs_fs_1',
-      createdAt: '2026-07-05T00:00:01.000Z',
-      reviewId: 'swr_fs_1',
-      stagingRootPath: stagingRootAlias,
-      targetRootPath: targetRootAlias,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    } satisfies RecordFilesystemWorkspaceStagingRootInput;
 
     try {
       applyScopedMigrations(workspaceDb);
-      const stored = recordFilesystemWorkspaceStagingRoot(workspaceDb, baseline);
-      const storedRow = workspaceDb.sqlite
-        .prepare(`SELECT schema_version AS schemaVersion, before_manifest_json AS payload
-          FROM workspace_filesystem_staging_roots WHERE review_id = ?`)
-        .get(baseline.reviewId);
-      expect(storedRow).toMatchObject({ schemaVersion: 1 });
-      expect(
-        getFilesystemWorkspaceStagingRoot(workspaceDb, baseline.workspaceId, baseline.reviewId)
-      ).toEqual(stored);
-      expect(stored.before).toEqual(before);
-      const stagingStats = statSync(stagingRoot, { bigint: true });
-      const targetStats = statSync(targetRoot, { bigint: true });
-      expect.soft(stored).toMatchObject({
-        stagingRootIdentity: `${stagingStats.dev}:${stagingStats.ino}`,
-        stagingRootPath: realpathSync(stagingRootAlias),
-        targetRootIdentity: `${targetStats.dev}:${targetStats.ino}`,
-        targetRootPath: realpathSync(targetRootAlias),
-      });
-      workspaceDb.sqlite.exec(`CREATE TRIGGER reject_filesystem_staging_update
-        BEFORE UPDATE ON workspace_filesystem_staging_roots
-        BEGIN
-          SELECT RAISE(FAIL, 'exact staging replay performed an update');
-        END`);
-
-      expect(recordFilesystemWorkspaceStagingRoot(workspaceDb, baseline)).toEqual(stored);
-      expect(
-        workspaceDb.sqlite
-          .prepare(`SELECT schema_version AS schemaVersion, before_manifest_json AS payload
-          FROM workspace_filesystem_staging_roots WHERE review_id = ?`)
-          .get(baseline.reviewId)
-      ).toEqual(storedRow);
-
-      const conflicts: readonly RecordFilesystemWorkspaceStagingRootInput[] = [
-        { ...baseline, changeSetId: 'wcs_fs_2' },
-        { ...baseline, createdAt: '2026-07-05T00:00:02.000Z' },
-        { ...baseline, stagingRootPath: targetRootAlias },
-        { ...baseline, targetRootPath: stagingRootAlias },
-        { ...baseline, before: { ...before, contentDigest: 'sha256:different' } },
-      ];
-
-      for (const conflict of conflicts) {
-        expect(() => recordFilesystemWorkspaceStagingRoot(workspaceDb, conflict)).toThrow(
-          /conflict/i
+      workspaceDb.sqlite
+        .prepare(
+          `INSERT INTO workspace_filesystem_staging_roots (
+            workspace_id, review_id, change_set_id, staging_root_path, target_root_path,
+            before_manifest_json, created_at, updated_at, schema_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          workspaceId,
+          'swr_fs_1',
+          'wcs_fs_1',
+          '/tmp/staging',
+          '/tmp/target',
+          JSON.stringify({
+            before,
+            stagingRootIdentity: '1:100',
+            targetRootIdentity: '1:200',
+          }),
+          '2026-07-05T00:00:01.000Z',
+          '2026-07-05T00:00:01.000Z'
         );
-      }
 
-      renameSync(stagingRoot, join(fixtureRoot, 'original-staging'));
-      mkdirSync(stagingRoot);
-      expect(() => recordFilesystemWorkspaceStagingRoot(workspaceDb, baseline)).toThrow(
-        /conflict|identity/i
-      );
+      const stored = getFilesystemWorkspaceStagingRoot(workspaceDb, workspaceId, 'swr_fs_1');
+      expect(stored).toEqual({
+        workspaceId,
+        reviewId: 'swr_fs_1',
+        changeSetId: 'wcs_fs_1',
+        stagingRootPath: '/tmp/staging',
+        stagingRootIdentity: '1:100',
+        targetRootPath: '/tmp/target',
+        targetRootIdentity: '1:200',
+        before,
+        createdAt: '2026-07-05T00:00:01.000Z',
+        updatedAt: '2026-07-05T00:00:01.000Z',
+      });
     } finally {
       workspaceDb.sqlite.close();
     }
   });
 
-  it('refuses an unknown staging version before payload decode or replay', () => {
+  it('refuses an unknown staging version before payload decode', () => {
     const fixtureRoot = mkdtempSync(
       join(tmpdir(), 'openkit-workspace-filesystem-staging-version-')
     );
     onTestFinished(() => rmSync(fixtureRoot, { force: true, recursive: true }));
     const dataRoot = join(fixtureRoot, 'data');
-    const stagingRoot = join(fixtureRoot, 'staging');
-    const targetRoot = join(fixtureRoot, 'target');
     mkdirSync(dataRoot);
-    mkdirSync(stagingRoot);
-    mkdirSync(targetRoot);
     const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
-    const input = {
-      before: {
-        contentDigest: 'sha256:before',
-        createdAt: '2026-07-05T00:00:00.000Z',
-        entries: [],
-        resourceId: 'fs_default',
-        workspaceId,
-      },
-      changeSetId: 'wcs_fs_1',
-      createdAt: '2026-07-05T00:00:01.000Z',
-      reviewId: 'swr_fs_1',
-      stagingRootPath: stagingRoot,
-      targetRootPath: targetRoot,
-      workspaceId,
-    } satisfies RecordFilesystemWorkspaceStagingRootInput;
 
     try {
       applyScopedMigrations(workspaceDb);
-      recordFilesystemWorkspaceStagingRoot(workspaceDb, input);
       workspaceDb.sqlite
-        .prepare(`UPDATE workspace_filesystem_staging_roots
-        SET schema_version = 2, before_manifest_json = '{' WHERE review_id = ?`)
-        .run(input.reviewId);
+        .prepare(
+          `INSERT INTO workspace_filesystem_staging_roots (
+            workspace_id, review_id, change_set_id, staging_root_path, target_root_path,
+            before_manifest_json, created_at, updated_at, schema_version
+          ) VALUES (?, ?, ?, ?, ?, '{', ?, ?, 2)`
+        )
+        .run(
+          workspaceId,
+          'swr_fs_1',
+          'wcs_fs_1',
+          '/tmp/staging',
+          '/tmp/target',
+          '2026-07-05T00:00:01.000Z',
+          '2026-07-05T00:00:01.000Z'
+        );
 
-      expect(() =>
-        getFilesystemWorkspaceStagingRoot(workspaceDb, workspaceId, input.reviewId)
-      ).toThrow('Unsupported retained record format.');
-      expect(() => recordFilesystemWorkspaceStagingRoot(workspaceDb, input)).toThrow(
+      expect(() => getFilesystemWorkspaceStagingRoot(workspaceDb, workspaceId, 'swr_fs_1')).toThrow(
         'Unsupported retained record format.'
       );
-      expect(
-        workspaceDb.sqlite
-          .prepare(`SELECT schema_version AS schemaVersion, before_manifest_json AS payload
-          FROM workspace_filesystem_staging_roots WHERE review_id = ?`)
-          .get(input.reviewId)
-      ).toEqual({ schemaVersion: 2, payload: '{' });
     } finally {
       workspaceDb.sqlite.close();
     }
