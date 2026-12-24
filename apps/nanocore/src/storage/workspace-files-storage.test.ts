@@ -11,7 +11,10 @@ import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-writ
 import type { StorageReadTx } from './core-write-operation-table.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import { countTurnCollectedFilesInTx } from './workspace-candidate-diff.js';
+import {
+  countTurnCollectedFilesInTx,
+  createWorkspaceSyncVisibilityFilter,
+} from './workspace-candidate-diff.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
@@ -449,6 +452,87 @@ describe('Files sync storage operations', () => {
       expect(count).toBe(1);
       // 1 for the current Turn's candidate + at most 1 for the single nearest prior candidate = 2 total.
       expect(candidateBlobsLoaded).toBe(2);
+    } finally {
+      wsDb.sqlite.close();
+    }
+  });
+
+  it('N6-B2: createWorkspaceSyncVisibilityFilter looks up Turns by exact id instead of scanning every Turn in the Workspace', () => {
+    const { dataRoot, workspaceId, ownerId, threadId, now } = createFilesFixture();
+    const wsDb = openWorkspaceDb(dataRoot, workspaceId);
+    try {
+      const targetTurnId = allocateEntityId('tu');
+      const turnList = [targetTurnId, allocateEntityId('tu'), allocateEntityId('tu')];
+      for (let i = 0; i < turnList.length; i++) {
+        const turnId = turnList[i]!;
+        wsDb.sqlite
+          .prepare(
+            `INSERT INTO control_turns (id, thread_id, status, admission_order, schema_version, revision, record_json)
+             VALUES (?, ?, 'Completed', ?, 1, 1, ?)`
+          )
+          .run(
+            turnId,
+            threadId,
+            i + 1,
+            JSON.stringify(
+              writeRetainedV1({
+                id: turnId,
+                threadId,
+                owner: { kind: 'workspace', workspaceId },
+                triggerActor: { kind: 'user', id: ownerId },
+                error: null,
+                configVersion: null,
+                createdAt: now,
+                updatedAt: now,
+                startedAt: now,
+                completedAt: now,
+                durationMs: 1,
+              })
+            )
+          );
+      }
+      const pkgId = `aepsnap_${targetTurnId}_lnch_01`;
+      wsDb.sqlite
+        .prepare(
+          `INSERT INTO workspace_input_snapshots (
+             input_snapshot_id, workspace_id, resource_id, strategy,
+             payload_json, created_at, updated_at, schema_version
+           ) VALUES (?, ?, 'repo_main', 'git', ?, ?, ?, 1)`
+        )
+        .run('wis_pkg_only', workspaceId, JSON.stringify({ id: 'wis_pkg_only' }), now, now);
+      wsDb.sqlite
+        .prepare(
+          `INSERT INTO workspace_materialization_records (
+             materialization_record_id, workspace_id, input_snapshot_id, package_snapshot_id,
+             worker_session_id, strategy, payload_json, created_at, updated_at, schema_version
+           ) VALUES (?, ?, 'wis_pkg_only', ?, 'sbx_01', 'git', ?, ?, ?, 1)`
+        )
+        .run(
+          'wmr_pkg_only',
+          workspaceId,
+          pkgId,
+          JSON.stringify({ id: 'wmr_pkg_only', readinessEvidence: [] }),
+          now,
+          now
+        );
+
+      let fullControlTurnsScans = 0;
+      const trackingTx: StorageReadTx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) => {
+          if (sql.includes('FROM control_turns')) fullControlTurnsScans += 1;
+          return wsDb.sqlite.prepare(sql).all(...params) as T[];
+        },
+      };
+
+      const filter = createWorkspaceSyncVisibilityFilter(trackingTx, workspaceId, {
+        kind: 'user',
+        userId: ownerId,
+        isDeploymentAdministrator: false,
+      });
+      expect(filter.canReadMaterialization('wmr_pkg_only')).toBe(true);
+      expect(fullControlTurnsScans).toBe(0);
     } finally {
       wsDb.sqlite.close();
     }

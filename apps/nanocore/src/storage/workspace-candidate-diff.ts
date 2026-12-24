@@ -1007,7 +1007,7 @@ export function createWorkspaceSyncVisibilityFilter(
     set.add(value);
   };
 
-  let threadByTurnIdCache: ReadonlyMap<string, string> | undefined;
+  const turnThreadCache = new Map<string, string | null>();
   let collectionMaps:
     | {
         readonly threadsByChangeSetId: ReadonlyMap<string, ReadonlySet<string>>;
@@ -1058,27 +1058,30 @@ export function createWorkspaceSyncVisibilityFilter(
     return allowed;
   };
 
-  const loadTurnThreads = (): ReadonlyMap<string, string> => {
-    if (threadByTurnIdCache) return threadByTurnIdCache;
-    const rows = tx.all<{ readonly id: string; readonly thread_id: string }>(
-      `SELECT t.id, t.thread_id
+  const lookupTurnThread = (turnId: string): string | null => {
+    if (!turnId) return null;
+    const cached = turnThreadCache.get(turnId);
+    if (cached !== undefined) return cached;
+    const row = tx.get<{ readonly thread_id: string }>(
+      `SELECT t.thread_id
        FROM control_turns t
        JOIN control_threads th ON th.id = t.thread_id
-       WHERE th.workspace_id = ?`,
+       WHERE t.id = ? AND th.workspace_id = ?`,
+      turnId,
       workspaceId
     );
-    threadByTurnIdCache = new Map(rows.map((row) => [row.id, row.thread_id]));
-    return threadByTurnIdCache;
+    const threadId = row?.thread_id ?? null;
+    turnThreadCache.set(turnId, threadId);
+    return threadId;
   };
 
   const resolveTurnThreadsFromId = (
     id: string,
     kind: 'resource' | 'wis' | 'wmr' | 'package'
   ): readonly string[] => {
-    const turnThreads = loadTurnThreads();
     if (kind === 'resource') {
       if (!id.startsWith('context_')) return [];
-      const threadId = turnThreads.get(id.slice('context_'.length));
+      const threadId = lookupTurnThread(id.slice('context_'.length));
       return threadId ? [threadId] : [];
     }
     if (kind === 'wis' || kind === 'wmr') {
@@ -1086,16 +1089,19 @@ export function createWorkspaceSyncVisibilityFilter(
       if (!id.startsWith(prefix)) return [];
       const markerIdx = id.lastIndexOf('_context_');
       if (markerIdx === -1) return [];
-      const threadId = turnThreads.get(id.slice(markerIdx + '_context_'.length));
+      const threadId = lookupTurnThread(id.slice(markerIdx + '_context_'.length));
       return threadId ? [threadId] : [];
     }
     if (!id.startsWith('aepsnap_')) return [];
     const rest = id.slice('aepsnap_'.length);
     const found: string[] = [];
-    for (const [turnId, threadId] of turnThreads) {
-      if (rest === turnId || rest.startsWith(`${turnId}_`)) {
-        found.push(threadId);
-      }
+    const direct = lookupTurnThread(rest);
+    if (direct) found.push(direct);
+    let idx = rest.indexOf('_');
+    while (idx !== -1) {
+      const threadId = lookupTurnThread(rest.slice(0, idx));
+      if (threadId) found.push(threadId);
+      idx = rest.indexOf('_', idx + 1);
     }
     return found;
   };
