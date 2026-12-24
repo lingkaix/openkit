@@ -7,7 +7,11 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { findReusableJob } from './release-ci-reuse.mjs';
 import { parseReleaseNotesInput } from './release-notes.mjs';
-import { isDirectStableTag, parseVersionTag } from './release-preflight.mjs';
+import {
+  isDirectStableTag,
+  isFreshInstallCandidateTag,
+  parseVersionTag,
+} from './release-preflight.mjs';
 import { publicationInputsAt } from './release-publication-check.mjs';
 
 /** Preserve historical identity checks for previous 0.x releases and admit direct stable candidates. */
@@ -134,6 +138,7 @@ export function selectTag({ explicit = '', notes, tags, repository }) {
       !tags.includes(tag) &&
       (repository !== 'lingkaix/openkit' ||
         isDirectStableTag(tag) ||
+        isFreshInstallCandidateTag(tag) ||
         /^v[1-9]\d*\.0\.0-/u.test(tag))
   );
   if (explicit) {

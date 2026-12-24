@@ -240,7 +240,7 @@ test('manifest admits a disclosed pre-stable reset only for a prerelease up to v
     assert.throws(() => createReleaseManifest(input), /compatibility\/recovery/, key);
   }
 });
-test('v0.2.0 manifest admits a fresh install and refuses a predecessor binding', async (t) => {
+test('manifests of v0.2.0 and its candidates admit a fresh install and refuse a predecessor binding', async (t) => {
   const { readReleaseAssessment } = await import('../scripts/release-preflight.mjs');
   const dir = mkdtempSync(path.join(tmpdir(), 'release-fresh-root-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -248,8 +248,10 @@ test('v0.2.0 manifest admits a fresh install and refuses a predecessor binding',
   for (const [tag, configurationCompatible] of [
     ['v0.2.0', false],
     ['v0.2.0', true],
+    ['v0.2.0-rc.6', false],
     ['v0.2.1', false],
-    ['v0.2.0-rc.1', false],
+    ['v0.2.0-beta.1', false],
+    ['v0.2.1-rc.1', false],
     ['v1.0.0-rc.1', false],
   ]) {
     const input = resetInput(tag);
@@ -268,7 +270,7 @@ test('v0.2.0 manifest admits a fresh install and refuses a predecessor binding',
     const { sourceCommit, appDigest, ...facts } = input.assertions;
     const file = path.join(dir, 'release-notes', `${tag}.manifest.json`);
     writeFileSync(file, JSON.stringify(facts));
-    if (tag !== 'v0.2.0') {
+    if (!['v0.2.0', 'v0.2.0-rc.6'].includes(tag)) {
       assert.throws(() => readReleaseAssessment(dir, tag), /missing or unassessed/);
       assert.throws(() => createReleaseManifest(input), /compatibility\/recovery/);
       continue;

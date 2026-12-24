@@ -27,6 +27,7 @@ test('release workflow serializes tag releases and pins third-party actions', ()
     'v0.[1-9][0-9]*.*',
     '!v0.*.*-*',
     'v0.0.*-*',
+    'v0.2.0-rc.*',
     'v[1-9]*.0.0-*',
   ]);
   assert.equal(workflow.concurrency['cancel-in-progress'], false);
@@ -53,6 +54,33 @@ test('main pushes share one pending queue without cancelling the running head', 
       "startsWith(github.ref, 'refs/tags/v') && 'openkit-release' || format('openkit-ci-{0}', github.ref)"
     )
   );
+});
+
+test('the tag preflight admits only candidates of v0.2.0 and of a major release', () => {
+  const script = step(
+    workflow.jobs['release-preflight'],
+    'Validate release identity and assets'
+  ).run;
+  const channel = script.slice(
+    script.indexOf('if [ "${TAG_PUSH}" = true ]'),
+    script.indexOf('phase=()')
+  );
+  const admits = (repository, tag) =>
+    spawnSync('bash', ['-e', '-o', 'pipefail', '-c', channel], {
+      env: { TAG_PUSH: 'true', GITHUB_REPOSITORY: repository, RELEASE_TAG: tag },
+    }).status === 0;
+  for (const tag of ['v0.2.0-rc.6', 'v0.2.0-rc.10', 'v1.0.0-rc.1'])
+    assert.equal(admits('lingkaix/openkit', tag), true, tag);
+  for (const tag of [
+    'v0.1.1-rc.2',
+    'v0.2.0-beta.1',
+    'v0.2.0-rc.0',
+    'v0.2.0-rc.6.1',
+    'v0.2.1-rc.1',
+    'v0.3.0-rc.1',
+  ])
+    assert.equal(admits('lingkaix/openkit', tag), false, tag);
+  assert.equal(admits('example/openkit', 'v0.2.0-rc.6'), false);
 });
 
 test('publication admission requires the complete exact-head gate including L4', () => {
@@ -1007,6 +1035,36 @@ test('every main push runs the complete nonpublishing candidate gate without pub
   }
   for (const id of ['app-image-admin-recovery', 'smoke-worker-images'])
     assert.equal(jobRuns(id, 'push', 'refs/heads/feature'), false, id);
+  // A selected prerelease proves its inputs, archives and hosts on main, before anybody sets its tag.
+  const passed = { result: 'success' };
+  const selected = {
+    'test-image': passed,
+    'candidate-plan': { ...passed, outputs: { enabled: 'true', direct: 'false' } },
+    'release-preflight': { ...passed, outputs: { direct: 'false' } },
+    'package-release-assets': passed,
+  };
+  for (const [event, selection] of [
+    ['push', ''],
+    ['workflow_dispatch', 'release-gate'],
+  ]) {
+    for (const id of [
+      'release-preflight',
+      'build-nanohost-amd64',
+      'build-nanohost-arm64',
+      'package-release-assets',
+      'qualify-nanohost',
+    ])
+      assert.equal(jobRuns(id, event, 'refs/heads/main', selection, selected), true, id);
+    for (const id of [
+      'candidate-publication',
+      'release-security',
+      'attest-release-images',
+      'publish-app-image',
+      'publish-container-images',
+      'github-release',
+    ])
+      assert.equal(jobRuns(id, event, 'refs/heads/main', selection, selected), false, id);
+  }
   for (const event of ['pull_request', 'push']) {
     assert.equal(jobRuns('web-e2e', event, 'refs/heads/feature'), false);
     assert.equal(jobRuns('web-e2e', event, 'refs/tags/v0.1.0-rc.9'), false);

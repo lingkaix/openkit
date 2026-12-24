@@ -10,6 +10,7 @@ on:
       - "v0.[1-9][0-9]*.*"
       - "!v0.*.*-*"
       - "v0.0.*-*"
+      - "v0.2.0-rc.*"
       - "v[1-9]*.0.0-*"
   workflow_dispatch:
     inputs:
@@ -243,7 +244,7 @@ jobs:
       (github.repository == 'lingkaix/openkit' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' &&
       contains(fromJSON('["release-gate","full"]'), inputs.gate))) &&
-      needs.candidate-plan.result == 'success' && needs.candidate-plan.outputs.direct == 'true'))
+      needs.candidate-plan.result == 'success' && needs.candidate-plan.outputs.enabled == 'true'))
     needs: [test-image, candidate-plan]
     runs-on: ubuntu-24.04
     permissions:
@@ -288,7 +289,7 @@ jobs:
           fi
           if [ "${TAG_PUSH}" = true ] && [[ "${RELEASE_TAG}" == *-* ]]; then
             case "${GITHUB_REPOSITORY}" in
-              lingkaix/openkit) [[ "${RELEASE_TAG}" =~ ^v[1-9][0-9]*[.]0[.]0- ]] ;;
+              lingkaix/openkit) [[ "${RELEASE_TAG}" =~ ^v([1-9][0-9]*[.]0[.]0-|0[.]2[.]0-rc[.][1-9][0-9]*$) ]] ;;
               notrucked/openkit) [[ "${RELEASE_TAG}" =~ ^v0[.]0[.][0-9]+- ]] ;;
               *) exit 1 ;;
             esac
