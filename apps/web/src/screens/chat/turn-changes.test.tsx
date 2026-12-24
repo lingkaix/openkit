@@ -142,7 +142,9 @@ describe('TurnChangesPanel (#1114)', () => {
     });
 
     expect(
-      await screen.findByText(/Rejected — these changes were refused\. Files remain in the Worker/)
+      await screen.findByText(
+        "Rejected. The files stay in the Worker's directory and come back in the next review unless they are changed."
+      )
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept changes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reject changes' })).not.toBeInTheDocument();
@@ -187,7 +189,7 @@ describe('TurnChangesPanel (#1114)', () => {
     expect(screen.getByText('2 total in review')).toBeInTheDocument();
     expect(screen.getByText('All unaccepted changes in this review')).toBeInTheDocument();
     expect(screen.getByTestId('previously-refused-notice')).toHaveTextContent(
-      'Includes previously refused change(s): a.txt. Accepting this review accepts the full diff shown.'
+      'Includes a previously rejected change: a.txt. Accepting this review accepts the full diff shown.'
     );
     first.unmount();
 
@@ -219,7 +221,7 @@ describe('TurnChangesPanel (#1114)', () => {
     });
     const acceptedView = renderPanel(makeClient({ turnChanges: acceptedMock }));
     expect(
-      await screen.findByText(/Accepted — these changes are now the baseline/)
+      await screen.findByText('Accepted. Later runs will compare against these files.')
     ).toBeInTheDocument();
     expect(screen.queryByText('Replaced by a later change')).not.toBeInTheDocument();
     acceptedView.unmount();

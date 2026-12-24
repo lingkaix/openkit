@@ -240,24 +240,28 @@ function TurnChangesPanelConnected({
         </p>
       ) : isSuperseded ? (
         <p className="text-xs text-fg-muted">
-          Replaced by a later change on this workspace slot. Decide on the latest review instead.
+          Replaced by a later change. Decide on the latest review instead.
         </p>
       ) : review?.status === 'pending' ? (
         <p className="text-xs text-fg-muted">
           Review these non-Git changes before accepting or rejecting them.
         </p>
       ) : review?.status === 'accepted' ? (
-        <p className="text-xs text-fg-muted">Accepted — these changes are now the baseline.</p>
+        <p className="text-xs text-fg-muted">
+          Accepted. Later runs will compare against these files.
+        </p>
       ) : review?.status === 'rejected' ? (
         <p className="text-xs text-fg-muted">
-          Rejected — these changes were refused. Files remain in the Worker&apos;s directory and
-          will return in the next candidate unless changed or reverted.
+          Rejected. The files stay in the Worker&apos;s directory and come back in the next review
+          unless they are changed.
         </p>
       ) : null}
 
       {review && review.previouslyRefused && review.previouslyRefused.paths.length > 0 ? (
         <p className="text-xs text-fg-muted" data-testid="previously-refused-notice">
-          Includes previously refused change(s):{' '}
+          {review.previouslyRefused.paths.length === 1
+            ? 'Includes a previously rejected change: '
+            : 'Includes previously rejected changes: '}
           <span className="font-mono">{review.previouslyRefused.paths.join(', ')}</span>. Accepting
           this review accepts the full diff shown.
         </p>

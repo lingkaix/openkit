@@ -14,6 +14,7 @@ import {
   type ClosedFold,
   closedDecisionFold,
   closedDecisionLine,
+  filesChangedLabel,
   formatRunDuration,
   groupSteps,
   isStepItem,
@@ -639,7 +640,7 @@ function RunEntryBody({
             aria-expanded={changesOpen}
             onPress={() => setChangesOpen((open) => !open)}
           >
-            {fillCopy(timelineCopy.filesChanged, { count: entry.stats.fileCount })}
+            {filesChangedLabel(entry.stats.fileCount)}
           </ActionButton>
         ) : null}
       </div>

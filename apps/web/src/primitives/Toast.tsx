@@ -111,7 +111,7 @@ function ToastHold({
  */
 export function Toast({ message, actionLabel = 'View', onAction, onDismissAction }: ToastProps) {
   return (
-    <div className="ok-toast flex items-center gap-3 rounded-ok-lg bg-toast-bg px-4 py-2.5 text-sm text-toast-fg shadow-ok-menu">
+    <div className="ok-toast pointer-events-auto flex items-center gap-3 rounded-ok-lg bg-toast-bg px-4 py-2.5 text-sm text-toast-fg shadow-ok-menu">
       <span className="min-w-0 flex-1 break-normal">{message}</span>
       {onAction ? (
         <button
@@ -153,7 +153,7 @@ export function ToastProvider({
     <AriaToastRegion
       queue={queue}
       aria-label="Notifications"
-      className="ok-toast-region fixed inset-x-0 z-50 flex flex-col items-center gap-2 px-4 outline-none"
+      className="ok-toast-region pointer-events-none fixed inset-x-0 z-50 flex flex-col items-center gap-2 px-4 outline-none"
     >
       {({ toast }) => {
         const notice = noticeOf(toast.content);

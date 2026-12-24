@@ -168,7 +168,7 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
   await changesPanel.getByRole('button', { name: 'Reject changes' }).click();
   await expect(
     changesPanel.getByText(
-      "Rejected — these changes were refused. Files remain in the Worker's directory and will return in the next candidate unless changed or reverted."
+      "Rejected. The files stay in the Worker's directory and come back in the next review unless they are changed."
     )
   ).toBeVisible();
 
@@ -179,7 +179,9 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
   await expect(
     page
       .getByTestId('turn-changes-panel')
-      .getByText("Rejected — these changes were refused. Files remain in the Worker's directory")
+      .getByText(
+        "Rejected. The files stay in the Worker's directory and come back in the next review unless they are changed."
+      )
   ).toBeVisible();
 
   // Turn 2 adds changelog.md while the rejected Turn 1 files remain in the Worker directory.
@@ -212,11 +214,13 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
     page
       .getByTestId('turn-changes-panel')
       .first()
-      .getByText("Rejected — these changes were refused. Files remain in the Worker's directory")
+      .getByText(
+        "Rejected. The files stay in the Worker's directory and come back in the next review unless they are changed."
+      )
   ).toBeVisible();
 
-  // Turn 2 reports its own 1 changed file (N4-B2) alongside cumulative 3 files and refused notice (B2).
-  const turn2FilesButton = page.getByRole('button', { name: '1 files changed' });
+  // Turn 2 reports its own 1 changed file (N4-B2) alongside cumulative 3 files and rejected notice (B2).
+  const turn2FilesButton = page.getByRole('button', { name: '1 file changed' });
   await expect(turn2FilesButton).toBeVisible({ timeout: 20_000 });
   await turn2FilesButton.click();
 
@@ -224,8 +228,8 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
   await expect(turn2Panel).toBeVisible();
   await expect(turn2Panel.getByText('1 file in this run')).toBeVisible();
   await expect(turn2Panel.getByText('3 total in review')).toBeVisible();
-  await expect(turn2Panel.getByTestId('previously-refused-notice')).toContainText(
-    'README.md, notes/summary.md'
+  await expect(turn2Panel.getByTestId('previously-refused-notice')).toHaveText(
+    'Includes previously rejected changes: README.md, notes/summary.md. Accepting this review accepts the full diff shown.'
   );
   await expect(turn2Panel.getByText('changelog.md').first()).toBeVisible();
   await turn2Panel.scrollIntoViewIfNeeded();
@@ -237,10 +241,10 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
   await expectNoHorizontalOverflow(page);
   await maybeScreenshot(page, '01b-turn-changes-refused-reappear-phone.png');
 
-  // Accepting Turn 2 advances the baseline cleanly and stays Accepted (clean-room accept rule + N4-A2).
+  // Accepting Turn 2 advances the accepted files cleanly and stays Accepted (clean-room accept rule + N4-A2).
   await turn2Panel.getByRole('button', { name: 'Accept changes' }).click();
   await expect(
-    turn2Panel.getByText('Accepted — these changes are now the baseline.')
+    turn2Panel.getByText('Accepted. Later runs will compare against these files.')
   ).toBeVisible();
 
   // --- #978: Cascade blast-radius confirmation dialog (desktop + phone) ---
@@ -309,7 +313,7 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadA.id}`);
-  await expect(page.getByText('Active desk')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole('heading', { name: 'Active desk' })).toBeVisible({ timeout: 20_000 });
 
   // Trigger a completed Turn in Thread B while viewing Thread A -> completion toast appears.
   host.worker = completeTurn;
@@ -320,11 +324,26 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
     input: 'Compile background report.',
   });
 
+  const desktopToast = page.getByRole('region', { name: 'Notifications' }).getByRole('alertdialog');
   await expect(page.getByText(/Run finished.*Background report/).last()).toBeVisible({
     timeout: 20_000,
   });
+  await expect(desktopToast).toHaveCount(1);
+  // Toast must sit bottom-center above the message box on desktop, covering zero composer controls.
+  const [desktopToastBox, desktopDockBox] = await Promise.all([
+    desktopToast.boundingBox(),
+    page.locator('[data-composer-dock="true"]').boundingBox(),
+  ]);
+  expect(desktopToastBox).not.toBeNull();
+  expect(desktopDockBox).not.toBeNull();
+  expect(desktopToastBox!.y + desktopToastBox!.height).toBeLessThanOrEqual(desktopDockBox!.y);
   await maybeScreenshot(page, '04-turn-outcome-toast-desktop.png');
-  await page.getByRole('button', { name: 'Dismiss notification' }).click();
+  // Keyboard reachability: focus Dismiss notification and trigger via Enter.
+  const dismissButton = page.getByRole('button', { name: 'Dismiss notification' });
+  await dismissButton.focus();
+  await expect(dismissButton).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(desktopToast).toHaveCount(0);
 
   // Switch to Phone width and trigger a failing Turn in Thread B -> failure toast appears cleanly.
   await page.setViewportSize({ width: 390, height: 844 });
@@ -337,12 +356,18 @@ test('rc7-S2 visible outcomes: worker file changes & non-Git review (#1114), cas
     input: 'Trigger secret detection failure.',
   });
 
+  const phoneToast = page.getByRole('region', { name: 'Notifications' }).getByRole('alertdialog');
   await expect(page.getByText(/Run failed.*Background report/).last()).toBeVisible({
     timeout: 20_000,
   });
-  await expect(
-    page.getByRole('region', { name: 'Notifications' }).getByRole('alertdialog')
-  ).toHaveCount(1);
+  await expect(phoneToast).toHaveCount(1);
+  const [phoneToastBox, phoneDockBox] = await Promise.all([
+    phoneToast.boundingBox(),
+    page.locator('[data-composer-dock="true"]').boundingBox(),
+  ]);
+  expect(phoneToastBox).not.toBeNull();
+  expect(phoneDockBox).not.toBeNull();
+  expect(phoneToastBox!.y + phoneToastBox!.height).toBeLessThanOrEqual(phoneDockBox!.y);
   await expectNoHorizontalOverflow(page);
   await maybeScreenshot(page, '04-turn-outcome-toast-phone.png');
 });

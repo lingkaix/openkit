@@ -103,6 +103,7 @@ export const timelineCopy = {
   restricted: 'Restricted',
   showFullText: 'Show the full text',
   failedCount: '{count} failed',
+  fileChanged: '{count} file changed',
   filesChanged: '{count} files changed',
   commandsFailed: '{count} commands failed',
   earlierNotes: 'Earlier notes ({count})',

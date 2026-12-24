@@ -104,6 +104,30 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const [updatesHost, setUpdatesHost] = useState<HTMLDivElement | null>(null);
+  const [composerDock, setComposerDock] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!composerDock) {
+      root.style.removeProperty('--ok-toast-bottom-offset');
+      return;
+    }
+    const updateOffset = () => {
+      const height = Math.ceil(composerDock.getBoundingClientRect().height);
+      root.style.setProperty('--ok-toast-bottom-offset', `${height}px`);
+    };
+    updateOffset();
+    if (typeof ResizeObserver === 'undefined') {
+      return () => {
+        root.style.removeProperty('--ok-toast-bottom-offset');
+      };
+    }
+    const observer = new ResizeObserver(updateOffset);
+    observer.observe(composerDock);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty('--ok-toast-bottom-offset');
+    };
+  }, [composerDock]);
   const [chromeHost, setChromeHost] = useState<HTMLDivElement | null>(null);
   const { workspaceId: routeWorkspaceId = '', threadId = '' } = useParams();
   const workspaces = useWorkspaces();
@@ -806,6 +830,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           <div ref={setUpdatesHost} data-new-updates-dock="bar" className="flex justify-center" />
 
           <div
+            ref={setComposerDock}
             data-composer-dock="true"
             className="border-t border-separator bg-layer-1 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
           >

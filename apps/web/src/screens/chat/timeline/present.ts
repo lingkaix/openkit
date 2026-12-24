@@ -110,6 +110,11 @@ export function countSteps(items: readonly ThreadItem[]): StepStats {
   return { stepCount, fileCount, failedCommandCount, failedStepCount };
 }
 
+/** Formats singular/plural changed-file counts for run buttons, summaries, and step groups. */
+export function filesChangedLabel(count: number): string {
+  return fillCopy(count === 1 ? timelineCopy.fileChanged : timelineCopy.filesChanged, { count });
+}
+
 /** Summary counted from records. The actor is already a plain name. */
 export function summaryLine(input: {
   actor: string;
@@ -128,7 +133,7 @@ export function summaryLine(input: {
     input.actor,
     pace,
     fillCopy(timelineCopy.stepsFold, { count: input.stats.stepCount }),
-    fillCopy(timelineCopy.filesChanged, { count: input.stats.fileCount }),
+    filesChangedLabel(input.stats.fileCount),
     commands == null ? null : fillCopy(timelineCopy.commandsFailed, { count: commands }),
   ]
     .filter((part) => part != null)
@@ -280,7 +285,7 @@ export function groupSteps(
     if (last && (sameFiles || sameTool)) {
       last.items.push(item);
       if (sameFiles) {
-        last.label = fillCopy(timelineCopy.filesChanged, { count: last.items.length });
+        last.label = filesChangedLabel(last.items.length);
       } else if (lastItem?.type === 'tool-call') {
         last.label = fillCopy(timelineCopy.exactRepeats, {
           name: lastItem.tool,

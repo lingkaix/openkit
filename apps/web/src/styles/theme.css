@@ -194,7 +194,7 @@
     width: min(100% - 2rem, 28rem);
   }
   .ok-toast-region {
-    bottom: calc(1.5rem + env(safe-area-inset-bottom));
+    bottom: calc(var(--ok-toast-bottom-offset, 0px) + 1.5rem + env(safe-area-inset-bottom));
   }
   @media (max-width: 799px) {
     .ok-toast-region {
