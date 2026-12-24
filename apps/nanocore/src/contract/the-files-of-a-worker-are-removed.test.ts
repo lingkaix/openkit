@@ -19,6 +19,7 @@ import {
   openWorkers,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
@@ -186,6 +187,41 @@ describe('the storage of a Worker', () => {
     const end = await endOfTask(core, host, next, administrator);
     expect(end).toMatchObject({ status: 'failed', error: { code: 'worker_storage_unavailable' } });
     expect(host.turns).toHaveLength(1);
+  });
+
+  it('is given to no work of a teammate in a shared Thread when it also holds work of a Thread that is closed to that person', async () => {
+    // A-POL-71, A-STO-99
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const goOn = async (person: Person, threadId: string) =>
+      endOfTask(core, host, await startTask(core, workspaceId, person, threadId), person);
+    const place = { workspaceId, name: 'Closed later', visibility: 'workspace' };
+    const { id: closed } = ok(await core.call('thread.create', place, owner.session));
+    expect((await goOn(owner, closed)).status).toBe('completed');
+
+    // The person who did all the work takes the files along into a shared Thread.
+    const [{ storageRef, revision }] = await seenBy(core, administrator);
+    const { id: shared } = ok(
+      await core.call('thread.create', { ...place, name: 'Shared' }, owner.session)
+    );
+    const choice = { kind: 'selected', purpose: 'work', storageRef, expectedRevision: revision };
+    const input = { workspaceId, threadId: shared, input: 'Go on.', workerStorageChoice: choice };
+    const { turn } = ok(await core.call('task.start', input, owner.session));
+    const first = { workspaceId, threadId: shared, turnId: turn.id };
+    expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
+    expect((await goOn(member, shared)).status).toBe('completed');
+
+    await restrictThread(core, workspaceId, owner, {
+      ...{ target: closed, readers: [owner] },
+      agent: { agentId: WORKER_AGENT, actions: ['thread.read'] },
+    });
+    expect(await goOn(member, shared)).toMatchObject({
+      status: 'failed',
+      error: { code: 'worker_storage_unavailable' },
+    });
+    expect(host.turns).toHaveLength(3);
+    expect((await goOn(owner, shared)).status).toBe('completed');
+    expect(host.storages).toBe(1);
   });
 
   it('is given to new work only when that person did all the work in it', async () => {
