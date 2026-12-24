@@ -182,10 +182,6 @@ export function requireResult(turn: Turn): Item {
   throw new OperationError(
     code,
     message,
-    code === 'context_permission_denied'
-      ? 403
-      : isModelFailure && code !== 'knowledge_changed'
-        ? 502
-        : 409
+    code === 'context_permission_denied' ? 403 : isModelFailure ? 502 : 409
   );
 }

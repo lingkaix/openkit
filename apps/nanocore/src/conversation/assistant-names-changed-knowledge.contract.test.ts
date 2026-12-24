@@ -347,7 +347,7 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     const response = await call('conversation.submit', { ...target, input: QUESTION });
     return { response, seen };
   }
-  const REFUSED = { status: 409, body: { code: 'knowledge_changed' } };
+  const REFUSED = { status: 502, body: { code: 'knowledge_changed' } };
 
   it('has the model read again and answer in the same Turn', async () => {
     await addPage('lantern', LANTERN);
