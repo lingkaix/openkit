@@ -10,7 +10,7 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { createGate, getGate } from '../runtime/gate.js';
 import { goalOperations } from '../runtime/goal-commands.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
 import {
   cancelTurn,

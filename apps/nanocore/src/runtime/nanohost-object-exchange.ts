@@ -62,7 +62,7 @@ import {
   WorkerImageSettlementDeferred,
   WorkerImageSettlementIdentitySchema,
 } from './execution-step-journal.js';
-import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
+import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 
 export {
   type WorkerImageSettlement,

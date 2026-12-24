@@ -33,7 +33,7 @@ import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostFencingTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
-} from '../runtime/nanohost-runtime-target-records.js';
+} from '../runtime/nanohost-lifecycle.js';
 import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,

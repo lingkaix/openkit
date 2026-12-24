@@ -23,16 +23,16 @@ import {
   workerEnvironmentEffectRequestId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
+  mutateNanoHostRuntimeTargetOffMain,
+  readNanoHostRuntimeTargetOffMain,
+} from '../runtime/nanohost-lifecycle.js';
+import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
   validatePreparedImageAdmission,
 } from '../runtime/nanohost-object-exchange.js';
-import {
-  mutateNanoHostRuntimeTargetOffMain,
-  readNanoHostRuntimeTargetOffMain,
-} from '../runtime/nanohost-runtime-target-records.js';
 import type { NanoHostRuntimeTargetReadResult } from '../runtime/nanohost-runtime-target-status.js';
 import {
   createNanoHostTransferStagers,

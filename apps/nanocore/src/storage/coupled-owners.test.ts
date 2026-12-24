@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,

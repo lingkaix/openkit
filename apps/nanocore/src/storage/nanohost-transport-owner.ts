@@ -12,7 +12,7 @@ import {
   mutateNanoHostRuntimeTargetOffMain,
   type NanoHostRuntimeTargetRecord,
   RuntimeTargetRefusal,
-} from '../runtime/nanohost-runtime-target-records.js';
+} from '../runtime/nanohost-lifecycle.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
   ControlCoreIdleDeleteResult,

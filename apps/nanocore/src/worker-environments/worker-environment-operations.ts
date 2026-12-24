@@ -23,7 +23,7 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import type {
   VolumeErasureProof,
   WorkerEnvironmentRuntimeEffects,

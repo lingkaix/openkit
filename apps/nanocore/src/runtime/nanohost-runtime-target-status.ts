@@ -4,7 +4,7 @@ import {
 } from '@openkit/app-api-schemas';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import type { CoreMode } from '../config/mode.js';
-import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
+import type { NanoHostRuntimeTargetRecord } from './nanohost-lifecycle.js';
 
 /** Typed off-Main read result accepted by configured NanoHost RuntimeTarget status observation. */
 export type NanoHostRuntimeTargetReadResult =

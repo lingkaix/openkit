@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
-} from '../runtime/nanohost-runtime-target-records.js';
+} from '../runtime/nanohost-lifecycle.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {

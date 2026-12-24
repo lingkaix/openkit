@@ -93,7 +93,7 @@ import {
   deriveNanoHostSandboxDeleteRequestId,
   NANOHOST_SANDBOX_DELETE_OPERATION,
 } from './nanohost-effect-identity.js';
-import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
+import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 import {
   createTurnSandbox,
   deriveTurnSandboxCreate,

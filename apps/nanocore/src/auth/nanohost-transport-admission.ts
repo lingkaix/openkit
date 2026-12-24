@@ -25,8 +25,8 @@ import {
 } from '../storage/nanohost-transport-utils.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import type { AuthVariables } from './middleware.js';
+import { completeAdmittedTransportAllocation } from './nanohost-place.js';
 import {
-  completeAdmittedTransportAllocation,
   createAdmissionPublicationTracker,
   mapTransportAdmissionProjection,
 } from './nanohost-transport-helpers.js';

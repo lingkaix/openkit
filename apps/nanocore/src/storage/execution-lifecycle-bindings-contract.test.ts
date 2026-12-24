@@ -12,7 +12,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { cancelTurn, createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';

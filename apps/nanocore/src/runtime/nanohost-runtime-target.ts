@@ -12,5 +12,5 @@ export {
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
   type UpsertNanoHostRuntimeTargetInput,
-} from './nanohost-runtime-target-records.js';
+} from './nanohost-lifecycle.js';
 export type { NanoHostRuntimeTargetStatusObservation } from './nanohost-runtime-target-status.js';

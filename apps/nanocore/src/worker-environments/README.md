@@ -23,5 +23,5 @@ An activation is refused with `thread_busy` while other work runs in its Thread.
 ## Verification
 
 ```bash
-pnpm --filter @openkit/nanocore exec vitest run src/storage/worker-environment-e2e.test.ts src/storage/worker-environment-repair-contract.test.ts
+pnpm --filter @openkit/nanocore exec vitest run src/storage/worker-environment-e2e.test.ts src/storage/worker-environment-preparation.test.ts src/storage/worker-storage-deletion.test.ts
 ```

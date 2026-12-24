@@ -10,7 +10,7 @@ import {
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from '../runtime/nanohost-effect-identity.js';
-import { requireStoredNanoHostPhysicalEpoch } from '../runtime/nanohost-runtime-target-records.js';
+import { requireStoredNanoHostPhysicalEpoch } from '../runtime/nanohost-lifecycle.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {

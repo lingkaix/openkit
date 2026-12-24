@@ -8,7 +8,7 @@ import {
   type VolumeSandboxAllocationInput,
   type WorkerStorageBindingCommand,
 } from '../storage/worker-storage-binding-storage-ops.js';
-import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-records.js';
+import type { NanoHostRuntimeTargetRecord } from './nanohost-lifecycle.js';
 import {
   nextWorkerStorageTargets,
   normalizeWorkerStorageLayout,

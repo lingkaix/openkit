@@ -7,7 +7,7 @@ import {
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,
 } from '../storage/worker-storage-binding-storage-ops.js';
-import { readNanoHostRuntimeTargetOffMain } from './nanohost-runtime-target-records.js';
+import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import type { WorkerStorageBinding } from './worker-storage-binding-records.js';
 

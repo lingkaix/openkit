@@ -41,7 +41,7 @@ import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import { readTeamToolSupply } from '../runtime/team-tools.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';

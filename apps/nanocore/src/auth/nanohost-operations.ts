@@ -15,7 +15,7 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
+import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import {
   type NanoHostRuntimeTargetReadResult,
   readConfiguredNanoHostRuntimeTargetStatusAsync,
