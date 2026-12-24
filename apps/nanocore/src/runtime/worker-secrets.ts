@@ -7,6 +7,8 @@ import {
   type WorkerCredentialReceipt,
   WorkerCredentialReceiptSchema,
 } from '@openkit/config-schema';
+import type { PolicyDecision } from '@openkit/policy-kernel';
+import { responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   credentialHelperComparisonValues,
@@ -19,6 +21,7 @@ import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
+import { PolicyInterception } from '../policy/interception.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
   selectorForSchedulerAdmission,
@@ -41,7 +44,9 @@ import {
 } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { SecretFileReplacement } from '../vault/worker-secret-bindings.js';
+import { decideWorkspaceVaultEffect } from '../vault/workspace-vault-policy.js';
 import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
+import { policyAuthorFacts } from './thread-access.js';
 
 /*
  * The stored secrets of a Workspace that a Worker gets in its Sandbox: as environment values of its
@@ -179,6 +184,8 @@ async function requireCurrent(
   return { grant, reference };
 }
 
+const policyInterception = new PolicyInterception();
+
 /** Marks the plan of a secret that programs ask Core for. The Worker has nothing of it at the start. */
 export const ASKED_AT_CORE = 'worker-control';
 
@@ -291,14 +298,15 @@ interface DeliveredFile {
  * @param files The secret files that the Sandbox was created with.
  */
 export async function openWorkerSecrets(
-  { dataRoot, vault }: Pick<CoreServices, 'dataRoot' | 'vault'>,
+  { dataRoot, runtimeConfig, vault }: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'vault'>,
   { scope, snapshotId, agent, runtime, credentials }: AgentEnvironmentPackage,
   authority: WorkerSecretAuthority,
   attemptId: string,
   files: readonly WorkerCredentialFileBinding[]
 ): Promise<OpenedWorkerSecrets> {
   const declarations = credentials.declarations.map(requireRoute);
-  const { workspaceId, launchId, triggerActor } = scope;
+  const { workspaceId, threadId, turnId, launchId, triggerActor } = scope;
+  const userId = responsibleUserIdForActor(triggerActor);
   if (declarations.length > 0 && runtime.session?.reuse !== 'never')
     throw refused('A Worker with a secret needs a Sandbox that is not used again.');
 
@@ -321,8 +329,80 @@ export async function openWorkerSecrets(
       throw refused(`The secret ${declaration.id} of this Agent changed on its way to the Worker.`);
   };
 
-  /** Opens one version under a plan that is stored, and checks again that the Worker may have it. */
-  async function open(
+  /** Opens one version under a plan that is stored, when the saved Policy of the Workspace allows it. */
+  function open(
+    declaration: RoutedSecret,
+    supply: Awaited<ReturnType<typeof current>>,
+    planId: string,
+    receiptId?: string
+  ): Promise<string> {
+    if (!userId) throw refused('A Worker with a secret needs a person whose rights count.');
+    const { grantId } = supply.grant;
+    const { referenceId } = supply.reference;
+    const person = selectorForSchedulerAdmission(authority);
+    const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
+    return withWorkerWorkspaceMembership(
+      { dataRoot },
+      {
+        ...person,
+        ...authors,
+        extraUserIds: [...(person.extraUserIds ?? []), ...(authors.extraUserIds ?? [])],
+      },
+      () =>
+        decideWorkspaceVaultEffect(
+          { coreDb: { dataRoot }, runtimeConfigManager: runtimeConfig, policyInterception },
+          {
+            userId,
+            subject: {
+              actor: triggerActor,
+              credentialKind: 'worker-package',
+              process: { workspaceId, threadId, turnId },
+            },
+            restrictingPrincipals: [{ kind: 'agent', id: agent.agentId }],
+            decideRight: () => rightOf(declaration),
+          },
+          {
+            operation: 'vault.binding-deliver',
+            workspaceId,
+            references: { planId, workspaceId, grantId, referenceId },
+            lineage: { contextSummary: { threadId, turnId, planId } },
+            unavailable: {
+              code: 'worker-secret-unavailable',
+              message: 'This Core cannot ask the saved Policy about a secret.',
+            },
+            readFacts: async () => {
+              const { grant, reference } = await current(declaration);
+              return {
+                grantStatus: grant.status,
+                referenceStatus: reference.status,
+                currentVersion: reference.currentVersion,
+              };
+            },
+            run: async (_decisionId, beforeSubmit) => {
+              const value = await openAllowed(declaration, supply, planId, receiptId);
+              await beforeSubmit();
+              return value;
+            },
+          }
+        )
+    );
+  }
+
+  /** Decides whether the person of the Worker may use the Vault, and gives the decision. */
+  function rightOf({ id }: RoutedSecret): PolicyDecision {
+    let decision: PolicyDecision | undefined;
+    currentSchedulerAdmissionWorkspaceAuthority({ dataRoot }, authority, 'vault.use', true, {
+      onEvaluation: (evaluation) => {
+        decision = evaluation.decision;
+      },
+    });
+    if (!decision)
+      throw refused(`This Agent needs the secret ${id}, and its person may not use the Vault.`);
+    return decision;
+  }
+
+  /** Lets the Vault record the use, and checks again that the Worker may have this version. */
+  async function openAllowed(
     declaration: RoutedSecret,
     { grant, reference }: Awaited<ReturnType<typeof current>>,
     planId: string,

@@ -1,3 +1,4 @@
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   POLICY_OPERATION_REFERENCE_INPUT_V1,
   type PolicyDocumentV1,
@@ -34,41 +35,81 @@ const denied = () =>
     WORKSPACE_ACCESS_DENIED.status
   );
 
+/** One effect on the Vault of a Workspace that its saved Policy decides about. */
+interface WorkspaceVaultEffect<T> {
+  readonly operation: 'vault.grant-issue' | 'vault.binding-replace' | 'vault.binding-deliver';
+  readonly workspaceId: string;
+  /** The records that the decision is about. No value of a secret is in them. */
+  readonly references: Record<string, string>;
+  readonly lineage?: Pick<InterceptionInput, 'decisionLineage' | 'contextSummary'>;
+  /** The answer when this Core has no Policy decision for the effect. */
+  readonly unavailable: { readonly code: string; readonly message: string };
+  /** The facts behind the decision, as they are now. */
+  readonly readFacts: () => Promise<Readonly<Record<string, unknown>>>;
+  readonly run: (decisionId: string, beforeSubmit: () => Promise<void>) => Promise<T>;
+}
+
+/** Who has the effect: a person who calls an operation, or a Worker that works for a person. */
+export interface WorkspaceVaultCaller {
+  /** The person whose rights decide. */
+  readonly userId: string;
+  readonly subject: Pick<PolicyProposal['subject'], 'actor' | 'credentialKind' | 'process'>;
+  /** Others whose restrictions count too, for example the Agent of a Worker. */
+  readonly restrictingPrincipals?: PolicyProposal['restrictingPrincipals'];
+  /** Decides the right of this person now, without the saved Policy. */
+  readonly decideRight: () => PolicyDecision;
+  /** Fails when the entry of the caller does not hold any more. */
+  readonly recheck?: (() => void | Promise<void>) | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Lets the saved Policy decide about an effect that a person asks for through an operation. */
+export function governWorkspaceVaultEffect<T>(
+  owner: WorkspaceVaultPolicyOwner,
+  context: AdmittedOperationContext,
+  effect: WorkspaceVaultEffect<T> & { readonly right: 'vault.admin' | 'vault.use' }
+): Promise<T> {
+  const { coreDb } = owner;
+  const { right, workspaceId, unavailable } = effect;
+  if (context.kind !== 'public' || !coreDb)
+    return Promise.reject(new OperationError(unavailable.code, unavailable.message, 503));
+  const actor = publicOperationActor(context);
+  return decideWorkspaceVaultEffect(
+    owner,
+    {
+      userId: actor.userId,
+      subject: { actor: context.actorRef, credentialKind: actor.kind, process: null },
+      decideRight: () =>
+        evaluateProductAuthorization(
+          coreDb,
+          actor,
+          { kind: 'workspace', workspaceId },
+          right,
+          true
+        ),
+      recheck: context.recheckAdmission,
+      signal: context.signal,
+    },
+    effect
+  );
+}
+
 /**
- * Lets the saved Policy of a Workspace decide about one effect that a person asks of its Vault, right
- * before the effect.
+ * Lets the saved Policy of a Workspace decide about one effect on its Vault, right before the effect.
  *
  * The effect gets a check that it calls again before it submits. The check fails when the rights of the
  * person, the Policy or the facts behind the decision changed since.
  */
-export async function governWorkspaceVaultEffect<T>(
+export async function decideWorkspaceVaultEffect<T>(
   owner: WorkspaceVaultPolicyOwner,
-  context: AdmittedOperationContext,
-  effect: {
-    readonly operation: 'vault.grant-issue' | 'vault.binding-replace';
-    readonly right: 'vault.admin' | 'vault.use';
-    readonly workspaceId: string;
-    /** The records that the decision is about. No value of a secret is in them. */
-    readonly references: Record<string, string>;
-    readonly lineage?: Pick<InterceptionInput, 'decisionLineage' | 'contextSummary'>;
-    /** The answer when this Core has no Policy decision for the effect. */
-    readonly unavailable: { readonly code: string; readonly message: string };
-    /** The facts behind the decision, as they are now. */
-    readonly readFacts: () => Promise<Readonly<Record<string, unknown>>>;
-    readonly run: (decisionId: string, beforeSubmit: () => Promise<void>) => Promise<T>;
-  }
+  caller: WorkspaceVaultCaller,
+  effect: WorkspaceVaultEffect<T>
 ): Promise<T> {
   const { operation, workspaceId, references, lineage, readFacts } = effect;
   const { coreDb, policyInterception, readRuntimePolicy, runtimeConfigManager } = owner;
-  if (
-    context.kind !== 'public' ||
-    !coreDb ||
-    !policyInterception ||
-    (!readRuntimePolicy && !runtimeConfigManager)
-  )
+  if (!coreDb || !policyInterception || (!readRuntimePolicy && !runtimeConfigManager))
     throw new OperationError(effect.unavailable.code, effect.unavailable.message, 503);
-  const actor = publicOperationActor(context);
-  const { userId } = actor;
+  const { userId, decideRight } = caller;
   const readPolicy = () => {
     const configured =
       runtimeConfigManager &&
@@ -80,15 +121,7 @@ export async function governWorkspaceVaultEffect<T>(
       readRuntimePolicy?.() ?? runtimeConfigManager?.current().openKitConfig.policy?.mediation;
     return readAdmittedPolicyDocument(coreDb, runtimePolicy);
   };
-  const decideRight = () =>
-    evaluateProductAuthorization(
-      coreDb,
-      actor,
-      { kind: 'workspace', workspaceId },
-      effect.right,
-      true
-    );
-  await context.recheckAdmission?.();
+  await caller.recheck?.();
   const document = readPolicy();
   const policyRevision = policyDigest(document);
   const authorizationRevision = policyDigest(await readFacts());
@@ -108,21 +141,20 @@ export async function governWorkspaceVaultEffect<T>(
     subject: PolicySubjectV1Schema.parse({
       principal: { kind: 'human', id: userId },
       onBehalfOf: null,
-      actor: context.actorRef,
-      process: null,
-      credentialKind: actor.kind,
+      ...caller.subject,
       responsibleHumanId: userId,
     }),
     inputReferences: references,
     inputAttributes: { contract: POLICY_OPERATION_REFERENCE_INPUT_V1 },
+    ...(caller.restrictingPrincipals
+      ? { restrictingPrincipals: caller.restrictingPrincipals }
+      : {}),
   };
   const userCurrent = (id: string) => isCanonicalUserActive(coreDb, id);
   const authorCurrent = (id: string) =>
     userCurrent(id) && (id === userId || isCurrentServerPolicyAuthor(coreDb, id));
   const stillCurrent = () =>
-    !context.signal?.aborted &&
-    policyDigest(readPolicy()) === policyRevision &&
-    userCurrent(userId);
+    !caller.signal?.aborted && policyDigest(readPolicy()) === policyRevision && userCurrent(userId);
   const input: InterceptionInput = {
     workspaceDb: { scope: 'workspace', dataRoot: coreDb.dataRoot, workspaceId },
     document,
@@ -145,7 +177,7 @@ export async function governWorkspaceVaultEffect<T>(
   const decision = await policyInterception.decide(input);
   if (decision.result !== 'allow') throw denied();
   const beforeSubmit = async () => {
-    await context.recheckAdmission?.();
+    await caller.recheck?.();
     const latest = policyDigest(await readFacts());
     if (!stillCurrent() || latest !== authorizationRevision) throw denied();
   };

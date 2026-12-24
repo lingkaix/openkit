@@ -2305,7 +2305,7 @@ export function createWorkerTurnRunner(deps: {
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
         await planWorkerLogin(dataRoot, environmentPackage);
         const workerSecrets = await openWorkerSecrets(
-          { dataRoot, vault },
+          { dataRoot, runtimeConfig, vault },
           environmentPackage,
           launchAuthority,
           attemptId,
