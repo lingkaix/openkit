@@ -371,6 +371,9 @@ describe('Serving configuration file operations execute off Main via the shared 
         contentDigest: `sha256:${'a'.repeat(64)}`,
         ...(body ? {} : {}),
       }),
+      // This case asks for no repair of a Git read, so neither is reached.
+      readTurn: () => Promise.reject(new Error('No Turn is read here.')),
+      dispatch: () => Promise.reject(new Error('Nothing is applied here.')),
     });
 
     const readRes = await readTool.execute({

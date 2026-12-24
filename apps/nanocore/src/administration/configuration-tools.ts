@@ -1,4 +1,5 @@
 import {
+  type ApplyAdministrationConfigurationResponse,
   ApplyDelegatedAdministrationConfigurationRequestSchema,
   ProposeAdministrationConfigurationRequestSchema,
   WorkerGitReadConfigurationProposalSchema,
@@ -18,9 +19,14 @@ import {
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
+import { OperationError } from '../operation-error.js';
 
 /** Exact public Policy refusal that the Administration surface may publish without disclosing private Tool output. */
 export const POLICY_SELF_WIDENING_REFUSAL = 'Policy authors cannot widen their own authority.';
+
+type ApplyDelegatedAdministrationConfigurationRequest = z.output<
+  typeof ApplyDelegatedAdministrationConfigurationRequestSchema
+>;
 
 /** Configuration Tools fixed by the private administration contract. */
 export type AdministrationConfigurationTools = readonly [
@@ -36,6 +42,10 @@ export interface AdministrationConfigurationOwner extends ConfigurationCandidate
   readonly snapshot: RuntimeConfigSnapshot;
   /** Stores the text of a candidate as an output of this Turn. */
   readonly publish: (text: string) => Promise<PublishedCandidate>;
+  /** Applies a stored repair of the Git read of a Worker, as far as the Server Policy delegates it. */
+  readonly dispatch: (
+    request: ApplyDelegatedAdministrationConfigurationRequest
+  ) => Promise<ApplyAdministrationConfigurationResponse>;
 }
 
 const CONFIGURATION_FAMILY = z.enum(['agent', 'provider', 'gateway', 'policy']);
@@ -126,11 +136,13 @@ export function createAdministrationConfigurationTools(
     {
       name: 'administration.configuration.dispatch',
       description:
-        'Apply an exact Worker Git-read candidate only under the current finite Server Policy assignment. Provider, Gateway and Policy candidates require human confirmation through their public command. Inspect the receipt and source after an unknown outcome; do not regenerate a request to retry.',
+        'Apply an exact Worker Git-read candidate only under the current finite Server Policy assignment. Provider, Gateway and Policy candidates require human confirmation through their public command. After an unknown outcome, read the Agent again and compare it with the candidate; do not send another request for the same repair.',
       inputSchema: DISPATCH_INPUT_SCHEMA,
       input: ApplyDelegatedAdministrationConfigurationRequestSchema,
-      // The delegated apply is not offered yet, so nothing changes and the model is told that.
-      execute: async () => configurationFailure('configuration_apply_unavailable'),
+      execute: async (value) =>
+        catalogResult(() =>
+          owner.dispatch(ApplyDelegatedAdministrationConfigurationRequestSchema.parse(value))
+        ),
     },
   ];
 }
@@ -232,7 +244,7 @@ async function catalogResult(operation: () => unknown): Promise<AgentToolResult>
         ? error.message
         : null;
     return configurationFailure(
-      error instanceof RuntimeConfigFileServiceError
+      error instanceof RuntimeConfigFileServiceError || error instanceof OperationError
         ? error.code
         : 'configuration_request_rejected',
       publicRefusal
@@ -247,14 +259,16 @@ function configurationResult(value: unknown): AgentToolResult {
 function configurationFailure(code: string, publicRefusal: string | null = null): AgentToolResult {
   const message =
     publicRefusal ??
-    (code === 'configuration_apply_unavailable'
-      ? 'This server cannot apply a candidate from here. Nothing was changed.'
-      : code === 'configuration_target_not_found'
-        ? 'The requested Server Agent configuration is unavailable.'
-        : code === 'configuration_schema_unavailable'
-          ? 'The registered Agent schema is unavailable.'
-          : code === 'policy_mcp_tool_unobserved'
-            ? 'An MCP Tool permission that requires an observed name has no admitted schema observation. Restrictive prohibit and require_approval statements may name future Tools with a warning; they grant no access.'
-            : 'Configuration request was rejected. Read the current target and allowed schema before proposing again.');
+    (code === 'configuration_delegation_required'
+      ? 'No current Policy lets the Assistant apply this candidate. Nothing was changed; a person can confirm it.'
+      : code === 'recovery_required' || code === 'configuration_recovery_required'
+        ? 'It is not known whether this request changed the configuration. Read the current target before anything else; do not make another request.'
+        : code === 'configuration_target_not_found'
+          ? 'The requested Server Agent configuration is unavailable.'
+          : code === 'configuration_schema_unavailable'
+            ? 'The registered Agent schema is unavailable.'
+            : code === 'policy_mcp_tool_unobserved'
+              ? 'An MCP Tool permission that requires an observed name has no admitted schema observation. Restrictive prohibit and require_approval statements may name future Tools with a warning; they grant no access.'
+              : 'Configuration request was rejected. Read the current target and allowed schema before proposing again.');
   return { content: [{ type: 'text', text: JSON.stringify({ code, message }) }], isError: true };
 }
