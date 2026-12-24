@@ -85,7 +85,7 @@ Every withdrawal of a credential goes through `withdraw` in `vault-operation-imp
 
 ## Requested Grants
 
-`vault-grant-requests.ts` lets a person or a Worker ask for a grant. The approval gives no right yet: `vault.grant-issue` then issues exactly one grant with the approved terms. The approval and the issue each check the reviewer, the person who asked, the Thread, the terms and the secret again, and refuse when one of them does not hold any more.
+`vault-grant-requests.ts` lets a person or a Worker ask for a grant. The approval gives no right yet: `vault.grant-issue` then issues exactly one grant with the approved terms. The approval and the issue each check the reviewer, the person who asked, the Thread, the terms and the secret again, and refuse when one of them does not hold any more. The person who asked and the person who approves can be two persons: each check uses the rights and the credential of the person that it is about, and the Audit event of the grant names the person who asked, the one who approved and the one who issued it. A repeated `vault.grant-issue` gives the answer of the first one and makes no second grant.
 
 A Worker asks in the name of its person, and only for one of these: a secret of the Workspace that its own package names, the secret that a slot of a tool server in its package uses, or the Login of its person. Everything else gets the same refusal, whether the secret exists or not. For a tool server, the server must still be what the package has: a change of the server, of its tools or of its secret refuses the request. The Worker may have ended before a person decides, but its Agent, its person and the credential that started it must still be there.
 

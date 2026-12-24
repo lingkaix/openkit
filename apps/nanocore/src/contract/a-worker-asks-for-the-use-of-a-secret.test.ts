@@ -48,7 +48,7 @@ let named: StoredSecret;
 /** A secret of the same Workspace that no package names. */
 let other: StoredSecret;
 /** The secret of the tool server, which belongs to the deployment. */
-let shared: StoredSecret;
+let shared: Pick<StoredSecret, 'grantId' | 'referenceId'>;
 
 beforeAll(async () => {
   upstream = await createMcpHttpStub({ toolNames: ['echo', 'erase'] });
@@ -201,7 +201,8 @@ it('gets one grant with the terms that an administrator approved, also after the
   ok(await approve(core, task, approvalRequestId));
   // The approval permits the grant. The administrator then issues it.
   expect(await newGrants()).toEqual([]);
-  const { grantId } = ok(await issue(core, task, approvalRequestId));
+  const issued = ok(await issue(core, task, approvalRequestId));
+  const { grantId } = issued;
   expect(await newGrants()).toMatchObject([
     {
       grantId,
@@ -211,7 +212,8 @@ it('gets one grant with the terms that an administrator approved, also after the
       approvalId: approvalRequestId,
     },
   ]);
-  expect((await issue(core, task, approvalRequestId)).status).toBe(409);
+  // A repeat gets the first answer, and no second grant.
+  expect(ok(await issue(core, task, approvalRequestId))).toEqual(issued);
   expect(await newGrants()).toHaveLength(1);
 });
 

@@ -468,6 +468,39 @@ export async function checkVaultGrantCommandIntentAsync(
       : []),
   ];
 
+  /**
+   * Runs a check of the person who asked. The facts that are loaded for the reviewer hold only the
+   * credential of the reviewer, so the credential of another person needs its own.
+   */
+  const asRequester = async <T>(check: () => Promise<T> | T): Promise<T> => {
+    if (origin.kind === 'worker') return check();
+    const requester = origin.actor as Actor;
+    const samePresentedCredential =
+      requester.kind === actor.kind &&
+      requester.userId === actor.userId &&
+      requester.sessionId === actor.sessionId &&
+      requester.tokenId === actor.tokenId &&
+      requester.adminTokenId === actor.adminTokenId;
+    if (samePresentedCredential) return check();
+    const userIds = [
+      ...new Set([requester.userId, ...(reference?.userId ? [reference.userId] : [])]),
+    ];
+    const tokenIds = [requester.tokenId, requester.adminTokenId].filter((id) => id !== undefined);
+    return withWorkerWorkspaceMembership(
+      owner,
+      {
+        mode: 'workspace',
+        workspaceId: record.workspaceId,
+        actor: requester,
+        memberUserIds: userIds,
+        extraUserIds: userIds,
+        ...(tokenIds.length > 0 ? { extraTokenIds: tokenIds } : {}),
+        includeAdminTokensForUserIds: [requester.userId],
+      },
+      check
+    );
+  };
+
   // Check reviewer authority under loaded Core + Workspace snapshot.
   await withWorkerWorkspaceMembership(
     owner,
@@ -512,7 +545,7 @@ export async function checkVaultGrantCommandIntentAsync(
       let authorized: unknown;
       if (origin.kind === 'public') {
         const originActor = origin.actor as Actor;
-        const verifyPublicOrigin = () => {
+        authorized = await asRequester(() => {
           if (originActor.kind === 'session' && originActor.adminTokenId) {
             administrator(owner, originActor);
           }
@@ -520,35 +553,7 @@ export async function checkVaultGrantCommandIntentAsync(
             policyOperation: 'workspace.write',
             mutating: true,
           });
-        };
-        const samePresentedCredential =
-          originActor.kind === actor.kind &&
-          originActor.userId === actor.userId &&
-          originActor.sessionId === actor.sessionId &&
-          originActor.tokenId === actor.tokenId &&
-          originActor.adminTokenId === actor.adminTokenId;
-        authorized = samePresentedCredential
-          ? verifyPublicOrigin()
-          : await withWorkerWorkspaceMembership(
-              owner,
-              {
-                mode: 'workspace',
-                workspaceId: record.workspaceId,
-                actor: originActor,
-                memberUserIds: [originActor.userId],
-                extraUserIds: [originActor.userId],
-                ...(originActor.tokenId || originActor.adminTokenId
-                  ? {
-                      extraTokenIds: [
-                        ...(originActor.tokenId ? [originActor.tokenId] : []),
-                        ...(originActor.adminTokenId ? [originActor.adminTokenId] : []),
-                      ],
-                    }
-                  : {}),
-                includeAdminTokensForUserIds: [originActor.userId],
-              },
-              verifyPublicOrigin
-            );
+        });
       } else {
         // The credential that started the Worker decides, as it does for each call of the Worker.
         authorized =
@@ -637,12 +642,8 @@ export async function checkVaultGrantCommandIntentAsync(
             403
           );
       }
-      await assertRequestSelectionOffMain(
-        dependencies,
-        record.workspaceId,
-        terms,
-        origin,
-        reference
+      await asRequester(() =>
+        assertRequestSelectionOffMain(dependencies, record.workspaceId, terms, origin, reference)
       );
       await validateCurrentReference(dependencies, record.workspaceId, terms, reference);
     }
@@ -1143,6 +1144,9 @@ export function createVaultGrantRequestImplementations(
           intent.terms.referenceId
         );
         reviewerAuthorityWithReference(owner, record, actor, initialReference);
+        // One approval gives one grant, so a repeat gets the answer of the first call.
+        if (record.claim === 'finished' && record.disposition === 'approved-executed')
+          return await projectGrantRequestViewOffMain(dependencies, record, actor);
         // Check the deciding credential and current authority BEFORE consuming the approval.
         if (
           record.state === 'resolved' &&
@@ -1191,7 +1195,7 @@ export function createVaultGrantRequestImplementations(
                   resource: `approval:${claimedRequest.requestId}`,
                   vaultGrantId: grantId,
                   permissionDecisionId: policyDecisionId,
-                  summary: 'Reviewed credential-use grant issued. Explicit binding is required.',
+                  summary: `Credential-use grant issued. ${claimedRequest.responsibleUserId} asked for it and ${decidingActor.userId} approved it. Explicit binding is required.`,
                 });
                 await effect(async () => {
                   await createVaultGrantOffMain(dataRoot, {
