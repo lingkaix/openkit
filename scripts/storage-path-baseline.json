@@ -11,9 +11,6 @@
   "generative-kernel/snapshots.ts": {
     "native-database": 2
   },
-  "runtime/execution-attempt-records.ts": {
-    "native-database": 1
-  },
   "runtime/worker-storage-binding-records.ts": {
     "native-database": 5
   },

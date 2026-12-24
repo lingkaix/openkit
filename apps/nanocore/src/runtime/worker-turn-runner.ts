@@ -85,7 +85,6 @@ import {
   findAgentEnvironmentPackageSnapshotOffMain,
   recordAgentEnvironmentPackageSnapshotOffMain,
 } from './aep-snapshot-store.js';
-import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
 import type { TurnEnding } from './history-turns.js';
 import { whyLaunchIsRefused } from './launch-permission.js';
 import {
@@ -213,6 +212,8 @@ const ALLOC_DEADLINE_MS = 300_000;
 const STOP_DEADLINE_MS = 120_000;
 const STARTUP_BUDGET_MS = 1_500_000;
 const INTERRUPT_GRACE_MS = 30_000;
+/** The production execution and collection budget, fixed once at native submission. */
+const EXECUTION_ATTEMPT_BUDGET_MS = 7_200_000;
 /** How long Core tries to collect the files of one Worker before it records that it could not. */
 const COLLECT_MS = 300_000;
 /** The Host reads only its own records to say what it has of a storage. */

@@ -70,7 +70,7 @@ Run `src/runtime/worker-context.contract.test.ts` after a change here.
 
 ## Boundaries
 
-- `../scheduler-records.ts` owns checked admission, exact replay and FIFO selection. `execution-attempt-records.ts` owns the three-phase execution authority and correlated operation evidence; neither reads NanoHost proof.
+- `../scheduler-records.ts` owns checked admission, exact replay and FIFO selection. `../storage/execution-turn-storage-ops.ts` owns current execution-attempt transitions and terminal facts; neither reads NanoHost proof.
 
 - A Sandbox, Harness or AgentSession binding that exists only on disk, from an earlier process, is never adopted into memory; a lookup that finds one refuses instead of restoring it or creating a second runtime.
 

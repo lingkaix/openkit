@@ -38,7 +38,7 @@ type DesiredHandoffKind = 'image-prepared' | 'sandbox-runtime' | 'storage-bindin
 
 /**
  * Write-once absorbing step outcome lock, strictly separate from `want === 'forget'`.
- * Derived from real `last_status_json`, `host_native_handoff_outbox`, and `control_execution_steps` (never mirrored).
+ * Derived from real `last_status_json` and `host_native_handoff_outbox` (never mirrored).
  */
 export type DesiredStepOutcome =
   | { readonly state: 'open' }

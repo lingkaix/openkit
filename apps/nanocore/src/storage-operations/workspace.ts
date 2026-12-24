@@ -604,13 +604,7 @@ function countActiveUnsettledWorkForCaptureInTx(tx: StorageReadTx, workspaceId: 
     }
     if (!isTerminalWorkerTurnStage(checkpoint.stage)) count += 1;
   }
-  const openExecs = tx.get<{ n: number }>(
-    `SELECT count(*) AS n FROM control_executions WHERE phase IS NOT 'closed'`
-  );
-  if (!openExecs) {
-    throw refusal('recovery_required', 'workspace-backup-executions-census', 'read');
-  }
-  return count + openExecs.n;
+  return count;
 }
 
 function countUnfinishedHostingInTx(

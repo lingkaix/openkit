@@ -139,12 +139,7 @@ export function countUnfinishedWorkInTx(tx: StorageReadTx, workspaceId: string) 
     if (!checkpoint || checkpoint.checkpointId !== checkpointId) unreadable();
     if (!isTerminalWorkerTurnStage(checkpoint.stage)) count++;
   }
-  return (
-    count +
-    (tx.get<{ n: number }>(
-      `SELECT count(*) AS n FROM control_executions WHERE phase IS NOT 'closed'`
-    )?.n ?? unreadable())
-  );
+  return count;
 }
 
 interface Drain {

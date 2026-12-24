@@ -2,14 +2,11 @@ import { AgentEnvironmentCredentialDeclarationSchema } from '@openkit/config-sch
 import {
   ArtifactIdSchema,
   ExecutionAttemptIdSchema,
-  LaunchIdSchema,
   NanoHostPhysicalEpochSchema,
   SandboxPhysicalStopResultSchema,
-  ThreadIdSchema,
   TurnIdSchema,
   type WorkOwner,
   WorkOwnerSchema,
-  WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
 
@@ -193,29 +190,6 @@ export const SandboxTurnAdmissionSchema = z.strictObject({
   claimDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   deadlineAt: z.string().datetime(),
   kind: z.enum(['join', 'bind']),
-});
-
-/** Retained scheduler execution attempt record schema. */
-export const SchedulerExecutionAttemptSchema = z.object({
-  attemptId: ExecutionAttemptIdSchema,
-  queueEntryId: z.string().min(1),
-  backendId: z.string().min(1),
-  workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema,
-  turnId: TurnIdSchema,
-  launchId: LaunchIdSchema.nullable(),
-  preparationInputJson: z.string(),
-  inputRef: z.string().min(1).nullable(),
-  bindingRef: z.string().min(1).nullable(),
-  phase: z.enum(['open', 'closing', 'closed']),
-  disposition: z.enum(['not_accepted', 'accepted', 'unknown']),
-  operationId: z.string().min(1).nullable(),
-  deadline: z.string().datetime().nullable(),
-  terminalCause: z.string().nullable(),
-  outcomeRef: z.string().nullable(),
-  fenceRef: z.string().nullable(),
-  createdAt: z.string().datetime(),
-  updatedAt: z.string().datetime(),
 });
 
 /** Strict prepared-image settlement identity validated at admission and settlement (RG-A8). */

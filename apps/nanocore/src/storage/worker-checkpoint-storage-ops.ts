@@ -495,58 +495,6 @@ function readWorkspaceT1LaunchIdInTx(
   }
 }
 
-function readWorkspaceMaterializationLaunchIdInTx(
-  tx: StorageReadTx,
-  turnId: string
-): string | null {
-  const rows = tx.all<{
-    readonly executionId: string;
-    readonly launchId: string | null;
-    readonly attemptId: string | null;
-  }>(
-    `SELECT e.id AS executionId,
-            json_extract(s.control_json, '$.authorityRefs[1]') AS launchId,
-            json_extract(s.control_json, '$.attemptId') AS attemptId
-     FROM control_executions e
-     JOIN control_execution_steps s ON s.execution_id = e.id
-     WHERE e.work_id = ?
-       AND json_extract(s.invocation_json, '$.carriage.operation') = 'worker.materialize'
-       AND json_extract(s.control_json, '$.authorityRefs[0]') = e.work_id
-       AND json_extract(s.control_json, '$.authorityRefs[2]') = json_extract(s.control_json, '$.attemptId')
-     ORDER BY s.ordinal ASC`,
-    turnId
-  );
-  if (rows.length === 0) return null;
-  const distinct = new Set(
-    rows.map((row) => row.launchId).filter((id): id is string => Boolean(id))
-  );
-  if (distinct.size === 1 && rows.every((row) => row.launchId === rows[0]!.launchId)) {
-    const parsed = LaunchIdSchema.safeParse(rows[0]!.launchId);
-    if (!parsed.success) conflict('launch-binding-materialize-invalid');
-    return parsed.data;
-  }
-  if (rows.length === 2 && rows[0]!.executionId === rows[1]!.executionId && rows[0]!.attemptId) {
-    const fenced = tx.get<{ readonly fenced: number }>(
-      `SELECT 1 AS fenced
-       FROM control_execution_steps
-       WHERE execution_id = ?
-         AND state = 'completed'
-         AND json_extract(control_json, '$.attemptId') = ?
-         AND json_extract(invocation_json, '$.carriage.operation') = 'worker.release'
-         AND json_extract(control_json, '$.outputRefs[0]') LIKE 'sandbox-release-refusal:%'
-       LIMIT 1`,
-      rows[0]!.executionId,
-      rows[0]!.attemptId
-    );
-    if (fenced?.fenced === 1) {
-      const parsed = LaunchIdSchema.safeParse(rows[1]!.launchId);
-      if (!parsed.success) conflict('launch-binding-materialize-invalid');
-      return parsed.data;
-    }
-  }
-  conflict('launch-binding-materialize-conflict');
-}
-
 function readCoreAttemptLaunchIdInTx(
   coreTx: StorageReadTx,
   workspaceId: string,
@@ -571,7 +519,7 @@ function readCoreAttemptLaunchIdInTx(
 
 /**
  * Verifies that `workerSessionId` matches the exact launch/session stored for this Turn across all
- * present durable owners (Workspace T1 admission, Workspace materialization journal, Core attempt).
+ * present durable owners (Workspace T1 admission and Core attempt).
  */
 function assertStoredLaunchBindingForTurnInTx(
   tx: StorageReadTx,
@@ -584,7 +532,6 @@ function assertStoredLaunchBindingForTurnInTx(
 ): void {
   const sources = [
     readWorkspaceT1LaunchIdInTx(tx, workspaceId, threadId, turnId, turnRow),
-    readWorkspaceMaterializationLaunchIdInTx(tx, turnId),
     readCoreAttemptLaunchIdInTx(coreTx, workspaceId, threadId, turnId),
   ].filter((id): id is string => id !== null && id.length > 0);
   if (sources.length === 0) {
