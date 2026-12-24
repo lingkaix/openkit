@@ -13,9 +13,6 @@ import ts from 'typescript6';
 
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
 const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
-// The known outside-owner fixture gap is closed. docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md
-// requires independent review before a name enters this empty set as an exception.
-const STORAGE_TEST_SUPPORT_IMPORTERS = new Set();
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const NANOCORE_ROOT = 'apps/nanocore';
 // Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.
@@ -101,8 +98,7 @@ export function validateTestGovernance(root) {
     const osBindings = nodeOsBindings(source);
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
     const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
-    if (!storageOwner && !STORAGE_TEST_SUPPORT_IMPORTERS.has(relativePath))
-      errors.push(...storageTestSupportImports(path, relativePath, source));
+    if (!storageOwner) errors.push(...storageTestSupportImports(path, relativePath, source));
     visit(source, (node) => {
       const access = testStorageAccess(node);
       if (!access) return;
