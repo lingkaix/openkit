@@ -51,6 +51,25 @@ const answers = (turn: { items: { type: string; text?: string }[] }) =>
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Keeps the first question for the answer of a Worker open until the case lets it go without the answer. */
+function holdTheAnswer(host: OutsideHost) {
+  const ordinary = host.exported;
+  let asked = () => {};
+  const isAsked = new Promise<void>((resolve) => {
+    asked = resolve;
+  });
+  let letGo = () => {};
+  const isLetGo = new Promise<null>((resolve) => {
+    letGo = () => resolve(null);
+  });
+  host.exported = () => {
+    host.exported = ordinary;
+    asked();
+    return isLetGo;
+  };
+  return { isAsked, letGo };
+}
+
 /** The moments after the report of the Worker at which a case can lose a process. */
 const MOMENTS = {
   'nothing of its files is here': (host: OutsideHost, lose: () => Promise<void>) => {
@@ -185,17 +204,29 @@ describe('a Worker that reported its end before Core died', () => {
     expect(host.turns).toHaveLength(1);
   }, 180_000);
 
-  it('has not completed its Turn when the Host never comes back, and its Thread is not held for it', async () => {
-    // A-FLT-54, A-FLT-59, A-FLT-87
-    const { owner } = seed.team;
-    const { core, host, task } = await loseCoreAfterTheReport('nothing of its files is here');
-    const next = await again(core);
-    await pause(45_000);
-    const turn = await endOfTask(next, host, task, owner);
-    expect(turn.status).toBe('failed');
-    expect(turn.error.code).not.toBe('worker_outcome_unknown');
-    expect(answers(turn)).toEqual([]);
-  }, 240_000);
+  it.each(['a crash', 'an orderly stop'])(
+    'has not completed its Turn when the Host never comes back after %s of Core, and the Turn ends',
+    async (loss) => {
+      // A-FLT-54, A-FLT-59, A-FLT-87
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      const { isAsked, letGo } = holdTheAnswer(host);
+      host.worker = answering;
+      const task = await startTask(core, workspaceId, owner);
+      await isAsked;
+      await (loss === 'a crash' ? core.kill() : core.stop());
+      letGo();
+      await host.disconnect();
+
+      const next = await again(core);
+      await pause(45_000);
+      const turn = await endOfTask(next, host, task, owner);
+      expect(turn.status).toBe('failed');
+      expect(turn.error.code).not.toBe('worker_outcome_unknown');
+      expect(answers(turn)).toEqual([]);
+    },
+    240_000
+  );
 });
 
 describe('a Turn that a person stopped before Core died', () => {
@@ -237,22 +268,10 @@ describe('a Worker that reported its end before its Host died', () => {
     // A-FLT-59, A-FLT-87
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
-    const ordinary = host.exported;
-    let reached = () => {};
-    const isAsked = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-    let letGo = () => {};
-    host.exported = () => {
-      reached();
-      return new Promise((resolve) => {
-        letGo = () => resolve(null);
-      });
-    };
+    const { isAsked, letGo } = holdTheAnswer(host);
     host.worker = answering;
     const task = await startTask(core, workspaceId, owner);
     await isAsked;
-    host.exported = ordinary;
     const restarted = host.restart();
     letGo();
     await restarted;
