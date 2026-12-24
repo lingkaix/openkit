@@ -4,7 +4,7 @@ NanoHost Create receipt poll and report are private native transport exposure en
 
 Notification read schemas recognize the durable `security-notice` source reference. This structural tag grants no send or answer authority; current recipient, source, audience and channel admission remain with NanoCore.
 
-`vault.binding-deliver` returns the existing realized-protection receipt for a file binding or the existing `WorkspaceVaultInjectionReceipt` for completed access-only delivery. Both results contain metadata only. Token delivery does not claim file protection, and this response projection supplies no native readiness, credential authority or Thread activation proof.
+`vault.binding-deliver` delivers nothing: OpenKit gives a Worker its secrets when it starts the Worker. For a secret in a file it returns the stored proof of that delivery, with the realized protection of the file; the result is metadata only and is no proof of native readiness, credential authority or Thread activation. `vault.binding-revoke` takes a secret back from the one Worker that got it at its start, and answers `removed` only when that Worker is proved to be stopped.
 
 `thread.item-body` reads one complete original Item by a strict Workspace/Thread/Turn/Item selector. NanoCore checks the addressed Thread and the Item source independently. The body response is an explicit complete-body read and does not use the timeline preview budget.
 

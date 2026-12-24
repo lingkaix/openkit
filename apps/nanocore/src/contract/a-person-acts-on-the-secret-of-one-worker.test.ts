@@ -1,0 +1,242 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  type Person,
+  type Reply,
+  stopCores,
+} from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  completeTurn,
+  endOfTask,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  workerTurn,
+} from '../test-support/outside-host.js';
+import {
+  countOpenSandboxes,
+  openWorkersWithSecrets,
+  type StoredSecret,
+  storeSecret,
+  workerWithSecretAtWork,
+} from '../test-support/worker-secret.js';
+
+/*
+ * A person can take a stored secret back from one Worker, while its grant goes on for the next one, and
+ * can ask for the proof that a Worker got it. The anchors are A-VLT-9, A-VLT-13, A-VLT-18 and A-VLT-22
+ * in docs/core/vault.md.
+ */
+
+const SECRET = 'value-of-the-secret-of-one-worker-52fd';
+const PATIENCE = { timeout: 45_000, interval: 200 };
+const REMOVED = 'A person took a secret back from one Worker, and OpenKit stops that Worker.';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+const secrets = new Map<StoredSecret['injectionPath'], StoredSecret>();
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  for (const path of ['runtime-file', 'runtime-env'] as const)
+    secrets.set(path, await storeSecret(seed, SECRET, path));
+});
+
+afterEach(stopCores);
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const call = (
+  core: Core,
+  operation: string,
+  input: Readonly<Record<string, unknown>> & { readonly requestId?: string } = {},
+  person: Person = seed.team.administrator
+): Promise<Reply> =>
+  core.call(
+    operation,
+    { workspaceId: seed.team.workspaceId, ...input },
+    person.session,
+    input.requestId ?? randomUUID()
+  );
+const plansOf = async (core: Core) => ok(await call(core, 'vault.injection-plan-list')).items;
+const receiptsOf = async (core: Core) => ok(await call(core, 'vault.injection-receipt-list')).items;
+const auditOf = async (core: Core, operation: string) =>
+  ok(await call(core, 'audit.workspace-list'))
+    .auditEvents.filter(({ action }: { action: string }) => action === operation)
+    .map(({ outcome, summary }: { outcome: string; summary: string }) => [outcome, summary]);
+
+/** A Worker at work with the secret, and the names of its use. */
+async function workerAtWork(
+  path: StoredSecret['injectionPath'] = 'runtime-file',
+  from: WorkerSeed = seed
+) {
+  const worker = await workerWithSecretAtWork(from, secrets.get(path)!);
+  const [{ planId, receiptId }] = await receiptsOf(worker.core);
+  const use = { bindingThreadId: worker.task.threadId, planId };
+  return {
+    ...worker,
+    revocation: { ...use, expectedReceiptId: receiptId, requestId: randomUUID() },
+    delivery: { ...use, receiptId, materialVersion: 1, requestId: randomUUID() },
+  };
+}
+
+describe('a secret that a person takes back from one Worker', () => {
+  it.each(['runtime-file', 'runtime-env'] as const)(
+    'stops the Worker that got it as %s, and the next Worker gets it again',
+    async (path) => {
+      const { core, host, task, revocation } = await workerAtWork(path);
+      const { workspaceId, owner } = seed.team;
+      const { planId, expectedReceiptId: receiptId } = revocation;
+      const removed = { planId, receiptId, state: 'removed', fenceRef: null };
+      expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual(removed);
+      expect(await countOpenSandboxes(core, seed)).toBe(0);
+      expect(await endOfTask(core, host, task, owner)).toMatchObject({
+        status: 'interrupted',
+        error: { code: 'credential_withdrawn' },
+      });
+      expect(await receiptsOf(core)).toMatchObject([
+        { receiptId, revocationStatus: 'stale-session' },
+      ]);
+      expect(await plansOf(core)).toMatchObject([{ planId, status: 'revoked' }]);
+      expect(await auditOf(core, 'vault.binding-revoke')).toEqual([['succeeded', REMOVED]]);
+      // The same request again asks for the same proof.
+      expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual(removed);
+
+      host.worker = completeTurn;
+      const next = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+      expect(await receiptsOf(core)).toContainEqual(
+        expect.objectContaining({ revocationStatus: 'active' })
+      );
+    },
+    120_000
+  );
+
+  it('is not said to be gone while nobody proved that the Worker is stopped', async () => {
+    const { core, host, task, revocation } = await workerAtWork();
+    await host.disconnect();
+    const unproved = await call(core, 'vault.binding-revoke', revocation);
+    expect(unproved.status).toBe(409);
+    expect(unproved.body).toMatchObject({
+      code: 'credential_containment_unresolved',
+      message: expect.stringMatching(
+        /is revoked.*no proof yet.*Host is not connected.*same request/
+      ),
+    });
+    expect(await countOpenSandboxes(core, seed)).toBe(1);
+    await host.connect();
+    await expect
+      .poll(async () => (await call(core, 'vault.binding-revoke', revocation)).status, PATIENCE)
+      .toBe(200);
+    expect(await countOpenSandboxes(core, seed)).toBe(0);
+    expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('interrupted');
+  }, 120_000);
+
+  it('stays with the Worker when the request names something else, or nobody may ask for it', async () => {
+    const { core, host, task, revocation, complete } = await workerAtWork();
+    const wrong = [
+      { ...revocation, bindingThreadId: `thread_${randomUUID()}` },
+      { ...revocation, planId: 'plan_unknown' },
+      { ...revocation, expectedReceiptId: 'receipt_unknown' },
+    ];
+    for (const input of wrong)
+      expect((await call(core, 'vault.binding-revoke', input)).status, JSON.stringify(input)).toBe(
+        404
+      );
+    const { workspaceId } = seed.team;
+    const unknown = await core.call('vault.binding-revoke', { workspaceId, ...revocation });
+    expect(unknown.status).toBe(401);
+    expect(await receiptsOf(core)).toMatchObject([{ revocationStatus: 'active' }]);
+    complete();
+    expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('completed');
+  });
+
+  it('stays with the Worker when the saved Policy wants a check that cannot run', async () => {
+    const { workspaceId, administrator, owner } = seed.team;
+    const dataRoot = await copyRoot(seed.team.dataRoot);
+    await arrangeMissingCheck(dataRoot, administrator.userId, {
+      ...{ workspaceId, operation: 'vault.binding-revoke', right: 'vault.use' },
+    });
+    const team = { ...seed.team, dataRoot };
+    const { core, host, task, revocation, complete } = await workerAtWork('runtime-file', {
+      ...seed,
+      team,
+    });
+    expect((await call(core, 'vault.binding-revoke', revocation)).status).toBe(403);
+    expect(await receiptsOf(core)).toMatchObject([{ revocationStatus: 'active' }]);
+    complete();
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+  });
+
+  it('is withdrawn with its grant when a credential program asks for it, because the Worker goes on', async () => {
+    const { core, host } = await openWorkersWithSecrets(seed, [
+      {
+        id: 'git',
+        material: JSON.stringify({ username: 'the-build-user', password: SECRET }),
+        way: {
+          ...{ visibility: 'runtime-token', consumer: 'credential-helper' },
+          helper: { protocol: 'git', scheme: 'https', host: 'git.example.test' },
+        },
+      },
+    ]);
+    const { workspaceId, owner } = seed.team;
+    host.worker = completeTurn;
+    const task = await startTask(core, workspaceId, owner);
+    await workerTurn(host, task);
+    const [{ planId }] = await plansOf(core);
+    const names = { bindingThreadId: task.threadId, planId, requestId: randomUUID() };
+    const refused = await call(core, 'vault.binding-revoke', {
+      ...names,
+      expectedReceiptId: 'receipt_of_a_program',
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.body.message).toContain('vault.grant-revoke');
+  });
+});
+
+describe('the proof that a Worker got a secret', () => {
+  it('is the receipt of the file, and asking for it gives the Worker nothing', async () => {
+    const { core, host, task, delivery, complete } = await workerAtWork();
+    const { planId, receiptId } = delivery;
+    expect(ok(await call(core, 'vault.binding-deliver', delivery))).toMatchObject({
+      ...{ planId, receiptId, materialVersion: 1, access: 'read-only' },
+      realizedProtection: expect.any(Object),
+    });
+    expect(await receiptsOf(core)).toHaveLength(1);
+    expect(host.unprovedSecretFiles).toBe(0);
+    complete();
+    expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('completed');
+  });
+
+  it('is refused when that delivery did not happen, and the answer says how a Worker gets a secret', async () => {
+    const { core, delivery, revocation } = await workerAtWork();
+    const other = { ...delivery, bindingThreadId: `thread_${randomUUID()}` };
+    expect((await call(core, 'vault.binding-deliver', other)).status).toBe(404);
+    for (const input of [
+      { ...delivery, materialVersion: 2 },
+      { ...delivery, receiptId: 'receipt_unknown' },
+    ]) {
+      const refused = await call(core, 'vault.binding-deliver', input);
+      expect(refused.status, JSON.stringify(input)).toBe(409);
+      expect(refused.body.message).toMatch(/when it starts the Worker.*vault\.binding-replace/);
+    }
+    ok(await call(core, 'vault.binding-revoke', revocation));
+    expect((await call(core, 'vault.binding-deliver', delivery)).status).toBe(409);
+  });
+
+  it('is not asked for here when the Worker got the secret in its environment', async () => {
+    const { core, delivery } = await workerAtWork('runtime-env');
+    const refused = await call(core, 'vault.binding-deliver', delivery);
+    expect(refused.status).toBe(409);
+    expect(refused.body.message).toContain('vault.injection-receipt-list');
+  });
+});

@@ -2271,7 +2271,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Deliver one admitted credential binding and inspect its realized file protection or access completion receipt.",
+        "summary": "Read the proof that a Worker got one version of a secret in its file. This delivers nothing: OpenKit gives a Worker its secrets when it starts the Worker.",
         "security": [
           {
             "bearerAuth": []
@@ -2303,7 +2303,7 @@
         },
         "responses": {
           "200": {
-            "description": "Deliver one admitted credential binding and inspect its realized file protection or access completion receipt.",
+            "description": "Read the proof that a Worker got one version of a secret in its file. This delivers nothing: OpenKit gives a Worker its secrets when it starts the Worker.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2393,7 +2393,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Close one credential binding through its execution owner while preserving unrelated grant authority.",
+        "summary": "Take a secret back from the one Worker that got it at its start. OpenKit stops that Worker and answers when the stop is proved. The grant stays, so the next Worker gets the secret again.",
         "security": [
           {
             "bearerAuth": []
@@ -2425,7 +2425,7 @@
         },
         "responses": {
           "200": {
-            "description": "Close one credential binding through its execution owner while preserving unrelated grant authority.",
+            "description": "Take a secret back from the one Worker that got it at its start. OpenKit stops that Worker and answers when the stop is proved. The grant stays, so the next Worker gets the secret again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -32924,6 +32924,28 @@
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "keptByTurns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "threadId": {
+                  "type": "string",
+                  "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "turnId": {
+                  "type": "string",
+                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "threadId",
+                "turnId"
+              ],
+              "additionalProperties": false
+            },
+            "description": "The Turns whose Worker can have the credential from a credential program. The Worker keeps it until its Sandbox stops, which can be after the end of the Turn. OpenKit stops the Sandbox by itself after that end and needs a connected Host for it. A Turn is in the list until that stop is proved, and the same request gives the current list."
           }
         },
         "required": [
@@ -32933,7 +32955,8 @@
           "referenceId",
           "secretKind",
           "status",
-          "workspaceId"
+          "workspaceId",
+          "keptByTurns"
         ],
         "additionalProperties": false
       },
@@ -33869,6 +33892,28 @@
                 "type": "null"
               }
             ]
+          },
+          "keptByTurns": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "threadId": {
+                  "type": "string",
+                  "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "turnId": {
+                  "type": "string",
+                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "threadId",
+                "turnId"
+              ],
+              "additionalProperties": false
+            },
+            "description": "The Turns whose Worker can have the credential from a credential program. The Worker keeps it until its Sandbox stops, which can be after the end of the Turn. OpenKit stops the Sandbox by itself after that end and needs a connected Host for it. A Turn is in the list until that stop is proved, and the same request gives the current list."
           }
         },
         "required": [
@@ -33888,7 +33933,8 @@
           "approvalId",
           "status",
           "createdAt",
-          "expiresAt"
+          "expiresAt",
+          "keptByTurns"
         ],
         "additionalProperties": false
       },
@@ -42075,9 +42121,17 @@
                 "maximum": 9007199254740991
               },
               "knowledgeEntryCount": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Null means the number is not known now."
               }
             },
             "required": [
@@ -42219,9 +42273,17 @@
                 "maximum": 9007199254740991
               },
               "knowledgeEntryCount": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Null means the number is not known now."
               }
             },
             "required": [
@@ -42428,9 +42490,17 @@
                 "maximum": 9007199254740991
               },
               "knowledgeEntryCount": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Null means the number is not known now."
               }
             },
             "required": [
@@ -42640,9 +42710,17 @@
                     "maximum": 9007199254740991
                   },
                   "knowledgeEntryCount": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Null means the number is not known now."
                   }
                 },
                 "required": [
@@ -42714,9 +42792,17 @@
                 "maximum": 9007199254740991
               },
               "knowledgeEntryCount": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 9007199254740991
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Null means the number is not known now."
               },
               "providerCount": {
                 "type": "integer",
@@ -43190,9 +43276,17 @@
                           "maximum": 9007199254740991
                         },
                         "knowledgeEntryCount": {
-                          "type": "integer",
-                          "minimum": 0,
-                          "maximum": 9007199254740991
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "Null means the number is not known now."
                         }
                       },
                       "required": [
@@ -53187,9 +53281,17 @@
                         "maximum": 9007199254740991
                       },
                       "knowledgeEntryCount": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 9007199254740991
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Null means the number is not known now."
                       }
                     },
                     "required": [
@@ -96597,6 +96699,25 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "resultStorage": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "waiting"
+              },
+              "endedAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              }
+            },
+            "required": [
+              "state",
+              "endedAt"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -190302,9 +190423,17 @@
                         "maximum": 9007199254740991
                       },
                       "knowledgeEntryCount": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 9007199254740991
+                        "anyOf": [
+                          {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Null means the number is not known now."
                       }
                     },
                     "required": [
@@ -191437,5 +191566,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:8cd44deb276e0569336e948c34dbac50daf1cf96e5a1ffcc7e20e9cb6c10c124"
+  "x-openkit-source-digest": "sha256:4ab70e48589277c51ac3321eeeb990fdde1e2b65f6055d26a05334c01d1ebe97"
 }
