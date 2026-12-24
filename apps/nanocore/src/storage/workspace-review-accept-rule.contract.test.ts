@@ -1384,4 +1384,144 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
       "This place's accepted files changed after you opened this review. Open the current review."
     );
   }, 60_000);
+
+  it('Precision (review-rc7-s2-node6-fixes-1225.md): a later not-collected (unavailable) record on P does NOT supersede the earlier review or block accept', async () => {
+    const { core, workspaceId, owner } = await bootFreshCore();
+    const { threadId, turnIds } = await createThreadAndTurns(
+      core,
+      workspaceId,
+      owner,
+      'workspace',
+      2
+    );
+    const [turn1, turn2] = turnIds as [string, string];
+
+    const storageRef = allocateEntityId('wst');
+    const workSlot = 'slot_clean_unavailable_precision';
+    const targetId = 'tgt_clean_unavail';
+    const sandboxRuntimeId = allocateEntityId('sbxi');
+    const sandboxBindingRef = `bind_${sandboxRuntimeId}`;
+    const launch1 = allocateEntityId('launch');
+    const launch2 = allocateEntityId('launch');
+
+    seedHost(core.dataRoot, { targetId, lifecycleState: 'Online' });
+    seedVolume(core.dataRoot, {
+      workspaceId,
+      storageRef,
+      targetId,
+      workSlot,
+      state: 'attached',
+      sandboxBindingRef,
+    });
+    seedSandbox(core.dataRoot, {
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      targetId,
+      lifecycleState: 'open',
+    });
+    seedAttemptAndMember(core.dataRoot, {
+      workspaceId,
+      userId: owner.userId,
+      threadId,
+      turnId: turn1,
+      attemptId: 'att_unavail_1',
+      launchId: launch1,
+      packageSnapshotId: 'pkg_unavail_1',
+      storageRef,
+      workSlot,
+      targetId,
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      includeParticipant: true,
+    });
+
+    const { reviewId } = await publishReviewForTurn(
+      core,
+      {
+        workspaceId,
+        threadId,
+        turnId: turn1,
+        storageRef,
+        workSlot,
+        sandboxRuntimeId,
+        attemptId: 'att_unavail_1',
+        launchId: launch1,
+        packageSnapshotId: 'pkg_unavail_1',
+        base: snapshot('a'),
+        head: snapshot('b'),
+      },
+      owner.session
+    );
+
+    // Later Turn 2 runs on the same slot and records a "not collected" (`unavailable`) outcome.
+    seedAttemptAndMember(core.dataRoot, {
+      workspaceId,
+      userId: owner.userId,
+      threadId,
+      turnId: turn2,
+      attemptId: 'att_unavail_2',
+      launchId: launch2,
+      packageSnapshotId: 'pkg_unavail_2',
+      storageRef,
+      workSlot,
+      targetId,
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      includeParticipant: true,
+    });
+    const { collectionId: col2 } = executionCaptureKey({
+      workspaceId,
+      sandboxRuntimeId,
+      attemptId: 'att_unavail_2',
+      launchId: launch2,
+      packageSnapshotId: 'pkg_unavail_2',
+      storageRef,
+      attachmentGeneration: 1,
+      workSlot,
+    });
+    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    try {
+      const tx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).all(...params) as T[],
+        run: (sql: string, ...params: unknown[]) => wsDb.sqlite.prepare(sql).run(...params),
+      };
+      recordUnavailableWorkerFiles(
+        tx,
+        {
+          workspaceId,
+          storageRef,
+          scopeDigest: SCOPE_DIGEST,
+          workSlot,
+          attachmentGeneration: 1,
+          sandboxId: sandboxRuntimeId,
+          collectionId: col2,
+          launchId: launch2,
+          threadId,
+          turnId: turn2,
+          packageSnapshotId: 'pkg_unavail_2',
+        },
+        'host_could_not_read',
+        NOW
+      );
+    } finally {
+      wsDb.sqlite.close();
+    }
+
+    // Turn 1's review MUST NOT be marked superseded by Turn 2's not-collected record.
+    const turn1Changes = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: turn1 }, owner.session)
+    );
+    expect(turn1Changes.review).toMatchObject({
+      reviewId,
+      status: 'pending',
+      superseded: false,
+    });
+
+    // Accepting Turn 1's review MUST succeed (200) rather than sending the person to a non-existent review.
+    const accepted = ok(await decideAccept(core, workspaceId, reviewId, owner.session));
+    expect(accepted.review.status).toBe('accepted');
+  }, 60_000);
 });
