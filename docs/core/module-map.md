@@ -53,7 +53,7 @@ A directory is a place to start, not a boundary: `runtime/` and `storage/` hold 
 
 - One operation has one owner. The start of the process stops when two modules offer the same operation, reader or check.
 - A module gets the live object of another one as an argument from the composition. It does not reach into the other module for it.
-- A module holds no database handle. All stored data goes through one path: a module registers its reads and writes as storage operations, and the storage worker checks the caller and runs each write in one transaction, together with the receipt and the audit record that the operation declares. `apps/nanocore/src/storage-operations/` lists the registered operations of each module, and `apps/nanocore/src/storage-worker-entry.ts` joins them.
+- A module holds no database handle. All stored data goes through one path: a module registers its reads and writes as storage operations, and the storage worker checks the caller and runs each write in one transaction, together with the receipt that the operation declares and the audit event that it writes. `scripts/storage-path-baseline.json` lists the files that do not follow this yet; that list only shrinks. `apps/nanocore/src/storage-operations/` lists the registered operations of each module, and `apps/nanocore/src/storage-worker-entry.ts` joins them.
 - A package never imports an app, and the schema packages stay free of runtime code.
 
 `scripts/check-storage-path.mjs` guards the storage path, `scripts/check-package-boundaries.mjs` guards the packages, and `scripts/check-structure.mjs` guards import cycles and shared decisions. No check finds an import that goes past the entry of another module inside NanoCore; a reviewer looks for it.

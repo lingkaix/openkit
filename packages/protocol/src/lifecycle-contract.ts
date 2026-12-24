@@ -1074,7 +1074,7 @@ export function getCoreObjectContract(object: CoreObjectName): CoreObjectContrac
   return found;
 }
 
-/** Returns the single module-map owner module for one of the 19 core objects. */
+/** Returns the single owner module for one of the 19 core objects. */
 export function requireCoreObjectOwnerModule(object: CoreObjectName): CoreOwnerModuleId {
   return getCoreObjectContract(object).ownerModule;
 }

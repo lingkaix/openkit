@@ -41,7 +41,7 @@ Choose the authority for each statement first. Then put the shortest route to th
 | 4 | Mechanism | Code and tests | Do not describe it in documents |
 | 5 | The reason for a choice, its alternatives and its history | `docs/decisions/`, found through the decision effects | Link it from the authority; it is never the authority |
 | 6 | Procedure | `docs/cookbooks/` for a general procedure; the private operations knowledge base for one deployment | |
-| 7 | Inputs that CI or scripts read (the owner map, ratchet baselines), pending Stories, append-only audits | Git, in their current homes, with one path-to-owner map | Core links to them |
+| 7 | Inputs that CI or scripts read (the list of files that serve several owners, ratchet baselines), pending Stories, append-only audits | Git, in their current homes | Core links to them |
 | 8 | Transient measurement, dispatch and work state, plans, status | The OpenKit deployment that coordinates the work, as Tasks, Threads and Artifacts | Not in the repository; Git history keeps earlier text |
 | 9 | A restatement of what another owner already states | None | Delete it; link the owner when a reader needs the route |
 

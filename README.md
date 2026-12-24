@@ -41,7 +41,7 @@ Read the [Product Vision](./docs/product-vision.md) for the long-term direction,
 
 ## Current Status
 
-OpenKit is in internal developer preview. It runs as one server, NanoCore, that a team uses through the Web workbench or connects its own agents to over MCP. A Workspace holds private conversations with the Assistant, Tasks and Goals that Workers carry out in Sandboxes on a NanoHost, Artifacts, Knowledge and Automations. The [release notes](./release-notes/README.md) say what each version contains and what it does not do yet.
+OpenKit is in internal developer preview. It runs as one server, NanoCore, that a team uses through the Web workbench or connects its own agents to over MCP. A Workspace holds private conversations with the Assistant, Tasks and Goals that Workers carry out in Sandboxes on a NanoHost, Artifacts, Knowledge and Automations. The [release notes](./release-notes) say what each version contains and what it does not do yet.
 
 The contract that stabilizes first is the App API of NanoCore. The Web workbench is one client of it and does not define what the server does.
 

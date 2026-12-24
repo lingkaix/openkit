@@ -27,6 +27,8 @@ This directory holds reusable libraries, shared configuration packages, internal
 - `@openkit/pi-runtime-host`: the dedicated Pi SDK host process the Pi Worker Adapter runs under the shared Harness, with its private control channel, exact session identity, and host-managed OpenKit MCP.
 - `@openkit/worker-protocol`: canonical `Core <-> Worker` schemas for governed container worker records, control envelopes, transcript records, capability summaries, workspace-change manifests, and worker errors.
 - `@openkit/codex-app-server-schema`: vendored Codex app-server JSON Schema snapshot for the NanoCore host adapter boundary.
+- `@openkit/knowledge-ui`: the browser for Knowledge that the Web workbench shows, for browsing, search, preview, editing and import. It only renders; the host supplies the data.
+- `@openkit/worker-shim`: the OpenKit supervisor inside a Sandbox, which runs the native agent runtimes for Core.
 - `@openkit/models-dev-catalog`: vendored `models.dev` catalog snapshots for provider-template traceability.
 - `@openkit/retrieval-kernel`: subordinate Retrieval Kernel executable supervised by NanoCore and shipped inside the App image.
 
