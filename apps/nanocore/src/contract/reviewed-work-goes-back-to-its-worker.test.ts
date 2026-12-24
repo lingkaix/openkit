@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -25,7 +25,7 @@ import { contentDigest } from '../test-support/workspace-content.js';
  * a Material that it was given. A person accepts it, or sends it back to the Agent that made it.
  */
 
-const BASE = 'Use walnut oil.';
+const BASE = 'Use walnut oil. Keep the oil dark.';
 const NEXT = 'Use linseed oil.';
 
 let provider: ModelProvider;
@@ -184,6 +184,35 @@ describe('a version that a person sends back', () => {
     await work.workOf(followUpTurnId);
   }, 240_000);
 
+  it.each(['redo', 'accepted'])(
+    'stays open when its stored file was changed (%s)',
+    async (decision) => {
+      const work = await openWork();
+      const { core, workspaceId, send, review } = work;
+      const text = 'The door is blue.';
+      const version = await work.handIn(await work.start(), text);
+      const root = join(core.dataRoot, 'workspaces', workspaceId, 'artifacts');
+      const files = (await readdir(root, { recursive: true })).filter(
+        (path) => path.includes(version.artifactId) && path.endsWith('payload')
+      );
+      expect(files).toHaveLength(1);
+      const file = join(root, files[0]!);
+      await chmod(file, 0o600);
+      await writeFile(file, text.replace('blue', 'gray'));
+      const answer = await send('artifact.review.decide', {
+        ...{ ...version, decision, feedback: 'Say which blue.' },
+      });
+      expect(answer).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
+      expect(await review(version)).toMatchObject({ decision: null, followUpTurnId: null });
+      expect(await work.messages()).toHaveLength(1);
+
+      // The Review can still be decided when the file is whole again.
+      await writeFile(file, text);
+      ok(await send('artifact.review.decide', { ...version, decision: 'accepted' }));
+    },
+    240_000
+  );
+
   it('stays open when its Agent is not enabled any more', async () => {
     const work = await openWork();
     const { core, host, workspaceId, owner } = work;
@@ -260,11 +289,21 @@ describe('the next revision of a Material', () => {
 
   it('can be proposed again when a person sends the proposal back', async () => {
     const work = await openWork();
-    const { revisionId, save } = await work.attach();
+    const { materialId, revisionId, save } = await work.attach();
     const version = await work.handIn(...(await proposed(work)));
     const back = { ...version, decision: 'needs_refinement', feedback: 'Name the brand.' };
-    const { followUpTurnId } = ok(await work.send('artifact.review.decide', back));
+    // The same word stands there twice, and the person means the second one.
+    const start = BASE.lastIndexOf('oil');
+    const place = { start, end: start + 'oil'.length };
+    const rangeFeedback = {
+      ...{ materialId, revisionId, contentDigest: contentDigest(BASE) },
+      ...{ ...place, originalText: 'oil' },
+    };
+    const { followUpTurnId } = ok(
+      await work.send('artifact.review.decide', { ...back, rangeFeedback })
+    );
     const again = await work.workOf(followUpTurnId);
+    expect(again.input).toContain(`from position ${place.start} to ${place.end}`);
     expect(packageOf(again).artifact(version.artifactId, 1)).toBe(NEXT);
     expect(packageOf(again).materials).toMatchObject([{ revisionId }]);
     const second = await work.handIn(again, 'Use linseed oil of Smith.', proposalOf(again));
@@ -277,6 +316,20 @@ describe('the next revision of a Material', () => {
       body: { code: 'conflict' },
     });
     expect(await work.review(second)).toMatchObject({ decision: null });
+  }, 240_000);
+
+  it('is still named when the Thread has another Material by now', async () => {
+    const work = await openWork();
+    const { materialId, revisionId } = await work.attach();
+    const version = await work.handIn(...(await proposed(work)));
+    const { threadId } = work;
+    await work.call('material.unbind', { threadId, materialId, expectedBindingState: 'bound' });
+    const other = await work.attach();
+    const back = { ...version, decision: 'redo', feedback: 'Name the brand.' };
+    const { followUpTurnId } = ok(await work.send('artifact.review.decide', back));
+    const again = await work.workOf(followUpTurnId);
+    expect(again.input).toContain(`the Material ${materialId}, after its revision ${revisionId}`);
+    expect(packageOf(again).materials).toMatchObject([{ materialId: other.materialId }]);
   }, 240_000);
 });
 

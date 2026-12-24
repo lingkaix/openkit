@@ -1,11 +1,10 @@
 import type { SubmitArtifactReviewDecisionResponse } from '@openkit/protocol/retained';
 import { computeReadiness } from './agents/readiness.js';
-import type { DecideArtifactReviewInput } from './artifact-review-storage-operations.js';
-import {
-  decideArtifactReview,
-  findDecidedReview,
-  listArtifactReviews,
-} from './artifact-reviews.js';
+import type {
+  ArtifactReviewRecord,
+  DecideArtifactReviewInput,
+} from './artifact-review-storage-operations.js';
+import { decideArtifactReview, listArtifactReviews } from './artifact-reviews.js';
 import { readArtifact } from './artifacts.js';
 import type { CoreServices } from './composition/core-module.js';
 import { type AdmittedOperationContext, publicOperationActor } from './operation-contract.js';
@@ -57,7 +56,10 @@ export function createReviewFollowUp(
       'turn.start',
       publicOperationActor(context),
       scope.owner.workspaceId,
-      { agentId: manifest.id, input: instructionOf(request, artifact.title) }
+      {
+        agentId: manifest.id,
+        input: instructionOf(request, artifact.title, review.materialProposal),
+      }
     );
   }
 
@@ -66,13 +68,9 @@ export function createReviewFollowUp(
     request: Request,
     context: AdmittedOperationContext
   ): Promise<SubmitArtifactReviewDecisionResponse> => {
-    // A repeat gets the first result, also when the same request would be refused by now.
-    const { response, replayed } =
-      (await findDecidedReview(scope, { ...request, followUp: null })) ??
-      (await decideArtifactReview(scope, {
-        ...request,
-        followUp: await prepare(scope, request, context),
-      }));
+    const { response, replayed } = await decideArtifactReview(scope, request, () =>
+      prepare(scope, request, context)
+    );
     const turn = await getTurnMetadata(scope, response.followUpTurnId!);
     if (!replayed || turn.status === 'pending')
       await turnAdmission.begin(
@@ -84,17 +82,25 @@ export function createReviewFollowUp(
   };
 }
 
-/** The Turn points to the version itself, so this only says which one it is and what to do with it. */
+/**
+ * The Turn points to the version itself, so this says which one it is and what to do with it. It names
+ * the Material of a proposal and the exact place of the feedback. The Thread can have another Material
+ * by now, and the same words can stand in the text more than once.
+ */
 function instructionOf(
-  { artifactVersion, decision, feedback, rangeFeedback }: Request,
-  title: string
+  { artifactVersion, decision, feedback, rangeFeedback: range }: Request,
+  title: string,
+  proposal: ArtifactReviewRecord['materialProposal']
 ): string {
   return [
     decision === 'redo'
       ? `Do this work again: "${title}", version ${artifactVersion}.`
       : `Improve "${title}", version ${artifactVersion}.`,
+    proposal &&
+      `It was proposed as the next text of the Material ${proposal.materialId}, after its revision ${proposal.baseRevisionId}.`,
     feedback,
-    rangeFeedback && `The feedback is about this part of the text:\n${rangeFeedback.originalText}`,
+    range &&
+      `The feedback is about this part of the revision ${range.revisionId}, from position ${range.start} to ${range.end} (UTF-16 offsets):\n${range.originalText}`,
   ]
     .filter(Boolean)
     .join('\n\n');

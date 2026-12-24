@@ -8,7 +8,8 @@ import {
   type OpenArtifactReview,
   type SelectReviewCandidateInput,
 } from './artifact-review-storage-operations.js';
-import { connectArtifacts } from './artifacts.js';
+import { connectArtifacts, openArtifactContent, readArtifact } from './artifacts.js';
+import { OperationError } from './operation-error.js';
 import type { WorkspaceHistoryScope } from './runtime/work-history.js';
 import { contentMount } from './storage/content-body.js';
 
@@ -51,33 +52,45 @@ export interface DecidedReview {
 /**
  * Decides one Review once. Accepting a Material proposal also saves the next Material revision, and
  * a request for more work also admits the Turn of the Worker that does it.
+ *
+ * @param followUp Prepares that Turn. It runs only for a new decision, because a repeat gets the first
+ *   answer also when the same request would be refused by now.
  */
 export async function decideArtifactReview(
   scope: WorkspaceHistoryScope,
-  input: Omit<DecideArtifactReviewInput, Scoped>
+  input: Omit<DecideArtifactReviewInput, Scoped | 'followUp'>,
+  followUp: () => Promise<DecideArtifactReviewInput['followUp']> = async () => null
 ): Promise<DecidedReview> {
-  const { client, target, request, options } = await connectDecision(scope);
+  const { client, target, request, options } = await connectArtifacts(scope, 'write');
+  const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
+  const decision = { ...request, contentRoot, ...input, followUp: null };
+  const found = await client.findReplay(target, ops.decide, decision, options);
+  if (found) return { response: found.value, replayed: true };
+  await requireExactContent(scope, input);
   const { value, replayed } = await client.write(
     target,
     ops.decide,
-    { ...request, ...input },
+    { ...decision, followUp: await followUp() },
     options
   );
   return { response: value, replayed };
 }
 
-/** The answer that this request got before, or null when it is a new one. */
-export async function findDecidedReview(
+/** Refuses a decision about a version whose stored bytes are not the ones that its Review names. */
+async function requireExactContent(
   scope: WorkspaceHistoryScope,
-  input: Omit<DecideArtifactReviewInput, Scoped>
-): Promise<DecidedReview | null> {
-  const { client, target, request, options } = await connectDecision(scope);
-  const found = await client.findReplay(target, ops.decide, { ...request, ...input }, options);
-  return found && { response: found.value, replayed: true };
-}
-
-async function connectDecision(scope: WorkspaceHistoryScope) {
-  const connected = await connectArtifacts(scope, 'write');
-  const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
-  return { ...connected, request: { ...connected.request, contentRoot } };
+  { artifactId, artifactVersion }: Pick<DecideArtifactReviewInput, 'artifactId' | 'artifactVersion'>
+): Promise<void> {
+  const record = await readArtifact(scope, artifactId, artifactVersion);
+  try {
+    (await openArtifactContent(scope, record)).destroy();
+  } catch (cause) {
+    scope.signal?.throwIfAborted();
+    throw new OperationError(
+      'recovery_required',
+      'The stored file of this version is damaged. The Review is still open.',
+      409,
+      { cause }
+    );
+  }
 }

@@ -151,7 +151,7 @@ export function createArtifactOperations(
         actor: context.actorRef,
       };
       if (asksForMoreWork(request.decision)) return await askForMoreWork(scope, request, context);
-      return (await decideArtifactReview(scope, { ...request, followUp: null })).response;
+      return (await decideArtifactReview(scope, request)).response;
     },
   };
 }
