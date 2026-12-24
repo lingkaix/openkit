@@ -101,7 +101,12 @@ import {
   VaultWithdrawalUnfinishedError,
 } from './vault-storage.js';
 import type { VaultUnlockState } from './vault-unlock-state.js';
-import { type ReplaceSecretFile, replaceSecretBinding } from './worker-secret-bindings.js';
+import {
+  type ReplaceSecretFile,
+  readSecretDelivery,
+  replaceSecretBinding,
+  revokeSecretBinding,
+} from './worker-secret-bindings.js';
 import { governWorkspaceVaultEffect } from './workspace-vault-policy.js';
 
 const VAULT_UNLOCK_FAILURE_LIMIT = 5;
@@ -116,9 +121,11 @@ const administrationStates = new WeakMap<
 
 /** What a withdrawal ended. Another grant can still give the same credential to Workers. */
 const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
-  'grantId' in credential
-    ? `The grant ${credential.grantId} is withdrawn, and no Worker ${verb} the credential through it any more.`
-    : `The credential is withdrawn, and no Worker ${verb} it any more.`;
+  'planId' in credential
+    ? `The use of the secret under the plan ${credential.planId} is revoked.`
+    : 'grantId' in credential
+      ? `The grant ${credential.grantId} is withdrawn, and no Worker ${verb} the credential through it any more.`
+      : `The credential is withdrawn, and no Worker ${verb} it any more.`;
 
 /** Nobody has proved yet that every Worker that got a withdrawn credential is stopped. */
 const UNPROVED = 'credential_containment_unresolved';
@@ -135,8 +142,9 @@ const isUnproved = (error: unknown): error is OperationError =>
  */
 export type StopWorkersOf = (launchIds: readonly string[]) => Promise<void>;
 
-/** A credential that was withdrawn, and the owner that knows its grants. */
+/** What was withdrawn: a grant, a credential with all its grants, or its use at the start of one Worker. */
 export type WithdrawnCredential =
+  | { readonly planId: string; readonly launchId: string }
   | { readonly grantId: string; readonly workspaceId: string }
   | {
       readonly referenceId: string;
@@ -148,7 +156,10 @@ export type WithdrawnCredential =
  * What the Vault recorded about the use of a withdrawn credential. `unread` holds the failures that
  * can hide a Worker that still has it.
  */
-async function readUseOf(dataRoot: string, credential: WithdrawnCredential) {
+async function readUseOf(
+  dataRoot: string,
+  credential: Exclude<WithdrawnCredential, { readonly planId: string }>
+) {
   const grantIds = new Set<string>();
   const evidence: (VaultUseRecord | VaultInjectionReceiptRecord)[] = [];
   const unread: unknown[] = [];
@@ -265,8 +276,11 @@ export async function closeRevokedCredentialBindings(
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
   if (!dataRoot) failures.push(new Error('Data root is unavailable for revocation inspection.'));
   else {
-    const { grantIds, evidence, unread } = await readUseOf(dataRoot, credential);
-    const launchIds = new Set<string>();
+    const isOneUse = 'planId' in credential;
+    const { grantIds, evidence, unread } = isOneUse
+      ? { grantIds: new Set<string>(), evidence: [], unread: [] }
+      : await readUseOf(dataRoot, credential);
+    const launchIds = new Set<string>(isOneUse ? [credential.launchId] : []);
     const askedLaunchIds = new Set<string>();
     let missingSession = false;
     let gatewayExposure = false;
@@ -306,6 +320,7 @@ export async function closeRevokedCredentialBindings(
     // Each existing physical owner must settle even if the other cleanup fails.
     const results = await Promise.allSettled([
       (async () => {
+        if (isOneUse) return;
         // Personal Login quarantine has no generic MCP grant-revocation effect. Join any
         // actual Gateway exposure, but otherwise only close the affected Login holders.
         if ('referenceId' in credential && credential.loginQuarantine && !gatewayExposure) return;
@@ -561,27 +576,6 @@ export function createVaultOperationImplementations(dependencies: {
         });
       }
     }
-  }
-
-  /** Delivery and revocation of one binding fail closed. The start of a Worker delivers its secrets. */
-  async function bindingOperation(
-    _action: 'deliver' | 'revoke',
-    _input: {
-      workspaceId: string;
-      bindingThreadId: string;
-      planId: string;
-      requestId: string;
-      receiptId?: string;
-      expectedReceiptId?: string;
-      materialVersion?: number;
-    },
-    _context: AdmittedOperationContext
-  ): Promise<never> {
-    throw new OperationError(
-      'credential_binding_unavailable',
-      'Credential binding operation is unavailable.',
-      503
-    );
   }
 
   /**
@@ -1439,10 +1433,21 @@ export function createVaultOperationImplementations(dependencies: {
       },
       governReviewedGrantIssue
     ),
-    'vault.binding-deliver': async (input, context) => bindingOperation('deliver', input, context),
+    'vault.binding-deliver': (input, context) =>
+      readSecretDelivery({ ...dependencies, coreDb }, input, context),
     'vault.binding-replace': (input, context) =>
       replaceSecretBinding({ ...dependencies, coreDb }, input, context),
-    'vault.binding-revoke': async (input, context) => bindingOperation('revoke', input, context),
+    'vault.binding-revoke': (input, context) =>
+      revokeSecretBinding(
+        {
+          ...{ ...dependencies, coreDb },
+          withdrawFromWorker: async (use, store, record) => {
+            await withdraw(use, store, { record });
+          },
+        },
+        input,
+        context
+      ),
     'vault.server-mcp-injection-plan-list': async () => {
       const grantIds = await serverMcpGrantIds();
       const plans = (await listVaultInjectionPlansOffMain(coreDb!.dataRoot)).filter((plan) =>

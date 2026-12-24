@@ -98,7 +98,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
   'vault.binding-deliver': {
     stability: 'release-coupled',
     description:
-      'Deliver one admitted credential binding and inspect its realized file protection or access completion receipt.',
+      'Read the proof that a Worker got one version of a secret in its file. This delivers nothing: OpenKit gives a Worker its secrets when it starts the Worker.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
@@ -176,7 +176,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
   'vault.binding-revoke': {
     stability: 'release-coupled',
     description:
-      'Close one credential binding through its execution owner while preserving unrelated grant authority.',
+      'Take a secret back from the one Worker that got it at its start. OpenKit stops that Worker and answers when the stop is proved. The grant stays, so the next Worker gets the secret again.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,

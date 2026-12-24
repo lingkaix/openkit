@@ -37,7 +37,11 @@ const denied = () =>
 
 /** One effect on the Vault of a Workspace that its saved Policy decides about. */
 interface WorkspaceVaultEffect<T> {
-  readonly operation: 'vault.grant-issue' | 'vault.binding-replace' | 'vault.binding-deliver';
+  readonly operation:
+    | 'vault.grant-issue'
+    | 'vault.binding-replace'
+    | 'vault.binding-revoke'
+    | 'vault.binding-deliver';
   readonly workspaceId: string;
   /** The records that the decision is about. No value of a secret is in them. */
   readonly references: Record<string, string>;

@@ -4218,6 +4218,29 @@ export async function replaceVaultInjectionReceiptOffMain(
   );
 }
 
+/**
+ * Revokes one use of a secret at the start of a Worker: its plan, and the one receipt that counts. The
+ * receipt then says that the Worker had the secret, because this alone takes nothing out of a Sandbox.
+ */
+export async function revokeVaultBindingOffMain(
+  dataRoot: string,
+  binding: { readonly planId: string; readonly launchId: string; readonly receiptId: string }
+): Promise<void> {
+  await decidedWrite<true>(
+    async () => {
+      await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
+        action: 'revoke-withdraw',
+        ...binding,
+      });
+      return true;
+    },
+    async () =>
+      (await getVaultInjectionPlanOffMain(dataRoot, binding.planId))?.status === 'revoked'
+        ? true
+        : null
+  );
+}
+
 /** Ends those of these receipts that still count. A receipt that does not exist stays absent. */
 export async function endVaultInjectionReceiptsOffMain(
   dataRoot: string,
