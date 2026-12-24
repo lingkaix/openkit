@@ -873,7 +873,8 @@ export function createExecutionModule(
             }
           },
         });
-        // One of them can wait until its Thread is free. The others do not wait for that.
+        // One of them can wait until its Thread is free. The others of this scan do not wait for that.
+        // The next scan starts when all of them began or gave up, 20 seconds later at most.
         await Promise.all(
           results.map(async (result) => {
             if (result.status !== 'accepted') return;

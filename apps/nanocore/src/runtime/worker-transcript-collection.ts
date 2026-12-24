@@ -164,6 +164,9 @@ export async function readKeptTranscript(
     itemsPath: pathOf('items.jsonl'),
     credentials: { secrets: [] },
     subject,
+  }).catch((error) => {
+    logRedactedErrorCause('worker_transcript_not_read', error, { turnId: subject.turn.id });
+    return { events: null, items: null, messages: [], problem: NOT_READ };
   });
   const files = kept.map(({ name, contentDigest }) => {
     const facts = name === 'events.jsonl' ? read.events : read.items;

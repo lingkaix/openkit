@@ -1319,6 +1319,18 @@ export function createWorkerTurnRunner(deps: {
   }
 
   const loggedProblems = new Map<string, string>();
+  /** One of them can fail for long, and the others go on. The log names each reason once. */
+  function logProblemOnce(
+    event: string,
+    id: string,
+    error: unknown,
+    facts: Readonly<Record<string, string>>
+  ): void {
+    const reason = errorMessageOf(error, 'unknown');
+    if (shutdown.aborted || loggedProblems.get(id) === reason) return;
+    loggedProblems.set(id, reason);
+    logRedactedErrorCause(event, error, facts);
+  }
   const readCheckValues = createWorkerCheckValueReader({ dataRoot, vault });
   const reportedTurns = createReportedTurns({
     ...{ dataRoot, hosts, readCheckValues },
@@ -1339,22 +1351,25 @@ export function createWorkerTurnRunner(deps: {
             if (await reconcileOneSandbox(sandbox.sandboxRuntimeId, shutdown)) hasPending = true;
           } catch (error) {
             hasPending = true;
-            // A Sandbox can stay held for long; the log names each reason once.
             const { sandboxRuntimeId } = sandbox;
-            const reason = errorMessageOf(error, 'unknown');
-            if (!shutdown.aborted && loggedProblems.get(sandboxRuntimeId) !== reason) {
-              loggedProblems.set(sandboxRuntimeId, reason);
-              logRedactedErrorCause('worker_sandbox_reconcile_retry', error, { sandboxRuntimeId });
-            }
+            logProblemOnce('worker_sandbox_reconcile_retry', sandboxRuntimeId, error, {
+              sandboxRuntimeId,
+            });
           }
         }
         // The Sandbox of a Turn can be gone already. Then nothing more comes for the Turn.
         const inSandbox = new Set(openSandboxes.flatMap(turnsOf));
         for (const turnId of reportedTurns.turnIds()) {
           if (inSandbox.has(turnId)) continue;
-          const options = { mustEndNow: () => true, signal: shutdown };
-          await reportedTurns.settleAnswer(turnId, null, options);
-          await reportedTurns.end(turnId, null, shutdown);
+          try {
+            const options = { mustEndNow: () => true, signal: shutdown };
+            await reportedTurns.settleAnswer(turnId, null, options);
+            await reportedTurns.end(turnId, null, shutdown);
+            loggedProblems.delete(turnId);
+          } catch (error) {
+            hasPending = true;
+            logProblemOnce('worker_reported_turn_end_retry', turnId, error, { turnId });
+          }
         }
         const tailPending = await settlePostStoppedTailItems(shutdown);
         if (tailPending) hasPending = true;
