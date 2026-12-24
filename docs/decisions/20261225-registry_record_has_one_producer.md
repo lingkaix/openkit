@@ -27,7 +27,7 @@ Engineering Doctrine D-P5, D-P6 and D-P11.
 
 ## Choice
 
-`candidate-registry` runs only after all gates of its own run have passed, and it observes the images of that run. An expired registry record needs a new candidate run. It needed one already before this change, because the refreshed record had no reader.
+`candidate-registry` runs only after all gates of its own run have passed, and it observes the images of that run. An expired registry record needs a new candidate run, or a new attempt of all jobs of the same run, which the grant must then name. It needed one already before this change, because the refreshed record had no reader.
 
 ## Premises
 
@@ -35,7 +35,7 @@ Engineering Doctrine D-P5, D-P6 and D-P11.
 
 ## Effects
 
-- `.github/workflows/ci.yml`: the gate choice `registry-admission` and the input `candidate_run` are gone, and the conditions of `test-image`, `nanohost-installer`, `candidate-publication` and `candidate-registry` no longer name them.
+- `.github/workflows/ci.yml`: the gate choice `registry-admission` and the input `candidate_run` are gone, and the conditions of `test-image`, `nanohost-installer` and `candidate-registry` no longer name them.
 - `scripts/release-registry-evidence.mjs`: the option `--candidate-run` is gone.
 - `tests/release-workflow.test.mjs`, `tests/security-workflows.test.mjs` and `tests/release-registry-evidence.test.mjs`; `.github/workflows/README.md`, `docs/cookbooks/release.md` and `docs/cookbooks/testing-and-verification.md`.
 
