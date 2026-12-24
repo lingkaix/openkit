@@ -820,6 +820,18 @@ describe('the stop of Core', () => {
     expect(existsSync(place)).toBe(false);
   });
 
+  it('keeps a start that comes to this work only after the stop from the storage', async () => {
+    // A-FLT-17. Nobody waits for that work, and the storage can be closed already.
+    await stageDeletion();
+    const shutdown = new AbortController();
+    shutdown.abort();
+    await stopWorkspaceLifecycles(dataRoot);
+    const reads = vi.spyOn(getCoreStorageClient(dataRoot), 'read');
+    onTestFinished(() => reads.mockRestore());
+    await recoverWorkspaceLifecyclesOffMain(dataRoot, shutdown.signal);
+    expect(reads).not.toHaveBeenCalled();
+  });
+
   it('leaves nothing that a Turn can wake, and the next start goes on with the archive', async () => {
     const [first, second] = [await openCall(), await openCall()];
     const shutdown = await archiveDuring(first.turnId, second.turnId);

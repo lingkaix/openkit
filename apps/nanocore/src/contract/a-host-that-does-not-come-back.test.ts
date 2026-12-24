@@ -93,28 +93,38 @@ describe('a Task whose Host does not come back', () => {
   }, 240_000);
 
   it('gives its place to nobody before the same process of the Host proved the end of its Worker', async () => {
-    // A-FLT-39, A-FLT-41, A-FLT-54
+    // A-FLT-39, A-FLT-41, A-FLT-50, A-FLT-54
     const { workspaceId, owner } = seed.team;
     const { core, host, task, worker, turn, waiting } = await lostWork();
     host.stops = false;
     await host.connect();
     worker.say('The work is done.');
     expect((await worker.finish()).status).toBeGreaterThanOrEqual(400);
-    const next = await startTask(core, workspaceId, owner, task.threadId);
 
     // Nobody works in the place of the lost Worker, and nobody takes over its files.
+    const goOn = { workspaceId, threadId: task.threadId, input: 'Go on.' };
+    const refused = await core.call('task.start', goOn, owner.session);
+    expect(refused).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
     await pause(10_000);
     expect(host.failure).toBeUndefined();
     expect(host.turns).toHaveLength(1);
-    for (const open of [waiting, next])
-      expect((await readTask(core, open, owner)).completedAt).toBeNull();
+    expect((await readTask(core, waiting, owner)).completedAt).toBeNull();
 
+    // The Thread is free after the proof, also for a person who writes the Task once more.
     host.stops = true;
-    for (const open of [waiting, next])
-      expect((await endOfTask(core, host, open, owner)).status).toBe('completed');
+    expect((await endOfTask(core, host, waiting, owner)).status).toBe('completed');
+    const next = await eventually(
+      'a free Thread',
+      async () => {
+        const reply = await core.call('task.start', goOn, owner.session);
+        if (reply.body.code === 'thread_busy') return undefined;
+        return { ...task, turnId: ok(reply).turn.id };
+      },
+      host
+    );
+    expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
     expect(await readTask(core, task, owner)).toEqual(turn);
-    expect(host.turns).toHaveLength(3);
-  }, 240_000);
+  }, 300_000);
 
   it('is unfinished also when the same process connects at the moment in which Core gives it up', async () => {
     // A-FLT-39, A-FLT-41, A-FLT-54
