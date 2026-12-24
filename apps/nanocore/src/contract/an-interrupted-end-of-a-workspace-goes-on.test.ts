@@ -69,7 +69,11 @@ const placeOf = ({ dataRoot }: Core) => join(dataRoot, 'workspaces', team.worksp
 const isGone = (path: string) =>
   stat(path).then(
     () => false,
-    () => true
+    (error: NodeJS.ErrnoException) => {
+      // Another failure says nothing about the place.
+      if (error.code !== 'ENOENT') throw error;
+      return true;
+    }
   );
 
 /** Puts another file at the place of the records of the Host, without which no archive can finish. */

@@ -78,11 +78,23 @@ interface UnfinishedWork {
   readonly fileAdmission?: FileStorageAdmission | undefined;
   /** The next attempt of each Workspace that waits for one. */
   readonly next: Map<string, NodeJS.Timeout>;
-  /** What runs now. The storage closes after it. */
-  readonly attempts: Set<Promise<void>>;
+  /** What runs now, whatever woke it. The file worker and the storage close after it. */
+  readonly running: Set<Promise<unknown>>;
 }
 /** A process that only reads or repairs a Data Root has no entry, and then nothing runs by itself. */
 const unfinished = new WeakMap<CoreStorageClient, UnfinishedWork>();
+
+/** Runs a part of the unfinished work, so that the stop of Core waits for its end. */
+async function runUnfinished<T>(client: CoreStorageClient, part: () => Promise<T>): Promise<T> {
+  const running = unfinished.get(client)?.running;
+  const work = part();
+  running?.add(work);
+  try {
+    return await work;
+  } finally {
+    running?.delete(work);
+  }
+}
 
 /**
  * Lets the running Core go on with the archive or the deletion of a Workspace that something
@@ -91,31 +103,29 @@ const unfinished = new WeakMap<CoreStorageClient, UnfinishedWork>();
 function goOnLater(client: CoreStorageClient, workspaceId: string, pauseMs = FIRST_PAUSE_MS): void {
   const work = unfinished.get(client);
   if (!work || work.shutdown.aborted) return;
-  const { shutdown, fileAdmission, next, attempts } = work;
+  const { shutdown, fileAdmission, next } = work;
   clearTimeout(next.get(workspaceId));
-  const run = () => {
+  const run = async () => {
     next.delete(workspaceId);
-    const attempt = goOn(client, workspaceId, { fileAdmission, signal: shutdown }).then(
-      (isDone) => {
-        attempts.delete(attempt);
-        // A request can have asked for an earlier attempt meanwhile.
-        if (!isDone && !next.has(workspaceId))
-          goOnLater(client, workspaceId, Math.min(pauseMs * 2, LONGEST_PAUSE_MS));
-      }
-    );
-    attempts.add(attempt);
+    const isDone = await goOn(client, workspaceId, { fileAdmission, signal: shutdown });
+    // A request can have asked for an earlier attempt meanwhile.
+    if (!isDone && !next.has(workspaceId))
+      goOnLater(client, workspaceId, Math.min(pauseMs * 2, LONGEST_PAUSE_MS));
   };
   next.set(workspaceId, setTimeout(run, pauseMs).unref());
 }
 
-/** Ends the background work on archives and deletions, before the storage closes. */
+/**
+ * Waits for the end of the background work on archives and deletions, before the file worker and the
+ * storage close. `shutdown` has aborted before this: then nothing wakes that work again, and what runs
+ * begins no further step with files. The next start of Core goes on with the rest.
+ */
 export async function stopWorkspaceLifecycles(dataRoot: string): Promise<void> {
-  const client = getCoreStorageClient(dataRoot);
-  const work = unfinished.get(client);
+  // The entry stays, so that also a part that still runs sees the shutdown.
+  const work = unfinished.get(getCoreStorageClient(dataRoot));
   if (!work) return;
-  unfinished.delete(client);
   for (const timer of work.next.values()) clearTimeout(timer);
-  await Promise.allSettled(work.attempts);
+  await Promise.allSettled(work.running);
 }
 
 /**
@@ -138,19 +148,25 @@ async function goOn(
     });
     return current.kind === 'registry' ? current.record : null;
   };
+  const attempt = async () => {
+    if (options.signal?.aborted) return true;
+    let record = await read();
+    if (record?.lifecycleState === 'archiving')
+      record = await finishArchive(dataRoot, record, CORE_CALLER, options);
+    else if (record?.lifecycleState === 'archived' && record.deleteAfter)
+      record = await continueArchiveDeletion(dataRoot, record, options);
+    if (record?.lifecycleState === 'deleted')
+      return !(await settleDeletedWorkspaces(dataRoot, workspaceId)).has(workspaceId);
+    return !record?.deleteAfter;
+  };
   try {
-    return await withWorkspacePublisherGate(dataRoot, workspaceId, async () => {
-      if (options.signal?.aborted) return true;
-      let record = await read();
-      if (record?.lifecycleState === 'archiving')
-        record = await finishArchive(dataRoot, record, CORE_CALLER, options);
-      else if (record?.lifecycleState === 'archived' && record.deleteAfter)
-        record = await continueArchiveDeletion(dataRoot, record, options);
-      if (record?.lifecycleState === 'deleted')
-        return !(await settleDeletedWorkspaces(dataRoot, workspaceId)).has(workspaceId);
-      return !record?.deleteAfter;
-    });
+    // An attempt counts from its turn at the gate: the stop does not wait for others that hold it.
+    return await withWorkspacePublisherGate(dataRoot, workspaceId, () =>
+      runUnfinished(client, attempt)
+    );
   } catch (error) {
+    // The next start goes on with what the shutdown cut.
+    if (options.signal?.aborted) return true;
     // A Turn that still ends wakes the archive itself.
     if (waits.get(client)?.has(workspaceId)) return true;
     logRedactedErrorCause('workspace_end_is_unfinished', error, { workspaceId });
@@ -620,6 +636,9 @@ async function cleanUpDeletedWorkspaces(
   const left = new Map<string, 'unfinished' | 'kept'>();
   if (victims.length === 0) return left;
   const workspaceIds = victims.map(({ workspaceId }) => workspaceId);
+  const client = getCoreStorageClient(dataRoot);
+  // A large Workspace takes long, so Core begins no removal once it stops.
+  const shutdown = unfinished.get(client)?.shutdown;
   const attempt = async (
     what: string,
     removal: Promise<unknown>,
@@ -635,14 +654,13 @@ async function cleanUpDeletedWorkspaces(
   };
   await attempt(
     'stored secrets',
-    fileWorkerRemoveSecretsOfWorkspaces(dataRoot, workspaceIds),
+    fileWorkerRemoveSecretsOfWorkspaces(dataRoot, workspaceIds, shutdown),
     workspaceIds
   );
-  const client = getCoreStorageClient(dataRoot);
   const core = coreTarget(dataRoot);
   const { goneWorkspacesRead, goneWorkspaceRecord } = workspaceStorageOperations.ops;
   const remove = async (victim: DeletedWorkspace, isGone: boolean) => {
-    await fileWorkerRemoveDeletedWorkspace({ ...victim, isGone });
+    await fileWorkerRemoveDeletedWorkspace({ ...victim, isGone }, shutdown);
     if (isGone) return;
     const { workspaceId } = victim;
     await client.write(core, goneWorkspaceRecord, { caller: CORE_CALLER, workspaceId });
@@ -1096,8 +1114,8 @@ async function settleDeletedWorkspaces(
 
 /**
  * Goes on with every archive and deletion that an earlier process left unfinished. What cannot be
- * finished now is tried again while Core runs, until `shutdown` or `stopWorkspaceLifecycles` ends that;
- * without `shutdown` nothing runs by itself.
+ * finished now is tried again while Core runs, until `shutdown` ends that; without `shutdown` nothing
+ * runs by itself.
  */
 export async function recoverWorkspaceLifecyclesOffMain(
   dataRoot: string,
@@ -1107,18 +1125,23 @@ export async function recoverWorkspaceLifecyclesOffMain(
   const client = getCoreStorageClient(dataRoot);
   const fileAdmission = options?.fileAdmission;
   if (shutdown)
-    unfinished.set(client, { shutdown, fileAdmission, next: new Map(), attempts: new Set() });
-  for (const kind of ['delete-after-list', 'archiving-list'] as const) {
-    const answer = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind });
-    if (answer.kind !== kind) continue;
-    for (const { workspaceId, activeDbGeneration } of answer.records) {
-      // Without a selected database only a person can say what this Workspace is.
-      if (activeDbGeneration === null) continue;
-      // One Workspace that fails keeps no other from its end.
-      const isDone = await goOn(client, workspaceId, { fileAdmission, signal: shutdown });
-      if (!isDone) goOnLater(client, workspaceId);
+    unfinished.set(client, { shutdown, fileAdmission, next: new Map(), running: new Set() });
+  // The stop can arrive while Core still starts.
+  await runUnfinished(client, async () => {
+    for (const kind of ['delete-after-list', 'archiving-list'] as const) {
+      const answer = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind });
+      if (answer.kind !== kind) continue;
+      for (const { workspaceId, activeDbGeneration } of answer.records) {
+        // Without a selected database only a person can say what this Workspace is.
+        if (activeDbGeneration === null) continue;
+        // One Workspace that fails keeps no other from its end.
+        const isDone = await goOn(client, workspaceId, { fileAdmission, signal: shutdown });
+        if (!isDone) goOnLater(client, workspaceId);
+      }
     }
-  }
-  for (const workspaceId of await settleDeletedWorkspaces(dataRoot)) goOnLater(client, workspaceId);
-  await settleInterruptedWorkspaceExports(dataRoot);
+    if (shutdown?.aborted) return;
+    for (const workspaceId of await settleDeletedWorkspaces(dataRoot))
+      goOnLater(client, workspaceId);
+    if (!shutdown?.aborted) await settleInterruptedWorkspaceExports(dataRoot);
+  });
 }
