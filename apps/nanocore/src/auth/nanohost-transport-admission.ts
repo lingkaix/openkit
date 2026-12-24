@@ -18,6 +18,7 @@ import {
   resolveTargetPublicationBarrier,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
+import { findNanoHostTransportTokenOffMain } from '../storage/nanohost-transport-storage-ops.js';
 import {
   type ExactCloseIdentity,
   formatAllocationOccurrenceKey,
@@ -26,6 +27,8 @@ import {
 } from '../storage/nanohost-transport-utils.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import type { AuthVariables } from './middleware.js';
+import type { NanoHostCalls } from './nanohost-calls.js';
+import { endedInSilence } from './nanohost-physical-connections.js';
 import { completeAdmittedTransportAllocation } from './nanohost-place.js';
 import {
   createAdmissionPublicationTracker,
@@ -147,7 +150,8 @@ function requireNativeResult<Value>(
 export async function admitNativeNanoHostTransportConnection(
   storage: AdmittedNanoHostTransportStorage,
   authority: NanoHostTransportSessionAuthority,
-  input: AdmitNanoHostTransportConnectionInput
+  input: AdmitNanoHostTransportConnectionInput,
+  calls: NanoHostCalls
 ): Promise<AdmitNanoHostTransportConnectionResult> {
   input = freezeTransportAdmission(input);
   const { owner, v2 } = storage;
@@ -176,6 +180,18 @@ export async function admitNativeNanoHostTransportConnection(
           );
           const request = prepareNanoHostTransportVerification(secret, options);
           if (!request) return null;
+          if (storage.dataRoot) {
+            // Also a Host that Core refuses now still runs.
+            const tokenId = await findNanoHostTransportTokenOffMain(
+              storage.dataRoot,
+              request.tokenHash,
+              {
+                ...(input.signal ? { signal: input.signal } : {}),
+                timeoutMs: ADMISSION_READ_TIMEOUT_MS,
+              }
+            );
+            if (tokenId) calls.record(tokenId);
+          }
           const result = storage.dataRoot
             ? await mutateNanoHostTransportOffMain(storage.dataRoot, request, {
                 ...(input.signal ? { signal: input.signal } : {}),
@@ -426,11 +442,13 @@ export function registerNanoHostTransportAdmissionRoutes({
   nativeStorage,
   nanoHostConfig,
   sessionAuthority,
+  calls,
 }: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly nativeStorage?: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly nanoHostConfig?: OpenKitNanoHostConfig;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
+  readonly calls: NanoHostCalls;
 }): void {
   app.post('/api/nanohost/transport/session/admit', async (c) => {
     if (nativeStorage?.state !== 'ready') return unavailableAdmission();
@@ -482,7 +500,8 @@ export function registerNanoHostTransportAdmissionRoutes({
     const admitted = await admitNativeNanoHostTransportConnection(
       nativeStorage.value,
       sessionAuthority,
-      input
+      input,
+      calls
     );
 
     if (!admitted.ok) {
@@ -522,6 +541,15 @@ export function registerNanoHostTransportAdmissionRoutes({
             : 'nanohost_transport_admission_rejected',
         status
       );
+    }
+
+    if (physicalConnection) {
+      const connection = physicalConnection as Http2Session;
+      calls.bind(connection, admitted.tokenId);
+      // A connection that Core closed because nobody answered on it says nothing about its Host.
+      connection.once('close', () => {
+        if (!endedInSilence(connection)) calls.heard(connection);
+      });
     }
 
     c.header('x-openkit-nanohost-transport-revision', String(transportRevision));

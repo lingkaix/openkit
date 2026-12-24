@@ -51,6 +51,7 @@ import {
   recordWorkerImageSettlementOffMain,
 } from './nanohost-desired-objects-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { fenceHost } from './test-support/fenced-host.js';
 
 const roots: string[] = [];
 
@@ -450,14 +451,8 @@ describe('Hosts shared off-Main storage contract', () => {
     });
 
     // 6. Operator fence transitions Unreachable -> Fenced (H4), which is terminal and immutable.
-    const fenced = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'fence',
-      targetId: 'nh_1',
-      physicalIsolationAttested: true,
-      credentialRotationAttested: true,
-      observedAt: '2026-12-22T01:05:00.000Z',
-    });
-    expect(fenced).toMatchObject({
+    await fenceHost(dataRoot, 'nh_1');
+    expect(await readNanoHostRuntimeTargetOffMain(dataRoot, 'nh_1')).toMatchObject({
       targetId: 'nh_1',
       connectionGeneration: 2,
       ready: false,

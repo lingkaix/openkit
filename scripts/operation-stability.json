@@ -930,6 +930,14 @@
       "state": "active",
       "digest": "sha256:1a8c3ff78dfc7015e1685201d3b9e9f9d056ce2e78e453fce2dd48fcef3479b7"
     },
+    "nanohost.fence": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "nanohost.fence-read": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "nanohost.runtime-target": {
       "stability": "settled",
       "state": "active",

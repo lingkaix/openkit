@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
-import { type Core, ok, startCore } from './core-process.js';
+import { type Core, type CoreStart, ok, startCore } from './core-process.js';
 import {
   completeTurn,
   type OutsideHost,
@@ -90,9 +90,10 @@ export interface WorkWithFiles {
 /** Starts one Task whose Worker changes one file, and waits with that until the case begins it. */
 export async function taskWithFiles(
   seed: WorkerSeed,
-  work: WorkerScript = completeTurn
+  work: WorkerScript = completeTurn,
+  start?: Pick<CoreStart, 'shorterWaits'>
 ): Promise<WorkWithFiles> {
-  const { core, host } = await openWorkers(seed);
+  const { core, host } = await openWorkers(seed, undefined, start);
   let begin = () => {};
   const mayWork = new Promise<void>((resolve) => {
     begin = resolve;

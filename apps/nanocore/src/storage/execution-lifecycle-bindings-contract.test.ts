@@ -46,6 +46,7 @@ import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p
 import { applyServerOwnerJournal } from './migrate.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { fenceHost } from './test-support/fenced-host.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
 import {
@@ -602,13 +603,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       },
       now: '2026-12-22T01:08:00.000Z',
     });
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'fence',
-      targetId: 'nh_vol',
-      observedAt: '2026-12-22T01:08:30.000Z',
-      physicalIsolationAttested: true,
-      credentialRotationAttested: true,
-    });
+    await fenceHost(dataRoot, 'nh_vol');
     await expect(
       mutateWorkerStorageBindingOffMain(dataRoot, {
         kind: 'activate',
@@ -1969,13 +1964,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     ).rejects.toMatchObject({ code: 'storage_fenced' });
 
     // A1: Fence the Host (H3) -> V1 create-and-reserve AND reserve-existing both refuse with zero rows!
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'fence',
-      targetId: 'nh_a1a2',
-      physicalIsolationAttested: true,
-      credentialRotationAttested: true,
-      observedAt: '2026-12-22T01:03:00.000Z',
-    });
+    await fenceHost(dataRoot, 'nh_a1a2');
     const cFenced = mkContrib('vol_fenced', 1);
     const sbxFenced = allocateEntityId('sbxi');
     await expect(
@@ -3272,14 +3261,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       hostStoreId: storeA,
       now: '2026-12-22T06:00:20.000Z',
     });
-    const fenced = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'fence',
-      targetId: 'nh_cg',
-      physicalIsolationAttested: true,
-      credentialRotationAttested: true,
-      observedAt: '2026-12-22T06:00:21.000Z',
-    });
-    expect(fenced?.fenced).toBe(true);
+    await fenceHost(dataRoot, 'nh_cg');
     expect((await readWorkerStorageBindingOffMain(dataRoot, 'vol_idle_pin_a'))?.state).toBe(
       'unknown'
     );

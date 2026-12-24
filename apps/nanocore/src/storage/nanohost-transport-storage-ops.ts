@@ -66,6 +66,10 @@ interface GetTransportTokenInput {
   readonly tokenId: string;
 }
 
+interface FindTransportTokenInput {
+  readonly tokenHash: string;
+}
+
 interface ListTransportTokensInput {
   readonly scope: 'nanohost';
 }
@@ -240,6 +244,16 @@ function enrollIdentityInTx(
   nowIso: string
 ): NanoHostTransportTokenRecord {
   const { ownerNanoHostIdentityId, deploymentId } = input;
+  const isFenced = tx.get(
+    `SELECT 1 FROM nanohost_runtime_targets WHERE identity_id = ? AND lifecycle_state = 'Fenced'`,
+    ownerNanoHostIdentityId
+  );
+  if (isFenced)
+    throw new StorageOperationRefusalError('nanohost_fenced', {
+      owner: 'Hosts',
+      check: 'enroll-fenced',
+      stage: 'execute',
+    });
   const exact = tx.get<{ readonly status: string }>(
     `SELECT status FROM nanohost_integration_identities
      WHERE identity_id = ? AND deployment_id = ?`,
@@ -469,16 +483,16 @@ function abortRotationInTx(
   return { predecessor: restored, successor: revokedSuccessor };
 }
 
-function decommissionInTx(
+/** Ends every Token of one Host and its identity, so that nothing on that machine can call Core again. */
+export function endHostCredentialsInTx(
   tx: StorageWriteTx,
-  input: Extract<ControlNanoHostTransportInput, { readonly kind: 'decommission' }>,
-  nowIso: string
-): NanoHostTransportTokenRecord[] {
-  const atIso = input.now ? input.now.toISOString() : nowIso;
+  host: { readonly identityId: string; readonly deploymentId: string },
+  atIso: string
+): { readonly revoked: NanoHostTransportTokenRecord[]; readonly wasActive: boolean } {
   const rows = tx.all<{ readonly token_id: string }>(
     `SELECT token_id FROM nanohost_transport_tokens
      WHERE owner_nanohost_identity_id = ? AND status != 'revoked'`,
-    input.identityId
+    host.identityId
   );
   const revoked: NanoHostTransportTokenRecord[] = [];
   for (const row of rows) {
@@ -490,10 +504,20 @@ function decommissionInTx(
      SET status = 'decommissioned', decommissioned_at = ?
      WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`,
     atIso,
-    input.identityId,
-    input.deploymentId
+    host.identityId,
+    host.deploymentId
   );
-  if (updated.changes !== 1) {
+  return { revoked, wasActive: updated.changes === 1 };
+}
+
+function decommissionInTx(
+  tx: StorageWriteTx,
+  input: Extract<ControlNanoHostTransportInput, { readonly kind: 'decommission' }>,
+  nowIso: string
+): NanoHostTransportTokenRecord[] {
+  const atIso = input.now ? input.now.toISOString() : nowIso;
+  const { revoked, wasActive } = endHostCredentialsInTx(tx, input, atIso);
+  if (!wasActive) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'Hosts',
       check: 'decommission-identity',
@@ -685,6 +709,26 @@ export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hos
     },
     handler: (ctx, input: GetTransportTokenInput): NanoHostTransportTokenRecord | null =>
       getTokenRecordInTx(ctx.tx, input.tokenId),
+  },
+
+  /** Names the Token that a call used, also when it is of no use any more. */
+  findToken: {
+    kind: 'read',
+    op: 'hosts.transport-token.find',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): FindTransportTokenInput => {
+      const obj = assertObjectRecord(payload, 'hosts.transport-token.find');
+      return { tokenHash: assertNonEmptyString(obj.tokenHash, 'tokenHash') };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+    validateOutput: (value: unknown): string | null =>
+      value === null ? null : assertNonEmptyString(value, 'token-id'),
+    handler: (ctx, { tokenHash }: FindTransportTokenInput): string | null =>
+      ctx.tx.get<{ readonly tokenId: string }>(
+        'SELECT token_id AS tokenId FROM nanohost_transport_tokens WHERE token_hash = ?',
+        tokenHash
+      )?.tokenId ?? null,
   },
 
   listTokens: {
@@ -997,6 +1041,20 @@ export async function getNanoHostTransportTokenOffMain(
     nanohostTarget(dataRoot),
     hostsTransportStorageOps.getToken,
     { tokenId },
+    options
+  );
+}
+
+/** Finds the Token that a call used, by its digest. Null when Core never issued it. */
+export async function findNanoHostTransportTokenOffMain(
+  dataRoot: string,
+  tokenHash: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<string | null> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    hostsTransportStorageOps.findToken,
+    { tokenHash },
     options
   );
 }

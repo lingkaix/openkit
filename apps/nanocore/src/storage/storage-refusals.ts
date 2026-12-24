@@ -226,6 +226,11 @@ export const APPROVED_STORAGE_REFUSALS = {
   },
 
   // Hosts
+  nanohost_fenced: {
+    status: 409,
+    message:
+      'This NanoHost is fenced for good. A new NanoHost needs an identity of its own: change nanohost.identityId, restart Core and enroll it.',
+  },
   nanohost_stale_host_sequence: {
     status: 409,
     message: 'NanoHost readiness hostSequence is stale.',

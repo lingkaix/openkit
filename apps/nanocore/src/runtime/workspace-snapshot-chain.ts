@@ -360,6 +360,25 @@ export function readUncollectedWorkers(
   );
 }
 
+/** How many Workers left files in a storage after its last accepted ones, in all of its directories. */
+export function countUncollectedWorkers(
+  tx: StorageReadTx,
+  { workspaceId, storageRef }: Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'storageRef'>
+): number {
+  return tx
+    .all<{ readonly workSlot: string }>(
+      `SELECT DISTINCT work_slot AS workSlot FROM workspace_snapshot_collections
+       WHERE workspace_id = ? AND storage_ref = ?`,
+      workspaceId,
+      storageRef
+    )
+    .reduce(
+      (count, { workSlot }) =>
+        count + readUncollectedWorkers(tx, { workspaceId, storageRef, workSlot }).length,
+      0
+    );
+}
+
 /** Writes one record under the key of a collection, together with its Audit event. */
 function insertCollection(
   tx: StorageWriteTx,

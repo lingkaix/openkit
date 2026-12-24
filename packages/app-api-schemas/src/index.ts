@@ -32,6 +32,7 @@ export * from './generative-operations.js';
 export * from './generative-ui.js';
 export * from './goal.js';
 export * from './governance-operations.js';
+export * from './host-fence-operations.js';
 export * from './inbound-credential-operations.js';
 export * from './inbound-credentials.js';
 export * from './integrity-operations.js';

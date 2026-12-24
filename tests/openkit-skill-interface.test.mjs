@@ -1057,6 +1057,8 @@ test('one catalog covers the checked App API and public Core projection', async 
       'local-ai.status',
       'nanohost.decommission',
       'nanohost.enroll',
+      'nanohost.fence',
+      'nanohost.fence-read',
       'nanohost.runtime-target',
       'nanohost.token-issue',
       'nanohost.token-rotate',

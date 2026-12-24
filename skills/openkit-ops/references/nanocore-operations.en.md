@@ -349,6 +349,20 @@ A nearby identity refusal does not prove the cause of a failed package download.
 
 Inspect the newest protected quarantined recovery set and the redacted invalidation/disposition evidence to diagnose the original cause. Only the newest completed quarantined recovery set is retained; an interrupted replacement can also retain the previous set until its moves complete. A volatile quarantined recovery directory does not survive a host restart. Retained Worker bytes, Image Store content, Workspace scans, NanoHost identity and credential slots remain under their existing owners. No manual root move or isolated marker removal is needed. A recovery-quarantine, cleanup, trust or readiness failure remains non-ready and needs diagnosis through its existing owner; quarantined recovery contents are evidence, not permission to bypass a guard.
 
+### End A NanoHost That Is Gone For Good
+
+When the machine of a NanoHost cannot come back, for example because its disk is dead or the rented server is gone, NanoCore still holds the places of its Sandboxes. NanoCore never gives them up by itself, because it cannot tell a machine that is gone from one that is away. An administrator decides it with two operations.
+
+1. Make sure that the machine cannot run again. A machine that is only away, or whose Token expired, comes back with everything on it: issue a new Token when it needs one, and start `openkit-nanohost.service` there.
+2. Read `nanohost.fence-read` with the `hostId`. It names the Turns, the Sandboxes with files that NanoCore does not have, the storages of Threads and the storages in removal that end. It also says why the decision is not possible now.
+3. Show this to the person who decides. Files that are named there are lost, and the Threads cannot continue their conversations. Messages, Artifacts and collected files stay.
+4. Call `nanohost.fence` with the `expectedRevision` of that answer and `machineCannotRunAgain: true`. Nobody can take it back. After an unknown answer, send the same request again with the same request ID.
+5. For the next NanoHost, change `nanohost.identityId`, restart NanoCore and enroll it. A fenced identity is not accepted again.
+
+NanoCore refuses the decision while the NanoHost works or is connected, and until it has heard nothing from it for ten minutes. NanoCore itself has to run for ten minutes first. When a machine still calls and nobody can switch it off, end its Tokens with `nanohost.decommission`, or with `credential.revoke` when it is not the configured NanoHost, and then wait.
+
+NanoCore cannot stop a machine that runs after all. Its Workers could still use secrets that they received, so replace those secrets at their providers when you are not sure. The disk of the machine can still hold data, also of Workspaces that were deleted.
+
 ### Maintain Local Worker Images
 
 Published OpenKit image digests in release notes name multi-platform Open Container Initiative (OCI) image indexes. NanoHost accepts an index digest for registry preparation and for `image import`, verifies the index, and stores the one image manifest for the host platform; it fails when the index has no single manifest for that platform.

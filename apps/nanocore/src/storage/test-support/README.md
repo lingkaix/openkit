@@ -3,6 +3,7 @@
 This directory belongs to the storage owner. Its files arrange and read rows directly, for tests of what the storage owner promises.
 
 - `storage-fixture.ts` creates a data root on the current baselines with one Workspace and its members, and gives direct connections to its two databases.
+- `fenced-host.ts` fences a Host as Core does after the request of a person, for a test that starts after a part of that decision.
 - `local-user.ts` creates the local person directly, for a synchronous test that is not about that creation. A test of the creation uses the production code.
 
 A test outside `src/storage/` arranges its state through a public operation or an operation of an owner, and no test there uses this directory. `scripts/validate-test-governance.mjs` refuses a new use. A case that needs a state no operation can make belongs under `src/storage/` and must name that state; [the decision](../../../../../docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md) owns the boundary.

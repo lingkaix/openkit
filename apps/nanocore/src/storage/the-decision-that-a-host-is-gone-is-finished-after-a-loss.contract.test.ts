@@ -1,0 +1,272 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { cp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { createHostFenceOperations } from '../runtime/host-fence.js';
+import {
+  type Core,
+  disposeCores,
+  fixtureRoot,
+  ok,
+  type Person,
+  startCore,
+} from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  endOfTask,
+  openWorkers,
+  seedWorkers,
+  type WorkerSeed,
+} from '../test-support/outside-host.js';
+import * as files from '../test-support/worker-files.js';
+import { crash, PATIENCE } from '../test-support/worker-files.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
+import { fenceHost, requestHostFence } from './test-support/fenced-host.js';
+
+/*
+ * The decision that a Host never comes back is a request in the Core store, the decision in the store of
+ * the Host, and an outcome in the Core store (A-FLT-63). Core can end between two of them. What happened
+ * then stays true, everything that belongs to it follows, and the record names who decided.
+ */
+
+const HOST = 'stand-in-host';
+/** Ten minutes without a call of the Host become ten seconds. */
+const SHORT_SILENCE = { shorterWaits: { overMs: 5 * 60_000, by: 60 } };
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+/** The credential of the Host as the deployments of all cases find it. The decision removes it. */
+let credentials: string;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  credentials = join(await fixtureRoot(), 'credentials');
+  await cp(seed.place.slots, credentials, { recursive: true });
+});
+
+afterEach(async () => {
+  await shutdownAllCoreStorageClients();
+  await rm(seed.place.slots, { recursive: true, force: true });
+  await cp(credentials, seed.place.slots, { recursive: true });
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const start = ({ dataRoot }: Core) =>
+  startCore({ dataRoot, mode: 'server', identified: true, ...SHORT_SILENCE });
+
+/** Changes one database of a running deployment. The change is undone before the next start. */
+function change(path: string, sql: string): void {
+  const database = new Database(path);
+  database.pragma('busy_timeout = 5000');
+  try {
+    database.exec(sql);
+  } finally {
+    database.close();
+  }
+}
+
+/** Waits until nothing speaks against the decision, and sends it. */
+async function decide(core: Core, requestId?: string) {
+  const { session } = seed.team.administrator;
+  const read = async () => ok(await core.call('nanohost.fence-read', { hostId: HOST }, session));
+  await expect
+    .poll(async () => (await read()).refusal, { timeout: 100_000, interval: 250 })
+    .toBeNull();
+  const view = await read();
+  const { expectedRevision } = view;
+  const input = { hostId: HOST, expectedRevision, machineCannotRunAgain: true };
+  const send = () => core.call('nanohost.fence', input, session, requestId);
+  return { view, send, reply: await send() };
+}
+
+/** Every request of the decision and every outcome, the oldest first. */
+async function records(core: Core) {
+  const { auditEvents } = ok(
+    await core.call('audit.server-list', { limit: 200 }, seed.team.administrator.session)
+  );
+  interface Event {
+    readonly action: string;
+    readonly outcome: string;
+    readonly errorCode: string | null;
+    readonly actor: { readonly id: string };
+  }
+  return (auditEvents as Event[])
+    .filter(({ action }) => action.startsWith('nanohost.fence'))
+    .map(({ action, outcome, errorCode, actor }) => [action, outcome, errorCode, actor.id])
+    .reverse();
+}
+const requested = ({ userId }: Person) => ['nanohost.fence-request', 'unknown', null, userId];
+const fenced = ({ userId }: Person) => ['nanohost.fence', 'succeeded', null, userId];
+const notDone = ({ userId }: Person, why: string) => ['nanohost.fence', 'failed', why, userId];
+
+it('finishes a decision once when Core ended before it wrote the outcome', async () => {
+  const { owner } = seed.team;
+  const work = await files.taskWithFiles(seed, (turn) => turn.start());
+  work.begin();
+  await crash(work);
+  // Another person decided than the one who reads it later.
+  await fenceHost(work.core.dataRoot, HOST, owner.userId);
+  await shutdownAllCoreStorageClients();
+
+  const core = await start(work.core);
+  await files.released(core, seed);
+  expect(await records(core)).toEqual([requested(owner), fenced(owner)]);
+  expect(await files.fileRecords(core, seed)).toMatchObject([
+    { action: 'files.capture.unavailable', turnId: work.task.turnId },
+  ]);
+  await core.kill();
+  expect(await records(await start(core))).toEqual([requested(owner), fenced(owner)]);
+}, 180_000);
+
+it('names the person who fenced the Host, when another one sends a request before the outcome is written', async () => {
+  const { owner, administrator } = seed.team;
+  const { core: before, host } = await openWorkers(seed);
+  await crash({ core: before, host });
+  await fenceHost(before.dataRoot, HOST, owner.userId);
+  await shutdownAllCoreStorageClients();
+  const core = await start(before);
+  // The start of Core adds the outcome. Here it is as if the store had refused that.
+  await expect.poll(async () => (await records(core)).length, PATIENCE).toBe(2);
+  change(coreDbPath(core.dataRoot), `DELETE FROM audit_events WHERE action = 'nanohost.fence'`);
+  const reply = await core.call(
+    'nanohost.fence',
+    { hostId: HOST, expectedRevision: 1, machineCannotRunAgain: true },
+    administrator.session
+  );
+  expect(reply).toMatchObject({ status: 409, body: { code: 'nanohost_fenced' } });
+  expect(await records(core)).toEqual([requested(owner), fenced(owner)]);
+});
+
+it('records that nothing came of a request when Core ended before the decision', async () => {
+  const { owner, administrator } = seed.team;
+  const { core: before, host } = await openWorkers(seed);
+  await crash({ core: before, host });
+  await requestHostFence(before.dataRoot, HOST, owner.userId);
+  await shutdownAllCoreStorageClients();
+
+  const core = await start(before);
+  const interrupted = [requested(owner), notDone(owner, 'nanohost_fence_interrupted')];
+  await expect.poll(() => records(core), PATIENCE).toEqual(interrupted);
+  ok((await decide(core)).reply);
+  expect(await records(core)).toEqual([
+    ...interrupted,
+    requested(administrator),
+    fenced(administrator),
+  ]);
+}, 180_000);
+
+it('carries out the same request when the store of the Host refused it, and closes it when a new one comes', async () => {
+  const { administrator } = seed.team;
+  const { core: before, host } = await openWorkers(seed);
+  await crash({ core: before, host });
+  const core = await start(before);
+  const places = serverStoragePath(core.dataRoot, 'nanohost');
+  change(
+    places,
+    `CREATE TRIGGER refuse_fence BEFORE UPDATE ON nanohost_runtime_targets
+     WHEN NEW.lifecycle_state = 'Fenced' BEGIN SELECT RAISE(ABORT, 'full'); END;`
+  );
+  expect((await decide(core, randomUUID())).reply.status).toBeGreaterThanOrEqual(500);
+  const { send, reply } = await decide(core, randomUUID());
+  expect(reply.status).toBeGreaterThanOrEqual(500);
+  // The new request and the end of the older one have the same time, because one commit writes both.
+  const sorted = (events: readonly unknown[][]) => events.map((event) => event.join()).sort();
+  const superseded = [
+    requested(administrator),
+    notDone(administrator, 'nanohost_fence_superseded'),
+    requested(administrator),
+  ];
+  expect(sorted(await records(core))).toEqual(sorted(superseded));
+
+  change(places, 'DROP TRIGGER refuse_fence');
+  const done = ok(await send());
+  expect(ok(await send())).toEqual(done);
+  expect(sorted(await records(core))).toEqual(sorted([...superseded, fenced(administrator)]));
+}, 240_000);
+
+it('stores the files that the Host sent before it was lost, also when their storage works only after the decision', async () => {
+  // A-FLT-50
+  const { workspaceId, owner } = seed.team;
+  const { core, host, task, begin } = await files.taskWithFiles(seed, undefined, SHORT_SILENCE);
+  const workspace = workspaceGenerationPath(
+    join(core.dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    1
+  );
+  change(
+    workspace,
+    `CREATE TRIGGER refuse_files BEFORE INSERT ON workspace_snapshot_collections
+     BEGIN SELECT RAISE(ABORT, 'full'); END;`
+  );
+  begin();
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({
+    error: { code: 'workspace_publication_failed' },
+  });
+  await host.disconnect();
+  const { view, reply } = await decide(core);
+  expect(view.ends.sandboxes).toMatchObject({ count: 1, items: [{ filesNotCollected: [] }] });
+  ok(reply);
+  expect(await files.heldSandboxes(core, seed)).toHaveLength(1);
+  expect(await files.fileRecords(core, seed)).toEqual([]);
+
+  change(workspace, 'DROP TRIGGER refuse_files');
+  await files.released(core, seed);
+  expect(await files.fileRecords(core, seed)).toMatchObject([
+    { action: 'files.capture.published', turnId: task.turnId },
+  ]);
+  expect(await files.timesTaken(core, seed)).toBe(1);
+}, 180_000);
+
+it('records why nothing came of a request when the Host calls before the decision', async () => {
+  const { administrator } = seed.team;
+  const { core: before, host } = await openWorkers(seed);
+  await crash({ core: before, host });
+  const { dataRoot } = before;
+  const count = (action: string) => {
+    const database = new Database(coreDbPath(dataRoot), { readonly: true });
+    const found = database.prepare('SELECT 1 FROM audit_events WHERE action = ?').all(action);
+    database.close();
+    return found.length;
+  };
+  // The Host calls as soon as the request is stored. No test can hit that moment from outside.
+  const operations = createHostFenceOperations({
+    ...{ dataRoot, mode: 'server', releaseSandboxes() {} },
+    hosts: {
+      configured: undefined,
+      sessionAuthority: { authoritativeConnection: () => undefined, fenceAuthoritative() {} },
+      calls: {
+        of: () => ({ lastAt: null, isRecent: count('nanohost.fence-request') > 0 }),
+        hasListened: () => true,
+      },
+    } as never,
+  });
+  const context = {
+    kind: 'public',
+    actor: { kind: 'local', userId: administrator.userId },
+    actorRef: { kind: 'user', id: administrator.userId },
+    publicRequestId: randomUUID(),
+  } as never;
+  const { expectedRevision } = await operations['nanohost.fence-read']({ hostId: HOST }, context);
+  const input = { hostId: HOST, expectedRevision, machineCannotRunAgain: true } as const;
+  await expect(operations['nanohost.fence'](input, context)).rejects.toMatchObject({
+    code: 'nanohost_not_silent',
+  });
+  // The same request does not decide it later either.
+  await expect(operations['nanohost.fence'](input, context)).rejects.toMatchObject({
+    code: 'nanohost_not_silent',
+  });
+  await shutdownAllCoreStorageClients();
+  const core = await start(before);
+  expect(await records(core)).toEqual([
+    requested(administrator),
+    notDone(administrator, 'nanohost_not_silent'),
+  ]);
+});

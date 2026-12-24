@@ -48,6 +48,8 @@ A Worker that reported its end keeps that end when Core is lost before the Turn 
 
 `nanohost-lifecycle.ts` decides whether a Host is online, unreachable or fenced, and what a change of that does to its Sandboxes and storages. `nanohost-transport-readiness.ts` watches the connected Host and gives it up after 60 seconds of silence.
 
+`host-fence.ts` lets an administrator decide that a Host never comes back. `nanohost.fence-read` shows what that ends, and `nanohost.fence` refuses it for a Host that may still run. The Core store keeps the request, the store of the Host gets the decision, and the Core store then gets the outcome (`host-fence-storage.ts`). Core writes a missing outcome at its start and before it releases a Sandbox, so nobody has to send anything again. The outcome is the proof with which `worker-turn-runner.ts` releases the Sandboxes of that Host. `../contract/a-host-that-is-gone-for-good.test.ts` proves it.
+
 Core can also stop, or lose its Host, while a Worker still runs. The Turn then ends as interrupted with an unknown outcome, and its attempt stays `closing` until the Host proves the stop. Until then the Thread takes no new Turn, because two Workers could otherwise change the same files (`A-FLT-54`).
 
 `administration.cleanup-read` shows an administrator what is still held. It takes the Epoch of the Host from the live connection and not from the last stored report, so without a connected Host the state of a Sandbox is shown as unknown. For each attempt that is `closing` it also gives what an abandonment has to name: a revision, the logical scopes (the Turn, the Thread and the session) with everything that never arrived for them, and the Sandboxes and Volumes that stay held.

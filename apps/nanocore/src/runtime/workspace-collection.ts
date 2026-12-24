@@ -87,7 +87,7 @@ const REASONS = {
   credential_in_files: {
     cause: 'credential_in_files',
     isFinal: true,
-    text: `The files of the Worker contain one of its credentials. ${NOT_TAKEN} Have the credential removed from the files, and the next Task of the Thread brings them.`,
+    text: `The files of the Worker contain one of its credentials. ${NOT_TAKEN} Have the credential removed from the files, and the next Task of the Thread brings them, if its Host is still there.`,
   },
   check_values_gone: {
     cause: 'check_values_unavailable',
@@ -273,7 +273,14 @@ export interface WorkerFiles {
 /** The end of the files that only the Host could give, when they are not mounted any more. */
 export const FILES_GONE = {
   code: 'workspace_collection_failed',
-  message: `The Sandbox of the Worker ended before Core had its changes. ${NOT_TAKEN} The next Task of the Thread brings them.`,
+  message: `The Sandbox of the Worker ended before Core had its changes. ${NOT_TAKEN} The next Task of the Thread brings them, if its Host is still there.`,
+} as const;
+
+/** The end of the files that Core did not have when an administrator fenced their Host. */
+export const FILES_LOST = {
+  code: 'workspace_collection_failed',
+  message:
+    'An administrator declared that the Host of the Worker never comes back. Core did not have the changes of the Worker, and they are lost with the Host.',
 } as const;
 
 /** How long Core may ask the Host for what a Worker left, and how often. */
@@ -383,13 +390,13 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
         files.bound !== null &&
         (remainingTimeMs(files.bound) <= 0 || files.requestsLeft <= 0 || mustEndNow());
       if (!isFinal && !isBoundOver) {
-        const message = `${problem.message} The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.`;
+        const message = `${problem.message} The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them, if its Host is still there.`;
         return { problem: { ...problem, message }, canCollectLater: true };
       }
       if (!isFinal)
         problem = {
           ...problem,
-          message: `${problem.message} ${NOT_TAKEN} The next Task of the Thread brings them.`,
+          message: `${problem.message} ${NOT_TAKEN} The next Task of the Thread brings them, if its Host is still there.`,
         };
       files.cause = cause;
       const { capture } = await readSandboxCaptureStateOffMain(dataRoot, place, signal);

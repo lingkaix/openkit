@@ -5432,6 +5432,32 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'nanohost',
     },
   },
+  'nanohost.fence-read': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'nanohost',
+    },
+  },
+  'nanohost.fence': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'nanohost',
+    },
+  },
   'backup.create': {
     binding: 'json',
     scope: {

@@ -72,15 +72,6 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       ...observed,
     })
     .strict(),
-  z
-    .object({
-      kind: z.literal('fence'),
-      targetId: id,
-      physicalIsolationAttested: z.literal(true),
-      credentialRotationAttested: z.literal(true),
-      ...observed,
-    })
-    .strict(),
 ]);
 
 /** Exact internal message for the current target owner. */
@@ -440,24 +431,70 @@ function hostMutationEffects(
         },
         ...hostLossExecutionEffectsInTx(ctx.tx, input.targetId, 'host-loss'),
       ];
-    case 'fence':
-      if (!existing) return [];
-      if (existing.lifecycle_state === 'Fenced') {
-        return [{ object: 'Host', subjectKey, endsIn: ['Fenced'], optional: true }];
-      }
-      return [
-        {
-          object: 'Host',
-          subjectKey,
-          endsIn: ['Fenced'],
-          expectedVersion: hostVersionToken(
-            existing.lifecycle_state,
-            existing.connection_generation
-          ),
-        },
-        ...hostLossExecutionEffectsInTx(ctx.tx, input.targetId, 'host-fence'),
-      ];
   }
+}
+
+/** What the end of a Host for good changes. A Host that is fenced already changes nothing. */
+export function hostFenceEffects(tx: StorageReadTx, targetId: string): LifecycleEffect[] {
+  const existing = selectTargetFullInTx(tx, targetId);
+  if (!existing) return [];
+  const subjectKey = { targetId };
+  if (existing.lifecycle_state === 'Fenced')
+    return [{ object: 'Host', subjectKey, endsIn: ['Fenced'], optional: true }];
+  return [
+    {
+      object: 'Host',
+      subjectKey,
+      endsIn: ['Fenced'],
+      expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
+    },
+    ...hostLossExecutionEffectsInTx(tx, targetId, 'host-fence'),
+  ];
+}
+
+/**
+ * Ends a Host for good, with its Sandboxes and storages. The caller has the word of an administrator that
+ * the machine cannot run again, and ends the credentials of the Host in the same commit.
+ */
+export function fenceHostInTx(
+  { tx, readTx, now }: Pick<StorageWriteContext, 'tx' | 'readTx' | 'now'>,
+  targetId: string
+): void {
+  const existing = selectTargetFullInTx(readTx, targetId);
+  if (!existing) refuseRuntimeTarget('fence-target-missing');
+  if (existing.lifecycle_state === 'Fenced') return;
+  quarantineHostExecutionChildrenInTx(tx, readTx, {
+    targetId,
+    physicalEpoch: existing.physical_epoch,
+    kind: 'host-fence',
+    originalKeyPrefix: `host-fence:${targetId}:${existing.connection_generation}`,
+    observedAt: now,
+  });
+  runLifecycleTransition(tx, {
+    object: 'Host',
+    ownerModule: 'Hosts',
+    edgeId: existing.lifecycle_state === 'Online' ? 'H3' : 'H4',
+    subjectKey: { targetId },
+    expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
+    originalKey: `host-fence:${targetId}`,
+    recordOriginalCommit: false,
+    evidence: {
+      kind: 'host-fence',
+      physicalIsolationAttested: true,
+      credentialRotationAttested: true,
+    },
+    decide: () => ({
+      authorized: true,
+      patch: {
+        predecessorFenced: true,
+        ready: false,
+        freshEmpty: false,
+        physicalEpoch: null,
+        observedAt: now,
+        reattachPending: false,
+      },
+    }),
+  });
 }
 
 function mutateHostRuntimeTargetInTx(
@@ -575,45 +612,6 @@ function mutateHostRuntimeTargetInTx(
 
   if (!existing) {
     refuseRuntimeTarget(`${input.kind}-target-missing`);
-  }
-
-  if (input.kind === 'fence') {
-    if (existing.lifecycle_state === 'Fenced') return;
-    const edgeId = existing.lifecycle_state === 'Online' ? ('H3' as const) : ('H4' as const);
-    const fenceKeyPrefix = `host-fence:${input.targetId}:${existing.connection_generation}`;
-    quarantineHostExecutionChildrenInTx(tx, readTx, {
-      targetId: input.targetId,
-      physicalEpoch: existing.physical_epoch,
-      kind: 'host-fence',
-      originalKeyPrefix: fenceKeyPrefix,
-      observedAt: input.observedAt,
-    });
-    runLifecycleTransition(tx, {
-      object: 'Host',
-      ownerModule: 'Hosts',
-      edgeId,
-      subjectKey,
-      expectedVersion: hostVersionToken(existing.lifecycle_state, existing.connection_generation),
-      originalKey: `host-fence:${input.targetId}`,
-      recordOriginalCommit: false,
-      evidence: {
-        kind: 'host-fence',
-        physicalIsolationAttested: input.physicalIsolationAttested,
-        credentialRotationAttested: input.credentialRotationAttested,
-      },
-      decide: () => ({
-        authorized: true,
-        patch: {
-          predecessorFenced: true,
-          ready: false,
-          freshEmpty: false,
-          physicalEpoch: null,
-          observedAt: input.observedAt,
-          reattachPending: false,
-        },
-      }),
-    });
-    return;
   }
 
   if (existing.lifecycle_state === 'Fenced') {

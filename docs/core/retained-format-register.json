@@ -384,6 +384,16 @@
       "gapOrLimit": "A prerelease event without proof does not answer a repeat."
     },
     {
+      "family": "Decisions that a Host never comes back",
+      "predecessorLocation": "Core SQLite: `audit_events`",
+      "predecessorOwner": "docs/core/fault-tolerance.md, A-FLT-18, A-FLT-63; docs/core/evidence.md",
+      "class": "canonical replay authority and release proof",
+      "versionMarkerOrIdentity": "Audit actions nanohost.fence-request (outcome unknown) and nanohost.fence (outcome succeeded or failed); the ID of the request follows from the request ID, and the ID of the outcome from the ID of the request; the resource is nanohost:<Host ID>",
+      "readerBoundary": "C/runtime/host-fence-storage.ts reads the JSON in the summary of a request: hostId; requested, the SHA-256 of what the request decides; hostRevision, the SHA-256 of what the Host had, which the decision compares; and ended, the counts of what it ends. A summary that does not parse, or a request that is another one, gets recovery_required. Members that it does not know are ignored. C/storage/host-fence-records.ts takes an outcome with succeeded as the proof that the Host is fenced; it reads the action, the resource and the outcome, and not the summary.",
+      "fixtureSources": "C/contract/a-host-that-is-gone-for-good.test.ts; C/storage/the-decision-that-a-host-is-gone-is-finished-after-a-loss.contract.test.ts",
+      "gapOrLimit": "The release of the Sandboxes of a fenced Host needs its outcome, so a retention rule for Audit events must keep it as long as the record of that Host."
+    },
+    {
       "family": "User command and Thread read receipts",
       "predecessorLocation": "`users/<userId>/db/user.sqlite`",
       "predecessorOwner": "docs/core/protocol.md; pre-reset Thread visibility owner",

@@ -28,6 +28,7 @@ import { openCoreDb, openWorkspaceDb } from './db.js';
 import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { fenceHost } from './test-support/fenced-host.js';
 import { workspaceTarget } from './workspace-target.js';
 
 /*
@@ -928,9 +929,11 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     const acceptedAfterStore = ok(await decideAccept(core, workspaceId, reviewId, owner.session));
     expect(acceptedAfterStore.review.status).toBe('accepted');
 
-    // Second slot: Fenced Host with Lost Sandbox and NO held answer in Core -> accepts at once!
+    // A second Host is lost, and Core holds no answer of it. The accept waits until an administrator
+    // decides that this Host never comes back.
     const slotB = await createThreadAndTurns(core, workspaceId, owner, 'workspace', 2);
     const [bTurn1, bTurn2] = slotB.turnIds as [string, string];
+    const targetB = 'tgt_clean_fenced_b';
     const storageB = allocateEntityId('wst');
     const workSlotB = 'slot_clean_fenced_b';
     const sbxB = allocateEntityId('sbxi');
@@ -938,10 +941,11 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     const bLaunch1 = allocateEntityId('launch');
     const bLaunch2 = allocateEntityId('launch');
 
+    seedHost(core.dataRoot, { targetId: targetB, lifecycleState: 'Unreachable' });
     seedVolume(core.dataRoot, {
       workspaceId,
       storageRef: storageB,
-      targetId,
+      targetId: targetB,
       workSlot: workSlotB,
       state: 'attached',
       sandboxBindingRef: bindB,
@@ -949,7 +953,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     seedSandbox(core.dataRoot, {
       sandboxRuntimeId: sbxB,
       sandboxBindingRef: bindB,
-      targetId,
+      targetId: targetB,
       lifecycleState: 'lost',
     });
     const { reviewId: reviewB } = await publishReviewForTurn(
@@ -979,11 +983,14 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       packageSnapshotId: 'pkg_fenced_b2',
       storageRef: storageB,
       workSlot: workSlotB,
-      targetId,
+      targetId: targetB,
       sandboxRuntimeId: sbxB,
       sandboxBindingRef: bindB,
       includeParticipant: true,
     });
+    const blockedB = await decideAccept(core, workspaceId, reviewB, owner.session);
+    expect(blockedB.body.code).toBe('slot_collection_active');
+    await fenceHost(core.dataRoot, targetB, owner.userId);
     const acceptedFencedNoAnswer = ok(
       await decideAccept(core, workspaceId, reviewB, owner.session)
     );

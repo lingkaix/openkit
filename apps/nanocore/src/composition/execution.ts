@@ -39,6 +39,8 @@ import { createDeletedWorkspaceStorageRemoval } from '../runtime/deleted-workspa
 import { createEnvironmentOperationImplementations } from '../runtime/environment-operation-implementations.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
+import { createHostFenceOperations } from '../runtime/host-fence.js';
+import { settleHostFencesOffMain } from '../runtime/host-fence-storage.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
@@ -980,6 +982,12 @@ export function createExecutionModule(
         dataRoot,
       }),
       ...stoppedWork.operations,
+      ...createHostFenceOperations({
+        dataRoot,
+        mode: services.mode,
+        hosts,
+        releaseSandboxes: turnRunner.releaseSandboxes,
+      }),
       ...createEnvironmentOperationImplementations({
         dataRoot,
       }),
@@ -1021,6 +1029,13 @@ export function createExecutionModule(
     },
     attention: createExecutionAttentionSource(dataRoot),
     recover: async () => {
+      // No decision about a Host can run now, so the state of each Host tells what came of its request.
+      await settleHostFencesOffMain(dataRoot, {
+        hostId: null,
+        notDoneBecause: 'nanohost_fence_interrupted',
+      }).catch((error: unknown) => {
+        logRedactedErrorCause('nanohost_fence_outcome_not_recorded', error, {});
+      });
       await runVolumePurgeSettlementSweep();
       await turnRunner.recover();
       const targets = await activeWorkspaceTargets(dataRoot).catch(() => []);

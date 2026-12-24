@@ -50,6 +50,7 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from './core-write-operation-table.js';
+import { isHostFenceRecorded } from './host-fence-records.js';
 import { readAgent } from './lifecycle-bindings-agents.js';
 import {
   onlineHostSubject,
@@ -208,14 +209,18 @@ const UnavailableFilesInputSchema = z.strictObject({
   worker: CollectedWorkerSchema,
   cause: UnavailableFilesCauseSchema,
   /**
-   * How the Sandbox ended: its own Host process proved the stop, or another process took the place of
-   * that one. Null while the Sandbox still runs. Core checks the proof against its own records.
+   * How the Sandbox ended: its own Host process proved the stop, another process took the place of that
+   * one, or an administrator fenced the Host for good. Null while the Sandbox still runs. Core checks the
+   * proof against its own records.
    */
   sandboxEnd: z
-    .strictObject({
-      originPhysicalEpoch: NanoHostPhysicalEpochSchema,
-      successorPhysicalEpoch: NanoHostPhysicalEpochSchema.nullable(),
-    })
+    .union([
+      z.strictObject({
+        originPhysicalEpoch: NanoHostPhysicalEpochSchema,
+        successorPhysicalEpoch: NanoHostPhysicalEpochSchema.nullable(),
+      }),
+      z.strictObject({ isHostFenced: z.literal(true) }),
+    ])
     .nullable(),
 });
 type UnavailableFilesInput = z.output<typeof UnavailableFilesInputSchema>;
@@ -546,6 +551,14 @@ export interface OpenExecutionSandboxSummary {
   readonly sandboxIntegrationBindingRef: string;
   readonly imageDigest: string;
   readonly lifecycleState: string;
+  /**
+   * Set when the Host is fenced, so that nothing on it can run or answer again: the store of the Host, and
+   * whether the outcome is in the Core store, which the end of the Sandbox needs as its proof.
+   */
+  readonly hostFence: {
+    readonly receiptStoreId: string | null;
+    readonly isRecorded: boolean;
+  } | null;
   readonly stopRequestId: string | null;
   readonly stopDeadlineAt: string | null;
   readonly storageRef: string | null;
@@ -978,12 +991,14 @@ function mayHaveWorked(
     : isParticipant || backendState === 'launching';
 }
 
-/** Whether the Sandbox of a Worker ended, by what its Host reported to Core. */
+/** Whether the Sandbox of a Worker ended, by what its Host reported to Core, or by the end of the Host. */
 function isSandboxEndProved(
   coreTx: StorageReadTx,
   { runtimeTargetId, sandboxRuntimeId }: CollectedWorker,
-  { originPhysicalEpoch: origin, successorPhysicalEpoch: successor }: SandboxEnd
+  end: SandboxEnd
 ): boolean {
+  if ('isHostFenced' in end) return isHostFenceRecorded(coreTx, runtimeTargetId);
+  const { originPhysicalEpoch: origin, successorPhysicalEpoch: successor } = end;
   if (successor === null)
     return inspectDesiredSandboxInTx(coreTx, runtimeTargetId, sandboxRuntimeId, origin, origin)
       .exactStopProved;
@@ -3439,6 +3454,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly sandboxIntegrationBindingRef: string;
         readonly imageDigest: string;
         readonly lifecycleState: string;
+        readonly isHostFenced: 0 | 1;
+        readonly receiptStoreId: string | null;
         readonly stopRequestId: string | null;
         readonly stopDeadlineAt: string | null;
         readonly storageRef: string | null;
@@ -3457,6 +3474,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 s.sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
                 s.image_digest AS imageDigest,
                 s.lifecycle_state AS lifecycleState,
+                h.lifecycle_state = 'Fenced' AS isHostFenced,
+                h.receipt_store_id AS receiptStoreId,
                 s.stop_request_id AS stopRequestId,
                 s.stop_deadline_at AS stopDeadlineAt,
                 v.storage_ref AS storageRef,
@@ -3475,11 +3494,12 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                  WHERE p.sandbox_incarnation = s.sandbox_runtime_id
                    AND p.state <> 'disposed') AS activeParticipantCount
          FROM sandbox_runtime_records s
+         JOIN nanohost_runtime_targets h ON h.target_id = s.runtime_target_id
          LEFT JOIN worker_storage_bindings v ON v.current_sandbox_binding_ref = s.sandbox_binding_ref
          WHERE s.lifecycle_state <> 'stopped'
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
       );
-      return rows.map((row) => {
+      return rows.map(({ isHostFenced, receiptStoreId, ...row }) => {
         const {
           allParticipants,
           allBackends,
@@ -3521,6 +3541,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           : null;
         return {
           ...row,
+          hostFence: isHostFenced
+            ? { receiptStoreId, isRecorded: isHostFenceRecorded(ctx.tx, row.runtimeTargetId) }
+            : null,
           attemptId: latestBackend?.attemptId ?? null,
           backendSessionId: latestBackend ? row.sandboxRuntimeId : null,
           packageSnapshotId: latestBackend?.packageSnapshotId ?? null,

@@ -59,6 +59,7 @@ const identity = definitions(
   'workspace.my-invitation-decline',
   'nanohost.enroll',
   'nanohost.decommission',
+  'nanohost.fence',
   'nanohost.token-issue',
   'nanohost.token-rotate',
   'nanohost.token-rotation-abort',

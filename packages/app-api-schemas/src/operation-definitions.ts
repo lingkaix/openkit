@@ -43,6 +43,7 @@ import {
 } from './generative-operations.js';
 import { GOAL_OPERATION_DEFINITIONS } from './goal.js';
 import { GOVERNANCE_OPERATION_DEFINITIONS } from './governance-operations.js';
+import { HOST_FENCE_OPERATION_DEFINITIONS } from './host-fence-operations.js';
 import { INBOUND_CREDENTIAL_OPERATION_DEFINITIONS } from './inbound-credential-operations.js';
 import { KERNEL_OPERATION_DEFINITIONS } from './kernel-operations.js';
 import {
@@ -137,6 +138,7 @@ export const ADMINISTRATION_OPERATION_DEFINITIONS = composeOperationTables(
   APP_UPDATE_OPERATION_DEFINITIONS,
   DIAGNOSTICS_OPERATION_DEFINITIONS,
   NANOHOST_OPERATION_DEFINITIONS,
+  HOST_FENCE_OPERATION_DEFINITIONS,
   DATA_ROOT_ADMIN_OPERATION_DEFINITIONS,
   {
     'workspace.backup-capture':

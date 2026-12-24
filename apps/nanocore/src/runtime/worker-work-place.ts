@@ -197,6 +197,14 @@ export const chosenStorageUnavailable = () =>
 export const conversationStorageUnavailable = () =>
   recovery('The storage with the conversation of this Thread is not available now.');
 
+/** The answer when an administrator fenced the Host that had the storage. Nothing brings it back. */
+const conversationStorageLost = (isWorkLost: boolean) =>
+  recovery(
+    `The Host with the conversation of this Thread never comes back, so the conversation cannot continue.${
+      isWorkLost ? ' Changes of earlier Tasks that Core did not have are lost with it.' : ''
+    }`
+  );
+
 const isSame = (one: WorkerSoftware, other: WorkerSoftware) =>
   one.agentId === other.agentId &&
   one.adapterId === other.adapterId &&
@@ -264,8 +272,15 @@ export async function selectWorkerPlace(
         409
       );
     let binding = await bindingOf(storageRef);
-    const isInUse = () => binding?.state === 'attached' || binding?.state === 'unknown';
+    const isLost = () => binding?.state === 'unknown' && binding.deleteLossReason === 'host_fenced';
+    const isInUse = () =>
+      !isLost() && (binding?.state === 'attached' || binding?.state === 'unknown');
     while (isInUse() && (await input.mayLookAgain())) binding = await bindingOf(storageRef);
+    if (isLost()) {
+      const files = { workspaceId, storageRef, workSlot: workSlotRef };
+      const { uncollected } = await readSandboxCaptureStateOffMain(dataRoot, files, signal);
+      throw conversationStorageLost(uncollected.length > 0);
+    }
     if (binding?.state !== 'idle') throw conversationStorageUnavailable();
     return existing(binding, workSlotRef, { locator: launchId, digest });
   }

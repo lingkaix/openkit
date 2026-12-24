@@ -6,6 +6,9 @@ const ANSWER_LIMIT_MS = 2_000;
 /** Native HTTP/2 sessions created by the Node server accept path. */
 const nativePhysicalConnections = new WeakMap<object, boolean>();
 
+/** Connections on which the other end gave no sign of life. */
+const silentConnections = new WeakSet<object>();
+
 /** The admission that runs now, for each owner of the connections. */
 const admissions = new WeakMap<object, Promise<unknown>>();
 
@@ -49,6 +52,9 @@ export function consumeNanoHostPhysicalConnectionAdmission(connection: object): 
   return true;
 }
 
+/** Whether nobody answered on this connection when Core asked, so that its end is no news of the Host. */
+export const endedInSilence = (connection: object): boolean => silentConnections.has(connection);
+
 /**
  * Asks the other end of a connection for a sign of life.
  *
@@ -57,9 +63,17 @@ export function consumeNanoHostPhysicalConnectionAdmission(connection: object): 
 export function nanoHostConnectionAnswers(connection: Http2Session): Promise<boolean> {
   return new Promise((resolve) => {
     // After a stall of this process, an answer that already arrived is read before the limit counts.
-    const limit = setTimeout(() => setImmediate(resolve, false), ANSWER_LIMIT_MS);
+    const limit = setTimeout(
+      () =>
+        setImmediate(() => {
+          silentConnections.add(connection);
+          resolve(false);
+        }),
+      ANSWER_LIMIT_MS
+    );
     const settle = (error: Error | null) => {
       clearTimeout(limit);
+      if (error === null) silentConnections.delete(connection);
       resolve(error === null);
     };
     try {

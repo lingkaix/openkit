@@ -1,4 +1,5 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { createNanoHostCalls, type NanoHostCalls } from '../auth/nanohost-calls.js';
 import {
   createNanoHostOperationImplementations,
   type NanoHostAdministratorEnroll,
@@ -65,6 +66,10 @@ export interface HostsCoreModule extends CoreModule {
   readonly publicationBarrier: TargetPublicationBarrierController;
   readonly nativeStorage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly objectExchange: NanoHostObjectExchange;
+  /** The Host that this process works with. A change of the configuration counts after a restart. */
+  readonly configured: ReturnType<typeof configuredHost>;
+  /** What this process heard of its Hosts. */
+  readonly calls: NanoHostCalls;
   readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
   /**
    * Tells once how the time of this Epoch ended: a new one took its place, or Core gave the Host up. The
@@ -107,6 +112,7 @@ export function configuredHost({
 export function createHostsModule(services: CoreServices): HostsCoreModule {
   const { dataRoot, fileAdmission, mode, runtimeConfig } = services;
   const sessionAuthority = createNanoHostTransportSessionAuthority();
+  const calls = createNanoHostCalls();
   const publicationBarrier = createTargetPublicationBarrier();
   const storagePurgeListeners = new Set<
     (input: {
@@ -293,6 +299,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
 
   const objectExchange = createNanoHostObjectExchange({
     requireExchangeReadiness: (physicalConnection) => {
+      calls.heard(physicalConnection);
       const live = readinessController?.readConnectionReadiness(physicalConnection);
       if (!live) {
         throw new NanoHostObjectExchangeError(
@@ -516,6 +523,8 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     publicationBarrier,
     nativeStorage,
     objectExchange,
+    configured: nanoHostConfig,
+    calls,
     readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
     watchEpochEnd: (targetId, physicalEpoch, onEnd) => {
       const lease = readinessController?.readHostLease(targetId);
@@ -559,6 +568,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
         nativeStorage,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
         sessionAuthority,
+        calls,
       });
       readinessController = registerNanoHostTransportReadinessRoute({
         app,

@@ -87,6 +87,7 @@ import {
   recordAgentEnvironmentPackageSnapshotOffMain,
 } from './aep-snapshot-store.js';
 import type { TurnEnding } from './history-turns.js';
+import { settleHostFencesOffMain } from './host-fence-storage.js';
 import { whyLaunchIsRefused } from './launch-permission.js';
 import {
   createNanoHostEffectRequest,
@@ -189,7 +190,7 @@ import {
   selectWorkerPlace,
   type WorkerWorkPlace,
 } from './worker-work-place.js';
-import { createWorkerFiles, type FilesSettlement } from './workspace-collection.js';
+import { createWorkerFiles, FILES_LOST, type FilesSettlement } from './workspace-collection.js';
 
 function createDeferred<T>(): {
   readonly promise: Promise<T>;
@@ -269,7 +270,7 @@ function turnsOf({ turnId, members }: OpenExecutionSandboxSummary): string[] {
 }
 
 /** The facts under which the files of one member are collected, or null when one of them is missing. */
-function collectedWorkerOf(
+export function collectedWorkerOf(
   sandbox: OpenExecutionSandboxSummary,
   member: OpenExecutionSandboxMember
 ): CollectedWorker | null {
@@ -386,6 +387,8 @@ export interface WorkerTurnRunner {
    */
   stopWorkersOf(launchIds: readonly string[]): Promise<void>;
   readonly replaceSecretFile: ReplaceSecretFile;
+  /** Looks again at the Sandboxes that no Turn uses, because something about them has just changed. */
+  releaseSandboxes(): void;
   recover(): Promise<void>;
   start(): void;
   stop(): Promise<void>;
@@ -1048,7 +1051,10 @@ export function createWorkerTurnRunner(deps: {
     const { stopProof } = stop;
     const successorPhysicalEpoch =
       stopProof.kind === 'epoch-replacement' ? stopProof.successorPhysicalEpoch : null;
-    const sandboxEnd = { originPhysicalEpoch, successorPhysicalEpoch };
+    const sandboxEnd =
+      stopProof.kind === 'host-fenced'
+        ? { isHostFenced: true as const }
+        : { originPhysicalEpoch, successorPhysicalEpoch };
     for (const { worker, expectedDbGeneration } of workers)
       await workerFiles.recordAtEnd(worker, { sandboxEnd, expectedDbGeneration, signal });
     await mutateExecutionSandboxLifecycleOffMain(
@@ -1071,6 +1077,14 @@ export function createWorkerTurnRunner(deps: {
     const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
     const sandbox = openSandboxes.find((row) => row.sandboxRuntimeId === sandboxRuntimeId);
     if (!sandbox) return false;
+    const { hostFence, runtimeTargetId } = sandbox;
+    // Core ended before it wrote the outcome, which is the proof for everything below.
+    if (hostFence && !hostFence.isRecorded)
+      await settleHostFencesOffMain(
+        dataRoot,
+        { hostId: runtimeTargetId, notDoneBecause: null },
+        signal
+      );
 
     const isHostReady = () => {
       const readiness = hosts.readCurrentReadiness();
@@ -1119,7 +1133,8 @@ export function createWorkerTurnRunner(deps: {
           signal,
         });
         if (isAnswerSettled && !settled.canCollectLater) {
-          await reportedTurns.end(member.turnId, settled.problem, signal);
+          const filesProblem = hostFence && settled.problem ? FILES_LOST : settled.problem;
+          await reportedTurns.end(member.turnId, filesProblem, signal);
           continue;
         }
         waitsForFiles = true;
@@ -1184,7 +1199,9 @@ export function createWorkerTurnRunner(deps: {
       readiness?.targetId === sandbox.runtimeTargetId &&
       readiness.physicalEpoch !== sandbox.originPhysicalEpoch;
     let stopProof: CompleteStop['stopProof'] | null = null;
-    if (isReplaced) {
+    if (hostFence) {
+      stopProof = { kind: 'host-fenced' };
+    } else if (isReplaced) {
       stopProof = {
         kind: 'epoch-replacement',
         successorPhysicalEpoch: readiness.physicalEpoch,
@@ -1237,9 +1254,21 @@ export function createWorkerTurnRunner(deps: {
 
     // 3. Commit the final release (J2 + coverage + S12/S13 + V2/V3) only with the proof of the end.
     if (waitsForFiles || !stopProof) return keepClaim();
-    const observer = hosts.readCurrentReadiness();
-    const observingEpoch = isReplaced ? readiness.physicalEpoch : sandbox.originPhysicalEpoch;
-    if (observer?.targetId !== sandbox.runtimeTargetId || observer.physicalEpoch !== observingEpoch)
+    // A Host that is fenced has nothing more to say. Any other one has to be here for the release.
+    const observer = hostFence
+      ? {
+          targetId: runtimeTargetId,
+          physicalEpoch: sandbox.originPhysicalEpoch,
+          receiptStoreId: hostFence.receiptStoreId,
+        }
+      : hosts.readCurrentReadiness();
+    const observingEpoch =
+      isReplaced && !hostFence ? readiness.physicalEpoch : sandbox.originPhysicalEpoch;
+    if (
+      observer?.targetId !== runtimeTargetId ||
+      observer.physicalEpoch !== observingEpoch ||
+      observer.receiptStoreId === null
+    )
       return keepClaim();
 
     await releaseSandbox(
@@ -2214,7 +2243,7 @@ export function createWorkerTurnRunner(deps: {
                 ? 'Core stopped before it stored the files of the Worker. They stay in the directory of the Thread, and Core gets them after its start.'
                 : hostEnd
                   ? `${HOST_END_TEXT[hostEnd]} before it sent the files of the Worker. They stay in the directory of the Thread.`
-                  : 'Workspace collection exceeded the Turn budget. The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.',
+                  : 'Workspace collection exceeded the Turn budget. The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them, if its Host is still there.',
             }
           : {
               code: 'workspace_publication_failed',
@@ -3897,6 +3926,11 @@ export function createWorkerTurnRunner(deps: {
         // The Host transfer made this private directory for one file.
         remove: () => removePrivateTree(dirname(stagingPath)),
       };
+    },
+
+    releaseSandboxes() {
+      // A pass that runs now can have read the Sandboxes before the change.
+      void Promise.resolve(reconcileAllInFlight).then(triggerReconcileUnreleasedSandboxes);
     },
 
     async recover() {

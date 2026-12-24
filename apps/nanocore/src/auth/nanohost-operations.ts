@@ -23,6 +23,7 @@ import {
 import { type CoreDb, readDataRootDeploymentId } from '../storage/db.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
 import type { StorageResult } from '../storage/storage-owner.js';
+import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
 import { DeploymentAdminRequiredError } from './access-token-store.js';
 import type { Actor } from './identity.js';
 import {
@@ -414,6 +415,11 @@ export function createNanoHostOperationImplementations({
         return unavailableNanoHostTransportStorage();
       }
       context.signal?.throwIfAborted();
+      const target = await readNanoHostRuntimeTargetOffMain(dataRoot, config.identityId);
+      if (target?.fenced) {
+        const { message, status } = APPROVED_STORAGE_REFUSALS.nanohost_fenced;
+        return failure(message, 'nanohost_fenced', status);
+      }
       if (existingIdentity?.status === 'active')
         return failure(
           'Configured NanoHost identity is already enrolled.',

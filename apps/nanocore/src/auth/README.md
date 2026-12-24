@@ -52,6 +52,7 @@ A NanoHost has Tokens of a class of its own (`nanohost-transport`). No App route
 - `nanohost-place.ts` decides whether a connecting Host gets the place. Core works with one connection of a Host at a time. While that one answers, Core refuses another one (`nanohost_transport_host_connected`); when it gives no sign of life, Core closes it and the new one takes its place.
 - `nanohost-transport-session.ts` knows the connection that has the place. This state lives in the process, so a Host connects again after a restart.
 - `nanohost-transport-admission.ts` checks a Host that connects: its Token, its release, and that it is the Host that the configuration names. A Host with another identity is refused before anything is stored (`nanohost_transport_other_host_configured`), so a machine that was replaced cannot take the place of the new one.
+- `nanohost-calls.ts` knows when this process last heard of each Host, also of one that Core refused. An administrator can fence a Host only after ten minutes without a call (`../runtime/host-fence.ts`).
 - `nanohost-transport-lifecycle.ts` ends a rotation: when the new Token has proved itself, the old one ends, and an aborted rotation brings back only a Token that was not withdrawn.
 
 ## Verification

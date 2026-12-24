@@ -397,8 +397,12 @@ async function configureHost(
 }
 
 /** Enrolls the configured Host; Core writes its credential to the place that the configuration names. */
-export async function enrollHost(core: Core, administrator: Person): Promise<void> {
-  const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+export async function enrollHost(
+  core: Core,
+  administrator: Person,
+  lifetimeMs = 86_400_000
+): Promise<void> {
+  const expiresAt = new Date(Date.now() + lifetimeMs).toISOString();
   ok(await core.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, administrator.session));
 }
 
@@ -464,6 +468,10 @@ export class OutsideHost {
   unprovedSecretFiles = 0;
   /** Whether the Harness of a Sandbox asks Core for its next command. */
   harnessAsks = true;
+  /** The release of the Host, as Core reads it at each connection. */
+  transportRevision = TRANSPORT_REVISION;
+  /** Whether the Host says what it has after it connected. Otherwise Core cannot work with it yet. */
+  reportsReady = true;
   /** Whether the next connection can lose its network without a word to Core. */
   canLoseNetwork = false;
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
@@ -551,7 +559,7 @@ export class OutsideHost {
       {},
       {
         authorization: `Bearer ${secret}`,
-        'x-openkit-nanohost-transport-revision': TRANSPORT_REVISION,
+        'x-openkit-nanohost-transport-revision': this.transportRevision,
       }
     );
     if (admitted.status !== 200) {
@@ -559,6 +567,7 @@ export class OutsideHost {
       throw new Error(`Core did not admit the Host: ${admitted.status} ${admitted.text}`);
     }
     this.#generation = JSON.parse(admitted.text).connectionGeneration;
+    if (!this.reportsReady) return;
     this.#readiness += 1;
     const live = [...this.#sandboxes.values()].map(({ sandboxId }) => sandboxId);
     const ready = await this.#post('/api/nanohost/transport/session/readiness', {
@@ -1589,13 +1598,14 @@ export async function openWorkers(
  */
 export async function configureNewHost(
   core: Core,
-  identityId: string
+  identityId: string,
+  start?: Pick<CoreStart, 'shorterWaits'>
 ): Promise<{ core: Core; host: OutsideHost }> {
   const { dataRoot } = core;
   await core.stop();
   const slots = join(dirname(dataRoot), `${identityId}-credentials`);
   const place = await configureHost(dataRoot, slots, identityId);
-  const next = await startCore({ dataRoot, mode: 'server', identified: true });
+  const next = await startCore({ ...start, dataRoot, mode: 'server', identified: true });
   return { core: next, host: new OutsideHost(place) };
 }
 
