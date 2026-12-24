@@ -309,6 +309,17 @@ it('starts the next Task of the same Thread when the files of the one before can
   expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
   await released(core);
   expect(await timesTaken(core)).toBe(1);
+  // Core has the record that it gave the first files up before the next Worker can end with its own. The
+  // Host lets go of an answer that a later request does not name, so no request may name another state.
+  expect(await fileRecords(core)).toEqual([notTaken(task), taken(next)]);
+  const captures = host.collections.filter(({ mode }) => mode === 'capture');
+  const [first] = captures;
+  expect(new Set(captures.map(({ collectionId }) => collectionId)).size).toBe(2);
+  for (const { acceptedBase, lastCaptured } of captures)
+    expect({ acceptedBase, lastCaptured }).toEqual({
+      acceptedBase: first?.acceptedBase,
+      lastCaptured: first?.acceptedBase,
+    });
 }, 120_000);
 
 it('asks the Host for the files only once more when Core starts again after the time for them', async () => {

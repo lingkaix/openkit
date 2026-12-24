@@ -1706,6 +1706,28 @@ describe('four-kind exposure, withdrawal and late reports', () => {
     expect(recordOf(late, objectIds[kind], subject).want).toBe('forget');
     expect(recordOf(late, objectIds[kind], subject).stepOutcome).toEqual(subject.stepOutcome);
   });
+
+  // Core asks the Host again after such an end, and the Host then lets go of the first answer.
+  it.each(['failed', 'unknown'] as const)(
+    'a transfer that ended %s takes no later answer',
+    (phase) => {
+      const subject = matrixRow('transfer', 'run', 2);
+      const state = target(subject, sentRevision());
+      const ended = commit(
+        state,
+        decide(state, syncOf(state, [modelStatus('transfer', phase, 'none')], 17, 2))
+      );
+      expect(ended.subject?.stepOutcome.state).toBe(phase);
+      const late = decide(
+        ended,
+        syncOf(ended, [modelStatus('transfer', 'succeeded', 'none')], 17, 3)
+      );
+      const row = recordOf(late, objectIds.transfer, ended.subject ?? subject);
+      expect(row.lastStatus).toEqual(ended.subject?.lastStatus);
+      expect(row.stepOutcome).toEqual(ended.subject?.stepOutcome);
+      expect(late.stepTransitions).toEqual([]);
+    }
+  );
 });
 
 describe('sandbox stop, epoch fence and keyed inspection', () => {

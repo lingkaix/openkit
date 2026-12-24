@@ -1,6 +1,6 @@
 //! Read-only `workspace.collect` scan into NanoHost's private Git store.
 //!
-//! Core owns the capture cursor. A produced pair stays unacknowledged until a later command names it. The private store is not canonical Workspace storage. Runtime-env values and loopback digests stay in memory for the scan and are never written or logged.
+//! Core owns the capture cursor. A produced pair stays protected until a later command names it, or until a later capture replaces it because Core did not name it. The private store is not canonical Workspace storage. Runtime-env values and loopback digests stay in memory for the scan and are never written or logged.
 
 // Owner of workspace collect Git leaf staging writes and clocks.
 #![allow(clippy::disallowed_methods)]
@@ -1197,15 +1197,8 @@ impl WorkspaceCollector {
         second: &Scan,
         unstable: bool,
     ) -> Result<WorkspaceCollectDelivery, ScanFault> {
-        // Naming the pending pair in prepare is the Core acknowledgement; another scan cannot release it.
-        if self
-            .state
-            .as_ref()
-            .and_then(|state| state.unacknowledged.as_ref())
-            .is_some_and(|pair| pair != &second.pair)
-        {
-            return Err(ScanFault::Failed);
-        }
+        // A pending pair that this command does not name is an answer that Core gave up: Core asks again
+        // only when it cannot record that answer any more. The new pair takes its place in one ref update.
         let body = self.candidate_body(&command.accepted_base, &second.pair)?;
         if body.2 > crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES {
             let _ = fs::remove_file(&body.1);
@@ -5016,6 +5009,51 @@ mod tests {
         assert!(collector.object_exists(&head.tree));
     }
 
+    /// Core gave up an answer and recorded the files as not collected. The next Worker went on from them.
+    #[test]
+    fn h1_files_are_collected_after_core_gave_up_an_answer() {
+        let fixture = Fixture::new();
+        write_file(&fixture.worktree().join("a"), b"0", 0o644);
+        let mut collector = fixture.open();
+        let base = collector.retain_worktree_as_base();
+        write_file(&fixture.worktree().join("a"), b"1", 0o644);
+        write_file(&fixture.worktree().join("first"), b"FIRST_WORKER", 0o644);
+        let given_up = candidate(&collector.collect(&command_for(&base, &base)))
+            .head
+            .clone();
+        drop(collector);
+
+        write_file(&fixture.worktree().join("a"), b"2", 0o644);
+        let mut collector = fixture.open();
+        let mut next = command_for(&base, &base);
+        next.request_id = "cd".repeat(32);
+        next.collection_id = "collect.2".into();
+        let delivery = collector.collect(&next);
+        let answer = candidate(&delivery);
+        assert_eq!(answer.previous_head, base);
+        assert_eq!(answer.accepted_base, base);
+        assert_ne!(answer.head, given_up);
+        // The answer has the changes of both Workers.
+        let body = rendered(&delivery);
+        assert!(body.contains("FIRST_WORKER"), "{body}");
+        let head = answer.head.clone();
+        assert!(!collector.object_exists(&given_up.tree));
+
+        // Core records this one, and the chain goes on from it.
+        drop(collector);
+        let mut collector = fixture.open();
+        assert_retained_source(&collector, &head, b"2", b"0644 1 a\n0644 5 first\n");
+        assert_outcome(
+            &collector.collect(&command_for(&base, &head)),
+            &format!(
+                r#"{{"requestId":"{}","outcome":"no_new_head","unstable":false}}"#,
+                "ab".repeat(32)
+            ),
+        );
+        assert_eq!(collector.state.as_ref().unwrap().head, head);
+        assert!(collector.state.as_ref().unwrap().unacknowledged.is_none());
+    }
+
     #[test]
     fn h1_unknown_base_objects_fail_closed() {
         let fixture = Fixture::new();
@@ -5417,19 +5455,18 @@ mod tests {
         assert_eq!(repeated.body.bytes(), original_body);
         drop(retry);
 
-        // SOURCE-RETENTION forbids replacing pending H while Core still names B.
+        // A capture that ends before its publication changes nothing.
         write_file(&fixture.worktree().join("a"), b"C", 0o640);
-        let mut conflict = command.clone();
-        conflict.request_id = "cd".repeat(32);
-        conflict.collection_id = "collect.2".into();
-        let refused = reopened.collect(&conflict);
+        let mut unnamed = command.clone();
+        unnamed.request_id = "cd".repeat(32);
+        unnamed.collection_id = "collect.2".into();
+        reopened.hooks.fail_publish_at = Some(reopened.hooks.publish_count + 2);
+        assert_outcome(
+            &reopened.collect(&unnamed),
+            &failed_json().replace(&"ab".repeat(32), &unnamed.request_id),
+        );
         reopened.prune().unwrap();
         assert_retained_source(&reopened, &produced, b"H", b"0600 1 a\n");
-        let refused: serde_json::Value = serde_json::from_slice(&refused.body()).unwrap();
-        assert!(matches!(
-            refused["outcome"].as_str(),
-            Some("effect_failed" | "recovery_required")
-        ));
         drop(reopened);
 
         let mut reopened = fixture.open();
@@ -5441,7 +5478,7 @@ mod tests {
             Some(&produced)
         );
 
-        // Only the Core-named durable cursor acknowledges H and permits C next.
+        // Core names H, so H is its cursor and C comes next.
         let next = reopened.collect(&command_for(&base, &produced));
         let successor = candidate(&next).head.clone();
         assert_eq!(candidate(&next).previous_head, produced);

@@ -418,6 +418,8 @@ export class OutsideHost {
   ) => turn.transcript(path);
   /** What the Host reports about the files of the Worker, or the archive of changed files that it sends; `undefined` keeps the ordinary report about what is in its directory. */
   collected: (mode: 'baseline' | 'capture') => Json | Buffer | undefined = () => undefined;
+  /** What Core asked the Host to collect, in the order of its requests. */
+  readonly collections: Json[] = [];
   /** The credentials that Core told the Host to look for, in the order of its requests. */
   readonly checks: CollectChecks[] = [];
   /** What happens before the Host asks Core for these credentials; it cannot ask when this fails. */
@@ -1063,6 +1065,7 @@ export class OutsideHost {
   async #collect(id: string, sandbox: Sandbox | undefined, spec: any): Promise<Json | undefined> {
     const checks = await this.#collectChecks(id, spec);
     if (!checks) return undefined;
+    this.collections.push(spec);
     const worktree =
       sandbox?.spec.storage.storageRef === spec.storageRef
         ? this.#worktree(spec.storageRef, spec.workSlot)
