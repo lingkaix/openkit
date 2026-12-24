@@ -253,6 +253,7 @@ export const HumanAttentionRowSchema = z
         startedAt: TimestampSchema.nullable(),
         viewerStartedRun: z.boolean().nullable(),
         viewerCausedHandoff: z.boolean().nullable(),
+        viewerWaitsOn: z.boolean().nullable().optional(),
       })
       .strict()
       .nullable()

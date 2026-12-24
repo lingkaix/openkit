@@ -13,7 +13,6 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { ContentBodySchema, readInlineContentBody } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -42,6 +41,7 @@ import { readCard, readCards, readTaskLink } from './goal-cards.js';
 import { endGoalRequestsEffects } from './goal-decisions.js';
 import { visibleGoal } from './goal-owner.js';
 import { stopCardEffects, stopGoalEffects } from './goal-stop.js';
+import { isViewerWaitingOnTurnInTx } from './history-operations.js';
 import { listThreadRows, readThreadRow, readTurnRow, type ThreadRow } from './history-records.js';
 import { isEndedTurn } from './history-turns.js';
 import { readThreadArchiveCloseout } from './thread-command-operations.js';
@@ -733,60 +733,13 @@ const TurnOutcomesReadOutputSchema = z
   .object({
     cursor: z.number().int().nonnegative(),
     events: z.array(TurnOutcomeNotificationLocalSchema),
+    hasMore: z.boolean(),
   })
   .strict();
 
 type TurnOutcomesReadInput = z.output<typeof TurnOutcomesReadInputSchema>;
 
-function isViewerWaitingOnTurnInTx(
-  tx: StorageReadTx,
-  workspaceId: string,
-  threadId: string,
-  triggerActor: { readonly kind: string; readonly id: string },
-  caller: StorageCaller
-): boolean {
-  if (caller.kind !== 'user') return false;
-  if (triggerActor.kind === 'user' && triggerActor.id === caller.userId) return true;
-  // Goal responsible user waits on their Goal Thread and its linked Task Threads.
-  const goalRow =
-    tx.get<{ goalId: string }>(
-      'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
-      threadId
-    ) ??
-    (() => {
-      const link = readTaskLink(tx, threadId);
-      return link ? { goalId: link.goalId } : null;
-    })();
-  if (goalRow) {
-    const loaded = readGoal(tx, { workspaceId, goalId: goalRow.goalId });
-    if (loaded?.goal.responsibleUserId === caller.userId) return true;
-  }
-  // Viewer who sent the latest user message in this Thread waits on work in it.
-  const owner = { kind: 'workspace' as const, workspaceId };
-  const recentItems = tx.all<{ content: string }>(
-    `SELECT e.content_json AS content
-     FROM control_product_entries e
-     JOIN control_turns t ON t.id = e.turn_id
-     WHERE e.kind = 'item' AND e.is_current = 1 AND t.thread_id = ?
-     ORDER BY e.rowid DESC LIMIT 40`,
-    threadId
-  );
-  for (const row of recentItems) {
-    try {
-      const body = readInlineContentBody(owner, ContentBodySchema.parse(JSON.parse(row.content)));
-      if (!body) continue;
-      const parsed = JSON.parse(body) as {
-        type?: unknown;
-        actor?: { kind?: unknown; id?: unknown };
-      };
-      if (parsed.type !== 'user-message') continue;
-      return parsed.actor?.kind === 'user' && parsed.actor?.id === caller.userId;
-    } catch {
-      // Ignore unparseable item metadata.
-    }
-  }
-  return false;
-}
+const TURN_OUTCOME_BATCH_LIMIT = 200;
 
 function outcomeSummaryForTurn(turn: {
   readonly status: string;
@@ -822,22 +775,29 @@ function outcomeSummaryForTurn(turn: {
 
 /**
  * Reads newly completed or failed Turn outcomes for one Workspace strictly after `afterCursor`.
- * When `afterCursor` is null, returns the current stream head cursor without replaying older Turns.
- * Only Turns whose Thread is visible to `caller` AND that `caller` waits on are emitted.
+ * When `afterCursor` is null or above the current table `head` (e.g. after a restore or VACUUM),
+ * resets the cursor to `head` without replaying older Turns (B-2). When more than 200 rows exist
+ * after `afterCursor`, advances the cursor ONLY to the last row read and sets `hasMore: true` so
+ * no outcomes are ever skipped. Only Turns whose Thread is visible to `caller` AND that `caller`
+ * waits on are emitted.
  */
 export function readViewerTurnOutcomesInTx(
   tx: StorageReadTx,
   input: { readonly workspaceId: string; readonly afterCursor: number | null },
   caller: StorageCaller
-): { readonly cursor: number; readonly events: readonly TurnOutcomeNotificationEvent[] } {
+): {
+  readonly cursor: number;
+  readonly events: readonly TurnOutcomeNotificationEvent[];
+  readonly hasMore: boolean;
+} {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   const head =
     tx.get<{ head: number }>(
       `SELECT coalesce(max(rowid), 0) AS head FROM control_product_entries WHERE kind = 'event'`
     )?.head ?? 0;
 
-  if (input.afterCursor === null) {
-    return { cursor: head, events: [] };
+  if (input.afterCursor === null || input.afterCursor > head) {
+    return { cursor: head, events: [], hasMore: false };
   }
 
   const rows = tx.all<{ readonly rowid: number; readonly turnId: string }>(
@@ -850,15 +810,17 @@ export function readViewerTurnOutcomesInTx(
          SELECT max(e2.sequence) FROM control_product_entries e2
          WHERE e2.kind = 'event' AND e2.turn_id = e.turn_id
        )
-     ORDER BY e.rowid ASC LIMIT 200`,
-    input.afterCursor
+     ORDER BY e.rowid ASC LIMIT ?`,
+    input.afterCursor,
+    TURN_OUTCOME_BATCH_LIMIT + 1
   );
 
+  const hasMore = rows.length > TURN_OUTCOME_BATCH_LIMIT;
+  const page = hasMore ? rows.slice(0, TURN_OUTCOME_BATCH_LIMIT) : rows;
+  const cursor = hasMore ? page[page.length - 1]!.rowid : head;
   const events: TurnOutcomeNotificationEvent[] = [];
-  let cursor = Math.max(input.afterCursor, head);
-  for (const row of rows) {
-    if (row.rowid > cursor) cursor = row.rowid;
 
+  for (const row of page) {
     const turnRow = readTurnRow(tx, owner, row.turnId);
     if (!turnRow) continue;
     const { turn } = turnRow;
@@ -890,7 +852,7 @@ export function readViewerTurnOutcomesInTx(
     });
   }
 
-  return { cursor, events };
+  return { cursor, events, hasMore };
 }
 
 /** Storage operations owned by History for live cascade blast-radius previews and Turn outcome streams. */
@@ -933,7 +895,11 @@ export async function readViewerTurnOutcomes(
   input: { readonly workspaceId: string; readonly afterCursor: number | null },
   caller: StorageCaller,
   signal?: AbortSignal
-): Promise<{ readonly cursor: number; readonly events: readonly TurnOutcomeNotificationEvent[] }> {
+): Promise<{
+  readonly cursor: number;
+  readonly events: readonly TurnOutcomeNotificationEvent[];
+  readonly hasMore: boolean;
+}> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'read',
     signal,
@@ -951,7 +917,7 @@ export function watchWorkspaceTurnGrowth(dataRoot: string, keepaliveMs = 25_000)
   let dirty = false;
   let closed = false;
   let wakeup: (() => void) | null = null;
-  const unsubscribe = getCoreStorageClient(dataRoot).onAnyTurnStreamGrowth(() => {
+  const unsubscribe = getCoreStorageClient(dataRoot).onTurnStreamGrowth('*', () => {
     dirty = true;
     const next = wakeup;
     wakeup = null;

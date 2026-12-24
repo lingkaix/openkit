@@ -186,7 +186,6 @@ export class CoreStorageClient {
   /** How many copies of the whole deployment wait for the file work to end, or hold it. */
   private pauses = 0;
   private readonly turnStreamReaders = new Map<string, Set<() => void>>();
-  private readonly anyTurnStreamReaders = new Set<(turnIds: readonly string[]) => void>();
 
   constructor(
     public readonly dataRoot: string,
@@ -547,7 +546,8 @@ export class CoreStorageClient {
 
   /**
    * Calls `wake` after each committed write that added events to one Turn's stream, whichever
-   * module wrote it. It carries no content and no authority: the reader reads what is stored.
+   * module wrote it. Passing `'*'` subscribes to growth on any Turn stream. It carries no content
+   * and no authority: the reader always re-admits and reads what is stored.
    *
    * @returns Function that ends the subscription.
    */
@@ -563,24 +563,14 @@ export class CoreStorageClient {
     };
   }
 
-  /**
-   * Calls `wake` after each committed write that appended events to any Turn stream.
-   * Carries no content and no authority: readers always re-admit and read from SQLite.
-   */
-  onAnyTurnStreamGrowth(wake: (turnIds: readonly string[]) => void): () => void {
-    this.anyTurnStreamReaders.add(wake);
-    return () => {
-      this.anyTurnStreamReaders.delete(wake);
-    };
-  }
-
   private wakeTurnStreamReaders(turnIds: Iterable<string>): void {
     const list = [...turnIds];
     for (const turnId of list) {
+      if (turnId === '*') continue;
       for (const wake of [...(this.turnStreamReaders.get(turnId) ?? [])]) wake();
     }
     if (list.length > 0) {
-      for (const wake of [...this.anyTurnStreamReaders]) wake(list);
+      for (const wake of [...(this.turnStreamReaders.get('*') ?? [])]) wake();
     }
   }
 
@@ -916,7 +906,6 @@ export class CoreStorageClient {
     }
     // A lost worker may have committed a write that it could not report.
     this.wakeTurnStreamReaders([...this.turnStreamReaders.keys()]);
-    for (const wake of [...this.anyTurnStreamReaders]) wake([]);
   }
 }
 

@@ -107,5 +107,6 @@ function originOf(start: TurnStart, viewerId: string | null): HumanAttentionRow[
         ? viewerStartedRun
         : false
       : null,
+    viewerWaitsOn: start.viewerWaitsOn,
   };
 }

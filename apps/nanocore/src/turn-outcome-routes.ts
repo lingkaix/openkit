@@ -49,7 +49,8 @@ export function registerTurnOutcomeRoutes(input: {
       return streamSSE(c, async (stream) => {
         let cursor = initial.cursor;
         let pending = initial.events;
-        const sendPrimed = since === null;
+        let hasMore = initial.hasMore;
+        const sendPrimed = since === null || initial.cursor < since;
         stream.onAbort(watch.end);
 
         try {
@@ -69,18 +70,29 @@ export function registerTurnOutcomeRoutes(input: {
               pending = [];
             }
 
-            const reason = await watch.wait();
-            if (reason === 'closed' || stream.aborted) return;
+            let reason: 'growth' | 'keepalive' | 'closed' = 'growth';
+            if (!hasMore) {
+              reason = await watch.wait();
+              if (reason === 'closed' || stream.aborted) return;
+            }
 
-            // Re-admit on every wakeup and keepalive so revoked membership closes immediately.
+            // Re-admit on every batch, wakeup, and keepalive so revoked membership closes immediately.
             const next = await admit((caller) =>
               readViewerTurnOutcomes(owner.dataRoot, { workspaceId, afterCursor: cursor }, caller)
             );
-            if (next.cursor > cursor && next.events.length === 0) {
-              cursor = next.cursor;
-            }
+            const reset = next.cursor < cursor;
+            cursor = next.cursor;
+            hasMore = next.hasMore;
             pending = next.events;
-            if (pending.length === 0 && reason === 'keepalive' && !stream.aborted) {
+            if (reset && !stream.aborted) {
+              const primed = TurnOutcomeStreamEventSchema.parse({ type: 'primed', cursor });
+              await stream.writeSSE({ data: JSON.stringify(primed) });
+            } else if (
+              pending.length === 0 &&
+              !hasMore &&
+              reason === 'keepalive' &&
+              !stream.aborted
+            ) {
               await stream.write(': keepalive\n\n');
             }
           }

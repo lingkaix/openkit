@@ -1,5 +1,10 @@
 import type { Item, Thread } from '@openkit/protocol';
-import { type ContentOwner, contentMount } from '../storage/content-body.js';
+import {
+  ContentBodySchema,
+  type ContentOwner,
+  contentMount,
+  readInlineContentBody,
+} from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -7,6 +12,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
+import { readGoal } from '../storage/lifecycle-bindings-agents.js';
 import { losesKnowledge, StoredWorkOwnerV1Schema } from '../storage/retained-work-metadata-v1.js';
 import {
   authorizeServerCaller,
@@ -15,6 +21,7 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
+import { readTaskLink } from './goal-cards.js';
 import { decodeStoredItem, readStoredItem } from './history-events.js';
 import {
   type HistoryEntry,
@@ -133,6 +140,67 @@ export interface TurnRead {
   readonly page: ItemPage;
 }
 
+/**
+ * Single Core decider for whether `caller` is waiting on a Turn (`#644` / N5):
+ * true when `caller` started the Turn, is the responsible user of its Goal (or linked Task Goal),
+ * or sent the latest user message in its Thread. Shared by both `attention.list` (`origin`) and
+ * the Workspace Turn-outcome stream so failure notices follow one rule everywhere.
+ */
+export function isViewerWaitingOnTurnInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  triggerActor: { readonly kind: string; readonly id: string },
+  caller: StorageCaller
+): boolean {
+  if (caller.kind !== 'user') return false;
+  if (triggerActor.kind === 'user' && triggerActor.id === caller.userId) return true;
+  const goalRow =
+    tx.get<{ goalId: string }>(
+      'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
+      threadId
+    ) ??
+    (() => {
+      const link = readTaskLink(tx, threadId);
+      return link ? { goalId: link.goalId } : null;
+    })();
+  if (goalRow) {
+    const loaded = readGoal(tx, { workspaceId, goalId: goalRow.goalId });
+    if (loaded?.goal.responsibleUserId === caller.userId) return true;
+  }
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const recentMessages = tx.all<{ readonly turnId: string; readonly content: string }>(
+    `SELECT e.turn_id AS turnId, e.content_json AS content
+     FROM control_product_entries e
+     JOIN control_turns t ON t.id = e.turn_id
+     WHERE e.kind = 'item' AND e.is_current = 1 AND t.thread_id = ?
+       AND json_extract(e.identity_json, '$.type') = 'user-message'
+     ORDER BY e.rowid DESC LIMIT 10`,
+    threadId
+  );
+  for (const row of recentMessages) {
+    try {
+      const body = readInlineContentBody(owner, ContentBodySchema.parse(JSON.parse(row.content)));
+      if (body) {
+        const parsed = JSON.parse(body) as {
+          type?: unknown;
+          actor?: { kind?: unknown; id?: unknown };
+        };
+        if (parsed.type !== 'user-message') continue;
+        if (parsed.actor?.kind === 'user') return parsed.actor.id === caller.userId;
+        continue;
+      }
+      const msgTurn = readTurnRow(tx, owner, row.turnId);
+      if (msgTurn?.turn.triggerActor.kind === 'user') {
+        return msgTurn.turn.triggerActor.id === caller.userId;
+      }
+    } catch {
+      // Ignore unparseable item metadata.
+    }
+  }
+  return false;
+}
+
 /** Who started one Turn, and where its Thread stands now. */
 export interface TurnStart extends Pick<TurnMetadata, 'triggerActor' | 'triggerSource'> {
   readonly turnId: string;
@@ -142,6 +210,8 @@ export interface TurnStart extends Pick<TurnMetadata, 'triggerActor' | 'triggerS
   readonly waiting: boolean;
   /** How many Turns the Thread admitted after this one. */
   readonly laterTurns: number;
+  /** Whether the reading caller waits on this Turn (`isViewerWaitingOnTurnInTx`). */
+  readonly viewerWaitsOn: boolean;
 }
 
 /** The stored facts that decide who may use one Thread. */
@@ -309,7 +379,30 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
           row.admissionOrder
         )!.count;
         const waiting = row.state === 'Waiting';
-        return [{ turnId, threadId, triggerActor, triggerSource, startedAt, waiting, laterTurns }];
+        const viewerWaitsOn =
+          input.owner.kind === 'workspace'
+            ? isViewerWaitingOnTurnInTx(
+                ctx.tx,
+                input.owner.workspaceId,
+                threadId,
+                triggerActor,
+                input.caller
+              )
+            : input.caller.kind === 'user' &&
+              triggerActor.kind === 'user' &&
+              triggerActor.id === input.caller.userId;
+        return [
+          {
+            turnId,
+            threadId,
+            triggerActor,
+            triggerSource,
+            startedAt,
+            waiting,
+            laterTurns,
+            viewerWaitsOn,
+          },
+        ];
       }),
   },
   activeTurn: {
