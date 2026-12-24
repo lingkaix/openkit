@@ -8,6 +8,15 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const manuals = join('skills', 'openkit-ops', 'references');
 const words = '[a-z][a-z0-9]*';
+const identifierCharacter = /^[A-Za-z0-9_.-]$/;
+
+// Nested configuration field paths are dotted but are not operation identifiers.
+const nestedConfigurationFields = new Set([
+  'changes.proposed',
+  'runtime.image',
+  'runtime.binaries',
+  'replacement.statements',
+]);
 
 /**
  * Backticked identifiers of a manual that an operator can look for in a response, a log or the
@@ -18,7 +27,20 @@ function identifiers(text) {
   const operation = new RegExp(`^${words}(?:-[a-z0-9]+)*\\.${words}(?:-[a-z0-9]+)*$`);
   return [...text.matchAll(/`([^`\s]+)`/g)]
     .map(([, token]) => token)
+    .filter((token) => !nestedConfigurationFields.has(token))
     .filter((token) => code.test(token) || operation.test(token));
+}
+
+/** True when source contains the complete identifier, not only a prefix inside a longer one. */
+function sourceHasIdentifier(source, token) {
+  let index = source.indexOf(token);
+  while (index !== -1) {
+    const before = index === 0 ? '' : source[index - 1];
+    const after = source[index + token.length] ?? '';
+    if (!identifierCharacter.test(before) && !identifierCharacter.test(after)) return true;
+    index = source.indexOf(token, index + 1);
+  }
+  return false;
 }
 
 /** The text of all tracked product source, without tests. */
@@ -53,8 +75,26 @@ test('the operator manuals name only error codes and operations that the product
     .filter((file) => file.endsWith('.md'))
     .flatMap((file) =>
       identifiers(readFileSync(join(repoRoot, manuals, file), 'utf8'))
-        .filter((token) => !unspelled.has(token) && !source.includes(token))
+        .filter((token) => !unspelled.has(token) && !sourceHasIdentifier(source, token))
         .map((token) => `${file}: ${token}`)
     );
   assert.deepEqual(missing, []);
+});
+
+test('whole identifier matching rejects a truncated operation spelling', () => {
+  assert.equal(sourceHasIdentifier('call("artifact.import-inline")', 'artifact.import'), false);
+  assert.equal(
+    sourceHasIdentifier('call("artifact.import-inline")', 'artifact.import-inline'),
+    true
+  );
+  assert.equal(sourceHasIdentifier('call("artifact.import")', 'artifact.import'), true);
+});
+
+test('nested configuration field paths stay out of operation extraction', () => {
+  assert.deepEqual(
+    identifiers(
+      '`changes.proposed` `runtime.image` `runtime.binaries` `replacement.statements` `artifact.import`'
+    ),
+    ['artifact.import']
+  );
 });
