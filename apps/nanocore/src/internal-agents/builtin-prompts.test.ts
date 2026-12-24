@@ -1,3 +1,4 @@
+import { operationToolName } from '@openkit/app-api-schemas';
 import { expect, it } from 'vitest';
 import { assembleBuiltInSystemPrompt, BUILT_IN_SYSTEM_PROMPTS } from './builtin-prompts.js';
 
@@ -35,4 +36,10 @@ it('delivers role-scoped reporting rules while preserving machine-only output ta
     expect(assembleBuiltInSystemPrompt(role)).not.toContain('Outcome first:');
     expect(assembleBuiltInSystemPrompt(role)).not.toContain('Progress:');
   }
+});
+
+it('names the Policy gate result Tool in its model-visible form', () => {
+  const prompt = assembleBuiltInSystemPrompt('policy-agent-gate');
+  expect(prompt).toContain(operationToolName('policy.gate-result'));
+  expect(prompt).not.toContain('policy.gate-result');
 });

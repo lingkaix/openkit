@@ -12,6 +12,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -115,6 +116,12 @@ it('Knowledge Manager: answers from pages that the model read, in a Turn of its 
       },
     ],
   });
+});
+
+it('Internal Role Tool Identity And Admission: the Knowledge question prompt names Tools as the wire offers them', async () => {
+  provider.answer = reader('It leaves at nine.', 'island ferry');
+  ok(await call('knowledge.ask', { question: 'When does the island ferry leave?' }));
+  expectPromptToolAgreement(provider.requests[0]!, ['knowledge.result', 'knowledge.retrieval']);
 });
 
 it('Retrieval And Context: refuses a citation without evidence, and says once that an answer is missing', async () => {

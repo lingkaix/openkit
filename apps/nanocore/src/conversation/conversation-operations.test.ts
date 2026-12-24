@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
   type ModelProvider,
   startModelProvider,
@@ -63,6 +64,16 @@ it('answers with the conversation so far, once for each request', async () => {
 
   ok(await submit({ input: 'And why?' }));
   expect(provider.requests.at(-1)?.raw).toContain('Forty-two.');
+});
+
+it('Internal Role Tool Identity And Admission: the Assistant prompt names Tools as the wire offers them', async () => {
+  provider.answer = () => ({ text: 'Ready.' });
+  ok(await submit({ input: 'Are you ready?' }));
+  expectPromptToolAgreement(provider.requests.at(-1)!, [
+    'knowledge.ask',
+    'memory.ask',
+    'memory.tell',
+  ]);
 });
 
 it('shows an Artifact that the person points to, and gives the model its start', async () => {

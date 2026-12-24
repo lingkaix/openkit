@@ -10,7 +10,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { patient, recordOf, toolNames } from '../test-support/goals.js';
+import { patient, recordOf } from '../test-support/goals.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
@@ -18,6 +18,7 @@ import {
   type ModelRequest,
   proposeConversationDefaults,
   startModelProvider,
+  toolNames,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';

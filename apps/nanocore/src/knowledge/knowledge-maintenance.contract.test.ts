@@ -14,6 +14,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -117,9 +118,11 @@ function play(...steps: ((result: Any, request: ModelRequest) => object)[]) {
 it('Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it into the notebook', async () => {
   // Knowledge Engine; Automatic Learning And Evidence Assessment: the approval governs publication.
   let task: Any;
+  let promptRequest: ModelRequest | undefined;
   play(
     (_, request) => {
       task = given(request);
+      promptRequest = request;
       return edit({
         path: 'harbour.md',
         content: text('harbour', `The harbour opens at six.`).replace(
@@ -138,6 +141,11 @@ it('Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it
     summary: 'The opening of the harbour.',
     proposalId: expect.any(String),
   });
+  // Internal Role Tool Identity And Admission: maintenance instructions use the wire names.
+  expectPromptToolAgreement(promptRequest!, [
+    'knowledge.notebook.edit',
+    'knowledge.notebook.update',
+  ]);
   expect(task.information.content).toBe(content);
   // Nothing is in the notebook before a person decides, except the Source that the owner gave.
   expect((await pages()).pages).toEqual(before.pages);

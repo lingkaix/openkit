@@ -25,6 +25,10 @@ export interface ModelRequest {
   readonly raw: string;
 }
 
+/** Reads the function names exactly as the Provider received them. */
+export const toolNames = ({ body }: ModelRequest): string[] =>
+  (body?.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name);
+
 /**
  * Runs an OpenAI-compatible model provider on loopback, so that a real Core completes real inference without a network.
  *

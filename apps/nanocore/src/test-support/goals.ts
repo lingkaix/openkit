@@ -16,8 +16,6 @@ export async function disposeGoals() {
   for (const provider of providers) await provider.close();
 }
 
-export const toolNames = ({ body }: ModelRequest): string[] =>
-  (body?.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name);
 /** The Goal record that a new Turn of the Coordinator starts from. */
 export const recordOf = ({ body }: ModelRequest) => {
   const last = body.messages.findLast(({ role }: { role: string }) => role === 'user');

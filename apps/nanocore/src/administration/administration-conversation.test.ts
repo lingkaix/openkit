@@ -11,6 +11,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -71,6 +72,11 @@ describe('the administration conversation', () => {
       item: { type: 'assistant-message', text: 'The server is ready.' },
       turn: { status: 'completed' },
     });
+    // Internal Role Tool Identity And Admission: administration instructions use the wire names.
+    expectPromptToolAgreement(provider.requests.at(-1)!, [
+      'administration.configuration.dispatch',
+      'nanohost.runtime-target',
+    ]);
     const sent = provider.requests.length;
     expect(ok(await submit({ input: 'Is the server ready?' }, undefined, requestId))).toEqual(
       first

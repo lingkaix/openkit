@@ -8,9 +8,9 @@ import {
   patient,
   planFor,
   recordOf,
-  toolNames,
 } from '../test-support/goals.js';
-import { lastToolResult } from '../test-support/model-provider-stub.js';
+import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
+import { lastToolResult, toolNames } from '../test-support/model-provider-stub.js';
 
 afterAll(disposeGoals);
 
@@ -57,6 +57,19 @@ it('A-FLT-57: a new Goal wakes its Coordinator, which proposes a Plan that only 
     goal: { activePlanVersionId: version.planVersionId },
     requests: [{ state: 'resolved', resolution: 'granted' }],
   });
+});
+
+it('Internal Role Tool Identity And Admission: the Coordinator prompt names Tools as the wire offers them', async () => {
+  const { provider, goalOf } = await arrangeGoals(() => ({ text: 'Nothing is due.' }));
+  await goalOf();
+  await expect.poll(() => provider.requests.length, patient).toBe(1);
+  expectPromptToolAgreement(provider.requests[0]!, [
+    'goal.plan.propose',
+    'goal.task.dispatch',
+    'goal.completion.accept',
+    'knowledge.ask',
+    'knowledge.tell',
+  ]);
 });
 
 it('A-FLT-57: a change during a Turn of the Coordinator is considered by the next Turn', async () => {

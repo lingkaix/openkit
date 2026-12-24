@@ -10,6 +10,8 @@ This directory owns explicit reusable NanoCore test fixtures and no production b
 
 - `mcp-http-stub.ts` records HTTP session and Tool activity for Gateway admission, revocation and cleanup tests.
 
+- `internal-agent-prompts.ts` reads the system prompt and model-visible Tool names from a captured Provider request and checks that the exact canonical Tools a prompt teaches are offered in their projected wire spelling.
+
 - `worker-files.ts` runs one Task whose Worker leaves a changed file, and reads through public operations which Sandboxes still hold a place and what became of the files, on top of `outside-host.ts`.
 
 - `core-process.ts` starts the compiled Core for a case. `stop` is the shutdown that an operator asks for, and `kill` is an immediate SIGKILL for a case about a crash. `stopCores` and `disposeCores` stop every Core that is left in the ordinary way; a Core that has not ended after ten seconds, or thirty in a coverage run, is killed and fails the case.
