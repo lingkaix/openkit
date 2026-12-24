@@ -451,6 +451,8 @@ const FindAdmissionForWorkerInputSchema = z.strictObject({
   turnId: TurnIdSchema,
   launchId: z.string().min(1),
   packageSnapshotId: z.string().min(1),
+  /** Also answers for a Worker that ended, whose request can still wait for a person. */
+  mayHaveEnded: z.boolean().optional(),
 });
 type FindAdmissionForWorkerInput = z.output<typeof FindAdmissionForWorkerInputSchema>;
 
@@ -1743,14 +1745,15 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
            AND a.turn_id = ?
            AND a.launch_id = ?
            AND a.input_ref = ?
-           AND a.phase = 'open'
+           AND (a.phase = 'open' OR ?)
            AND a.disposition = 'accepted'
          LIMIT 1`,
         input.workspaceId,
         input.threadId,
         input.turnId,
         input.launchId,
-        input.packageSnapshotId
+        input.packageSnapshotId,
+        input.mayHaveEnded ? 1 : 0
       );
       if (!row) return null;
       const triggerActor = ActorRefSchema.safeParse(JSON.parse(row.triggerActorJson));
@@ -3500,7 +3503,7 @@ export async function readEffectiveLaunchOffMain(
 /** Resolves current Scheduler admission authority for one live Worker inference request. */
 export async function findWorkerAdmissionForInferenceOffMain(
   dataRoot: string,
-  input: Omit<FindAdmissionForWorkerInput, 'caller'>,
+  input: Omit<FindAdmissionForWorkerInput, 'caller' | 'mayHaveEnded'>,
   signal?: AbortSignal
 ): Promise<SchedulerAdmissionAuthorityRecord | null> {
   return getCoreStorageClient(dataRoot).read(
@@ -3508,6 +3511,19 @@ export async function findWorkerAdmissionForInferenceOffMain(
     ops.findAdmissionForWorker,
     { ...input, caller: CORE_CALLER },
     { signal }
+  );
+}
+
+/** Reads with whose credential a Worker started, also after its end. It gives no right to the Worker. */
+export async function findAdmissionOfWorkerRequestOffMain(
+  dataRoot: string,
+  input: Omit<FindAdmissionForWorkerInput, 'caller' | 'mayHaveEnded'>
+): Promise<SchedulerAdmissionAuthorityRecord | null> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.findAdmissionForWorker,
+    { ...input, mayHaveEnded: true, caller: CORE_CALLER },
+    {}
   );
 }
 

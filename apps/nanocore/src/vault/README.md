@@ -79,6 +79,12 @@ Four limits are accepted. Only the log says that the material of a withdrawn sec
 
 Every withdrawal of a credential goes through `withdraw` in `vault-operation-implementations.ts`: secret revocation, grant revocation and narrowing, the withdrawal of a shared login and login quarantine. A withdrawal stops every Worker that has the credential: `closeRevokedCredentialBindings` finds the Workers from the VaultUse records and the injection receipts, so it also finds a Worker for which nobody confirmed the delivery, and the operation returns only when every Sandbox of these Workers is proved to have ended. Without that proof it fails with `credential_containment_unresolved` — the credential is withdrawn, the stop goes on, and the same request asks again — while a missing step after the proof fails with `recovery_required` and names the request that completes the withdrawal. The two mean different things. An expiry alone stops no Worker. `../runtime/withdrawn-credentials.contract.test.ts` holds the behavior.
 
+## Requested Grants
+
+`vault-grant-requests.ts` lets a person or a Worker ask for a grant. The approval gives no right yet: `vault.grant-issue` then issues exactly one grant with the approved terms. The approval and the issue each check the reviewer, the person who asked, the Thread, the terms and the secret again, and refuse when one of them does not hold any more.
+
+A Worker asks in the name of its person, and only for one of these: a secret of the Workspace that its own package names, the secret that a slot of a tool server in its package uses, or the Login of its person. Everything else gets the same refusal, whether the secret exists or not. For a tool server, the server must still be what the package has: a change of the server, of its tools or of its secret refuses the request. The Worker may have ended before a person decides, but its Agent, its person and the credential that started it must still be there.
+
 ## Verification
 
 ```bash
