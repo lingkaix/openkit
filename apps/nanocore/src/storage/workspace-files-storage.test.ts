@@ -8,8 +8,10 @@ import { decideWorkspaceSyncReview } from '../runtime/workspace-review-applicati
 import { createWorkspaceSyncOperationImplementations } from '../runtime/workspace-sync-operations.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import type { StorageReadTx } from './core-write-operation-table.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { countTurnCollectedFilesInTx } from './workspace-candidate-diff.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
@@ -346,5 +348,109 @@ describe('Files sync storage operations', () => {
     );
     expect(rejected.review.status).toBe('rejected');
     expect(rejected.workspaceApplyResult).toBeNull();
+  });
+
+  it('N6-B1: countTurnCollectedFilesInTx loads only the single nearest prior candidate diff, never older diffs', () => {
+    const { dataRoot, workspaceId, threadId, now } = createFilesFixture();
+    const wsDb = openWorkspaceDb(dataRoot, workspaceId);
+    try {
+      const base = { tree: 'a'.repeat(40), manifest: '1'.repeat(40) };
+      const mkDiff = (files: readonly string[]) =>
+        Buffer.from(
+          files
+            .map(
+              (file, idx) =>
+                `diff --git a/${file} b/${file}\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..${String(idx + 1).padStart(40, 'b')}\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1 @@\n+hello ${file}\n`
+            )
+            .join(''),
+          'utf8'
+        );
+
+      const turnIds: string[] = [];
+      for (let i = 1; i <= 5; i++) {
+        const turnId = allocateEntityId('tu');
+        turnIds.push(turnId);
+        const files = Array.from({ length: i }, (_, idx) => `file-${idx + 1}.txt`);
+        const diff = mkDiff(files);
+        const identity = {
+          workspaceId,
+          storageRef: 'ws_storage_01',
+          workSlot: 'slot_01',
+          collectionId: `col_0${i}`,
+          threadId,
+          turnId,
+          launchId: `lnch_0${i}`,
+          sandboxId: `sbx_0${i}`,
+          packageSnapshotId: `pkg_0${i}`,
+          scopeDigest: `sha256:${'2'.repeat(64)}`,
+        };
+        const result = {
+          outcome: 'candidate',
+          acceptedBase: base,
+          head: { tree: String(i).padStart(40, 'c'), manifest: '3'.repeat(40) },
+          collectedAt: now,
+        };
+        wsDb.sqlite
+          .prepare(
+            `INSERT INTO workspace_snapshot_collections (
+               workspace_id, storage_ref, work_slot, collection_id,
+               schema_version, identity_json, result_json, candidate, is_link, change_set_id
+             ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 1, NULL)`
+          )
+          .run(
+            workspaceId,
+            'ws_storage_01',
+            'slot_01',
+            `col_0${i}`,
+            JSON.stringify(identity),
+            JSON.stringify(result),
+            diff
+          );
+      }
+
+      let candidateBlobsLoaded = 0;
+      const countingTx: StorageReadTx = {
+        get: <T>(sql: string, ...params: unknown[]) => {
+          const row = wsDb.sqlite.prepare(sql).get(...params) as T | undefined;
+          if (
+            row &&
+            typeof row === 'object' &&
+            'candidate' in row &&
+            (row as { candidate?: unknown }).candidate != null
+          ) {
+            candidateBlobsLoaded += 1;
+          }
+          return row;
+        },
+        all: <T>(sql: string, ...params: unknown[]) => {
+          const rows = wsDb.sqlite.prepare(sql).all(...params) as T[];
+          for (const row of rows) {
+            if (
+              row &&
+              typeof row === 'object' &&
+              'candidate' in row &&
+              (row as { candidate?: unknown }).candidate != null
+            ) {
+              candidateBlobsLoaded += 1;
+            }
+          }
+          return rows;
+        },
+      };
+
+      const latestTurnId = turnIds[4]!;
+      const count = countTurnCollectedFilesInTx(
+        countingTx,
+        workspaceId,
+        threadId,
+        latestTurnId,
+        () => true
+      );
+      expect(count).toBe(1);
+      // 1 for the current Turn's candidate + at most 1 for the single nearest prior candidate = 2 total.
+      expect(candidateBlobsLoaded).toBe(2);
+    } finally {
+      wsDb.sqlite.close();
+    }
   });
 });

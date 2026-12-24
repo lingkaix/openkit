@@ -1772,13 +1772,14 @@ function computeTurnAttribution(
   if (current.outcome === 'no_new_head') {
     return { turnAttribution: 'exact', turnChangedPaths: [] };
   }
+  // Read lightweight metadata first so older candidate blobs are never loaded into memory (N6-B1).
   const priorRows = tx.all<{
+    readonly rowid: number;
     readonly schemaVersion: unknown;
     readonly identity_json: string;
     readonly result_json: string;
-    readonly candidate: Buffer | null;
   }>(
-    `SELECT schema_version AS schemaVersion, identity_json, result_json, candidate
+    `SELECT rowid, schema_version AS schemaVersion, identity_json, result_json
      FROM workspace_snapshot_collections
      WHERE workspace_id = ?
        AND storage_ref = ?
@@ -1810,16 +1811,26 @@ function computeTurnAttribution(
         current.acceptedBase &&
         priorBase.success &&
         sameWorkspaceSnapshot(priorBase.data, current.acceptedBase) &&
-        priorOutcome === 'candidate' &&
-        prior.candidate
+        priorOutcome === 'candidate'
       ) {
-        priorCandidateFingerprints = parseWorkspaceCandidateDiff(prior.candidate).pathFingerprints;
-        try {
-          priorThreadId = readRetainedV1(prior, () =>
-            WorkspaceCollectionIdentitySchema.parse(JSON.parse(prior.identity_json))
-          ).threadId;
-        } catch {
-          priorThreadId = null;
+        const blobRow = tx.get<{ readonly candidate: Buffer | null }>(
+          `SELECT candidate
+           FROM workspace_snapshot_collections
+           WHERE workspace_id = ? AND rowid = ?`,
+          workspaceId,
+          prior.rowid
+        );
+        if (blobRow?.candidate) {
+          priorCandidateFingerprints = parseWorkspaceCandidateDiff(
+            blobRow.candidate
+          ).pathFingerprints;
+          try {
+            priorThreadId = readRetainedV1(prior, () =>
+              WorkspaceCollectionIdentitySchema.parse(JSON.parse(prior.identity_json))
+            ).threadId;
+          } catch {
+            priorThreadId = null;
+          }
         }
       }
       // If an accept moved acceptedBase in between (or prior was 'empty'), the preceding state
