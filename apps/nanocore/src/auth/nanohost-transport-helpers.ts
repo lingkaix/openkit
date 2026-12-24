@@ -22,8 +22,7 @@ import {
   type TargetPublicationBarrier,
   type TargetPublicationToken,
 } from '../storage/nanohost-transport-utils.js';
-import { nanoHostConnectionAnswers } from './nanohost-physical-connections.js';
-import { getNanoHostTransportTokenOffMain } from './nanohost-transport-native.js';
+import { admitOneAtATime, nanoHostConnectionAnswers } from './nanohost-physical-connections.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
 
@@ -40,18 +39,6 @@ export async function readFencingTarget(
     timeoutMs: FENCING_READ_TIMEOUT_MS,
   });
   return target ?? undefined;
-}
-
-export async function readFencingToken(
-  storage: AdmittedNanoHostTransportStorage,
-  tokenId: string
-): Promise<NanoHostTransportTokenRecord | null> {
-  if (!storage.dataRoot) {
-    throw new Error('NanoHost transport storage is unavailable.');
-  }
-  return getNanoHostTransportTokenOffMain(storage.dataRoot, tokenId, {
-    timeoutMs: FENCING_READ_TIMEOUT_MS,
-  });
 }
 
 export interface AdmissionPublicationTracker {
@@ -145,9 +132,12 @@ export interface SessionRecordLike {
   receiptStoreId: string;
   revokedSynchronously: boolean;
   closeOccurrenceKey: string | null;
+  readonly physicalConnection: object;
+  readonly role: string;
 }
 
 export function createNanoHostSessionAuthorityExtensions<RecordType extends SessionRecordLike>(
+  sessions: ReadonlyMap<string, RecordType>,
   sessionsByConnection: WeakMap<object, RecordType>
 ) {
   let publicationBarrier: TargetPublicationBarrier | undefined;
@@ -190,6 +180,12 @@ export function createNanoHostSessionAuthorityExtensions<RecordType extends Sess
   return {
     revokeRecordSynchronously,
     methods: {
+      authoritativeConnection(identityId: string): object | null {
+        for (const record of sessions.values())
+          if (record.role === 'authoritative' && record.identityId === identityId)
+            return record.physicalConnection;
+        return null;
+      },
       connectionId(physicalConnection: object): string | null {
         return sessionsByConnection.get(physicalConnection)?.connectionId ?? null;
       },
@@ -217,6 +213,19 @@ export function createNanoHostSessionAuthorityExtensions<RecordType extends Sess
   };
 }
 
+/** Tells whether a Host can have the place, and frees it from a connection that is dead without a word. */
+async function placeIsFree(
+  authority: NanoHostTransportSessionAuthority,
+  identityId: string
+): Promise<boolean> {
+  const current = authority.authoritativeConnection(identityId) as Http2Session | null;
+  if (!current) return true;
+  if (await nanoHostConnectionAnswers(current)) return false;
+  current.destroy();
+  await authority.closePhysicalConnection(current);
+  return true;
+}
+
 /** Storage adapter slice required after a transport token and physical connection are verified. */
 export interface AdmittedTransportAllocationStorage {
   readCurrent(
@@ -241,8 +250,20 @@ export interface AdmittedTransportAllocationStorage {
   ): Promise<unknown>;
 }
 
-/** Completes generation allocation, re-check, and session admission in one single-owner Hosts helper. */
-export async function completeAdmittedTransportAllocation(
+/**
+ * Completes generation allocation, re-check, and session admission in one single-owner Hosts helper.
+ *
+ * A new generation ends the stored one, and a Host whose generation ended loses its Epoch and its Workers.
+ * So the connection that works is asked first, and nothing is stored for a connection beside one that answers.
+ */
+export function completeAdmittedTransportAllocation(
+  ...admission: Parameters<typeof takeFreePlace>
+): ReturnType<typeof takeFreePlace> {
+  const [, authority] = admission;
+  return admitOneAtATime(authority, () => takeFreePlace(...admission));
+}
+
+async function takeFreePlace(
   storage: AdmittedTransportAllocationStorage,
   authority: NanoHostTransportSessionAuthority,
   verified: NanoHostTransportTokenRecord,
@@ -256,11 +277,14 @@ export async function completeAdmittedTransportAllocation(
       readonly identityId: string;
       readonly deploymentId: string;
       readonly connectionGeneration: number;
-      readonly role: 'authoritative' | 'candidate';
-      readonly mayCarryWork: boolean;
     }
-  | { readonly ok: false; readonly reason: 'rejected' }
+  | { readonly ok: false; readonly reason: 'rejected' | 'host_connected' }
 > {
+  const connectionClosed = () => connection.destroyed || connection.closed;
+  if (!(await placeIsFree(authority, verified.ownerNanoHostIdentityId))) {
+    return { ok: false, reason: 'host_connected' };
+  }
+  if (connectionClosed()) return { ok: false, reason: 'rejected' };
   const targetId = request.targetId?.trim() || verified.ownerNanoHostIdentityId;
   const observedAt = (request.now ?? new Date()).toISOString();
   const { target, allocationId, closeDisconnected, finishAllocationPublication } =
@@ -297,7 +321,6 @@ export async function completeAdmittedTransportAllocation(
       closeIdentity
     );
   };
-  const connectionClosed = () => connection.destroyed || connection.closed;
   const closePhysicalAllocation = () => {
     const observedAuthorityGeneration = authoritativeGeneration();
     const closeIdentity: ExactCloseIdentity = {
@@ -383,27 +406,17 @@ export async function completeAdmittedTransportAllocation(
     },
   });
 
-  if (session.role !== 'authoritative' && session.role !== 'candidate') {
+  if (session.role !== 'authoritative') {
     await closeAllocated();
     return { ok: false, reason: 'rejected' };
   }
 
   finishAllocationPublication?.();
-  const { predecessor } = session;
-  if (predecessor && !(await nanoHostConnectionAnswers(predecessor as Http2Session))) {
-    (predecessor as Http2Session).destroy();
-    // The place is free at once. The close event joins the same publication and reports its failure.
-    void (async () => authority.closePhysicalConnection(predecessor))().catch(() => {});
-  }
-  const mayCarryWork = authority.mayCarryWork(physicalConnection);
-
   return {
     ok: true,
     tokenId: verified.tokenId,
     identityId: verified.ownerNanoHostIdentityId,
     deploymentId: verified.deploymentId,
     connectionGeneration: session.connectionGeneration,
-    role: mayCarryWork ? 'authoritative' : 'candidate',
-    mayCarryWork,
   };
 }

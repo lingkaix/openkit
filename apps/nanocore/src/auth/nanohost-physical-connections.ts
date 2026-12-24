@@ -1,10 +1,26 @@
 import type { Http2Session } from 'node:http2';
 
-/** How long an earlier connection has to answer when a newer one of the same Host waits. */
+/** How long the working connection has to answer when another one asks for its place. */
 const ANSWER_LIMIT_MS = 2_000;
 
 /** Native HTTP/2 sessions created by the Node server accept path. */
 const nativePhysicalConnections = new WeakMap<object, boolean>();
+
+/** The admission that runs now, for each owner of the connections. */
+const admissions = new WeakMap<object, Promise<unknown>>();
+
+/** Runs one admission after the other, so that two new connections cannot both find the place free. */
+export function admitOneAtATime<Result>(
+  owner: object,
+  admit: () => Promise<Result>
+): Promise<Result> {
+  const admission = (admissions.get(owner) ?? Promise.resolve()).then(admit);
+  admissions.set(
+    owner,
+    admission.catch(() => {})
+  );
+  return admission;
+}
 
 /** Brands a native HTTP/2 session object on first accept if not already tracked. */
 export function markNanoHostPhysicalConnection(session: object): void {

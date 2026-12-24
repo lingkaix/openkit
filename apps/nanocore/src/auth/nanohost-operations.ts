@@ -653,15 +653,13 @@ export function createNanoHostOperationImplementations({
             writeDisposition: 'replace',
           });
         } catch (error) {
-          if (sessionAuthority) {
-            await abortNanoHostTransportRotation(storage, sessionAuthority, {
-              administratorTransport: writer,
-              auditActorUserId: actor.id,
-              predecessorTokenId: rotated.rotatedRecord.tokenId,
-              successorSink: configuredSink(config, targetSlot),
-              successorTokenId: rotated.tokenId,
-            });
-          }
+          await abortNanoHostTransportRotation(storage, {
+            administratorTransport: writer,
+            auditActorUserId: actor.id,
+            predecessorTokenId: rotated.rotatedRecord.tokenId,
+            successorSink: configuredSink(config, targetSlot),
+            successorTokenId: rotated.tokenId,
+          });
           throw error;
         }
 
@@ -693,13 +691,6 @@ export function createNanoHostOperationImplementations({
     'nanohost.token-rotation-abort': async (input, context) => {
       const { storage, writer } = await requireNanoHostEnvironment();
       const config = requireNanoHostConfig();
-      if (!sessionAuthority) {
-        return failure(
-          'NanoHost session authority is unavailable.',
-          'nanohost_transport_unavailable',
-          503
-        );
-      }
       const successor = await readToken(storage, input.tokenId);
       if (
         !successor?.predecessorTokenId ||
@@ -722,7 +713,6 @@ export function createNanoHostOperationImplementations({
       }
       const aborted = await abortNanoHostTransportRotation(
         storage,
-        sessionAuthority,
         {
           administratorTransport: writer,
           auditActorUserId: context.actorRef.id,

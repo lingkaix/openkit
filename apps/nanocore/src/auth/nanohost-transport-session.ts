@@ -1,10 +1,8 @@
 /**
- * NanoHost transport session authority and predecessor fencing.
+ * NanoHost transport session authority.
  *
- * Owns process-local connection-generation admission for one configured
- * NanoHost identity: at most one authoritative generation, successor work
- * blocked until the predecessor is fenced, and late predecessor rejection
- * after fencing.
+ * Owns the process-local connection of one configured NanoHost identity: at most
+ * one connection carries work, and it carries none after it is fenced or closed.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -17,7 +15,7 @@ import type {
 import { createNanoHostSessionAuthorityExtensions } from './nanohost-transport-helpers.js';
 
 /** Role of one connection generation for a NanoHost identity. */
-export type NanoHostTransportSessionRole = 'authoritative' | 'candidate' | 'fenced' | 'rejected';
+export type NanoHostTransportSessionRole = 'authoritative' | 'fenced' | 'rejected';
 
 /** One admitted NanoHost physical connection result. */
 export interface NanoHostTransportSessionAdmission {
@@ -27,8 +25,6 @@ export interface NanoHostTransportSessionAdmission {
   readonly connectionGeneration: number;
   /** Current authority role for this generation. */
   readonly role: NanoHostTransportSessionRole;
-  /** The open connection that a candidate waits for. */
-  readonly predecessor?: object | undefined;
 }
 
 /** Result of closing one bound physical connection. */
@@ -37,7 +33,7 @@ export interface NanoHostTransportPhysicalConnectionCloseResult {
   readonly identityId: string | null;
   /** Closed generation, or null for an unknown connection. */
   readonly closedGeneration: number | null;
-  /** Promoted successor generation, when one exists. */
+  /** Generation that carries work after this close, when one exists. */
   readonly authoritativeGeneration: number | null;
   /** Process-local connection identifier revoked synchronously before close publication (W4/W7). */
   readonly connectionId?: string | null;
@@ -81,7 +77,7 @@ export interface NanoHostTransportSessionAuthority {
    * Closes and fences one exact bound physical connection.
    *
    * @param physicalConnection Native connection identity observed closed by the server.
-   * @returns Closed and promoted generation facts.
+   * @returns The closed generation, and the one that carries work now.
    */
   /** Fences and destroys bound sessions, then joins durable close publication before writer shutdown. */
   closeAllPhysicalConnections(): Promise<void>;
@@ -129,14 +125,6 @@ export interface NanoHostTransportSessionAuthority {
   ): HostTenureBinding | null;
 
   /**
-   * Records that the predecessor generation is fenced for one identity.
-   *
-   * @param identityId Configured NanoHost identity id.
-   * @param predecessorGeneration Generation that must no longer carry work.
-   */
-  fencePredecessor(identityId: string, predecessorGeneration: number): void;
-
-  /**
    * Returns whether the exact physical connection may carry work.
    *
    * @param physicalConnection Physical connection identity to evaluate.
@@ -152,25 +140,18 @@ export interface NanoHostTransportSessionAuthority {
    */
   authoritativeGeneration(identityId: string): number | null;
 
+  /** Returns the open connection that carries the work of an identity, or null when none does. */
+  authoritativeConnection(identityId: string): object | null;
+
   /**
-   * Fences the current authoritative generation without promoting a successor.
+   * Fences the current authoritative generation.
    *
    * Used by revocation, expiry, and decommission so live authoritative work is
-   * denied immediately. Pending candidates are discarded.
+   * denied immediately.
    *
    * @param identityId Configured NanoHost identity id.
    */
   fenceAuthoritative(identityId: string): void;
-
-  /**
-   * Discards a pending non-authoritative successor candidate without fencing
-   * the current authoritative generation.
-   *
-   * Used by rotation abort after the successor Token and slot are cleared.
-   *
-   * @param identityId Configured NanoHost identity id.
-   */
-  discardPendingSuccessor(identityId: string): void;
 }
 
 /** Mutable record for one identity and connection generation. */
@@ -178,7 +159,6 @@ interface SessionRecord {
   readonly identityId: string;
   readonly connectionGeneration: number;
   readonly connectionId: string;
-  readonly predecessorGeneration: number | null;
   readonly physicalConnection: object;
   targetId: string;
   deploymentId: string;
@@ -228,10 +208,8 @@ export function readNanoHostPhysicalConnectionContext(incoming: unknown): object
 /**
  * Creates the NanoHost transport session authority store.
  *
- * Enforces exactly one authoritative connection generation per configured
- * NanoHost identity. A successor is admitted as a non-authoritative candidate
- * and may carry work only after `fencePredecessor` proves the predecessor is
- * fenced.
+ * Enforces at most one authoritative connection generation per configured
+ * NanoHost identity. A connection beside a working one is rejected.
  *
  * @returns Session authority store.
  */
@@ -239,44 +217,10 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
   const sessions = new Map<string, SessionRecord>();
   const sessionsByConnection = new WeakMap<object, SessionRecord>();
   const authoritativeByIdentity = new Map<string, number>();
-  const pendingSuccessorByIdentity = new Map<string, number>();
-  const extensions = createNanoHostSessionAuthorityExtensions(sessionsByConnection);
+  const extensions = createNanoHostSessionAuthorityExtensions(sessions, sessionsByConnection);
   const { revokeRecordSynchronously } = extensions;
 
-  /** Fences a predecessor and promotes only its exact pending successor. */
-  const fenceAndPromote = (identityId: string, predecessorGeneration: number): number | null => {
-    const predecessor = sessions.get(sessionKey(identityId, predecessorGeneration));
-    if (predecessor === undefined) {
-      return authoritativeByIdentity.get(identityId) ?? null;
-    }
-    predecessor.role = 'fenced';
-    if (authoritativeByIdentity.get(identityId) === predecessorGeneration) {
-      authoritativeByIdentity.delete(identityId);
-    }
-    const successorGeneration = pendingSuccessorByIdentity.get(identityId);
-    if (successorGeneration === undefined) {
-      const nextAuthority = authoritativeByIdentity.get(identityId) ?? null;
-      revokeRecordSynchronously(predecessor, nextAuthority);
-      return nextAuthority;
-    }
-    const successor = sessions.get(sessionKey(identityId, successorGeneration));
-    if (
-      successor === undefined ||
-      successor.role !== 'candidate' ||
-      successor.predecessorGeneration !== predecessorGeneration
-    ) {
-      const nextAuthority = authoritativeByIdentity.get(identityId) ?? null;
-      revokeRecordSynchronously(predecessor, nextAuthority);
-      return nextAuthority;
-    }
-    successor.role = 'authoritative';
-    authoritativeByIdentity.set(identityId, successorGeneration);
-    pendingSuccessorByIdentity.delete(identityId);
-    revokeRecordSynchronously(predecessor, successorGeneration);
-    return successorGeneration;
-  };
-
-  /** Closes one exact connection and applies predecessor promotion. */
+  /** Fences one exact connection and tells which generation carries work after it. */
   const closePhysicalConnection = (
     physicalConnection: object
   ): NanoHostTransportPhysicalConnectionCloseResult => {
@@ -290,33 +234,11 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
         originalOccurrenceKey: null,
       };
     }
-    if (record.role === 'fenced' || record.role === 'rejected') {
-      const authoritativeGeneration = authoritativeByIdentity.get(record.identityId) ?? null;
-      const originalOccurrenceKey = revokeRecordSynchronously(record, authoritativeGeneration);
-      return {
-        authoritativeGeneration,
-        closedGeneration: record.connectionGeneration,
-        identityId: record.identityId,
-        connectionId: record.connectionId,
-        originalOccurrenceKey,
-      };
+    record.role = 'fenced';
+    if (authoritativeByIdentity.get(record.identityId) === record.connectionGeneration) {
+      authoritativeByIdentity.delete(record.identityId);
     }
-    if (record.role === 'candidate') {
-      record.role = 'fenced';
-      if (pendingSuccessorByIdentity.get(record.identityId) === record.connectionGeneration) {
-        pendingSuccessorByIdentity.delete(record.identityId);
-      }
-      const authoritativeGeneration = authoritativeByIdentity.get(record.identityId) ?? null;
-      const originalOccurrenceKey = revokeRecordSynchronously(record, authoritativeGeneration);
-      return {
-        authoritativeGeneration,
-        closedGeneration: record.connectionGeneration,
-        identityId: record.identityId,
-        connectionId: record.connectionId,
-        originalOccurrenceKey,
-      };
-    }
-    const authoritativeGeneration = fenceAndPromote(record.identityId, record.connectionGeneration);
+    const authoritativeGeneration = authoritativeByIdentity.get(record.identityId) ?? null;
     const originalOccurrenceKey = revokeRecordSynchronously(record, authoritativeGeneration);
     return {
       authoritativeGeneration,
@@ -365,7 +287,6 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
   return {
     admit(input) {
       const authoritative = authoritativeByIdentity.get(input.identityId);
-      const predecessorGeneration = authoritative ?? null;
       const rejected = (): NanoHostTransportSessionAdmission => ({
         connectionGeneration: input.connectionGeneration,
         identityId: input.identityId,
@@ -385,14 +306,7 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
           session.identityId === input.identityId &&
           session.connectionGeneration >= input.connectionGeneration
       );
-      if (sameOrNewerGenerationWasSeen || sessions.has(key)) {
-        return rejected();
-      }
-      if (authoritative !== undefined && input.connectionGeneration <= authoritative) {
-        return rejected();
-      }
-      const pending = pendingSuccessorByIdentity.get(input.identityId);
-      if (pending !== undefined) {
+      if (authoritative !== undefined || sameOrNewerGenerationWasSeen) {
         return rejected();
       }
       const record = storeSession(sessions, key, {
@@ -407,15 +321,10 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
         revokedSynchronously: false,
         closeOccurrenceKey: null,
         onClose: input.onClose,
-        predecessorGeneration,
-        role: authoritative === undefined ? 'authoritative' : 'candidate',
+        role: 'authoritative',
       });
       sessionsByConnection.set(input.physicalConnection, record);
-      if (record.role === 'authoritative') {
-        authoritativeByIdentity.set(input.identityId, input.connectionGeneration);
-      } else {
-        pendingSuccessorByIdentity.set(input.identityId, input.connectionGeneration);
-      }
+      authoritativeByIdentity.set(input.identityId, input.connectionGeneration);
       const connection = input.physicalConnection as {
         once(event: 'close', listener: () => void): unknown;
       };
@@ -428,8 +337,7 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
           console.error('NanoHost physical close publication failed.', error);
         }
       });
-      const predecessor = sessions.get(sessionKey(input.identityId, predecessorGeneration ?? 0));
-      return { ...toAdmission(record), predecessor: predecessor?.physicalConnection };
+      return toAdmission(record);
     },
 
     closePhysicalConnection: closeAndPublish,
@@ -460,38 +368,17 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
 
     ...extensions.methods,
 
-    fencePredecessor(identityId, predecessorGeneration) {
-      fenceAndPromote(identityId, predecessorGeneration);
-    },
-
     fenceAuthoritative(identityId) {
       const authoritative = authoritativeByIdentity.get(identityId);
-      if (authoritative === undefined) {
-        pendingSuccessorByIdentity.delete(identityId);
-        return;
-      }
-
+      if (authoritative === undefined) return;
       const record = sessions.get(sessionKey(identityId, authoritative));
       if (record !== undefined) {
         record.role = 'fenced';
       }
       authoritativeByIdentity.delete(identityId);
-      pendingSuccessorByIdentity.delete(identityId);
       if (record !== undefined) {
         revokeRecordSynchronously(record, null);
       }
-    },
-
-    discardPendingSuccessor(identityId) {
-      const pending = pendingSuccessorByIdentity.get(identityId);
-      if (pending === undefined) {
-        return;
-      }
-      const record = sessions.get(sessionKey(identityId, pending));
-      if (record !== undefined && record.role === 'candidate') {
-        record.role = 'rejected';
-      }
-      pendingSuccessorByIdentity.delete(identityId);
     },
 
     mayCarryWork(physicalConnection) {

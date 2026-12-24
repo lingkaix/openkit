@@ -54,13 +54,11 @@ async function workingTask(core: Core, host: OutsideHost, threadId?: string) {
   return { task, worker };
 }
 
-/** Another process tries to be the Host. The one that works then connects again, as a real Host does. */
+/** Another process tries to be the Host. The one that works notices nothing: a real Host ends with all its work when Core refuses its exchange. */
 async function isRefusedBeside(host: OutsideHost, other: OutsideHost) {
   await expect(other.connect()).rejects.toThrow(refused);
   await pause(1000);
-  if (!host.failure) return;
-  await host.disconnect();
-  await host.connect();
+  expect(host.failure).toBeUndefined();
 }
 
 /** Tries it for longer than Core waits for a silent Host. */
@@ -122,6 +120,22 @@ describe('a Host whose connection died without a word to Core', () => {
 });
 
 describe('a second process with the credential of the Host', () => {
+  it('gets no place when both come at the same time, and the one with the place works', async () => {
+    // A-FLT-22, A-FLT-24
+    const { workspaceId, owner } = seed.team;
+    seed.needHost();
+    const { core, host } = await openBeforeTheHost(seed);
+    const processes = [host, host.another()];
+    const starts = await Promise.allSettled(processes.map((process) => process.connect()));
+    expect(starts.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+
+    const working = processes[starts.findIndex(({ status }) => status === 'fulfilled')];
+    if (!working) throw new Error('No process has the place.');
+    const task = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, working, task, owner)).status).toBe('completed');
+    expect(working.failure).toBeUndefined();
+  }, 120_000);
+
   it('gets no work while the first one works, and does not end the work of it', async () => {
     // A-FLT-22, A-FLT-24
     const { workspaceId, owner } = seed.team;

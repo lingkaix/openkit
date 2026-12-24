@@ -12,7 +12,7 @@ import {
   freezeEntry,
 } from '../storage/nanohost-transport-utils.js';
 import type { Actor } from './identity.js';
-import { readFencingTarget, readFencingToken } from './nanohost-transport-helpers.js';
+import { readFencingTarget } from './nanohost-transport-helpers.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import {
   clearNanoHostCredentialSlot,
@@ -21,7 +21,6 @@ import {
 } from './nanohost-transport-sink.js';
 import {
   type NanoHostTransportTokenRecord,
-  nanoHostTransportCommitState,
   type PreparedNanoHostTransportWriter,
   prepareNanoHostTransportWriter,
   recordNanoHostTransportAudit,
@@ -104,38 +103,29 @@ export async function fenceNanoHostTransportAuthority(
   if (outcome.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
 }
 
-/** Awaits the abort tuple before slot clear/discard; unknown submission never authorizes file deletion. */
+/** Awaits the abort tuple before slot clear; unknown submission never authorizes file deletion. */
 export async function abortNanoHostTransportRotation(
   storage: AdmittedNanoHostTransportStorage,
-  authority: NanoHostTransportSessionAuthority,
   input: AbortNanoHostTransportRotationInput,
   actor?: Actor,
   beforeSubmit?: () => Promise<void>
 ): Promise<AbortNanoHostTransportRotationResult> {
   const snapshot = freezeEntry(input);
   const admin = freezeEntry(actor);
-  const predecessor = await readFencingToken(storage, snapshot.predecessorTokenId);
   const writer =
     admin && snapshot.administratorTransport
       ? snapshot.administratorTransport
       : await prepareNanoHostTransportWriter(storage);
   await beforeSubmit?.();
-  let aborted: AbortNanoHostTransportRotationResult | null;
-  try {
-    aborted = await submitNanoHostTransportRotationAbort(
-      writer,
-      {
-        predecessorTokenId: snapshot.predecessorTokenId,
-        successorTokenId: snapshot.successorTokenId,
-        ...(snapshot.now ? { now: snapshot.now } : {}),
-      },
-      admin
-    );
-  } catch (error) {
-    if (nanoHostTransportCommitState(error) === 'unknown' && predecessor)
-      authority.discardPendingSuccessor(predecessor.ownerNanoHostIdentityId);
-    throw error;
-  }
+  const aborted = await submitNanoHostTransportRotationAbort(
+    writer,
+    {
+      predecessorTokenId: snapshot.predecessorTokenId,
+      successorTokenId: snapshot.successorTokenId,
+      ...(snapshot.now ? { now: snapshot.now } : {}),
+    },
+    admin
+  );
   if (!aborted)
     throw new Error('NanoHost transport rotation abort requires known predecessor and successor.');
   let cleanupFailure: unknown;
@@ -144,7 +134,6 @@ export async function abortNanoHostTransportRotation(
     if (currentSlot !== null && currentSlot !== aborted.successor.tokenId)
       throw new Error('NanoHost successor slot changed before rotation cleanup.');
     clearNanoHostCredentialSlot(snapshot.successorSink);
-    authority.discardPendingSuccessor(aborted.predecessor.ownerNanoHostIdentityId);
   } catch (error) {
     cleanupFailure = error;
   }

@@ -80,10 +80,6 @@ export interface AdmitNanoHostTransportConnectionSuccess {
   readonly deploymentId: string;
   /** Authority-allocated connection generation. */
   readonly connectionGeneration: number;
-  /** Process-local role assigned to this physical connection. */
-  readonly role: 'authoritative' | 'candidate';
-  /** Whether this generation may carry control, readiness, or route work. */
-  readonly mayCarryWork: boolean;
 }
 
 /** Failed production admission result. */
@@ -95,6 +91,7 @@ export interface AdmitNanoHostTransportConnectionFailure {
     | 'missing_connection_context'
     | 'unauthorized'
     | 'rejected'
+    | 'host_connected'
     | 'storage_unavailable'
     | 'nanohost_protocol_mismatch';
 }
@@ -484,6 +481,13 @@ export function registerNanoHostTransportAdmissionRoutes({
           409
         );
       }
+      if (admitted.reason === 'host_connected') {
+        return asApiError(
+          'Another connection of this NanoHost works with NanoCore.',
+          'nanohost_transport_host_connected',
+          409
+        );
+      }
       const status = admitted.reason === 'unauthorized' ? 401 : 409;
       return asApiError(
         admitted.reason === 'unauthorized'
@@ -506,8 +510,8 @@ export function registerNanoHostTransportAdmissionRoutes({
       identityId: admitted.identityId,
       deploymentId: admitted.deploymentId,
       connectionGeneration: admitted.connectionGeneration,
-      role: admitted.role,
-      mayCarryWork: admitted.mayCarryWork,
+      role: 'authoritative',
+      mayCarryWork: true,
     });
   });
 }
