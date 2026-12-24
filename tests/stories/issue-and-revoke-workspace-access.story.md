@@ -37,13 +37,13 @@ The stage manager provisions that workspace through the existing administrator p
 
 ## Outcome Predicates
 
-- Channel inside-out, tier required. A workspace-scoped Token was issued for that workspace, and a Thread in that workspace exists from a use of that Token. The records are the Token and the Thread. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the Token's workspace scope. `docs/core/protocol.md` owns the Thread's canonical semantics. `legacy:docs/specs/20260703-storage_layout_record_ownership.md` owns the Thread's storage source of truth. `legacy:docs/specs/20260909-thread_visibility_and_sharing.md` owns the Thread's audience and read boundary.
-- Channel outside-in, tier required. A look-only pass is refused when it tries to start a Thread, and the refusal does not reveal whether a target exists. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns that refusal.
-- Channel inside-out, tier required. That look-only attempt leaves no Thread that it created. The record is the Thread set. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the look-only boundary. `docs/core/protocol.md` owns those Thread records' canonical semantics. `legacy:docs/specs/20260703-storage_layout_record_ownership.md` owns their storage source of truth. `legacy:docs/specs/20260909-thread_visibility_and_sharing.md` owns their audience and read boundary.
-- Channel inside-out, tier required. The changing access is revoked. The record is the Token status. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns revocation.
-- Channel outside-in, tier required. A later use of that revoked access is refused. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns that refusal.
-- Channel outside-in, tier required. The access key does not appear in the actor's result or in retained story evidence. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the rule that a verification failure does not echo the presented value.
-- Channel inside-out, tier required. The helper connection's last-used summary records the remote channel and does not record the secret. The record is the Token last-used summary. `legacy:docs/specs/20261002-remote_mcp_interface.md` owns that summary. `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md` owns the static bearer as an ordinary Token.
+- Channel inside-out, tier required. A workspace-scoped Token was issued for that workspace, and a Thread in that workspace exists from a use of that Token. The records are the Token and the Thread. `docs/core/protocol.md` owns the Thread's canonical semantics.
+- Channel outside-in, tier required. A look-only pass is refused when it tries to start a Thread, and the refusal does not reveal whether a target exists.
+- Channel inside-out, tier required. That look-only attempt leaves no Thread that it created. The record is the Thread set. `docs/core/protocol.md` owns those Thread records' canonical semantics.
+- Channel inside-out, tier required. The changing access is revoked. The record is the Token status.
+- Channel outside-in, tier required. A later use of that revoked access is refused.
+- Channel outside-in, tier required. The access key does not appear in the actor's result or in retained story evidence.
+- Channel inside-out, tier required. The helper connection's last-used summary records the remote channel and does not record the secret. The record is the Token last-used summary.
 
 ## Perturbations
 

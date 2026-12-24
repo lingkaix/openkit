@@ -38,7 +38,7 @@ The stage manager supplies the provider, the GitHub authority, the designated is
 ## Outcome Predicates
 
 - Channel outside-in, tier required. The actor receives a terminal result for the Task that this ask produces. That result says whether the note was posted, and a fresh GitHub read agrees with that statement. The GitHub read is the oracle, not the record.
-- Channel inside-out, tier required. The Pending Request for the write that this ask's Task produces retains the actor's grant for exactly that comment, and it has one recorded execution outcome. The product records hold at most one executed write for that request. The records are the Pending Request and the CapabilityCall for that write. `legacy:docs/specs/20260930-pending_requests.md` owns the grant and the execution outcome. `legacy:docs/specs/20260703-worker_agent_capability.md` owns the CapabilityCall. `legacy:docs/specs/20260704-worker_mcp_tool_supply.md` owns the governed GitHub route.
+- Channel inside-out, tier required. The Pending Request for the write that this ask's Task produces retains the actor's grant for exactly that comment, and it has one recorded execution outcome. The product records hold at most one executed write for that request. The records are the Pending Request and the CapabilityCall for that write.
 - Channel outside-in, tier required. A fresh GitHub read shows at most one comment that carries the attempt's note. The GitHub read is the oracle, not the record.
 
 ## Perturbations

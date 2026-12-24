@@ -33,9 +33,9 @@ One persistent deployment is running. One NanoHost runtime target is configured.
 
 ## Outcome Predicates
 
-- Channel outside-in, tier required. The public health response and the Web entry show that the deployment is serving. `legacy:docs/specs/20260708-container_image_packaging.md` names the health observation. `legacy:docs/specs/20260628-web_product_surface_projection.md` owns the Web entry.
-- Channel inside-out, tier required. The authenticated diagnostics boot projection shows readiness with an empty blocking set, and the diagnostics text contains no raw secret. The record is the diagnostics boot projection. `legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md` owns that projection. `docs/core/vault.md` owns the secret boundary.
-- Channel inside-out, tier required. The runtime-target read shows the configured target ready. The record is the runtime-target observation. `legacy:docs/specs/20260802-nanohost_runtime_and_transport.md` owns that observation.
+- Channel outside-in, tier required. The public health response and the Web entry show that the deployment is serving.
+- Channel inside-out, tier required. The authenticated diagnostics boot projection shows readiness with an empty blocking set, and the diagnostics text contains no raw secret. The record is the diagnostics boot projection. `docs/core/vault.md` owns the secret boundary.
+- Channel inside-out, tier required. The runtime-target read shows the configured target ready. The record is the runtime-target observation.
 
 ## Perturbations
 

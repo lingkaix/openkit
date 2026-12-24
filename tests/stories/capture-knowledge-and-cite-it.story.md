@@ -37,9 +37,9 @@ The stage manager supplies that synthetic source through the private parameter f
 
 ## Outcome Predicates
 
-- Channel outside-in, tier required. The answer cites that same entry. The answer is an assistant message. `legacy:docs/specs/20260704-chat_mode_assistant.md` owns that message.
-- Channel inside-out, tier required. The cited entry is in the published revision and retains a source reference to the saved source. An authorized actor published that revision. The model that produced the candidate did not publish it. The records are the published Knowledge revision and the Knowledge Source. `legacy:docs/specs/20260909-knowledge_notebook_editing.md` owns publication. `legacy:docs/specs/20260702-knowledge_store_governance_rules.md` owns the source reference.
-- Channel inside-out, tier required. The completed answer's assistant-message Item is on the addressed Thread and cites that published entry. The record is that Item. `legacy:docs/specs/20260704-chat_mode_assistant.md` owns that Item. `legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md` owns the citation.
+- Channel outside-in, tier required. The answer cites that same entry. The answer is an assistant message.
+- Channel inside-out, tier required. The cited entry is in the published revision and retains a source reference to the saved source. An authorized actor published that revision. The model that produced the candidate did not publish it. The records are the published Knowledge revision and the Knowledge Source.
+- Channel inside-out, tier required. The completed answer's assistant-message Item is on the addressed Thread and cites that published entry. The record is that Item.
 
 ## Perturbations
 
