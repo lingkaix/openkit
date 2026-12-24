@@ -68,6 +68,7 @@ async function setupVaultFixture(): Promise<{
   const localActor: Actor = { kind: 'local', userId: ownerUserId };
   const context: AdmittedOperationContext = {
     kind: 'public',
+    modelRole: null,
     actor: localActor,
     actorRef: { kind: 'user', id: ownerUserId },
     caller: { kind: 'user', userId: ownerUserId, isDeploymentAdministrator: true },

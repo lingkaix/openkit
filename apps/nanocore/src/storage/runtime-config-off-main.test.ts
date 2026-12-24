@@ -467,6 +467,7 @@ describe('Serving configuration file operations execute off Main via the shared 
           },
           {
             kind: 'public',
+            modelRole: null,
             actor,
             actorRef: { kind: 'user', id: adminId },
             caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true },

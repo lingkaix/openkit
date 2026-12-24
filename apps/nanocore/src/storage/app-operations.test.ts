@@ -27,6 +27,7 @@ beforeEach(() => {
   operations = createKernelOperations(dataRoot, () => false);
   caller = {
     kind: 'public',
+    modelRole: null,
     actor: { kind: 'session', userId },
     actorRef: { kind: 'user', id: userId },
     caller: { kind: 'user', userId, isDeploymentAdministrator: false },

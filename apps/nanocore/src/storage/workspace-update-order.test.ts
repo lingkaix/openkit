@@ -69,6 +69,7 @@ function makeAdminContext(
   const actor = { kind: 'user' as const, id: userId };
   return {
     kind: 'public',
+    modelRole: null,
     delivery: 'human',
     actor: {
       userId,

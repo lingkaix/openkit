@@ -318,7 +318,10 @@ function ownDecisions() {
         validateOutput: (value: unknown) => value as { readonly revision: number | null },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: ({ tx, ownerTx }, input) => {
+        handler: (
+          { tx, ownerTx },
+          input: { readonly mode?: 'read' | 'refuse' | 'mutate-owner' | 'commit-core' | undefined }
+        ) => {
           if (input.mode === 'mutate-owner') {
             ownerTx?.get('UPDATE control_workspaces SET revision = revision + 1 RETURNING 1');
           }
@@ -423,7 +426,7 @@ it('Correction A4: lets a whileFrozen Core write read ONLY that exact held Works
   await reader.withWorkspaceFreeze(fixture.workspaceId, async () => {
     // 1. A Core write with whileFrozen === readsOwnerOf reads the held Workspace and leaves NO -wal/-shm.
     const seen = await decideWithOwner({ mode: 'read' });
-    expect(seen.value.revision).toBeGreaterThan(0);
+    expect((seen.value as { readonly revision: number }).revision).toBeGreaterThan(0);
     expect(existsSync(`${wsPath}-wal`)).toBe(false);
     expect(existsSync(`${wsPath}-shm`)).toBe(false);
 

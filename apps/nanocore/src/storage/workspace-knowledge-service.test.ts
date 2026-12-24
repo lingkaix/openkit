@@ -71,6 +71,7 @@ function makeContext(
 ): AdmittedOperationContext {
   return {
     kind: 'public',
+    modelRole: null,
     actor: {
       kind: 'session',
       sessionId: allocateEntityId('auth'),

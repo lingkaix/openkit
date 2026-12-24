@@ -89,6 +89,7 @@ async function openWorkspace() {
   });
   const context = {
     kind: 'public',
+    modelRole: null,
     delivery: 'human',
     actor: { kind: 'local', userId, role: 'admin' },
     actorRef: { kind: 'user', id: userId },

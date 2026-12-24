@@ -19,6 +19,7 @@ beforeEach(() => {
   const tokenId = allocateEntityId('tok');
   caller = {
     kind: 'public',
+    modelRole: null,
     authentication: { credentialKind: 'token', credentialId: tokenId },
     actor: { kind: 'token', userId, tokenScope: 'server-admin', tokenId },
     actorRef: { kind: 'user', id: userId },
@@ -75,6 +76,7 @@ it('A-PRT-102: create and instantiate use distinct app identities for one reques
 it('a member without delegated Supply authority cannot publish or replay a template', async () => {
   const member: AdmittedOperationContext = {
     kind: 'public',
+    modelRole: null,
     actor: { kind: 'session', userId },
     actorRef: { kind: 'user', id: userId },
     caller: { kind: 'user', userId, isDeploymentAdministrator: false },
@@ -254,6 +256,7 @@ it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without pu
   expect(await ops['catalog.light-app-export']({ workspaceId, entryId }, caller)).toEqual(history);
   caller = {
     kind: 'public',
+    modelRole: null,
     actor: { kind: 'session', userId },
     actorRef: { kind: 'user', id: userId },
     caller: { kind: 'user', userId, isDeploymentAdministrator: false },

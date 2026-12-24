@@ -62,6 +62,7 @@ beforeEach(async () => {
   const requestId = randomUUID();
   context = {
     kind: 'worker',
+    modelRole: 'worker',
     actor: actorRef,
     actorRef,
     caller,

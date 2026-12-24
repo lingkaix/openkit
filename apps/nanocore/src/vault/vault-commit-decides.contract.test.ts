@@ -104,6 +104,7 @@ beforeEach(async () => {
   await vault.unlock({ masterKey: MASTER_KEY });
   context = {
     kind: 'public',
+    modelRole: null,
     actor: { kind: 'local', userId },
     actorRef: { kind: 'user', id: userId },
     caller: { kind: 'user', userId, isDeploymentAdministrator: true },

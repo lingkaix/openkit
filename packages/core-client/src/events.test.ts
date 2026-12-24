@@ -4,6 +4,7 @@ import {
   type EventSourceLike,
   subscribeTurnEvents,
   subscribeWorkspaceTurnOutcomes,
+  type TurnOutcomeStreamEvent,
 } from './index.js';
 
 const workspaceId = allocateEntityId('ws');
@@ -361,7 +362,7 @@ it('N8-A1: resets the outcome stream cursor downward on a lower primed cursor af
   });
 
   const controller = new AbortController();
-  const received = [];
+  const received: TurnOutcomeStreamEvent[] = [];
   for await (const event of subscribeWorkspaceTurnOutcomes({
     baseUrl: 'https://core.test',
     workspaceId,

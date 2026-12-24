@@ -154,7 +154,7 @@ describe('#978 Cascade blast-radius contract', () => {
     );
 
     // Keep the Worker alive with a pending question so we have a live Thread + Turn + Worker + PendingRequest.
-    let releaseWorker: (() => void) | null = null;
+    let releaseWorker = (): void => undefined;
     const workerHeld = new Promise<void>((resolve) => {
       releaseWorker = resolve;
     });
@@ -272,7 +272,7 @@ describe('#978 Cascade blast-radius contract', () => {
         interruptReq
       )
     );
-    releaseWorker?.();
+    releaseWorker();
     await expect
       .poll(
         async () =>
@@ -451,7 +451,7 @@ describe('#978 Cascade blast-radius contract', () => {
     expect(idleArchive.state).toBe('archived');
 
     // Start running work in `workspaceId` and read the live confirmation digest.
-    let releaseWorker: (() => void) | null = null;
+    let releaseWorker = (): void => undefined;
     const workerHeld = new Promise<void>((resolve) => {
       releaseWorker = resolve;
     });
@@ -505,7 +505,7 @@ describe('#978 Cascade blast-radius contract', () => {
     );
     expect(tokenWithDigest.status).toBe(403);
 
-    releaseWorker?.();
+    releaseWorker();
 
     // 3. Same A3 proof on goal.cancel: User Token with the exact matching digest is refused 403,
     // while a signed-in human session with that exact SAME digest succeeds!
@@ -724,7 +724,7 @@ describe('#978 Cascade blast-radius contract', () => {
     const { workspaceId, owner, member } = seed.team;
 
     // 1. Start a visible running Worker Turn and capture the Workspace archive digest while ONLY it runs.
-    let releaseFirst: (() => void) | null = null;
+    let releaseFirst = (): void => undefined;
     const holdFirst = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
@@ -854,7 +854,7 @@ describe('#978 Cascade blast-radius contract', () => {
       // 4. Stop the visible Worker so ONLY hidden work runs:
       // owner sees runningCount: 0, totalAffectedCount excludes private work,
       // YET confirmationRequired is STILL true and hiddenWorkNotice is shown!
-      releaseFirst?.();
+      releaseFirst();
       await expect
         .poll(
           async () =>

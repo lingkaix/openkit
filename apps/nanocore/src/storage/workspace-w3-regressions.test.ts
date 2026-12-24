@@ -333,7 +333,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).toBe(false);
 
     await unarchiveWorkspaceOffMain(dataRoot, {
-      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId,
@@ -4311,7 +4310,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Unarchive, advance catalog revision, rearchive -> rev2, AND edit a user file at rev2.
     await unarchiveWorkspaceOffMain(dataRoot, {
-      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId: ws.id,

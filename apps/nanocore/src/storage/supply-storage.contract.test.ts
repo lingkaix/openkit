@@ -97,6 +97,7 @@ function makeContext(
   };
   return {
     kind: 'public',
+    modelRole: null,
     actor,
     actorRef: { kind: 'user', id: userId },
     caller: { kind: 'user', userId, isDeploymentAdministrator },

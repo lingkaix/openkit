@@ -139,6 +139,7 @@ async function setupVaultFixture(): Promise<{
   const localActor: Actor = { kind: 'local', userId: ownerUserId };
   const context: AdmittedOperationContext = {
     kind: 'public',
+    modelRole: null,
     actor: localActor,
     actorRef: { kind: 'user', id: ownerUserId },
     caller: { kind: 'user', userId: ownerUserId, isDeploymentAdministrator: true },
@@ -764,6 +765,7 @@ describe('Vault rows only the storage owner can arrange', () => {
     const requester: Actor = { kind: 'session', userId: ownerUserId, sessionId };
     const contextOf = (actor: Actor, isAdministrator: boolean): AdmittedOperationContext => ({
       kind: 'public',
+      modelRole: null,
       actor,
       actorRef: { kind: 'user', id: actor.userId },
       caller: {

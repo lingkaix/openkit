@@ -25,6 +25,7 @@ const launchId = 'launch_00000000-0000-7000-8000-000000000001';
 /** Trusted public entry context; no operation is admitted or executed in this file. */
 const publicContext: AdmittedOperationContext = {
   kind: 'public',
+  modelRole: null,
   actor: { kind: 'local', userId },
   actorRef: { kind: 'user', id: userId },
   scope: { kind: 'workspace', workspaceId },

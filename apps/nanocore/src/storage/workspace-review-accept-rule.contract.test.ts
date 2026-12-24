@@ -4,10 +4,10 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { WorkspaceSnapshotPair } from '../runtime/workspace-collect-wire.js';
 import {
   recordUnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
-  type WorkspaceSnapshotRef,
 } from '../runtime/workspace-snapshot-chain.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import {
@@ -65,10 +65,11 @@ const SECOND_DIFF = Buffer.from(
   ].join('\n')
 );
 
+type Session = Awaited<ReturnType<typeof seedTeam>>['owner']['session'];
 const NOW = '2026-12-25T00:00:00.000Z';
 const SCOPE_DIGEST = `sha256:${'a'.repeat(64)}`;
 
-function snapshot(hexChar: string): WorkspaceSnapshotRef {
+function snapshot(hexChar: string): WorkspaceSnapshotPair {
   return {
     tree: hexChar.repeat(40),
     manifest: hexChar.repeat(40),
@@ -465,13 +466,13 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
       readonly attemptId: string;
       readonly launchId: string;
       readonly packageSnapshotId: string;
-      readonly base: WorkspaceSnapshotRef;
-      readonly previousHead?: WorkspaceSnapshotRef;
-      readonly head: WorkspaceSnapshotRef;
+      readonly base: WorkspaceSnapshotPair;
+      readonly previousHead?: WorkspaceSnapshotPair;
+      readonly head: WorkspaceSnapshotPair;
       readonly diff?: Buffer;
       readonly skipBaseline?: boolean;
     },
-    ownerSession: string
+    ownerSession: Session
   ): Promise<{ reviewId: string; identity: WorkspaceCollectionIdentity }> {
     const { collectionId } = executionCaptureKey(
       {
@@ -550,7 +551,7 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
     return { reviewId: turnChanges.review.reviewId as string, identity };
   }
 
-  async function decideAccept(core: Core, workspaceId: string, reviewId: string, session: string) {
+  async function decideAccept(core: Core, workspaceId: string, reviewId: string, session: Session) {
     const reqId = randomUUID();
     return core.call(
       'sync.review-decide',
