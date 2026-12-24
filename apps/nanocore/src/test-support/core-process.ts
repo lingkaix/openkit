@@ -305,21 +305,20 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-/** What no reply may show, with a name for the message (A-SBX-73, A-PRT-122). */
+/** What no answer may show, with a name for the message (A-SBX-73, A-PRT-122). */
 const internal = new Map<string, string>();
 
-/** Lets every later reply fail its case when it shows this value, which only Core and a Host or Worker know. */
+/** Lets every later answer fail its case when it shows this value. */
 export function neverInReplies(value: string, what: string): void {
   internal.set(value, what);
 }
 
-/** Refuses a reply that describes the inside of the server. Every case checks this on every reply. */
-function requireNothingInternal(reply: Reply, operation: string, dataRoot: string): void {
+/** Refuses an answer that describes the inside of the server. Every case checks this on every answer. */
+export function requireNothingInternal(answer: string, source: string, dataRoot: string): void {
   // This report tells an administrator where the data is.
-  if (operation === 'storage.layout-report') return;
+  if (source === 'storage.layout-report') return;
   for (const [value, what] of [[dataRoot, 'the path of the Data Root'] as const, ...internal])
-    if (reply.raw.includes(value))
-      throw new Error(`The reply ${reply.status} of ${operation} shows ${what}.`);
+    if (answer.includes(value)) throw new Error(`An answer of ${source} shows ${what}.`);
 }
 
 /** Reads one response completely, including its headers, because either can disclose something. */
@@ -474,7 +473,7 @@ export async function startCore(options: CoreStart) {
     const reply = await readReply(await send(path, init, caller));
     const operation = path.replace('/api/app/operations/', '').replace(/\?.*/s, '');
     requested.set(reply, operation);
-    requireNothingInternal(reply, operation, options.dataRoot);
+    requireNothingInternal(reply.raw, operation, options.dataRoot);
     return reply;
   };
   const core = {
@@ -500,15 +499,18 @@ export async function startCore(options: CoreStart) {
       input: Readonly<Record<string, unknown>> = {},
       caller?: Caller,
       requestId: string = randomUUID()
-    ): Promise<Reply> =>
-      request(
+    ): Promise<Reply> => {
+      // A person gives a secret to the Vault under this name, and no answer shows it again (A-VLT-6).
+      if (typeof input.material === 'string') neverInReplies(input.material, 'a stored secret');
+      return request(
         `/api/app/operations/${operation}`,
         {
           headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
           body: JSON.stringify(input),
         },
         caller
-      ),
+      );
+    },
   };
   running.add(core);
   caseOf.set(core, scopeNow());

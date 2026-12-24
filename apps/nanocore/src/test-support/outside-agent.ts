@@ -1,5 +1,11 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { type Core, endsWhenItsCaseEnds, ok, type Person } from './core-process.js';
+import {
+  type Core,
+  endsWhenItsCaseEnds,
+  ok,
+  type Person,
+  requireNothingInternal,
+} from './core-process.js';
 
 /** The input of one operation or Tool. */
 export type Issue = Readonly<Record<string, unknown>>;
@@ -64,6 +70,7 @@ export async function connectAgent(core: Core, token: string, mode: 'auto' | 'le
   const use = async (name: string, input: Issue = {}) => {
     const { content, isError } = await client.callTool({ name, arguments: { ...input } });
     const texts = (content as { text: string }[]).map(({ text }) => text);
+    requireNothingInternal(texts.join('\n'), `/mcp ${name}`, core.dataRoot);
     return { texts, refused: isError === true, answer: parsed(texts[0]!) };
   };
   return {
