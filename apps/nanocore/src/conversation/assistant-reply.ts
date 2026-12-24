@@ -1,5 +1,5 @@
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { Thread, Turn } from '@openkit/protocol';
+import type { Item, Thread, Turn } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -16,7 +16,12 @@ import { createAssistantTools } from '../internal-agents/assistant-tools.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createHistoryReader } from '../internal-agents/history-tool.js';
+import {
+  internalContextDigest,
+  internalContextSourceUnavailable,
+} from '../internal-agents/rolling-context.js';
 import { createSkillReadTool } from '../internal-agents/skill-tool.js';
+import { assertTurnRetrievalTracesCurrent } from '../knowledge/knowledge-retrieval.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
@@ -138,6 +143,25 @@ export function createAssistantReplies(
             'Earlier messages that the Assistant read may not be shown here any more.',
             403
           );
+      },
+      readEvidence: async (items: readonly Item[], readSignal: AbortSignal) => {
+        const turns = [
+          ...new Map(
+            items.map((item) => [item.turnId, { threadId: item.threadId, turnId: item.turnId }])
+          ).values(),
+        ];
+        try {
+          const traces = await assertTurnRetrievalTracesCurrent(
+            { ...history, signal: readSignal },
+            turns,
+            actor.userId
+          );
+          return internalContextDigest({ version: 1, entries: traces });
+        } catch (error) {
+          if (error instanceof OperationError)
+            throw internalContextSourceUnavailable('assertKnowledgeRetrievalTraceReadable');
+          throw internalContextSourceUnavailable('readTurnRetrievalTraces');
+        }
       },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === 'context_permission_denied'

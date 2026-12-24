@@ -36,7 +36,7 @@ import { recordTurn } from '../runtime/work-history-writes.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerRemoveDerivedTree } from '../storage/file-worker-client.js';
-import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
+import { readTurnRetrievalTraces, writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import {
@@ -323,6 +323,51 @@ export function assertPagesUnchanged(
     if (!now?.isOpen || now.contentDigest !== contentDigest)
       throw failed('The notebook changed during this request. Ask again.', 409);
   }
+}
+
+/**
+ * Checks that the pages behind earlier searches of these Turns are still the ones that were read.
+ *
+ * A later answer must not use a page that was removed, changed or closed since.
+ */
+export async function assertTurnRetrievalTracesCurrent(
+  history: WorkspaceHistoryScope,
+  turns: readonly { readonly threadId: string; readonly turnId: string }[],
+  userId: string
+): Promise<readonly unknown[]> {
+  const { dataRoot, owner, signal } = history;
+  const traces = [];
+  for (const { threadId, turnId } of turns) {
+    traces.push(
+      ...(await readTurnRetrievalTraces(dataRoot, owner.workspaceId, threadId, turnId, signal))
+    );
+  }
+  let workspace: NotebookPages | undefined;
+  let memory: NotebookPages | undefined;
+  for (const trace of traces) {
+    const selected = trace.selected.map(({ reference, contentDigest }) => ({
+      id: reference.objectId,
+      contentDigest,
+    }));
+    if (selected.length === 0) continue;
+    const scope = trace.retrievalParameters.sourceScope;
+    if (scope === 'server') throw failed('A source of an earlier answer is not available.', 409);
+    let current: NotebookPages;
+    if (scope === 'user') {
+      memory ??= await readMemoryPages({
+        dataRoot,
+        userId,
+        caller: history.caller,
+        signal,
+      });
+      current = memory;
+    } else {
+      workspace ??= await readNotebookPages(history, trace.queryContext.threadId ?? null);
+      current = workspace;
+    }
+    assertPagesUnchanged(current, selected);
+  }
+  return traces;
 }
 
 /** The pages of one notebook that were chosen for a query, and why others were not. */
