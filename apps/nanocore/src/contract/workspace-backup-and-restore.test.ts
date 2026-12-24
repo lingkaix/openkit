@@ -130,7 +130,9 @@ beforeAll(async () => {
   const own = ok(await core.call('thread.create', { workspaceId, name: 'Own' }, owner.session));
   closed = {
     private: () => own.id,
-    restricted: await partOfSetup(() => restrictThread(core, workspaceId, owner)),
+    restricted: await partOfSetup(() =>
+      restrictThread(core, workspaceId, owner, { readers: [owner] })
+    ),
   };
   original = await readContent(core);
   await core.stop();
