@@ -84,7 +84,7 @@ Run `git diff --check` before finishing.
 
 `actionlint` is required. `node scripts/check-workflows.mjs --all` runs the pinned binary and fails when it is missing or the wrong version.
 
-The final candidate registry-admission job has read-only package access. It retains exact-source index and immutable-identity observations for local admission through repository artifacts. Direct stable uses this observation from its complete candidate run. A permitted registry-only retry observation binds to C and the original successful candidate attempt. It rechecks the immutable image identities. [Direct stable candidate admission](legacy:docs/specs/20260829-release_management.md#cut-and-candidate-admission)
+The final candidate registry-admission job has read-only package access. It retains exact-source index and immutable-identity observations for local admission through repository artifacts. Direct stable uses this observation from its complete candidate run. The record expires with its evidence window; a new one needs a new complete candidate run. [Direct stable candidate admission](legacy:docs/specs/20260829-release_management.md#cut-and-candidate-admission)
 
 For prerelease and 1.0-class cycles, see the [release cookbook](../../docs/cookbooks/release.md#cadence-commands) for the bounded window and required evidence.
 

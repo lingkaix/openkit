@@ -179,13 +179,11 @@ export function producerCandidate(
   repository,
   source,
   runId,
-  currentRun,
   currentAttempt,
   images,
-  { read = githubJson, observe = observeRun } = {}
+  { read = githubJson } = {}
 ) {
   const required = [...candidateJobs, ...images.map((i) => `Candidate index (${i.id})`)];
-  if (runId !== currentRun) return observe({ repository, sha: source, runId, required });
   const metadata = read(`repos/${repository}/actions/runs/${runId}`);
   const pages = read(
     `repos/${repository}/actions/runs/${runId}/attempts/${currentAttempt}/jobs?per_page=100`,
@@ -218,7 +216,7 @@ export function producerCandidate(
 
 /** Execute registry reads only in the reviewed CI job using its existing package-read authority. */
 export function collectRegistryEvidence(
-  { repository, source, tag, candidateRunId, directory },
+  { repository, source, tag, directory },
   { run = command } = {}
 ) {
   if (
@@ -237,19 +235,10 @@ export function collectRegistryEvidence(
     currentAttempt < 1
   )
     throw Error('CI run identity required');
-  if (candidateRunId !== undefined && (!Number.isSafeInteger(candidateRunId) || candidateRunId < 1))
-    throw Error('Positive explicit candidate run required');
   const images = JSON.parse(readFileSync('containers/images.json', 'utf8')).images.filter(
     (i) => i.release
   );
-  const candidate = producerCandidate(
-    repository,
-    source,
-    candidateRunId || currentRun,
-    currentRun,
-    currentAttempt,
-    images
-  );
+  const candidate = producerCandidate(repository, source, currentRun, currentAttempt, images);
   const inputs = publicationInputsAt(process.cwd(), source).sha256;
   const observations = [];
   const inspectionStartedAt = new Date().toISOString();
@@ -333,7 +322,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const { values } = parseArgs({
       options: {
         tag: { type: 'string' },
-        'candidate-run': { type: 'string' },
         directory: { type: 'string' },
       },
     });
@@ -343,7 +331,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       repository: process.env.GITHUB_REPOSITORY,
       source: process.env.GITHUB_SHA,
       tag: values.tag,
-      candidateRunId: values['candidate-run'] ? Number(values['candidate-run']) : undefined,
       directory: values.directory,
     });
     console.log(

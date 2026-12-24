@@ -256,7 +256,6 @@ test('private findings input is confined to read-only legacy tags or the protect
           { event: 'push', ref: stable, direct: true },
           { event: 'push', ref: main, direct: false },
           { event: 'push', ref: main, direct: true, repository: 'example/openkit' },
-          { event: 'workflow_dispatch', ref: main, gate: 'registry-admission', direct: true },
           { event: 'workflow_dispatch', ref: main, gate: 'pr-check', direct: true },
           { event: 'workflow_dispatch', ref: 'refs/heads/feature', gate: 'full', direct: true },
           { event: 'pull_request', ref: main, direct: true },

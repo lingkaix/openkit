@@ -27,16 +27,9 @@ on:
           - smoke
           - release-gate
           - full
-          - registry-admission
 
       candidate_tag:
         description: Intended release with a committed unused notes input; empty selects the sole pending input
-        required: false
-        default: ''
-        type: string
-
-      candidate_run:
-        description: Successful exact-P candidate run for registry-only refresh; empty uses this run
         required: false
         default: ''
         type: string
@@ -68,7 +61,7 @@ jobs:
   # See the Test Execution Environment decision in docs/toolchain.md.
   test-image:
     name: Test execution image
-    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || (inputs.gate != 'registry-admission' && inputs.gate != 'pr-check'))
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.gate != 'pr-check')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -212,7 +205,7 @@ jobs:
 
   nanohost-installer:
     name: NanoHost installer fixed-path gate (${{ matrix.runner }})
-    if: (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-')) && (github.event_name == 'pull_request' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.gate != 'registry-admission'))
+    if: (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-')) && (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -1589,11 +1582,10 @@ jobs:
   candidate-registry:
     name: Prerelease registry admission
     if: >-
-      always() && ((needs.candidate-plan.outputs.enabled == 'true' && needs.candidate-index.result == 'success' &&
+      always() && needs.candidate-plan.outputs.enabled == 'true' && needs.candidate-index.result == 'success' &&
       needs.l0-l2.result == 'success' && needs.nano-core-e2e.result == 'success' && needs.web-e2e.result == 'success' &&
       needs.smoke.result == 'success' && needs.app-image-admin-recovery.result == 'success' &&
-      needs.nanohost-installer.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.gate ==
-      'registry-admission'))
+      needs.nanohost-installer.result == 'success'
     needs: [candidate-plan, candidate-index, l0-l2, nano-core-e2e, web-e2e, smoke, app-image-admin-recovery, nanohost-installer]
     runs-on: ubuntu-24.04
     permissions:
@@ -1617,9 +1609,8 @@ jobs:
       - name: Inspect retained candidate indexes and immutable release identities
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CANDIDATE_TAG: ${{ needs.candidate-plan.outputs.tag || inputs.candidate_tag }}
-          CANDIDATE_RUN: ${{ inputs.candidate_run }}
-        run: node scripts/release-registry-evidence.mjs --tag "${CANDIDATE_TAG}" --candidate-run "${CANDIDATE_RUN}" --directory temp/registry-admission
+          CANDIDATE_TAG: ${{ needs.candidate-plan.outputs.tag }}
+        run: node scripts/release-registry-evidence.mjs --tag "${CANDIDATE_TAG}" --directory temp/registry-admission
       - name: Retain exact-P registry admission evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

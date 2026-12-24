@@ -36,7 +36,7 @@ test('same-run dependency admission requires every exact job including both inst
     conclusion: 'success',
   }));
   const invoke = (observations = jobs, run = metadata, total = observations.length) =>
-    producerCandidate(repository, source, runId, runId, attempt, images, {
+    producerCandidate(repository, source, runId, attempt, images, {
       read(endpoint, options) {
         if (endpoint === `repos/${repository}/actions/runs/${runId}`) return run;
         assert.equal(

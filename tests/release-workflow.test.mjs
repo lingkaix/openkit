@@ -657,7 +657,6 @@ test('release notes are checked before publication and verified against the gene
   assert.doesNotMatch(workflowBytes, /R001 exact-product no-host-reboot runtime gate remains open/);
 });
 
-// Baselines retain reviewed job bytes; the test-image and installer conditions exclude only registry refresh.
 // Other cadence changes are checked separately below.
 // The complete job inventory. Whole-job digests are deliberately not recorded: reviewed security
 // controls and action pin bumps change bytes without changing the graph, so the graph itself is
@@ -1663,7 +1662,7 @@ test('Cargo target cache retains the image-owned dictionary build output with it
   assert.ok(cache.with.path.trim().split('\n').includes(dictionary));
 });
 
-test('registry admission runs after complete gates with read-only package authority and supports observation-only refresh', () => {
+test('registry admission runs only after the complete gates, with read-only package authority', () => {
   const job = workflow.jobs['candidate-registry'];
   assert.deepEqual(job.permissions, { contents: 'read', actions: 'read', packages: 'read' });
   assert.deepEqual(job.needs, [
@@ -1678,7 +1677,7 @@ test('registry admission runs after complete gates with read-only package author
   ]);
   for (const prerequisite of job.needs.filter((n) => n !== 'candidate-plan'))
     assert.ok(job.if.includes(`needs.${prerequisite}.result == 'success'`));
-  assert.match(job.if, /inputs.gate == 'registry-admission'/);
+  assert.equal(job.if.includes('||'), false, 'no second way in beside the complete gates');
   const inspect = step(job, 'Inspect retained candidate indexes and immutable release identities');
   assert.match(inspect.run, /release-registry-evidence.mjs/);
   assert.equal(inspect.env.GITHUB_TOKEN, actionExpression('secrets.GITHUB_TOKEN'));
@@ -1688,12 +1687,7 @@ test('registry admission runs after complete gates with read-only package author
   assert.ok(!job.steps.some((s) => s.uses?.startsWith('docker/build-push-action@')));
 });
 
-test('registry-only refresh runs exactly the read-only observation job and preserves all existing bootstrap gates', () => {
-  const selected = Object.keys(workflow.jobs).filter((id) =>
-    jobRuns(id, 'workflow_dispatch', 'refs/heads/candidate', 'registry-admission')
-  );
-  assert.deepEqual(selected, ['candidate-registry']);
-  // Publishing bootstrap runs for every push, tag and dispatch gate except the two job-local paths.
+test('the bootstrap jobs run for every push, tag and dispatch gate except the job-local pull request path', () => {
   for (const id of ['test-image', 'nanohost-installer']) {
     for (const [event, ref] of [
       ['push', 'refs/heads/main'],
@@ -1701,7 +1695,7 @@ test('registry-only refresh runs exactly the read-only observation job and prese
     ])
       assert.equal(jobRuns(id, event, ref), true, `${id}: ${event} ${ref}`);
     for (const gate of workflow.on.workflow_dispatch.inputs.gate.options.filter(
-      (g) => !['registry-admission', 'pr-check'].includes(g)
+      (g) => g !== 'pr-check'
     ))
       assert.equal(
         jobRuns(id, 'workflow_dispatch', 'refs/heads/candidate', gate),
