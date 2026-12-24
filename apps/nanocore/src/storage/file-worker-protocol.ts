@@ -9,6 +9,7 @@ import type {
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
+import type { NotebookComparison, NotebookIdentity } from '../knowledge/notebook-origins.js';
 import type {
   KnowledgeConformance,
   KnowledgeValidationError,
@@ -16,6 +17,7 @@ import type {
 } from '../knowledge/okf.js';
 import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
+import type { WorkSources } from '../runtime/source-lineage-read.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { VaultStep } from '../vault/vault-steps.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
@@ -119,6 +121,14 @@ export type FileWorkerRequest =
       readonly kind: 'list-notebook-pages';
       readonly repoPath: string;
       readonly revision: string;
+      readonly identity: NotebookIdentity;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-notebook-origins';
+      readonly repoPath: string;
+      readonly identity: NotebookIdentity;
+      readonly comparisons: readonly NotebookComparison[];
     }
   | {
       readonly id: number;
@@ -730,7 +740,6 @@ export interface FileWorkerInstallPackageFilesResult {
 export interface FileWorkerKnowledgeSearchMatch {
   readonly id: string;
   readonly title: string;
-  readonly sourceRefs: readonly string[];
 }
 
 /** The validation of one notebook candidate, done inside the file worker. */
@@ -776,6 +785,8 @@ export interface FileWorkerNotebookListPage {
   readonly contentDigest: string;
   readonly updatedAt: string | null;
   readonly parentId: string | null;
+  /** The work that the page came from. It decides who may see the page and is never shown. */
+  readonly origins: WorkSources;
 }
 
 export type FileWorkerErrorCode =

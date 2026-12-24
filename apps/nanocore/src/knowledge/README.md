@@ -14,6 +14,10 @@ Knowledge Manager runs have a 300-second default budget. Workspace, Server and U
 
 - `notebook-gate.ts` lets one change of a notebook run at a time, `notebook-edit.ts` checks the edit of a notebook of a Workspace or of the server before it becomes a commit, and `proposal-preview.ts` shows both texts of a page that a Proposal changes.
 
+- `notebook-audience.ts` decides who may read a text in the notebook of a Workspace, and `notebook-origins.ts` finds in the file worker which work a text came from, through every page that it cites and at the exact version that is cited. A page enters the notebook only when every member may read all of that; in a personal Workspace the owner may use their own private Threads. Whoever changes or removes a page may read what goes away. The list leaves out a page whose origin is closed to the reader, the history shows such a revision as `unavailable`, and a comparison, a Proposal and a package are refused. Search uses the same rule. A page that only cites something broken stays visible, so that somebody can repair it.
+
+- A page in `knowledgeMaintenance.reviewRequiredPageIds` of the Workspace changes only through an accepted Proposal. Every direct change, also a restore, a reversal and the import of a package, answers `review_required`. The setting is read before the change is made and again just before it is stored. Without the settings of the Workspace nothing changes.
+
 - `server-knowledge.ts` serves the operations on the notebook of the server, for people who administer the deployment. `server-knowledge-service.ts` reads and changes its files, and `../storage-operations/server-knowledge.ts` keeps the published head, the Proposals and the decisions in the Core database. Maintenance is the same as for a Workspace (`MaintainedNotebook`), but only a person asks for it, because every administrator reads its Thread. `knowledge.retrieval` reads this notebook when the request names it.
 
 ## Verification

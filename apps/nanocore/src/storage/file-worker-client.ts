@@ -20,6 +20,11 @@ import type {
   ConfigSaveResult,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type {
+  ChangedText,
+  NotebookComparison,
+  NotebookIdentity,
+} from '../knowledge/notebook-origins.js';
 import type { ParseScopeKnowledgeSchemaResult } from '../knowledge/okf.js';
 import {
   changesSubscriptionAccounts,
@@ -99,6 +104,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-origins' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
@@ -597,6 +603,7 @@ export function fileWorkerListNotebookPages(
   input: {
     readonly repoPath: string;
     readonly revision: string;
+    readonly identity: NotebookIdentity;
   },
   signal?: AbortSignal
 ): Promise<readonly FileWorkerNotebookListPage[]> {
@@ -606,10 +613,23 @@ export function fileWorkerListNotebookPages(
         kind: 'list-notebook-pages',
         repoPath: input.repoPath,
         revision: input.revision,
+        identity: input.identity,
       },
       signal
     )
     .then((res) => res.pages);
+}
+
+/** Finds the work behind the texts that these comparisons name, without giving the texts to Main. */
+export function fileWorkerReadNotebookOrigins(
+  input: {
+    readonly repoPath: string;
+    readonly identity: NotebookIdentity;
+    readonly comparisons: readonly NotebookComparison[];
+  },
+  signal?: AbortSignal
+): Promise<readonly (readonly ChangedText[])[]> {
+  return sharedFileWorker.call({ kind: 'read-notebook-origins', ...input }, signal);
 }
 
 export function fileWorkerReadNotebookPages(

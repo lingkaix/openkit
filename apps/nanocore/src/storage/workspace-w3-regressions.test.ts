@@ -3392,7 +3392,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     chmodSync(bodyFilePath, origBodyMode);
 
     // 3. Knowledge managed raw source file: 1-byte flip keeping exact length & mode refuses capture.
-    const kbOps = createKnowledgeOperationImplementations({ dataRoot });
+    const kbOps = createKnowledgeOperationImplementations({
+      dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const kbContext: AdmittedOperationContext = {
       kind: 'user',
       caller: admin,

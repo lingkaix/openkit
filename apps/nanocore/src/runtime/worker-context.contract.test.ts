@@ -153,16 +153,12 @@ describe('a Worker', () => {
     expect(given.overview).toMatch(/^<knowledge_overviews>.*<\/knowledge_overviews>$/s);
   });
 
-  it('gets nothing of a private conversation through the notebook', async () => {
+  it('gets nothing of a closed conversation through the notebook', async () => {
     const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const { call, workspaceId } = conversation;
-    const secret = await call('thread.create', { name: 'Secret', visibility: 'private' });
-    const { turn } = await call('conversation.submit', {
-      threadId: secret.id,
-      targetRef: 'internal-role:assistant',
-      input: 'The pavilion has a hidden door.',
-    });
+    const secret = await openThread(core, host);
+    const { turnId } = await secret.work('The pavilion has a hidden door.');
     const { notebookRevision } = await call('knowledge.notebook.list');
     await call('knowledge.notebook.create', {
       baseRevision: notebookRevision,
@@ -172,9 +168,12 @@ describe('a Worker', () => {
         'Hidden',
         'The pavilion has a hidden door.',
         { kind: 'workspace', workspaceId },
-        [`turn:${turn.id}`]
+        [`turn:${turnId}`]
       ),
     });
+    // The person who asks may still read it. Not everybody who reads the work of this Worker may.
+    const { owner } = seed.team;
+    await restrictThread(core, workspaceId, owner, { target: secret.threadId, readers: [owner] });
     const { given } = await conversation.work('Where is the hidden door of the pavilion?');
     expect(given.manifest.knowledgeSelections).toEqual([]);
     expect([...given.files.values()].join('\n')).not.toContain('The pavilion has a hidden door.');

@@ -921,7 +921,10 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     const wsOwnerId = allocateEntityId('usr');
     const wsFixture = createStorageFixture([wsOwnerId]);
     fixtures.push(wsFixture);
-    const wsOps = createKnowledgeOperationImplementations({ dataRoot: wsFixture.dataRoot });
+    const wsOps = createKnowledgeOperationImplementations({
+      dataRoot: wsFixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const wsCtx = makeUserContext(wsOwnerId);
     const wsBase = await wsOps['knowledge.notebook.list'](
       { workspaceId: wsFixture.workspaceId },

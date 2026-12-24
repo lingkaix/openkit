@@ -18,6 +18,7 @@ import {
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
+  reviewRequiredPagesIn,
 } from '../knowledge/workspace-knowledge-service.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -30,7 +31,10 @@ export function createKnowledgeModule(
   turns: AssistantTurns,
   bindKnowledgeScan: (scan: (() => void) | null) => void
 ): CoreModule {
-  const notebook = createKnowledgeOperationImplementations({ dataRoot: services.dataRoot });
+  const notebook = createKnowledgeOperationImplementations({
+    dataRoot: services.dataRoot,
+    reviewRequiredPageIds: reviewRequiredPagesIn(services.runtimeConfig),
+  });
   const memory = createUserMemoryOperationImplementations({
     dataRoot: services.dataRoot,
     runtimeConfig: services.runtimeConfig,

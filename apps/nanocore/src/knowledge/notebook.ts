@@ -947,6 +947,20 @@ export class KnowledgeNotebook {
     return Object.fromEntries(selected.map((path, index) => [path, blobs[index]!]));
   }
 
+  /** Names the stored bytes of every page and Source of one revision, without reading them. */
+  async objectsAsync(revision: string): Promise<Readonly<Record<string, string>>> {
+    let objects: Readonly<Record<string, string>> = {};
+    await this.inspectRevisionTreeAsync(revision, (pages, tree) => {
+      const sources = Object.entries(this.sourceObjects(revision, tree));
+      objects = {
+        ...pages,
+        ...Object.fromEntries(sources.map(([id, object]) => [`@sources/${id}.md`, object])),
+      };
+      return { objects: [] };
+    });
+    return objects;
+  }
+
   /** Creates a Source-only candidate; native Source admission owns captured facts and publication. */
   prepareSourcePointers(input: {
     readonly baseRevision: string;
@@ -1237,6 +1251,12 @@ export class KnowledgeNotebook {
     ]);
     const { entries: _entries, ...record } = await this.inspectRevisionAsync(introduced.trim());
     return record;
+  }
+
+  /** The commits up to this revision that changed a page, the newest one first. */
+  async revisionsOfPageAsync(revision: string, path: string): Promise<readonly string[]> {
+    const args = ['--literal-pathspecs', 'log', '--format=%H', revision, '--', `pages/${path}`];
+    return (await this.gitAsync(args)).split('\n').filter(Boolean);
   }
 
   /** Returns the same bounded published ancestry page off the event loop without synchronous Git children. */

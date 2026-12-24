@@ -30,12 +30,15 @@ import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
 import type { AttentionSource } from '../attention.js';
 import { prepareAuditEvent } from '../audit-events.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import {
   IdempotencyKeyConflictError,
   OperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
+import { workspaceHistory } from '../runtime/work-history.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -76,6 +79,14 @@ import {
   NotebookError,
 } from './notebook.js';
 import {
+  assertPublishable,
+  assertVisible,
+  compareForReader,
+  mayRead,
+  type NotebookView,
+  pageUnavailable,
+} from './notebook-audience.js';
+import {
   type CheckedNotebookEdit,
   checkNotebookEdit,
   extractPageSourceRefs,
@@ -83,6 +94,7 @@ import {
   resolveReferenceChecks,
 } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
+import type { NotebookComparison } from './notebook-origins.js';
 import { pageDigest, validateNotebookCandidate } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
@@ -640,6 +652,45 @@ export async function loadNotebookForHead(
   return { workspaceRoot, head, scopeSchemaText, notebook };
 }
 
+/** The notebook as this person reads and changes it. */
+export function viewOf(
+  dataRoot: string,
+  { head, notebook, scopeSchemaText }: LoadedWorkspaceNotebook,
+  { caller, signal }: { readonly caller: StorageCaller; readonly signal?: AbortSignal | undefined }
+): NotebookView {
+  const { knowledgeBaseId, workspaceId } = head;
+  return {
+    scope: { ...workspaceHistory(dataRoot, workspaceId, caller), signal },
+    repoPath: notebook.path,
+    identity: {
+      ownerScope: { kind: 'workspace', workspaceId },
+      knowledgeBaseId,
+      scopeSchemaText,
+    },
+  };
+}
+
+/**
+ * Reads which pages the people of a Workspace want to review before they change. When the settings
+ * of the Workspace are not there, nobody knows, and nothing changes.
+ */
+export const reviewRequiredPagesIn =
+  (runtimeConfig: Pick<RuntimeConfigManager, 'current'>) =>
+  (workspaceId: string): readonly string[] => {
+    const settings = findWorkspaceConfig(runtimeConfig.current(), workspaceId);
+    if (!settings) throw new NotebookError('recovery_required');
+    return settings.config.workspace.knowledgeMaintenance?.reviewRequiredPageIds ?? [];
+  };
+
+/** Refuses a direct change of a page that somebody has to review first. */
+export function assertNoReviewRequired(
+  reviewRequiredPageIds: readonly string[],
+  paths: readonly string[]
+): void {
+  if (paths.some((path) => reviewRequiredPageIds.includes(path.slice(0, -'.md'.length))))
+    throw new NotebookError('review_required');
+}
+
 /** How many Sources one step decodes before other work gets its turn. */
 const SOURCES_PER_STEP = 4;
 
@@ -775,8 +826,13 @@ interface NotebookEdit {
     | 'knowledge.notebook.maintain';
   readonly semanticInput: Readonly<Record<string, unknown>>;
   readonly context: AdmittedOperationContext;
-  /** Without it, the person or the agent of the request edits directly. */
-  readonly delegation?: NotebookDelegation | undefined;
+  /**
+   * On what authority: what the Workspace gave in advance, or for a direct edit of a person or an
+   * agent, the pages that it may not change. They are read again just before the edit is stored.
+   */
+  readonly authority:
+    | { readonly delegation: NotebookDelegation }
+    | { readonly reviewRequiredPageIds: () => readonly string[] };
   readonly computeChanges: (loaded: {
     readonly head: ControlKnowledgeHead;
     readonly scopeSchemaText: string;
@@ -815,6 +871,7 @@ async function prepareNotebookEdit(
   input: Pick<NotebookEdit, 'workspaceId' | 'baseRevision' | 'computeChanges' | 'context'> & {
     readonly target: StorageDbTarget<'workspace'>;
     readonly reviewState: 'user-authored' | 'delegated';
+    readonly reviewRequiredPageIds?: (() => readonly string[]) | undefined;
   }
 ): Promise<PreparedNotebookEdit> {
   const { workspaceId, baseRevision, context, reviewState, target } = input;
@@ -850,18 +907,27 @@ async function prepareNotebookEdit(
     }
   }
 
+  const changes = await input.computeChanges({
+    head: loaded.head,
+    scopeSchemaText: loaded.scopeSchemaText,
+    notebook: loaded.notebook,
+    baseFiles,
+    readableSourcePointers: readablePointers,
+  });
+  const paths = Object.keys(changes);
+  assertNoReviewRequired(input.reviewRequiredPageIds?.() ?? [], paths);
+  await assertPublishable(viewOf(dataRoot, loaded, context), {
+    before: baseRevision,
+    after: baseRevision,
+    edit: changes,
+    paths,
+  });
   const checked = await checkNotebookEdit({
     ownerScope: { kind: 'workspace', workspaceId },
     knowledgeBaseId: loaded.head.knowledgeBaseId,
     scopeSchemaText: loaded.scopeSchemaText,
     baseFiles,
-    changes: await input.computeChanges({
-      head: loaded.head,
-      scopeSchemaText: loaded.scopeSchemaText,
-      notebook: loaded.notebook,
-      baseFiles,
-      readableSourcePointers: readablePointers,
-    }),
+    changes,
     sources: readablePointers,
     reviewState,
     readableWork: workReadableIn(dataRoot, workspaceId, context),
@@ -882,7 +948,10 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     'knowledge.notebook.restore': ops.notebookRestoreCommit,
     'knowledge.notebook.maintain': ops.notebookMaintainCommit,
   }[operation];
-  const authority: NotebookCommitMetadata['authority'] = input.delegation?.authority ?? {
+  const delegation = 'delegation' in input.authority ? input.authority.delegation : null;
+  const reviewRequiredPageIds =
+    'delegation' in input.authority ? undefined : input.authority.reviewRequiredPageIds;
+  const authority: NotebookCommitMetadata['authority'] = delegation?.authority ?? {
     kind: 'direct',
     instructionReference: `${operation}:${requestId}`,
   };
@@ -931,7 +1000,8 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     const { loaded, changes, sourceReferences } = await prepareNotebookEdit(dataRoot, {
       ...input,
       target: writeTarget,
-      reviewState: input.delegation ? 'delegated' : 'user-authored',
+      reviewState: delegation ? 'delegated' : 'user-authored',
+      reviewRequiredPageIds,
     });
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
     const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
@@ -985,7 +1055,8 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       })
     );
 
-    input.delegation?.assertCurrent();
+    delegation?.assertCurrent();
+    assertNoReviewRequired(reviewRequiredPageIds?.() ?? [], Object.keys(changes));
     const committed = await getCoreStorageClient(dataRoot).write(
       writeTarget,
       writeOp,
@@ -1050,7 +1121,7 @@ export async function publishMaintainedNotebook(
       changes,
       setting: { settingReference, settingDigest },
     },
-    delegation,
+    authority: { delegation },
     computeChanges: async () => changes,
   });
 }
@@ -1188,8 +1259,13 @@ function projectProposalApplication(
 /** Creates the 14 Core Workspace Knowledge operations on the shared off-Main storage path. */
 export function createKnowledgeOperationImplementations(dependencies: {
   readonly dataRoot: string;
+  /** The pages that a Workspace lets nobody change without a Review, as its settings are now. */
+  readonly reviewRequiredPageIds: (workspaceId: string) => readonly string[];
 }): CoreKnowledgeHandlers {
   const { dataRoot } = dependencies;
+  const directly = (workspaceId: string) => ({
+    reviewRequiredPageIds: () => dependencies.reviewRequiredPageIds(workspaceId),
+  });
 
   return {
     'knowledge.source.register': async (input, context) => {
@@ -1647,17 +1723,25 @@ export function createKnowledgeOperationImplementations(dependencies: {
           head,
           context.signal
         );
+        const view = viewOf(dataRoot, loaded, context);
         const allPages = await fileWorkerListNotebookPages(
           {
-            repoPath: notebookRepoPath(loaded.workspaceRoot),
+            repoPath: view.repoPath,
             revision: loaded.head.notebookCommit,
+            identity: view.identity,
           },
           context.signal
         );
-
+        const readable = await mayRead(
+          view.scope,
+          allPages.map(({ origins }) => origins)
+        );
+        const visible = allPages.flatMap(({ origins: _, ...page }, index) =>
+          readable[index] ? [page] : []
+        );
         const filtered = input.cursor
-          ? allPages.filter((entry) => entry.id > input.cursor!)
-          : allPages;
+          ? visible.filter((entry) => entry.id > input.cursor!)
+          : visible;
         const limited = input.limit !== undefined ? filtered.slice(0, input.limit) : filtered;
         const nextCursor =
           input.limit !== undefined && filtered.length > input.limit
@@ -1690,6 +1774,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             summary: input.summary,
           },
           context,
+          authority: directly(input.workspaceId),
           computeChanges: async ({ baseFiles }) => {
             if (Object.hasOwn(baseFiles, input.path)) {
               throw new NotebookError('conflict');
@@ -1721,6 +1806,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             summary: input.summary,
           },
           context,
+          authority: directly(input.workspaceId),
           computeChanges: async () =>
             Object.fromEntries(input.changes.map(({ path, content }) => [path, content])),
         });
@@ -1747,6 +1833,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             summary: input.summary,
           },
           context,
+          authority: directly(input.workspaceId),
           computeChanges: async ({ baseFiles }) => {
             const existing = baseFiles[input.path];
             if (existing === undefined) {
@@ -1780,60 +1867,27 @@ export function createKnowledgeOperationImplementations(dependencies: {
           ...(input.revision ? { revision: input.revision } : {}),
           ...(input.limit ? { limit: input.limit } : {}),
         });
-        const revisions = [];
-        for (const rev of history.revisions) {
-          const identity = { revision: rev.revision, parentRevision: rev.parentRevision };
-          let changedPaths: string[];
-          if (rev.parentRevision) {
-            const [before, after] = await Promise.all([
-              loaded.notebook.readContentAsync(rev.parentRevision),
-              loaded.notebook.readContentAsync(rev.revision),
-            ]);
-            changedPaths = [...new Set([...Object.keys(before), ...Object.keys(after)])]
-              .filter((path) => before[path] !== after[path])
-              .sort();
-            const sourceIds = changedPaths
-              .filter((path) => path.startsWith('@sources/'))
-              .map((path) => path.slice('@sources/'.length, -3));
-            if (sourceIds.length > 0) {
-              const pointers: SourcePointer[] = [];
-              for (const id of sourceIds) {
-                const raw = after[`@sources/${id}.md`] ?? before[`@sources/${id}.md`];
-                if (raw) {
-                  pointers.push(
-                    decodeSourcePointer({
-                      ownerScope: { kind: 'workspace', workspaceId: input.workspaceId },
-                      knowledgeBaseId: loaded.head.knowledgeBaseId,
-                      scopeSchemaText: loaded.scopeSchemaText,
-                      id,
-                      content: raw,
-                    })
-                  );
-                }
+        const compared = await compareForReader(
+          viewOf(dataRoot, loaded, context),
+          history.revisions.map(({ metadata, parentRevision, revision }) => ({
+            before: parentRevision,
+            after: revision,
+            references: metadata.sourceReferences,
+          }))
+        );
+        const revisions = history.revisions.map(({ metadata, parentRevision, revision }, index) => {
+          const change = compared[index];
+          const identity = { revision, parentRevision };
+          return change?.isVisible
+            ? {
+                ...identity,
+                availability: 'available' as const,
+                summary: metadata.summary,
+                producer: metadata.producer,
+                changedPaths: [...change.changedPaths],
               }
-              const vis = await checkSourcesLineageVisibility(
-                dataRoot,
-                input.workspaceId,
-                context.caller,
-                pointers,
-                context.signal
-              );
-              if (pointers.some((p) => !isSourceLineageReadable(p, vis.threads, vis.turns))) {
-                revisions.push({ ...identity, availability: 'unavailable' as const });
-                continue;
-              }
-            }
-          } else {
-            changedPaths = Object.keys(await loaded.notebook.readContentAsync(rev.revision)).sort();
-          }
-          revisions.push({
-            ...identity,
-            availability: 'available' as const,
-            summary: rev.metadata.summary,
-            producer: rev.metadata.producer,
-            changedPaths,
-          });
-        }
+            : { ...identity, availability: 'unavailable' as const };
+        });
         return KnowledgeNotebookHistoryResponseSchema.parse({
           notebookRevision: loaded.head.notebookCommit,
           revisions,
@@ -1869,46 +1923,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
             .filter((path) => before[path] !== after[path])
             .sort();
         if (paths.length > 256) throw new NotebookError('invalid_request');
-        if (paths.some((path) => !Object.hasOwn(before, path) && !Object.hasOwn(after, path))) {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Knowledge page is unavailable.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
-        const sourcePointers: SourcePointer[] = [];
-        for (const path of paths) {
-          if (!path.startsWith('@sources/')) continue;
-          const id = path.slice('@sources/'.length, -3);
-          const raw = after[path] ?? before[path];
-          if (raw) {
-            sourcePointers.push(
-              decodeSourcePointer({
-                ownerScope: { kind: 'workspace', workspaceId: input.workspaceId },
-                knowledgeBaseId: loaded.head.knowledgeBaseId,
-                scopeSchemaText: loaded.scopeSchemaText,
-                id,
-                content: raw,
-              })
-            );
-          }
-        }
-        if (sourcePointers.length > 0) {
-          const vis = await checkSourcesLineageVisibility(
-            dataRoot,
-            input.workspaceId,
-            context.caller,
-            sourcePointers,
-            context.signal
-          );
-          if (sourcePointers.some((p) => !isSourceLineageReadable(p, vis.threads, vis.turns))) {
-            throw new OperationError(
-              WORKSPACE_ACCESS_DENIED.code,
-              'Notebook Source history is unavailable.',
-              WORKSPACE_ACCESS_DENIED.status
-            );
-          }
-        }
+        if (paths.some((path) => !Object.hasOwn(before, path) && !Object.hasOwn(after, path)))
+          throw pageUnavailable();
+        await assertVisible(viewOf(dataRoot, loaded, context), {
+          before: input.baseRevision,
+          after: input.fromRevision,
+          paths,
+        });
         const ownerScope = { kind: 'workspace' as const, workspaceId: input.workspaceId };
         const changes = paths
           .filter((path) => before[path] !== after[path])
@@ -1961,6 +1982,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             confirmRemoval: input.confirmRemoval ?? false,
           },
           context,
+          authority: directly(input.workspaceId),
           computeChanges: async ({ notebook, baseFiles }) => {
             await notebook.assertPublishedAncestryAsync(input.baseRevision);
             await notebook.assertPublishedAncestryAsync(input.fromRevision);
@@ -2171,6 +2193,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
             ...baseFiles,
             [pagePath]: input.canonicalPageBytes,
           };
+          await assertPublishable(viewOf(dataRoot, loaded, context), {
+            before: input.baseRevision,
+            after: input.baseRevision,
+            edit: { [pagePath]: input.canonicalPageBytes },
+            paths: [pagePath],
+            references: input.sourceReferences,
+          });
           const pageScopeId = `page/workspace/${workspaceId}/${loaded.head.knowledgeBaseId}`;
           const pageSourceRefs = [
             ...new Set([
@@ -2373,6 +2402,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
           );
         }
         const loaded = await loadNotebookForHead(workspaceRoot, row.head, context.signal);
+        const { metadata } = await loaded.notebook.inspectRevisionAsync(proposal.candidateRevision);
+        await assertVisible(viewOf(dataRoot, loaded, context), {
+          before: proposal.baseRevision,
+          after: proposal.candidateRevision,
+          references: metadata.sourceReferences,
+        });
         const [before, after] = await Promise.all([
           loaded.notebook.readContentAsync(proposal.baseRevision),
           loaded.notebook.readContentAsync(proposal.candidateRevision),
@@ -2541,6 +2576,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
             if (loaded.head.notebookCommit !== proposal.baseRevision) {
               throw new NotebookError('conflict', loaded.head.notebookCommit);
             }
+            await assertPublishable(viewOf(dataRoot, loaded, context), {
+              before: proposal.baseRevision,
+              after: proposal.candidateRevision,
+              references: retained.metadata.sourceReferences,
+            });
             await loaded.notebook.verifyCandidateForPublishAsync({
               baseRevision: proposal.baseRevision,
               candidateRevision: proposal.candidateRevision,
@@ -2801,6 +2841,14 @@ export function createKnowledgeOperationImplementations(dependencies: {
                   ownerScope,
                   'user-authored'
                 );
+          const { reviewRequiredPageIds } = directly(workspaceId);
+          assertNoReviewRequired(reviewRequiredPageIds(), [pagePath]);
+          await assertPublishable(viewOf(dataRoot, loaded, context), {
+            before: input.baseRevision,
+            after: input.baseRevision,
+            edit: { [pagePath]: normalizedAfter },
+            paths: [pagePath],
+          });
           const candidateFiles: Record<string, string> = { ...currentFiles };
           if (normalizedAfter === null) delete candidateFiles[pagePath];
           else candidateFiles[pagePath] = normalizedAfter;
@@ -2915,6 +2963,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             })
           );
 
+          assertNoReviewRequired(reviewRequiredPageIds(), [pagePath]);
           const committed = await getCoreStorageClient(dataRoot).write(
             writeTarget,
             knowledgeStorageOperations.ops.proposalReverseCommit,
@@ -2973,13 +3022,27 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
         { signal: context.signal }
       );
       if (!listed.head || listed.proposals.length === 0) return [];
+      const open = listed.proposals.filter(({ reviews }) => {
+        const decision = reviews.at(-1)?.decision;
+        return decision !== 'accepted' && decision !== 'rejected';
+      });
+      if (open.length === 0) return [];
       const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
+      const loaded = await loadNotebookForHead(workspaceRoot, listed.head, context.signal);
+      const comparisons: NotebookComparison[] = [];
+      for (const { proposal } of open) {
+        const { metadata } = await loaded.notebook.inspectRevisionAsync(proposal.candidateRevision);
+        comparisons.push({
+          before: proposal.baseRevision,
+          after: proposal.candidateRevision,
+          references: metadata.sourceReferences,
+        });
+      }
+      const compared = await compareForReader(viewOf(dataRoot, loaded, context), comparisons);
       const rows: HumanAttentionRow[] = [];
-      for (const entry of listed.proposals) {
+      for (const [index, entry] of open.entries()) {
+        if (!compared[index]?.isVisible) continue;
         const latest = entry.reviews.at(-1);
-        if (latest && (latest.decision === 'accepted' || latest.decision === 'rejected')) {
-          continue;
-        }
         const { proposal } = entry;
         const doc = await readVerifiedContentFileAsync(
           workspaceRoot,

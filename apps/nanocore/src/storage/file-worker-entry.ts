@@ -62,6 +62,7 @@ import {
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { readNotebookOrigins } from '../knowledge/notebook-origins.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
@@ -73,6 +74,7 @@ import {
   recordAgentEnvironmentPackageSnapshotInWorker,
   serializeAepSnapshotRecord,
 } from '../runtime/aep-snapshot-worker-ops.js';
+import type { WorkSources } from '../runtime/source-lineage-read.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
@@ -973,8 +975,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         ) {
           continue;
         }
-        const sourceRefs = Array.isArray(rawRefs) ? rawRefs : [];
-        matches.push({ id, title, sourceRefs });
+        matches.push({ id, title });
       }
       matches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       return { matches };
@@ -989,6 +990,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
         sources: false,
       });
+      const [listed] = await readNotebookOrigins(notebook, request.identity, [
+        { before: null, after: request.revision, paths: Object.keys(snapshot.files) },
+      ]);
+      const origins = new Map(listed?.map(({ path, after }) => [path, after]));
       const pages: FileWorkerNotebookListPage[] = [];
       for (const [path, content] of Object.entries(snapshot.files)) {
         const id = path.slice(0, -3);
@@ -1006,12 +1011,20 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           contentDigest: pageDigest(content),
           updatedAt,
           parentId,
+          origins: origins.get(path) as WorkSources,
         });
       }
       pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       const answer: { readonly pages: readonly FileWorkerNotebookListPage[] } = { pages };
       return answer;
     }
+
+    case 'read-notebook-origins':
+      return readNotebookOrigins(
+        new KnowledgeNotebook({ repositoryPath: request.repoPath }),
+        request.identity,
+        request.comparisons
+      );
 
     case 'read-notebook-pages': {
       // knowledge.retrieval used to parse every page on Main; 300 pages still held Main after list moved.

@@ -11,6 +11,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { page } from '../test-support/workspace-content.js';
 
 /* What a person finds in the notebook of a Workspace, by the promises of docs/core/knowledge.md. */
@@ -110,8 +111,10 @@ it('Retrieval And Context: tells why a page is no fact, and nothing more about a
   expect(ids((await search('lantern oil', { types: ['Rule'] })).selected)).toEqual([]);
 });
 
-it('Scope And Relationships: a page made from a private conversation stays closed to the others', async () => {
-  const { id: threadId } = ok(await call('thread.create', { name: 'Private' }));
+it('Scope And Relationships: a page is closed to the people to whom its conversation was closed', async () => {
+  const { id: threadId } = ok(
+    await call('thread.create', { name: 'Talk', visibility: 'workspace' })
+  );
   const { source } = ok(
     await call('knowledge.source.register', {
       kind: 'transcript',
@@ -139,6 +142,8 @@ it('Scope And Relationships: a page made from a private conversation stays close
     cites(formatReferenceUri(reference, contentDigest))
   );
   expect(ids((await search('comet returns')).selected).sort()).toEqual(['comet', 'comet-summary']);
+  const { workspaceId } = team;
+  await restrictThread(core, workspaceId, team.owner, { target: threadId, readers: [team.owner] });
   const other = await search('comet returns', {}, team.member);
   expect({ selected: other.selected, excluded: other.excluded }).toEqual({
     selected: [],

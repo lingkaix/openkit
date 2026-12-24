@@ -20,7 +20,8 @@ import { historyTarget, type WorkspaceHistoryScope } from './work-history.js';
  *
  * Two people count: the one who asks, and everybody who can read the place where the answer goes. A
  * private conversation therefore stays closed to a shared one, also when its owner is the one who
- * asks. The same holds for a conversation that a resource Policy opens to some members only.
+ * asks. The same holds for a conversation that a resource Policy opens to some members only. In a
+ * personal Workspace the owner is every member, so their own private conversation is open there.
  */
 
 /** The records of work that a text came from. */
@@ -30,9 +31,11 @@ export interface WorkSources {
   readonly itemIds: readonly string[];
 }
 
-/** The Thread that receives the answer. Null means that only the caller receives it. */
 interface LineageRequest extends HistoryRequest, WorkSources {
+  /** The Thread that receives the answer. Null means that only the caller receives it. */
   readonly outputThreadId: string | null;
+  /** Whether every member of the Workspace receives it, like a page of the notebook. */
+  readonly isForEveryMember: boolean;
 }
 
 interface LineageThread {
@@ -48,6 +51,7 @@ const sources = z.looseObject({
   turnIds: ids,
   itemIds: ids,
   outputThreadId: z.string().min(1).nullable(),
+  isForEveryMember: z.boolean(),
 });
 
 export const sourceLineageOperations = defineOwnerStorageOperations('History', {
@@ -65,12 +69,19 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
           check: 'sources',
           stage: 'validate',
         });
-      const { threadIds, turnIds, itemIds, outputThreadId } = parsed.data;
-      return { ...parseHistoryRequest(payload), threadIds, turnIds, itemIds, outputThreadId };
+      const { threadIds, turnIds, itemIds, outputThreadId, isForEveryMember } = parsed.data;
+      return {
+        ...parseHistoryRequest(payload),
+        threadIds,
+        turnIds,
+        itemIds,
+        outputThreadId,
+        isForEveryMember,
+      };
     },
     validateOutput: (value: unknown) => value as WorkSources,
     handler: ({ tx }: StorageReadContext, request: LineageRequest): WorkSources => {
-      const { owner, caller, outputThreadId } = request;
+      const { owner, caller, isForEveryMember, outputThreadId } = request;
       const list = (values: Iterable<string>) => JSON.stringify([...values]);
       const turns = tx.all<{ readonly id: string; readonly threadId: string }>(
         `SELECT id, thread_id AS threadId FROM control_turns
@@ -107,17 +118,27 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
           check: 'output-thread',
           stage: 'apply',
         });
+      const isPersonal =
+        isForEveryMember &&
+        owner.kind === 'workspace' &&
+        tx.get<{ readonly kind: string }>(
+          `SELECT json_extract(record_json, '$.kind') AS kind FROM control_workspaces WHERE id = ?`,
+          owner.workspaceId
+        )?.kind === 'personal';
+      const isOwnThread = (thread: LineageThread) =>
+        caller.kind === 'user' && thread.privateOwnerUserId === caller.userId;
       const open = new Set(
         threads
-          .filter(
-            (thread) =>
-              !output ||
-              thread.id === output.id ||
-              isOpenToEveryMember(thread, caller) ||
-              // Only its owner reads a private Thread, and this caller may read the source.
-              (output.visibility === 'private' &&
-                (thread.visibility !== 'private' ||
-                  thread.privateOwnerUserId === output.privateOwnerUserId))
+          .filter((thread) =>
+            isForEveryMember
+              ? isOpenToEveryMember(thread, caller) || (isPersonal && isOwnThread(thread))
+              : !output ||
+                thread.id === output.id ||
+                isOpenToEveryMember(thread, caller) ||
+                // Only its owner reads a private Thread, and this caller may read the source.
+                (output.visibility === 'private' &&
+                  (thread.visibility !== 'private' ||
+                    thread.privateOwnerUserId === output.privateOwnerUserId))
           )
           .map(({ id }) => id)
       );
@@ -132,16 +153,32 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
 });
 
 /** Returns those of the given records that exist and that this answer may use. */
-export async function readOpenSources(
+export function readOpenSources(
   scope: WorkspaceHistoryScope,
   outputThreadId: string | null,
+  work: WorkSources
+): Promise<WorkSources> {
+  return readOpen(scope, { outputThreadId, isForEveryMember: false }, work);
+}
+
+/** Returns those of the given records that exist and that every member of the Workspace may read. */
+export function readSourcesOpenToEveryMember(
+  scope: WorkspaceHistoryScope,
+  work: WorkSources
+): Promise<WorkSources> {
+  return readOpen(scope, { outputThreadId: null, isForEveryMember: true }, work);
+}
+
+async function readOpen(
+  scope: WorkspaceHistoryScope,
+  readers: Pick<LineageRequest, 'outputThreadId' | 'isForEveryMember'>,
   { threadIds, turnIds, itemIds }: WorkSources
 ): Promise<WorkSources> {
   const { owner, caller, dataRoot, signal } = scope;
   return getCoreStorageClient(dataRoot).read(
     await historyTarget(scope, 'read'),
     sourceLineageOperations.ops.openSources,
-    { owner, caller, outputThreadId, threadIds, turnIds, itemIds },
+    { owner, caller, ...readers, threadIds, turnIds, itemIds },
     { signal }
   );
 }

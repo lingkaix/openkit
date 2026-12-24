@@ -39,12 +39,8 @@ import {
   type NotebookIndexProjectionInput,
   projectWorkspaceKnowledgeIndexes,
 } from './notebook-index-projection.js';
-import {
-  type NotebookPage,
-  type NotebookPages,
-  readNotebookPages,
-  workReference,
-} from './notebook-pages.js';
+import { workReference } from './notebook-origins.js';
+import { type NotebookPage, type NotebookPages, readNotebookPages } from './notebook-pages.js';
 import { parseScopeKnowledgeSchema, stringFrontmatterField } from './okf.js';
 import {
   checkSchemaRecords,

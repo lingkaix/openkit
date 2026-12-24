@@ -82,7 +82,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
     const listed0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
@@ -230,7 +233,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const memberId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, memberId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const attention = createKnowledgeReviewAttentionSource(fixture.dataRoot);
     const ownerCtx = makeContext(fixture.workspaceId, ownerId);
     const memberCtx = makeContext(fixture.workspaceId, memberId);
@@ -415,7 +421,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
     const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
@@ -615,7 +624,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
     const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
@@ -737,7 +749,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
     const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
@@ -838,7 +853,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       const ownerId = allocateEntityId('usr');
       const fixture = createStorageFixture([ownerId]);
       fixtures.push(fixture);
-      const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+      const ops = createKnowledgeOperationImplementations({
+        dataRoot: fixture.dataRoot,
+        reviewRequiredPageIds: () => [],
+      });
       const ctx = makeContext(fixture.workspaceId, ownerId);
       const { workspaceId } = fixture;
       const empty = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
@@ -939,7 +957,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const attention = createKnowledgeReviewAttentionSource(fixture.dataRoot);
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
@@ -1007,7 +1028,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const memberId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, memberId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ownerCtx = makeContext(fixture.workspaceId, ownerId);
     const memberCtx = makeContext(fixture.workspaceId, memberId);
     const search = searchWorkspaceKnowledge(fixture.dataRoot);
@@ -1027,7 +1051,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         { workspaceId: fixture.workspaceId },
         ownerCtx
       );
-      const privateThread = await createThread(
+      const closedThread = await createThread(
         {
           dataRoot: fixture.dataRoot,
           owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
@@ -1036,12 +1060,11 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         {
           id: allocateEntityId('th'),
           owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          name: 'Private search thread',
-          preview: 'Private search thread',
+          name: 'Search thread',
+          preview: 'Search thread',
           status: 'active',
           entryPath: 'conversation',
-          visibility: 'private',
-          privateOwnerUserId: ownerId,
+          visibility: 'workspace',
           createdAt: '2026-12-22T00:00:00.000Z',
           updatedAt: '2026-12-22T00:00:00.000Z',
         }
@@ -1053,7 +1076,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
           kind: 'document',
           title: 'Private heron dossier',
           content: 'Sensitive heron note',
-          originatingThreadId: privateThread.id,
+          originatingThreadId: closedThread.id,
         },
         ownerCtx
       );
@@ -1162,13 +1185,16 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         'knowledge:private-heron',
       ]);
 
+      // A Policy that closes the Thread to the member later also closes the page that came from it.
+      const threadIds = [closedThread.id];
+      const closed = { threadIds, restrictedThreadIds: threadIds, workspaceIds: [] };
+      const closedCtx = { ...memberCtx, caller: { ...memberCtx.caller, closed } };
       const memberHits = await runWithWorkspaceMembershipContext(
         fixture.dataRoot,
         fixture.workspaceId,
         async () => authoritySnapshot(memberCtx),
-        () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: memberCtx })
+        () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: closedCtx })
       );
-      // Non-owner member sees only the public page; the page referencing a private-Thread Source stays hidden.
       expect(memberHits.map((r) => `${r.kind}:${r.id}`)).toEqual(['knowledge:marsh']);
 
       const outsiderId = allocateEntityId('usr');
@@ -1207,7 +1233,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
     // Initialize Notebook, then close direct SQLite handle and stop the idle file worker so the write cold-starts.
@@ -1285,7 +1314,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const memberId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, memberId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ownerCtx = makeContext(fixture.workspaceId, ownerId);
     const memberCtx = makeContext(fixture.workspaceId, memberId);
 
@@ -1353,7 +1385,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
     const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
@@ -1458,7 +1493,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
 
     const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
@@ -1574,7 +1612,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const damaged = createStorageFixture([ownerId]);
     fixtures.push(damaged);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: damaged.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: damaged.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(damaged.workspaceId, ownerId);
 
     const nb0 = await ops['knowledge.notebook.list']({ workspaceId: damaged.workspaceId }, ctx);
@@ -1699,7 +1740,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
     const listed0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
     const content = makePage('Nested', 'Body nested', fixture.workspaceId);
@@ -1731,7 +1775,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({ dataRoot: fixture.dataRoot });
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const ctx = makeContext(fixture.workspaceId, ownerId);
     const listed0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
     await expect(
