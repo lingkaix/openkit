@@ -6,7 +6,7 @@ import {
   WorkerTranscriptEventRecordSchema,
   WorkerTranscriptItemRecordSchema,
 } from '@openkit/worker-protocol';
-import { createSecretCheck } from './worker-file-secrets.js';
+import { createSecretCheck, withoutSecrets } from './worker-file-secrets.js';
 
 /*
  * Reads the transcript of a Worker. This runs in the file worker, because a transcript can have
@@ -34,8 +34,15 @@ export interface ReadTranscriptInput {
   /** The private copies, or null for a file that did not arrive. */
   readonly eventsPath: string | null;
   readonly itemsPath: string | null;
-  readonly secrets: readonly string[];
+  readonly credentials: TranscriptCredentials;
   readonly subject: TranscriptSubject;
+}
+
+/** The credentials that nobody may read in what a Worker wrote. */
+export interface TranscriptCredentials {
+  readonly secrets: readonly string[];
+  /** The ones that Core made for the Worker, when only their digests are left. */
+  readonly digests?: readonly string[] | undefined;
 }
 
 /** What one file is, whatever its content says. */
@@ -70,15 +77,15 @@ type LineReader = (line: string, number: number) => Problem | null;
 export async function readWorkerTranscript({
   eventsPath,
   itemsPath,
-  secrets,
+  credentials,
   subject,
 }: ReadTranscriptInput): Promise<ReadTranscriptResult> {
   const messages: Item[] = [];
-  const itemsFile = await readLines(itemsPath, secrets, itemReader(subject, messages));
+  const itemsFile = await readLines(itemsPath, credentials, itemReader(subject, messages));
   // Core takes no answer from a file that it does not have whole.
   if (itemsFile && !isWholeText(itemsFile)) messages.length = 0;
   const events = eventReader(subject);
-  const eventsFile = await readLines(eventsPath, secrets, events.read);
+  const eventsFile = await readLines(eventsPath, credentials, events.read);
   return {
     events: factsOf(eventsFile),
     items: factsOf(itemsFile),
@@ -114,12 +121,12 @@ const notText = (name: string, file: FileReading): Problem | null =>
 /** Reads one file. What happens to it says nothing about the other file. */
 async function readLines(
   path: string | null,
-  secrets: readonly string[],
+  credentials: TranscriptCredentials,
   read: LineReader
 ): Promise<FileReading> {
   if (path === null) return null;
   try {
-    return await readWholeFile(path, secrets, read);
+    return await readWholeFile(path, credentials, read);
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     // Only the system can fail here. Any other error is a defect.
@@ -130,11 +137,11 @@ async function readLines(
 
 async function readWholeFile(
   path: string,
-  secrets: readonly string[],
+  { secrets, digests = [] }: TranscriptCredentials,
   read: LineReader
 ): Promise<ReadFile> {
   const hash = createHash('sha256');
-  const checkSecrets = createSecretCheck(secrets);
+  const checkSecrets = createSecretCheck(secrets, digests);
   // Bytes that are no text are never replaced by others.
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let byteLength = 0;
@@ -146,11 +153,7 @@ async function readWholeFile(
   const take = (line: string) => {
     if (problem || line.trim().length === 0) return;
     lineCount += 1;
-    const clean = secrets.reduce(
-      (text, secret) => (secret ? text.replaceAll(secret, '[credential]') : text),
-      line
-    );
-    problem = read(clean, lineCount);
+    problem = read(withoutSecrets(line, secrets, digests), lineCount);
   };
   const takeText = (text: string) => {
     const parts = text.split('\n');

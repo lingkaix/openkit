@@ -373,8 +373,9 @@ export function createWorkerHarnessBroker(deps: {
     readonly launchId: string;
     readonly packageSnapshotId: string;
   }) => Promise<SchedulerAdmissionAuthorityRecord | null>;
+  /** Whether an earlier Core started this Sandbox and nobody ended it yet. A result names only the bridge. */
   readonly isLingeringSandboxBinding?: (
-    sandboxBindingRef: string,
+    sandboxBindingRef: string | null,
     integrationBindingRef: string
   ) => Promise<boolean>;
   readonly onRawOutputStop: (
@@ -1005,8 +1006,16 @@ export function createWorkerHarnessBroker(deps: {
       });
 
       app.post('/worker-control/harness/result', async (c) => {
-        const session = findHarnessOfBridge(c.req.header('x-openkit-integration-binding'));
+        const integrationBinding = c.req.header('x-openkit-integration-binding');
+        const session = findHarnessOfBridge(integrationBinding);
         if (!session) {
+          // The Core that gave the command is gone, and nobody waits for its result. A refusal would end
+          // the software of the Worker while Core still gets its answer from the Sandbox.
+          if (
+            integrationBinding &&
+            (await deps.isLingeringSandboxBinding?.(null, integrationBinding).catch(() => false))
+          )
+            return new Response(null, { status: 204 });
           return c.json(
             { code: 'harness_unauthorized', message: 'Unknown or closed Harness binding.' },
             401

@@ -19,7 +19,6 @@ import {
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
-import { listCapabilityCallsOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
@@ -101,6 +100,7 @@ import {
   executeTurnSandboxObject,
 } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
+import { createReportedTurns } from './reported-turns.js';
 import type { ReadToolGrant } from './team-tools.js';
 import type { ToolGrants } from './tool-definition-review.js';
 import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
@@ -170,15 +170,16 @@ import { inspectWorkerStorageForReuse } from './worker-storage-reuse.js';
 import { readWorkerSupply, type WorkerSupply } from './worker-supply.js';
 import type { WorkerToolPorts } from './worker-tools.js';
 import {
+  collectTranscript,
+  exportTranscriptFile,
   keepTranscript,
-  readTransferredTranscript,
-  transferTranscript,
   uncollectedTranscript,
 } from './worker-transcript-collection.js';
 import {
   recordProvedSandboxTeardown,
   type WorkerTranscriptCheck,
 } from './worker-transcript-evidence.js';
+import { CREDENTIAL_WITHDRAWN, endOfReportedTurn, lacksGatewayFeature } from './worker-turn-end.js';
 import {
   recordConversation,
   selectWorkerPlace,
@@ -202,14 +203,12 @@ function createDeferred<T>(): {
 
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
-const HOST_WATCH_INTERVAL_MS = 1_000;
 const HOST_END_TEXT = { replaced: 'The Host restarted', lost: 'The Host was lost' } as const;
 const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
 /** A Harness asks for its next command every 250 ms, and then has to end its Worker. */
 const HARNESS_END_MAX_MS = 5_000;
 /** The Host accepts exactly this limit for a file of an ended Turn (`FILE_EFFECT_MAX_BYTES`). */
-const TERMINAL_EXPORT_MAX_BYTES = 256 * 1024 * 1024;
 const ALLOC_DEADLINE_MS = 300_000;
 const STOP_DEADLINE_MS = 120_000;
 const STARTUP_BUDGET_MS = 1_500_000;
@@ -238,15 +237,6 @@ const LAST_RESULTS_MS = 4_000;
 /** How often a Turn that waits for the end of a pause of agent work looks at the configuration. */
 const PAUSE_POLL_MS = 1_000;
 
-/**
- * The end of a Turn whose Worker had a credential that was withdrawn. The Turn can end before its Host
- * proves the end of the Sandbox, so it says what OpenKit asked for. The withdrawal answers with the proof.
- */
-const CREDENTIAL_WITHDRAWN = {
-  code: 'credential_withdrawn',
-  message: 'A credential of the Worker was withdrawn, so OpenKit asked the Worker to stop.',
-} as const;
-
 /** The end of a Turn whose Worker can have a part of a new version in a secret file. */
 const CREDENTIAL_UNKNOWN = {
   code: 'credential_replacement_unknown',
@@ -257,17 +247,6 @@ const CREDENTIAL_UNKNOWN = {
 /** Why a Worker may not go on with a credential that it has. */
 type CredentialEnd = typeof CREDENTIAL_WITHDRAWN | typeof CREDENTIAL_UNKNOWN;
 
-/*
- * The end of a Turn whose Worker's last model call failed because the model route cannot do what
- * was asked. The person reads only the fixed category and what to do, never request or provider
- * text, so that the same failure is not repeated.
- */
-const UNSUPPORTED_GATEWAY_FEATURE = {
-  code: 'unsupported_gateway_feature',
-  message:
-    'The Gateway cannot preserve the requested features for the selected model route. Choose a compatible model route and start a new Task in the same Thread to continue its native conversation. If you need a fresh native conversation, start the Task in a new Thread.',
-} as const;
-
 /** Whether the Worker of a Sandbox is done while its files are still mounted, so Core can ask for them. */
 function isHeldForItsFiles(sandbox: OpenExecutionSandboxSummary): boolean {
   return sandbox.lifecycleState === 'open' && sandbox.workerDoneAt !== null;
@@ -276,6 +255,11 @@ function isHeldForItsFiles(sandbox: OpenExecutionSandboxSummary): boolean {
 /** The launches whose Workers ran in a Sandbox, or were about to. */
 function launchesOf({ launchId, members }: OpenExecutionSandboxSummary): string[] {
   return [...(launchId ? [launchId] : []), ...members.map((member) => member.launchId)];
+}
+
+/** The Turns whose Workers ran in a Sandbox, or were about to. */
+function turnsOf({ turnId, members }: OpenExecutionSandboxSummary): string[] {
+  return [...(turnId ? [turnId] : []), ...members.map((member) => member.turnId)];
 }
 
 /** The facts under which the files of one member are collected, or null when one of them is missing. */
@@ -542,6 +526,7 @@ export function createWorkerTurnRunner(deps: {
 
   /** Whether this Core already does the work of a Turn, or has it in the queue. */
   const isInWork = (turnId: string) =>
+    reportedTurns.has(turnId) ||
     [...threadHolds, ...queue.map(({ turn }) => turn)].some((turn) => turn.turnId === turnId);
 
   /**
@@ -1076,6 +1061,8 @@ export function createWorkerTurnRunner(deps: {
     let problem: unknown = null;
     let waitsForFiles = false;
     const workers: WorkerWithFiles[] = [];
+    const mustEnd = () =>
+      mustEndNow(launchesOf(sandbox).some((launchId) => credentialEnds.has(launchId)));
 
     // 1. Collect the files of every Worker of this Sandbox, or decide that they are not collected.
     for (const member of requiredMembers) {
@@ -1089,6 +1076,12 @@ export function createWorkerTurnRunner(deps: {
           );
         const { dbGeneration: expectedDbGeneration } = member;
         workers.push({ worker, expectedDbGeneration });
+        // The Turn of a Worker that reported its end to an earlier Core still needs the answer.
+        const isAnswerSettled = await reportedTurns.settleAnswer(
+          member.turnId,
+          { worker, isHeld, isHostReady, workerDoneAt: sandbox.workerDoneAt },
+          { mustEndNow: mustEnd, signal }
+        );
         const settled = await workerFiles.settle(worker, {
           askHost: isHeld
             ? {
@@ -1097,12 +1090,14 @@ export function createWorkerTurnRunner(deps: {
               }
             : null,
           workerDoneAt: sandbox.workerDoneAt,
-          mustEndNow: () =>
-            mustEndNow(launchesOf(sandbox).some((launchId) => credentialEnds.has(launchId))),
+          mustEndNow: mustEnd,
           expectedDbGeneration,
           signal,
         });
-        if (!settled.canCollectLater) continue;
+        if (isAnswerSettled && !settled.canCollectLater) {
+          await reportedTurns.end(member.turnId, settled.problem, signal);
+          continue;
+        }
         waitsForFiles = true;
         if (settled.problem)
           problem ??= new OperationError(settled.problem.code, settled.problem.message, 409);
@@ -1301,6 +1296,11 @@ export function createWorkerTurnRunner(deps: {
 
   const loggedProblems = new Map<string, string>();
   const readCheckValues = createWorkerCheckValueReader({ dataRoot, vault });
+  const reportedTurns = createReportedTurns({
+    ...{ dataRoot, hosts, readCheckValues },
+    collectMs: COLLECT_MS,
+    endTurn: safeEndTurn,
+  });
   async function triggerReconcileUnreleasedSandboxes(): Promise<void> {
     if (shutdown.aborted) return;
     if (reconcileAllInFlight) return reconcileAllInFlight;
@@ -1323,6 +1323,14 @@ export function createWorkerTurnRunner(deps: {
               logRedactedErrorCause('worker_sandbox_reconcile_retry', error, { sandboxRuntimeId });
             }
           }
+        }
+        // The Sandbox of a Turn can be gone already. Then nothing more comes for the Turn.
+        const inSandbox = new Set(openSandboxes.flatMap(turnsOf));
+        for (const turnId of reportedTurns.turnIds()) {
+          if (inSandbox.has(turnId)) continue;
+          const options = { mustEndNow: () => true, signal: shutdown };
+          await reportedTurns.settleAnswer(turnId, null, options);
+          await reportedTurns.end(turnId, null, shutdown);
         }
         const tailPending = await settlePostStoppedTailItems(shutdown);
         if (tailPending) hasPending = true;
@@ -1435,48 +1443,6 @@ export function createWorkerTurnRunner(deps: {
       }
       return true;
     };
-  }
-
-  async function exportTranscriptFile(input: {
-    readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
-    readonly attemptId: string;
-    readonly sandboxId: string;
-    readonly launchId: string;
-    readonly turnId: string;
-    readonly relativePath: string;
-    readonly presence: 'required' | 'optional';
-    readonly finalStatusAccepted: boolean;
-    readonly deliveryDeadlineUnixMs?: number | undefined;
-    readonly signal?: AbortSignal | undefined;
-  }): Promise<Readonly<Record<string, unknown>>> {
-    const requestId = createNanoHostEffectRequest(input.identity, input.attemptId, 'file.export', {
-      slot: 'session',
-      relativePath: input.relativePath,
-    }).requestId;
-    return executeTurnTransferObject(hosts.objectExchange, 'file.export', {
-      identity: input.identity,
-      attemptId: input.attemptId,
-      requestId,
-      carriage: {
-        sandboxId: input.sandboxId,
-        slot: 'session',
-        relativePath: input.relativePath,
-        presence: input.presence,
-        purpose: 'terminal',
-        maxByteLength: TERMINAL_EXPORT_MAX_BYTES,
-        terminalBarrierProved: true,
-        finalStatusAccepted: input.finalStatusAccepted,
-        turnId: input.turnId,
-        launchId: input.launchId,
-        packageSnapshotId: input.identity.packageSnapshotId,
-        leaseId: input.attemptId,
-        backendSessionId: input.identity.backendSessionId,
-      },
-      ...(input.deliveryDeadlineUnixMs !== undefined
-        ? { deliveryDeadlineUnixMs: input.deliveryDeadlineUnixMs }
-        : {}),
-      signal: input.signal ?? shutdown,
-    });
   }
 
   /**
@@ -2098,7 +2064,7 @@ export function createWorkerTurnRunner(deps: {
     let turnStartAcknowledged = false;
     let finalStatusAccepted = false;
     let timedOutByBudget = false;
-    let hostEnd: ReturnType<HostsCoreModule['readEpochEnd']> = null;
+    let hostEnd: keyof typeof HOST_END_TEXT | null = null;
     let cleanupNeedsReconcile = false;
     let runWaitController: AbortController | null = null;
     let endRunWithCore: (() => void) | null = null;
@@ -2146,13 +2112,11 @@ export function createWorkerTurnRunner(deps: {
     };
 
     // The Sandbox ends with the Epoch of its Host, so nobody waits for its Worker any longer.
-    const hostWatch = setInterval(() => {
-      hostEnd = hosts.readEpochEnd(slot.targetId, slot.physicalEpoch);
-      if (!hostEnd) return;
-      clearInterval(hostWatch);
+    const endHostWatch = hosts.watchEpochEnd(slot.targetId, slot.physicalEpoch, (end) => {
+      hostEnd = end;
       placementController.abort();
       runWaitController?.abort();
-    }, HOST_WATCH_INTERVAL_MS);
+    });
 
     const collectedWorker: CollectedWorker = {
       ...{ sandboxRuntimeId: incarnationId, sandboxBindingRef, runtimeTargetId: slot.targetId },
@@ -2665,6 +2629,8 @@ export function createWorkerTurnRunner(deps: {
         executionDeadlineAt = Date.now() + EXECUTION_ATTEMPT_BUDGET_MS;
         const deadline = new Date(executionDeadlineAt).toISOString();
         runWaitController = new AbortController();
+        // What ended the placement since its last step also ends the wait for the Worker.
+        if (placementController.signal.aborted) runWaitController.abort();
         endRunWithCore = endWithCore(runWaitController);
         runTimer = scheduleMonotonicTimer(() => {
           timedOutByBudget = true;
@@ -2933,30 +2899,19 @@ export function createWorkerTurnRunner(deps: {
         // 14. Export Worker transcript files and collect Workspace changes within the SAME remaining allowance (A3).
         const capturePaths = workerTurnCapturePaths(threadId, adapterKind, turnId);
         const captureRelativeDir = capturePaths.root.slice('/openkit/threads/'.length);
-        const collect = (name: 'events.jsonl' | 'items.jsonl', presence: 'required' | 'optional') =>
-          transferTranscript(name, () =>
-            exportTranscriptFile({
-              identity,
-              attemptId,
-              sandboxId: incarnationId,
-              launchId,
-              turnId,
-              relativePath: `${captureRelativeDir}/${name}`,
-              presence,
-              finalStatusAccepted: true,
-              deliveryDeadlineUnixMs: executionDeadlineAt,
-              signal: runWaitController!.signal,
-            })
-          );
+        const { signal } = runWaitController;
         const transcript = await timed(
           'collection',
           async () =>
-            readTransferredTranscript(
-              {
-                events: await collect('events.jsonl', 'required'),
-                items: await collect('items.jsonl', 'optional'),
-              },
-              runSecrets,
+            collectTranscript(
+              (name, presence) =>
+                exportTranscriptFile(hosts.objectExchange, {
+                  ...{ turnId, attemptId, launchId, packageSnapshotId, presence, signal },
+                  sandboxRuntimeId: incarnationId,
+                  relativePath: `${captureRelativeDir}/${name}`,
+                  deliveryDeadlineUnixMs: executionDeadlineAt,
+                }),
+              { secrets: runSecrets },
               {
                 ...{ turn: storedTurn, launchId, packageSnapshotId, requestId: start.requestId },
                 liveEvents,
@@ -3001,7 +2956,6 @@ export function createWorkerTurnRunner(deps: {
       }
 
       // Some Agents write their conversation only while they work, so the Harness proves it now.
-      let conversationProblem: { readonly code: string; readonly message: string } | null = null;
       if (!isConversationKept) {
         try {
           const inspected = await broker.sendHarnessCommand(
@@ -3016,12 +2970,9 @@ export function createWorkerTurnRunner(deps: {
           if (nativeHandleState === 'unknown') throw new Error('The conversation is unknown.');
           await keepConversation(nativeHandleDigest);
         } catch (error) {
+          // The answer and the files are what a person asked for. The next Task of the Thread starts a
+          // new conversation from the records of Core.
           logRedactedErrorCause('worker_conversation_unrecorded', error, { turnId, launchId });
-          conversationProblem = {
-            code: 'worker_conversation_unrecorded',
-            message:
-              'The Worker ended its work, but Core could not keep its conversation. The next Task of this Thread starts a new one.',
-          };
         }
       }
 
@@ -3040,73 +2991,16 @@ export function createWorkerTurnRunner(deps: {
         .catch(() => {});
       sessionOpened = false;
 
-      // The last model call of the Worker can say why the work could not be done: the model route
-      // cannot do what was asked. Read it off-Main; a read that fails keeps the ordinary endings.
-      const unsupportedGatewayFeature = await listCapabilityCallsOffMain(
-        { scope: 'workspace', dataRoot, workspaceId },
-        { threadId, turnId, family: 'llm' }
-      )
-        .then((calls) => {
-          const lastInference = calls.findLast(
-            (call) =>
-              call.serviceRef === 'worker-inference-gateway' &&
-              call.launchId === launchId &&
-              call.packageSnapshotId === packageSnapshotId
-          );
-          return (
-            lastInference?.status === 'failed' &&
-            lastInference.errorCode === 'unsupported_gateway_feature'
-          );
-        })
-        .catch(() => false);
-
-      const wasInterrupted =
-        activeRunRecord.interruptedByStop ||
-        interruptRequested.has(turnId) ||
-        finalStatus.status === 'cancelled' ||
-        finalStatus.status === 'interrupted';
-
-      // What Core could not keep fails only a Turn that would have completed. Any other Turn keeps its own
-      // end, and its reason also names the problem.
-      const notKept = [collectionFailure, conversationProblem].filter(
-        (problem) => problem !== null
-      );
-      if (transcriptProblem) {
-        finalOutcome = 'failed';
-        finalError = transcriptProblem;
-      } else if (wasInterrupted) {
-        const ended = credentialEnd();
-        if (ended) {
-          finalOutcome = 'interrupted';
-          finalError = ended;
-        } else if (
-          unsupportedGatewayFeature &&
-          !activeRunRecord.interruptedByStop &&
-          !interruptRequested.has(turnId)
-        ) {
-          finalOutcome = 'failed';
-          finalError = UNSUPPORTED_GATEWAY_FEATURE;
-        } else {
-          finalOutcome = 'interrupted';
-          finalError = { code: 'turn_interrupted', message: 'Turn was interrupted by request.' };
-        }
-      } else if (finalStatus.status === 'completed') {
-        finalError = notKept.shift() ?? null;
-        finalOutcome = finalError ? 'failed' : 'completed';
-      } else {
-        finalOutcome = 'failed';
-        finalError = unsupportedGatewayFeature
-          ? UNSUPPORTED_GATEWAY_FEATURE
-          : {
-              code: 'worker_turn_failed',
-              message: `Worker ended with status ${finalStatus.status} (${finalStatus.stopReason}).`,
-            };
-      }
-      if (finalError)
-        finalError = {
-          ...finalError,
-          message: [finalError, ...notKept].map(({ message }) => message).join(' '),
-        };
+      const ended = endOfReportedTurn({
+        report: finalStatus,
+        isStopped: activeRunRecord.interruptedByStop || interruptRequested.has(turnId),
+        credentialEnd: credentialEnd() ?? null,
+        lacksGatewayFeature: await lacksGatewayFeature(dataRoot, collectedWorker),
+        answerProblem: transcriptProblem,
+        filesProblem: collectionFailure,
+      });
+      finalOutcome = ended.outcome;
+      finalError = ended.error ?? null;
     } catch (error) {
       if (shutdown.aborted) {
         // Core is shutting down; leave durable state for boot recovery. No later Core gets the answer again.
@@ -3200,7 +3094,7 @@ export function createWorkerTurnRunner(deps: {
         };
       }
     } finally {
-      clearInterval(hostWatch);
+      endHostWatch();
       cancelMonotonicTimer(runTimer);
       runTimer = undefined;
       cancelMonotonicTimer(interruptTimer);
@@ -3706,6 +3600,7 @@ export function createWorkerTurnRunner(deps: {
         error: { code: 'turn_interrupted', message: 'Turn was interrupted.' },
       });
     }
+    reportedTurns.forget(turn.turnId);
     interruptRequested.delete(turn.turnId);
   }
 
@@ -3988,6 +3883,20 @@ export function createWorkerTurnRunner(deps: {
                 },
               });
             } else if (launched) {
+              // The cleanup of the Worker can have closed its attempt before the Turn ended.
+              const launch = attempt ?? (await readEffectiveLaunchOffMain(dataRoot, row, shutdown));
+              const { launchId, inputRef: packageSnapshotId } = launch ?? {};
+              if (launch && launchId && packageSnapshotId) {
+                const { attemptId, requestId } = launch;
+                const { threadId, turnId } = row;
+                const worker = { workspaceId, threadId, turnId, attemptId, launchId };
+                const isKept = await reportedTurns.keep(
+                  { ...worker, packageSnapshotId, requestId },
+                  row.isToStop,
+                  shutdown
+                );
+                if (isKept) continue;
+              }
               // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!
               if (attempt && attempt.phase === 'open') {
                 await updateWorkerAttemptOffMain(
@@ -4005,9 +3914,6 @@ export function createWorkerTurnRunner(deps: {
                 code: 'worker_outcome_unknown',
                 message: 'Core restarted while the Worker was running; its outcome is unknown.',
               };
-              // The cleanup of the Worker can have closed its attempt before the Turn ended.
-              const { launchId, inputRef: packageSnapshotId } =
-                attempt ?? (await readEffectiveLaunchOffMain(dataRoot, row, shutdown)) ?? {};
               await safeEndTurn(row.workspaceId, row.turnId, {
                 outcome: 'interrupted',
                 completedAt: new Date().toISOString(),
@@ -4152,7 +4058,9 @@ export function createWorkerTurnRunner(deps: {
               attemptId: sandbox.attemptId,
               ...(sandbox.attemptDisposition === 'not_accepted'
                 ? { terminalCause: 'core_restarted_before_launch' }
-                : { disposition: 'unknown', terminalCause: 'core_restarted_during_execution' }),
+                : sandbox.turnId && reportedTurns.has(sandbox.turnId)
+                  ? { terminalCause: 'core_restarted_after_the_report' }
+                  : { disposition: 'unknown', terminalCause: 'core_restarted_during_execution' }),
             },
             shutdown
           ).catch(() => {});

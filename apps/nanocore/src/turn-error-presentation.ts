@@ -39,6 +39,7 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   worker_host_restarted: 'system',
   core_restarted_before_launch: 'system',
   sandbox_create_mismatch: 'system',
+  worker_answer_unavailable: 'system',
   workspace_collection_failed: 'system',
   workspace_publication_failed: 'system',
   task_admission_failed: 'system',

@@ -691,7 +691,7 @@ export function createExecutionModule(
       const open = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
       return open.some(
         (row) =>
-          row.sandboxBindingRef === sandboxBindingRef &&
+          (sandboxBindingRef === null || row.sandboxBindingRef === sandboxBindingRef) &&
           row.sandboxIntegrationBindingRef === integrationBindingRef
       );
     },

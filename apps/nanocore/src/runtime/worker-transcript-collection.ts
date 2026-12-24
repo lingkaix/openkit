@@ -1,4 +1,4 @@
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Item } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
@@ -9,19 +9,85 @@ import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { fileWorkerReadWorkerTranscript } from '../storage/file-worker-client.js';
 import { refusalOf, untilStored } from '../storage/until-stored.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
+import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
+import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import {
+  type KeptTranscriptFile,
   type TranscriptFile,
+  transcriptDirectory,
   type WorkerTranscriptCheck,
   workerTranscriptOperations,
 } from './worker-transcript-evidence.js';
 import type {
   ReadTranscriptResult,
+  TranscriptCredentials,
   TranscriptFileFacts,
   TranscriptSubject,
 } from './worker-transcript-reading.js';
 
 /** How long the end of a Turn waits for a storage that cannot take its transcript now. */
 const KEEP_MS = 60_000;
+
+const EXPORT_MAX_BYTES = 256 * 1024 * 1024;
+
+/** One request to the Host for a file in which a Worker wrote about its Turn. */
+export interface TranscriptExport {
+  readonly turnId: string;
+  readonly attemptId: string;
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+  readonly sandboxRuntimeId: string;
+  readonly relativePath: string;
+  readonly presence: 'required' | 'optional';
+  /** The request that this one takes the place of, because that one gives nothing any more. */
+  readonly after?: string | null | undefined;
+  readonly deliveryDeadlineUnixMs?: number | undefined;
+  readonly signal: AbortSignal;
+}
+
+const exportIdentity = ({ sandboxRuntimeId, packageSnapshotId }: TranscriptExport) => ({
+  backendSessionId: sandboxRuntimeId,
+  packageSnapshotId,
+});
+
+/** The name of a request. The same request has the same name in every process of Core. */
+export const transcriptExportId = (request: TranscriptExport): string =>
+  createNanoHostEffectRequest(exportIdentity(request), request.attemptId, 'file.export', {
+    slot: 'session',
+    relativePath: request.relativePath,
+    ...(request.after ? { after: request.after } : {}),
+  }).requestId;
+
+export function exportTranscriptFile(
+  exchange: NanoHostObjectExchange,
+  request: TranscriptExport
+): Promise<Readonly<Record<string, unknown>>> {
+  const { attemptId, sandboxRuntimeId, relativePath, presence, turnId, launchId } = request;
+  const { packageSnapshotId, deliveryDeadlineUnixMs, signal } = request;
+  return executeTurnTransferObject(exchange, 'file.export', {
+    identity: exportIdentity(request),
+    attemptId,
+    requestId: transcriptExportId(request),
+    carriage: {
+      sandboxId: sandboxRuntimeId,
+      slot: 'session',
+      relativePath,
+      presence,
+      purpose: 'terminal',
+      maxByteLength: EXPORT_MAX_BYTES,
+      terminalBarrierProved: true,
+      finalStatusAccepted: true,
+      turnId,
+      launchId,
+      packageSnapshotId,
+      leaseId: attemptId,
+      backendSessionId: sandboxRuntimeId,
+    },
+    ...(deliveryDeadlineUnixMs !== undefined ? { deliveryDeadlineUnixMs } : {}),
+    signal,
+  });
+}
 
 /** One transcript file after its transfer. */
 export interface TransferredTranscript {
@@ -55,22 +121,74 @@ export async function transferTranscript(
   }
 }
 
-/** Looks at the files that arrived, without the main thread, and tells what is wrong with them. */
-export async function readTransferredTranscript(
-  { events, items }: Readonly<Record<'events' | 'items', TransferredTranscript>>,
-  secrets: readonly string[],
-  subject: TranscriptSubject
-): Promise<{
+type Transcript = {
   readonly files: readonly CollectedTranscript[];
   readonly messages: readonly Item[];
   readonly problem: WorkerTranscriptCheck['problem'];
+};
+
+/** Transfers what a Worker wrote about its Turn, and looks at it. */
+export async function collectTranscript(
+  transfer: (
+    name: TranscriptFile['name'],
+    presence: 'required' | 'optional'
+  ) => Promise<Readonly<Record<string, unknown>>>,
+  credentials: TranscriptCredentials,
+  subject: TranscriptSubject
+): Promise<Transcript> {
+  const collect = (name: TranscriptFile['name'], presence: 'required' | 'optional') =>
+    transferTranscript(name, () => transfer(name, presence));
+  const events = await collect('events.jsonl', 'required');
+  const items = await collect('items.jsonl', 'optional');
+  return readTransferredTranscript({ events, items }, credentials, subject);
+}
+
+/** Looks again at the files that an earlier Core checked and kept. */
+export async function readKeptTranscript(
+  dataRoot: string,
+  worker: { readonly workspaceId: string; readonly packageSnapshotId: string },
+  kept: readonly KeptTranscriptFile[],
+  subject: TranscriptSubject
+): Promise<{
+  readonly files: WorkerTranscriptCheck['files'];
+  readonly messages: readonly Item[];
+  readonly problem: WorkerTranscriptCheck['problem'];
 }> {
+  const { workspaceId, packageSnapshotId } = worker;
+  const { root } = contentMount(dataRoot, { kind: 'workspace', workspaceId });
+  const directory = transcriptDirectory(root, packageSnapshotId);
+  const pathOf = (name: TranscriptFile['name']) =>
+    kept.some((file) => file.name === name) ? join(directory, name) : null;
+  const read = await fileWorkerReadWorkerTranscript({
+    eventsPath: pathOf('events.jsonl'),
+    itemsPath: pathOf('items.jsonl'),
+    credentials: { secrets: [] },
+    subject,
+  });
+  const files = kept.map(({ name, contentDigest }) => {
+    const facts = name === 'events.jsonl' ? read.events : read.items;
+    const isWhole = facts && 'contentDigest' in facts && facts.contentDigest === contentDigest;
+    return {
+      ...{ name, contentDigest, state: 'delivered' as const, reason: null },
+      byteLength: isWhole ? facts.byteLength : null,
+    };
+  });
+  const isLost = files.some(({ byteLength }) => byteLength === null);
+  return isLost ? { files, messages: [], problem: NOT_READ } : { ...read, files };
+}
+
+/** Looks at the files that arrived, without the main thread, and tells what is wrong with them. */
+export async function readTransferredTranscript(
+  { events, items }: Readonly<Record<'events' | 'items', TransferredTranscript>>,
+  credentials: TranscriptCredentials,
+  subject: TranscriptSubject
+): Promise<Transcript> {
   let read: ReadTranscriptResult;
   try {
     read = await fileWorkerReadWorkerTranscript({
       eventsPath: events.stagingPath,
       itemsPath: items.stagingPath,
-      secrets,
+      credentials,
       subject,
     });
   } catch (error) {
@@ -108,6 +226,11 @@ async function withoutUnread(
 }
 
 const removeCopy = (path: string) => removePrivateTree(dirname(path)).catch(() => {});
+
+/** Removes the private copies of files that Core gets again. */
+export async function discardTranscript(files: readonly CollectedTranscript[]): Promise<void> {
+  await Promise.all(files.map(({ stagingPath }) => stagingPath && removeCopy(stagingPath)));
+}
 
 function collected(
   { name, stagingPath, failure }: TransferredTranscript,
@@ -200,7 +323,7 @@ export async function keepTranscript(
     logRedactedErrorCause('worker_transcript_not_kept', error, scope);
     failure = error instanceof OperationError ? error.code : 'storage_failed';
   } finally {
-    await Promise.all(files.map(({ stagingPath }) => stagingPath && removeCopy(stagingPath)));
+    await discardTranscript(files);
   }
   return {
     ...check,

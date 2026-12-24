@@ -13,6 +13,7 @@ import {
   StorageOperationRefusalError,
 } from './core-write-operation-table.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
+import { WorkerRouteBindingV1Schema } from './worker-backend-session-storage-ops.js';
 import { nanohostTarget } from './workspace-target.js';
 
 const sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -777,45 +778,68 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
       ) !== undefined,
   },
 
-  readAcceptedEvents: {
+  /** One line for each event of a Worker that Core took: its sequence, a space and the digest of its record. */
+  /** The digests of the credentials with which a Worker reached Core. Its row outlives the Worker. */
+  readRouteCredentialDigests: {
     kind: 'read',
-    op: 'execution.worker-control.read-accepted-events',
+    op: 'execution.worker-control.read-route-credential-digests',
     families: ['nanohost'],
     validateInput: (payload: unknown): ReadLineageInput =>
-      parseInput(ReadLineageInputSchema, payload, 'execution.worker-control.read-accepted-events'),
+      parseInput(
+        ReadLineageInputSchema,
+        payload,
+        'execution.worker-control.read-route-credential-digests'
+      ),
     bindSubject: () => 'nanohost',
     authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown) =>
-      value as readonly { readonly sequence: number; readonly canonicalJson: string }[],
-    handler: (
-      ctx,
-      input: ReadLineageInput
-    ): readonly { readonly sequence: number; readonly canonicalJson: string }[] => {
-      const { lineage } = input;
-      const rows = ctx.tx.all<{
-        readonly sequence: number;
-        readonly recordJson: string;
-      }>(
-        `SELECT sequence, record_json AS recordJson
-         FROM worker_control_records
-         WHERE workspace_id = ?
-           AND thread_id = ?
-           AND turn_id = ?
-           AND launch_id = ?
-           AND package_snapshot_id = ?
-           AND request_id IS ?
-           AND operation = 'event_append'
-           AND sequence IS NOT NULL
-         ORDER BY sequence ASC`,
-        lineage.workspaceId,
-        lineage.threadId,
-        lineage.turnId,
+    validateOutput: (value: unknown) => value as readonly string[],
+    handler: (ctx, { lineage }: ReadLineageInput): readonly string[] => {
+      const row = ctx.tx.get<{ readonly stored: string }>(
+        `SELECT worker_route_binding_json AS stored FROM worker_backend_sessions
+         WHERE launch_id = ? AND package_snapshot_id = ? AND worker_route_binding_json IS NOT NULL`,
         lineage.launchId,
-        lineage.packageSnapshotId,
-        lineage.requestId ?? null
+        lineage.packageSnapshotId
       );
-      return rows.map((row) => ({ sequence: row.sequence, canonicalJson: row.recordJson }));
+      const binding = WorkerRouteBindingV1Schema.safeParse(row && JSON.parse(row.stored));
+      if (!binding.success)
+        throw new StorageOperationRefusalError('recovery_required', {
+          owner: 'Execution',
+          check: 'worker-route-credentials',
+          stage: 'load',
+        });
+      const { control, inference, capability } = binding.data;
+      return [control, inference, capability];
     },
+  },
+
+  readAcceptedEventDigests: {
+    kind: 'read',
+    op: 'execution.worker-control.read-accepted-event-digests',
+    families: ['nanohost'],
+    validateInput: (payload: unknown): ReadLineageInput =>
+      parseInput(
+        ReadLineageInputSchema,
+        payload,
+        'execution.worker-control.read-accepted-event-digests'
+      ),
+    bindSubject: () => 'nanohost',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as string,
+    handler: (ctx, { lineage }: ReadLineageInput): string =>
+      ctx.tx
+        .all<{ readonly line: string }>(
+          `SELECT sequence || ' ' || fingerprint AS line
+           FROM worker_control_sequence_fingerprints
+           WHERE workspace_id = ? AND turn_id = ? AND launch_id = ? AND package_snapshot_id = ?
+             AND operation = 'event_append'
+           ORDER BY sequence`,
+          lineage.workspaceId,
+          lineage.turnId,
+          lineage.launchId,
+          lineage.packageSnapshotId
+        )
+        .map(({ line }) => line)
+        .join('\n'),
   },
 });
 
@@ -873,6 +897,32 @@ export async function readAcceptedWorkerFinalStatusOffMain(
   return getCoreStorageClient(dataRoot).read(
     nanohostTarget(dataRoot),
     ops.readAcceptedFinal,
+    { caller: CORE_CALLER, lineage },
+    { signal }
+  );
+}
+
+export async function readRouteCredentialDigestsOffMain(
+  dataRoot: string,
+  lineage: z.output<typeof WorkerLineageSchema>,
+  signal?: AbortSignal
+): Promise<readonly string[]> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    ops.readRouteCredentialDigests,
+    { caller: CORE_CALLER, lineage },
+    { signal }
+  );
+}
+
+export async function readAcceptedEventDigestsOffMain(
+  dataRoot: string,
+  lineage: z.output<typeof WorkerLineageSchema>,
+  signal?: AbortSignal
+): Promise<string> {
+  return getCoreStorageClient(dataRoot).read(
+    nanohostTarget(dataRoot),
+    ops.readAcceptedEventDigests,
     { caller: CORE_CALLER, lineage },
     { signal }
   );

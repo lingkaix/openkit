@@ -67,7 +67,7 @@ function arrived(name: TransferredTranscript['name'], content: string | Buffer) 
 it('tells a failed transfer of an optional file from a file that does not exist', async () => {
   const events = await arrived('events.jsonl', completed(1));
   const read = (items: TransferredTranscript) =>
-    readTransferredTranscript({ events, items }, [], subject([completed(1)], 1));
+    readTransferredTranscript({ events, items }, { secrets: [] }, subject([completed(1)], 1));
   expect(await read(await absent('items.jsonl'))).toMatchObject({ messages: [], problem: null });
 
   const failed = await transferTranscript('items.jsonl', async () => {
@@ -92,7 +92,11 @@ it.each(['events.jsonl', 'items.jsonl'] as const)(
     const events = await arrived('events.jsonl', completed(1));
     const items = await arrived('items.jsonl', answer(1, 'It is done.'));
     rmSync((name === 'events.jsonl' ? events : items).stagingPath!);
-    const read = await readTransferredTranscript({ events, items }, [], subject([completed(1)], 1));
+    const read = await readTransferredTranscript(
+      { events, items },
+      { secrets: [] },
+      subject([completed(1)], 1)
+    );
     const states = read.files.map(({ file }) => [file.name, file.state, file.reason]);
     expect(states).toEqual(
       [events, items].map((file) =>
@@ -108,7 +112,7 @@ it('keeps a credential out of the answer, and does not take bytes that are no te
   const events = await arrived('events.jsonl', completed(1));
   const items = await arrived('items.jsonl', answer(1, 'The key is open-sesame.'));
   const secrets = ['open-sesame'];
-  const read = await readTransferredTranscript({ events, items }, secrets, subject([], 1));
+  const read = await readTransferredTranscript({ events, items }, { secrets }, subject([], 1));
   expect(read.messages).toMatchObject([{ text: 'The key is [credential].' }]);
   expect(read.files[1]!.file).toMatchObject({
     state: 'withheld',
@@ -117,7 +121,11 @@ it('keeps a credential out of the answer, and does not take bytes that are no te
 
   const bytes = Buffer.concat([Buffer.from(`${completed(1)}\n`), Buffer.from([0xff, 0xfe])]);
   const broken = await arrived('events.jsonl', bytes);
-  const found = await readTransferredTranscript({ events: broken, items }, [], subject([], 1));
+  const found = await readTransferredTranscript(
+    { events: broken, items },
+    { secrets: [] },
+    subject([], 1)
+  );
   expect(found.problem).toMatchObject({ code: 'worker_transcript_invalid' });
   expect(found.files[0]!.file).toMatchObject({
     state: 'delivered',
@@ -143,7 +151,7 @@ it('reads a transcript of many megabytes while other work still gets turns', asy
   })();
   let read: Awaited<ReturnType<typeof readTransferredTranscript>>;
   try {
-    read = await readTransferredTranscript({ events, items }, ['open-sesame'], about);
+    read = await readTransferredTranscript({ events, items }, { secrets: ['open-sesame'] }, about);
   } finally {
     reading = false;
     await others;
@@ -154,6 +162,6 @@ it('reads a transcript of many megabytes while other work still gets turns', asy
 
   // One event that Core did not take while the Worker ran is found among all the others.
   const other = subject(live.with(20_000, delta(20_001, 'another text')), last);
-  const changed = await readTransferredTranscript({ events, items }, [], other);
+  const changed = await readTransferredTranscript({ events, items }, { secrets: [] }, other);
   expect(changed.problem).toMatchObject({ code: 'worker_transcript_conflict' });
 }, 60_000);

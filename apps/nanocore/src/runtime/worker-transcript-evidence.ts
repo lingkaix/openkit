@@ -98,6 +98,28 @@ type TeardownInput = z.output<typeof TeardownInputSchema>;
 const recordId = (prefix: 'evb' | 'rte', packageSnapshotId: string) =>
   `${prefix}_${sha256Hex(`worker-transcript:${packageSnapshotId}`).slice(0, 24)}`;
 
+/** Where the files of the Worker of one package are kept. */
+export const transcriptDirectory = (contentRoot: string, packageSnapshotId: string): string =>
+  join(contentRoot, recordId('evb', packageSnapshotId));
+
+/** A file that Core kept, with the digest of its record. */
+export interface KeptTranscriptFile {
+  readonly name: TranscriptFile['name'];
+  readonly contentDigest: string;
+}
+
+/** What Core has of a Worker whose Turn it did not end. */
+export interface WorkerLeavings {
+  readonly files: readonly KeptTranscriptFile[];
+  /** Whether it is recorded that the files which the Worker changed do not come. */
+  readonly areFilesMissing: boolean;
+}
+
+const LeavingsInputSchema = TeardownInputSchema.omit({ launchId: true }).extend({
+  packageSnapshotId: z.string().min(1),
+});
+type LeavingsInput = z.output<typeof LeavingsInputSchema>;
+
 /**
  * Keeps the files that a Worker wrote about its Turn, exactly as they arrived.
  *
@@ -133,7 +155,7 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
       const turn = readTurnRow(ctx.tx, { kind: 'workspace', workspaceId }, turnId)?.turn;
       if (turn?.threadId !== threadId) refuseHistoryConflict('transcript-owner');
       const id = recordId('evb', packageSnapshotId);
-      const directory = join(input.contentRoot, id);
+      const directory = transcriptDirectory(input.contentRoot, packageSnapshotId);
       for (const { name, contentDigest, byteLength, stagingPath } of files)
         publishImmutableFile(
           directory,
@@ -164,6 +186,51 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
         createdAt: ctx.now,
       });
       return null;
+    },
+  },
+  leavings: {
+    kind: 'read',
+    op: 'history.worker-transcript.leavings',
+    families: ['workspace'],
+    validateInput: (payload: unknown): LeavingsInput => {
+      const { success, data } = LeavingsInputSchema.safeParse(payload);
+      if (success) return data;
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'History',
+        check: 'worker-transcript',
+        stage: 'validate',
+      });
+    },
+    bindSubject: ({ workspaceId }: LeavingsInput) => `workspace:${workspaceId}`,
+    authorize: (_ctx: StorageReadContext, { caller }: LeavingsInput) => ({
+      allowed: true as const,
+      grant: caller,
+    }),
+    validateOutput: (value: unknown) => value as WorkerLeavings,
+    handler: ({ tx }: StorageReadContext, input: LeavingsInput): WorkerLeavings => {
+      const { threadId, turnId, packageSnapshotId } = input;
+      const names = TranscriptFileSchema.shape.name.options;
+      const files = describeFiles(
+        tx,
+        turnId,
+        recordId('evb', packageSnapshotId),
+        names.map((name) => ({
+          ...{ name, state: 'unknown' as const, reason: null },
+          ...{ contentDigest: null, byteLength: null },
+        }))
+      );
+      return {
+        files: files.flatMap(({ name, state, contentDigest }) =>
+          state === 'kept' && contentDigest ? [{ name, contentDigest }] : []
+        ),
+        areFilesMissing:
+          tx.get(
+            `SELECT 1 FROM audit_events
+             WHERE thread_id = ? AND turn_id = ? AND action = 'files.capture.unavailable' LIMIT 1`,
+            threadId,
+            turnId
+          ) !== undefined,
+      };
     },
   },
   teardown: {
@@ -215,6 +282,20 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
     },
   },
 });
+
+export async function readWorkerLeavings(
+  dataRoot: string,
+  worker: Omit<LeavingsInput, 'caller'>,
+  signal: AbortSignal
+): Promise<WorkerLeavings> {
+  const { workspaceId, threadId, turnId, packageSnapshotId } = worker;
+  return getCoreStorageClient(dataRoot).read(
+    await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+    workerTranscriptOperations.ops.leavings,
+    { caller: { kind: 'core' }, workspaceId, threadId, turnId, packageSnapshotId },
+    { signal }
+  );
+}
 
 /** The package that started a Worker, as far as its transcript depends on it. */
 type StartingPackage = Pick<

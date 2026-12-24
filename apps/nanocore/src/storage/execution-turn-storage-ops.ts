@@ -50,6 +50,7 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from './core-write-operation-table.js';
+import { readAgent } from './lifecycle-bindings-agents.js';
 import {
   onlineHostSubject,
   type SandboxParticipantSubjectKey,
@@ -72,6 +73,7 @@ import {
   decodeStoredTurnRow,
   readEachTurn,
   type StoredTurnColumns,
+  type TurnRow,
 } from './turn-record.js';
 import {
   isBusyRefusalAttemptRow,
@@ -436,7 +438,10 @@ export interface OpenWorkerAttemptSummary {
 }
 
 /** Which launch ran a Turn, with which package. */
-export type EffectiveLaunch = Pick<StoredExecutionAttemptSelectionRow, 'launchId' | 'inputRef'>;
+export type EffectiveLaunch = Pick<
+  StoredExecutionAttemptSelectionRow,
+  'attemptId' | 'launchId' | 'inputRef'
+> & { readonly requestId: string | null };
 
 const EffectiveLaunchInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
@@ -585,6 +590,8 @@ export interface UnfinishedWorkerTurnRow {
   readonly threadId: string;
   readonly turnId: string;
   readonly status: 'Queued' | 'Running' | 'Cancelling';
+  /** Whether a decision to stop the Turn is stored. */
+  readonly isToStop: boolean;
   readonly triggerActor: ActorRef;
 }
 
@@ -1704,8 +1711,12 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     handler: (ctx, turn: z.output<typeof EffectiveLaunchInputSchema>): EffectiveLaunch | null => {
       const { effectiveAttempt } = selectEffectiveAttemptForTurnInTx(ctx.tx, turn);
       if (!effectiveAttempt) return null;
-      const { launchId, inputRef } = effectiveAttempt;
-      return { launchId, inputRef };
+      const { attemptId, launchId, inputRef, queueEntryId } = effectiveAttempt;
+      const admission = ctx.tx.get<{ readonly requestId: string | null }>(
+        'SELECT request_id AS requestId FROM scheduler_admission_entries WHERE queue_entry_id = ?',
+        queueEntryId
+      );
+      return { attemptId, launchId, inputRef, requestId: admission?.requestId ?? null };
     },
   },
 
@@ -3364,7 +3375,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          ORDER BY admission_order ASC, id ASC`
       );
       const read = readEachTurn(rows, (row): UnfinishedWorkerTurnRow | null => {
-        const { triggerActor } = decodeStoredTurnRow(row).turn;
+        const { turn, stored } = decodeStoredTurnRow(row);
+        const { triggerActor } = turn;
         const hasWorkerInput =
           triggerActor.kind === 'automation' ||
           tx.get(
@@ -3379,6 +3391,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           threadId: row.thread_id,
           turnId: row.id,
           status: row.status === 'Waiting' ? 'Running' : row.status,
+          isToStop: row.status === 'Cancelling' || isAskedToStop(tx, row.id, stored.agentScope),
           triggerActor,
         };
       });
@@ -3388,6 +3401,24 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
 });
 
 const ops = executionTurnStorageOperations.ops;
+
+/**
+ * Whether somebody decided to stop a Turn whose Worker works between two effects. The Turn itself then
+ * still runs, so the decision is in the record of the request, or in the Agent whose work was stopped.
+ */
+function isAskedToStop(tx: StorageReadTx, turnId: string, scope: TurnRow['stored']['agentScope']) {
+  if (
+    tx.get(
+      `SELECT 1 FROM audit_events WHERE turn_id = ? AND action = 'turn.interrupt' LIMIT 1`,
+      turnId
+    )
+  )
+    return true;
+  if (!scope) return false;
+  const { scopeKey, scopeThreadId: threadId } = scope;
+  const agent = readAgent(tx, { threadId, scopeKey });
+  return agent?.fact.state === 'Stopping' && agent.fact.active_turn_id === turnId;
+}
 
 /** Deterministic Scheduler queue entry id for one admitted Worker Turn. */
 export function executionQueueEntryIdForTurn(turnId: string): string {

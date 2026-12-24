@@ -270,6 +270,25 @@ export interface WorkerFiles {
   ): Promise<void>;
 }
 
+/** The end of the files that only the Host could give, when they are not mounted any more. */
+export const FILES_GONE = {
+  code: 'workspace_collection_failed',
+  message: `The Sandbox of the Worker ended before Core had its changes. ${NOT_TAKEN} The next Task of the Thread brings them.`,
+} as const;
+
+/** How long Core may ask the Host for what a Worker left, and how often. */
+export function collectionBound(
+  collectMs: number,
+  workerDoneAt: string | null | undefined
+): { bound: AbsoluteMonotonicDeadline; requestsLeft: number } {
+  const elapsedMs = workerDoneAt ? Math.max(0, Date.now() - Date.parse(workerDoneAt)) : 0;
+  const leftMs = collectMs - elapsedMs;
+  const lastTryMs = collectMs / 10;
+  return leftMs > lastTryMs
+    ? { bound: deadlineFromTimeoutMs(leftMs), requestsLeft: Number.POSITIVE_INFINITY }
+    : { bound: deadlineFromTimeoutMs(lastTryMs), requestsLeft: 1 };
+}
+
 /**
  * @param collectMs How long Core tries to collect the files of one Worker after the Worker was done. A Core
  * that starts later than that, or almost that late, still asks the Host one last time. That request gets a
@@ -299,14 +318,6 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
     open.set(attemptId, known);
     return known;
   };
-  const boundSince = (workerDoneAt: string | null | undefined) => {
-    const elapsedMs = workerDoneAt ? Math.max(0, Date.now() - Date.parse(workerDoneAt)) : 0;
-    const leftMs = collectMs - elapsedMs;
-    const lastTryMs = collectMs / 10;
-    return leftMs > lastTryMs
-      ? { bound: deadlineFromTimeoutMs(leftMs), requestsLeft: Number.POSITIVE_INFINITY }
-      : { bound: deadlineFromTimeoutMs(lastTryMs), requestsLeft: 1 };
-  };
   const confirm = async (
     worker: CollectedWorker,
     options: { readonly expectedDbGeneration?: number | undefined; readonly signal: AbortSignal }
@@ -320,7 +331,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       const { signal } = options;
       const files = openFiles(worker.attemptId);
       if (!files.bound && (!askHost || askHost.exchange))
-        Object.assign(files, boundSince(workerDoneAt));
+        Object.assign(files, collectionBound(collectMs, workerDoneAt));
       const { workspaceId, storageRef, workSlot } = worker;
       const place = { workspaceId, storageRef, workSlot, worker };
       const state = await readSandboxCaptureStateOffMain(dataRoot, place, signal);
@@ -345,8 +356,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
             await removePrivateTree(dirname(result.stagingPath)).catch(() => {});
           return { problem: null, canCollectLater: false };
         }
-        // Only the Host could give the files, and they are not mounted any more.
-        return { problem: null, canCollectLater: false };
+        return { problem: FILES_GONE, canCollectLater: false };
       } catch (error) {
         if (signal.aborted) throw error;
         const reason = error instanceof FilesNotTakenError ? REASONS[error.reason] : null;

@@ -65,8 +65,16 @@ export interface HostsCoreModule extends CoreModule {
   readonly nativeStorage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly objectExchange: NanoHostObjectExchange;
   readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
-  /** How this Epoch of the Host ended, or null while it can still carry work or come back. */
-  readonly readEpochEnd: (targetId: string, physicalEpoch: string) => 'replaced' | 'lost' | null;
+  /**
+   * Tells once how the time of this Epoch ended: a new one took its place, or Core gave the Host up. The
+   * same Epoch can come back after that, but nothing of its earlier work goes on. Returns how to stop
+   * the watch.
+   */
+  readonly watchEpochEnd: (
+    targetId: string,
+    physicalEpoch: string,
+    onEnd: (end: 'replaced' | 'lost') => void
+  ) => () => void;
   readonly renewHostLease: (targetId: string, physicalEpoch: string) => void;
   readonly readNanoHostTargetAsync: (
     targetId: string,
@@ -508,11 +516,19 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     nativeStorage,
     objectExchange,
     readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
-    readEpochEnd: (targetId, physicalEpoch) => {
+    watchEpochEnd: (targetId, physicalEpoch, onEnd) => {
       const lease = readinessController?.readHostLease(targetId);
-      if (!lease) return null;
-      if (lease.physicalEpoch !== physicalEpoch) return 'replaced';
-      return lease.loss.aborted ? 'lost' : null;
+      if (!lease) return () => {};
+      const tell = () => {
+        const current = readinessController?.readHostLease(targetId);
+        onEnd(current && current.physicalEpoch !== physicalEpoch ? 'replaced' : 'lost');
+      };
+      if (lease.physicalEpoch !== physicalEpoch || lease.loss.aborted) {
+        tell();
+        return () => {};
+      }
+      lease.loss.addEventListener('abort', tell, { once: true });
+      return () => lease.loss.removeEventListener('abort', tell);
     },
     renewHostLease: (targetId, physicalEpoch) => {
       readinessController?.renewHostLease(targetId, physicalEpoch);
