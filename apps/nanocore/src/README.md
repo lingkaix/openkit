@@ -24,6 +24,8 @@ This directory contains NanoCore's composition root and feature owners. `app.ts`
 
 ## Supporting Directories
 
+- `composition/files.ts` lists a staged Workspace Review, and names the Thread when this caller can see the Turn that produced the Artifact. It also lists a recovery that still needs a person. That row opens the recovery list and can abandon the record. Resume, staging and quarantine stay off the row, because those commands refuse a capture that is still waiting. `app.search` finds the text of a continuation summary the same way as a message. A status note has no text, so search does not return it as one.
+
 - `capability/` owns capability-call and usage-ledger operations.
 
 - `context/` owns LLM context projection and its projection policy.

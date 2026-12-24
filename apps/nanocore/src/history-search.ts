@@ -10,7 +10,7 @@ import {
 import { connectHistory, listThreads, loadItem, workspaceHistory } from './runtime/work-history.js';
 import { containsQuery, matchExcerpt } from './search-text.js';
 
-/** Finds Threads by name or first words, messages by their text, and Artifacts by title or summary. */
+/** Finds Threads by name or first words, messages and continuation summaries by their text, and Artifacts by title or summary. */
 export function searchHistory(dataRoot: string): SearchSource {
   return async ({ workspaceId, query, context }): Promise<AppSearchResult[]> => {
     const history = {
