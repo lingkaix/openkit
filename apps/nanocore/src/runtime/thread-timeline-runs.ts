@@ -154,6 +154,24 @@ function presentError(
   };
 }
 
+/** Counts collected Worker file changes for one Turn from its linked change set, if any. */
+function collectedFilesChangedCount(reader: TimelineReader, turnId: string): number {
+  const row = reader.tx.get<{ readonly count: number | null }>(
+    `SELECT json_array_length(cs.payload_json, '$.changedPaths') AS count
+     FROM workspace_snapshot_collections c
+     JOIN workspace_change_sets cs
+       ON cs.workspace_id = c.workspace_id AND cs.change_set_id = c.change_set_id
+     WHERE c.workspace_id = ?
+       AND json_extract(c.identity_json, '$.threadId') = ?
+       AND json_extract(c.identity_json, '$.turnId') = ?
+     ORDER BY c.rowid DESC LIMIT 1`,
+    reader.owner.workspaceId,
+    reader.threadId,
+    turnId
+  );
+  return typeof row?.count === 'number' && row.count > 0 ? row.count : 0;
+}
+
 /** Counts Items. A type that names another record is left out, and the numbers then say so. */
 function readStatistics(reader: TimelineReader, turnId: string): TimelineRunEntry['statistics'] {
   const { all, failed } = countItems(reader, turnId);
@@ -165,7 +183,7 @@ function readStatistics(reader: TimelineReader, turnId: string): TimelineRunEntr
     steps: sum(all, stepTypes),
     failedStepCount: sum(failed, stepTypes),
     failedCommandCount: sum(failed, ['command-execution']),
-    filesChanged: sum(all, ['file-change']),
+    filesChanged: Math.max(sum(all, ['file-change']), collectedFilesChangedCount(reader, turnId)),
     messages: sum(all, ['user-message', 'assistant-message']),
     itemCounts: Object.fromEntries(open),
     coverage: open.length < all.size ? 'partial' : 'complete',

@@ -214,6 +214,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'sync.review-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.review-read', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.staged-review-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
+  { key: 'sync.turn-changes', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'task.start', disposition: { kind: 'roadmap', issue: 954 } },
   { key: 'task.steer', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'thread.archive', disposition: { kind: 'live', surface: 'thread' } },

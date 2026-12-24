@@ -1,0 +1,481 @@
+// openkit-test-platform: posix
+import { createHash, randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { parseWorkspaceCandidateDiff } from '../storage/workspace-candidate-diff.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { disposeCores, ok } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  completeTurn,
+  endOfTask,
+  openWorkers,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+} from '../test-support/outside-host.js';
+import { PATIENCE, released, restart } from '../test-support/worker-files.js';
+
+/*
+ * #1114 contract: Worker changed files become visible per Turn (read-only for Git and non-Git),
+ * and non-Git changes become one durable review that a person can accept or refuse.
+ * A refused change stays refused across a Core restart.
+ */
+
+const NON_GIT_DIFF = Buffer.from(
+  [
+    'diff --git a/notes/summary.md b/notes/summary.md',
+    'new file mode 100644',
+    'index 0000000..1111111',
+    '--- /dev/null',
+    '+++ b/notes/summary.md',
+    '@@ -0,0 +1,2 @@',
+    '+First line of notes',
+    '+Second line of notes',
+    'diff --git a/README.md b/README.md',
+    'index 2222222..3333333 100644',
+    '--- a/README.md',
+    '+++ b/README.md',
+    '@@ -1,2 +1,2 @@',
+    '-Old heading',
+    '+New heading',
+    ' Body line',
+    '',
+  ].join('\n')
+);
+
+const SECOND_TURN_DIFF = Buffer.from(
+  [
+    'diff --git a/notes/follow-up.md b/notes/follow-up.md',
+    'new file mode 100644',
+    'index 0000000..4444444',
+    '--- /dev/null',
+    '+++ b/notes/follow-up.md',
+    '@@ -0,0 +1 @@',
+    '+Follow-up note',
+    '',
+  ].join('\n')
+);
+
+const GIT_DIFF = Buffer.from(
+  [
+    'diff --git a/src/app.ts b/src/app.ts',
+    'index aaaaaaa..bbbbbbb 100644',
+    '--- a/src/app.ts',
+    '+++ b/src/app.ts',
+    '@@ -1 +1,2 @@',
+    ' export const ready = true;',
+    '+export const version = 2;',
+    '',
+  ].join('\n')
+);
+
+describe('parseWorkspaceCandidateDiff', () => {
+  it('parses added, modified, deleted, binary, and mode-delta records', () => {
+    const raw = Buffer.concat([
+      Buffer.from(
+        [
+          'diff --git a/added.txt b/added.txt',
+          'new file mode 100755',
+          '--- /dev/null',
+          '+++ b/added.txt',
+          '@@ -0,0 +1,2 @@',
+          '+hello',
+          '+world',
+          'diff --git a/gone.txt b/gone.txt',
+          'deleted file mode 100644',
+          '--- a/gone.txt',
+          '+++ /dev/null',
+          '@@ -1 +0,0 @@',
+          '-bye',
+          'diff --git a/img.png b/img.png',
+          'Binary files a/img.png and b/img.png differ',
+          '',
+        ].join('\n')
+      ),
+      Buffer.from('openkit-full-mode-delta\n0644 0755 9 script.sh\n'),
+    ]);
+    const parsed = parseWorkspaceCandidateDiff(raw);
+    expect(parsed.additions).toBe(2);
+    expect(parsed.deletions).toBe(1);
+    expect(parsed.changedPaths).toEqual([
+      { path: 'added.txt', status: 'added', binary: false, newPermissions: '0755' },
+      { path: 'gone.txt', status: 'deleted', binary: false, oldPermissions: '0644' },
+      { path: 'img.png', status: 'modified', binary: true },
+      {
+        path: 'script.sh',
+        status: 'mode_changed',
+        binary: false,
+        oldPermissions: '0644',
+        newPermissions: '0755',
+      },
+    ]);
+    expect(parsed.patchPayload?.mediaType).toBe('text/x-diff');
+    expect(parsed.patchPayload?.text).toContain('diff --git a/added.txt b/added.txt');
+    expect(parsed.patchPayload?.text).not.toContain('openkit-full-mode-delta');
+  });
+});
+
+describe('#1114 Worker file changes and non-Git review contract', () => {
+  let provider: ModelProvider;
+  let seed: WorkerSeed;
+
+  beforeAll(async () => {
+    provider = await startModelProvider();
+    seed = await seedWorkers(provider);
+  });
+
+  afterAll(async () => {
+    await disposeCores();
+    await provider?.close();
+  });
+
+  it('turns non-Git Worker file changes into a visible Turn diff, one pending review, and an attention row, and advances accepted base on accept', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+
+    host.worker = (turn) => {
+      host.leave(turn, NON_GIT_DIFF);
+      return completeTurn(turn);
+    };
+    const task1 = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task1, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    // 1. Per-Turn changes read model returns exact paths, diff, and pending non-Git review.
+    const turnChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task1.threadId, turnId: task1.turnId },
+        owner.session
+      )
+    );
+    expect(turnChanges.status).toBe('changed');
+    expect(turnChanges.sourceKind).toBe('non_git');
+    expect(turnChanges.changedPaths).toEqual([
+      { path: 'README.md', status: 'modified', binary: false },
+      { path: 'notes/summary.md', status: 'added', binary: false, newPermissions: '0644' },
+    ]);
+    expect(turnChanges.diffSummary).toEqual({ filesChanged: 2, additions: 3, deletions: 1 });
+    expect(turnChanges.patchPayload?.text).toContain('+First line of notes');
+    expect(turnChanges.review).toMatchObject({
+      status: 'pending',
+      canDecide: true,
+    });
+
+    // 2. Thread timeline reports filesChanged count for the Turn.
+    const timeline = ok(
+      await core.call('thread.timeline', { workspaceId, threadId: task1.threadId }, owner.session)
+    );
+    const run1 = timeline.runs.find((r: { id: string }) => r.id === task1.turnId);
+    expect(run1?.statistics.filesChanged).toBe(2);
+
+    // 3. sync.review-list and attention.list expose the exact pending review with Thread/Turn lineage.
+    const reviews = ok(await core.call('sync.review-list', { workspaceId }, owner.session));
+    expect(reviews.items).toHaveLength(1);
+    const reviewId = reviews.items[0].review.id;
+    expect(reviewId).toBe(turnChanges.review.reviewId);
+
+    const attention = ok(await core.call('attention.list', { workspaceId }, owner.session));
+    expect(attention.items).toContainEqual(
+      expect.objectContaining({
+        kind: 'workspace_review',
+        threadId: task1.threadId,
+        turnId: task1.turnId,
+        source: expect.objectContaining({
+          type: 'workspace_review',
+          reviewId,
+          status: 'pending',
+        }),
+      })
+    );
+
+    // 4. Accepting the non-Git review marks it accepted, records an apply result, and advances acceptedBase.
+    const acceptReqId = randomUUID();
+    const accepted = ok(
+      await core.call(
+        'sync.review-decide',
+        {
+          workspaceId,
+          reviewId,
+          decision: 'accepted',
+          requestId: acceptReqId,
+        },
+        owner.session,
+        acceptReqId
+      )
+    );
+    expect(accepted.review.status).toBe('accepted');
+    expect(accepted.workspaceApplyResult).toMatchObject({
+      reviewId,
+      status: 'applied',
+      appliedPaths: ['README.md', 'notes/summary.md'],
+    });
+
+    const afterAccept = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task1.threadId, turnId: task1.turnId },
+        owner.session
+      )
+    );
+    expect(afterAccept.review).toMatchObject({
+      reviewId,
+      status: 'accepted',
+      canDecide: false,
+    });
+
+    // 5. A second Turn on the same Thread receives the updated accepted base and creates a second review.
+    host.worker = (turn) => {
+      host.leave(turn, SECOND_TURN_DIFF);
+      return completeTurn(turn);
+    };
+    const task2 = await startTask(core, workspaceId, owner, task1.threadId);
+    expect((await endOfTask(core, host, task2, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    const turn2Changes = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task2.threadId, turnId: task2.turnId },
+        owner.session
+      )
+    );
+    expect(turn2Changes.changedPaths).toEqual([
+      { path: 'notes/follow-up.md', status: 'added', binary: false, newPermissions: '0644' },
+    ]);
+    expect(turn2Changes.review?.status).toBe('pending');
+  }, 120_000);
+
+  it('keeps a refused non-Git change refused after a Core restart and leaves acceptedBase unchanged', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+
+    host.worker = (turn) => {
+      host.leave(turn, NON_GIT_DIFF);
+      return completeTurn(turn);
+    };
+    const task = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    const before = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task.threadId, turnId: task.turnId },
+        owner.session
+      )
+    );
+    const reviewId = before.review.reviewId;
+
+    const rejectReqId = randomUUID();
+    const refused = ok(
+      await core.call(
+        'sync.review-decide',
+        {
+          workspaceId,
+          reviewId,
+          decision: 'rejected',
+          requestId: rejectReqId,
+        },
+        owner.session,
+        rejectReqId
+      )
+    );
+    expect(refused.review.status).toBe('rejected');
+    expect(refused.workspaceApplyResult).toBeNull();
+
+    // Restart Core and verify the refusal persists and cannot be reopened.
+    await core.kill();
+    await host.disconnect();
+    const again = await restart(core);
+
+    const afterRestart = ok(
+      await again.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task.threadId, turnId: task.turnId },
+        owner.session
+      )
+    );
+    expect(afterRestart.review).toMatchObject({
+      reviewId,
+      status: 'rejected',
+      canDecide: false,
+    });
+
+    const reviewRead = ok(
+      await again.call('sync.review-read', { workspaceId, reviewId }, owner.session)
+    );
+    expect(reviewRead.review.status).toBe('rejected');
+
+    const attention = ok(await again.call('attention.list', { workspaceId }, owner.session));
+    expect(
+      attention.items.some(
+        (row: { source?: { reviewId?: string } }) => row.source?.reviewId === reviewId
+      )
+    ).toBe(false);
+
+    // Accepting an already-refused review fails closed.
+    const lateReqId = randomUUID();
+    const lateAccept = await again.call(
+      'sync.review-decide',
+      {
+        workspaceId,
+        reviewId,
+        decision: 'accepted',
+        requestId: lateReqId,
+      },
+      owner.session,
+      lateReqId
+    );
+    expect(lateAccept.status).toBe(404);
+  }, 120_000);
+
+  it('creates no review when a Turn changes no files or hits a credential', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+
+    host.worker = completeTurn;
+    const cleanTask = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, cleanTask, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    const cleanChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: cleanTask.threadId, turnId: cleanTask.turnId },
+        owner.session
+      )
+    );
+    expect(cleanChanges.status).toBe('unchanged');
+    expect(cleanChanges.changedPaths).toEqual([]);
+    expect(cleanChanges.review).toBeNull();
+    expect(ok(await core.call('sync.review-list', { workspaceId }, owner.session)).items).toEqual(
+      []
+    );
+
+    // Credential hit -> unavailable, zero review.
+    host.collected = (mode) =>
+      mode === 'capture' ? { outcome: 'credential_hit', file: 'secret.env' } : undefined;
+    const credTask = await startTask(core, workspaceId, owner, cleanTask.threadId);
+    await expect
+      .poll(
+        async () =>
+          ok(
+            await core.call(
+              'turn.read',
+              { workspaceId, threadId: credTask.threadId, turnId: credTask.turnId },
+              owner.session
+            )
+          ).status,
+        PATIENCE
+      )
+      .toBe('failed');
+    await released(core, seed);
+
+    const credChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: credTask.threadId, turnId: credTask.turnId },
+        owner.session
+      )
+    );
+    expect(credChanges.status).toBe('unavailable');
+    expect(credChanges.unavailableCause).toBe('credential_in_files');
+    expect(credChanges.review).toBeNull();
+    expect(ok(await core.call('sync.review-list', { workspaceId }, owner.session)).items).toEqual(
+      []
+    );
+  }, 120_000);
+
+  it('exposes Git-source Turn changes read-only with no staged review and enforces replay idempotency', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+
+    // Run one ordinary Turn to create a real Thread + Turn, then publish a Git-pinned capture via Files storage owner.
+    host.worker = completeTurn;
+    const task = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    const base = { tree: 'a'.repeat(40), manifest: 'b'.repeat(40) };
+    const head = { tree: 'c'.repeat(40), manifest: 'd'.repeat(40) };
+    const gitIdentity = {
+      workspaceId,
+      storageRef: allocateEntityId('wst'),
+      scopeDigest: `sha256:${'1'.repeat(64)}`,
+      workSlot: 'git-slot',
+      attachmentGeneration: 1,
+      sandboxId: allocateEntityId('sbxi'),
+      collectionId: 'col_git_turn',
+      launchId: allocateEntityId('launch'),
+      threadId: task.threadId,
+      turnId: task.turnId,
+      packageSnapshotId: 'pkg_git',
+    };
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+    const client = getCoreStorageClient(core.dataRoot);
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: gitIdentity },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: gitIdentity,
+        head: base,
+        expectedTree: null,
+        acceptedCommit: 'f'.repeat(40),
+      },
+    });
+    const capturePayload = {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept' as const,
+        identity: gitIdentity,
+        source: null,
+        result: {
+          outcome: 'candidate' as const,
+          head,
+          previousHead: base,
+          acceptedBase: base,
+          unstable: false,
+          byteLength: GIT_DIFF.length,
+          sha256: `sha256:${createHash('sha256').update(GIT_DIFF).digest('hex')}`,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: GIT_DIFF,
+    };
+    // Publish twice (idempotent replay).
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, capturePayload);
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, capturePayload);
+
+    const changes = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task.threadId, turnId: task.turnId },
+        owner.session
+      )
+    );
+    expect(changes.status).toBe('changed');
+    expect(changes.sourceKind).toBe('git');
+    expect(changes.changedPaths).toEqual([
+      { path: 'src/app.ts', status: 'modified', binary: false },
+    ]);
+    expect(changes.diffSummary).toEqual({ filesChanged: 1, additions: 1, deletions: 0 });
+    expect(changes.patchPayload?.text).toContain('+export const version = 2;');
+    // Git changes NEVER create an in-product review.
+    expect(changes.review).toBeNull();
+    expect(ok(await core.call('sync.review-list', { workspaceId }, owner.session)).items).toEqual(
+      []
+    );
+  }, 120_000);
+});

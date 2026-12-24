@@ -91,6 +91,8 @@ export const chatKeys = {
   workerEnvironments: (workspaceId: string) => ['worker-environments', workspaceId] as const,
   feedback: (workspaceId: string, threadId: string, turnId: string) =>
     ['turn-feedback', workspaceId, threadId, turnId] as const,
+  turnChanges: (workspaceId: string, threadId: string, turnId: string) =>
+    ['turn-changes', workspaceId, threadId, turnId] as const,
   submitMutation: ['conversation', 'submit'] as const,
   renameMutation: ['thread-lifecycle', 'rename'] as const,
   archiveMutation: ['thread-lifecycle', 'archive'] as const,
@@ -1965,3 +1967,31 @@ export function groupItemsByTurn(items: ThreadItem[]): { turnId: string; items: 
 
 /** Thread Item view inferred from the definition-owned result. */
 type ListThreadItemsResponse = OperationOutput<'thread.items'>;
+
+/** Collected Worker file changes and optional non-Git review for one Turn. */
+export type TurnWorkspaceChanges = OperationOutput<'sync.turn-changes'>;
+
+/** Reads the collected file changes and optional non-Git review for one Turn. */
+export function useTurnWorkspaceChanges(
+  workspaceId: string | null,
+  threadId: string | null,
+  turnId: string | null,
+  enabled = true
+) {
+  const client = useOptionalCoreClient();
+  const canCall = typeof client?.operations?.['sync.turn-changes'] === 'function';
+  return useQuery({
+    queryKey: chatKeys.turnChanges(workspaceId ?? '', threadId ?? '', turnId ?? ''),
+    enabled: Boolean(enabled && canCall && workspaceId && threadId && turnId),
+    retry: false,
+    queryFn:
+      canCall && workspaceId && threadId && turnId
+        ? () =>
+            client.operations['sync.turn-changes']({
+              workspaceId,
+              threadId,
+              turnId,
+            })
+        : skipToken,
+  });
+}

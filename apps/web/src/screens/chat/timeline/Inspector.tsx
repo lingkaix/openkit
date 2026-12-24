@@ -13,6 +13,7 @@ import { isStepItem } from './present';
 import { ReportedActivityView } from './reported-activity';
 import { auditUsageHref } from './resolve';
 import { captureCopy, coverageCopy, omittedActivityCopy } from './source';
+import { TurnChangesPanel } from './TurnChangesPanel';
 
 function scopeOf(items: readonly ThreadItem[]): { workspaceId: string; threadId: string } | null {
   for (const item of items) {
@@ -151,6 +152,14 @@ export function Inspector({
         />
       ) : null}
       {presentation ? <OwnerRunError presentation={presentation} /> : null}
+      {scope ? (
+        <TurnChangesPanel
+          workspaceId={scope.workspaceId}
+          threadId={scope.threadId}
+          turnId={turnId}
+          hideWhenEmpty
+        />
+      ) : null}
       {skillSupply !== undefined ? (
         <section className="mt-3" aria-label={timelineCopy.skillsSupplied}>
           <h3 className="text-xs font-bold text-fg">{timelineCopy.skillsSupplied}</h3>

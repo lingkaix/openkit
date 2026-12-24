@@ -1,0 +1,847 @@
+import { isUtf8 } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { compareCodeUnits, deriveEntityId, readRetainedV1 } from '@openkit/protocol';
+import {
+  StagedWorkspaceReviewSchema,
+  type WorkspaceChangedPath,
+  WorkspaceChangedPathSchema,
+  type WorkspaceChangeSet,
+  WorkspaceChangeSetSchema,
+  WorkspaceInputSnapshotSchema,
+  WorkspaceMaterializationRecordSchema,
+  WorkspaceRelativePathSchema,
+  type WorkspaceSyncReviewPatchPayload,
+  WorkspaceSyncReviewPatchPayloadSchema,
+} from '@openkit/protocol/retained';
+import { z } from 'zod';
+import {
+  type WorkspaceCollectionIdentity,
+  WorkspaceCollectionIdentitySchema,
+  type WorkspaceCollectionOutcome,
+} from '../runtime/workspace-snapshot-chain.js';
+import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
+import type { WorkspaceDb } from './db.js';
+import {
+  recordWorkspaceInputSnapshot,
+  recordWorkspaceMaterializationRecord,
+} from './workspace-materialization-records.js';
+import { getWorkspaceSyncReview, requireWorkspaceChangeSet } from './workspace-review-records.js';
+import {
+  recordWorkerOutputManifest,
+  recordWorkspaceChangeSet,
+  recordWorkspaceSyncReview,
+} from './workspace-stage-review-records.js';
+
+const MODE_DELTA_HEADER = Buffer.from('openkit-full-mode-delta\n');
+const TEXT_PATCH_BYTE_LIMIT = 1024 * 1024;
+
+function deterministicId(prefix: string, parts: readonly string[]): string {
+  const hash = createHash('sha256')
+    .update(JSON.stringify([prefix, ...parts]))
+    .digest('hex');
+  return `${prefix}_${hash.slice(0, 24)}`;
+}
+
+export interface ParsedCandidateDiff {
+  readonly changedPaths: readonly WorkspaceChangedPath[];
+  readonly additions: number;
+  readonly deletions: number;
+  readonly patchBytes: Buffer;
+  readonly patchPayload: WorkspaceSyncReviewPatchPayload | null;
+}
+
+interface MutablePathEntry {
+  path: string;
+  status: WorkspaceChangedPath['status'];
+  binary: boolean;
+  oldPermissions?: string | undefined;
+  newPermissions?: string | undefined;
+  hasContentChange: boolean;
+}
+
+function normalizeGitMode(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (/^[0-7]{6}$/.test(trimmed)) return `0${trimmed.slice(-3)}`;
+  if (/^[0-7]{4}$/.test(trimmed)) return trimmed;
+  return undefined;
+}
+
+/** Unescapes a Git C-quoted path token (without outer quotes). */
+function unquoteGitPath(quoted: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < quoted.length; i += 1) {
+    const ch = quoted[i]!;
+    if (ch !== '\\') {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+      continue;
+    }
+    const next = quoted[i + 1];
+    if (next === undefined) break;
+    if (next >= '0' && next <= '7' && i + 3 < quoted.length) {
+      const oct = quoted.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+    }
+    i += 1;
+    switch (next) {
+      case 'n':
+        bytes.push(0x0a);
+        break;
+      case 'r':
+        bytes.push(0x0d);
+        break;
+      case 't':
+        bytes.push(0x09);
+        break;
+      case 'b':
+        bytes.push(0x08);
+        break;
+      case 'f':
+        bytes.push(0x0c);
+        break;
+      case '"':
+        bytes.push(0x22);
+        break;
+      case '\\':
+        bytes.push(0x5c);
+        break;
+      default:
+        bytes.push(...Buffer.from(next, 'utf8'));
+        break;
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function parseDiffGitHeader(line: string): string | null {
+  const rest = line.slice('diff --git '.length);
+  if (!rest) return null;
+  let aPath: string;
+  let bPath: string;
+  if (rest.startsWith('"')) {
+    let i = 1;
+    let escaped = false;
+    for (; i < rest.length; i += 1) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (rest[i] === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (rest[i] === '"') break;
+    }
+    aPath = unquoteGitPath(rest.slice(1, i));
+    const tail = rest.slice(i + 1).trimStart();
+    if (tail.startsWith('"') && tail.endsWith('"') && tail.length >= 2) {
+      bPath = unquoteGitPath(tail.slice(1, -1));
+    } else {
+      bPath = tail;
+    }
+  } else {
+    const marker = ' b/';
+    const splitAt = rest.indexOf(marker);
+    if (splitAt === -1) return null;
+    aPath = rest.slice(0, splitAt);
+    bPath = rest.slice(splitAt + 1);
+  }
+  const normalized = bPath.startsWith('b/')
+    ? bPath.slice(2)
+    : aPath.startsWith('a/')
+      ? aPath.slice(2)
+      : bPath;
+  const parsed = WorkspaceRelativePathSchema.safeParse(normalized);
+  return parsed.success ? parsed.data : null;
+}
+
+/** Splits optional trailing `openkit-full-mode-delta` block from unified git diff bytes. */
+function splitModeDelta(candidate: Buffer): {
+  readonly diffBytes: Buffer;
+  readonly modeRecords: readonly {
+    readonly oldPermissions?: string | undefined;
+    readonly newPermissions: string;
+    readonly path: string;
+  }[];
+} {
+  let start = -1;
+  if (candidate.subarray(0, MODE_DELTA_HEADER.length).equals(MODE_DELTA_HEADER)) {
+    start = 0;
+  } else {
+    const marker = Buffer.concat([Buffer.from('\n'), MODE_DELTA_HEADER]);
+    const idx = candidate.lastIndexOf(marker);
+    if (idx !== -1) start = idx + 1;
+  }
+  if (start === -1) return { diffBytes: candidate, modeRecords: [] };
+
+  const records: {
+    oldPermissions?: string | undefined;
+    newPermissions: string;
+    path: string;
+  }[] = [];
+  let cursor = start + MODE_DELTA_HEADER.length;
+  while (cursor < candidate.length) {
+    const lineEnd = candidate.indexOf(0x0a, cursor);
+    if (lineEnd === -1) return { diffBytes: candidate, modeRecords: [] };
+    // Format: `<prev:4> <mode:4> <len> <path bytes>\n` (path itself may contain 0x0a).
+    const firstSpace = candidate.indexOf(0x20, cursor);
+    const secondSpace = firstSpace === -1 ? -1 : candidate.indexOf(0x20, firstSpace + 1);
+    const thirdSpace = secondSpace === -1 ? -1 : candidate.indexOf(0x20, secondSpace + 1);
+    if (firstSpace === -1 || secondSpace === -1 || thirdSpace === -1) {
+      return { diffBytes: candidate, modeRecords: [] };
+    }
+    const prevRaw = candidate.subarray(cursor, firstSpace).toString('ascii');
+    const nextRaw = candidate.subarray(firstSpace + 1, secondSpace).toString('ascii');
+    const lenRaw = candidate.subarray(secondSpace + 1, thirdSpace).toString('ascii');
+    if (
+      !(prevRaw === '----' || /^[0-7]{4}$/.test(prevRaw)) ||
+      !/^[0-7]{4}$/.test(nextRaw) ||
+      !/^\d+$/.test(lenRaw)
+    ) {
+      return { diffBytes: candidate, modeRecords: [] };
+    }
+    const byteLen = Number.parseInt(lenRaw, 10);
+    const pathStart = thirdSpace + 1;
+    const pathEnd = pathStart + byteLen;
+    if (pathEnd >= candidate.length || candidate[pathEnd] !== 0x0a) {
+      return { diffBytes: candidate, modeRecords: [] };
+    }
+    const rawPath = candidate.subarray(pathStart, pathEnd).toString('utf8');
+    const checkedPath = WorkspaceRelativePathSchema.safeParse(rawPath);
+    if (checkedPath.success) {
+      records.push({
+        ...(prevRaw !== '----' ? { oldPermissions: prevRaw } : {}),
+        newPermissions: nextRaw,
+        path: checkedPath.data,
+      });
+    }
+    cursor = pathEnd + 1;
+  }
+
+  return { diffBytes: candidate.subarray(0, start), modeRecords: records };
+}
+
+/**
+ * Parses NanoHost's collected unified git diff (plus optional `openkit-full-mode-delta` trailer)
+ * into product-safe changed paths, line counts, and patch payload.
+ */
+export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateDiff {
+  const { diffBytes, modeRecords } = splitModeDelta(candidate);
+  const byPath = new Map<string, MutablePathEntry>();
+  let additions = 0;
+  let deletions = 0;
+
+  if (diffBytes.length > 0) {
+    const text = diffBytes.toString('utf8');
+    const lines = text.split('\n');
+    let current: MutablePathEntry | null = null;
+    let inHunk = false;
+
+    for (const rawLine of lines) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line.startsWith('diff --git ')) {
+        const path = parseDiffGitHeader(line);
+        inHunk = false;
+        if (!path) {
+          current = null;
+          continue;
+        }
+        current = byPath.get(path) ?? {
+          path,
+          status: 'modified',
+          binary: false,
+          hasContentChange: false,
+        };
+        byPath.set(path, current);
+        continue;
+      }
+      if (!current) continue;
+      if (!inHunk) {
+        if (line.startsWith('new file mode ')) {
+          current.status = 'added';
+          current.newPermissions = normalizeGitMode(line.slice('new file mode '.length));
+          continue;
+        }
+        if (line.startsWith('deleted file mode ')) {
+          current.status = 'deleted';
+          current.oldPermissions = normalizeGitMode(line.slice('deleted file mode '.length));
+          continue;
+        }
+        if (line.startsWith('old mode ')) {
+          current.oldPermissions = normalizeGitMode(line.slice('old mode '.length));
+          continue;
+        }
+        if (line.startsWith('new mode ')) {
+          current.newPermissions = normalizeGitMode(line.slice('new mode '.length));
+          continue;
+        }
+        if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+          current.binary = true;
+          current.hasContentChange = true;
+          continue;
+        }
+        if (line.startsWith('@@ ')) {
+          inHunk = true;
+          current.hasContentChange = true;
+          continue;
+        }
+        continue;
+      }
+      if (line.startsWith('@@ ')) continue;
+      if (line.startsWith('+') && !line.startsWith('+++ ')) {
+        additions += 1;
+      } else if (line.startsWith('-') && !line.startsWith('--- ')) {
+        deletions += 1;
+      }
+    }
+  }
+
+  for (const record of modeRecords) {
+    const existing = byPath.get(record.path);
+    if (existing) {
+      if (record.oldPermissions) existing.oldPermissions = record.oldPermissions;
+      existing.newPermissions = record.newPermissions;
+    } else {
+      byPath.set(record.path, {
+        path: record.path,
+        status: record.oldPermissions ? 'mode_changed' : 'added',
+        binary: false,
+        oldPermissions: record.oldPermissions,
+        newPermissions: record.newPermissions,
+        hasContentChange: false,
+      });
+    }
+  }
+
+  const changedPaths: WorkspaceChangedPath[] = [...byPath.values()]
+    .sort((left, right) => compareCodeUnits(left.path, right.path))
+    .map((entry) => {
+      const status =
+        entry.status === 'modified' &&
+        !entry.hasContentChange &&
+        entry.oldPermissions &&
+        entry.newPermissions &&
+        entry.oldPermissions !== entry.newPermissions
+          ? 'mode_changed'
+          : entry.status;
+      return WorkspaceChangedPathSchema.parse({
+        path: entry.path,
+        status,
+        binary: entry.binary,
+        ...(entry.oldPermissions ? { oldPermissions: entry.oldPermissions } : {}),
+        ...(entry.newPermissions ? { newPermissions: entry.newPermissions } : {}),
+      });
+    });
+
+  const patchBytes = diffBytes.length > 0 ? diffBytes : candidate;
+  const patchPayload =
+    changedPaths.length > 0 && patchBytes.length <= TEXT_PATCH_BYTE_LIMIT
+      ? buildPatchPayload(patchBytes)
+      : null;
+
+  return { changedPaths, additions, deletions, patchBytes, patchPayload };
+}
+
+function buildPatchPayload(patchBytes: Buffer): WorkspaceSyncReviewPatchPayload {
+  const digest = `sha256:${createHash('sha256').update(patchBytes).digest('hex')}`;
+  if (isUtf8(patchBytes)) {
+    return WorkspaceSyncReviewPatchPayloadSchema.parse({
+      mediaType: 'text/x-diff',
+      text: patchBytes.toString('utf8'),
+      digest,
+      bytes: patchBytes.length,
+    });
+  }
+  return WorkspaceSyncReviewPatchPayloadSchema.parse({
+    mediaType: 'text/x-diff',
+    text: patchBytes.toString('base64'),
+    encoding: 'base64',
+    digest,
+    bytes: patchBytes.length,
+  });
+}
+
+function formatRiskSummary(
+  filesChanged: number,
+  additions: number,
+  deletions: number,
+  hasBinary: boolean
+): string {
+  const noun = filesChanged === 1 ? 'file' : 'files';
+  const binaryNote = hasBinary ? ' Includes binary changes.' : '';
+  return `Worker changed ${filesChanged} ${noun} (+${additions} / -${deletions}).${binaryNote}`;
+}
+
+/**
+ * Turns a newly committed candidate capture into a durable change set and (for non-Git sources)
+ * one pending staged review, atomically inside `files.capture.publish`'s write transaction.
+ * Idempotent on replay: once linked via `change_set_id`, never modifies or reopens a review.
+ */
+export function stageCapturedCandidateInDb(
+  db: WorkspaceDb,
+  tx: StorageWriteTx,
+  outcome: WorkspaceCollectionOutcome
+): void {
+  if (outcome.result.outcome !== 'candidate' || !outcome.candidate) return;
+  const { identity, result, candidate } = outcome;
+  const existingLink = tx.get<{ readonly change_set_id: string | null }>(
+    `SELECT change_set_id FROM workspace_snapshot_collections
+     WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND collection_id = ?`,
+    identity.workspaceId,
+    identity.storageRef,
+    identity.workSlot,
+    identity.collectionId
+  );
+  if (existingLink?.change_set_id) return;
+
+  const parsed = parseWorkspaceCandidateDiff(candidate);
+  if (parsed.changedPaths.length === 0) return;
+
+  const collectedAt =
+    typeof result.collectedAt === 'string' ? result.collectedAt : new Date().toISOString();
+  const acceptedCommit = typeof result.acceptedCommit === 'string' ? result.acceptedCommit : null;
+  const isGit = acceptedCommit !== null;
+  const strategy = isGit ? 'git' : 'filesystem';
+  const resourceKind = isGit ? 'git_repository' : 'filesystem';
+  const acceptedBase = result.acceptedBase as { readonly tree: string; readonly manifest: string };
+  const head = result.head as { readonly tree: string; readonly manifest: string };
+
+  const inputSnapshotId = deterministicId('wis', [
+    'capture-input',
+    identity.workspaceId,
+    identity.collectionId,
+  ]);
+  const materializationRecordId = deterministicId('wmr', [
+    'capture-mat',
+    identity.workspaceId,
+    identity.collectionId,
+  ]);
+  const changeSetId = deterministicId('wcs', [
+    'capture-cs',
+    identity.workspaceId,
+    identity.collectionId,
+  ]);
+  const reviewId = deterministicId('wsr', [
+    'capture-review',
+    identity.workspaceId,
+    identity.collectionId,
+  ]);
+  const artifactId = deriveEntityId('ar', [
+    'workspace-review',
+    identity.workspaceId,
+    identity.collectionId,
+  ]);
+  const resourceId = `work-slot:${identity.workSlot}`;
+
+  recordWorkspaceInputSnapshot(
+    tx,
+    WorkspaceInputSnapshotSchema.parse({
+      id: inputSnapshotId,
+      workspaceId: identity.workspaceId,
+      resourceId,
+      resourceKind,
+      strategy,
+      pathScope: [],
+      writableRoots: [],
+      ignoredPaths: [],
+      generatedFiles: [],
+      base: { commit: acceptedCommit, contentDigest: acceptedBase.tree },
+      backend: {
+        kind: 'openshell',
+        label: 'NanoHost Sandbox',
+        capabilitySummary: ['workspace-collect'],
+      },
+      createdAt: collectedAt,
+    })
+  );
+
+  recordWorkspaceMaterializationRecord(
+    tx,
+    WorkspaceMaterializationRecordSchema.parse({
+      id: materializationRecordId,
+      inputSnapshotId,
+      workspaceId: identity.workspaceId,
+      backendKind: 'openshell',
+      packageSnapshotId: identity.packageSnapshotId,
+      workerSessionId: identity.sandboxId,
+      strategy,
+      materializedRootRef: `work-slot://${identity.storageRef}/${identity.workSlot}`,
+      base: { commit: acceptedCommit, contentDigest: acceptedBase.tree },
+      policyDigest: identity.scopeDigest,
+      readinessEvidence: [{ kind: 'workspace-collection', ref: identity.collectionId }],
+      createdAt: collectedAt,
+    })
+  );
+
+  const changeSet: WorkspaceChangeSet = WorkspaceChangeSetSchema.parse({
+    id: changeSetId,
+    materializationRecordId,
+    inputSnapshotId,
+    workspaceId: identity.workspaceId,
+    resourceId,
+    strategy,
+    base: { commit: acceptedCommit, contentDigest: acceptedBase.tree },
+    head: { commit: null, contentDigest: head.tree },
+    changedPaths: [...parsed.changedPaths],
+    patch: parsed.patchPayload
+      ? {
+          ref: `collection://${identity.collectionId}`,
+          digest: parsed.patchPayload.digest,
+          bytes: parsed.patchPayload.bytes,
+        }
+      : null,
+    bundle: {
+      ref: `collection://${identity.collectionId}`,
+      digest: `sha256:${createHash('sha256').update(candidate).digest('hex')}`,
+      bytes: candidate.length,
+    },
+    artifactIds: isGit ? [] : [artifactId],
+    evidenceRefs: [
+      { kind: 'workspace-collection', ref: identity.collectionId },
+      { kind: 'thread', ref: identity.threadId },
+      { kind: 'turn', ref: identity.turnId },
+    ],
+    redaction: { status: 'no-sensitive-content-found', notes: [] },
+    createdAt: collectedAt,
+  });
+
+  tx.run(
+    `UPDATE workspace_snapshot_collections
+     SET change_set_id = ?
+     WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND collection_id = ?`,
+    changeSetId,
+    identity.workspaceId,
+    identity.storageRef,
+    identity.workSlot,
+    identity.collectionId
+  );
+
+  if (isGit) {
+    recordWorkerOutputManifest(db, {
+      id: `wom_${changeSetId}`,
+      workspaceId: identity.workspaceId,
+      materializationRecordId,
+      inputSnapshotId,
+      workerSessionId: identity.sandboxId,
+      backendKind: 'openshell',
+      strategy: 'git',
+      changedPaths: [...parsed.changedPaths],
+      artifactIds: [],
+      logRefs: [],
+      testOutputRefs: [],
+      ignoredOutputs: [],
+      evidenceRefs: changeSet.evidenceRefs,
+      collectedAt,
+    });
+    recordWorkspaceChangeSet(db, changeSet);
+    return;
+  }
+
+  const review = StagedWorkspaceReviewSchema.parse({
+    id: reviewId,
+    changeSetId,
+    workspaceId: identity.workspaceId,
+    status: 'pending',
+    staging: {
+      strategy: 'filesystem_staging',
+      ref: `collection://${identity.collectionId}`,
+    },
+    diffSummary: {
+      filesChanged: parsed.changedPaths.length,
+      additions: parsed.additions,
+      deletions: parsed.deletions,
+    },
+    riskSummary: formatRiskSummary(
+      parsed.changedPaths.length,
+      parsed.additions,
+      parsed.deletions,
+      parsed.changedPaths.some((path) => path.binary)
+    ),
+    validation: [],
+    actionCenterRowId: `workspace-review:${reviewId}`,
+    createdAt: collectedAt,
+    updatedAt: collectedAt,
+  });
+
+  recordWorkspaceSyncReview(db, {
+    item: {
+      artifactId,
+      changeSet,
+      patchPayload: parsed.patchPayload,
+      review,
+    },
+    producer: {
+      actor: null,
+      agentId: null,
+      launchId: identity.launchId,
+      requestId: null,
+      threadId: identity.threadId,
+      turnId: identity.turnId,
+    },
+  });
+}
+
+export interface CollectionChangeSetOrigin {
+  readonly storageRef: string;
+  readonly workSlot: string;
+  readonly collectionId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly acceptedBase: { readonly tree: string; readonly manifest: string };
+  readonly head: { readonly tree: string; readonly manifest: string };
+  readonly acceptedCommit: string | null;
+}
+
+const SnapshotPairSchema = z.object({
+  tree: z.string().regex(/^[0-9a-f]{40}$/),
+  manifest: z.string().regex(/^[0-9a-f]{40}$/),
+});
+
+/** Reads the exact collection lineage that produced one change set, if any. */
+export function readCollectionByChangeSetId(
+  tx: StorageReadTx,
+  workspaceId: string,
+  changeSetId: string
+): CollectionChangeSetOrigin | null {
+  const row = tx.get<{
+    readonly schemaVersion: unknown;
+    readonly storage_ref: string;
+    readonly work_slot: string;
+    readonly collection_id: string;
+    readonly identity_json: string;
+    readonly result_json: string;
+  }>(
+    `SELECT schema_version AS schemaVersion, storage_ref, work_slot, collection_id, identity_json, result_json
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ? AND change_set_id = ?
+     ORDER BY rowid DESC LIMIT 1`,
+    workspaceId,
+    changeSetId
+  );
+  if (!row) return null;
+  const identity = readRetainedV1(row, () =>
+    WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
+  );
+  const result = JSON.parse(row.result_json) as Record<string, unknown>;
+  if (result.outcome !== 'candidate') return null;
+  const acceptedBase = SnapshotPairSchema.parse(result.acceptedBase);
+  const head = SnapshotPairSchema.parse(result.head);
+  return {
+    storageRef: row.storage_ref,
+    workSlot: row.work_slot,
+    collectionId: row.collection_id,
+    threadId: identity.threadId,
+    turnId: identity.turnId,
+    acceptedBase,
+    head,
+    acceptedCommit: typeof result.acceptedCommit === 'string' ? result.acceptedCommit : null,
+  };
+}
+
+/** Maps changeSetId -> `{ threadId, turnId }` for all collection-backed change sets in a Workspace. */
+export function listCollectionOriginsByChangeSetIds(
+  tx: StorageReadTx,
+  workspaceId: string
+): Record<string, { readonly threadId: string; readonly turnId: string }> {
+  const rows = tx.all<{
+    readonly schemaVersion: unknown;
+    readonly change_set_id: string;
+    readonly identity_json: string;
+  }>(
+    `SELECT schema_version AS schemaVersion, change_set_id, identity_json
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ? AND change_set_id IS NOT NULL`,
+    workspaceId
+  );
+  const origins: Record<string, { readonly threadId: string; readonly turnId: string }> = {};
+  for (const row of rows) {
+    const identity = readRetainedV1(row, () =>
+      WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
+    );
+    origins[row.change_set_id] = { threadId: identity.threadId, turnId: identity.turnId };
+  }
+  return origins;
+}
+
+export interface StoredTurnWorkspaceChanges {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly status: 'changed' | 'unchanged' | 'unavailable' | 'none';
+  readonly sourceKind: 'git' | 'non_git' | null;
+  readonly unavailableCause: string | null;
+  readonly collectionId: string | null;
+  readonly changedPaths: WorkspaceChangedPath[];
+  readonly diffSummary: {
+    readonly filesChanged: number;
+    readonly additions: number;
+    readonly deletions: number;
+  } | null;
+  readonly patchPayload: WorkspaceSyncReviewPatchPayload | null;
+  readonly review: {
+    readonly reviewId: string;
+    readonly changeSetId: string;
+    readonly artifactId: string;
+    readonly status: 'pending' | 'accepted' | 'needs_refinement' | 'rejected' | 'blocked';
+    readonly canDecide: boolean;
+    readonly updatedAt: string;
+  } | null;
+}
+
+/** Reads collected file changes and optional non-Git review for one Turn. */
+export function readTurnWorkspaceChangesInDb(
+  db: Pick<WorkspaceDb, 'sqlite'>,
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  turnId: string
+): StoredTurnWorkspaceChanges {
+  const row = tx.get<{
+    readonly schemaVersion: unknown;
+    readonly collection_id: string;
+    readonly identity_json: string;
+    readonly result_json: string;
+    readonly candidate: Buffer | null;
+    readonly change_set_id: string | null;
+  }>(
+    `SELECT schema_version AS schemaVersion, collection_id, identity_json, result_json, candidate, change_set_id
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ?
+       AND json_extract(identity_json, '$.threadId') = ?
+       AND json_extract(identity_json, '$.turnId') = ?
+     ORDER BY rowid DESC LIMIT 1`,
+    workspaceId,
+    threadId,
+    turnId
+  );
+
+  if (!row) {
+    return {
+      workspaceId,
+      threadId,
+      turnId,
+      status: 'none',
+      sourceKind: null,
+      unavailableCause: null,
+      collectionId: null,
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    };
+  }
+
+  const identity: WorkspaceCollectionIdentity = readRetainedV1(row, () =>
+    WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
+  );
+  const result = JSON.parse(row.result_json) as Record<string, unknown>;
+  const outcome = String(result.outcome ?? '');
+
+  if (outcome === 'unavailable') {
+    return {
+      workspaceId,
+      threadId,
+      turnId,
+      status: 'unavailable',
+      sourceKind: null,
+      unavailableCause: typeof result.cause === 'string' ? result.cause : 'unknown',
+      collectionId: identity.collectionId,
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    };
+  }
+
+  const sourceKind: 'git' | 'non_git' =
+    typeof result.acceptedCommit === 'string' ? 'git' : 'non_git';
+
+  if (outcome !== 'candidate' || !row.candidate) {
+    return {
+      workspaceId,
+      threadId,
+      turnId,
+      status: 'unchanged',
+      sourceKind,
+      unavailableCause: null,
+      collectionId: identity.collectionId,
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    };
+  }
+
+  const parsed = parseWorkspaceCandidateDiff(row.candidate);
+  let changedPaths: WorkspaceChangedPath[] = [...parsed.changedPaths];
+  let patchPayload = parsed.patchPayload;
+  let diffSummary =
+    changedPaths.length > 0
+      ? {
+          filesChanged: changedPaths.length,
+          additions: parsed.additions,
+          deletions: parsed.deletions,
+        }
+      : null;
+  let reviewSummary: StoredTurnWorkspaceChanges['review'] = null;
+
+  if (row.change_set_id) {
+    const storedChangeSet = requireWorkspaceChangeSet(db, workspaceId, row.change_set_id);
+    changedPaths = [...storedChangeSet.changedPaths];
+    const reviewRow = tx.get<{ readonly review_id: string }>(
+      `SELECT review_id FROM staged_workspace_reviews
+       WHERE workspace_id = ? AND change_set_id = ?
+       ORDER BY updated_at DESC, review_id DESC LIMIT 1`,
+      workspaceId,
+      row.change_set_id
+    );
+    if (reviewRow) {
+      const reviewItem = getWorkspaceSyncReview(db, workspaceId, reviewRow.review_id);
+      if (reviewItem) {
+        patchPayload = reviewItem.patchPayload;
+        diffSummary = reviewItem.review.diffSummary;
+        reviewSummary = {
+          reviewId: reviewItem.review.id,
+          changeSetId: reviewItem.changeSet.id,
+          artifactId: reviewItem.artifactId,
+          status: reviewItem.review.status,
+          canDecide: false,
+          updatedAt: reviewItem.review.updatedAt,
+        };
+      }
+    }
+  }
+
+  if (changedPaths.length === 0) {
+    return {
+      workspaceId,
+      threadId,
+      turnId,
+      status: 'unchanged',
+      sourceKind,
+      unavailableCause: null,
+      collectionId: identity.collectionId,
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    };
+  }
+
+  return {
+    workspaceId,
+    threadId,
+    turnId,
+    status: 'changed',
+    sourceKind,
+    unavailableCause: null,
+    collectionId: identity.collectionId,
+    changedPaths,
+    diffSummary,
+    patchPayload,
+    review: reviewSummary,
+  };
+}

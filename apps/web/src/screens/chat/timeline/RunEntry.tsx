@@ -26,6 +26,7 @@ import {
 } from './present';
 import { ReportedActivityView } from './reported-activity';
 import type { TimelineEntry, TimelineTurn } from './source';
+import { TurnChangesPanel } from './TurnChangesPanel';
 import { PlanSegments, PolicyBadge } from './tb7';
 
 function recordedPolicy(entry: TimelineEntry, itemId: string) {
@@ -236,6 +237,7 @@ function RunEntryBody({
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set());
   const [showEarlierNotes, setShowEarlierNotes] = useState(false);
   const [stepsOpen, setStepsOpen] = useState(false);
+  const [changesOpen, setChangesOpen] = useState(false);
   const [showEarlierPlans, setShowEarlierPlans] = useState(false);
   const plans = items.filter((item) => item.type === 'plan');
   const latestPlan = plans.at(-1);
@@ -620,15 +622,35 @@ function RunEntryBody({
       ) : showActivity ? (
         activityLine
       ) : null}
-      <ActionButton
-        ref={inspectRef}
-        isQuiet
-        size="sm"
-        aria-expanded={inspected}
-        onPress={onInspect}
-      >
-        {timelineCopy.inspectRun}
-      </ActionButton>
+      <div className="flex flex-wrap items-center gap-2">
+        <ActionButton
+          ref={inspectRef}
+          isQuiet
+          size="sm"
+          aria-expanded={inspected}
+          onPress={onInspect}
+        >
+          {timelineCopy.inspectRun}
+        </ActionButton>
+        {factsScope && entry.stats.filesChanged > 0 ? (
+          <ActionButton
+            isQuiet
+            size="sm"
+            aria-expanded={changesOpen}
+            onPress={() => setChangesOpen((open) => !open)}
+          >
+            {fillCopy(timelineCopy.filesChanged, { count: entry.stats.filesChanged })}
+          </ActionButton>
+        ) : null}
+      </div>
+      {factsScope && changesOpen ? (
+        <TurnChangesPanel
+          workspaceId={factsScope.workspaceId}
+          threadId={factsScope.threadId}
+          turnId={entry.turnId}
+          hideWhenEmpty={false}
+        />
+      ) : null}
     </article>
   );
 }

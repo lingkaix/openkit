@@ -1,7 +1,8 @@
-import { WorkspaceIdSchema } from '@openkit/protocol';
+import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 import {
+  GetTurnWorkspaceChangesResponseSchema,
   GetWorkspaceApplyResultResponseSchema,
   GetWorkspaceSyncReviewResponseSchema,
   ListBackendWorkspaceHandlesResponseSchema,
@@ -56,6 +57,32 @@ export const SYNC_OPERATION_DEFINITIONS = {
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
     policyOperation: 'workspace.read',
+    mutating: false,
+  },
+  'sync.turn-changes': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description: 'Read collected Worker file changes and optional non-Git review for one Turn.',
+    inputSchema: z
+      .object({
+        workspaceId: WorkspaceIdSchema,
+        threadId: ThreadIdSchema,
+        turnId: TurnIdSchema,
+      })
+      .strict(),
+    outputSchema: GetTurnWorkspaceChangesResponseSchema,
+    credentials,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: {
+      kind: 'addressed-turn',
+      lineage: 'turn',
+      threadField: 'threadId',
+      turnField: 'turnId',
+      missing: 'not-found',
+    },
+    policyOperation: 'thread.read',
     mutating: false,
   },
   'sync.review-decide': {

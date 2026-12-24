@@ -1,5 +1,6 @@
 import type { SYNC_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
+  GetTurnWorkspaceChangesResponseSchema,
   GetWorkspaceApplyResultResponseSchema,
   GetWorkspaceSyncReviewResponseSchema,
   ListBackendWorkspaceHandlesResponseSchema,
@@ -50,6 +51,7 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import type { StoredTurnWorkspaceChanges } from '../storage/workspace-candidate-diff.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type FilesSyncListQuery,
@@ -406,6 +408,48 @@ export function createWorkspaceSyncOperationImplementations({
         );
         requireSelectedWorkspaceLineage(logicalInput.workspaceId, result?.workspaceId ?? null);
         return GetWorkspaceApplyResultResponseSchema.parse(result);
+      } catch (error) {
+        if (error instanceof OperationError) throw error;
+        throw commandFailure(error, 'not_found');
+      }
+    },
+    'sync.turn-changes': async (logicalInput, context) => {
+      try {
+        const dataRoot = resolveDataRoot();
+        const caller = callerForContext(authorityOwner, context);
+        const stored = await readSyncOffMain<StoredTurnWorkspaceChanges>(
+          dataRoot,
+          logicalInput.workspaceId,
+          caller,
+          { kind: 'turn-changes', threadId: logicalInput.threadId, turnId: logicalInput.turnId }
+        );
+        const mayApply = !authorityOwner
+          ? true
+          : context.kind === 'worker'
+            ? Boolean(
+                currentWorkspaceAuthority(
+                  authorityOwner,
+                  logicalInput.workspaceId,
+                  context.actorRef,
+                  'review.apply',
+                  true
+                )
+              )
+            : Boolean(
+                authorizeWorkspace(authorityOwner, context.actor, logicalInput.workspaceId, {
+                  mutating: true,
+                  policyOperation: 'review.apply',
+                })
+              );
+        return GetTurnWorkspaceChangesResponseSchema.parse({
+          ...stored,
+          review: stored.review
+            ? {
+                ...stored.review,
+                canDecide: mayApply && stored.review.status === 'pending',
+              }
+            : null,
+        });
       } catch (error) {
         if (error instanceof OperationError) throw error;
         throw commandFailure(error, 'not_found');

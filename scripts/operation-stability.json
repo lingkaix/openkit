@@ -1174,6 +1174,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "sync.turn-changes": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "task.start": {
       "stability": "settled",
       "state": "active",

@@ -25,6 +25,7 @@ import { z } from 'zod';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
+  sameWorkspaceSnapshot,
   WorkspaceCollectionError,
   WorkspaceSnapshotPairSchema,
 } from '../runtime/workspace-collect-wire.js';
@@ -41,6 +42,7 @@ import {
   type RawWorkspaceCapture,
   RawWorkspaceCaptureV1Schema,
   readWorkspaceCollection,
+  readWorkspaceSnapshotCursor,
   WorkspaceCollectionIdentitySchema,
 } from '../runtime/workspace-snapshot-chain.js';
 import { listWorkspaceChangeSets } from '../runtime/workspace-sync-records.js';
@@ -72,6 +74,14 @@ import {
   listWorkspaceApplyResults,
   recordWorkspaceApplyResult,
 } from '../storage/workspace-apply-result-records.js';
+import {
+  type CollectionChangeSetOrigin,
+  listCollectionOriginsByChangeSetIds,
+  readCollectionByChangeSetId,
+  readTurnWorkspaceChangesInDb,
+  type StoredTurnWorkspaceChanges,
+  stageCapturedCandidateInDb,
+} from '../storage/workspace-candidate-diff.js';
 import {
   type ControlWorkspaceCapture,
   type ControlWorkspaceCaptureResult,
@@ -261,6 +271,7 @@ export interface FilesSyncReviewDecisionContext {
   readonly hasConflictingArtifactReview: boolean;
   readonly applyResult: WorkspaceApplyResult | null;
   readonly staging: FilesystemWorkspaceStagingRootRecord | null;
+  readonly collection: CollectionChangeSetOrigin | null;
 }
 
 export type FilesSyncListQuery =
@@ -268,6 +279,7 @@ export type FilesSyncListQuery =
   | { readonly kind: 'attention-reviews' }
   | { readonly kind: 'review'; readonly reviewId: string }
   | { readonly kind: 'review-decision-context'; readonly reviewId: string }
+  | { readonly kind: 'turn-changes'; readonly threadId: string; readonly turnId: string }
   | { readonly kind: 'input-snapshots' }
   | { readonly kind: 'materializations' }
   | { readonly kind: 'backend-handles' }
@@ -574,6 +586,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           capture.result,
           candidateBuffer
         );
+        stageCapturedCandidateInDb(db, ctx.tx, outcome);
         if (capture.idleAnchor) {
           completeWorkspaceCaptureRecovery(
             ctx.tx,
@@ -756,6 +769,25 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     ) => {
       try {
         const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
+        if (input.finish.advanceCursor) {
+          const { storageRef, workSlot, expectedAcceptedBase, nextAcceptedBase } =
+            input.finish.advanceCursor;
+          const cursor = readWorkspaceSnapshotCursor(ctx.tx, {
+            workspaceId: input.workspaceId,
+            storageRef,
+            workSlot,
+          });
+          if (!cursor || !sameWorkspaceSnapshot(cursor.acceptedBase, expectedAcceptedBase)) {
+            throw new WorkspaceReviewDecisionRefusal('base_changed');
+          }
+          ctx.tx.run(
+            'UPDATE workspace_snapshot_cursors SET accepted_base_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
+            JSON.stringify(nextAcceptedBase),
+            input.workspaceId,
+            storageRef,
+            workSlot
+          );
+        }
         const workspaceApplyResult = recordWorkspaceApplyResult(db, {
           ...(input.finish.actor ? { actor: input.finish.actor } : {}),
           ...(input.finish.authentication ? { authentication: input.finish.authentication } : {}),
@@ -912,9 +944,14 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       | {
           readonly reviews: readonly WorkspaceSyncReviewItem[];
           readonly conflictingArtifactIds: readonly string[];
+          readonly originByChangeSetId: Record<
+            string,
+            { readonly threadId: string; readonly turnId: string }
+          >;
         }
       | WorkspaceSyncReviewItem
       | FilesSyncReviewDecisionContext
+      | StoredTurnWorkspaceChanges
       | WorkspaceInputSnapshot[]
       | WorkspaceMaterializationRecord[]
       | BackendWorkspaceHandle[]
@@ -940,7 +977,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
                 input.workspaceId
               )
               .map((row) => row.artifact_id);
-            return { reviews, conflictingArtifactIds };
+            const originByChangeSetId = listCollectionOriginsByChangeSetIds(
+              ctx.tx,
+              input.workspaceId
+            );
+            return { reviews, conflictingArtifactIds, originByChangeSetId };
           }
           case 'review':
             return getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
@@ -965,8 +1006,21 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
                 input.workspaceId,
                 input.query.reviewId
               ),
+              collection: readCollectionByChangeSetId(
+                ctx.tx,
+                input.workspaceId,
+                review.changeSet.id
+              ),
             };
           }
+          case 'turn-changes':
+            return readTurnWorkspaceChangesInDb(
+              db,
+              ctx.tx,
+              input.workspaceId,
+              input.query.threadId,
+              input.query.turnId
+            );
           case 'input-snapshots':
             return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId);
           case 'materializations':

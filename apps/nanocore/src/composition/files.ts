@@ -100,19 +100,33 @@ function recoveryRow(record: WorkspaceReconciliationRecord): HumanAttentionRow {
 }
 
 /**
- * Names the Thread of a review only when this caller can see the Turn that produced the Artifact.
- * A missing or hidden Turn leaves the Workspace row in place with no Thread, so the list does not drop it.
+ * Names the Thread of a review only when this caller can see the Turn that produced it.
+ * Checks the collection origin first (for Worker-captured reviews), then falls back to the Artifact.
  */
 async function visibleReviewTurn(
   dataRoot: string,
   workspaceId: string,
   context: AdmittedOperationContext,
-  artifactId: string
+  artifactId: string,
+  collectionOrigin?: { readonly threadId: string; readonly turnId: string } | undefined
 ): Promise<{ threadId: string; turnId: string } | undefined> {
   const history = {
     ...workspaceHistory(dataRoot, workspaceId, context.caller),
     signal: context.signal,
   };
+  if (collectionOrigin) {
+    try {
+      const start = (await readTurnStarts(history, [collectionOrigin.turnId])).get(
+        collectionOrigin.turnId
+      );
+      if (start?.threadId === collectionOrigin.threadId) {
+        return { threadId: collectionOrigin.threadId, turnId: collectionOrigin.turnId };
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
   try {
     const { artifact } = await readArtifact(history, artifactId);
     const { origin } = artifact;
@@ -151,6 +165,10 @@ function createWorkspaceReviewAttentionSource(dataRoot: string): AttentionSource
       read<{
         readonly reviews: readonly WorkspaceSyncReviewItem[];
         readonly conflictingArtifactIds: readonly string[];
+        readonly originByChangeSetId: Record<
+          string,
+          { readonly threadId: string; readonly turnId: string }
+        >;
       }>({ kind: 'attention-reviews' }),
       read<readonly WorkspaceReconciliationRecord[]>({ kind: 'reconciliations' }),
     ]);
@@ -159,7 +177,13 @@ function createWorkspaceReviewAttentionSource(dataRoot: string): AttentionSource
     for (const item of result.reviews) {
       const inspectOnlyRecovery = conflicting.has(item.artifactId);
       if (!inspectOnlyRecovery && item.review.status !== 'pending') continue;
-      const place = await visibleReviewTurn(dataRoot, workspaceId, context, item.artifactId);
+      const place = await visibleReviewTurn(
+        dataRoot,
+        workspaceId,
+        context,
+        item.artifactId,
+        result.originByChangeSetId[item.changeSet.id]
+      );
       rows.push({
         id: item.review.actionCenterRowId,
         kind: 'workspace_review',

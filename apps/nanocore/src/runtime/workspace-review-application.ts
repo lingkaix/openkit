@@ -4,6 +4,7 @@ import {
   type WorkspaceApplyPlan,
   WorkspaceApplyPlanSchema,
   type WorkspaceApplyResult,
+  WorkspaceApplyResultSchema,
   type WorkspaceSyncReviewDecision,
   type WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
@@ -215,6 +216,62 @@ async function executeWorkspaceSyncReviewDecision(
       'Git review application is unavailable; publish through the selected vendor MCP.',
       404
     );
+
+  // Non-Git Sandbox-volume review: advance Core's accepted base cursor atomically with apply result.
+  if (!decisionContext.staging && decisionContext.collection) {
+    const collection = decisionContext.collection;
+    if (collection.acceptedCommit !== null) {
+      throw new OperationError(
+        'workspace_sync_review_failed',
+        'Git review application is unavailable; publish through the selected vendor MCP.',
+        404
+      );
+    }
+    requireEffectAuthority();
+    const plan = await recordWorkspaceApplyPlanForReview(
+      workspaceRef,
+      review,
+      input.decidedAt,
+      requireEffectAuthority,
+      caller
+    );
+    requireEffectAuthority();
+    const appliedResult = WorkspaceApplyResultSchema.parse({
+      id: `war_${review.review.id}`,
+      workspaceId: review.review.workspaceId,
+      reviewId: review.review.id,
+      changeSetId: review.changeSet.id,
+      status: 'applied',
+      appliedPaths: review.changeSet.changedPaths.map((entry) => entry.path),
+      skippedPaths: [],
+      conflictRecords: [],
+      verification: review.review.validation,
+      commitIds: [],
+      appliedAt: plan.createdAt,
+    });
+    return publishWorkspaceReviewFinish(
+      workspaceRef,
+      {
+        actor: input.authorityActor,
+        ...(input.requestActor
+          ? { authentication: auditAuthenticationFromActor(input.requestActor) }
+          : {}),
+        requestId: input.requestId,
+        reviewId: input.reviewId,
+        workspaceId: input.workspaceId,
+        updatedAt: input.decidedAt,
+        result: appliedResult,
+        advanceCursor: {
+          storageRef: collection.storageRef,
+          workSlot: collection.workSlot,
+          expectedAcceptedBase: collection.acceptedBase,
+          nextAcceptedBase: collection.head,
+        },
+      },
+      caller
+    );
+  }
+
   const staging = requireFilesystemWorkspaceStaging(decisionContext.staging, review);
   requireEffectAuthority();
   const plan = await recordWorkspaceApplyPlanForReview(

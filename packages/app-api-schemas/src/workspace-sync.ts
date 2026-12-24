@@ -1,9 +1,19 @@
 import {
+  ArtifactIdSchema,
+  ThreadIdSchema,
+  TimestampSchema,
+  TurnIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
+import {
   BackendWorkspaceHandleSchema,
+  StagedWorkspaceReviewDiffSummarySchema,
   StagedWorkspaceReviewSchema,
+  StagedWorkspaceReviewStatusSchema,
   WorkerOutputManifestSchema,
   WorkspaceApplyPlanSchema,
   WorkspaceApplyResultSchema,
+  WorkspaceChangedPathSchema,
   WorkspaceChangeSetSchema,
   WorkspaceInputSnapshotSchema,
   WorkspaceMaterializationRecordSchema,
@@ -12,6 +22,7 @@ import {
   WorkspaceRecoveryDecisionSchema,
   WorkspaceSyncReviewDecisionSchema,
   WorkspaceSyncReviewItemSchema,
+  WorkspaceSyncReviewPatchPayloadSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
@@ -130,6 +141,42 @@ export const ListWorkspaceApplyResultsResponseSchema = z
 
 /** App API response reading one durable workspace apply result by id. */
 export const GetWorkspaceApplyResultResponseSchema = WorkspaceApplyResultSchema;
+
+/** Live review link for a Turn's non-Git Worker file changes. */
+export const TurnWorkspaceChangesReviewSummarySchema = z
+  .object({
+    reviewId: z.string().min(1),
+    changeSetId: z.string().min(1),
+    artifactId: ArtifactIdSchema,
+    status: StagedWorkspaceReviewStatusSchema,
+    canDecide: z.boolean(),
+    updatedAt: TimestampSchema,
+  })
+  .strict();
+
+/** App API response reading one Turn's collected Worker file changes and optional non-Git review. */
+export const GetTurnWorkspaceChangesResponseSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+    threadId: ThreadIdSchema,
+    turnId: TurnIdSchema,
+    status: z.enum(['changed', 'unchanged', 'unavailable', 'none']),
+    sourceKind: z.enum(['git', 'non_git']).nullable(),
+    unavailableCause: z.string().min(1).nullable(),
+    collectionId: z.string().min(1).nullable(),
+    changedPaths: z.array(WorkspaceChangedPathSchema),
+    diffSummary: StagedWorkspaceReviewDiffSummarySchema.nullable(),
+    patchPayload: WorkspaceSyncReviewPatchPayloadSchema.nullable(),
+    review: TurnWorkspaceChangesReviewSummarySchema.nullable(),
+  })
+  .strict();
+
+/** App API response type reading one Turn's collected Worker file changes. */
+export type GetTurnWorkspaceChangesResponse = z.infer<typeof GetTurnWorkspaceChangesResponseSchema>;
+/** Review summary attached to one Turn's non-Git file changes. */
+export type TurnWorkspaceChangesReviewSummary = z.infer<
+  typeof TurnWorkspaceChangesReviewSummarySchema
+>;
 
 /** Preserved App live type inferred from the retained input snapshot codec. */
 export type WorkspaceInputSnapshot = z.infer<typeof WorkspaceInputSnapshotSchema>;

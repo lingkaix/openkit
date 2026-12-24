@@ -3322,6 +3322,21 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'sync',
     },
   },
+  'sync.turn-changes': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'thread.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'sync',
+      group: 'sync',
+    },
+  },
   'sync.review-decide': {
     binding: 'json',
     scope: {

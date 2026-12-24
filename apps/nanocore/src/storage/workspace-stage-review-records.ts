@@ -144,10 +144,10 @@ export function recordWorkspaceSyncReview(
   recordWorkspaceEvidenceBundle(workspaceDb, {
     id: `evb_workspace_review_${review.id}`,
     workspaceId: review.workspaceId,
-    threadId: null,
+    threadId: input.producer?.threadId ?? null,
     goalId: null,
-    turnId: null,
-    launchId: null,
+    turnId: input.producer?.turnId ?? null,
+    launchId: input.producer?.launchId ?? null,
     backendType: null,
     sourceKind: 'workspace-sync-review',
     summary: workspaceReviewAuditSummary(changeSet),
@@ -338,7 +338,7 @@ function getWorkspaceMaterializationRecord(
  * @param workspaceDb Open workspace-scope database handle.
  * @param changeSet Change set to persist.
  */
-function recordWorkspaceChangeSet(
+export function recordWorkspaceChangeSet(
   workspaceDb: Pick<WorkspaceDb, 'sqlite'>,
   changeSet: WorkspaceChangeSet
 ): void {

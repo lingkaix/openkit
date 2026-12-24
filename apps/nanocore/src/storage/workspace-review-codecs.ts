@@ -4,6 +4,7 @@ import {
   WorkspaceApplyResultSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { WorkspaceSnapshotPairSchema } from '../runtime/workspace-collect-wire.js';
 
 /** Exact original nonaccepted decision facts; no SQL, callback or authority decision crosses the wire. */
 export const ControlWorkspaceReviewDecisionSchema = z
@@ -24,7 +25,7 @@ export type ControlWorkspaceReviewDecision = z.infer<typeof ControlWorkspaceRevi
 export const WORKSPACE_REVIEW_REFUSALS = {
   review_absent: { message: 'Workspace synchronization review not found.', status: 404 },
   change_set_absent: { message: 'Workspace change set not found.', status: 404 },
-  base_changed: { message: 'Workspace snapshot accepted base changed during apply.', status: 404 },
+  base_changed: { message: 'Workspace snapshot accepted base changed during apply.', status: 409 },
   resolved: { message: 'Workspace synchronization review is already resolved.', status: 404 },
   unsupported_retained_format: { message: 'Unsupported retained record format.', status: 409 },
 } as const;
@@ -39,7 +40,18 @@ export class WorkspaceReviewDecisionRefusal extends Error {
 export const ControlWorkspaceReviewFinishSchema = ControlWorkspaceReviewDecisionSchema.omit({
   status: true,
 })
-  .extend({ result: WorkspaceApplyResultSchema })
+  .extend({
+    result: WorkspaceApplyResultSchema,
+    advanceCursor: z
+      .object({
+        storageRef: z.string().min(1),
+        workSlot: z.string().min(1),
+        expectedAcceptedBase: WorkspaceSnapshotPairSchema,
+        nextAcceptedBase: WorkspaceSnapshotPairSchema,
+      })
+      .strict()
+      .optional(),
+  })
   .strict();
 /** Original Result/ApplyAudit/Evidence/accepted-base/terminalReview/ReviewAudit tuple. */
 export type ControlWorkspaceReviewFinish = z.infer<typeof ControlWorkspaceReviewFinishSchema>;
