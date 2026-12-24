@@ -152,6 +152,13 @@ function command(args, root) {
     throw Error(`L0-L2 shard command failed: ${args[0]}`);
 }
 
+/** The workflow decides whether its shards and merges collect coverage; an unknown value stops them. */
+function measuresCoverage() {
+  const value = process.env.OPENKIT_CI_COVERAGE ?? 'on';
+  if (value !== 'on' && value !== 'off') throw Error('OPENKIT_CI_COVERAGE must be on or off');
+  return value === 'on';
+}
+
 /** Execute one admitted owner partition without omitting its existing prerequisites or skip guard. */
 export function runShard(
   id,
@@ -159,6 +166,7 @@ export function runShard(
     root = process.cwd(),
     inventoryOnly = false,
     workers = 2,
+    measuresCoverage = true,
     execute = command,
     runPackage = packageSuite,
     prepare = prepareCoverage,
@@ -183,6 +191,7 @@ export function runShard(
     const executions = owners.map((owner) =>
       runCoverage(owner, {
         inventoryOnly,
+        ...(measuresCoverage ? {} : { measuresCoverage }),
         ...(nanoCore ? { workers } : {}),
         partition: shard.partition,
         reportFile: inventoryOnly
@@ -252,6 +261,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         directory,
         reportFile: join(directory, `${merge.id}-merged-execution.report`),
         count: merge.count,
+        measuresCoverage: measuresCoverage(),
       });
       writeFileSync(
         resolve('temp/ci-shards', `${merge.id}-coverage.json`),
@@ -275,7 +285,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       args[0] === '--run' &&
       (args.length === 2 || (args.length === 4 && args[2] === '--workers'))
     ) {
-      const details = runShard(args[1], { workers: args.length === 4 ? Number(args[3]) : 2 });
+      const details = runShard(args[1], {
+        workers: args.length === 4 ? Number(args[3]) : 2,
+        measuresCoverage: measuresCoverage(),
+      });
       const directory = resolve('temp/ci-shards');
       mkdirSync(directory, { recursive: true });
       writeFileSync(

@@ -1,7 +1,15 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -561,6 +569,72 @@ test('eight actual partition blobs merge to original coverage and unchanged thre
   const belowThreshold = runAdmissionFixture(call);
   assert.equal(belowThreshold.status, 1, belowThreshold.stdout + belowThreshold.stderr);
   assert.match(belowThreshold.stderr, /merged coverage failed/);
+});
+
+test('without collected coverage every partition and its merge still decide on the cases', (t) => {
+  const owner = vitestFixture(t, 'test("one",()=>expect(value).toBe(1));');
+  const directory = path.join(owner.cwd, 'receipts');
+  mkdirSync(directory);
+  const second = path.join(owner.cwd, 'second.test.js');
+  const passing = 'test("two",()=>expect(1).toBe(1));';
+  writeFileSync(second, passing);
+  writeFileSync(
+    path.join(owner.cwd, 'vitest.config.js'),
+    'export default {test:{globals:true,include:["*.test.js"],coverage:{provider:"v8",reporter:["json"],include:["subject.js"],thresholds:{lines:100,branches:100,functions:100,statements:100}}}};'
+  );
+  const part = (index) => {
+    const reportFile = path.join(directory, `part-${index}-execution.report`);
+    const blobFile = path.join(directory, 'blobs', `part-${index}.json`);
+    const options = {
+      partition: { index, count: 2 },
+      reportFile,
+      blobFile,
+      measuresCoverage: false,
+    };
+    return runAdmissionFixture(
+      `console.log(JSON.stringify(coveredSuite(${JSON.stringify(owner)},${JSON.stringify(options)})));`
+    );
+  };
+  const merge = () => {
+    const reportFile = path.join(directory, 'merged.report');
+    const options = { directory, count: 2, reportFile, measuresCoverage: false };
+    return runAdmissionFixture(
+      `console.log(JSON.stringify(mergeCoveredSuite(${JSON.stringify(owner)},${JSON.stringify(options)})));`
+    );
+  };
+  const outcome = ({ stdout }) =>
+    JSON.parse(stdout.split('\n').findLast((line) => line.startsWith('{"name"')));
+
+  for (const index of [1, 2]) {
+    const result = part(index);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(outcome(result).execution, 'passed, coverage not collected');
+  }
+  const merged = merge();
+  assert.equal(merged.status, 0, merged.stdout + merged.stderr);
+  assert.equal(outcome(merged).cases, 2);
+  assert.equal(outcome(merged).execution, 'merged cases passed, coverage not collected');
+  assert.equal(existsSync(path.join(owner.cwd, 'coverage')), false);
+
+  for (const broken of [
+    'test("two",()=>expect(1).toBe(2));',
+    'test.skip("two",()=>{});',
+    `${passing} setTimeout(()=>{throw Error("outside a case")});test("later",()=>new Promise((r)=>setTimeout(r,50)));`,
+  ]) {
+    writeFileSync(second, broken);
+    assert.deepEqual([part(1).status, part(2).status].sort(), [0, 1], broken);
+    assert.equal(merge().status, 1, broken);
+  }
+});
+
+test('the shards and their merge collect coverage by one switch', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const values = ['l0-l2-shards', 'l0-l2-coverage'].map((job) => {
+    const body = workflow.split(`\n  ${job}:\n`)[1].split(/\n {2}[a-z0-9-]+:\n/u)[0];
+    return body.match(/^ {6}OPENKIT_CI_COVERAGE: "(on|off)"$/m)?.[1];
+  });
+  assert(values[0]);
+  assert.equal(values[1], values[0]);
 });
 
 test('the latency job fails when it selects no case', () => {
