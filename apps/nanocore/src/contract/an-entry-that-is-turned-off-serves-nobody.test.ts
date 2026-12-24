@@ -144,6 +144,10 @@ const ENTRIES = {
     },
     'route_group_unavailable',
   ],
+  'GET /api/workspaces/:workspaceId/turn-outcomes': [
+    (deployment) => ask(`/api/workspaces/${deployment.task.workspaceId}/turn-outcomes`)(deployment),
+    'route_group_unavailable',
+  ],
   'POST /mcp': [
     async ({ core, token }) =>
       readAnswer(

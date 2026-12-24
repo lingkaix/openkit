@@ -5,6 +5,7 @@ import { asApiError, asOperationError } from './api-errors.js';
 import type { AuthVariables } from './auth/middleware.js';
 import { admitRequest, type OperationAdmissionOwner } from './operation-admission.js';
 import { projectOperationError } from './operation-error.js';
+import { requireRouteOn } from './route-exposure.js';
 import { readViewerTurnOutcomes, watchWorkspaceTurnGrowth } from './runtime/work-lineage.js';
 import type { StorageCaller } from './storage/storage-caller.js';
 
@@ -36,7 +37,10 @@ export function registerTurnOutcomeRoutes(input: {
         owner,
         actor,
         { workspaceId, policyOperation: 'thread.read', mutating: false },
-        use
+        async (caller) => {
+          await requireRouteOn(owner, 'GET /api/workspaces/:workspaceId/turn-outcomes');
+          return use(caller);
+        }
       );
 
     // Watch before the initial read so no completion falls between prime/replay and live events.

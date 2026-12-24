@@ -671,6 +671,37 @@ export function acceptWorkspaceCapture(
   return receipt;
 }
 
+/** Names the change set in which a person reviews the files of this collection. */
+export function linkCollectionToChangeSet(
+  tx: StorageWriteTx,
+  identity: WorkspaceCollectionIdentity,
+  changeSetId: string
+): void {
+  tx.run(
+    'UPDATE workspace_snapshot_collections SET change_set_id = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND collection_id = ?',
+    changeSetId,
+    identity.workspaceId,
+    identity.storageRef,
+    identity.workSlot,
+    identity.collectionId
+  );
+}
+
+/** Makes the files that a person accepted the base of the next comparison in this directory. */
+export function moveAcceptedBase(
+  tx: StorageWriteTx,
+  place: Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'storageRef' | 'workSlot'>,
+  acceptedBase: WorkspaceSnapshotPair
+): void {
+  tx.run(
+    'UPDATE workspace_snapshot_cursors SET accepted_base_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
+    JSON.stringify(acceptedBase),
+    place.workspaceId,
+    place.storageRef,
+    place.workSlot
+  );
+}
+
 /** Closed capture source facts; SQL alone owns receipts, cursors and disposition. */
 export const RawWorkspaceCaptureV1Schema = z.object({
   identity: WorkspaceCollectionIdentitySchema,

@@ -39,6 +39,7 @@ import {
   acceptWorkspaceBaseline,
   acceptWorkspaceCapture,
   authorizeWorkspaceBaselineInitialization,
+  moveAcceptedBase,
   type RawWorkspaceCapture,
   RawWorkspaceCaptureV1Schema,
   readWorkspaceCollection,
@@ -858,12 +859,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               reason: pending.blocker.reason,
             };
           }
-          ctx.tx.run(
-            'UPDATE workspace_snapshot_cursors SET accepted_base_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
-            JSON.stringify(nextAcceptedBase),
-            input.workspaceId,
-            storageRef,
-            workSlot
+          moveAcceptedBase(
+            ctx.tx,
+            { workspaceId: input.workspaceId, storageRef, workSlot },
+            nextAcceptedBase
           );
         }
         const workspaceApplyResult = recordWorkspaceApplyResult(db, {

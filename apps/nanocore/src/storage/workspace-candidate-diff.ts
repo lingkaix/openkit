@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { readThreadRow } from '../runtime/history-records.js';
 import { sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
 import {
+  linkCollectionToChangeSet,
   readWorkspaceSnapshotCursor,
   type WorkspaceCollectionIdentity,
   WorkspaceCollectionIdentitySchema,
@@ -548,16 +549,7 @@ export function stageCapturedCandidateInDb(
     createdAt: collectedAt,
   });
 
-  tx.run(
-    `UPDATE workspace_snapshot_collections
-     SET change_set_id = ?
-     WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND collection_id = ?`,
-    changeSetId,
-    identity.workspaceId,
-    identity.storageRef,
-    identity.workSlot,
-    identity.collectionId
-  );
+  linkCollectionToChangeSet(tx, identity, changeSetId);
 
   if (isGit) {
     recordWorkerOutputManifest(db, {
