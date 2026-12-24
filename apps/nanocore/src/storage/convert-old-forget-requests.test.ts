@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { convertOldForgetRequests } from '../../scripts/convert-old-forget-requests.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import {
   type Core,
   disposeCores,
@@ -15,6 +14,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 
 /*
  * An old memory.forget intent still holds the page text. The new Core refuses the repeat of that
