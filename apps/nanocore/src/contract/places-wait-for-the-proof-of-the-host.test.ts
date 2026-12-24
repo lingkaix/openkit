@@ -47,6 +47,29 @@ describe('the place of a Worker on the Host', () => {
     expect((await readTask(core, first, owner)).status).toBe('completed');
   });
 
+  it('is not given to other work after a crash of Core before the same proof', async () => {
+    // A-FLT-16, A-FLT-28
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const ordinary = host.worker;
+    host.worker = (turn) => turn.start();
+    host.stops = false;
+    await workerTurn(host, await startTask(core, workspaceId, owner));
+    await core.kill();
+    await host.disconnect();
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    host.worker = ordinary;
+    const second = await startTask(next, workspaceId, owner);
+    await startOfAWorker();
+    expect(host.turns).toHaveLength(1);
+    expect(host.failure).toBeUndefined();
+
+    host.stops = true;
+    expect((await endOfTask(next, host, second, owner)).status).toBe('completed');
+  });
+
   it('is free for later work after Core stopped and started just when a Worker had ended', async () => {
     // A-SBX-30
     const { workspaceId, owner } = seed.team;
