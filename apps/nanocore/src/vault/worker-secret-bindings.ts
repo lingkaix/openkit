@@ -119,8 +119,7 @@ export async function replaceSecretBinding(
         summary: {
           succeeded: 'A running Worker got the current version of a secret in its file.',
           failed: 'A running Worker did not get a new version of a secret.',
-          unknown:
-            'Nobody knows whether a Worker got a new version of a secret, so it was stopped.',
+          unknown: 'Nobody knows whether a running Worker got a new version of a secret.',
         }[outcome],
       })
   );

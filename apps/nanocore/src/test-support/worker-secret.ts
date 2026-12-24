@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { type Core, ok, type Reply, startCore } from './core-process.js';
+import { type Core, copyRoot, ok, type Reply, startCore } from './core-process.js';
 import {
   accepted,
   CANCELLED,
@@ -23,6 +24,14 @@ const WAYS = {
   'runtime-env': { visibility: 'runtime-env', targetEnvVarName: 'GH_TOKEN' },
   'runtime-file': { visibility: 'runtime-file', targetPath: SECRET_FILE },
 } as const;
+
+/** One stored secret and how an Agent declares it, by the name of the declaration. */
+export interface DeclaredSecret {
+  readonly id: string;
+  readonly material: string;
+  /** How the Agent declares it, without its name and its grant. */
+  readonly way: { readonly visibility: 'runtime-file'; readonly targetPath: string };
+}
 
 /** A secret in the Vault of the seeded Workspace, and a grant that gives it to Workers in one way. */
 export interface StoredSecret {
@@ -75,6 +84,49 @@ export async function storeSecret(
   await core.stop();
   return { injectionPath, referenceId, grantId };
 }
+
+/** Starts Core with an Agent that declares these secrets, each under its own grant. */
+export async function openWorkersWithSecrets(
+  seed: WorkerSeed,
+  declared: readonly DeclaredSecret[]
+): Promise<{ core: Core; host: OutsideHost; stored: ReadonlyMap<string, StoredGrant> }> {
+  const { dataRoot, workspaceId, administrator } = seed.team;
+  const root = await copyRoot(dataRoot);
+  const before = await startCore({ dataRoot: root, mode: 'server', identified: true });
+  const stored = new Map<string, StoredGrant>();
+  const call = async (operation: string, input: object) => {
+    const requestId = randomUUID();
+    const reply = await before.call(
+      operation,
+      { workspaceId, ...input },
+      administrator.session,
+      requestId
+    );
+    return ok(reply);
+  };
+  for (const { id, material, way } of declared) {
+    const secret = { secretKind: id, material };
+    const { referenceId } = await call('vault.secret-create', secret);
+    const terms = { referenceId, injectionPath: way.visibility };
+    const { grantId } = await call('vault.grant-create', terms);
+    stored.set(id, { referenceId, grantId });
+  }
+  await before.stop();
+  const opened = await openWorkers({ ...seed, team: { ...seed.team, dataRoot: root } }, (place) =>
+    author(
+      { dataRoot: place, workspaceId },
+      declared.map(({ id, way }) => ({
+        ...{ id, requirementId: id, required: true, ...way },
+        purpose: 'Work with the systems of the team.',
+      })),
+      declared.map(({ id }) => ({ requirementId: id, vaultGrantId: stored.get(id)?.grantId }))
+    )
+  );
+  return { ...opened, stored };
+}
+
+/** What the Vault calls one stored secret and its grant. */
+export type StoredGrant = Pick<StoredSecret, 'referenceId' | 'grantId'>;
 
 /** Starts Core with an Agent whose Workers get the stored secret: as the environment value `GH_TOKEN`, or as `SECRET_FILE`. */
 export function openWorkersWithSecret(

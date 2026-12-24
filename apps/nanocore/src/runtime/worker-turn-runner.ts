@@ -243,7 +243,7 @@ const CREDENTIAL_WITHDRAWN = {
 const CREDENTIAL_UNKNOWN = {
   code: 'credential_replacement_unknown',
   message:
-    'A secret file of the Worker was replaced, and the Host did not say whether the whole new version is there. So OpenKit asked the Worker to stop. Start the Task again to work with the current version.',
+    'OpenKit does not know whether the Worker got the new version of a secret file, so it asked the Worker to stop. Start the Task again to work with the current version.',
 } as const;
 
 /** Why a Worker may not go on with a credential that it has. */

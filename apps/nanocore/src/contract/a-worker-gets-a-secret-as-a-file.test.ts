@@ -1,10 +1,18 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
-import { type Core, copyRoot, disposeCores, ok, type Reply } from '../test-support/core-process.js';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  type Reply,
+  stopCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  accepted,
   completeTurn,
   endOfTask,
   seedWorkers,
@@ -16,9 +24,11 @@ import {
 import {
   countOpenSandboxes,
   openWorkersWithSecret,
+  openWorkersWithSecrets,
   SECRET_FILE,
   type StoredSecret,
   storeSecret,
+  WORKER_ARCHIVE,
   withdrawSecret,
   workerWithSecretAtWork,
 } from '../test-support/worker-secret.js';
@@ -43,6 +53,7 @@ beforeAll(async () => {
   secret = await storeSecret(seed, SECRET, 'runtime-file');
 });
 
+afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();
@@ -68,7 +79,7 @@ const receiptsOf = async (core: Core) =>
 const replacementsIn = async (core: Core) =>
   ok(await asAdministrator(core, 'audit.workspace-list', {}))
     .auditEvents.filter(({ action }: { action: string }) => action === 'vault.binding-replace')
-    .map(({ outcome }: { outcome: string }) => outcome);
+    .map(({ outcome, summary }: { outcome: string; summary: string }) => [outcome, summary]);
 const rotate = (core: Core) =>
   asAdministrator(core, 'vault.secret-rotate', {
     referenceId: secret.referenceId,
@@ -154,7 +165,9 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
     ok(await rotate(core));
     expect(turn.place.secretFiles.get(SECRET_FILE)).toBe(SECRET);
     const proof = ok(await asAdministrator(core, 'vault.binding-replace', request));
-    expect(await replacementsIn(core)).toEqual(['succeeded']);
+    expect(await replacementsIn(core)).toEqual([
+      ['succeeded', 'A running Worker got the current version of a secret in its file.'],
+    ]);
     expect(proof).toMatchObject({ planId: request.planId, materialVersion: 2 });
     expect(turn.place.secretFiles.get(SECRET_FILE)).toBe(ROTATED);
     expect(
@@ -225,10 +238,63 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
     complete();
   });
 
+  it('goes into two files with one request, and each file keeps a receipt of its own', async () => {
+    const paths = [SECRET_FILE, `${SECRET_FILE}-2`];
+    const opened = await openWorkersWithSecrets(
+      seed,
+      paths.map((targetPath, index) => ({
+        ...{ id: `file-${index}`, material: `${SECRET}-${index}` },
+        way: { visibility: 'runtime-file', targetPath },
+      }))
+    );
+    const { core, host, stored } = opened;
+    let complete = () => {};
+    const completed = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    const { workspaceId, owner } = seed.team;
+    const started = new Promise<WorkerTurn>((resolve) => {
+      host.worker = async (turn) => {
+        await turn.start();
+        resolve(turn);
+        await completed;
+        host.leave(turn, WORKER_ARCHIVE);
+        accepted(await turn.finish());
+      };
+    });
+    const task = await startTask(core, workspaceId, owner);
+    const { place } = await started;
+    for (const { referenceId } of stored.values())
+      ok(await asAdministrator(core, 'vault.secret-rotate', { referenceId, material: ROTATED }));
+    const before = await receiptsOf(core);
+    const requestId = randomUUID();
+    const answers = await Promise.all(
+      before.map(({ planId, receiptId: expectedReceiptId }: Record<string, string>) =>
+        asAdministrator(core, 'vault.binding-replace', {
+          ...{ bindingThreadId: task.threadId, planId, expectedReceiptId },
+          ...{ materialVersion: 2, requestId },
+        })
+      )
+    );
+    const given = answers.map((answer) => ok(answer).receiptId);
+    expect(new Set(given).size).toBe(2);
+    expect(paths.map((path) => place.secretFiles.get(path))).toEqual([ROTATED, ROTATED]);
+    const active = (await receiptsOf(core)).filter(
+      ({ revocationStatus }: Record<string, string>) => revocationStatus === 'active'
+    );
+    expect(active.map(({ receiptId }: Record<string, string>) => receiptId).sort()).toEqual(
+      given.sort()
+    );
+    complete();
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+  }, 120_000);
+
   it('ends the Worker when nobody knows whether it is there, and then no receipt counts', async () => {
     const { core, host, task, request } = await workerAtWork();
     ok(await rotate(core));
     host.provesSecretFiles = false;
+    // Nobody confirms the end of the Worker yet, so nothing may say that it stopped.
+    host.stops = false;
     const unknown = await asAdministrator(core, 'vault.binding-replace', request);
     expect(unknown.status).toBe(409);
     expect(unknown.body).toMatchObject({
@@ -238,10 +304,16 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
     expect(await receiptsOf(core)).toMatchObject([
       { receiptId: request.expectedReceiptId, revocationStatus: 'stale-session' },
     ]);
-    expect(await replacementsIn(core)).toEqual(['unknown']);
+    expect(await replacementsIn(core)).toEqual([
+      ['unknown', 'Nobody knows whether a running Worker got a new version of a secret.'],
+    ]);
+    host.stops = true;
     expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
       status: 'interrupted',
-      error: { message: expect.stringContaining('replaced') },
+      error: {
+        code: 'credential_replacement_unknown',
+        message: expect.stringContaining('does not know whether'),
+      },
     });
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
   }, 120_000);

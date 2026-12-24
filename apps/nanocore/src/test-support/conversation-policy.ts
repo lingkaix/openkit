@@ -140,7 +140,18 @@ export function arrangeActionRules(
 export function arrangeMissingCheck(
   dataRoot: string,
   administratorId: string,
-  { workspaceId, operation, right }: { workspaceId: string; operation: string; right: string }
+  {
+    workspaceId,
+    operation,
+    right,
+    userId = administratorId,
+  }: {
+    readonly workspaceId: string;
+    readonly operation: string;
+    readonly right: string;
+    /** The person whose work asks for the operation. */
+    readonly userId?: string;
+  }
 ): Promise<void> {
   const place = {
     owner: { kind: 'workspace' as const, workspaceId },
@@ -148,7 +159,7 @@ export function arrangeMissingCheck(
     id: workspaceId,
   };
   const scope = {
-    subjects: [personOf(administratorId)],
+    subjects: [personOf(userId)],
     actions: [right],
     resources: [{ kind: 'container' as const, container: place }],
   };

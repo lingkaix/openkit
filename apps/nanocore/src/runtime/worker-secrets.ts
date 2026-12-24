@@ -95,7 +95,7 @@ class SecretFileUnknownError extends VaultChangeUnknownError {
   constructor(options: ErrorOptions) {
     super(
       options,
-      'OpenKit does not know whether the Worker got the new version of this secret, so it stops the Worker. The next Worker gets the current version.'
+      'OpenKit does not know whether the Worker got the new version of this secret, so it asks a Worker that still works to stop. The next Worker gets the current version.'
     );
   }
 }
@@ -413,7 +413,8 @@ export async function openWorkerSecrets(
         409
       );
     file.isClosed = true;
-    const receiptId = `receipt_${requestId}`;
+    // Each file has receipts of its own, also when one request names more than one file.
+    const receiptId = `${binding.receiptId}_${requestId}`;
     let mayBeSent = false;
     try {
       const supply = await current(declaration);
