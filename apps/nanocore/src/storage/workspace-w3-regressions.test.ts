@@ -280,6 +280,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(beforeArchive.items.map((row) => row.data.note).sort()).toEqual(['after', 'before']);
 
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId,
@@ -332,6 +333,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).toBe(false);
 
     await unarchiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId,
@@ -347,6 +349,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Control: clean restore now selects gen 2 and returns only 'before'.
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId,
@@ -387,6 +390,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId,
@@ -599,6 +603,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Archive and restore backup.
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId,
@@ -689,6 +694,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
     });
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId: heldWorkspaceId,
@@ -791,6 +797,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const cleanCatalogText = readFileSync(join(cleanRoot, 'catalog', 'catalog.json'), 'utf8');
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId: cleanWorkspaceId,
@@ -917,6 +924,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     writeFileSync(join(wsRoot, 'light-apps', app.appId, 'data.sqlite-wal'), 'sidecar-junk');
 
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId,
@@ -999,6 +1007,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // Active claimed participant blocks archive -> Workspace stays Archiving.
     await expect(
       archiveWorkspaceOffMain(dataRoot, {
+        modelRole: null,
         requestId: hostedRequestId,
         caller: admin,
         workspaceId: hostedWs.id,
@@ -1022,6 +1031,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     await expect(
       archiveWorkspaceOffMain(dataRoot, {
+        modelRole: null,
         requestId: hostedRequestId,
         caller: admin,
         workspaceId: hostedWs.id,
@@ -1111,6 +1121,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
       await expect(
         archiveWorkspaceOffMain(dataRoot, {
+          modelRole: null,
           requestId: hostedRequestId,
           caller: admin,
           workspaceId: hostedWs.id,
@@ -1140,6 +1151,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       hostClear.close();
     }
     const archivedAfterRecovery = await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: hostedRequestId,
       caller: admin,
       workspaceId: hostedWs.id,
@@ -1157,6 +1169,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await prepareDatabases(dataRoot, { freshInitialization: false });
     await expect(
       archiveWorkspaceOffMain(dataRoot, {
+        modelRole: null,
         requestId: randomUUID(),
         caller: admin,
         workspaceId: hostedWs2.id,
@@ -1456,6 +1469,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
     });
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId,
       requestId: randomUUID(),
@@ -1641,6 +1655,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
 
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId,
       requestId: randomUUID(),
@@ -1744,6 +1759,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Exact replay works even after re-archiving; changed backupId conflicts 409; day-8 expiry refuses recovery_required.
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId,
       requestId: randomUUID(),
@@ -1831,6 +1847,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       });
       writeFileSync(join(wsRoot, 'files', 'marker.txt'), `${label}-v2-predecessor`);
       await archiveWorkspaceOffMain(dataRoot, {
+        modelRole: null,
         caller: admin,
         workspaceId: ws.id,
         requestId: randomUUID(),
@@ -1954,6 +1971,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     writeFileSync(join(lostRoot, 'files', 'note.txt'), 'from-predecessor-gen1');
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId: lost.id,
       requestId: randomUUID(),
@@ -2546,6 +2564,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     chmodSync(notesDir, 0o700);
     chmodSync(nestedDir, 0o700);
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId: ws.id,
       requestId: randomUUID(),
@@ -2627,6 +2646,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Part 1: Normal restore uses pre-read off-Main files and disables restored MCP execution.
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId: ws.id,
       requestId: randomUUID(),
@@ -2793,6 +2813,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // keeps W1 committed (Active gen 3), fences ONLY this Workspace, throws 409 recovery_required,
     // AND repeating the same restore request while still fenced ALSO refuses 409 recovery_required.
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId: ws.id,
       requestId: randomUUID(),
@@ -2860,6 +2881,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     writeFileSync(join(wsRoot, 'files', 'note.txt'), 'predecessor-v2');
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId: ws.id,
       requestId: randomUUID(),
@@ -2998,6 +3020,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'newer-predecessor-bytes');
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: admin,
       workspaceId: ws.id,
       requestId: randomUUID(),
@@ -3150,6 +3173,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     const sharedReqId = randomUUID();
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: adminA,
       workspaceId: ws.id,
       requestId: randomUUID(),
@@ -3165,6 +3189,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Re-archive, then Admin B restores with the EXACT SAME caller-local requestId -> no collision!
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       caller: adminB,
       workspaceId: ws.id,
       requestId: randomUUID(),
@@ -4230,6 +4255,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       ],
     });
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId: ws.id,
@@ -4285,6 +4311,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Unarchive, advance catalog revision, rearchive -> rev2, AND edit a user file at rev2.
     await unarchiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId: ws.id,
@@ -4308,6 +4335,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       ],
     });
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId: ws.id,
@@ -4464,6 +4492,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const wsRoot = workspaceLiveDir(dataRoot, ws.id);
     await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
       requestId: randomUUID(),
       caller: admin,
       workspaceId: ws.id,

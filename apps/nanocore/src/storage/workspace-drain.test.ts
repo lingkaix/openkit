@@ -328,7 +328,8 @@ it('neither archives nor deletes a Workspace while the store of the Hosts is mis
   };
   const place = join(dataRoot, 'workspaces', workspaceId);
   const requestId = randomUUID();
-  const archive = () => archiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId });
+  const archive = () =>
+    archiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId, modelRole: null });
   await move(store, `${store}-aside`);
   await expect(archive()).rejects.toMatchObject({ code: 'recovery_required' });
   await move(`${store}-aside`, store);
@@ -357,7 +358,13 @@ it('neither archives nor deletes a Workspace while the store of the Hosts is mis
 });
 
 it('W8 follows W5 with one archive receipt and no separate delete command', async () => {
-  const request = { caller, workspaceId, requestId: randomUUID(), deleteAfter: true };
+  const request = {
+    caller,
+    workspaceId,
+    requestId: randomUUID(),
+    deleteAfter: true,
+    modelRole: null,
+  };
   expect((await archiveWorkspaceOffMain(dataRoot, request)).state).toBe('deleted');
   expect(await lifecycleState()).toBe('deleted');
   await shutdownAllCoreStorageClients();
@@ -408,6 +415,7 @@ async function stageDeletion() {
   await client.withWorkspaceFreeze(delMarkedWs.id, async () => {
     const begin = await client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
       caller: adminCaller,
+      modelRole: null,
       commit: {
         workspaceId: delMarkedWs.id,
         requestId: deletionRequest,
@@ -477,7 +485,13 @@ it('boot finishes a deletion that was interrupted before W8, with copies of its 
   expect(used.map((files) => files.length)).toEqual([1, 1]);
   expect(used).not.toEqual(sealed);
   expect(
-    await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller,
+      workspaceId,
+      requestId,
+      deleteAfter: true,
+      modelRole: null,
+    })
   ).toEqual({ workspaceId, state: 'deleted', remainingBackupIds: used[0] });
 });
 
@@ -510,7 +524,13 @@ it('boot verifies a lost W8 answer and retires without another capture', async (
     readdirSync(join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId))
   ).toHaveLength(1);
   expect(
-    await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
+    await archiveWorkspaceOffMain(dataRoot, {
+      caller,
+      workspaceId,
+      requestId,
+      deleteAfter: true,
+      modelRole: null,
+    })
   ).toEqual({ workspaceId, state: 'deleted', remainingBackupIds: kept });
 });
 
@@ -670,6 +690,7 @@ it('boot carries the W4 command from the W5 cut through W8', async () => {
         workspaceId,
         requestId: deletionRequest,
         deleteAfter: true,
+        modelRole: null,
       })
     ).state
   ).toBe('deleted');
@@ -867,7 +888,7 @@ describe('the stop of Core', () => {
 it.each(['pruned', 'expired', 'missing original'] as const)(
   'archive replay fails closed on %s proof before another W4',
   async (issue) => {
-    const first = { workspaceId, caller, requestId: randomUUID() };
+    const first = { workspaceId, caller, requestId: randomUUID(), modelRole: null };
     await archiveWorkspaceOffMain(dataRoot, first);
     await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() });
     await shutdownAllCoreStorageClients();
@@ -891,7 +912,7 @@ it.each(['pruned', 'expired', 'missing original'] as const)(
 );
 
 it('W4/W5 and W6 replay cannot affect later work or change the original request', async () => {
-  const first = { workspaceId, caller, requestId: randomUUID() };
+  const first = { workspaceId, caller, requestId: randomUUID(), modelRole: null };
   const reopen = { workspaceId, caller, requestId: randomUUID() };
   expect((await archiveWorkspaceOffMain(dataRoot, first)).state).toBe('archived');
   expect((await unarchiveWorkspaceOffMain(dataRoot, reopen)).state).toBe('active');
@@ -1097,6 +1118,7 @@ it('boot finishing Archiving with deleteAfter reserves destination space and ski
       workspaceStorageOperations.ops.lifecycleArchiveCommit,
       {
         caller,
+        modelRole: null,
         commit: {
           dataRoot,
           workspaceId,

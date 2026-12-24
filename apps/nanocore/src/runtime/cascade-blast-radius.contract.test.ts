@@ -3,8 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { permitsEntry } from '../auth/operation-authorizer.js';
+import { contentMount } from '../storage/content-body.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, seedTeam } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -17,6 +28,9 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { goalOperations } from './goal-commands.js';
+import { goalWakeOperations } from './goal-wake-operations.js';
+import { previewCascadeImpact } from './work-lineage.js';
 
 describe('entryClasses cascade caller & confirmation rules (B4 + A3)', () => {
   it('admits cascade confirmation only for signed-in humans and blocks model callers from workspace archive/delete', () => {
@@ -920,35 +934,46 @@ describe('#978 Cascade blast-radius contract', () => {
           cardReq
         )
       );
-      // Hold Coordinator running so goal.cancel requires confirmation.
-      const gPreview2 = ok(
+      // Hold Coordinator running so goal.cancel unconditionally requires confirmation (N5-B3).
+      let gPreview2 = ok(
         await core.call(
           'work.cascade-preview',
           { workspaceId, action: 'goal.cancel', threadId: gThreadId, goalId: gId },
           owner.session
         )
       );
+      await expect
+        .poll(async () => {
+          gPreview2 = ok(
+            await core.call(
+              'work.cascade-preview',
+              { workspaceId, action: 'goal.cancel', threadId: gThreadId, goalId: gId },
+              owner.session
+            )
+          );
+          return gPreview2.confirmationRequired;
+        }, patient)
+        .toBe(true);
+      expect(gPreview2.confirmationRequired).toBe(true);
       expect(gPreview2.confirmationDigest).not.toBe(gPreview1.confirmationDigest);
-      if (gPreview2.confirmationRequired) {
-        const staleReqId = randomUUID();
-        const staleGoalCancel = await core.call(
-          'goal.cancel',
-          {
-            workspaceId,
-            threadId: gThreadId,
-            goalId: gId,
-            expectedRevision: withCard.goal.changeRevision,
-            reason: 'Stale digest',
-            requestId: staleReqId,
-            confirmCascadeDigest: gPreview1.confirmationDigest,
-          },
-          owner.session,
-          staleReqId
-        );
-        expect(staleGoalCancel.status).toBe(409);
-        expect(staleGoalCancel.body.code).toBe('cascade_confirmation_required');
-        expect(staleGoalCancel.body.details.confirmationDigest).toBe(gPreview2.confirmationDigest);
-      }
+      const staleReqId = randomUUID();
+      const staleGoalCancel = await core.call(
+        'goal.cancel',
+        {
+          workspaceId,
+          threadId: gThreadId,
+          goalId: gId,
+          expectedRevision: withCard.goal.changeRevision,
+          reason: 'Stale digest',
+          requestId: staleReqId,
+          confirmCascadeDigest: gPreview1.confirmationDigest,
+        },
+        owner.session,
+        staleReqId
+      );
+      expect(staleGoalCancel.status).toBe(409);
+      expect(staleGoalCancel.body.code).toBe('cascade_confirmation_required');
+      expect(staleGoalCancel.body.details.confirmationDigest).toBe(gPreview2.confirmationDigest);
 
       const goalCancelReqId = randomUUID();
       const confirmedGoalCancel = ok(
@@ -961,9 +986,7 @@ describe('#978 Cascade blast-radius contract', () => {
             expectedRevision: withCard.goal.changeRevision,
             reason: 'Fresh digest',
             requestId: goalCancelReqId,
-            ...(gPreview2.confirmationRequired
-              ? { confirmCascadeDigest: gPreview2.confirmationDigest }
-              : {}),
+            confirmCascadeDigest: gPreview2.confirmationDigest,
           },
           owner.session,
           goalCancelReqId
@@ -982,9 +1005,7 @@ describe('#978 Cascade blast-radius contract', () => {
             expectedRevision: withCard.goal.changeRevision,
             reason: 'Fresh digest',
             requestId: goalCancelReqId,
-            ...(gPreview2.confirmationRequired
-              ? { confirmCascadeDigest: gPreview2.confirmationDigest }
-              : {}),
+            confirmCascadeDigest: gPreview2.confirmationDigest,
           },
           owner.session,
           goalCancelReqId
@@ -1184,4 +1205,253 @@ describe('#978 Cascade blast-radius contract', () => {
       await activeSubmit.catch(() => {});
     }
   }, 120_000);
+});
+
+describe('storage-level cascade authority and transaction affected projection (N5-B1, W4 modelRole, foreign-Goal Coordinator)', () => {
+  it('refuses missing modelRole on W4 archive, goal.cancel, and goal.card.cancel; blocks a foreign-Goal Coordinator; and returns affected directly from Goal write transactions', async () => {
+    const team = await seedTeam();
+    const { dataRoot, workspaceId, owner } = team;
+    const caller = {
+      kind: 'user' as const,
+      userId: owner.userId,
+      isDeploymentAdministrator: true,
+    };
+    const actor = { kind: 'session' as const, userId: owner.userId };
+    const client = getCoreStorageClient(dataRoot);
+    try {
+      const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+      const core = coreTarget(dataRoot);
+
+      // 1. W4 workspace.lifecycle.archive-commit refuses when modelRole is omitted (invalid_request).
+      const regBefore = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+        kind: 'registry',
+        workspaceId,
+      });
+      if (regBefore.kind !== 'registry' || !regBefore.record) throw new Error('Missing registry');
+      await expect(
+        client.withWorkspaceFreeze(workspaceId, () =>
+          client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+            caller,
+            commit: {
+              dataRoot,
+              workspaceId,
+              edgeId: 'W4',
+              expectedRegistryRevision: regBefore.record!.registryRevision,
+              requestId: randomUUID(),
+            },
+          })
+        )
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+
+      // 2. Create Goal A and Goal B with a card on Goal B.
+      const goalAReq = randomUUID();
+      const goalA = (
+        await client.write(wsTarget, goalOperations.ops['goal.create'], {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.create',
+          intent: 'Goal A scope',
+          requestId: goalAReq,
+        })
+      ).value;
+      const goalBReq = randomUUID();
+      const goalB = (
+        await client.write(wsTarget, goalOperations.ops['goal.create'], {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.create',
+          intent: 'Goal B scope',
+          requestId: goalBReq,
+        })
+      ).value;
+      const cardBReq = randomUUID();
+      const goalBWithCard = (
+        await client.write(wsTarget, goalOperations.ops['goal.card.create'], {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.card.create',
+          threadId: goalB.goal!.threadId,
+          goalId: goalB.goal!.goalId,
+          description: 'Goal B card',
+          priority: 1,
+          requestId: cardBReq,
+        })
+      ).value;
+      const cardB = goalBWithCard.cards[0]!;
+
+      // 3. history.goal.card.cancel and history.goal.cancel refuse when modelRole is omitted.
+      await expect(
+        client.write(wsTarget, goalOperations.ops['goal.card.cancel'], {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.card.cancel',
+          threadId: goalB.goal!.threadId,
+          goalId: goalB.goal!.goalId,
+          cardId: cardB.cardId,
+          expectedRevision: cardB.revision,
+          reason: 'Missing modelRole',
+          requestId: randomUUID(),
+        } as never)
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+
+      await expect(
+        client.write(wsTarget, goalOperations.ops['goal.cancel'], {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.cancel',
+          threadId: goalA.goal!.threadId,
+          goalId: goalA.goal!.goalId,
+          expectedRevision: goalA.goal!.changeRevision,
+          reason: 'Missing modelRole',
+          requestId: randomUUID(),
+        } as never)
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+
+      // 4. Wake a REAL running Coordinator Turn on Goal A, and prove it is refused (forbidden)
+      // when trying to cancel Goal B's card directly at history.goal.card.cancel.
+      const goalACoordTurnId = (
+        await client.write(wsTarget, goalWakeOperations.ops.wake, {
+          owner: { kind: 'workspace', workspaceId },
+          caller: CORE_CALLER,
+          goalId: goalA.goal!.goalId,
+          contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId }).root,
+          captureCoverage: { scope: 'server', value: 'off' },
+        })
+      ).value;
+      expect(goalACoordTurnId).toBeTruthy();
+
+      await expect(
+        client.write(wsTarget, goalOperations.ops['goal.card.cancel'], {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.card.cancel',
+          threadId: goalB.goal!.threadId,
+          goalId: goalB.goal!.goalId,
+          cardId: cardB.cardId,
+          expectedRevision: cardB.revision,
+          reason: 'Foreign Coordinator attempt',
+          requestId: randomUUID(),
+          modelRole: 'coordinator',
+          coordinatorTurnId: goalACoordTurnId!,
+        })
+      ).rejects.toMatchObject({ code: 'forbidden' });
+
+      // 5. N5-B1: history.goal.card.cancel and history.goal.cancel return `affected` directly from
+      // their own write transaction (and omit `affected` on idempotent replay).
+      const cardCancelReq = randomUUID();
+      const cardCancelWrite = await client.write(wsTarget, goalOperations.ops['goal.card.cancel'], {
+        workspaceId,
+        caller,
+        actor,
+        operation: 'goal.card.cancel',
+        threadId: goalB.goal!.threadId,
+        goalId: goalB.goal!.goalId,
+        cardId: cardB.cardId,
+        expectedRevision: cardB.revision,
+        reason: 'Direct storage card cancel',
+        requestId: cardCancelReq,
+        modelRole: null,
+      });
+      expect(cardCancelWrite.replayed).toBe(false);
+      expect(cardCancelWrite.value.affected).toMatchObject({
+        cards: [{ cardId: cardB.cardId, description: 'Goal B card' }],
+      });
+
+      const cardCancelReplay = await client.write(
+        wsTarget,
+        goalOperations.ops['goal.card.cancel'],
+        {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.card.cancel',
+          threadId: goalB.goal!.threadId,
+          goalId: goalB.goal!.goalId,
+          cardId: cardB.cardId,
+          expectedRevision: cardB.revision,
+          reason: 'Direct storage card cancel',
+          requestId: cardCancelReq,
+          modelRole: null,
+        }
+      );
+      expect(cardCancelReplay.replayed).toBe(true);
+      expect(cardCancelReplay.value.affected).toBeUndefined();
+
+      // Goal A currently has its running Coordinator Turn (goalACoordTurnId), so goal.cancel
+      // refuses without a digest and returns the exact running Coordinator Turn in `affected` on confirm.
+      const goalAPreview = await previewCascadeImpact(
+        dataRoot,
+        {
+          workspaceId,
+          action: 'goal.cancel',
+          threadId: goalA.goal!.threadId,
+          goalId: goalA.goal!.goalId,
+        },
+        caller
+      );
+      expect(goalAPreview.confirmationRequired).toBe(true);
+      await expect(
+        client.write(wsTarget, goalOperations.ops['goal.cancel'], {
+          workspaceId,
+          caller,
+          actor,
+          operation: 'goal.cancel',
+          threadId: goalA.goal!.threadId,
+          goalId: goalA.goal!.goalId,
+          expectedRevision: goalA.goal!.changeRevision,
+          reason: 'Missing digest while Coordinator runs',
+          requestId: randomUUID(),
+          modelRole: null,
+        })
+      ).rejects.toMatchObject({ code: 'cascade_confirmation_required' });
+
+      const goalCancelReq = randomUUID();
+      const goalCancelWrite = await client.write(wsTarget, goalOperations.ops['goal.cancel'], {
+        workspaceId,
+        caller,
+        actor,
+        operation: 'goal.cancel',
+        threadId: goalA.goal!.threadId,
+        goalId: goalA.goal!.goalId,
+        expectedRevision: goalA.goal!.changeRevision,
+        reason: 'Direct storage goal cancel',
+        requestId: goalCancelReq,
+        modelRole: null,
+        confirmCascadeDigest: goalAPreview.confirmationDigest,
+      });
+      expect(goalCancelWrite.replayed).toBe(false);
+      expect(goalCancelWrite.value.affected).toMatchObject({
+        goals: [{ goalId: goalA.goal!.goalId, intent: 'Goal A scope' }],
+        runningCount: 1,
+        hasRunningDescendants: true,
+      });
+      expect(goalCancelWrite.value.affected?.turns.map((t) => t.turnId)).toContain(
+        goalACoordTurnId
+      );
+
+      const goalCancelReplay = await client.write(wsTarget, goalOperations.ops['goal.cancel'], {
+        workspaceId,
+        caller,
+        actor,
+        operation: 'goal.cancel',
+        threadId: goalA.goal!.threadId,
+        goalId: goalA.goal!.goalId,
+        expectedRevision: goalA.goal!.changeRevision,
+        reason: 'Direct storage goal cancel',
+        requestId: goalCancelReq,
+        modelRole: null,
+        confirmCascadeDigest: goalAPreview.confirmationDigest,
+      });
+      expect(goalCancelReplay.replayed).toBe(true);
+      expect(goalCancelReplay.value.affected).toBeUndefined();
+    } finally {
+      await shutdownAllCoreStorageClients();
+    }
+  }, 60_000);
 });

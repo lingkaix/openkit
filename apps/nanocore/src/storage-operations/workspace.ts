@@ -2318,14 +2318,11 @@ function archiveStep<const Op extends string>(
       if (stage !== 'begin') {
         return { caller, commit: parsed.data };
       }
-      let modelRole: 'coordinator' | 'worker' | 'other' | null | undefined;
-      if (obj?.modelRole !== undefined) {
-        const parsedRole = ArchiveModelRoleSchema.safeParse(obj.modelRole);
-        if (!parsedRole.success) {
-          throw refusal('invalid_request', 'workspace-archive-model-role', 'validate');
-        }
-        modelRole = parsedRole.data;
+      const parsedRole = ArchiveModelRoleSchema.safeParse(obj?.modelRole);
+      if (!parsedRole.success) {
+        throw refusal('invalid_request', 'workspace-archive-model-role', 'validate');
       }
+      const modelRole = parsedRole.data;
       let confirmCascadeDigest: string | undefined;
       if (obj?.confirmCascadeDigest !== undefined) {
         const parsedDigest = ArchiveCascadeDigestSchema.safeParse(obj.confirmCascadeDigest);
@@ -2337,7 +2334,7 @@ function archiveStep<const Op extends string>(
       return {
         caller,
         commit: parsed.data,
-        ...(modelRole !== undefined ? { modelRole } : {}),
+        modelRole,
         ...(confirmCascadeDigest !== undefined ? { confirmCascadeDigest } : {}),
       };
     },
@@ -2408,7 +2405,10 @@ function archiveStep<const Op extends string>(
         throw refusal('recovery_required', 'archive-original-exists', 'execute');
       let archiveAffected: CascadeAffectedSummary | undefined;
       if (commit.edgeId === 'W4') {
-        if (input.modelRole !== undefined && input.modelRole !== null) {
+        if (input.modelRole === undefined) {
+          throw refusal('invalid_request', 'workspace-archive-model-role', 'execute');
+        }
+        if (input.modelRole !== null) {
           throw refusal('forbidden', 'workspace-archive-model', 'execute');
         }
         // Condition 3 (A4): missing ownerTx must explicitly refuse; never treat an unread DB as idle.

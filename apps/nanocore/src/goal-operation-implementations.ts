@@ -90,29 +90,15 @@ export function createGoalOperationImplementations(
       goalId: input.goalId,
       ...(cardId !== undefined ? { cardId } : {}),
     };
-    const preCommitPreview = await previewCascadeImpact(
-      dataRoot,
-      previewInput,
-      context.caller,
-      context.signal
-    ).catch((error: unknown) => {
-      if (
-        (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&
-        error.code === 'not_found'
-      ) {
-        return null;
-      }
-      throw error;
-    });
     try {
       const result = await commandWithReplay(context, {
         ...input,
         operation,
         modelRole: context.modelRole,
       } as OmitAuthority<Change>);
-      // Omit `affected` on an idempotent replay; only a fresh commit reports what it stopped.
-      if (result.replayed || !preCommitPreview) return result.value;
-      return { ...result.value, affected: preCommitPreview.affected };
+      // `affected` is projected directly inside the Goal write transaction on a fresh commit
+      // and omitted automatically on an idempotent replay (N5-B1).
+      return result.value;
     } catch (error) {
       if (
         (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&

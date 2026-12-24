@@ -150,7 +150,12 @@ it('a connector that a restore brings back is off until an administrator allows 
     purpose: 'backup',
     requestId: randomUUID(),
   });
-  await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId: randomUUID() });
+  await archiveWorkspaceOffMain(dataRoot, {
+    caller,
+    workspaceId,
+    requestId: randomUUID(),
+    modelRole: null,
+  });
   const restore = { ...backup, requestId: randomUUID(), acknowledgeLostSafety: true as const };
   expect(await restoreWorkspaceBackupOffMain(dataRoot, restore)).toMatchObject({
     disposition: 'restored',

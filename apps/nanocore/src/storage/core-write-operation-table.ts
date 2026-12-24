@@ -275,7 +275,7 @@ export const onlyReceiptTells = (expired: StoredIdempotencyReceipt | null): Earl
 
 /** Where a write's answer comes from. `receipt` is the stored receipt of a receipted write. */
 export interface StorageAnswerSource<TWritten = unknown> {
-  /** What the handler returned. A receipted write has none: its first and repeated answers are equal. */
+  /** What the handler returned on a fresh write, or undefined on a replay. */
   readonly written: TWritten;
   readonly receipt: StoredIdempotencyReceipt | null;
 }
@@ -1489,7 +1489,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         if (options?.replayOnly) return { replayed: false, value: undefined as TResult };
 
         const requested = readRequestedKey(entry, readCtx, input, derived.responseId);
-        runWriteHandler(entry, ctx, readCtx, input, writeGrant);
+        const written = runWriteHandler(entry, ctx, readCtx, input, writeGrant);
 
         const expiresAt =
           derived.ttlMs === null ? null : new Date(nowMs + derived.ttlMs).toISOString();
@@ -1545,7 +1545,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           markStorageTxAborted(tx);
           throw new ControlStoreWorkerError('constraint', 'not-committed');
         }
-        // The first answer comes from the same rows, through the same projection, as every later one.
+        // The first answer projects from the same stored rows as a replay; `written` carries only
+        // ephemeral write-time facts (such as cascade `affected`) that are omitted on replay.
         const receipt = readStoredReceipt(readTx, derived.requestKey) ?? null;
         if (!receipt) throw new ControlStoreWorkerError('integrity', 'not-committed');
         const value = buildAnswer(
@@ -1553,7 +1554,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           readTx,
           input,
           requested,
-          { written: undefined, receipt },
+          { written, receipt },
           writeGrant
         );
         return {

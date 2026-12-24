@@ -338,10 +338,12 @@ type LifecycleRequest = {
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly deleteAfter?: boolean | undefined;
-  readonly modelRole?: 'coordinator' | 'worker' | 'other' | null | undefined;
-  readonly confirmCascadeDigest?: string | undefined;
   readonly fileAdmission?: FileStorageAdmission | undefined;
   readonly signal?: AbortSignal | undefined;
+};
+type ArchiveWorkspaceRequest = LifecycleRequest & {
+  readonly modelRole: 'coordinator' | 'worker' | 'other' | null;
+  readonly confirmCascadeDigest?: string | undefined;
 };
 async function checkAttempt(
   dataRoot: string,
@@ -379,7 +381,7 @@ async function checkAttempt(
 /** Archives one Workspace off-Main through `W4 -> hold/checkpoint -> W5` (`workspace.archive`). */
 export async function archiveWorkspaceOffMain(
   dataRoot: string,
-  input: LifecycleRequest
+  input: ArchiveWorkspaceRequest
 ): Promise<{
   readonly workspaceId: string;
   readonly deletionPending?: boolean;
@@ -423,7 +425,7 @@ export async function archiveWorkspaceOffMain(
             w4 = await client.withWorkspaceFreeze(input.workspaceId, () =>
               client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
                 caller: input.caller,
-                ...(input.modelRole !== undefined ? { modelRole: input.modelRole } : {}),
+                modelRole: input.modelRole,
                 ...(input.confirmCascadeDigest !== undefined
                   ? { confirmCascadeDigest: input.confirmCascadeDigest }
                   : {}),
@@ -452,7 +454,7 @@ export async function archiveWorkspaceOffMain(
                 action: 'workspace.archive',
                 affected: fresh.affected,
                 confirmationDigest: fresh.confirmationDigest,
-                isModelCaller: input.modelRole !== undefined && input.modelRole !== null,
+                isModelCaller: input.modelRole !== null,
               });
               throw new OperationError('cascade_confirmation_required', refusal.message, 409, {
                 details: refusal.details,

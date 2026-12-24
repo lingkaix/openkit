@@ -1,3 +1,4 @@
+import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import {
   deriveEntityId,
   RequestIdSchema,
@@ -10,6 +11,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   defineOwnerStorageOperations,
+  type StorageAnswerSource,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
@@ -50,18 +52,26 @@ import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { cancelCard, stopCardEffects, stopGoal, stopGoalEffects } from './goal-stop.js';
 import { readActiveTurnRow, readThreadRow } from './history-records.js';
 import { createThread, createTurn, endTurn } from './history-turns.js';
-import { planUnfilteredCascadeInTx } from './work-lineage.js';
+import {
+  LocalCascadeAffectedSummarySchema,
+  planUnfilteredCascadeInTx,
+  projectCascadeForCaller,
+} from './work-lineage.js';
 
 const id = z.string().min(1).max(160);
 const text = z.string().trim().min(1).max(16000);
 const revision = z.int().nonnegative();
 const cascadeAuth = {
-  modelRole: z.enum(['coordinator', 'worker', 'other']).nullable().optional(),
+  modelRole: z.enum(['coordinator', 'worker', 'other']).nullable(),
   confirmCascadeDigest: z
     .string()
     .regex(/^sha256:[0-9a-f]{64}$/)
     .optional(),
 };
+const GoalViewWithAffectedSchema = GoalViewSchema.extend({
+  affected: LocalCascadeAffectedSummarySchema.optional(),
+});
+type GoalCommandResult = GoalView & { readonly affected?: CascadeAffectedSummary | undefined };
 const scope = { workspaceId: WorkspaceIdSchema, caller: z.unknown().transform(parseStorageCaller) };
 const lookup = z.strictObject({ ...scope, threadId: ThreadIdSchema, goalId: id.optional() });
 type Lookup = z.output<typeof lookup>;
@@ -363,7 +373,7 @@ function assertGoalCascadeInTx(
     | Extract<Change, { operation: 'goal.card.cancel' }>,
   row: GoalRow,
   coordinatorTurnId: string | null
-): void {
+): CascadeAffectedSummary {
   const plan = planUnfilteredCascadeInTx(tx, {
     workspaceId: row.goal.workspaceId,
     action: input.operation,
@@ -371,13 +381,14 @@ function assertGoalCascadeInTx(
     goalId: row.goal.goalId,
     ...(input.operation === 'goal.card.cancel' ? { cardId: input.cardId } : {}),
   });
-  if (!plan.confirmationRequired) return;
+  const projected = projectCascadeForCaller(tx, row.goal.workspaceId, plan, input.caller);
+  if (!plan.confirmationRequired) return projected.affected;
   if (
     input.operation === 'goal.card.cancel' &&
     input.modelRole === 'coordinator' &&
     coordinatorTurnId !== null
   ) {
-    return;
+    return projected.affected;
   }
   if (input.modelRole !== null) {
     throw new StorageOperationRefusalError('cascade_confirmation_required', {
@@ -393,17 +404,18 @@ function assertGoalCascadeInTx(
       stage: 'execute',
     });
   }
+  return projected.affected;
 }
 
 function cancel(
   ctx: StorageWriteContext,
   input: Extract<Change, { operation: 'goal.cancel' }>,
   before: GoalRow
-) {
+): CascadeAffectedSummary {
   const { tx, now, generation } = ctx;
   const { requestId, workspaceId, actor, reason } = input;
   expectRevision(before.goal.changeRevision, input.expectedRevision);
-  assertGoalCascadeInTx(tx, input, before, null);
+  const affected = assertGoalCascadeInTx(tx, input, before, null);
   endGoalRequests(tx, before, { reason: 'goal-cancelled', actorId: actor.userId, now });
   // An open request blocks the Goal, so its end can change the state that the stop starts from.
   const row = current(tx, input);
@@ -419,9 +431,13 @@ function cancel(
     row,
     { actorId: actor.userId, reason, target: 'Cancelled', originalKey: original(input) }
   );
+  return affected;
 }
-function apply(ctx: StorageWriteContext, input: Change) {
-  if (input.operation === 'goal.create') return create(ctx, input);
+function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary | undefined {
+  if (input.operation === 'goal.create') {
+    create(ctx, input);
+    return undefined;
+  }
   const { tx, now } = ctx;
   const row = current(tx, input);
   if (input.operation === 'goal.cancel') return cancel(ctx, input, row);
@@ -439,6 +455,7 @@ function apply(ctx: StorageWriteContext, input: Change) {
       ? { consideredRevision: changeRevision }
       : {}),
   };
+  let affected: CascadeAffectedSummary | undefined;
   if (input.operation === 'goal.intent.revise') {
     expectRevision(goal.intentRevision, input.expectedRevision);
     patch.intent = input.intent;
@@ -482,7 +499,7 @@ function apply(ctx: StorageWriteContext, input: Change) {
     if (card.record.cancelled || card.record.stopping)
       throw new StorageOperationRefusalError('card_cancelled');
     if (input.operation === 'goal.card.cancel') {
-      assertGoalCascadeInTx(tx, input, row, coordinatorTurnId);
+      affected = assertGoalCascadeInTx(tx, input, row, coordinatorTurnId);
       const owner = { kind: 'workspace' as const, workspaceId };
       const writer = { tx, now, owner, contentRoot: null, requestId, generation: ctx.generation };
       cancelCard(writer, row, card, { actorId: input.actor.userId, reason: input.reason });
@@ -499,9 +516,11 @@ function apply(ctx: StorageWriteContext, input: Change) {
     committedAt: now,
     decide: () => ({ authorized: true, patch }),
   });
+  return affected;
 }
 
 function write<K extends GoalCommand>(operation: K) {
+  const isCascading = operation === 'goal.cancel' || operation === 'goal.card.cancel';
   return {
     kind: 'write' as const,
     op: `history.${operation}` as const,
@@ -514,14 +533,21 @@ function write<K extends GoalCommand>(operation: K) {
         throw new StorageOperationRefusalError('invalid_request');
       return p.data;
     },
-    validateOutput: (value: unknown) => GoalViewSchema.parse(value),
+    validateOutput: (value: unknown): GoalCommandResult =>
+      isCascading ? GoalViewWithAffectedSchema.parse(value) : GoalViewSchema.parse(value),
     authorize: allowed,
     effects,
     answer: {
       requested: (_ctx: StorageReadContext, input: Change) => addressOf(input).goalId,
-      key: (view: GoalView) => view.goal?.goalId ?? '',
-      project: (tx: StorageReadTx, input: Change) =>
-        projectGoal(tx, current(tx, input), input.caller),
+      key: (view: GoalCommandResult) => view.goal?.goalId ?? '',
+      project: (
+        tx: StorageReadTx,
+        input: Change,
+        source: StorageAnswerSource<CascadeAffectedSummary | undefined>
+      ): GoalCommandResult => {
+        const view = projectGoal(tx, current(tx, input), input.caller);
+        return isCascading && source.written ? { ...view, affected: source.written } : view;
+      },
     },
     receipt: {
       mode: 'required' as const,
@@ -550,8 +576,8 @@ function write<K extends GoalCommand>(operation: K) {
         return 'never-happened';
       },
     },
-    handler: (ctx: StorageWriteContext, input: Change) => {
-      apply(ctx, input);
+    handler: (ctx: StorageWriteContext, input: Change): CascadeAffectedSummary | undefined => {
+      const affected = apply(ctx, input);
       const { workspaceId, threadId, goalId } = addressOf(input);
       const turnId = coordinatorTurnOf(input);
       const { userId } = input.actor;
@@ -573,6 +599,7 @@ function write<K extends GoalCommand>(operation: K) {
           now: new Date(ctx.now),
         })
       );
+      return affected;
     },
   };
 }

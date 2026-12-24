@@ -471,6 +471,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       const out = await client.withWorkspaceFreeze(created.id, () =>
         client.write(core, op, {
           caller: adminCaller,
+          ...(edgeId === 'W4' ? { modelRole: null } : {}),
           commit: {
             dataRoot,
             workspaceId: created.id,
@@ -489,6 +490,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     await expect(
       client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
         caller: adminCaller,
+        modelRole: null,
         commit: {
           workspaceId: created.id,
           edgeId: 'W4',
@@ -570,6 +572,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       requestId: randomUUID(),
       caller: ownerCaller,
       workspaceId: created.id,
+      modelRole: null,
     });
     const archived = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
@@ -879,6 +882,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       requestId: randomUUID(),
       caller: ownerCaller,
       workspaceId: generalId,
+      modelRole: null,
     });
     expect(archived.state).toBe('archived');
   });
@@ -1083,6 +1087,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       requestId: randomUUID(),
       caller: adminCaller,
       workspaceId: sealTarget.id,
+      modelRole: null,
     });
     const sealReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
@@ -1276,6 +1281,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         requestId: randomUUID(),
         caller: adminCaller,
         workspaceId: generalRes.value.workspaceId,
+        modelRole: null,
       })
     ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict', status: 409 });
     await expect(
@@ -1447,6 +1453,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       client.withWorkspaceFreeze(boundC.value.workspaceId, () =>
         client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
           caller: adminCaller,
+          modelRole: null,
           commit: {
             dataRoot,
             workspaceId: boundC.value.workspaceId,
@@ -1478,6 +1485,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceStorageOperations.ops.lifecycleArchiveCommit,
         {
           caller: adminCaller,
+          modelRole: null,
           commit: {
             workspaceId: delMarkedWs.id,
             requestId: deletionRequest,

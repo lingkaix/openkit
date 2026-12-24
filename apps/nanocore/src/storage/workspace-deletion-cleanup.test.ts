@@ -73,7 +73,12 @@ beforeEach(async () => {
   mkdirSync(join(place, 'files', 'notes'), { recursive: true });
   writeFileSync(join(place, 'files', 'plan.txt'), 'Plan');
   writeFileSync(join(place, 'files', 'notes', 'today.txt'), 'Notes');
-  await archiveWorkspaceOffMain(dataRoot, { requestId: randomUUID(), caller, workspaceId });
+  await archiveWorkspaceOffMain(dataRoot, {
+    requestId: randomUUID(),
+    caller,
+    workspaceId,
+    modelRole: null,
+  });
   const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
     kind: 'registry',
     workspaceId,
