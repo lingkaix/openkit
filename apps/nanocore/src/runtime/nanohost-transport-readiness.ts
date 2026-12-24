@@ -23,7 +23,8 @@ import {
 } from './nanohost-runtime-target.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const DEFAULT_HOST_LEASE_TTL_MS = 60_000;
+/** How long Core waits for a silent Host. The Host derives its own limits from the same contract value. */
+export const DEFAULT_HOST_LEASE_TTL_MS = 60_000;
 const HOST_LEASE_FAILURE_RETRY_MS = 1_000;
 
 /** Live authenticated NanoHost readiness snapshot held for the active physical HTTP/2 session. */

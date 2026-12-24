@@ -18,7 +18,6 @@ pub const NANOHOST_TRANSPORT_REVISION: &str =
 pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str = "x-openkit-nanohost-transport-revision";
 
 /// Delay between failed successor connection attempts.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
 /// Idle delay between legacy effect poll retries.

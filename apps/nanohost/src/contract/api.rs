@@ -32,7 +32,6 @@ impl Contract {
     pub const NANOHOST_TRANSPORT_REVISION: &str = super::shared_values::NANOHOST_TRANSPORT_REVISION;
     pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str =
         super::shared_values::NANOHOST_TRANSPORT_REVISION_HEADER;
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const OUTER_SESSION_RECONNECT_DELAY: Duration =
         super::shared_values::OUTER_SESSION_RECONNECT_DELAY;
     pub const SANDBOX_INTEGRATION_HTTP_AUTHORITY: &str =

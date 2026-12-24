@@ -83,7 +83,7 @@ struct NanoHostSessionInputs {
 }
 
 /// Delay between failed successor connection attempts.
-const OUTER_SESSION_RECONNECT_DELAY: Duration = Duration::from_millis(250);
+const OUTER_SESSION_RECONNECT_DELAY: Duration = contract::Contract::OUTER_SESSION_RECONNECT_DELAY;
 
 /// Periodic kernel owner-review tick interval (bounded well below the 5 s R7 review ceiling).
 const OBJECT_EXCHANGE_TICK_INTERVAL: Duration = Duration::from_millis(250);
