@@ -441,7 +441,7 @@ describe('CascadeImpactList (#978)', () => {
           <QueryClientProvider client={queryClient}>
             <CoreClientProvider client={client}>
               <Routes>
-                <Route path="/w/:workspaceId/t/:threadId" element={<ThreadScreen />} />
+                <Route path="/w/:workspaceId/t/:threadId" element={<ThreadScreen mode="task" />} />
               </Routes>
             </CoreClientProvider>
           </QueryClientProvider>

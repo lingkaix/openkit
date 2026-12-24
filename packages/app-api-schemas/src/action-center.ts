@@ -230,82 +230,111 @@ export const HumanAttentionActionSchema = z
   })
   .strict();
 
-/** Unified product read-model row for any human attention source. */
-export const HumanAttentionRowSchema = z
+const HumanAttentionOriginSchema = z
   .object({
-    id: z.string().min(1),
-    kind: HumanAttentionKindSchema,
-    workspaceId: WorkspaceIdSchema,
-    threadId: ThreadIdSchema.optional(),
-    turnId: TurnIdSchema.optional(),
-    itemId: ItemIdSchema.optional(),
-    reviewId: z.string().min(1).optional(),
-    artifactId: ArtifactIdSchema.optional(),
-    artifactVersion: z.number().int().positive().optional(),
-    goalId: z.string().min(1).optional(),
-    taskId: z.string().min(1).optional(),
-    title: z.string().min(1),
-    summary: z.string().min(1),
-    /** Exact admitted source run; unknown relationships remain nullable. */
-    origin: z
-      .object({
-        startedBy: ActorRefSchema,
-        startedAt: TimestampSchema.nullable(),
-        viewerStartedRun: z.boolean().nullable(),
-        viewerCausedHandoff: z.boolean().nullable(),
-        viewerWaitsOn: z.boolean().nullable().optional(),
-      })
-      .strict()
-      .nullable()
-      .optional(),
-    /** Ordered actual question text, never prompt/options or answer values. */
-    questionSummary: z
-      .object({
-        text: z
-          .string()
-          .min(1)
-          .refine((value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 1024),
-        truncated: z.boolean(),
-      })
-      .strict()
-      .nullable()
-      .optional(),
-    severity: HumanAttentionSeveritySchema,
-    createdAt: z.string().min(1),
-    ageSeconds: z.number().int().nonnegative().optional(),
-    turnsSince: z.number().int().nonnegative().optional(),
-    blocking: z.boolean().optional(),
-    recommendedAction: z.string().min(1).optional(),
-    source: HumanAttentionSourceSchema,
-    actions: z.array(HumanAttentionActionSchema),
+    startedBy: ActorRefSchema,
+    startedAt: TimestampSchema.nullable(),
+    viewerStartedRun: z.boolean().nullable(),
+    viewerCausedHandoff: z.boolean().nullable(),
+  })
+  .strict();
+
+const AttentionListOriginSchema = HumanAttentionOriginSchema.extend({
+  viewerWaitsOn: z.boolean().nullable().optional(),
+}).strict();
+
+const humanAttentionRowFields = {
+  id: z.string().min(1),
+  kind: HumanAttentionKindSchema,
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema.optional(),
+  turnId: TurnIdSchema.optional(),
+  itemId: ItemIdSchema.optional(),
+  reviewId: z.string().min(1).optional(),
+  artifactId: ArtifactIdSchema.optional(),
+  artifactVersion: z.number().int().positive().optional(),
+  goalId: z.string().min(1).optional(),
+  taskId: z.string().min(1).optional(),
+  title: z.string().min(1),
+  summary: z.string().min(1),
+  /** Exact admitted source run; unknown relationships remain nullable. */
+  origin: HumanAttentionOriginSchema.nullable().optional(),
+  /** Ordered actual question text, never prompt/options or answer values. */
+  questionSummary: z
+    .object({
+      text: z
+        .string()
+        .min(1)
+        .refine((value) => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 1024),
+      truncated: z.boolean(),
+    })
+    .strict()
+    .nullable()
+    .optional(),
+  severity: HumanAttentionSeveritySchema,
+  createdAt: z.string().min(1),
+  ageSeconds: z.number().int().nonnegative().optional(),
+  turnsSince: z.number().int().nonnegative().optional(),
+  blocking: z.boolean().optional(),
+  recommendedAction: z.string().min(1).optional(),
+  source: HumanAttentionSourceSchema,
+  actions: z.array(HumanAttentionActionSchema),
+};
+
+function refineArtifactReviewAttentionRow(
+  value: {
+    readonly id: string;
+    readonly kind: string;
+    readonly workspaceId: string;
+    readonly threadId?: string | undefined;
+    readonly turnId?: string | undefined;
+    readonly reviewId?: string | undefined;
+    readonly artifactId?: string | undefined;
+    readonly artifactVersion?: number | undefined;
+    readonly source: z.infer<typeof HumanAttentionSourceSchema>;
+  },
+  context: z.RefinementCtx
+): void {
+  if (value.source.type !== 'artifact_review') {
+    return;
+  }
+  if (
+    value.kind !== 'artifact_review' ||
+    value.id !== `artifact-review:${value.source.reviewId}` ||
+    value.workspaceId !== value.source.workspaceId ||
+    value.threadId !== value.source.threadId ||
+    value.turnId !== value.source.turnId ||
+    value.reviewId !== value.source.reviewId ||
+    value.artifactId !== value.source.artifactId ||
+    value.artifactVersion !== value.source.artifactVersion
+  ) {
+    context.addIssue({
+      code: 'custom',
+      message: 'Artifact Review rows require exact version-owned source lineage.',
+      path: ['source'],
+    });
+  }
+}
+
+/** Unified product read-model row for any human attention source (settled for `thread.dashboard`). */
+export const HumanAttentionRowSchema = z
+  .object(humanAttentionRowFields)
+  .strict()
+  .superRefine(refineArtifactReviewAttentionRow);
+
+/** Release-coupled `attention.list` row carrying Core's unified `viewerWaitsOn` fact (#644 / N5). */
+export const AttentionListRowSchema = z
+  .object({
+    ...humanAttentionRowFields,
+    origin: AttentionListOriginSchema.nullable().optional(),
   })
   .strict()
-  .superRefine((value, context) => {
-    if (value.source.type !== 'artifact_review') {
-      return;
-    }
-    if (
-      value.kind !== 'artifact_review' ||
-      value.id !== `artifact-review:${value.source.reviewId}` ||
-      value.workspaceId !== value.source.workspaceId ||
-      value.threadId !== value.source.threadId ||
-      value.turnId !== value.source.turnId ||
-      value.reviewId !== value.source.reviewId ||
-      value.artifactId !== value.source.artifactId ||
-      value.artifactVersion !== value.source.artifactVersion
-    ) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Artifact Review rows require exact version-owned source lineage.',
-        path: ['source'],
-      });
-    }
-  });
+  .superRefine(refineArtifactReviewAttentionRow);
 
 /** Unified Human Attention Action Center response payload. */
 export const ListHumanAttentionResponseSchema = z
   .object({
-    items: z.array(HumanAttentionRowSchema),
+    items: z.array(AttentionListRowSchema),
   })
   .strict();
 
@@ -321,6 +350,8 @@ export type HumanAttentionAction = z.infer<typeof HumanAttentionActionSchema>;
 export type HumanAttentionSource = z.infer<typeof HumanAttentionSourceSchema>;
 /** Unified product read-model row for any human attention source. */
 export type HumanAttentionRow = z.infer<typeof HumanAttentionRowSchema>;
+/** Release-coupled `attention.list` row with Core's unified `viewerWaitsOn` fact. */
+export type AttentionListRow = z.infer<typeof AttentionListRowSchema>;
 /** Unified Human Attention Action Center response payload. */
 export type ListHumanAttentionResponse = z.infer<typeof ListHumanAttentionResponseSchema>;
 

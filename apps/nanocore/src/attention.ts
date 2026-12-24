@@ -1,5 +1,6 @@
 import type {
   ATTENTION_OPERATION_DEFINITIONS,
+  AttentionListRow,
   HumanAttentionAction,
   HumanAttentionRow,
 } from '@openkit/app-api-schemas';
@@ -41,7 +42,19 @@ export async function presentAttention(
   dataRoot: string,
   { workspaceId, context }: AttentionRequest,
   rows: readonly HumanAttentionRow[]
-): Promise<HumanAttentionRow[]> {
+): Promise<HumanAttentionRow[]>;
+export async function presentAttention(
+  dataRoot: string,
+  request: AttentionRequest,
+  rows: readonly HumanAttentionRow[],
+  options: { readonly includeViewerWaitsOn: true }
+): Promise<AttentionListRow[]>;
+export async function presentAttention(
+  dataRoot: string,
+  { workspaceId, context }: AttentionRequest,
+  rows: readonly HumanAttentionRow[],
+  options?: { readonly includeViewerWaitsOn?: boolean | undefined }
+): Promise<AttentionListRow[]> {
   const history = {
     ...workspaceHistory(dataRoot, workspaceId, context.caller),
     signal: context.signal,
@@ -51,11 +64,12 @@ export async function presentAttention(
     rows.flatMap(({ turnId }) => (turnId ? [turnId] : []))
   );
   const viewerId = context.caller.kind === 'user' ? context.caller.userId : null;
+  const includeViewerWaitsOn = options?.includeViewerWaitsOn === true;
   return rows
     .flatMap((row) => {
       const start = row.turnId ? starts.get(row.turnId) : undefined;
       if (row.turnId && start?.threadId !== row.threadId) return [];
-      return [present(row, start, viewerId)];
+      return [present(row, start, viewerId, includeViewerWaitsOn)];
     })
     .sort(
       (left, right) =>
@@ -71,7 +85,11 @@ export function createAttentionOperations(
   return {
     'attention.list': async ({ workspaceId }, context) => {
       const found = await Promise.all(sources.map((read) => read({ workspaceId, context })));
-      return { items: await presentAttention(dataRoot, { workspaceId, context }, found.flat()) };
+      return {
+        items: await presentAttention(dataRoot, { workspaceId, context }, found.flat(), {
+          includeViewerWaitsOn: true,
+        }),
+      };
     },
   };
 }
@@ -79,12 +97,13 @@ export function createAttentionOperations(
 function present(
   row: HumanAttentionRow,
   start: TurnStart | undefined,
-  viewerId: string | null
-): HumanAttentionRow {
+  viewerId: string | null,
+  includeViewerWaitsOn: boolean
+): AttentionListRow {
   const { recommendedAction } = row;
   return {
     ...row,
-    origin: start ? originOf(start, viewerId) : null,
+    origin: start ? originOf(start, viewerId, includeViewerWaitsOn) : null,
     questionSummary: row.questionSummary ?? null,
     title: boundedJsonText(row.title, 512),
     summary: boundedJsonText(row.summary, 1024),
@@ -95,7 +114,11 @@ function present(
   };
 }
 
-function originOf(start: TurnStart, viewerId: string | null): HumanAttentionRow['origin'] {
+function originOf(
+  start: TurnStart,
+  viewerId: string | null,
+  includeViewerWaitsOn: boolean
+): AttentionListRow['origin'] {
   const { triggerActor, triggerSource } = start;
   const viewerStartedRun = triggerActor.kind === 'user' ? triggerActor.id === viewerId : null;
   return {
@@ -107,6 +130,6 @@ function originOf(start: TurnStart, viewerId: string | null): HumanAttentionRow[
         ? viewerStartedRun
         : false
       : null,
-    viewerWaitsOn: start.viewerWaitsOn,
+    ...(includeViewerWaitsOn ? { viewerWaitsOn: start.viewerWaitsOn } : {}),
   };
 }

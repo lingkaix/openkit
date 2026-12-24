@@ -351,10 +351,14 @@ export function stepToastPolicy(session: ToastSession, input: ToastPolicyInput):
   const retainedRowIds = input.rows.map((row) => row.id);
   const seen = rememberSeen(session.seen, input.rows);
   if (session.priming) {
+    const primedToasted = new Set(session.toastedObjectIds);
+    for (const row of input.rows) {
+      if (row.event === 'failure') primedToasted.add(row.objectId);
+    }
     return {
       retainedRowIds,
       visible: [],
-      session: { ...session, priming: false, seen, visible: [] },
+      session: { ...session, priming: false, seen, toastedObjectIds: primedToasted, visible: [] },
     };
   }
   const fresh = input.rows.filter(

@@ -1,4 +1,4 @@
-import type { HumanAttentionRow } from '@openkit/app-api-schemas';
+import type { AttentionListRow } from '@openkit/app-api-schemas';
 import type { TurnOutcomeNotificationEvent } from '@openkit/protocol';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -125,7 +125,11 @@ export function TimelineToasts() {
           if (frame.type !== 'turn-outcome') continue;
           if (frame.outcome === 'completed' && !notifyOnCompletionRef.current) continue;
           if (frame.threadId === viewingThreadRef.current) continue;
-          if (!claimCrossTabToast(`turn-outcome:${frame.turnId}`)) continue;
+          const claimKey =
+            frame.outcome === 'failed'
+              ? `turn-failure:${frame.turnId}`
+              : `turn-completion:${frame.turnId}`;
+          if (!claimCrossTabToast(claimKey)) continue;
           setOutcomeRows((current) => {
             if (current.some((item) => item.turnId === frame.turnId)) return current;
             const next = [...current, frame];
@@ -180,33 +184,36 @@ export function TimelineToasts() {
     if (denied || (!attention.data && outcomeRows.length === 0) || audience.pending) return;
     const viewing = viewingThreadId(location.pathname);
     const attentionRows = (attention.data ?? []).map((row) => policyRow(row, audienceRef.current));
-    const failedTurnIdsFromAttention = new Set(
-      (attention.data ?? [])
-        .map((row) =>
-          'turnId' in row.source && typeof row.source.turnId === 'string' ? row.source.turnId : null
-        )
-        .filter((id): id is string => id !== null)
-    );
+    const attentionObjectIds = new Set(attentionRows.map((row) => row.objectId));
     const streamRows: PolicyRow[] = outcomeRows
       .filter((event) => {
         if (event.outcome === 'completed' && !notifyOnCompletion) return false;
-        if (event.outcome === 'failed' && failedTurnIdsFromAttention.has(event.turnId))
-          return false;
+        const objectId =
+          event.outcome === 'failed'
+            ? `turn-failure:${event.turnId}`
+            : `turn-completion:${event.turnId}`;
+        if (attentionObjectIds.has(objectId)) return false;
         return true;
       })
-      .map((event) => ({
-        id: `turn-outcome:${event.turnId}`,
-        objectId: `turn-outcome:${event.turnId}`,
-        blocking: false,
-        threadId: event.threadId,
-        threadName: event.threadName?.trim() || timelineNotices.untitledConversation,
-        audience: 'open',
-        event: event.outcome === 'failed' ? 'failure' : 'completion',
-        title: event.summary ? `${event.title} — ${event.summary}` : event.title,
-        ageLabel: 'now',
-        href: `/w/${encodeURIComponent(event.workspaceId)}/t/${encodeURIComponent(event.threadId)}`,
-        viewerWaitsOn: true,
-      }));
+      .map((event) => {
+        const objectId =
+          event.outcome === 'failed'
+            ? `turn-failure:${event.turnId}`
+            : `turn-completion:${event.turnId}`;
+        return {
+          id: objectId,
+          objectId,
+          blocking: false,
+          threadId: event.threadId,
+          threadName: event.threadName?.trim() || timelineNotices.untitledConversation,
+          audience: 'open',
+          event: event.outcome === 'failed' ? 'failure' : 'completion',
+          title: event.summary ? `${event.title} — ${event.summary}` : event.title,
+          ageLabel: 'now',
+          href: `/w/${encodeURIComponent(event.workspaceId)}/t/${encodeURIComponent(event.threadId)}`,
+          viewerWaitsOn: true,
+        };
+      });
     const currentSession = getToastSession();
     const stepInput = {
       now: Date.now(),
@@ -246,7 +253,7 @@ export function TimelineToasts() {
 }
 
 function policyRow(
-  row: HumanAttentionRow,
+  row: AttentionListRow,
   audience: ReturnType<typeof useThreadAudience>
 ): PolicyRow {
   const threadId =
@@ -261,11 +268,22 @@ function policyRow(
       ? new Map([[threadId, { activity: source.activity, name: source.name }]])
       : undefined;
   const resolved = resolve(attentionRefFromRow(row), threads ? { threads } : {});
-  const viewerWaitsOn = row.origin?.viewerStartedRun === true;
+  const viewerWaitsOn =
+    row.origin?.viewerWaitsOn !== undefined && row.origin.viewerWaitsOn !== null
+      ? row.origin.viewerWaitsOn === true
+      : row.origin?.viewerStartedRun === true;
   const viewerCaused = row.origin?.viewerCausedHandoff === true;
+  const event = open ? classifyAttentionEvent(row, { viewerWaitsOn, viewerCaused }) : 'ignore';
+  const rowTurnId =
+    row.turnId ??
+    ('turnId' in row.source && typeof row.source.turnId === 'string' ? row.source.turnId : null);
+  // Canonical objectId shared with the Turn-outcome stream so one failed Turn toasts at most once
+  // regardless of whether the stream event or the attention row arrives first (B-3).
+  const objectId =
+    event === 'failure' && rowTurnId ? `turn-failure:${rowTurnId}` : attentionObjectId(row);
   return {
     id: row.id,
-    objectId: attentionObjectId(row),
+    objectId,
     blocking: row.blocking === true,
     threadId,
     threadName:
@@ -279,7 +297,7 @@ function policyRow(
         : source?.status === 'denied'
           ? 'denied'
           : 'unknown',
-    event: open ? classifyAttentionEvent(row, { viewerWaitsOn, viewerCaused }) : 'ignore',
+    event,
     title: row.title,
     ageLabel: attentionAgeLabel(row.ageSeconds),
     href: hrefOf(resolved),

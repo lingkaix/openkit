@@ -1,3 +1,4 @@
+import type { AttentionListRow } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import type { TurnOutcomeStreamEvent } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -11,6 +12,12 @@ import { useWorkspaceStore } from '../../workspace-store';
 import { TimelineToasts } from './TimelineToasts';
 import { claimCrossTabToast, clearCrossTabToastClaims } from './toast-broadcast';
 import { resetToastPolicy } from './toast-policy';
+
+function toastMessage(entry: (typeof toastQueue.visibleToasts)[number] | undefined): string {
+  const content = entry?.content;
+  if (!content) return '';
+  return typeof content === 'string' ? content : content.message;
+}
 
 const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
 const THREAD_A = 'th_00000000-0000-70a0-9cde-4561f64881c6';
@@ -68,10 +75,16 @@ function createStreamChannel() {
 
 function mountToasts(
   stream: ReturnType<typeof createStreamChannel>,
-  initialPath = `/w/${WORKSPACE_ID}/t/${THREAD_A}`
+  initialPath = `/w/${WORKSPACE_ID}/t/${THREAD_A}`,
+  options: {
+    attentionRows?: () => AttentionListRow[];
+  } = {}
 ) {
   useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_ID });
   const subscribeWorkspaceTurnOutcomes = vi.fn().mockReturnValue(stream.iterable);
+  const attentionList = vi
+    .fn()
+    .mockImplementation(async () => ({ items: options.attentionRows?.() ?? [] }));
   const client = {
     core: {
       meta: vi.fn().mockResolvedValue({ version: '0.7.0' }),
@@ -93,7 +106,18 @@ function mountToasts(
           },
         ],
       }),
-      'attention.list': vi.fn().mockResolvedValue({ items: [] }),
+      'attention.list': attentionList,
+      'conversation.navigation': vi.fn().mockResolvedValue({
+        items: [
+          {
+            thread: {
+              id: THREAD_B,
+              name: 'Release checklist',
+            },
+            activity: 'idle',
+          },
+        ],
+      }),
       'thread.list': vi.fn().mockResolvedValue({ items: [] }),
     },
   } as unknown as CoreClient;
@@ -101,6 +125,8 @@ function mountToasts(
     defaultOptions: { queries: { retry: false } },
   });
   return {
+    queryClient,
+    attentionList,
     subscribeWorkspaceTurnOutcomes,
     ...render(
       <MemoryRouter initialEntries={[initialPath]}>
@@ -180,8 +206,8 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     await waitFor(() => {
       expect(toastQueue.visibleToasts).toHaveLength(1);
     });
-    expect(toastQueue.visibleToasts[0]?.content.message).toContain('Run failed');
-    expect(toastQueue.visibleToasts[0]?.content.message).toContain('Release checklist');
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Run failed');
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Release checklist');
   });
 
   it('toasts completed Turns when opted in, deduplicates across tabs, and clears on 403 revocation', async () => {
@@ -190,7 +216,7 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     mountToasts(stream, `/w/${WORKSPACE_ID}/t/${THREAD_A}`);
 
     // Pre-claim TURN_1 as if another tab already toasted it -> must be skipped.
-    expect(claimCrossTabToast(`turn-outcome:${TURN_1}`)).toBe(true);
+    expect(claimCrossTabToast(`turn-completion:${TURN_1}`)).toBe(true);
 
     await act(async () => {
       stream.push({ type: 'primed', cursor: 20 });
@@ -232,16 +258,158 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     await waitFor(() => {
       expect(toastQueue.visibleToasts).toHaveLength(1);
     });
-    expect(toastQueue.visibleToasts[0]?.content.message).toContain('Run finished');
-    expect(toastQueue.visibleToasts[0]?.content.message).toContain('Background analysis');
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Run finished');
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Background analysis');
 
     // Revoking Workspace access (403) clears visible toasts immediately.
     await act(async () => {
-      stream.fail(new ApiCallError(403, 'workspace_access_denied', 'Access revoked'));
+      stream.fail(new ApiCallError(403, 'Access revoked', { code: 'workspace_access_denied' }));
     });
 
     await waitFor(() => {
       expect(toastQueue.visibleToasts).toHaveLength(0);
     });
+  });
+
+  it('B-3 + N5: deduplicates one failed Turn across stream and attention.list in BOTH arrival orders and honors viewerWaitsOn', async () => {
+    const blockedRowFor = (
+      turnId: string,
+      opts: { viewerStartedRun: boolean; viewerWaitsOn: boolean }
+    ): AttentionListRow => ({
+      id: `blocked:${turnId}`,
+      workspaceId: WORKSPACE_ID,
+      kind: 'blocked_turn',
+      threadId: THREAD_B,
+      turnId,
+      title: 'Run failed',
+      summary: 'Worker could not continue.',
+      severity: 'blocked',
+      blocking: false,
+      createdAt: '2026-12-24T00:00:01.000Z',
+      ageSeconds: 1,
+      origin: {
+        startedBy: {
+          kind: 'agent',
+          id: 'goal-coordinator',
+          responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+        },
+        startedAt: '2026-12-24T00:00:00.000Z',
+        viewerStartedRun: opts.viewerStartedRun,
+        viewerCausedHandoff: false,
+        viewerWaitsOn: opts.viewerWaitsOn,
+      },
+      source: {
+        type: 'execution_attempt',
+        attemptId: `att_${turnId}`,
+        backendId: 'openshell',
+        phase: 'closed',
+        disposition: 'unknown',
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        turnId,
+      },
+      actions: [],
+    });
+
+    // Order A: stream event arrives FIRST, then attention.list returns blocked_turn for the SAME Turn.
+    let currentAttention: AttentionListRow[] = [];
+    const streamA = createStreamChannel();
+    const mountedA = mountToasts(streamA, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => currentAttention,
+    });
+    await waitFor(() => {
+      expect(mountedA.attentionList).toHaveBeenCalled();
+    });
+
+    await act(async () => {
+      streamA.push({ type: 'primed', cursor: 30 });
+      streamA.push({
+        type: 'turn-outcome',
+        cursor: 31,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:01.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    await waitFor(() => {
+      expect(toastQueue.visibleToasts).toHaveLength(1);
+    });
+    const firstToastMessage = toastMessage(toastQueue.visibleToasts[0]);
+    expect(firstToastMessage).toContain('Run failed');
+
+    // Dismiss the stream toast and advance past the 2-minute merge window; when attention.list
+    // later delivers blocked_turn for TURN_1, it MUST NOT toast a second time (B-3 Order A).
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 180_000);
+    await act(async () => {
+      toastQueue.clear();
+    });
+    currentAttention = [blockedRowFor(TURN_1, { viewerStartedRun: true, viewerWaitsOn: true })];
+    await act(async () => {
+      await mountedA.queryClient.invalidateQueries();
+    });
+    await waitFor(() => {
+      expect(mountedA.attentionList.mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+    nowSpy.mockRestore();
+    mountedA.unmount();
+
+    // Reset state for Order B.
+    resetToastPolicy();
+    clearCrossTabToastClaims();
+    toastQueue.clear();
+
+    // Order B: attention.list returns blocked_turn FIRST (with viewerWaitsOn: true even though
+    // viewerStartedRun: false — N5), then stream delivers the failed outcome for the SAME Turn
+    // even after dismissal and past the merge window -> MUST NOT toast a second time (B-3 Order B).
+    currentAttention = [];
+    const streamB = createStreamChannel();
+    const mountedB = mountToasts(streamB, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => currentAttention,
+    });
+    await waitFor(() => {
+      expect(mountedB.attentionList).toHaveBeenCalled();
+    });
+
+    // Deliver attention row AFTER initial priming.
+    currentAttention = [blockedRowFor(TURN_2, { viewerStartedRun: false, viewerWaitsOn: true })];
+    await act(async () => {
+      await mountedB.queryClient.invalidateQueries();
+    });
+    await waitFor(() => {
+      expect(toastQueue.visibleToasts).toHaveLength(1);
+    });
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Run failed');
+
+    // Dismiss and advance past merge window, then stream delivers TURN_2 -> MUST NOT toast again.
+    const nowSpyB = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 180_000);
+    await act(async () => {
+      toastQueue.clear();
+      streamB.push({ type: 'primed', cursor: 40 });
+      streamB.push({
+        type: 'turn-outcome',
+        cursor: 41,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_2,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:02.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+    nowSpyB.mockRestore();
+    mountedB.unmount();
   });
 });

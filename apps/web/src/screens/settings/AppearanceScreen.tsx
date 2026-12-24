@@ -138,8 +138,8 @@ export function AppearanceScreen() {
             Notify when work finishes
           </Switch>
           <p className="text-xs text-fg-muted">
-            Show a notice when a run you started finishes in another conversation. Failure notices
-            always show.
+            Show a notice when work you are waiting on finishes in another conversation. Failure
+            notices always show. Saved in this browser only.
           </p>
         </div>
       </section>
