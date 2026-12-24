@@ -27,7 +27,7 @@ The [module map](../../docs/core/module-map.md) lists the modules, their respons
 | `POST /api/app/operations/<operation id>` | Every product operation as JSON. The operation definitions are in the two schema packages. |
 | `GET /api/openapi.json` | The generated description of the App API; [openapi](openapi/README.md) keeps a reviewed copy. The operations and their schemas are declared in [`packages/app-api-schemas`](../../packages/app-api-schemas/README.md). |
 | `/api/auth/*` | Browser sign-in and sign-out in server mode |
-| `GET /api/workspaces/<id>/threads/<id>/events` | The live events of a Thread as server-sent events |
+| `GET /api/workspaces/<id>/threads/<id>/events` | The past and live events of one Turn (`turnId` is required) as server-sent events |
 | `POST /mcp` | Outside agents that a person connected with a Token |
 | `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible model Gateway |
 | `/api/meta`, `/health` | Protocol version and process health, without authentication |
