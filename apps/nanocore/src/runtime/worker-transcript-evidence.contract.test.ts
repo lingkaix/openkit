@@ -179,52 +179,58 @@ describe('evidence of a Worker transcript', () => {
     await core.stop();
   });
 
-  it('records what an ended Core had kept, and what it no longer knows', async () => {
-    const { workspaceId, owner } = seed.team;
-    /** Kills Core when the case says so, and reads the evidence of the Turn after the next start. */
-    const afterCrash = async (crash: (host: OutsideHost, end: () => void) => void) => {
-      const { core, host } = await openWorkers(seed);
-      const reached = new Promise<void>((resolve) => crash(host, resolve));
-      const task = await startTask(core, workspaceId, owner);
-      await reached;
-      await core.kill();
-      await host.disconnect();
-      const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-      const evidence = await evidenceOf(again, task.turnId);
-      await again.stop();
-      return evidence;
-    };
+  /** Kills Core when the case says so, and starts it again without its Host. */
+  async function afterCrash(crash: (host: OutsideHost, end: () => void) => void) {
+    const { core, host } = await openWorkers(seed);
+    const reached = new Promise<void>((resolve) => crash(host, resolve));
+    const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+    await reached;
+    await core.kill();
+    await host.disconnect();
+    const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    return { core: again, host, task };
+  }
 
-    const early = await afterCrash((host, end) => {
+  it('says that nothing is known of the files when Core was lost before the Worker reported its end', async () => {
+    const { core, task } = await afterCrash((host, end) => {
       host.worker = async (turn) => {
         await turn.start();
         end();
       };
     });
-    expect(early.bundles).toEqual([]);
-    expect(early.record).toMatchObject({
+    const { bundles, record } = await evidenceOf(core, task.turnId);
+    expect(bundles).toEqual([]);
+    expect(record).toMatchObject({
       outcome: 'unknown',
       errorCode: 'worker_outcome_unknown',
       evidenceBundleIds: [],
       policyDigest: expect.stringMatching(/^sha256:/),
       transcriptSummary: expect.stringContaining('events.jsonl: not known (core_restarted).'),
     });
+    await core.stop();
+  });
 
-    // The files are kept before Core asks for the changes of the Workspace.
-    const late = await afterCrash((host, end) => {
+  it('keeps what an ended Core had stored of a Worker that reported its end', async () => {
+    // A-STO-92, A-FLT-57. The files are stored before Core asks for the changes of the Workspace.
+    const { core, host, task } = await afterCrash((host, end) => {
       const report = host.collected;
       host.collected = (mode) => {
         if (mode === 'capture') end();
         return report(mode);
       };
     });
-    expect(late.bundles).toHaveLength(1);
-    expect(late.record).toMatchObject({
-      outcome: 'unknown',
-      evidenceBundleIds: [late.bundles[0].id],
-      contentDigests: late.bundles[0].contentDigests,
-      transcriptSummary: expect.stringContaining('events.jsonl: kept.'),
+    await host.connect();
+    expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('completed');
+    const { bundles, record } = await evidenceOf(core, task.turnId);
+    expect(bundles).toHaveLength(1);
+    expect(record).toMatchObject({
+      outcome: 'succeeded',
+      evidenceBundleIds: [bundles[0].id],
+      contentDigests: bundles[0].contentDigests,
+      transcriptSummary: expect.stringContaining('events.jsonl: kept. items.jsonl: kept.'),
     });
+    await host.disconnect();
+    await core.stop();
   });
 
   it('completes the Turn when the directory of its evidence is a file, and says the files arrived and were not kept', async () => {

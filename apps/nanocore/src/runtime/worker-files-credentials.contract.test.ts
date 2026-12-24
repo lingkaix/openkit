@@ -271,7 +271,8 @@ it('looks for the same credentials after Core started again, and then takes the 
   expect(host.failure).toBeUndefined();
   expect(host.checks).toEqual([checksFor(turn), checksFor(turn)]);
   expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
-  expect((await readTask(core, task, seed.team.owner)).status).toBe('interrupted');
+  // A-FLT-57: the Worker reported this end to the Core that was lost.
+  expect((await readTask(core, task, seed.team.owner)).status).toBe('completed');
 }, 120_000);
 
 /** Core records the files of the Worker as not collected, because it cannot check them any more. */
@@ -292,7 +293,14 @@ async function filesWithoutChecks(end: 'vault.secret-revoke' | 'vault.grant-revo
   // Only the first directory was checked; nobody asked the Host for files that Core cannot check.
   expect(host.checks).toHaveLength(1);
   expect((await storedBytes(core)).includes(CLEAN)).toBe(false);
-  expect((await readTask(core, task, owner)).status).toBe('interrupted');
+  // A-FLT-57: the Worker reported its end and its answer is stored, so the person reads what is missing.
+  expect(await readTask(core, task, owner)).toMatchObject({
+    status: 'failed',
+    error: {
+      code: 'workspace_collection_failed',
+      message: expect.stringContaining('no longer has a credential'),
+    },
+  });
 
   // From now on the Agent works without this secret.
   await host.disconnect();
