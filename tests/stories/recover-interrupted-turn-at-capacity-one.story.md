@@ -14,8 +14,10 @@ timeout_seconds: 900
 requires_real_provider: false
 requires_real_codex: false
 anchors:
+  - A-FLT-4
+  - A-FLT-20
+  - A-FLT-87
   - unresolved:docs/core/runtime-model.md
-  - unresolved:docs/core/fault-tolerance.md
 ---
 
 ## Intent

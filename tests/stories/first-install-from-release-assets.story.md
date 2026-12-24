@@ -14,13 +14,7 @@ timeout_seconds: 1800
 requires_real_provider: false
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20260529-l6_story_acceptance.md
-  - legacy:docs/specs/20260909-persistent_deployment_acceptance.md
-  - legacy:docs/specs/20260829-release_management.md
-  - legacy:docs/specs/20260910-agent_operator_skill.md
-  - legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md
-  - legacy:docs/specs/20260802-nanohost_runtime_and_transport.md
-  - legacy:docs/specs/20260708-container_image_packaging.md
+  - unresolved:docs/core/architecture.md
 ---
 
 ## Intent

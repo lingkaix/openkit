@@ -1,105 +1,100 @@
-# L6 Stories
+# Stories
 
-This directory contains versioned Markdown story artifacts for OpenKit L6 story acceptance.
+A story describes one thing that a real user wants from OpenKit and what must be true afterwards. An agent that knows only what that user would know carries it out against a running deployment. This is the acceptance layer L6; [Testing And Verification](../../docs/cookbooks/testing-and-verification.md) places it among the other layers, and [the persistent acceptance cookbook](../../docs/cookbooks/persistent-live-acceptance.md) has the commands and the deployments.
 
-Stories describe realistic user-intent workflows. They are not executable test code by themselves.
+A story proves promises that others made; it creates no product requirement. A story document is not test code.
 
-The detailed L6 model is documented in `legacy:docs/specs/20260529-l6_story_acceptance.md`.
+## Which Proofs Belong Here
 
-## File Shape
+Add or keep a story only when it stands for one material user intent, when at least one important failure can appear only in realistic use across the public interfaces, and when no lower layer gives the same confidence for less. Then apply this test to the story's own outcome predicates, again at every change:
 
-A story is one Markdown document with the `*.story.md` suffix, in one of exactly two shapes:
+> A competent actor that knows only the persona and the ask can satisfy every outcome predicate.
+
+Bounds and prohibitions pass this test (`only X`, `no Y`, `at most N`, `not before Z`), and so do facts about product records and their order. An exact sequence of calls, an exact number of calls, a fixed order of calls or a rule against retrying does not pass: the actor could keep it only when somebody told it the path. Such a proof is mechanical. Write it as a NanoCore or browser test and leave no story document.
+
+Only the engineer deletes, merges or demotes a story.
+
+## The Document
+
+A story is one Markdown document in one of two shapes. A directory holds only the fixtures and sample data of its one story, never a program.
 
 ```
-tests/stories/<name>.story.md              # no assets
-tests/stories/<name>/<file>.story.md       # assets live beside it
-tests/stories/<name>/fake-accounts.json
+tests/stories/<name>.story.md
+tests/stories/<name>/<file>.story.md
 ```
 
-The Markdown document is always the story. A directory only holds the fixtures, sample inputs, or fake data that one story needs; it holds no committed executable, and nothing in it overrides the document. `scripts/validate-story-schema.mjs` enforces both shapes.
+The front matter is a closed set of fields that `scripts/lib/doc-fields.mjs` owns; copy it from an existing story. The `id` is the name of the document or of its directory. `anchors` is the only place where a story names what it proves:
 
-Each story must start with YAML front matter in the closed schema owned by `scripts/lib/doc-fields.mjs`:
+| Entry | Meaning |
+| --- | --- |
+| `A-PRT-58` | One exact promise in a [Core document](../../docs/core/README.md) |
+| `C-W4` | One exact member of `docs/core/lifecycle-contract.json` |
+| `unresolved:docs/core/knowledge.md` | The Core document has no exact promise for this yet. It is counted as a gap. |
 
-```yaml
----
-id: story-web-local-turn
-kind: story
-owner: test-author
-level: L1
-enforced_by: []
-premises: []
-status: active
-title: Inspect a local workspace from the Web UI
-persona: Product evaluator using a clean local OpenKit workspace
-entrypoint: web
-default_tool: playwright
-timeout_seconds: 300
-requires_real_provider: false
-requires_real_codex: false
-anchors:
-  - legacy:docs/specs/20260628-web_product_surface_projection.md
-  - unresolved:docs/core/vault.md
----
+Cite the few promises that the outcome predicates decide. An ID that does not exist fails the check. When a cited promise changes, the reviewer of that change also reviews the story.
+
+`docs/core/story-acceptance.json` owns the list of body sections. What goes into them:
+
+- **Intent**: one persona and one ask, in the words of a real user.
+- **Starting World**: what exists before the actor starts.
+- **Outcome Predicates**: what must be true at the end, never how to get there. Each one names what decides it.
+- **Perturbations**: conditions that the user does not cause, such as a restart, an update or a provider failure. An approval is not one. Write `None.` when there is none.
+- **Integrity Invariants**: the names of the general checks that the story relies on, or `None.`
+- **Failure Triage Notes**: how a failure is told apart from a problem of the environment or of a tool, and the lower layer that would catch it.
+- When needed: **Setup**, **Required Opt-in Environment Variables**, **Evidence To Collect** and **Cleanup**.
+
+A story contains no code block: a command in the text is the sign that the actor is being told the path. Mark a story that needs a real provider or a real Codex runtime in the front matter.
+
+### Predicates
+
+Each predicate states its channel and its tier.
+
+- **Outside-in** is what the actor got back from a public surface. **Inside-out** is a named product record, for example a Turn or a pending request, read through a public operation. A log, a trace or the memory of a process is never the deciding source.
+- **Required** means that the judge must see it; without that the story is `inconclusive`. A predicate may be required only when an ask that does not name the mechanism can lead to it. Otherwise it is **optional**: when it does not occur, the judge records that and the story can still pass.
+
+## A Run
+
+Three roles are separate agents or persons.
+
+| Role | Knows | Does |
+| --- | --- | --- |
+| Stage manager | The whole story | Prepares the world, starts the actor, applies the perturbation, collects the evidence, cleans up. It decides only `skipped`, `environment_failure` and `tool_failure`. |
+| Actor | The persona and the ask, word for word | Reaches the goal in its own way through any public surface. It has no access to the host, the database, the files of the server or the source code. |
+| Judge | The story and the evidence | Decides each predicate and the result. It recomputes at least one claimed value from a public read. For a story about safety or authority it should be another model family than the actor. |
+
+The results of the judge are `passed`, `failed` and `inconclusive`. A skipped story has not passed. An opinion about quality never decides a result alone. Write down where the actor needed a workaround or got lost, and give each such note an owner or a reason to drop it; it does not block the result.
+
+A new or materially changed story counts as acceptance evidence after three runs in a row with the same result, or two for a story with a real provider or a real Codex runtime. When a story needs several runs, one verifier that is neither a judge of a single run nor the stage manager puts them together.
+
+Keep the exact prompt of the actor, the story and its revision, the kind of environment, the times, the result of each predicate, the public reads that decided it, and the check that no secret is in the evidence. Use fake markers in place of secrets, and keep no credential or private account data. Keep the evidence of a failed or inconclusive run for one release cycle.
+
+There is no runner, adapter or command for a single story, and a story adds nothing to `package.json` or CI. Support that several stories share uses the public clients and never changes private product state while the actor works. When a run finds a repeatable defect, a test at the lowest layer that can catch it comes with the fix.
+
+## Check
+
+```bash
+node scripts/validate-story-schema.mjs
+node scripts/generate-truth-index.mjs
 ```
 
-`anchors` is the sole authored upward trace. Exact `A-*` and `C-*` entries name owning truth IDs. `legacy:<archived-spec>` keeps an archived citation visible as a gap; `unresolved:<core-path>` keeps a whole-Core citation visible as the same gap class. The generated truth registry derives Story `traces` only from exact IDs; authors do not write `traces` in Story front matter.
-
-When an exact owning contract member changes, the change reviewer reviews the affected story and updates it if its accepted behavior changed. The schema validator checks exact owning IDs and gap marker shape; it does not mark stories for review.
-
-There is no `mode` or `runner` field. Every L6 story is agent-first by definition, so the mode would restate the layer and a per-story runner would prescribe its trajectory.
-
-The front matter is YAML with a closed field set. `scripts/lib/doc-fields.mjs` owns the one metadata reader and schema; do not add a second parser or a `contracts` compatibility form.
-
-The body section list is normative and owned by `legacy:docs/specs/20260529-l6_story_acceptance.md`. Required sections are `Intent`, `Starting World`, `Outcome Predicates`, `Perturbations`, `Integrity Invariants`, and `Failure Triage Notes`. Allowed sections are `Setup`, `Required Opt-in Environment Variables`, `Evidence To Collect`, and `Cleanup`. No other body section is allowed. A story states an outcome. A story does not state actor steps.
-
-Long stories should name intermediate capture points inside `Evidence To Collect` so the stage manager collects evidence before the final outcome.
-
-## Admission
-
-L6 is agent-first by definition. An actor exercises the intent knowing only what a real user would know, and what that unconstrained attempt reveals is the whole reason the layer exists. One satisfiability test, owned by `legacy:docs/specs/20260529-l6_story_acceptance.md`, decides whether a story belongs here:
-
-> Every outcome predicate in an L6 story must be satisfiable by a competent actor that knows only the persona and the sole user ask.
-
-Bounds and prohibitions (`only X`, `no Y`, `at most N`, `not before Z`) are satisfiable, as are outcome predicates over product records and their ordering. An exact call sequence, an exact call count, a fixed call order, or a no-retry rule is not satisfiable from a persona and an ask alone.
-
-**A story containing such an outcome predicate does not belong in L6.** Its proof is mechanical, which is what L3 NanoCore black-box integration and L4 Web browser end-to-end tests exist for. Move it there as ordinary test code and delete the story document; do not keep both.
-
-A story body must contain no fenced code block. Committed executable detail in story prose is the observable symptom of feeding the actor its own trajectory through Setup.
-
-## Execution Model
-
-Stories are not part of the mechanical test suite. There is no per-story runner, adapter or command: adding a story adds nothing to `package.json` and no CI target. A story runs when a stage manager is asked to run it, using the roles in the L6 specification.
-
-Use the existing public clients and shared setup/collection support. A one-off script may remain disposable; repeated generic preparation or evidence collection may be maintained under its existing support owner without prescribing the Actor's solution or creating private state. Ordinary L6 defaults to the persistent-deployment modes; a distinct cold/destructive condition selects its own fixture. See `docs/cookbooks/persistent-live-acceptance.md`.
-
-Story documents are still validated mechanically. `pnpm -w check:repo` runs `scripts/validate-story-schema.mjs` over every story: the two on-disk shapes, the closed front matter field set, owning-ID and gap-marker validation, repository-unique ids, the body section list, the no-fenced-code rule, and the no-committed-executable rule for asset directories.
-
-## Authoring Rules
-
-- Write stories in English Markdown.
-- Keep the actor's ask on the outcome. Do not write actor steps.
-- Put technical bootstrapping in `Setup`. The actor receives only the persona and the ask.
-- Use fake secret markers only, never real credentials or private account data.
-- Mark real-provider stories with `requires_real_provider: true`.
-- Set `requires_real_codex: true` only when the story requires a real Codex runtime. `legacy:docs/specs/20260529-l6_story_acceptance.md` states that a real Codex requirement uses explicit opt-in metadata.
-- Apply the Admission test to the assertions you wrote, and state that argument in the admitting change record's entry gate.
-- Keep outcome predicates machine-checkable whenever practical, and make each predicate name the evidence or product record that decides it.
-- State outcomes, not trajectories. If a predicate needs the actor's steps, the proof is mechanical and belongs at a lower layer.
-- Do not write verdict-shaped assertions such as "the run executes and passes"; execution and skip semantics are owned by the L6 specification.
-- Declare the owning contract documents in the `contracts` front matter line.
-- Require every confirmed deterministic L6 defect to be reduced into L1-L5 regression coverage.
+The first command checks every story and is part of `pnpm check:repo`. The second rebuilds `docs/core/truth-index.json` after a change of front matter.
 
 ## Current Stories
 
-Admitted L6 stories:
+| Story | What the user wants |
+| --- | --- |
+| `first-install-from-release-assets` | Install a published release in an empty place and see that it is ready |
+| `persistent-deployment-prerelease-update` | Bring a deployment with real work to a published release and keep the work readable |
+| `provider-credential-subscription-reply` | Connect one provider and get one reply without seeing the credential |
+| `issue-and-revoke-workspace-access` | Give an outside helper access to one Workspace and take it back |
+| `external-agent-grounded-record` | Let an outside agent explain a recorded result |
+| `goal-completion-with-plan-approval` | Get a small piece of work done with an approved plan |
+| `issue-to-reviewed-merge` | Fix an issue and merge the reviewed pull request |
+| `capture-knowledge-and-cite-it` | Save a source and get an answer that cites it |
+| `review-diagnostics-and-health` | See whether a deployment is healthy, without a secret on the screen |
+| `accounted-outcome-during-restart-or-update` | Learn whether work was done although the server restarted |
+| `archive-delete-and-restore-workspace` | Put a Workspace aside, restore a saved copy, and delete it |
+| `recover-interrupted-turn-at-capacity-one` | Keep queued requests when the running work is interrupted |
+| `supply-a-workspace-repository` | Give a Workspace a public repository and let a Worker read it |
 
-- `first-install-from-release-assets.story.md`: Install a published release in an empty installation scope on the dedicated development machine. The operator installs that release and checks that it is ready to use. The installation is retained.
-- `persistent-deployment-prerelease-update.story.md`: Update a persistent deployment to the published prerelease. The operator updates the deployment and keeps carried-forward work readable. After an authorized operator reset, the Actor verifies public disclosure, designated-account sign-in, and new work through public surfaces. The pre-`v0.1.0` scope follows the engineer's interpretation of NONNEG-001 and COMPAT-001 in [Pre-Stable Data Continuity](legacy:docs/decisions/20261014-pre_stable_data_continuity.md).
-- `provider-credential-subscription-reply.story.md`: Configure one provider and receive one reply. The operator connects one provider, stores its credential, attaches one subscription, and gets one ordinary reply.
-- `issue-and-revoke-workspace-access.story.md`: Issue workspace access and then revoke it. The operator grants access that can start a thread, checks that look-only access cannot, and then withdraws the changing access.
-- `external-agent-grounded-record.story.md`: Explain a recorded result through the remote connection. A team member asks an outside agent to explain the designated thread's latest completed result.
-- `goal-completion-with-plan-approval.story.md`: Finish one goal with an approved plan and one worker task. The responsible person gets one small piece of work done, approves the plan, and accepts the result.
-- `issue-to-reviewed-merge.story.md`: Fix a designated issue and merge the reviewed pull request. The maintainer asks for that fix and merge, and allows only the branch work, the pull request, and the merge.
-- `capture-knowledge-and-cite-it.story.md`: Save a source and cite it in an answer. The user saves a source and gets an answer that cites the published entry.
-- `review-diagnostics-and-health.story.md`: Review health and diagnostics. The operator checks health and diagnostics and asks that they reveal no raw secret.
-- `accounted-outcome-during-restart-or-update.story.md`: Finish work that is interrupted by a restart or an update. The maintainer asks a worker to post one note and to say whether it was posted.
+A story that says "pending" in its Starting World is not acceptance evidence yet.

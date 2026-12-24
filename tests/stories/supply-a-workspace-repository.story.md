@@ -15,8 +15,6 @@ requires_real_provider: true
 requires_real_codex: false
 anchors:
   - unresolved:docs/core/agent-supply.md
-  - legacy:docs/specs/20260704-workspace_data_source_catalog.md
-  - legacy:docs/specs/20260704-task_mode_worker_delegation.md
 ---
 
 ## Intent

@@ -14,11 +14,10 @@ timeout_seconds: 1800
 requires_real_provider: true
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20260531-worker_turn_reliability_envelope.md
-  - legacy:docs/specs/20260910-app_update_delivery.md
-  - legacy:docs/specs/20260930-pending_requests.md
-  - legacy:docs/specs/20260704-worker_mcp_tool_supply.md
-  - legacy:docs/specs/20260703-worker_agent_capability.md
+  - A-FLT-2
+  - A-FLT-57
+  - A-PRT-58
+  - A-PRT-60
 ---
 
 ## Intent
@@ -63,4 +62,4 @@ The stage manager does not delete the comment before the judge finishes. The sta
 - An environment failure means GitHub authority, the provider, or the designated issue is missing, or the perturbation never becomes observable.
 - A tool failure means the browser-control tool fails on its own.
 - An inconclusive result means the Task has no terminal result, or the write outcome cannot be proved.
-- The likely lower layer is the restart scenario in `legacy:docs/specs/20260531-worker_turn_reliability_envelope.md`.
+- The likely lower layer is the restart and recovery tests of NanoCore.

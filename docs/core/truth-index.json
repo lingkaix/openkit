@@ -9,17 +9,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-FLT-2", "A-FLT-57", "A-PRT-58", "A-PRT-60"],
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20260531-worker_turn_reliability_envelope.md",
-        "legacy:docs/specs/20260910-app_update_delivery.md",
-        "legacy:docs/specs/20260930-pending_requests.md",
-        "legacy:docs/specs/20260704-worker_mcp_tool_supply.md",
-        "legacy:docs/specs/20260703-worker_agent_capability.md"
-      ],
+      "anchors": ["A-FLT-2", "A-FLT-57", "A-PRT-58", "A-PRT-60"],
       "source": "tests/stories/accounted-outcome-during-restart-or-update.story.md"
     },
     {
@@ -29,7 +23,17 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["C-W4", "C-W5", "C-W8", "C-W7", "C-W1", "C-L0"],
+        "traces": [
+          "C-W4",
+          "C-W5",
+          "C-W8",
+          "C-W7",
+          "C-W1",
+          "C-L0",
+          "A-STO-6",
+          "A-STO-30",
+          "A-STO-33"
+        ],
         "premises": [],
         "status": "pending"
       },
@@ -40,9 +44,9 @@
         "C-W7",
         "C-W1",
         "C-L0",
-        "unresolved:docs/core/storage.md",
-        "legacy:docs/specs/20260703-storage_layout_record_ownership.md",
-        "legacy:docs/specs/20260704-workspace_backup_export_import.md"
+        "A-STO-6",
+        "A-STO-30",
+        "A-STO-33"
       ],
       "source": "tests/stories/archive-delete-and-restore-workspace.story.md"
     },
@@ -57,13 +61,7 @@
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20260702-knowledge_store_governance_rules.md",
-        "legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md",
-        "legacy:docs/specs/20260703-knowledge_store_implementation.md",
-        "legacy:docs/specs/20260704-chat_mode_assistant.md",
-        "legacy:docs/specs/20260909-knowledge_notebook_editing.md"
-      ],
+      "anchors": ["unresolved:docs/core/knowledge.md"],
       "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
     },
     {
@@ -73,19 +71,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-IDN-28", "A-PRT-48", "A-POL-111"],
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20261002-remote_mcp_interface.md",
-        "legacy:docs/specs/20260909-persistent_deployment_acceptance.md",
-        "legacy:docs/specs/20260704-chat_mode_assistant.md",
-        "legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md",
-        "unresolved:docs/core/protocol.md",
-        "legacy:docs/specs/20260703-storage_layout_record_ownership.md",
-        "legacy:docs/specs/20260909-thread_visibility_and_sharing.md"
-      ],
+      "anchors": ["A-IDN-28", "A-PRT-48", "A-POL-111"],
       "source": "tests/stories/external-agent-grounded-record.story.md"
     },
     {
@@ -99,15 +89,7 @@
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20260529-l6_story_acceptance.md",
-        "legacy:docs/specs/20260909-persistent_deployment_acceptance.md",
-        "legacy:docs/specs/20260829-release_management.md",
-        "legacy:docs/specs/20260910-agent_operator_skill.md",
-        "legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md",
-        "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
-        "legacy:docs/specs/20260708-container_image_packaging.md"
-      ],
+      "anchors": ["unresolved:docs/core/architecture.md"],
       "source": "tests/stories/first-install-from-release-assets.story.md"
     },
     {
@@ -117,17 +99,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-PRT-57", "A-PRT-81", "A-POL-105"],
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20261002-goal.md",
-        "legacy:docs/specs/20260930-pending_requests.md",
-        "legacy:docs/specs/20260704-task_mode_worker_delegation.md",
-        "unresolved:docs/core/protocol.md",
-        "legacy:docs/specs/20260713-work_resource_interaction_model.md"
-      ],
+      "anchors": ["A-PRT-57", "A-PRT-81", "A-POL-105", "unresolved:docs/core/work-model.md"],
       "source": "tests/stories/goal-completion-with-plan-approval.story.md"
     },
     {
@@ -137,17 +113,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-IDN-5", "A-IDN-7", "A-IDN-28", "A-IDN-29"],
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md",
-        "legacy:docs/specs/20261002-remote_mcp_interface.md",
-        "unresolved:docs/core/protocol.md",
-        "legacy:docs/specs/20260703-storage_layout_record_ownership.md",
-        "legacy:docs/specs/20260909-thread_visibility_and_sharing.md"
-      ],
+      "anchors": ["A-IDN-5", "A-IDN-7", "A-IDN-28", "A-IDN-29"],
       "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
     },
     {
@@ -157,16 +127,16 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-PRT-58", "A-PRT-65", "A-PRT-73", "A-PRT-74"],
         "premises": [],
         "status": "active"
       },
       "anchors": [
-        "legacy:docs/specs/20260704-task_mode_worker_delegation.md",
-        "legacy:docs/specs/20260930-pending_requests.md",
-        "legacy:docs/specs/20260704-worker_mcp_tool_supply.md",
-        "legacy:docs/specs/20260703-audit_usage_evidence_records.md",
-        "legacy:docs/specs/20260703-worker_agent_capability.md"
+        "A-PRT-58",
+        "A-PRT-65",
+        "A-PRT-73",
+        "A-PRT-74",
+        "unresolved:docs/core/evidence.md"
       ],
       "source": "tests/stories/issue-to-reviewed-merge.story.md"
     },
@@ -177,21 +147,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-EVO-22", "A-EVO-23", "A-EVO-28", "A-FLT-57"],
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20260910-app_update_delivery.md",
-        "legacy:docs/specs/20260829-release_management.md",
-        "legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md",
-        "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
-        "legacy:docs/specs/20260708-container_image_packaging.md",
-        "legacy:docs/specs/20260715-multi_user_workspace_system.md",
-        "unresolved:docs/core/contract-evolution.md",
-        "legacy:docs/specs/20260713-work_resource_interaction_model.md",
-        "legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md"
-      ],
+      "anchors": ["A-EVO-22", "A-EVO-23", "A-EVO-28", "A-FLT-57"],
       "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
     },
     {
@@ -201,17 +161,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-VLT-2", "A-VLT-7"],
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20260721-provider_subscription_accounts.md",
-        "unresolved:docs/core/vault.md",
-        "legacy:docs/specs/20260526-llm_gateway_responses_api.md",
-        "legacy:docs/specs/20260704-chat_mode_assistant.md",
-        "legacy:docs/specs/20260703-audit_usage_evidence_records.md"
-      ],
+      "anchors": ["A-VLT-2", "A-VLT-7", "unresolved:docs/core/mediation.md"],
       "source": "tests/stories/provider-credential-subscription-reply.story.md"
     },
     {
@@ -221,14 +175,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-FLT-4", "A-FLT-20", "A-FLT-87"],
         "premises": [],
         "status": "pending"
       },
-      "anchors": [
-        "unresolved:docs/core/runtime-model.md",
-        "unresolved:docs/core/fault-tolerance.md"
-      ],
+      "anchors": ["A-FLT-4", "A-FLT-20", "A-FLT-87", "unresolved:docs/core/runtime-model.md"],
       "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
     },
     {
@@ -242,13 +193,7 @@
         "premises": [],
         "status": "active"
       },
-      "anchors": [
-        "legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md",
-        "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
-        "legacy:docs/specs/20260708-container_image_packaging.md",
-        "unresolved:docs/core/vault.md",
-        "legacy:docs/specs/20260628-web_product_surface_projection.md"
-      ],
+      "anchors": ["unresolved:docs/core/evidence.md", "unresolved:docs/core/vault.md"],
       "source": "tests/stories/review-diagnostics-and-health.story.md"
     },
     {
@@ -262,15 +207,173 @@
         "premises": [],
         "status": "pending"
       },
-      "anchors": [
-        "unresolved:docs/core/agent-supply.md",
-        "legacy:docs/specs/20260704-workspace_data_source_catalog.md",
-        "legacy:docs/specs/20260704-task_mode_worker_delegation.md"
-      ],
+      "anchors": ["unresolved:docs/core/agent-supply.md"],
       "source": "tests/stories/supply-a-workspace-repository.story.md"
     }
   ],
   "targets": [
+    {
+      "id": "A-EVO-22",
+      "kind": "promise",
+      "source": "docs/core/contract-evolution.md",
+      "projection": true
+    },
+    {
+      "id": "A-EVO-23",
+      "kind": "promise",
+      "source": "docs/core/contract-evolution.md",
+      "projection": true
+    },
+    {
+      "id": "A-EVO-28",
+      "kind": "promise",
+      "source": "docs/core/contract-evolution.md",
+      "projection": true
+    },
+    {
+      "id": "A-FLT-2",
+      "kind": "promise",
+      "source": "docs/core/fault-tolerance.md",
+      "projection": true
+    },
+    {
+      "id": "A-FLT-20",
+      "kind": "promise",
+      "source": "docs/core/fault-tolerance.md",
+      "projection": true
+    },
+    {
+      "id": "A-FLT-4",
+      "kind": "promise",
+      "source": "docs/core/fault-tolerance.md",
+      "projection": true
+    },
+    {
+      "id": "A-FLT-57",
+      "kind": "promise",
+      "source": "docs/core/fault-tolerance.md",
+      "projection": true
+    },
+    {
+      "id": "A-FLT-87",
+      "kind": "promise",
+      "source": "docs/core/fault-tolerance.md",
+      "projection": true
+    },
+    {
+      "id": "A-IDN-28",
+      "kind": "promise",
+      "source": "docs/core/identity.md",
+      "projection": true
+    },
+    {
+      "id": "A-IDN-29",
+      "kind": "promise",
+      "source": "docs/core/identity.md",
+      "projection": true
+    },
+    {
+      "id": "A-IDN-5",
+      "kind": "promise",
+      "source": "docs/core/identity.md",
+      "projection": true
+    },
+    {
+      "id": "A-IDN-7",
+      "kind": "promise",
+      "source": "docs/core/identity.md",
+      "projection": true
+    },
+    {
+      "id": "A-POL-105",
+      "kind": "promise",
+      "source": "docs/core/policy.md",
+      "projection": true
+    },
+    {
+      "id": "A-POL-111",
+      "kind": "promise",
+      "source": "docs/core/policy.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-48",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-57",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-58",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-60",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-65",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-73",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-74",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-81",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-STO-30",
+      "kind": "promise",
+      "source": "docs/core/storage.md",
+      "projection": true
+    },
+    {
+      "id": "A-STO-33",
+      "kind": "promise",
+      "source": "docs/core/storage.md",
+      "projection": true
+    },
+    {
+      "id": "A-STO-6",
+      "kind": "promise",
+      "source": "docs/core/storage.md",
+      "projection": true
+    },
+    {
+      "id": "A-VLT-2",
+      "kind": "promise",
+      "source": "docs/core/vault.md",
+      "projection": true
+    },
+    {
+      "id": "A-VLT-7",
+      "kind": "promise",
+      "source": "docs/core/vault.md",
+      "projection": true
+    },
     {
       "id": "BU-1",
       "kind": "rule",
@@ -4579,342 +4682,6 @@
   ],
   "gaps": [
     {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260526-llm_gateway_responses_api.md",
-      "story": "provider-credential-subscription-reply",
-      "source": "tests/stories/provider-credential-subscription-reply.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260529-l6_story_acceptance.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260531-worker_turn_reliability_envelope.md",
-      "story": "accounted-outcome-during-restart-or-update",
-      "source": "tests/stories/accounted-outcome-during-restart-or-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260628-web_product_surface_projection.md",
-      "story": "review-diagnostics-and-health",
-      "source": "tests/stories/review-diagnostics-and-health.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260702-knowledge_store_governance_rules.md",
-      "story": "capture-knowledge-and-cite-it",
-      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-audit_usage_evidence_records.md",
-      "story": "issue-to-reviewed-merge",
-      "source": "tests/stories/issue-to-reviewed-merge.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-audit_usage_evidence_records.md",
-      "story": "provider-credential-subscription-reply",
-      "source": "tests/stories/provider-credential-subscription-reply.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-knowledge_store_implementation.md",
-      "story": "capture-knowledge-and-cite-it",
-      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-storage_layout_record_ownership.md",
-      "story": "archive-delete-and-restore-workspace",
-      "source": "tests/stories/archive-delete-and-restore-workspace.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-storage_layout_record_ownership.md",
-      "story": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-storage_layout_record_ownership.md",
-      "story": "issue-and-revoke-workspace-access",
-      "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-worker_agent_capability.md",
-      "story": "accounted-outcome-during-restart-or-update",
-      "source": "tests/stories/accounted-outcome-during-restart-or-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260703-worker_agent_capability.md",
-      "story": "issue-to-reviewed-merge",
-      "source": "tests/stories/issue-to-reviewed-merge.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-chat_mode_assistant.md",
-      "story": "capture-knowledge-and-cite-it",
-      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-chat_mode_assistant.md",
-      "story": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-chat_mode_assistant.md",
-      "story": "provider-credential-subscription-reply",
-      "source": "tests/stories/provider-credential-subscription-reply.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md",
-      "story": "capture-knowledge-and-cite-it",
-      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md",
-      "story": "review-diagnostics-and-health",
-      "source": "tests/stories/review-diagnostics-and-health.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md",
-      "story": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md",
-      "story": "issue-and-revoke-workspace-access",
-      "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-task_mode_worker_delegation.md",
-      "story": "goal-completion-with-plan-approval",
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-task_mode_worker_delegation.md",
-      "story": "issue-to-reviewed-merge",
-      "source": "tests/stories/issue-to-reviewed-merge.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-task_mode_worker_delegation.md",
-      "story": "supply-a-workspace-repository",
-      "source": "tests/stories/supply-a-workspace-repository.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-worker_mcp_tool_supply.md",
-      "story": "accounted-outcome-during-restart-or-update",
-      "source": "tests/stories/accounted-outcome-during-restart-or-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-worker_mcp_tool_supply.md",
-      "story": "issue-to-reviewed-merge",
-      "source": "tests/stories/issue-to-reviewed-merge.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-workspace_backup_export_import.md",
-      "story": "archive-delete-and-restore-workspace",
-      "source": "tests/stories/archive-delete-and-restore-workspace.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260704-workspace_data_source_catalog.md",
-      "story": "supply-a-workspace-repository",
-      "source": "tests/stories/supply-a-workspace-repository.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260708-container_image_packaging.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260708-container_image_packaging.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260708-container_image_packaging.md",
-      "story": "review-diagnostics-and-health",
-      "source": "tests/stories/review-diagnostics-and-health.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260713-work_resource_interaction_model.md",
-      "story": "goal-completion-with-plan-approval",
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260713-work_resource_interaction_model.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260715-multi_user_workspace_system.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260721-provider_subscription_accounts.md",
-      "story": "provider-credential-subscription-reply",
-      "source": "tests/stories/provider-credential-subscription-reply.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
-      "story": "review-diagnostics-and-health",
-      "source": "tests/stories/review-diagnostics-and-health.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260829-release_management.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260829-release_management.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260909-knowledge_notebook_editing.md",
-      "story": "capture-knowledge-and-cite-it",
-      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260909-persistent_deployment_acceptance.md",
-      "story": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260909-persistent_deployment_acceptance.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260909-thread_visibility_and_sharing.md",
-      "story": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260909-thread_visibility_and_sharing.md",
-      "story": "issue-and-revoke-workspace-access",
-      "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260910-agent_operator_skill.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260910-app_update_delivery.md",
-      "story": "accounted-outcome-during-restart-or-update",
-      "source": "tests/stories/accounted-outcome-during-restart-or-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260910-app_update_delivery.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260930-pending_requests.md",
-      "story": "accounted-outcome-during-restart-or-update",
-      "source": "tests/stories/accounted-outcome-during-restart-or-update.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260930-pending_requests.md",
-      "story": "goal-completion-with-plan-approval",
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20260930-pending_requests.md",
-      "story": "issue-to-reviewed-merge",
-      "source": "tests/stories/issue-to-reviewed-merge.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20261002-goal.md",
-      "story": "goal-completion-with-plan-approval",
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20261002-remote_mcp_interface.md",
-      "story": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
-    },
-    {
-      "kind": "legacy-citation",
-      "id": "legacy:docs/specs/20261002-remote_mcp_interface.md",
-      "story": "issue-and-revoke-workspace-access",
-      "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
-    },
-    {
       "kind": "unmarked-contract",
       "id": "C-A1",
       "source": "docs/core/lifecycle-contract.json"
@@ -5367,33 +5134,33 @@
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/contract-evolution.md",
-      "story": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
+      "id": "unresolved:docs/core/architecture.md",
+      "story": "first-install-from-release-assets",
+      "source": "tests/stories/first-install-from-release-assets.story.md"
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/fault-tolerance.md",
-      "story": "recover-interrupted-turn-at-capacity-one",
-      "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
+      "id": "unresolved:docs/core/evidence.md",
+      "story": "issue-to-reviewed-merge",
+      "source": "tests/stories/issue-to-reviewed-merge.story.md"
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/protocol.md",
-      "story": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
+      "id": "unresolved:docs/core/evidence.md",
+      "story": "review-diagnostics-and-health",
+      "source": "tests/stories/review-diagnostics-and-health.story.md"
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/protocol.md",
-      "story": "goal-completion-with-plan-approval",
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
+      "id": "unresolved:docs/core/knowledge.md",
+      "story": "capture-knowledge-and-cite-it",
+      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/protocol.md",
-      "story": "issue-and-revoke-workspace-access",
-      "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
+      "id": "unresolved:docs/core/mediation.md",
+      "story": "provider-credential-subscription-reply",
+      "source": "tests/stories/provider-credential-subscription-reply.story.md"
     },
     {
       "kind": "unresolved-citation",
@@ -5403,29 +5170,18 @@
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/storage.md",
-      "story": "archive-delete-and-restore-workspace",
-      "source": "tests/stories/archive-delete-and-restore-workspace.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/vault.md",
-      "story": "provider-credential-subscription-reply",
-      "source": "tests/stories/provider-credential-subscription-reply.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
       "id": "unresolved:docs/core/vault.md",
       "story": "review-diagnostics-and-health",
       "source": "tests/stories/review-diagnostics-and-health.story.md"
+    },
+    {
+      "kind": "unresolved-citation",
+      "id": "unresolved:docs/core/work-model.md",
+      "story": "goal-completion-with-plan-approval",
+      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
     }
   ],
   "orphans": [
-    {
-      "kind": "story-without-anchor",
-      "id": "accounted-outcome-during-restart-or-update",
-      "source": "tests/stories/accounted-outcome-during-restart-or-update.story.md"
-    },
     {
       "kind": "story-without-anchor",
       "id": "capture-knowledge-and-cite-it",
@@ -5433,43 +5189,8 @@
     },
     {
       "kind": "story-without-anchor",
-      "id": "external-agent-grounded-record",
-      "source": "tests/stories/external-agent-grounded-record.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
       "id": "first-install-from-release-assets",
       "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "goal-completion-with-plan-approval",
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "issue-and-revoke-workspace-access",
-      "source": "tests/stories/issue-and-revoke-workspace-access.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "issue-to-reviewed-merge",
-      "source": "tests/stories/issue-to-reviewed-merge.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "persistent-deployment-prerelease-update",
-      "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "provider-credential-subscription-reply",
-      "source": "tests/stories/provider-credential-subscription-reply.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "recover-interrupted-turn-at-capacity-one",
-      "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
     },
     {
       "kind": "story-without-anchor",

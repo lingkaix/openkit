@@ -14,11 +14,10 @@ timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md
-  - legacy:docs/specs/20261002-remote_mcp_interface.md
-  - unresolved:docs/core/protocol.md
-  - legacy:docs/specs/20260703-storage_layout_record_ownership.md
-  - legacy:docs/specs/20260909-thread_visibility_and_sharing.md
+  - A-IDN-5
+  - A-IDN-7
+  - A-IDN-28
+  - A-IDN-29
 ---
 
 ## Intent
@@ -67,4 +66,4 @@ The stage manager revokes any attempt-owned Token that is still active and remov
 - An environment failure means the administrator or the workspace is missing before issuance.
 - A tool failure means the administrator client fails on its own.
 - An inconclusive result means a required Token use was never witnessed.
-- The likely lower layer is the scope and revocation tests under `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md`.
+- The likely lower layer is the Token scope and revocation tests of NanoCore.

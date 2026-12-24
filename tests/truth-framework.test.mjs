@@ -163,6 +163,35 @@ test('checker resolves comma and slash test tags and reports a dangling target t
   assert.match(red.stdout, /dangling test-tag target C-X/u);
 });
 
+test('a Story cites an exact Core promise, and a missing promise or one that is only mentioned fails', () => {
+  const root = fixture();
+  write(
+    root,
+    'docs/core/vault.md',
+    '# Vault\n\nThe form is `` (`A-VLT-2`; tier 1; enforced by: review) ``.\n\n- A secret MUST stay in Core. (`A-VLT-1`; tier 1; enforced by: review)\n- Nobody cites this one. (`A-VLT-3`; tier 2; enforced by: review)\n'
+  );
+  write(root, 'tests/stories/fixture-story.story.md', story(['C-W9', 'A-VLT-1']));
+  const accepted = run('validate-story-schema.mjs', ['--root', root]);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(run('generate-truth-index.mjs', ['--root', root]).status, 0);
+  const green = run('check-truth-envelope.mjs', ['--root', root]);
+  assert.equal(green.status, 0, green.stdout + green.stderr);
+  const index = JSON.parse(readFileSync(join(root, 'docs/core/truth-index.json'), 'utf8'));
+  assert.deepEqual(
+    index.targets.filter((target) => target.kind === 'promise'),
+    [{ id: 'A-VLT-1', kind: 'promise', source: 'docs/core/vault.md', projection: true }]
+  );
+  for (const missing of ['A-VLT-2', 'A-VLT-9']) {
+    write(root, 'tests/stories/fixture-story.story.md', story(['C-W9', missing]));
+    const rejected = run('validate-story-schema.mjs', ['--root', root]);
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, new RegExp(`unknown owning ID: ${missing}`, 'u'));
+    const envelope = run('check-truth-envelope.mjs', ['--root', root]);
+    assert.equal(envelope.status, 1);
+    assert.match(envelope.stdout, new RegExp(`unknown owning ID: ${missing}`, 'u'));
+  }
+});
+
 test('Story metadata has no contracts dual format and accepts legacy and unresolved gap markers', () => {
   const root = fixture();
   write(

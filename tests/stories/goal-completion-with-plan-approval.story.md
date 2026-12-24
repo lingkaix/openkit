@@ -14,11 +14,10 @@ timeout_seconds: 1200
 requires_real_provider: true
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20261002-goal.md
-  - legacy:docs/specs/20260930-pending_requests.md
-  - legacy:docs/specs/20260704-task_mode_worker_delegation.md
-  - unresolved:docs/core/protocol.md
-  - legacy:docs/specs/20260713-work_resource_interaction_model.md
+  - A-PRT-57
+  - A-PRT-81
+  - A-POL-105
+  - unresolved:docs/core/work-model.md
 ---
 
 ## Intent
@@ -66,4 +65,4 @@ The stage manager does not delete the Goal until the public Goal read is in the 
 - An environment failure means no Worker is available, the provider is missing, or the workspace is missing.
 - A tool failure means the browser-control tool fails on its own.
 - An inconclusive result means the Plan gate or the completion gate was never witnessed.
-- The likely lower layer is the Goal operation tests under `legacy:docs/specs/20261002-goal.md`.
+- The likely lower layer is the Goal operation tests of NanoCore.

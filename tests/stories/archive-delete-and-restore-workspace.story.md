@@ -20,9 +20,9 @@ anchors:
   - C-W7
   - C-W1
   - C-L0
-  - unresolved:docs/core/storage.md
-  - legacy:docs/specs/20260703-storage_layout_record_ownership.md
-  - legacy:docs/specs/20260704-workspace_backup_export_import.md
+  - A-STO-6
+  - A-STO-30
+  - A-STO-33
 ---
 
 ## Intent
@@ -33,7 +33,7 @@ Ask: Put this workspace aside without destroying it, prove that its saved copy c
 
 ## Starting World
 
-One persistent deployment has one workspace owned by the actor. The workspace has user-authored Threads and Knowledge, one verified Workspace backup captured before a later user-authored change, and no admitted work in flight. Story status note: pending. The Workspace lifecycle feature is not built yet, so this document is not acceptance evidence until that feature lands and the story completes the ordinary repeated-run admission rule.
+One persistent deployment has one workspace owned by the actor. The workspace has user-authored Threads and Knowledge, one verified Workspace backup captured before a later user-authored change, and no admitted work in flight. Story status note: pending; the story has not completed its repeated runs yet, so it is not acceptance evidence.
 
 ## Setup
 
@@ -41,12 +41,12 @@ The stage manager provisions the workspace, the verified backup, and the later u
 
 ## Outcome Predicates
 
-- Channel outside-in, tier required. A direct deletion attempt while the workspace is active is refused, the refusal offers the archive-then-delete path, and the workspace's Threads, Knowledge, backup, and membership records remain unchanged. `docs/core/storage.md` owns Workspace deletion blockers and independent backupability.
-- Channel outside-in, tier required. When the workspace is put aside, it becomes archived, ordinary new writes are refused, and its verified backup remains readable. `docs/core/storage.md` owns Workspace storage isolation and deletion blocking.
+- Channel outside-in, tier required. A direct deletion attempt while the workspace is active is refused, the refusal offers the archive-then-delete path, and the workspace's Threads, Knowledge, backup, and membership records remain unchanged.
+- Channel outside-in, tier required. When the workspace is put aside, it becomes archived, ordinary new writes are refused, and its verified backup remains readable.
 - Channel outside-in, tier required. The saved copy can replace the archived workspace, and reading back user-authored content shows the bytes from the verified backup rather than the later change.
-- Channel inside-out, tier required. The restored workspace is published as a fresh physical Workspace generation, while the predecessor bytes are not treated as the active generation. The records are the Workspace lifecycle registry and Workspace database files. `docs/core/storage.md` and
-- Channel outside-in, tier required. After the actor chooses deletion for the archived workspace, the workspace no longer appears as available work, while unrelated workspaces and their records remain unchanged. `docs/core/storage.md` owns deletion isolation and
-- Channel inside-out, tier required. Immutable Workspace-scoped bytes retained for the backup remain in the Workspace namespace and are not merged into a Server or User blob namespace. `docs/core/storage.md` owns scoped immutable-blob namespaces.
+- Channel inside-out, tier required. The restored workspace is published as a fresh physical Workspace generation, while the predecessor bytes are not treated as the active generation. The records are the Workspace lifecycle registry and Workspace database files.
+- Channel outside-in, tier required. After the actor chooses deletion for the archived workspace, the workspace no longer appears as available work, while unrelated workspaces and their records remain unchanged.
+- Channel inside-out, tier required. Immutable Workspace-scoped bytes retained for the backup remain in the Workspace namespace and are not merged into a Server or User blob namespace.
 
 ## Perturbations
 
@@ -75,4 +75,4 @@ The stage manager removes attempt-owned users, credentials, and client state. Th
 - An environment failure means the deployment, owner, workspace, or verified backup is missing before the actor starts.
 - A tool failure means the browser-control tool fails on its own.
 - An inconclusive result means the lifecycle state, restored bytes, or final deletion outcome cannot be proved from product records.
-- The likely lower layer is the Workspace lifecycle witness coverage owned by the U1 test lane and the backup/restore integration tests under `legacy:docs/specs/20260704-workspace_backup_export_import.md`.
+- The likely lower layer is the Workspace lifecycle and backup tests of NanoCore.

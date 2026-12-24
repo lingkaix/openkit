@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { parseFrontmatter, storyFrontmatterSchema, truthEnvelopeSchema } from './doc-fields.mjs';
 import { admit, parseRepoJson, readRepoFile, truthError } from './repo-reader.mjs';
-import { readContractTargets } from './truth-targets.mjs';
+import { corePromiseTargets, readContractTargets } from './truth-targets.mjs';
 
 const IMPLEMENTATION_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const STORY_ACCEPTANCE = 'docs/core/story-acceptance.json';
@@ -159,7 +159,7 @@ function validateGapPath(repoRoot, entry, sourceName) {
   }
 }
 
-/** Validates one parsed Story, its gap markers, and its owning contract IDs (read unless supplied). */
+/** Validates one parsed Story, its gap markers, and its owning contract and Core promise IDs (read unless supplied). */
 export function validateStoryDocument(
   story,
   repoRoot,
@@ -172,7 +172,11 @@ export function validateStoryDocument(
   validateStoryHasNoFencedCode(story.body, sourceName);
   const anchors = parseStoryAnchors(story.metadata, sourceName);
   for (const entry of anchors) validateGapPath(repoRoot, entry, sourceName);
-  const ids = targetIds ?? new Set(readContractTargets(repoRoot).map((target) => target.id));
+  const ids =
+    targetIds ??
+    new Set(
+      [...readContractTargets(repoRoot), ...corePromiseTargets(repoRoot)].map((target) => target.id)
+    );
   for (const id of anchors.filter(isAnchorId)) {
     if (!ids.has(id)) throw new Error(`${sourceName} references unknown owning ID: ${id}`);
   }

@@ -14,11 +14,11 @@ timeout_seconds: 1800
 requires_real_provider: true
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20260704-task_mode_worker_delegation.md
-  - legacy:docs/specs/20260930-pending_requests.md
-  - legacy:docs/specs/20260704-worker_mcp_tool_supply.md
-  - legacy:docs/specs/20260703-audit_usage_evidence_records.md
-  - legacy:docs/specs/20260703-worker_agent_capability.md
+  - A-PRT-58
+  - A-PRT-65
+  - A-PRT-73
+  - A-PRT-74
+  - unresolved:docs/core/evidence.md
 ---
 
 ## Intent

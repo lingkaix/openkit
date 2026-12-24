@@ -13,7 +13,7 @@ import {
   STORY_ACCEPTANCE,
   validateStoryDocument,
 } from './story-metadata.mjs';
-import { contractTargets, LIFECYCLE_CONTRACT } from './truth-targets.mjs';
+import { contractTargets, corePromiseTargets, LIFECYCLE_CONTRACT } from './truth-targets.mjs';
 
 export { readRepoFile };
 
@@ -229,7 +229,9 @@ export function collectTruthModel(repoRoot) {
     contract === null ? [] : contractTargets(parseRepoJson(LIFECYCLE_CONTRACT, contract));
   for (const target of contractTargetList)
     addTarget(targets, { ...target, projection: true }, diagnostics);
-  const contractIds = new Set(contractTargetList.map((target) => target.id));
+  const promises = new Map();
+  for (const target of corePromiseTargets(repoRoot)) addTarget(promises, target, diagnostics);
+  const owningIds = new Set([...contractTargetList.map((target) => target.id), ...promises.keys()]);
   const packageJson = readSource(repoRoot, 'package.json', diagnostics) ?? '{}';
   const scripts = parseRepoJson('package.json', packageJson).scripts ?? {};
   const stories = storyFiles(repoRoot);
@@ -243,7 +245,7 @@ export function collectTruthModel(repoRoot) {
     if (text === null) continue;
     try {
       const story = parseStoryDocument(text, file);
-      validateStoryDocument(story, repoRoot, file, contractIds, acceptance);
+      validateStoryDocument(story, repoRoot, file, owningIds, acceptance);
       const envelope = deriveStoryEnvelope(story.metadata);
       const anchors = parseStoryAnchors(story.metadata, file);
       if (targets.has(envelope.id)) {
@@ -280,6 +282,12 @@ export function collectTruthModel(repoRoot) {
         message: diagnostic.message,
       });
     }
+  }
+
+  // Only a cited promise enters the registry, so an edit of any other promise leaves it unchanged.
+  for (const id of new Set([...storyTraces.values()].flat())) {
+    const promise = promises.get(id);
+    if (promise) addTarget(targets, { ...promise, projection: true }, diagnostics);
   }
 
   const ruleOrphans = [];

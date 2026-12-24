@@ -14,11 +14,9 @@ timeout_seconds: 600
 requires_real_provider: true
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20260721-provider_subscription_accounts.md
-  - unresolved:docs/core/vault.md
-  - legacy:docs/specs/20260526-llm_gateway_responses_api.md
-  - legacy:docs/specs/20260704-chat_mode_assistant.md
-  - legacy:docs/specs/20260703-audit_usage_evidence_records.md
+  - A-VLT-2
+  - A-VLT-7
+  - unresolved:docs/core/mediation.md
 ---
 
 ## Intent
@@ -64,4 +62,4 @@ The stage manager removes an attempt-owned provider binding only when it created
 - An environment failure means the credential or the quota is missing after the story was selected with the provider available.
 - A tool failure means the browser-control tool fails on its own.
 - An inconclusive result means the reply was never witnessed.
-- The likely lower layer is the subscription-lifecycle test and the gateway test named by `legacy:docs/specs/20260529-test_strategy.md`.
+- The likely lower layer is the provider subscription and Gateway tests of NanoCore.

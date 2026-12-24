@@ -14,13 +14,9 @@ timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20261002-remote_mcp_interface.md
-  - legacy:docs/specs/20260909-persistent_deployment_acceptance.md
-  - legacy:docs/specs/20260704-chat_mode_assistant.md
-  - legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md
-  - unresolved:docs/core/protocol.md
-  - legacy:docs/specs/20260703-storage_layout_record_ownership.md
-  - legacy:docs/specs/20260909-thread_visibility_and_sharing.md
+  - A-IDN-28
+  - A-PRT-48
+  - A-POL-111
 ---
 
 ## Intent

@@ -14,11 +14,8 @@ timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md
-  - legacy:docs/specs/20260802-nanohost_runtime_and_transport.md
-  - legacy:docs/specs/20260708-container_image_packaging.md
+  - unresolved:docs/core/evidence.md
   - unresolved:docs/core/vault.md
-  - legacy:docs/specs/20260628-web_product_surface_projection.md
 ---
 
 ## Intent
@@ -59,4 +56,4 @@ The stage manager does not change the deployment in order to make the review pas
 - An environment failure means the deployment cannot be read before a product result exists.
 - A tool failure means the administrator client fails on its own.
 - An inconclusive result means a required read was never witnessed.
-- The likely lower layer is the readiness tests in `legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md`.
+- The likely lower layer is the readiness and diagnostics tests of NanoCore.

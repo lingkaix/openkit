@@ -14,11 +14,7 @@ timeout_seconds: 900
 requires_real_provider: true
 requires_real_codex: false
 anchors:
-  - legacy:docs/specs/20260702-knowledge_store_governance_rules.md
-  - legacy:docs/specs/20260704-knowledge_manager_internal_agent_runtime.md
-  - legacy:docs/specs/20260703-knowledge_store_implementation.md
-  - legacy:docs/specs/20260704-chat_mode_assistant.md
-  - legacy:docs/specs/20260909-knowledge_notebook_editing.md
+  - unresolved:docs/core/knowledge.md
 ---
 
 ## Intent
