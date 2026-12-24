@@ -248,13 +248,15 @@ describe('a Workspace backup', () => {
   });
 
   it.each(['private', 'restricted'] as const)(
-    'keeps a %s Thread closed for the other members',
+    'gives a %s Thread back to its owner, and keeps it closed for the other members',
     async (kind) => {
       // A-POL-35, A-POL-52
       const threadId = closed[kind]();
-      const { workspaceId, member } = team;
+      const { workspaceId, owner, member } = team;
       const core = await resume();
       ok(await restore(core));
+      const own = await call(core, 'thread.read', { workspaceId, threadId }, owner.session);
+      expect(ok(own) && own.raw).toContain(threadId);
       const [thread] = content;
       expect((await call(core, thread!.operation, thread!.input, member.session)).status).toBe(200);
       const reply = await call(core, 'thread.read', { workspaceId, threadId }, member.session);

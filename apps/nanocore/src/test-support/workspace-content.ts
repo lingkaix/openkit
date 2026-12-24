@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { type Caller, type Core, ok, type Person, type Reply } from './core-process.js';
 
+/** The bytes of the imported file, which Core keeps in a file of their own. */
+export const IMPORTED_BYTES = 'Bytes osprey';
+
 /** One way in which a person reads one piece of accepted content back. */
 export interface ContentRead {
   /** What the content is to its author. */
@@ -219,7 +222,7 @@ export async function writeWorkspaceContent(
     await importFile(
       core,
       workspaceId,
-      { title: 'File nightjar', bytes: 'Bytes osprey' },
+      { title: 'File nightjar', bytes: IMPORTED_BYTES },
       author.session
     )
   );
