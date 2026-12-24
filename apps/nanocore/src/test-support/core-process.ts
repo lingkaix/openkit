@@ -318,6 +318,74 @@ export interface CoreStart {
   readonly shorterWaits?: { readonly overMs: number; readonly by: number };
 }
 
+const coverageFlush = fileURLToPath(new URL('./coverage-flush.mjs', import.meta.url));
+
+/**
+ * Environment of one Core process.
+ *
+ * When this run is counting coverage, the child receives that directory and a test-only import that
+ * flushes the main isolate. The import is appended so a clock or a shortened timer stays in front of it.
+ */
+export function coreProcessEnv(options: CoreStart, port: number): NodeJS.ProcessEnv {
+  const before = [
+    ...(options.daysLater ? [laterClock(options.daysLater)] : []),
+    ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
+  ];
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    TMPDIR: tmpdir(),
+    HOME: options.dataRoot,
+    OPENKIT_DATA_ROOT: options.dataRoot,
+    OPENKIT_CORE_MODE: options.mode ?? 'local',
+    OPENKIT_BIND_HOST: '127.0.0.1',
+    PORT: String(port),
+    ...(options.mode === 'server'
+      ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
+      : {}),
+    ...(before.length > 0
+      ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
+      : {}),
+    ...options.env,
+  };
+  if (process.env.NODE_V8_COVERAGE) env.NODE_V8_COVERAGE = process.env.NODE_V8_COVERAGE;
+  if (env.NODE_V8_COVERAGE) {
+    const flag = `--import=${coverageFlush}`;
+    env.NODE_OPTIONS = env.NODE_OPTIONS ? `${env.NODE_OPTIONS} ${flag}` : flag;
+  }
+  return env;
+}
+
+/**
+ * Asks a running Core to write the main isolate's coverage, then returns once that file is visible.
+ *
+ * A hard kill follows. Workers are another isolate and do not write on this signal. Two seconds with
+ * no file means this process contributes nothing.
+ */
+export async function flushChildCoverage(
+  child: ReturnType<typeof spawn>,
+  directory: string | undefined
+): Promise<void> {
+  if (!directory || child.exitCode !== null || child.signalCode !== null) return;
+  let before: Set<string>;
+  try {
+    before = new Set(await readdir(directory));
+  } catch {
+    before = new Set();
+  }
+  child.kill('SIGUSR2');
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    let names: string[] = [];
+    try {
+      names = await readdir(directory);
+    } catch {
+      names = [];
+    }
+    if (names.some((name) => name.endsWith('.json') && !before.has(name))) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 /**
  * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
  *
@@ -327,28 +395,10 @@ export async function startCore(options: CoreStart) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const app = await compiledCore(options.identified ?? false);
-  const before = [
-    ...(options.daysLater ? [laterClock(options.daysLater)] : []),
-    ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
-  ];
+  const childEnv = coreProcessEnv(options, port);
   const child = spawn(process.execPath, [join(app, 'dist', 'index.js')], {
     cwd: app,
-    env: {
-      PATH: process.env.PATH,
-      TMPDIR: tmpdir(),
-      HOME: options.dataRoot,
-      OPENKIT_DATA_ROOT: options.dataRoot,
-      OPENKIT_CORE_MODE: options.mode ?? 'local',
-      OPENKIT_BIND_HOST: '127.0.0.1',
-      PORT: String(port),
-      ...(options.mode === 'server'
-        ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
-        : {}),
-      ...(before.length > 0
-        ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
-        : {}),
-      ...options.env,
-    },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -417,7 +467,10 @@ export async function startCore(options: CoreStart) {
     /** Sends one raw request and reads the complete reply. */
     request,
     /** Ends the process without any shutdown work, as a power loss or a crash does. */
-    kill: () => end('SIGKILL'),
+    kill: async () => {
+      await flushChildCoverage(child, childEnv.NODE_V8_COVERAGE);
+      return end('SIGKILL');
+    },
     /** Ends the process through its ordinary shutdown. */
     stop: () => end('SIGTERM'),
     /** Calls one public JSON operation; every call is a new request unless the case names one. */

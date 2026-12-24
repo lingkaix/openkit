@@ -30,7 +30,11 @@ export default defineConfig({
     ...(slotWorkers > 0 ? { maxWorkers: slotWorkers } : {}),
     coverage: {
       exclude: ['dist/**', 'src/index.ts'],
-      provider: 'v8',
+      provider: 'custom',
+      customProviderModule: fileURLToPath(
+        new URL('./src/test-support/coverage-v8-core.mjs', import.meta.url)
+      ),
+      autoAttachSubprocess: true,
       thresholds: {
         lines: 70,
         functions: 70,
