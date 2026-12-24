@@ -717,6 +717,7 @@ test('the complete job graph stays enumerated and no checkout persists credentia
       'release-security',
       'attest-release-images',
       'image-security-diagnostic',
+      'release-outcome',
     ].sort()
   );
   for (const name of placementOwnedElsewhere)
@@ -998,6 +999,135 @@ test('tag verification runs after intentional ancestor skips only when all four 
   assert.equal(jobRuns(id, 'workflow_dispatch', stable, 'full', {}, status), false);
 });
 
+/**
+ * The result of each job of one push, walked through the whole graph. A condition without a status
+ * function also needs every ancestor to succeed, so one job that is skipped on purpose skips the
+ * rest of its chain. A failed or skipped need reaches a job only through its own condition.
+ */
+function pushJobResults(ref, outputs, failed) {
+  const results = {};
+  const ancestors = {};
+  const visit = (id) => {
+    if (results[id]) return;
+    const needs = [workflow.jobs[id].needs ?? []].flat();
+    needs.forEach(visit);
+    ancestors[id] = [...new Set(needs.flatMap((name) => [name, ...ancestors[name]]))];
+    const observed = Object.fromEntries(
+      needs.map((name) => [
+        name,
+        { result: results[name], outputs: results[name] === 'success' ? outputs : {} },
+      ])
+    );
+    const status = { ancestorSkipped: ancestors[id].some((name) => results[name] !== 'success') };
+    const runs = jobRuns(id, 'push', ref, '', observed, status);
+    results[id] = runs ? (id === failed ? 'failure' : 'success') : 'skipped';
+  };
+  Object.keys(workflow.jobs).forEach(visit);
+  return results;
+}
+
+const jobsWith = (results, wanted) =>
+  Object.keys(results)
+    .filter((id) => results[id] === wanted)
+    .toSorted();
+const publishingJobs = [
+  'publish-app-image',
+  'publish-container-images',
+  'github-release',
+  'verify-release',
+];
+
+test('a candidate tag publishes although the jobs of main are skipped, and any failure stops it', () => {
+  const candidate = { direct: 'false' };
+  const results = pushJobResults('refs/tags/v0.2.0-rc.7', candidate);
+  assert.deepEqual(jobsWith(results, 'skipped'), [
+    'app-image-admin-recovery',
+    'candidate-images',
+    'candidate-index',
+    'candidate-plan',
+    'candidate-publication',
+    'candidate-registry',
+    'direct-release-admission',
+    'image-security-diagnostic',
+    'pr-check',
+    'smoke-worker-images',
+    'web-e2e',
+  ]);
+  const proofs = jobsWith(results, 'success').filter(
+    (id) => ![...publishingJobs, 'release-outcome'].includes(id)
+  );
+  assert.equal(proofs.length, 20);
+  // The summary job l0-l2 runs always and fails in its own step when one of its parts failed.
+  for (const failed of proofs.filter((id) => !id.startsWith('l0-l2-'))) {
+    const stopped = pushJobResults('refs/tags/v0.2.0-rc.7', candidate, failed);
+    for (const id of publishingJobs) assert.equal(stopped[id], 'skipped', `${id} after ${failed}`);
+  }
+});
+
+test('a stable tag publishes from its admitted candidate and proves nothing again', () => {
+  const results = pushJobResults('refs/tags/v0.2.0', { direct: 'true' });
+  assert.deepEqual(jobsWith(results, 'success'), [
+    'attest-release-images',
+    'container-image-matrix',
+    'direct-release-admission',
+    'github-release',
+    'publish-app-image',
+    'publish-container-images',
+    'release-outcome',
+    'release-preflight',
+    'release-security',
+    'test-image',
+    'verify-release',
+  ]);
+});
+
+test('a main push proves the selected candidate and publishes nothing', () => {
+  const selected = { enabled: 'true', direct: 'false' };
+  const results = pushJobResults('refs/heads/main', selected);
+  for (const id of ['package-release-assets', 'qualify-nanohost', 'candidate-registry'])
+    assert.equal(results[id], 'success', id);
+  for (const id of [
+    'release-security',
+    'attest-release-images',
+    ...publishingJobs,
+    'release-outcome',
+  ])
+    assert.equal(results[id], 'skipped', id);
+  for (const failed of [
+    'nanohost-installer',
+    'l0-l2',
+    'nano-core-e2e',
+    'smoke',
+    'build-nanohost-arm64',
+  ])
+    assert.equal(
+      pushJobResults('refs/heads/main', selected, failed)['package-release-assets'],
+      'skipped',
+      failed
+    );
+});
+
+test('a tag run without a verified release fails', () => {
+  const job = workflow.jobs['release-outcome'];
+  for (const failed of [
+    'release-preflight',
+    'qualify-nanohost',
+    'github-release',
+    'verify-release',
+  ])
+    assert.equal(
+      pushJobResults('refs/tags/v0.2.0-rc.7', { direct: 'false' }, failed)['release-outcome'],
+      'success',
+      `the job runs after a failure of ${failed}`
+    );
+  const exit = (VERIFIED) =>
+    spawnSync('bash', ['-eo', 'pipefail', '-c', job.steps[0].run], { env: { VERIFIED } }).status;
+  assert.equal(job.steps[0].env.VERIFIED, '${{ needs.verify-release.result }}');
+  assert.equal(exit('success'), 0);
+  for (const result of ['skipped', 'failure', 'cancelled', ''])
+    assert.equal(exit(result), 1, result);
+});
+
 test('every main push runs the complete nonpublishing candidate gate without publishing', () => {
   assert.deepEqual(workflow.on.push.branches, ['main']);
   assert.equal(workflow.on.push['paths-ignore'], undefined);
@@ -1039,6 +1169,12 @@ test('every main push runs the complete nonpublishing candidate gate without pub
   const passed = { result: 'success' };
   const selected = {
     'test-image': passed,
+    'nanohost-installer': passed,
+    'l0-l2': passed,
+    'nano-core-e2e': passed,
+    smoke: passed,
+    'build-nanohost-amd64': passed,
+    'build-nanohost-arm64': passed,
     'candidate-plan': { ...passed, outputs: { enabled: 'true', direct: 'false' } },
     'release-preflight': { ...passed, outputs: { direct: 'false' } },
     'package-release-assets': passed,

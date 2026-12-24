@@ -139,6 +139,8 @@ function bindBom(bom, { kind, id, platform, sha, reference }) {
   };
   return bom;
 }
+/** Package coordinate of the reviewed Gateway binary, before its version. */
+const opaqueGatewayPurl = 'pkg:github/nvidia/openshell@';
 /** Reviewed opaque vendor bytes are version-searchable, never transitive completeness evidence. */
 export function addOpaqueGateway(bom, { release, platform }) {
   const target = release?.gateway?.targets?.[platform];
@@ -151,7 +153,7 @@ export function addOpaqueGateway(bom, { release, platform }) {
     !Array.isArray(bom?.components)
   )
     throw new SbomRefusal('Reviewed opaque Gateway identity required');
-  const purl = `pkg:github/nvidia/openshell@${release.version}?arch=${platform.split('/')[1]}`;
+  const purl = `${opaqueGatewayPurl}${release.version}?arch=${platform.split('/')[1]}`;
   if (bom.components.some((component) => component.purl === purl))
     throw new SbomRefusal('Opaque Gateway repeated');
   const component = {
@@ -237,7 +239,8 @@ export function assertSbom(bom, { kind, id, platform, sha, reference }) {
   )
     throw new SbomRefusal('Image SBOM omitted installed Node or OS inventory');
   if (kind === 'archive') {
-    const opaque = bom.components.filter((component) => component.name === 'openshell-gateway');
+    // The Gateway binary also lists its own crate `openshell-gateway`; only the vendor purl names the reviewed entry.
+    const opaque = packages.filter((component) => component.purl.startsWith(opaqueGatewayPurl));
     if (
       !packages.some((component) => component.purl.startsWith('pkg:cargo/')) ||
       opaque.length !== 1 ||
