@@ -1,32 +1,18 @@
 # `@openkit/models-dev-catalog`
 
-This package stores explicit `models.dev` API snapshots used by OpenKit releases.
+This package holds copies of the public model catalog of `https://models.dev`, so Core never contacts that site. NanoCore reads one snapshot, which `apps/nanocore/src/llm/logical-models.ts` names. The older ones stay as they are.
 
-The snapshots are vendored so NanoCore boot never depends on a live `models.dev` network request.
+- `snapshots/<date>/api.json` is the catalog.
+- `snapshots/<date>/metadata.json` says where and when it was read, its checksums, which provider templates use it, and how its prices compare with those of pi-ai.
+- `scripts/validate.mjs` checks the current snapshot against the provider templates and the installed pi-ai version. A price may differ only within the tolerance in the metadata, or when the metadata accepts the difference.
 
-The current snapshot is `2026-10-01`; its metadata reconciles NanoCore's exact pi-ai `0.99.2` dependency at the existing 5% price tolerance.
+## Refresh
 
-## Contents
+Refresh only as its own reviewed change, never at a start or in a test.
 
-- `snapshots/YYYY-MM-DD/api.json` stores the vendored API snapshot.
-- `snapshots/YYYY-MM-DD/metadata.json` records source URL, source project, fetch evidence, raw and formatted checksums, observed source revision, maintenance note, and provider-template mappings.
-- `scripts/validate.mjs` validates snapshot metadata, checksums, parseability, provider-template traceability, and the metadata-declared pi-ai price reconciliation scope.
+1. Read `https://models.dev/api.json` into a new `snapshots/<date>/`, format it, and write its `metadata.json`.
+2. Read the difference, and correct the provider templates when an ID changed.
+3. Change the version in `scripts/validate.mjs` and the path in NanoCore.
+4. Run `pnpm --filter @openkit/models-dev-catalog test`, the NanoCore tests and `pnpm check:repo`.
 
-## Refresh Procedure
-
-1. Create a new dated directory under `snapshots/YYYY-MM-DD/`.
-2. Fetch `https://models.dev/api.json` into a temporary file.
-3. Write the snapshot as formatted JSON to the new directory's `api.json`.
-4. Record `sourceUrl`, `sourceProject`, `version`, `refreshedAt`, exact fetch time, response ETag, raw and formatted checksums, the observed source revision, provider mappings, and a maintenance note in `metadata.json`.
-5. Review the snapshot diff before committing.
-6. Reconcile NanoCore provider templates when provider ids or starter model ids changed upstream.
-7. Update `metadata.json` `piAiReconciliation` when a provider family becomes pi-ai-routed or the pinned pi-ai version changes.
-8. Update `scripts/validate.mjs` if the current snapshot version changes.
-9. Run `pnpm --filter @openkit/models-dev-catalog test`, `pnpm --filter @openkit/nanocore test`, and `pnpm run check:repo`.
-
-Do not refresh this snapshot as part of normal boot or routine test execution.
-
-## Commands
-
-- `pnpm --filter @openkit/models-dev-catalog test`
-- `pnpm --filter @openkit/models-dev-catalog lint`
+A new pi-ai version needs a new price comparison in the metadata, also without a new snapshot.
