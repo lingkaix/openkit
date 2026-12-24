@@ -23,6 +23,7 @@ import {
   AuthoredAgentRuntimeSchema,
 } from '@openkit/config-schema';
 import { compareCodeUnits } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { HostImageObjectSpec, HostObjectStatus } from '@openkit/worker-protocol';
 import { type ParseError, parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
@@ -504,6 +505,22 @@ export function createWorkerEnvironmentPreparation(
     return job;
   }
 
+  /** Tells the operator about a preparation that does not go on. The next start of Core tries it again. */
+  function notContinued(error: unknown, subject: { workspaceId: string; turnId?: string }): void {
+    if (!shutdown?.aborted)
+      logRedactedErrorCause('worker_environment_preparation_not_continued', error, subject);
+  }
+
+  function continueInBackground(
+    pending: PendingWorkerEnvironmentPreparation,
+    waitForHost: boolean
+  ): void {
+    const { workspaceId, turnId } = pending;
+    startContinuation(pending, waitForHost).catch((error) =>
+      notContinued(error, { workspaceId, turnId })
+    );
+  }
+
   async function runContinuation(
     pending: PendingWorkerEnvironmentPreparation,
     waitForHost: boolean
@@ -629,7 +646,9 @@ export function createWorkerEnvironmentPreparation(
             ? { code: 'worker_release_incompatible', message: error.message }
             : { code: 'effect_failed', message: 'Worker environment preparation failed.' },
         signal: shutdown,
-      }).catch(() => {});
+      }).catch((failure) =>
+        notContinued(failure, { workspaceId: pending.workspaceId, turnId: pending.turnId })
+      );
     }
   }
 
@@ -649,7 +668,7 @@ export function createWorkerEnvironmentPreparation(
       });
       if (existing.status === 'replayed') {
         if (existing.pending && !continuations.has(existing.accepted.turnId)) {
-          void startContinuation(existing.pending, false).catch(() => {});
+          continueInBackground(existing.pending, false);
         }
         return existing.accepted;
       }
@@ -709,9 +728,9 @@ export function createWorkerEnvironmentPreparation(
           hasResolvedArtifact: false,
           originalAuth: credentialRef,
         };
-        void startContinuation(pending, false).catch(() => {});
+        continueInBackground(pending, false);
       } else if (accepted.pending && !continuations.has(accepted.turnId)) {
-        void startContinuation(accepted.pending, false).catch(() => {});
+        continueInBackground(accepted.pending, false);
       }
       return { workspaceId: accepted.workspaceId, turnId: accepted.turnId };
     },
@@ -735,7 +754,7 @@ export function createWorkerEnvironmentPreparation(
       if (!observed) return undefined;
       if (observed.state === 'pending') {
         if (!continuations.has(input.turnId)) {
-          void startContinuation(observed.resume, true).catch(() => {});
+          continueInBackground(observed.resume, true);
         }
         return { state: 'pending' };
       }
@@ -879,12 +898,11 @@ export function createWorkerEnvironmentPreparation(
             workspaceId,
             shutdown
           );
-        } catch {
+        } catch (error) {
+          notContinued(error, { workspaceId });
           continue;
         }
-        for (const pending of pendingList) {
-          void startContinuation(pending, true).catch(() => {});
-        }
+        for (const pending of pendingList) continueInBackground(pending, true);
       }
     },
   };

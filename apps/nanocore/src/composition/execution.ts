@@ -1049,7 +1049,10 @@ export function createExecutionModule(
             targets.map((target) => target.dbKey.slice('workspace:'.length))
           )
         )
-        .catch(() => {});
+        .catch((error) => {
+          if (!shutdown.aborted)
+            logRedactedErrorCause('worker_environment_preparations_not_resumed', error, {});
+        });
     },
     stop: async () => {
       unsubscribeStoragePurgeObserved?.();

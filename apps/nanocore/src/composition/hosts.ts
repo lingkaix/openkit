@@ -1,3 +1,4 @@
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   createNanoHostOperationImplementations,
   type NanoHostAdministratorEnroll,
@@ -585,8 +586,9 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
             physicalEpoch: target.physicalEpoch,
           });
         }
-      } catch {
-        // Held or absent NanoHost storage stays closed; no boot lease can be armed.
+      } catch (error) {
+        // The storage of the Hosts stays closed, so nothing about the Host can be proved now.
+        logRedactedErrorCause('nanohost_boot_lease_not_armed', error, {});
       }
     },
     stop: async () => {
