@@ -156,15 +156,20 @@ export async function getTurnFilesKeeper(
 }
 
 /**
- * Reads whether one Turn ended, and which traces hold what it was given of Knowledge. The traces are
- * null when nobody knows them, which is not the same as none.
+ * Reads whether one Turn ended, and which traces hold what it was given of Knowledge. A Turn from
+ * before the list has null, and so has one that lost it. Neither says that it was given nothing.
  */
 export async function getTurnKnowledge(
   scope: HistoryScope,
   turnId: string
-): Promise<{ readonly isEnded: boolean; readonly traces: TurnRead['knowledgeTraces'] }> {
-  const { knowledgeTraces, turn } = await readTurn(scope, turnId, false);
-  return { isEnded: isSealedTurnTerminal(turn.status), traces: knowledgeTraces };
+): Promise<{
+  readonly isEnded: boolean;
+  readonly isLost: boolean;
+  readonly traces: TurnRead['knowledgeTraces'];
+}> {
+  const { isKnowledgeLost, knowledgeTraces, turn } = await readTurn(scope, turnId, false);
+  const isEnded = isSealedTurnTerminal(turn.status);
+  return { isEnded, isLost: isKnowledgeLost, traces: knowledgeTraces };
 }
 
 async function readTurn(

@@ -39,11 +39,6 @@ export function conversationAnswerId(turnId: string): string {
   return deriveEntityId('it', ['assistant-answer', turnId]);
 }
 
-/** The Item that tells that a conversation goes on without its earlier answers. */
-export function contextRestartId(turnId: string): string {
-  return deriveEntityId('it', ['context-restart', turnId]);
-}
-
 /** Whether the Personal Assistant has answered in a Thread before. */
 export function hasAssistantAnswer(tx: StorageReadTx, turns: readonly TurnRow[]): boolean {
   return turns.some(

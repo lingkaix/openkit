@@ -18,14 +18,15 @@ import { page } from '../test-support/workspace-content.js';
 
 /*
  * A-POL-59, A-POL-123: an answer of the Assistant rests on every page that the Knowledge Manager was
- * given for it, whether the answer names the page or not. When one of them is withdrawn, no later run
- * gets that answer again, or anything that repeats it. What was published stays, and the
- * conversation goes on.
+ * given for it, whether the answer names the page or not. What was published stays in the
+ * conversation. When one of these pages is changed or withdrawn, every later run is told which page.
+ *
+ * A-POL-121, A-POL-122: a run that is still going on does not publish an answer on a page that
+ * somebody else changed or withdrew meanwhile.
  */
 
 const MARKER = 'violet-lantern-51';
 const QUESTION = 'Where is the violet lantern?';
-const RESTART = 'Earlier answers are not used any more';
 
 // biome-ignore lint/suspicious/noExplicitAny: Records are read by their documented members.
 type Any = any;
@@ -88,6 +89,8 @@ const deletePage = async (id: string) =>
     expectedContentDigest: await digestOf(id),
     confirmRemoval: true,
   });
+const editPage = (id: string, body: string) =>
+  change('update', { changes: [{ path: `${id}.md`, content: written('Violet lantern', body) }] });
 const writeOverview = (...lines: string[]) =>
   change('update', {
     changes: [
@@ -159,9 +162,12 @@ async function say(
   });
   return { response, results, seen: seen.join('\n') };
 }
+/** What the model was told about the Knowledge behind its earlier answers, or null. */
+const toldOf = (seen: string): Any => {
+  const [, told] = /<earlier_knowledge>(.*?)<\/earlier_knowledge>/.exec(seen) ?? [];
+  return told ? JSON.parse(JSON.parse(`"${told}"`)) : null;
+};
 const items = async (): Promise<Any[]> => ok(await call('thread.items', { threadId })).items;
-const restarts = async () => (await items()).filter(({ title }) => title === RESTART);
-
 const publishedWith = async (words: string) =>
   (await items()).filter(({ text }) => text?.includes(words));
 
@@ -181,40 +187,38 @@ async function remember(pageId: string, body: string, title = 'Violet lantern') 
   ok(await core.call('memory.create', input, session));
 }
 
+/** Corrects a page of the Memory of the person. */
+async function correctMemory(pageId: string, body: string) {
+  const { session, userId } = team.owner;
+  const { notebookRevision: baseRevision } = ok(await core.call('memory.list', {}, session));
+  const content = page('Violet lantern', body, { kind: 'user', userId });
+  const input = { baseRevision, pageId, content, summary: 'Correct it.' };
+  ok(await core.call('memory.update', input, session));
+}
+
+const ANSWER = `The place is ${MARKER}.`;
+const LANTERN = `The violet lantern is ${MARKER}.`;
+const FOUND = { cites: 'found', query: 'violet lantern' } as const;
+
 /** Has the Assistant answer a question from Knowledge. */
 async function answerFrom(managed: Managed, tool = 'knowledge_ask') {
   const calls = [[tool, { question: QUESTION }]] as const;
-  const { response, results } = await say(QUESTION, `The place is ${MARKER}.`, { calls, managed });
+  const { response, results } = await say(QUESTION, ANSWER, { calls, managed });
   ok(response);
   expect(results[0]).toMatchObject({ citations: [expect.anything()] });
 }
 
-describe('A-POL-59, A-POL-123: an answer whose Knowledge was withdrawn reaches no later run', () => {
-  const lantern = `The violet lantern is ${MARKER}.`;
-  const found = { cites: 'found', query: 'violet lantern' } as const;
-
-  const cases: Record<string, () => Promise<() => Promise<unknown>>> = {
-    'the overview line that it cited was replaced': async () => {
-      await writeOverview(lantern);
-      await answerFrom({ cites: 'overview' });
-      return () => writeOverview('The violet lantern is lost.');
-    },
-    'the overview line that it used and did not cite was removed': async () => {
-      await writeOverview(lantern, 'The shelves hold spare rope.');
-      await addPage('shelf', 'The violet lantern stands on a shelf.');
-      await answerFrom(found);
-      return () => writeOverview('The shelves hold spare rope.');
-    },
+describe('A-POL-59, A-POL-123: an answer stays, and the model is told what changed behind it', () => {
+  type Change = () => Promise<{ change: () => Promise<unknown>; page: object }>;
+  const lantern = { notebook: 'workspace', pageId: 'lantern' };
+  const cases: Record<string, Change> = {
     'the page that it found was deleted': async () => {
-      await addPage('lantern', lantern);
-      await answerFrom(found);
-      return () => deletePage('lantern');
-    },
-    'the page that it found has another text': async () => {
-      await addPage('lantern', lantern);
-      await answerFrom(found);
-      const content = written('Violet lantern', 'Nobody knows the place.');
-      return () => change('update', { changes: [{ path: 'lantern.md', content }] });
+      await addPage('lantern', LANTERN);
+      await answerFrom(FOUND);
+      return {
+        change: () => deletePage('lantern'),
+        page: { ...lantern, state: 'withdrawn' },
+      };
     },
     'the conversation that the page rests on was closed': async () => {
       const { owner } = team;
@@ -222,19 +226,22 @@ describe('A-POL-59, A-POL-123: an answer whose Knowledge was withdrawn reaches n
         await call('thread.create', { name: 'Search', visibility: 'workspace' })
       );
       const { turnId } = ok(
-        await call('thread.message-append', { threadId: source, text: lantern })
+        await call('thread.message-append', { threadId: source, text: LANTERN })
       );
-      await addPage('lantern', lantern, [`turn:${turnId}`]);
-      await answerFrom(found);
-      return () => restrictThread(core, workspaceId, owner, { target: source, readers: [] });
+      await addPage('lantern', LANTERN, [`turn:${turnId}`]);
+      await answerFrom(FOUND);
+      return {
+        change: () => restrictThread(core, workspaceId, owner, { target: source, readers: [] }),
+        page: { ...lantern, state: 'withdrawn' },
+      };
     },
     'the person forgot the page of their Memory': async () => {
       const { session } = team.owner;
       const memory = async () => ok(await core.call('memory.list', {}, session));
       const pageId = `lantern-${randomUUID()}`;
-      await remember(pageId, lantern);
-      await answerFrom(found, 'memory_ask');
-      return async () => {
+      await remember(pageId, LANTERN);
+      await answerFrom(FOUND, 'memory_ask');
+      const change = async () => {
         const { notebookRevision, pages } = await memory();
         const { digest } = pages.find(({ id }: Any) => id === pageId);
         const requestId = randomUUID();
@@ -251,114 +258,160 @@ describe('A-POL-59, A-POL-123: an answer whose Knowledge was withdrawn reaches n
         );
         ok(await call('memory.forget', { threadId: asked.threadId, pendingRequestId }, requestId));
       };
+      return { change, page: { notebook: 'user', pageId, state: 'withdrawn' } };
+    },
+    'the page has another text': async () => {
+      await addPage('lantern', LANTERN);
+      await answerFrom(FOUND);
+      return {
+        change: () => editPage('lantern', 'Nobody knows the place.'),
+        page: { ...lantern, state: 'changed' },
+      };
+    },
+    'a line of the overview was replaced': async () => {
+      await writeOverview(LANTERN);
+      await answerFrom({ cites: 'overview' });
+      return {
+        change: () => writeOverview('The violet lantern is lost.'),
+        page: { notebook: 'workspace', pageId: 'index', state: 'changed' },
+      };
+    },
+    'the person corrected their Memory': async () => {
+      const pageId = `lantern-${randomUUID()}`;
+      await remember(pageId, LANTERN);
+      await answerFrom(FOUND, 'memory_ask');
+      return {
+        change: () => correctMemory(pageId, 'Nobody knows.'),
+        page: { notebook: 'user', pageId, state: 'changed' },
+      };
     },
   };
 
   it.each(Object.entries(cases))('%s', async (_name, arrange) => {
-    const withdraw = await arrange();
-    // A later answer can repeat an earlier one, and then no page stands beside it.
-    const repeated = await say('Say it again.', `Again, ${MARKER}.`);
-    expect(repeated.seen).toContain(MARKER);
-    await withdraw();
-
-    const third = await say('What did you find?', 'I have to look again.');
-    expect(ok(third.response).turn.status).toBe('completed');
-    expect(third.seen).not.toContain(MARKER);
-    expect(third.seen).toContain(QUESTION);
-    expect(await restarts()).toMatchObject([{ type: 'status', status: 'completed' }]);
-
-    const fourth = await say('Go on.', 'Done.');
-    ok(fourth.response);
-    expect(fourth.seen).not.toContain(MARKER);
-    expect(fourth.seen).toContain('I have to look again.');
-    expect(await restarts()).toHaveLength(1);
-    // What was published stays where it is.
-    expect(await publishedWith(MARKER)).toHaveLength(2);
-  });
-
-  it('gives it back neither by its words nor by its place, and still finds what the person said', async () => {
-    await writeOverview(lantern);
-    await answerFrom({ cites: 'overview' });
-    const published = await items();
-    await writeOverview('The violet lantern is lost.');
-    const range = {
-      threadId,
-      firstItemId: published[0].id,
-      lastItemId: published.at(-1).id,
-    };
-    const { response, results, seen } = await say('What did you find?', 'Nothing.', {
+    const { change, page: changed } = await arrange();
+    const before = await say('Say it again.', 'As I said.');
+    expect(toldOf(before.seen)).toBeNull();
+    await change();
+    const [first] = await items();
+    const range = { threadId, firstItemId: first.id, lastItemId: (await items()).at(-1).id };
+    const next = await say('What did you find?', 'I look again.', {
       calls: [
-        ['thread_history_read', { query: 'violet', limit: 20 }],
+        ['thread_history_read', { query: 'place', limit: 20 }],
         ['thread_history_read', { range, limit: 20 }],
       ],
     });
-    ok(response);
-    expect(seen).not.toContain(MARKER);
-    const said = [{ text: QUESTION, type: 'user-message' }];
-    expect(results).toMatchObject([{ items: said }, { items: said }]);
-  });
-
-  it('refuses the run in which the page changes, and answers the next message', async () => {
-    await addPage('lantern', lantern);
-    await answerFrom(found);
-    let calls = 0;
-    provider.answer = async () => {
-      calls += 1;
-      if (calls === 1) await deletePage('lantern');
-      return calls === 1
-        ? use('thread_history_read', { query: 'nothing' })
-        : { text: `Still ${MARKER}.` };
-    };
-    const during = await call('conversation.submit', {
-      threadId,
-      targetRef: 'internal-role:assistant',
-      input: 'Repeat it.',
+    expect(ok(next.response).turn.status).toBe('completed');
+    expect(next.seen).toContain(ANSWER);
+    expect(toldOf(next.seen)).toMatchObject({
+      answers: [{ answerBeginsWith: ANSWER, pages: [changed] }],
+      isComplete: true,
     });
-    expect(during.status).toBe(502);
-    expect(calls).toBe(1);
-    const next = await say('And now?', 'I have to look again.');
-    ok(next.response);
-    expect(next.seen).not.toContain(MARKER);
+    const answer = { text: ANSWER, knowledge: { pages: [changed] } };
+    expect(next.results).toMatchObject([
+      { items: expect.arrayContaining([expect.objectContaining(answer)]) },
+      { items: expect.arrayContaining([expect.objectContaining(answer)]) },
+    ]);
+    // Each later run is told, and what was published stays where it is.
+    const later = await say('Go on.', 'Done.');
+    expect(toldOf(later.seen).answers).toHaveLength(1);
+    expect(await publishedWith(MARKER)).toHaveLength(1);
   });
 });
 
-describe('A-POL-122: what a run was given itself', () => {
-  const lantern = `The violet lantern is ${MARKER}.`;
-  const found = { cites: 'found', query: 'violet lantern' } as const;
-
-  it('is checked before its answer is published', async () => {
-    await addPage('lantern', lantern);
+describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => {
+  /**
+   * Has the Assistant ask for the page, changes something, and lets the model answer.
+   *
+   * @param replies What the model says after the change, in turn.
+   */
+  async function answerWhile(
+    change: () => Promise<unknown>,
+    replies: readonly ReturnType<typeof use>[] | readonly { text: string }[],
+    managed: Managed = FOUND
+  ) {
+    const seen: string[] = [];
+    let step = 0;
     provider.answer = async (request) => {
-      if (isManager(request)) return manager(request, found);
-      if (lastToolResult(request) === undefined)
-        return use('knowledge_ask', { question: QUESTION });
-      expect(request.raw).toContain(MARKER);
-      await deletePage('lantern');
-      return { text: `The place is ${MARKER}.` };
+      if (isManager(request)) return manager(request, managed);
+      step += 1;
+      if (step === 1) return use('knowledge_ask', { question: QUESTION });
+      if (step === 2) await change();
+      seen.push(request.raw);
+      return replies[step - 2] as Any;
     };
     const target = { threadId, targetRef: 'internal-role:assistant' };
-    const during = await call('conversation.submit', { ...target, input: QUESTION });
-    expect(during.status).toBe(502);
+    const response = await call('conversation.submit', { ...target, input: QUESTION });
+    return { response, seen };
+  }
+  const REFUSED = { status: 409, body: { code: 'knowledge_changed' } };
+
+  it('has the model read again and answer in the same Turn', async () => {
+    await addPage('lantern', LANTERN);
+    const { response, seen } = await answerWhile(
+      () => editPage('lantern', 'The violet lantern was moved.'),
+      [
+        { text: ANSWER },
+        use('knowledge_ask', { question: QUESTION }),
+        { text: 'It was moved.' },
+      ] as Any
+    );
+    ok(response);
+    expect(seen).toHaveLength(3);
+    expect(seen[1]).toMatch(/changed after you got them: .{0,4}lantern/);
     expect(await publishedWith(MARKER)).toEqual([]);
-    const next = await say('And now?', 'I have to look again.');
-    ok(next.response);
-    expect(next.seen).not.toContain(MARKER);
+    expect(await publishedWith('It was moved.')).toHaveLength(1);
+    // The Turn was given both texts, so a later run is told about neither more nor less.
+    expect(toldOf((await say('And now?', 'As I said.')).seen).answers).toHaveLength(1);
   });
 
-  describe('and changed itself', () => {
-    const pageId = `lantern-${randomUUID()}`;
-    const isMaintainer = (request: ModelRequest) =>
-      toolNames(request).includes('knowledge_notebook_edit');
-    /** Asks for the page, has it corrected, and then answers. */
-    async function correct(meanwhile: () => Promise<unknown>, pageId: string) {
+  it('refuses the answer when the model does not read again, and names the page', async () => {
+    await addPage('lantern', LANTERN);
+    const { response, seen } = await answerWhile(
+      () => editPage('lantern', 'It was moved.'),
+      [{ text: ANSWER }, { text: ANSWER }]
+    );
+    expect(response).toMatchObject(REFUSED);
+    expect(response.body.error ?? response.body.message).toContain('"lantern"');
+    expect(seen).toHaveLength(2);
+    expect(await publishedWith(MARKER)).toEqual([]);
+  });
+
+  it('refuses the answer at once when the page is gone, and answers the next message', async () => {
+    await addPage('lantern', LANTERN);
+    const { response, seen } = await answerWhile(() => deletePage('lantern'), [{ text: ANSWER }]);
+    expect(response).toMatchObject(REFUSED);
+    expect(seen).toHaveLength(1);
+    expect(await publishedWith(MARKER)).toEqual([]);
+    ok((await say('And now?', 'I have to look again.')).response);
+  });
+
+  it('is no reason when the page stands only behind an earlier answer', async () => {
+    await addPage('lantern', LANTERN);
+    await answerFrom(FOUND);
+    let step = 0;
+    provider.answer = async () => {
+      step += 1;
+      if (step === 1) return use('thread_history_read', { query: 'place' });
+      await deletePage('lantern');
+      return { text: 'I read that.' };
+    };
+    const target = { threadId, targetRef: 'internal-role:assistant' };
+    ok(await call('conversation.submit', { ...target, input: 'What did you say?' }));
+  });
+
+  describe('by the run itself', () => {
+    /** Asks for the page of the Memory, has it corrected, and then answers. */
+    async function correct(pageId: string, meanwhile: () => Promise<unknown>) {
       const steps = [
         use('memory_ask', { question: QUESTION }),
         use('memory_tell', { content: 'The violet lantern hangs in the hall.' }),
       ];
+      const isMaintainer = (request: ModelRequest) =>
+        toolNames(request).includes('knowledge_notebook_edit');
       let done = 0;
       let edits = 0;
       provider.answer = async (request) => {
-        if (isManager(request)) return manager(request, found);
+        if (isManager(request)) return manager(request, FOUND);
         if (isMaintainer(request)) {
           edits += 1;
           const path = `${pageId}.md`;
@@ -373,8 +426,10 @@ describe('A-POL-122: what a run was given itself', () => {
         const step = steps[done];
         done += 1;
         if (step) return step;
-        expect(lastToolResult(request)).toMatchObject({ outcome: 'published' });
-        await meanwhile();
+        if (done === 3) {
+          expect(lastToolResult(request)).toMatchObject({ outcome: 'published' });
+          await meanwhile();
+        }
         return { text: `It is not ${MARKER} any more.` };
       };
       return call('conversation.submit', {
@@ -382,59 +437,50 @@ describe('A-POL-122: what a run was given itself', () => {
       });
     }
 
-    it('is no reason to refuse its answer', async () => {
-      await remember(pageId, lantern);
-      await answerFrom(found, 'memory_ask');
-      ok(await correct(async () => {}, pageId));
+    it('is no reason to refuse its answer, and one when somebody changes it once more', async () => {
+      const pageId = `lantern-${randomUUID()}`;
+      await remember(pageId, LANTERN);
+      ok(await correct(pageId, async () => {}));
       expect(await publishedWith('any more')).toHaveLength(1);
-    });
-
-    it('is one when somebody changes the page once more', async () => {
-      const later = `${pageId}-later`;
-      await remember(later, lantern);
-      const { session, userId } = team.owner;
-      const refused = await correct(async () => {
-        const { notebookRevision: baseRevision } = ok(await core.call('memory.list', {}, session));
-        const content = page('Violet lantern', 'Nobody knows.', { kind: 'user', userId });
-        const input = { baseRevision, pageId: later, content, summary: 'Nobody knows.' };
-        ok(await core.call('memory.update', input, session));
-      }, later);
-      expect(refused.status).toBe(502);
-      expect(await publishedWith('any more')).toEqual([]);
+      await correctMemory(pageId, LANTERN);
+      const refused = await correct(pageId, () => correctMemory(pageId, 'Nobody knows.'));
+      expect(refused).toMatchObject(REFUSED);
+      expect(await publishedWith('any more')).toHaveLength(1);
     });
   });
 });
 
 describe('A-POL-59: the record of what a Turn was given', () => {
-  const lose: Record<string, (records: string) => () => void> = {
-    'is lost': (records) => {
-      renameSync(records, `${records}-lost`);
-      return () => renameSync(`${records}-lost`, records);
-    },
+  const lose: Record<string, (records: string) => void> = {
+    'is lost': (records) => renameSync(records, `${records}-lost`),
     'says something else': (records) => {
       const [name] = readdirSync(records);
       const path = join(records, name as string);
       const text = readFileSync(path, 'utf8');
       writeFileSync(path, JSON.stringify({ ...JSON.parse(text), selected: [] }));
-      return () => writeFileSync(path, text);
     },
   };
+  const unchecked = {
+    answers: [{ answerBeginsWith: ANSWER, sourcesCannotBeChecked: true }],
+    isComplete: true,
+  };
 
-  it.each(Object.entries(lose))('refuses the next run when it %s', async (_name, damage) => {
-    await writeOverview(`The violet lantern is ${MARKER}.`);
+  it.each(Object.entries(lose))('goes on and says so when it %s', async (_name, damage) => {
+    await writeOverview(LANTERN);
     await answerFrom({ cites: 'overview' });
-    const putBack = damage(recordsOf((await items()).at(-1)));
-    const refused = await say('Repeat it.', 'As I said.');
-    expect(refused.response.status).toBe(502);
-    expect(refused.seen).toBe('');
-    putBack();
-    const next = await say('Repeat it.', 'As I said.');
+    damage(recordsOf((await items()).at(-1)));
+    const next = await say('Repeat it.', 'As I said.', {
+      calls: [['thread_history_read', { query: 'place' }]],
+    });
     ok(next.response);
-    expect(next.seen).toContain(`The place is ${MARKER}.`);
+    expect(toldOf(next.seen)).toMatchObject(unchecked);
+    expect(next.results).toMatchObject([
+      { items: [{ text: ANSWER, knowledge: { sourcesCannotBeChecked: true } }] },
+    ]);
   });
 
   it('holds in a restored Workspace, and is no part of an export', async () => {
-    await writeOverview(`The violet lantern is ${MARKER}.`);
+    await writeOverview(LANTERN);
     await answerFrom({ cites: 'overview' });
     const administer = (operation: string, input: object = {}) =>
       core.call(operation, { workspaceId, ...input }, team.administrator.session);
@@ -445,7 +491,7 @@ describe('A-POL-59: the record of what a Turn was given', () => {
       .map((entry) => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
       .join('\n');
     expect(exported).toContain((await items())[0].turnId);
-    expect(exported).toContain(`The place is ${MARKER}.`);
+    expect(exported).toContain(ANSWER);
     expect(exported).not.toMatch(/knowledgeTraces|turn-knowledge/);
 
     const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
@@ -455,47 +501,47 @@ describe('A-POL-59: the record of what a Turn was given', () => {
     ok(await administer('workspace.backup-restore', { backupId, acknowledgeLostSafety: true }));
     const next = await say('Repeat it.', 'As I said.');
     ok(next.response);
-    expect(next.seen).toContain(`The place is ${MARKER}.`);
+    expect(toldOf(next.seen)).toBeNull();
     const records = recordsOf((await items())[0]);
     renameSync(records, `${records}-lost`);
-    expect((await say('Repeat it.', 'As I said.')).response.status).toBe(502);
+    expect(toldOf((await say('Repeat it.', 'As I said.')).seen)).toMatchObject(unchecked);
   });
 });
 
-describe('A-POL-123: an answer whose Knowledge still holds stays in the conversation', () => {
-  const keeps = async () => {
+describe('A-POL-123: a run is told nothing while the Knowledge behind the answers holds', () => {
+  const holds = async () => {
     const next = await say('Repeat it.', 'As I said.');
     ok(next.response);
-    expect(next.seen).toContain(`The place is ${MARKER}.`);
-    expect(await restarts()).toEqual([]);
+    expect(next.seen).toContain(ANSWER);
+    expect(toldOf(next.seen)).toBeNull();
   };
 
   it('when the overview got another line', async () => {
-    await writeOverview(`The violet lantern is ${MARKER}.`);
+    await writeOverview(LANTERN);
     await answerFrom({ cites: 'overview' });
-    await writeOverview('The amber bell is new.', `The violet lantern is ${MARKER}.`);
-    await keeps();
+    await writeOverview('The amber bell is new.', LANTERN);
+    await holds();
   });
 
   it('whatever the answer of the Knowledge Manager looks like', async () => {
-    await writeOverview(`The violet lantern is ${MARKER}.`);
+    await writeOverview(LANTERN);
     await answerFrom({ cites: 'overview', answer: `${MARKER}\n\nSources: see the handbook` });
-    await keeps();
+    await holds();
   });
 
   it('when the record of other work cannot be read', async () => {
-    await writeOverview(`The violet lantern is ${MARKER}.`);
+    await writeOverview(LANTERN);
     await answerFrom({ cites: 'overview' });
     provider.answer = (request) => manager(request, { cites: 'overview' });
     const other = ok(await call('knowledge.ask', { question: QUESTION }));
     const records = recordsOf(other);
     for (const name of readdirSync(records)) writeFileSync(join(records, name), 'damaged');
-    await keeps();
+    await holds();
   });
 
   it('when it used no Knowledge at all', async () => {
-    ok((await say('Hello.', `The place is ${MARKER}.`)).response);
+    ok((await say('Hello.', ANSWER)).response);
     await writeOverview('The violet lantern is lost.');
-    await keeps();
+    await holds();
   });
 });

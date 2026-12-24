@@ -13,7 +13,7 @@ supersedes: none
 
 ## Question
 
-What a Turn was given of Knowledge is recorded in files, the [retrieval traces](20261224-turn_records_the_knowledge_it_was_given.md). A file can be lost. A folder without files then looks like a Turn that was given nothing, and a withdrawn answer goes into the next run. How does Core know that a trace is missing?
+What a Turn was given of Knowledge is recorded in files, the [retrieval traces](20261224-turn_records_the_knowledge_it_was_given.md). A file can be lost. A folder without files then looks like a Turn that was given nothing, and the next run is not told that a page behind the answer was withdrawn. How does Core know that a trace is missing?
 
 ## Options
 
@@ -30,9 +30,10 @@ Engineering Doctrine D-P5, D-P6 and D-P15. Core anchors A-POL-59 and A-POL-123; 
 
 - The stored record of a Turn has `knowledgeTraces`: the id and the digest of each of its retrieval traces. A new Turn has an empty list, so "was given nothing" is a stored fact.
 - Core stores the trace, then names it on the live Turn, and only then gives the pages to a model or a Worker. When one of these steps fails, nothing is given.
-- Every reader takes the named files alone. A file that is lost or has other bytes is an error. A file that no Turn names was never given.
-- Every Turn with the list requires the new registered feature `openkit.turn-knowledge.v1`, also when the list is empty, and no other Turn does. A Core that does not know the feature refuses the Turn. A Turn with the feature and without the list is damaged, and it is refused.
-- A Turn without both comes from before this change, and nobody knows what it was given. Its answer is used no more than one whose Knowledge was withdrawn: the conversation goes on with a restart, whose Item says that the earlier answers are from before an update and that their sources cannot be checked, and `thread.history.read` leaves out that answer and those that follow it.
+- Every reader takes the named files alone. A file that is lost or has other bytes never reads as nothing given. A file that no Turn names was never given.
+- Every Turn with the list requires the new registered feature `openkit.turn-knowledge.v1`, also when the list is empty, and no other Turn does. A Core that does not know the feature refuses the Turn. A list without the feature is refused too.
+- A Turn with the feature and without the list lost it. Like a lost file, that is a fault of the storage and no reason to refuse a conversation: Core logs it, a later run is told that the sources of the answer cannot be checked, and a backup names what is lost. Such a Turn takes no new trace.
+- A Turn without both comes from before this change. Its conversation goes on as before, and nobody is told anything about it. No stored data is converted.
 - The list is private. It is no part of the public Turn or of an event. An export says what happened and carries neither the list nor the feature. A backup carries both, and names a trace that is lost.
 
 ## Premises
@@ -48,4 +49,4 @@ Engineering Doctrine D-P5, D-P6 and D-P15. Core anchors A-POL-59 and A-POL-123; 
 
 ## Reasoning
 
-The Turn owner is the only one that knows a Turn for certain, and it already writes its row in one transaction. The digest makes the file as good as a row, without a second copy of its content. A Turn from before this change has no list, also in a backup that is restored later. It never reads as a Turn that was given nothing, and its conversation stays usable without a conversion of the stored data.
+The Turn owner is the only one that knows a Turn for certain, and it already writes its row in one transaction. The digest makes the file as good as a row, without a second copy of its content. A Turn from before this change has no list, also in a backup that is restored later. The missing feature tells it from a Turn that lost its list.

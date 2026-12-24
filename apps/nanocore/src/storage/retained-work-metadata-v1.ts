@@ -317,7 +317,7 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
     /**
      * The retrieval traces that hold what this Turn was given of Knowledge. Each is named here before
      * the Turn gets anything of it, and a Turn starts with none. When the list is absent, nobody knows
-     * what the Turn was given.
+     * what the Turn was given: it is from before the list, or it lost it (`losesKnowledge`).
      */
     knowledgeTraces: z.array(StoredKnowledgeTraceV1Schema).optional(),
     runOccurrenceId: z.string().min(1).optional(),
@@ -340,18 +340,21 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
   )
   .refine(
     ({ knowledgeTraces, requiredFeatures }) =>
-      (requiredFeatures?.includes(TURN_KNOWLEDGE_FEATURE) ?? false) ===
-      (knowledgeTraces !== undefined),
-    {
-      message:
-        'A Turn that names its retrieval traces requires the feature, and no other Turn does.',
-    }
+      !knowledgeTraces || requiredFeatures?.includes(TURN_KNOWLEDGE_FEATURE),
+    { message: 'A Turn that names its retrieval traces requires the feature.' }
   )
   .refine(
     ({ knowledgeTraces = [] }) =>
       new Set(knowledgeTraces.map(({ id }) => id)).size === knowledgeTraces.length,
     { message: 'A Turn names each retrieval trace once.' }
   );
+
+/** Whether a Turn lost the list of its retrieval traces. The feature stays and says that it had one. */
+export const losesKnowledge = ({
+  knowledgeTraces,
+  requiredFeatures,
+}: Pick<z.infer<typeof StoredTurnRowV1Schema>, 'knowledgeTraces' | 'requiredFeatures'>): boolean =>
+  !knowledgeTraces && requiredFeatures?.includes(TURN_KNOWLEDGE_FEATURE) === true;
 
 /** Only public snapshots and receipts collapse the three started states. */
 export function projectTurnStatus(state: TurnState, reason?: unknown) {

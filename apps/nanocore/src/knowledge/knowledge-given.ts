@@ -1,10 +1,11 @@
 import { allocateEntityId } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { RetrieveKnowledgeRequestSchema } from '@openkit/protocol/retained';
 import { getTurnKnowledge, type WorkspaceHistoryScope } from '../runtime/work-history.js';
+import type { StoredKnowledgeTrace } from '../storage/retained-work-metadata-v1.js';
 import { readTurnRetrievalTraces } from '../storage/retrieval-traces.js';
 import { keepTrace, selectionFacts, type WorkspaceKnowledgeAsker } from './knowledge-retrieval.js';
 import { readMemoryPages } from './memory-pages.js';
-import { NotebookError } from './notebook-error.js';
 import {
   type NotebookPage,
   type NotebookPages,
@@ -14,7 +15,7 @@ import {
 import { readServerNotebookPages } from './server-knowledge-service.js';
 
 /*
- * The Knowledge that work was given, and whether it still holds.
+ * The Knowledge that work was given, and what became of it since.
  *
  * Every page that a model gets to answer running work is recorded on the Turn of that work when it is
  * given: a search records what it selects, and `recordGivenPages` records any other page. An answer
@@ -22,8 +23,12 @@ import { readServerNotebookPages } from './server-knowledge-service.js';
  * asks this record, and never the text of the answer. A maintenance run is no answer: it records only
  * its searches, on its own Turn.
  *
+ * An answer that was published stays in its conversation, also when a page behind it changes or is
+ * withdrawn. The model that builds on it is told which page that is. Only the answer of a run that is
+ * still going on waits for this: it is not published on a page that somebody else changed meanwhile.
+ *
  * The files of the record can be lost, so the Turn names each of them in its database (`keepTrace`). A
- * Turn that was given nothing names none, and a Turn whose record cannot be proven is an error.
+ * Turn that was given nothing names none. A lost record is told as one, and never reads as nothing.
  */
 
 /** One page that a Turn was given, with the bytes that it had then. */
@@ -54,21 +59,24 @@ export const givenPagesOf = (
  * Records pages that running work is given without a search. Call it before the work can use them.
  *
  * @param query The question or the words for which the work got them.
+ * @returns The ids of the new records.
  */
 export async function recordGivenPages(
   asker: Omit<WorkspaceKnowledgeAsker, 'assertCurrent' | 'toModel'>,
   query: string,
   pages: readonly GivenPage[]
-): Promise<void> {
+): Promise<readonly string[]> {
   const request = RetrieveKnowledgeRequestSchema.parse({ query });
+  const recorded: string[] = [];
   for (const pageScopeId of new Set(pages.map((page) => page.pageScopeId))) {
     const given = pages.filter((page) => page.pageScopeId === pageScopeId);
     const revisions = new Set(given.map(({ revision }) => revision));
     const [{ ownerKind, revision }] = given as [GivenPage];
     const notebook = { ownerKind, pageScopeId, revision: revisions.size === 1 ? revision : null };
+    const traceId = allocateEntityId('krt');
     await keepTrace(asker.scope, {
       ...selectionFacts(asker, notebook, request),
-      traceId: allocateEntityId('krt'),
+      traceId,
       selected: given.map((page) => ({
         reference: { scopeId: pageScopeId, objectId: page.id },
         revision: page.revision,
@@ -77,7 +85,9 @@ export async function recordGivenPages(
       })),
       excluded: [],
     });
+    recorded.push(traceId);
   }
+  return recorded;
 }
 
 /** A Turn, by the ids that lead to its record. */
@@ -86,13 +96,32 @@ export interface TurnPlace {
   readonly turnId: string;
 }
 
+/**
+ * What became of a page since work was given it. It names the page by its id alone: a new title is
+ * text that nobody has read yet.
+ */
+export interface PageChange {
+  readonly notebook: GivenPage['ownerKind'];
+  readonly pageId: string;
+  /** A withdrawn page was removed, or is not open any more to these readers or to a model. */
+  readonly state: 'changed' | 'withdrawn';
+}
+
+/** What one Turn was given, and what became of that since. */
+export interface TurnKnowledge {
+  readonly pages: readonly GivenPage[];
+  /** Pages that say something else now, each once. */
+  readonly changes: readonly PageChange[];
+  /** False when nobody can tell, because the record or a notebook cannot be read. */
+  readonly isChecked: boolean;
+}
+
 export type GivenKnowledge = ReturnType<typeof openGivenKnowledge>;
 
 /**
  * Reads what Turns were given, and compares it with the notebooks of this moment.
  *
- * The answers of these Turns are for `outputThreadId`, so what its readers may read counts. A record
- * or a notebook that cannot be read is an error, never an answer.
+ * The answers of these Turns are for `outputThreadId`, so what its readers may read counts.
  */
 export function openGivenKnowledge(
   history: WorkspaceHistoryScope,
@@ -100,27 +129,37 @@ export function openGivenKnowledge(
   userId: string
 ) {
   const { caller, dataRoot, owner, signal } = history;
+  const { workspaceId } = owner;
   /** Turns that ended get no new record, so each is read once. */
-  const given = new Map<string, readonly GivenPage[]>();
+  const ended = new Map<string, readonly GivenPage[] | null>();
   /** The notebooks as the last comparison met them. The next one reads only what changed. */
   const notebooks = new Map<GivenPage['ownerKind'], NotebookPages>();
   /** The revisions that the work itself published, in order. */
   const published = new Map<GivenPage['ownerKind'], string[]>();
 
-  async function givenTo({ threadId, turnId }: TurnPlace): Promise<readonly GivenPage[] | null> {
-    const known = given.get(turnId);
-    if (known) return known;
-    const { isEnded, traces: named } = await getTurnKnowledge(history, turnId);
-    if (!named) return null;
+  const read = {
+    workspace: () => readNotebookPages(history, outputThreadId),
+    server: () => readServerNotebookPages(history),
+    user: () => readMemoryPages({ caller, dataRoot, signal, userId }),
+  };
+  async function readNotebooks(pages: readonly GivenPage[]): Promise<void> {
+    for (const ownerKind of new Set(pages.map((page) => page.ownerKind)))
+      notebooks.set(ownerKind, await (notebooks.get(ownerKind)?.refresh() ?? read[ownerKind]()));
+  }
+
+  async function pagesOf(
+    { threadId, turnId }: TurnPlace,
+    named: readonly StoredKnowledgeTrace[]
+  ): Promise<readonly GivenPage[]> {
     const traces = await readTurnRetrievalTraces(
       dataRoot,
-      owner.workspaceId,
+      workspaceId,
       threadId,
       turnId,
       named,
       signal
     );
-    const pages = traces.flatMap(({ retrievalParameters, selected }) =>
+    return traces.flatMap(({ retrievalParameters, selected }) =>
       selected.map(({ reference, revision, contentDigest, sourceReferences }) => ({
         ownerKind: retrievalParameters.sourceScope,
         pageScopeId: reference.scopeId,
@@ -130,79 +169,151 @@ export function openGivenKnowledge(
         sourceReferences,
       }))
     );
-    if (isEnded) given.set(turnId, pages);
+  }
+
+  /** The pages that a Turn was given, or null when its record is lost. */
+  async function givenTo(place: TurnPlace): Promise<readonly GivenPage[] | null> {
+    const known = ended.get(place.turnId);
+    if (known !== undefined) return known;
+    const { isEnded, isLost, traces } = await getTurnKnowledge(history, place.turnId);
+    let pages: readonly GivenPage[] | null = null;
+    try {
+      if (isLost) throw new Error('A Turn lost the list of what it was given.');
+      // A Turn from before the list names nothing.
+      pages = await pagesOf(place, traces ?? []);
+    } catch (error) {
+      signal?.throwIfAborted();
+      logRedactedErrorCause('turn_knowledge_lost', error, { workspaceId, turnId: place.turnId });
+    }
+    if (isEnded) ended.set(place.turnId, pages);
     return pages;
   }
 
-  const read = {
-    workspace: () => readNotebookPages(history, outputThreadId),
-    server: () => readServerNotebookPages(history),
-    user: () => readMemoryPages({ caller, dataRoot, signal, userId }),
-  };
-
   return {
-    /**
-     * The pages that one Turn was given until now. A Turn without Knowledge has none. When it is null,
-     * nobody knows them, and nothing that the Turn says may be used.
-     */
-    givenTo,
-    /** Says that the work itself published this revision. What it changed there was not withdrawn. */
+    /** Tells what became of the Knowledge behind earlier Turns. What it cannot read, it says. */
+    knowledgeOf: async (
+      places: Iterable<TurnPlace>
+    ): Promise<ReadonlyMap<string, TurnKnowledge>> => {
+      const given = new Map<string, readonly GivenPage[] | null>();
+      for (const place of places) given.set(place.turnId, await givenTo(place));
+      const changes = new Map<string, PageChange | null>();
+      let isRead = true;
+      try {
+        const pages = [...given.values()].flatMap((entry) => entry ?? []);
+        await readNotebooks(pages);
+        for (const page of pages) {
+          const key = JSON.stringify(page);
+          if (changes.has(key)) continue;
+          changes.set(key, await changeOf(notebooks.get(page.ownerKind) as NotebookPages, page));
+        }
+      } catch (error) {
+        signal?.throwIfAborted();
+        logRedactedErrorCause('given_knowledge_not_compared', error, { workspaceId });
+        isRead = false;
+      }
+      return new Map(
+        [...given].map(([turnId, pages]) => [
+          turnId,
+          {
+            pages: pages ?? [],
+            changes: eachOnce(
+              (pages ?? []).flatMap((page) => changes.get(JSON.stringify(page)) ?? [])
+            ),
+            isChecked: pages !== null && (isRead || pages.length === 0),
+          },
+        ])
+      );
+    },
+    /** Says that the running work itself published this revision of a notebook. */
     published: (ownerKind: GivenPage['ownerKind'], revision: string): void => {
       published.set(ownerKind, [...(published.get(ownerKind) ?? []), revision]);
     },
-    /** Those of these pages that were withdrawn: closed, removed, or no longer saying what they said. */
-    withdrawn: async (pages: readonly GivenPage[]): Promise<ReadonlySet<GivenPage>> => {
-      for (const ownerKind of new Set(pages.map((page) => page.ownerKind))) {
-        notebooks.set(ownerKind, await (notebooks.get(ownerKind)?.refresh() ?? read[ownerKind]()));
-      }
-      const verdicts = new Map<string, boolean>();
-      const withdrawn = new Set<GivenPage>();
-      for (const page of pages) {
-        const key = JSON.stringify(page);
+    /**
+     * The pages that running work was given and does not know any more: somebody else changed or
+     * withdrew them, and the work did not get what they say now. A lost record is an error here,
+     * because the answer of this work is not published yet.
+     *
+     * @param except Records of pages that stand behind an earlier answer that the work read.
+     */
+    staleFor: async (place: TurnPlace, except: ReadonlySet<string>): Promise<PageChange[]> => {
+      const { traces } = await getTurnKnowledge(history, place.turnId);
+      if (!traces) throw new Error('A running Turn lost the list of what it was given.');
+      const pages = await pagesOf(
+        place,
+        traces.filter(({ id }) => !except.has(id))
+      );
+      await readNotebooks(pages);
+      const last = new Map(pages.map((page) => [`${page.ownerKind}/${page.id}`, page]));
+      const stale: PageChange[] = [];
+      for (const page of last.values()) {
         const notebook = notebooks.get(page.ownerKind) as NotebookPages;
-        const own = published.get(page.ownerKind) ?? [];
-        const holds = verdicts.get(key) ?? (await isCurrent(notebook, page, own));
-        verdicts.set(key, holds);
-        if (!holds) withdrawn.add(page);
+        const change = await changeOf(notebook, page);
+        if (change && !(await isOwnChange(notebook, page, published.get(page.ownerKind) ?? [])))
+          stale.push(change);
       }
-      return withdrawn;
+      return stale;
     },
   };
 }
 
-/** Whether a page is open and still says what it said, but for what these own revisions changed. */
-async function isCurrent(
-  { notebook, overview, pageScopeId, pages }: NotebookPages,
+/** These changes without the ones that name a page again. */
+export const eachOnce = (changes: readonly PageChange[]): PageChange[] => [
+  ...new Map(changes.map((change) => [`${change.notebook}/${change.pageId}`, change])).values(),
+];
+
+/** The page as these readers and a model may read it now. */
+function openPage(notebook: NotebookPages, { id, pageScopeId }: GivenPage): NotebookPage | null {
+  const page = id === OVERVIEW_PAGE_ID ? notebook.overview : notebook.pages.get(id);
+  return page?.isOpen && !page.isSensitive && pageScopeId === notebook.pageScopeId ? page : null;
+}
+
+/** The text of a page at a revision, or null when that revision does not have the page. */
+async function textAt(
+  { notebook }: NotebookPages,
+  { id }: GivenPage,
+  revision: string
+): Promise<string | null> {
+  const path = `${id}.md`;
+  const { entries } = await notebook.inspectRevisionAsync(revision);
+  if (!Object.hasOwn(entries, path)) return null;
+  return (await notebook.readRevisionAsync(revision, [path])).files[path] ?? null;
+}
+
+/** Whether a page says all that it said. Each new page adds a line to the overview, which is no change. */
+function stillSays({ id }: GivenPage, now: string | null, before: string | null): boolean {
+  if (now === before) return true;
+  if (now === null || before === null || id !== OVERVIEW_PAGE_ID) return false;
+  const lines = new Set(now.split('\n'));
+  return before.split('\n').every((line) => line.trim() === '' || lines.has(line));
+}
+
+/** Tells what became of one page, or null when it still says what it said. */
+async function changeOf(notebook: NotebookPages, page: GivenPage): Promise<PageChange | null> {
+  const name = { notebook: page.ownerKind, pageId: page.id };
+  const now = openPage(notebook, page);
+  if (!now) return { ...name, state: 'withdrawn' };
+  if (now.contentDigest === page.contentDigest) return null;
+  // Only an overview can say the same with another text.
+  if (
+    page.id === OVERVIEW_PAGE_ID &&
+    stillSays(page, now.content, await textAt(notebook, page, page.revision))
+  )
+    return null;
+  return { ...name, state: 'changed' };
+}
+
+/** Whether these own revisions are all that changed a page. */
+async function isOwnChange(
+  notebook: NotebookPages,
   page: GivenPage,
   own: readonly string[]
 ): Promise<boolean> {
-  const isOverview = page.id === OVERVIEW_PAGE_ID;
-  const now = isOverview ? overview : pages.get(page.id);
-  if (page.pageScopeId !== pageScopeId || !now?.isOpen || now.isSensitive) return false;
-  if (now.contentDigest === page.contentDigest) return true;
-
-  const path = `${page.id}.md`;
-  const textAt = async (revision: string): Promise<string | undefined> =>
-    Object.hasOwn((await notebook.inspectRevisionAsync(revision)).entries, path)
-      ? (await notebook.readRevisionAsync(revision, [path])).files[path]
-      : undefined;
-  /** Each new page adds a line to the overview. That takes nothing back. */
-  const stillSays = (text: string, before: string): boolean => {
-    if (text === before) return true;
-    const lines = new Set(text.split('\n'));
-    return isOverview && before.split('\n').every((line) => line.trim() === '' || lines.has(line));
-  };
-  try {
-    let expected = await textAt(page.revision);
-    for (const revision of own) {
-      const { parentRevision } = await notebook.inspectRevisionAsync(revision);
-      const before = parentRevision ? await textAt(parentRevision) : undefined;
-      if (expected !== undefined && before !== undefined && stillSays(before, expected))
-        expected = await textAt(revision);
-    }
-    return expected !== undefined && stillSays(now.content, expected);
-  } catch (error) {
-    if (error instanceof NotebookError) return false;
-    throw error;
+  if (own.length === 0) return false;
+  let expected = await textAt(notebook, page, page.revision);
+  for (const revision of own) {
+    const { parentRevision } = await notebook.notebook.inspectRevisionAsync(revision);
+    const before = parentRevision ? await textAt(notebook, page, parentRevision) : null;
+    if (stillSays(page, before, expected)) expected = await textAt(notebook, page, revision);
   }
+  return stillSays(page, openPage(notebook, page)?.content ?? null, expected);
 }

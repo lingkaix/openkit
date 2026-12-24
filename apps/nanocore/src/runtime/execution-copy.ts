@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { readRetainedV1 } from '@openkit/protocol';
 import {
   BackendWorkspaceHandleReaderSchema,
@@ -13,6 +13,7 @@ import {
   RECURRING_PORTABLE_FEATURE,
   RECURRING_PORTABLE_PATHS,
 } from '../storage/recurring-portable-history.js';
+import { losesKnowledge } from '../storage/retained-work-metadata-v1.js';
 import { retrievalTraceRelativePath, traceReference } from '../storage/retrieval-traces.js';
 import {
   listTakenContextsInTx,
@@ -243,6 +244,13 @@ const contexts: WorkspaceRecords = {
     for (const row of copy.rows<Parameters<typeof decodeTurnRow>[1]>('control_turns')) {
       const { stored, turn } = decodeTurnRow(copy.owner, row);
       const place = { workspaceId: copy.workspaceId, threadId: turn.threadId, turnId: turn.id };
+      if (losesKnowledge(stored))
+        expectWorkerFile(
+          copy,
+          turn.id,
+          dirname(retrievalTraceRelativePath(traceReference(place, 'list'))),
+          'missing'
+        );
       for (const { id, contentDigest } of stored.knowledgeTraces ?? []) {
         const path = retrievalTraceRelativePath(traceReference(place, id));
         if (lost.has(path) || copy.unreadable.has(path)) continue;

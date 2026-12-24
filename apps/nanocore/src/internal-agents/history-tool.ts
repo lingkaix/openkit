@@ -1,7 +1,12 @@
 import type { Item, Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
-import type { GivenKnowledge, GivenPage } from '../knowledge/knowledge-given.js';
+import {
+  eachOnce,
+  type GivenKnowledge,
+  type GivenPage,
+  type TurnKnowledge,
+} from '../knowledge/knowledge-given.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
@@ -27,8 +32,8 @@ import { redactInternalAgentText } from './redaction.js';
 import {
   internalContextItems,
   isFromPerson,
-  isRestart,
   readConversationTurns,
+  toldChanges,
 } from './rolling-context.js';
 
 /** Most text of one page, in its JSON form. The whole result stays below what a Tool may show. */
@@ -87,9 +92,7 @@ export interface HistoryToolScope {
     signal: AbortSignal
   ) => Promise<T>;
   /** Opens the record of the Knowledge that earlier Turns were given, for one read. */
-  readonly openGiven: (
-    history: WorkspaceHistoryScope
-  ) => Pick<GivenKnowledge, 'givenTo' | 'withdrawn'>;
+  readonly openGiven: (history: WorkspaceHistoryScope) => Pick<GivenKnowledge, 'knowledgeOf'>;
   /** Records on the running Turn that its answer can rest on these pages from now on. */
   readonly recordGiven: (query: string, pages: readonly GivenPage[]) => Promise<void>;
 }
@@ -99,8 +102,7 @@ export interface HistoryReader {
   readonly tool: AgentTool;
   /**
    * Whether the person and the readers of the conversation may still see every Item that this run
-   * showed the model. Ask it before anything is published that the model wrote after it read. The
-   * Knowledge behind those Items is on the record of the running Turn.
+   * showed the model. Ask it before anything is published that the model wrote after it read.
    */
   readonly mayStillUse: (signal: AbortSignal) => Promise<boolean>;
 }
@@ -114,6 +116,8 @@ interface ShownItem {
   readonly createdAt: string;
   readonly text: string;
   readonly truncated?: true;
+  /** What became of the Knowledge that an answer rests on, when it is not the same any more. */
+  readonly knowledge?: ReturnType<typeof toldChanges>;
 }
 
 const textOf = (item: Item): string =>
@@ -144,9 +148,8 @@ const unavailable = () =>
  *
  * It finds messages by their words, or reads the exact part of a Thread that a context summary
  * names. Each call admits the person again, and shows only Items that the person may read now and
- * that the readers of this conversation may be shown. An answer that rests on withdrawn Knowledge is
- * not shown, because the original of that answer stays in its Thread. Pages are bounded; a cursor
- * goes on.
+ * that the readers of this conversation may be shown. Beside an answer it says which Knowledge behind
+ * it was changed or withdrawn since. Pages are bounded; a cursor goes on.
  */
 export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
   const { turnId, outputThreadId, readAs, openGiven, recordGiven } = scope;
@@ -168,42 +171,31 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     return new Set((await readOpenSources(history, outputThreadId, sources)).itemIds);
   }
   /**
-   * Finds the pages that stand behind the answers of one Turn of a conversation, or null when those
-   * answers are not shown. An answer can repeat what any earlier Turn was given since the last
-   * restart, also when nobody knows what that was. The Knowledge Manager records what it read on the Turn that asked it, so its own answer
-   * is never shown: the notebook has what is current.
+   * Finds the Knowledge that stands behind the answers of one Turn of a conversation. An answer can
+   * repeat what any earlier Turn was given. The Knowledge Manager records what it read on the Turn that
+   * asked it, so its own Turn does not say everything.
    */
   function knowledgeBehind(
     history: WorkspaceHistoryScope,
     turns: readonly Turn[]
-  ): (turnId: string) => Promise<readonly GivenPage[] | null> {
+  ): (turnId: string) => Promise<TurnKnowledge> {
     const given = openGiven(history);
-    const known = new Map<string, readonly GivenPage[] | null>();
-    /** The first Turn after each restart from which on no answer holds. */
-    const broken = new Map<number, number>();
-    async function find(turnId: string): Promise<readonly GivenPage[] | null> {
-      const index = turns.findIndex(({ id }) => id === turnId);
-      const turn = turns[index];
-      if (!turn || turn.items.some(({ id }) => id === knowledgeWorkItemId(turnId))) return null;
-      const start = turns.findLastIndex((earlier, at) => at <= index && isRestart(earlier));
-      if (index >= (broken.get(start) ?? turns.length)) return null;
-      const pages: GivenPage[] = [];
-      for (let at = Math.max(start, 0); at <= index; at += 1) {
-        const { id, threadId } = turns[at] as Turn;
-        const own = await given.givenTo({ threadId, turnId: id });
-        if (!own) {
-          broken.set(start, at);
-          return null;
-        }
-        pages.push(...own);
-      }
-      if ((await given.withdrawn(pages)).size === 0) return pages;
-      broken.set(start, index);
-      return null;
+    const known = new Map<string, TurnKnowledge>();
+    async function find(turnId: string): Promise<TurnKnowledge> {
+      const before = turns.slice(0, turns.findIndex(({ id }) => id === turnId) + 1);
+      const places = before.map(({ id, threadId }) => ({ threadId, turnId: id }));
+      const behind = [...(await given.knowledgeOf(places)).values()];
+      const isManager = before.at(-1)?.items.some(({ id }) => id === knowledgeWorkItemId(turnId));
+      return {
+        pages: behind.flatMap(({ pages }) => pages),
+        changes: eachOnce(behind.flatMap(({ changes }) => changes)),
+        isChecked: !isManager && behind.every(({ isChecked }) => isChecked),
+      };
     }
     return async (turnId) => {
-      if (!known.has(turnId)) known.set(turnId, await find(turnId));
-      return known.get(turnId) as readonly GivenPage[] | null;
+      const knowledge = known.get(turnId) ?? (await find(turnId));
+      known.set(turnId, knowledge);
+      return knowledge;
     };
   }
   const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
@@ -231,7 +223,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     const { client, target, request, options } = await connectHistory(history);
     const found: ShownItem[] = [];
     const sources: Item[] = [];
-    const behind = new Map<string, readonly GivenPage[]>();
+    const behind = new Map<string, TurnKnowledge>();
     const conversations = new Map<string, ReturnType<typeof knowledgeBehind>>();
     let next: number | null = after;
     for (let pages = 0; pages < SEARCH_PAGES && next !== null && found.length < limit; pages++) {
@@ -254,13 +246,11 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
         if (!open.has(item.id)) continue;
         if (!isFromPerson(item)) {
           const { threadId } = item;
-          const pagesOf =
+          const behindOf =
             conversations.get(threadId) ??
             knowledgeBehind(history, await readConversationTurns(history, threadId));
-          conversations.set(threadId, pagesOf);
-          const pages = await pagesOf(item.turnId);
-          if (!pages) continue;
-          behind.set(item.turnId, pages);
+          conversations.set(threadId, behindOf);
+          behind.set(item.turnId, await behindOf(item.turnId));
         }
         const { part, next: rest } = takeBounded(textOf(item), 0, FOUND_BYTES);
         found.push(shown(item, part, rest !== null));
@@ -301,8 +291,8 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
         message: 'The Thread has no such range of Items that can be shown.',
       });
     const part = items.slice(first, last + 1).filter((item) => open.has(item.id));
-    const pagesOf = knowledgeBehind(history, turns);
-    const behind = new Map<string, readonly GivenPage[]>();
+    const behindOf = knowledgeBehind(history, turns);
+    const behind = new Map<string, TurnKnowledge>();
     const query = `${firstItemId} ${lastItemId}`;
     const shownItems: ShownItem[] = [];
     let budget = PAGE_BYTES;
@@ -317,15 +307,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     };
     while (index < part.length && shownItems.length < limit) {
       const item = part[index] as Item;
-      if (!isFromPerson(item)) {
-        const pages = await pagesOf(item.turnId);
-        if (!pages) {
-          index += 1;
-          offset = 0;
-          continue;
-        }
-        behind.set(item.turnId, pages);
-      }
+      if (!isFromPerson(item)) behind.set(item.turnId, await behindOf(item.turnId));
       const taken = takeBounded(textOf(item), offset, budget);
       // Each page shows something, so that a reader always moves on.
       if (taken.part === '' && shownItems.length > 0) break;
@@ -344,14 +326,14 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
   /** Remembers what a page shows, because the answer of the run can hold it from now on. */
   const show = async (
     items: readonly ShownItem[],
-    behind: ReadonlyMap<string, readonly GivenPage[]>,
+    behind: ReadonlyMap<string, TurnKnowledge>,
     query: string,
     next: string | null
   ): Promise<AgentToolResult> => {
     const pages = new Map<string, GivenPage>();
     for (const item of items) {
       if (isFromPerson(item)) continue;
-      for (const page of behind.get(item.turnId) ?? []) {
+      for (const page of behind.get(item.turnId)?.pages ?? []) {
         const key = JSON.stringify(page);
         if (!recorded.has(key)) pages.set(key, page);
       }
@@ -359,16 +341,21 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     if (pages.size > 0) await recordGiven(query, [...pages.values()]);
     for (const key of pages.keys()) recorded.add(key);
     for (const { itemId } of items) used.add(itemId);
+    const withKnowledge = (item: ShownItem): ShownItem => {
+      const known = isFromPerson(item) ? undefined : behind.get(item.turnId);
+      const knowledge = known && toldChanges(known.changes, known.isChecked);
+      return knowledge && Object.keys(knowledge).length > 0 ? { ...item, knowledge } : item;
+    };
     return {
       isError: false,
-      content: [{ type: 'text', text: JSON.stringify({ items, next }) }],
+      content: [{ type: 'text', text: JSON.stringify({ items: items.map(withKnowledge), next }) }],
     };
   };
 
   const tool: AgentTool = {
     name: 'thread.history.read',
     description:
-      'Read earlier messages of the conversations in this Workspace that the person may read now. Give query to find messages with these words, or range to read the original Items of the part that a context summary covers, in order. An answer that rests on Knowledge which was changed or withdrawn since is left out; ask Knowledge for what is current. A result with next has more: call again with the same input and cursor set to next.',
+      'Read earlier messages of the conversations in this Workspace that the person may read now. Give query to find messages with these words, or range to read the original Items of the part that a context summary covers, in order. knowledge beside an answer names the pages behind it that were changed or withdrawn since, or says that its sources cannot be checked; ask Knowledge or Memory for what is current. A result with next has more: call again with the same input and cursor set to next.',
     inputSchema,
     async execute(value, { signal }) {
       signal.throwIfAborted();

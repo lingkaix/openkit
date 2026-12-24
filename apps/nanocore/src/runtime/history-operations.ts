@@ -7,7 +7,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import { StoredWorkOwnerV1Schema } from '../storage/retained-work-metadata-v1.js';
+import { losesKnowledge, StoredWorkOwnerV1Schema } from '../storage/retained-work-metadata-v1.js';
 import {
   authorizeServerCaller,
   authorizeWorkspaceCaller,
@@ -126,8 +126,10 @@ export interface TurnRead {
   readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
   /** The Turn that keeps the files of this one, or null when they lie beside this Turn. */
   readonly filesKeptBy: TurnRow['stored']['fileInputsTurn'] | null;
-  /** The traces of what this Turn was given of Knowledge, or null when nobody knows it. */
+  /** The traces of what this Turn was given of Knowledge, or null when it names no list. */
   readonly knowledgeTraces: TurnRow['stored']['knowledgeTraces'] | null;
+  /** Whether that list is missing although the Turn says that it has one. */
+  readonly isKnowledgeLost: boolean;
   readonly page: ItemPage;
 }
 
@@ -278,6 +280,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
         captureCoverage: row.stored.captureCoverage ?? null,
         filesKeptBy: row.stored.fileInputsTurn ?? null,
         knowledgeTraces: row.stored.knowledgeTraces ?? null,
+        isKnowledgeLost: losesKnowledge(row.stored),
         page: input.withItems
           ? listTurnItems(ctx.tx, input.owner, input.turnId, 0)
           : { items: [], next: null },

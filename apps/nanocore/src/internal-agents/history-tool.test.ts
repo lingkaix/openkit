@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { GivenPage } from '../knowledge/knowledge-given.js';
-import { contextRestartId, knowledgeWorkItemId } from '../runtime/core-run-turns.js';
+import type { GivenPage, PageChange } from '../knowledge/knowledge-given.js';
+import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
 import { appendThreadMessage, openThread } from '../runtime/thread-commands.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
@@ -18,7 +18,7 @@ import { createHistoryReader } from './history-tool.js';
  * only what everybody who reads that conversation may read. No public operation opens a shared
  * conversation with the Assistant any more, so these cases ask the reader itself.
  *
- * And which answers of another conversation it shows, by the Knowledge behind them (A-POL-59). Such an
+ * And what it says about the Knowledge behind the answers of another conversation (A-POL-59). Such an
  * answer needs a Worker, so these cases write its Turns themselves.
  */
 
@@ -55,14 +55,12 @@ const addThread = async (visibility: 'workspace' | 'private'): Promise<string> =
 const say = async (threadId: string, text: string): Promise<string> =>
   (await appendThreadMessage(historyOf(), { ...command(), threadId, text })).itemId;
 
-/** The pages that each Turn was given, those that were withdrawn, and what the reader recorded. */
+/** The pages that each Turn was given, what became of them, and what the reader recorded. */
 const noKnowledge = () => ({
   pages: new Map<string, GivenPage[]>(),
-  withdrawn: new Set<string>(),
-  /** Turns whose record cannot be read. */
-  damaged: new Set<string>(),
-  /** Turns of which nobody knows what they were given. */
-  unknown: new Set<string>(),
+  states: new Map<string, PageChange['state']>(),
+  /** Turns whose record is lost. */
+  lost: new Set<string>(),
   recorded: [] as string[],
 });
 
@@ -121,11 +119,17 @@ function reader(
     outputThreadId: conversation,
     readAs: (use) => use(historyOf(restricted)),
     openGiven: () => ({
-      givenTo: async ({ turnId }) => {
-        if (given.damaged.has(turnId)) throw new Error('The record is lost.');
-        return given.unknown.has(turnId) ? null : (given.pages.get(turnId) ?? []);
-      },
-      withdrawn: async (pages) => new Set(pages.filter(({ id }) => given.withdrawn.has(id))),
+      knowledgeOf: async (places) =>
+        new Map(
+          [...places].map(({ turnId }) => {
+            const pages = given.pages.get(turnId) ?? [];
+            const changes = pages.flatMap(({ id: pageId, ownerKind: notebook }) => {
+              const state = given.states.get(pageId);
+              return state ? [{ notebook, pageId, state }] : [];
+            });
+            return [turnId, { pages, changes, isChecked: !given.lost.has(turnId) }];
+          })
+        ),
     }),
     recordGiven: async (_query, pages) => void given.recorded.push(...pages.map(({ id }) => id)),
   });
@@ -207,79 +211,63 @@ it('no longer allows an answer after a Thread that it read was closed to the rea
 });
 
 describe('A-POL-59: the Knowledge behind an answer of another conversation', () => {
-  const status = { type: 'status', level: 'info', title: 'Told', summary: 'Told.' };
   const found = async (given: ReturnType<typeof noKnowledge>) => {
     const conversation = await addThread('private');
     const turnId = await startTurn(conversation);
     const { read } = reader(conversation, [], given, turnId);
-    const { items } = await read({ query: 'blue door' });
-    return { texts: items.map(({ text }: { text: string }) => text), read };
+    const { items } = await read({ query: 'blue door', limit: 20 });
+    return { items, read };
   };
 
-  it('shows an answer while its Knowledge holds, and records it on the running Turn once', async () => {
+  it('is recorded on the running Turn once', async () => {
     const given = noKnowledge();
     const other = await addThread('workspace');
     await answered(other, given, ['lantern'], 'The blue door is open.');
-    const { read, texts } = await found(given);
-    expect(texts).toEqual(['The blue door is open.']);
+    const { items, read } = await found(given);
+    expect(items).toEqual([expect.not.objectContaining({ knowledge: expect.anything() })]);
     expect(given.recorded).toEqual(['lantern']);
     await read({ query: 'blue door' });
     expect(given.recorded).toEqual(['lantern']);
   });
 
-  it('shows neither an answer on withdrawn Knowledge nor a later one that can repeat it', async () => {
+  it('is told beside the answer and each later one that can repeat it', async () => {
     const given = noKnowledge();
     const other = await addThread('workspace');
-    const before = await answered(other, given, [], 'The blue door has a lock.');
+    const first = await answered(other, given, [], 'The blue door has a lock.');
     await answered(other, given, ['lantern'], 'The blue door is open.');
+    await answered(other, given, ['shelf'], 'The blue door is open again.');
     await answered(other, given, [], 'As I said, the blue door is open.');
-    const last = await answered(other, given, [], 'The blue door is new.', (turnId) => [
-      { ...status, id: contextRestartId(turnId) },
-    ]);
-    given.withdrawn.add('lantern');
-    const { read, texts } = await found(given);
-    const answers = ['The blue door has a lock.', 'The blue door is new.'];
-    expect(texts).toEqual(answers);
-    const range = { threadId: other, firstItemId: before, lastItemId: last };
-    const { items } = await read({ range, limit: 20 });
-    const isAnswer = ({ type }: { type: string }) => type === 'assistant-message';
-    expect(items.filter(isAnswer).map(({ text }: { text: string }) => text)).toEqual(answers);
-    expect(given.recorded).toEqual([]);
+    const last = await say(other, 'Who opened the blue door?');
+    given.states.set('lantern', 'changed').set('shelf', 'withdrawn');
+    given.lost.add([...given.pages.keys()][3] as string);
+    const { items, read } = await found(given);
+    const lantern = { notebook: 'workspace', pageId: 'lantern', state: 'changed' };
+    const shelf = { notebook: 'workspace', pageId: 'shelf', state: 'withdrawn' };
+    const told = [
+      ['The blue door has a lock.', undefined],
+      ['The blue door is open.', { pages: [lantern] }],
+      ['The blue door is open again.', { pages: [lantern, shelf] }],
+      [
+        'As I said, the blue door is open.',
+        { pages: [lantern, shelf], sourcesCannotBeChecked: true },
+      ],
+      ['Who opened the blue door?', undefined],
+    ];
+    const known = ({ text, knowledge }: Record<string, unknown>) => [text, knowledge];
+    expect(items.map(known)).toEqual(told);
+    const range = { threadId: other, firstItemId: first, lastItemId: last };
+    expect((await read({ range, limit: 20 })).items.map(known)).toEqual(told);
   });
 
-  it('needs only the records of the Turns that an answer can repeat', async () => {
+  it('is on the Turn that asked, so the Turn of the Knowledge Manager cannot be checked', async () => {
     const given = noKnowledge();
     const other = await addThread('workspace');
-    const asked = await say(other, 'Is the blue door open?');
-    const first = await answered(other, given, ['lantern'], 'The blue door is open.');
-    const last = await answered(other, given, ['shelf'], 'The shelf is full.');
-    given.damaged.add([...given.pages.keys()].at(-1) as string);
-    const { read, texts } = await found(given);
-    expect(texts).toEqual(['Is the blue door open?', 'The blue door is open.']);
-    const rangeTo = async (lastItemId: string) =>
-      read({ range: { threadId: other, firstItemId: asked, lastItemId }, limit: 20 });
-    expect((await rangeTo(first)).items).toHaveLength(2);
-    expect(await rangeTo(last)).toMatchObject({ code: 'tool_unavailable' });
-  });
-
-  it('shows no answer that follows a Turn of which nobody knows what it was given', async () => {
-    const given = noKnowledge();
-    const other = await addThread('workspace');
-    await answered(other, given, [], 'The blue door is open.');
-    await answered(other, given, ['lantern'], 'The blue door is shut.');
-    await say(other, 'Who opened the blue door?');
-    await answered(other, given, [], 'The blue door is open again.');
-    given.unknown.add([...given.pages.keys()][1] as string);
-    const { texts } = await found(given);
-    expect(texts).toEqual(['The blue door is open.', 'Who opened the blue door?']);
-  });
-
-  it('never shows an answer of the Knowledge Manager, whose record is on the Turn that asked', async () => {
-    const given = noKnowledge();
-    const other = await addThread('workspace');
+    const status = { type: 'status', level: 'info', title: 'Told', summary: 'Told.' };
     await answered(other, given, [], 'The blue door is open.', (turnId) => [
       { ...status, id: knowledgeWorkItemId(turnId) },
     ]);
-    expect((await found(given)).texts).toEqual([]);
+    expect((await found(given)).items).toMatchObject([
+      { knowledge: { sourcesCannotBeChecked: true } },
+    ]);
   });
 });

@@ -25,10 +25,10 @@ import {
   resolveInternalRoleProfile,
 } from './profile-resolver.js';
 import {
-  type ContextEvidence,
   internalContextFailure,
   type KnowledgeWork,
   prepareInternalAgentContext,
+  type TurnEvidence,
 } from './rolling-context.js';
 
 const DEFAULT_LIMITS = {
@@ -61,9 +61,9 @@ export interface AssistantQuestion {
   readonly limits?: InternalAgentLoopInput['limits'] | undefined;
   /** Throws when the person may no longer have this answer. It reads current facts each time. */
   readonly assertCurrent: () => Promise<void>;
-  /** Checks what earlier Items were based on. */
+  /** Tells what the Turns of these earlier Items were based on. */
   readonly readEvidence?:
-    | ((items: readonly Item[], signal: AbortSignal) => Promise<ContextEvidence>)
+    | ((items: readonly Item[]) => Promise<readonly TurnEvidence[]>)
     | undefined;
   /** The refusal for an error that this Assistant knows, such as a loss of authority. */
   readonly refusalOf?: (error: unknown) => AssistantRefusal | null;
@@ -76,6 +76,15 @@ export interface AssistantQuestion {
     /** What the model is told, once, when it stops without handing in an answer. */
     readonly reminder: string;
   };
+  /**
+   * Tells what became stale of what this run was given itself, or null. Such an answer does not count.
+   * It is asked when the model stops, and again after the model was reminded.
+   */
+  readonly staleAnswer?: () => Promise<{
+    /** What the model is told, once, so that it can read again and answer anew. */
+    readonly reminder: string | null;
+    readonly refusal: AssistantRefusal;
+  } | null>;
   /** For a run of the Knowledge Manager: what it works on. The Turn keeps it. */
   readonly knowledge?: KnowledgeWork;
   /** How the use of the model is attributed. */
@@ -264,7 +273,7 @@ export async function answerWithModel(
       knowledge: question.knowledge,
     });
     answering = true;
-    const { handedIn } = question;
+    const { handedIn, staleAnswer } = question;
     const ask = (messages: readonly AgentMessage[], limits: InternalAgentLoopInput['limits']) =>
       runInternalAgentLoop(
         {
@@ -282,7 +291,13 @@ export async function answerWithModel(
         }
       );
     let exit = await ask(window.messages, window.limits);
-    if (handedIn && exit.kind === 'quiescent' && !handedIn.isDone()) {
+    const reminder =
+      exit.kind !== 'quiescent'
+        ? null
+        : handedIn && !handedIn.isDone()
+          ? handedIn.reminder
+          : (await staleAnswer?.())?.reminder;
+    if (reminder) {
       const answers = exit.messages
         .slice(window.messages.length)
         .flatMap((message) => (message.role === 'assistant' ? [message] : []));
@@ -290,10 +305,7 @@ export async function answerWithModel(
       const { maxModelTurns, maxToolCalls } = window.limits;
       if (answers.length < maxModelTurns && toolCalls < maxToolCalls)
         exit = await ask(
-          [
-            ...exit.messages,
-            { role: 'user', content: [{ type: 'text', text: handedIn.reminder }] },
-          ],
+          [...exit.messages, { role: 'user', content: [{ type: 'text', text: reminder }] }],
           {
             ...window.limits,
             maxModelTurns: maxModelTurns - answers.length,
@@ -303,6 +315,8 @@ export async function answerWithModel(
     }
     await window.assertCurrent();
     if (exit.kind === 'quiescent') {
+      const stale = await staleAnswer?.();
+      if (stale) return stale.refusal;
       const text = (question.readAnswer ?? lastAnswerText)(exit.messages);
       return text
         ? { kind: 'answered', text }

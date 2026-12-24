@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
@@ -14,8 +15,8 @@ import { workspaceGenerationPath } from './fs-layout.js';
 
 /*
  * A-POL-59: a Turn names what it was given of Knowledge. A Turn from before an update names nothing,
- * so nobody can check its answer: no later run gets it, and the conversation goes on. A Turn that has
- * to name it and does not is damaged, and that is never taken for an old one.
+ * and its conversation simply goes on. A Turn that has to name it and lost the list is never taken for
+ * one that was given nothing: later runs are told, and a backup names what is lost.
  */
 
 const QUESTION = 'Where is the violet lantern?';
@@ -85,37 +86,33 @@ async function without(...members: ('knowledgeTraces' | 'requiredFeatures')[]) {
   core = await start();
 }
 
-it('starts the conversation again once, and says why', async () => {
+it('goes on as before with a Turn from before the list', async () => {
   const [first, last] = await items();
   await without('knowledgeTraces', 'requiredFeatures');
   const range = { threadId, firstItemId: first.id, lastItemId: last.id };
-  const next = await say('Repeat it.', 'I have to look again.', [{ query: 'violet' }, { range }]);
+  const next = await say('Repeat it.', 'As I said.', [{ query: 'violet' }, { range }]);
   ok(next.response);
-  expect(next.seen).toContain(QUESTION);
-  expect(next.seen).not.toContain(ANSWER);
-  const asked = { items: [{ text: QUESTION }] };
-  expect(next.results).toMatchObject([asked, asked]);
-
-  const later = await say('And now?', 'Still nothing.');
-  ok(later.response);
-  expect(later.seen).toContain(QUESTION);
-  expect(later.seen).toContain('I have to look again.');
-  expect(later.seen).not.toContain(ANSWER);
-
-  const shown = await items();
-  expect(shown.filter(({ text }) => text === ANSWER)).toHaveLength(1);
-  expect(shown.filter(({ type }) => type === 'status')).toMatchObject([
-    {
-      level: 'info',
-      title: 'Earlier answers are not used any more',
-      summary: expect.stringMatching(/from before an update.*their sources cannot be checked/),
-    },
-  ]);
+  expect(next.seen).toContain(ANSWER);
+  expect(next.seen).not.toMatch(/earlier_knowledge|sourcesCannotBeChecked/);
+  const all = { items: [{ text: QUESTION }, { text: ANSWER }] };
+  expect(next.results).toMatchObject([all, all]);
+  expect((await items()).map(({ type }) => type)).not.toContain('status');
 });
 
-it('refuses the run when a Turn lost what it has to name', async () => {
+it('goes on, and says it, when a Turn lost its list', async () => {
+  const [{ turnId }] = await items();
   await without('knowledgeTraces');
-  const next = await say('Repeat it.', 'As I said.');
-  expect(next.response).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
-  expect(next.seen).toBe('');
+  const next = await say('Repeat it.', 'As I said.', [{ query: 'violet' }]);
+  ok(next.response);
+  expect(next.seen).toContain(ANSWER);
+  expect(next.seen).toContain('earlier_knowledge');
+  expect(next.results).toMatchObject([
+    { items: [{ text: QUESTION }, { knowledge: { sourcesCannotBeChecked: true } }] },
+  ]);
+  const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+  const input = { workspaceId, backupId, purpose: 'backup' };
+  const { administrator } = team;
+  const report = ok(await core.call('workspace.backup-capture', input, administrator.session));
+  const path = `threads/${threadId}/turns/${turnId}/retrieval-traces`;
+  expect(report.capture.coverage.lostWorkerFiles).toEqual([{ turnId, path, state: 'missing' }]);
 });

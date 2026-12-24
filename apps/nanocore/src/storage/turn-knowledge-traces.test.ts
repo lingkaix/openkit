@@ -58,12 +58,14 @@ it('never takes a Turn without the list for a Turn that was given nothing', asyn
     fixture.workspace
       .prepare('UPDATE control_turns SET record_json = json_remove(record_json, ?) WHERE id = ?')
       .run(member, turnId);
-  // The list and the feature that says so are one fact.
+  const known = () => getTurnKnowledge(as(OWNER), turnId);
+  expect(await known()).toMatchObject({ isLost: false, traces: [] });
+  // The feature that stays says that there was a list.
   change('$.knowledgeTraces');
-  await expect(named()).rejects.toThrow();
+  expect(await known()).toMatchObject({ isLost: true, traces: null });
+  await expect(name(trace())).rejects.toMatchObject({ code: 'conflict' });
   // As a Turn from before the list.
   change('$.requiredFeatures');
-  expect(await named()).toBeNull();
+  expect(await known()).toMatchObject({ isLost: false, traces: null });
   await expect(name(trace())).rejects.toMatchObject({ code: 'conflict' });
-  expect(await named()).toBeNull();
 });
