@@ -793,6 +793,17 @@ describe('the stop of Core', () => {
     expect(await lifecycleState()).toBe('archiving');
   });
 
+  it('keeps a start that comes to this work after the stop from the storage', async () => {
+    await stageDeletion();
+    const shutdown = new AbortController();
+    shutdown.abort();
+    await stopWorkspaceLifecycles(dataRoot);
+    const reads = vi.spyOn(getCoreStorageClient(dataRoot), 'read');
+    onTestFinished(() => reads.mockRestore());
+    await recoverWorkspaceLifecyclesOffMain(dataRoot, shutdown.signal);
+    expect(reads).not.toHaveBeenCalled();
+  });
+
   it('begins no removal of a deleted Workspace, and the next start removes it', async () => {
     await stageDeletion();
     await shutdownAllCoreStorageClients();

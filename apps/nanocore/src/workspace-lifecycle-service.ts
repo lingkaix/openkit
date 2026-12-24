@@ -1122,6 +1122,8 @@ export async function recoverWorkspaceLifecyclesOffMain(
   shutdown?: AbortSignal,
   options?: { readonly fileAdmission?: FileStorageAdmission | undefined }
 ): Promise<void> {
+  // The stop can be over before the start comes to this work, and nobody would wait for it then.
+  if (shutdown?.aborted) return;
   const client = getCoreStorageClient(dataRoot);
   const fileAdmission = options?.fileAdmission;
   if (shutdown)
