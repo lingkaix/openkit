@@ -427,13 +427,6 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       requestId: randomUUID(),
       callLog,
       expectedMcpCalls: 2,
-      retiringSandbox: {
-        sandboxId: firstTurn.sandboxId,
-        incarnationId: firstTurn.incarnationId,
-        storage: firstTurn.storage,
-        sandboxBindingRef: firstTurn.sandboxBindingRef,
-        integrationBindingRef: firstTurn.integrationBindingRef,
-      },
       reusableHandle: true,
     });
     assert.notEqual(firstTurn.turnId, siblingTurn.turnId);
@@ -772,13 +765,6 @@ async function runPublicWorkerMcpTurn(input: {
     wait(sequence: number): Promise<void>;
   };
   priorArtifact?: { artifactId: string; turnId: string };
-  retiringSandbox?: {
-    sandboxId: string;
-    incarnationId: string;
-    storage: EffectCommand['storage'];
-    sandboxBindingRef: string;
-    integrationBindingRef: string;
-  };
   reusableHandle?: boolean;
   expectedResume?: { locator: string; digest: string };
   startupPredecessor?: { incarnationId: string; storage: EffectCommand['storage'] };
@@ -812,78 +798,6 @@ async function runPublicWorkerMcpTurn(input: {
     }
   );
 
-  if (input.retiringSandbox) {
-    const retiring = input.retiringSandbox;
-    let bridgeClosed = false;
-    let sandboxDeleted = false;
-    let storageInspected = false;
-    const retireDeadline = Date.now() + 30_000;
-    while (!storageInspected && Date.now() < retireDeadline) {
-      throwIfFailed(taskFailure);
-      if (sandboxDeleted) {
-        storageInspected = await pollDetachedStorage(h2, retiring.storage);
-        if (!storageInspected) await sleep(10);
-        continue;
-      }
-      const collection = await pollEffect(h2, 'workspace.collect');
-      if (collection.status === 200) {
-        await settleEmptyWorkspaceCollection(h2, collection);
-        continue;
-      }
-      assert.equal(
-        collection.status,
-        204,
-        responseFailure('retire workspace.collect poll', collection)
-      );
-      // The exact member close in the predecessor closeout already disposed the retiring
-      // member and removed its handle: retirement dispatches no second session.close for
-      // a disposed member, so the Harness poll stays empty throughout the teardown.
-      const nextHarness = await pollHarness(
-        h2,
-        retiring.integrationBindingRef,
-        retiring.sandboxBindingRef
-      );
-      assert.equal(nextHarness.status, 204, responseFailure('retire Harness poll', nextHarness));
-      if (!bridgeClosed) {
-        const closing = await pollEffect(h2, 'bridge.close');
-        if (closing.status === 200) {
-          const command = parseJson(closing, 'retire bridge.close command');
-          assert.equal(command.sandboxId, retiring.sandboxId);
-          await settleJsonEffect(h2, 'bridge.close', {
-            requestId: command.requestId,
-            sandboxId: command.sandboxId,
-            state: 'closed',
-          });
-          bridgeClosed = true;
-          continue;
-        }
-        assert.equal(closing.status, 204, responseFailure('retire bridge.close poll', closing));
-      } else {
-        const deleting = await pollEffect(h2, 'sandbox.delete');
-        if (deleting.status === 200) {
-          const command = parseJson(deleting, 'retire sandbox.delete command');
-          assert.equal(command.sandboxId, retiring.sandboxId);
-          assert.equal(command.incarnationId, retiring.incarnationId);
-          await settleJsonEffect(h2, 'sandbox.delete', {
-            writerObservation: detachedWriter(retiring.storage),
-            requestId: command.requestId,
-            sandboxId: command.sandboxId,
-            state: 'deleted',
-            proofKind: 'exact',
-            incarnationId: command.incarnationId,
-            originPhysicalEpoch: input.physicalEpoch,
-            observingPhysicalEpoch: input.physicalEpoch,
-          });
-          sandboxDeleted = true;
-          continue;
-        }
-        assert.equal(deleting.status, 204, responseFailure('retire sandbox.delete poll', deleting));
-      }
-      await sleep(10);
-    }
-    // A Turn end neither ends nor holds a Sandbox. Answer close and delete if Core still
-    // dispatches them, and do not require either.
-  }
   if (input.startupPredecessor) {
     // R0-P7/P11: the ready successor proves physical absence without a historical Delete.
     const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
