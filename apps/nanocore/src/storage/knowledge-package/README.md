@@ -10,7 +10,7 @@ The manifest names the format `openkit.knowledge-package` and its version (`sche
 
 - The target must be untouched: a notebook with only its first revision and its default page, no Sources and no Proposals, and the one mount that Core made for it.
 - The whole package is checked before the target changes.
-- Pages and Sources get new IDs. The links between them change with them; text, code, labels and line ends stay as they are.
+- A Source gets a new ID. A page keeps its path, which is its ID, and gets the target as its owner. The links and references change to match; text, code, labels and line ends stay as they are.
 - A Review label in the package is not a decision of a person in the target.
 - One new notebook revision takes over all pages and Source pointers. The audit and the receipt of the command record the import. A failure before that leaves the target unchanged.
 - A package holds the current content, not its history. Import does not activate a remote mount.

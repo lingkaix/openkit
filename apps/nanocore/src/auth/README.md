@@ -4,8 +4,9 @@ This directory finds out who calls, and whether that caller may do what they ask
 
 ## Who calls
 
-`request-authentication.ts` and `middleware.ts` authenticate each request. A browser uses a session cookie of Better Auth. Everything else uses an `okt_` Token: the `openkit-ops` command line, an outside agent at `/mcp`, and other clients. In local mode the local person is assumed; `/mcp` always needs a Token.
+`request-authentication.ts` and `middleware.ts` authenticate each request. A browser uses a session cookie of Better Auth. Everything else uses an `okt_` Token: the `openkit-ops` command line, an outside agent at `/mcp`, and other clients. In local mode Core answers only requests from the machine itself. Such a request without an `Authorization` header is the local person; a request with a wrong Token is refused. `/mcp` always needs a Token.
 
+- Core reads an access Token only from the `Authorization` header, never from a query, a body or a cookie. The setup Token is different: it is a field of the one request that uses it, `bootstrap.consume`.
 - A Token arrives only over an encrypted connection or from a real loopback peer. The socket decides, not the URL or the Host header.
 - Core stores only the hash of a Token and reads the record again for each request, so a withdrawal counts at once.
 - Every authentication failure has the same answer.
@@ -39,7 +40,7 @@ A Token never does more than its person may do now, and every issuer before it m
 
 - `credential-operations.ts` lists, issues, rotates and withdraws credentials.
 - `user-lifecycle.ts` disables a person: the sessions and the Tokens end in the same transaction.
-- `bootstrap-*.ts` own the first setup. Core gives out one setup Token and stores its hash. The first owner, their password and their first administrator Token are created in one transaction. The file with the setup Token is removed first, because a file and a transaction do not change together. When the answer is lost, Core shows no secret and does not try again.
+- `bootstrap-*.ts` own the first setup. Core gives out a setup Token only while no person exists, and stores its hash. The Token works once and expires after a day; when it has expired unused, the next start gives out a new one. After the first setup only `admin-recovery.ts` can repair a lost administrator access. The first owner, their password and their first administrator Token are created in one transaction. The file with the setup Token is removed first, because a file and a transaction do not change together. When the answer is lost, Core shows no secret and does not try again.
 - `admin-recovery.ts` makes a new administrator credential while the server is stopped. It writes the credential to its file before it stores the hash.
 
 ## The NanoHost
