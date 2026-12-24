@@ -128,7 +128,7 @@ These have no authority: decision records, evidence (runs, reviews, audit report
 | Design standard | `DESIGN.md` (repository root) | Web surface owner; presentation design authority only |
 | Decision records | `docs/decisions/YYYYMMDD-short_name.md`, restarting with `docs/decisions/20261205-legacy_reset.md`; a record stays, and only its links may be retargeted | The changer, in the same change |
 | Evidence | `docs/audits/` (kept, append-only, neutral wording); `release-notes/<tag>.md` (reviewed input before a tag); all other evidence stays outside the repository | Auditor; release owner |
-| Reference | `skills/openkit-ops/references/` (installed manuals), `docs/manual/`, `docs/cookbooks/`, `docs/deployment.md`, `docs/toolchain.md`, `docs/app-api.md`, `docs/glossary.md`, external snapshots, local `README.md` files | Surface owner; no design authority |
+| Reference | `skills/openkit-ops/references/` (installed manuals), `docs/manual/`, `docs/cookbooks/`, `docs/toolchain.md`, `docs/glossary.md`, external snapshots, local `README.md` files | Surface owner; no design authority |
 | Generated | `docs/INDEX.md`, `docs/core/truth-index.json` | Generator only; never edited by hand |
 | Legacy archive | Annotated tag `legacy-docs-20261205` and its read-only copy in the knowledge-base raw area: the former `docs/specs/`, `docs/changes/`, and `docs/decisions/` before the reset | No writer; read-only (DM-8) |
 

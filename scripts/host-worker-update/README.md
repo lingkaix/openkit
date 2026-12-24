@@ -1,6 +1,6 @@
 # Worker Update Orchestration
 
-This directory composes the existing App update, stopped NanoHost replacement and Worker environment operations for an administrator-run release update. [Release Management](legacy:docs/specs/20260829-release_management.md#bounded-test-deployment-update) owns the bounded deployment grant and component order. [Persistent Worker Volumes](legacy:docs/specs/20260910-persistent_worker_volumes.md#planned-environment-replacement) owns preparation, confirmation, drain, fencing, activation, retained bytes, and result-only recovery. [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md) owns physical Epoch and authenticated readiness evidence. [Deployment Host Requirements](legacy:docs/specs/20260909-deployment_host_requirements.md) owns the machine identity digest.
+This directory composes the existing App update, stopped NanoHost replacement and Worker environment operations for an administrator-run release update. The [Release Cookbook](../../docs/cookbooks/release.md) has the deployment grant and the component order.
 
 Worker preparation and activation remain in NanoCore. The concrete host observation uses the current NanoHost `inspect` producer and the public nullable `physicalEpoch` witness. It admits no older response, asserted success or alternate runtime host-control route. Real selected-host effects and release qualification require their own existing authorization.
 

@@ -60,13 +60,9 @@ NanoCore's Vitest config selects `ci-vitest-sequencer.mjs` when the existing CI 
 
 `release-preflight.mjs` validates the selected release inputs and the schema-version-2 NanoHost capability profile. `package-release-assets.mjs` reads checkout-owned inputs from the selected Git revision and produces the controlled release archives. The operations envelope includes `release-identity.json` with the archived commit and release tag; the NanoHost manifests retain their existing source provenance. NanoHost packaging selects `linux/amd64` and `linux/arm64` from the distribution table in `lib/nanohost-elf.mjs`; it bundles exact `host-manifest.json` bytes, profile id and digest, product commit, and libc symbol-version requirements derived from both ELF executables. `verify-nanohost-release.mjs` checks the archive tree, checksums, checkout-owned bytes, provenance, ELF and derived requirements, then performs a contained staging install.
 
-Run `pnpm release:preflight -- --tag <tag>` and `pnpm release:package -- --tag <tag>` through the release cookbook. Release and pre-release tag CI runs target-native real-host qualification before publication under the release and NanoHost specifications; pull-request and manual gates do not run it.
+Run `pnpm release:preflight -- --tag <tag>` and `pnpm release:package -- --tag <tag>` through the release cookbook. Release and pre-release tag CI runs target-native real-host qualification before publication; pull-request and manual gates do not run it.
 
 For a complete NanoHost release, supply `--nanohost-amd64-binary`, `--nanohost-arm64-binary`, `--openshell-amd64-gateway-archive`, `--openshell-arm64-gateway-archive`, `--openshell-license`, and `--openshell-notices` to the existing packager. Gateway archive and extracted executable identities come from `gateway.targets["linux/<architecture>"]` in the schema-version-2 OpenShell release pin. The shared checksum covers the operations Skill and both NanoHost archives. Tag packaging installs checkout dependencies before invoking the packager and downloads the accepted inputs with the test image's built-in Node fetch. Post-publication asset inspection also installs checkout dependencies inside that image; its Node 26 verifier runs operations discovery from the extracted envelope outside the checkout while Docker and GitHub Release access remain on the host.
-
-## Pre-Release Storage Baseline
-
-Before `v0.1.0`, Core and Workspace each use one current SQL baseline. Previous-candidate upgrade instruments and their file/SQL corpora are retired under [Release Management](legacy:docs/specs/20260829-release_management.md#pre-stable-baseline-qualification). Run current fresh-schema, native publication and affected owner tests with their required normal build outputs. Do not add intermediate upgrade fixtures or treat this source retirement as authority to delete preserved runtime or evidence data.
 
 ## NanoHost Static Checks
 
@@ -74,7 +70,7 @@ After checking the outer archive checksum, extract the NanoHost archive beside i
 
 Each installer invocation bounds interpreter execution and result collection together in the existing POSIX shell and verifies bundled inputs once through that path; no shell checksum prepass runs before it. The checker emits one JSON object and a newline with a hard verdict and separate combined-deployment resource recommendation. `./install.sh --check` and live installation consume the same result while retaining their installation-disposition output. `DESTDIR=/new/canonical/path ./install.sh` verifies bundled inputs and stages only the three fixed payloads, with the existing host-check exemption.
 
-See [Deployment Host Requirements](legacy:docs/specs/20260909-deployment_host_requirements.md), [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md), and the [Release Cookbook](../docs/cookbooks/release.md) for the owners and qualification boundary.
+The [host manifest](../apps/nanohost/deploy/host-manifest.json) holds the requirements that the checker compares. The [Release Cookbook](../docs/cookbooks/release.md) has the qualification steps.
 
 `release-record.mjs` generates offline manifests, reviewed drafts and private compact closeout projections. It imports the existing exported notes functions. `tests/release-manifest.test.mjs` checks the reviewed `release-notes.mjs` raw bytes against a pinned SHA-256 without requiring Git history in CI. `release-safety.mjs` owns shared credential-safe evidence, canonical identities and single-shot effect retention for the scripts and qualification kit. The kit pins that script-side dependency as part of its instrument digest.
 

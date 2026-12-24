@@ -51,7 +51,7 @@ For end-user guidance, start with the [Getting Started manual](./skills/openkit-
 
 ### Installation And Deployment
 
-Use the [NanoCore Deployment Modes manual](./skills/openkit-ops/references/nanocore-deployment-modes.en.md) for supported source and container deployment paths, prerequisites, startup, and verification. The [Deployment Model](./docs/deployment.md) is the cross-owner map for the underlying contracts.
+Use the [NanoCore Deployment Modes manual](./skills/openkit-ops/references/nanocore-deployment-modes.en.md) for supported source and container deployment paths, prerequisites, startup, and verification.
 
 ### Manual Configuration
 

@@ -1,6 +1,6 @@
 # Security Policy
 
-This policy tells reporters how to disclose a suspected OpenKit vulnerability. [Development Security](legacy:docs/specs/20261109-development_security.md) owns the finding classes and response process.
+This policy tells reporters how to disclose a suspected OpenKit vulnerability.
 
 ## Supported Versions
 
@@ -23,7 +23,7 @@ Maintainers assign a provisional class at intake. They acknowledge within 3 days
 | H | High, including CVSS at least 7.0, or unrated, unless judged unreachable | 7 days |
 | N | Other findings | Next routine upgrade |
 
-Unknown reachability counts as reachable. These targets are response commitments, not guarantees of a fix. Maintainers record mitigations, reviewed non-applicability and accepted risks privately under the development specification.
+Unknown reachability counts as reachable. These targets are response commitments, not guarantees of a fix. Maintainers record mitigations, reviewed non-applicability and accepted risks privately.
 
 ## Coordinated Disclosure
 

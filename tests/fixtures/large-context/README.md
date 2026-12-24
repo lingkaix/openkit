@@ -1,26 +1,12 @@
 # Large-context fixture preparation
 
-This corpus freezes byte inputs and expected observations before P17 production implementation. It is preparation evidence only. The former root test verified fixture integrity, ZIP fields at frozen offsets, UTF-8 ranges, and arithmetic; test cleanup v2 retired that root test, so each consumer now validates only the frozen bytes it reads. The corpus does not exercise upload admission, storage, authorization, extraction, provider routing, model admission, or output metering. No fixture check can qualify those behaviors.
+This corpus holds frozen byte inputs with their expected observations. Each consumer validates only the bytes that it reads. The corpus itself proves nothing about upload admission, storage, authorization, extraction, provider routing, model admission or output metering.
 
 ## Provenance
 
-Expected observations come from accepted owners at commit `254648075222463bccbee7f7ef9db71c5c38d7bd` on `rc8/large-context-owners`, not production constants, helpers, or implementation diffs:
-
-- [Large Files And Model Context](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/decisions/20261015-large_files_and_model_context.md): Raw Model Output; File Storage And Transfer; Model Context And Exact Reads; Per-Turn Snapshot And Disclosure.
-- [Work Resource Interaction](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20260713-work_resource_interaction_model.md): Artifact and Item lineage; File Admission, Publication, And Download; Bounded Media Processors.
-- [Worker Turn Reliability](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20260531-worker_turn_reliability_envelope.md): Worker Raw-Output Accounting.
-- [Context Package](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20260703-worker_context_package.md): Personal Scope Projection; Selection Pipeline; bounded representation and replay requirements.
-- [Retrieval Kernel](https://github.com/lingkaix/openkit/blob/254648075222463bccbee7f7ef9db71c5c38d7bd/legacy:docs/specs/20261014-retrieval_kernel.md): source ownership, scope filtering before ranking, representation coverage and failure semantics.
-
-The engineer's #190 ruling and delegation are in `~/AI/temp/backlog-20261015/engineer-rulings-20261015.md`. Independent corrections and the required scenario additions are in `~/AI/temp/research/2026-10-15-large-context/consultant.md`. Consultant corrections govern the synthesis. Planning files in `~/AI/temp/backlog-20261015/large-context-impl/` supplied context, not authority. Accepted owner text must be read at the pinned commit when the local implementation branch has not integrated it.
+The expected observations are not taken from production constants, helpers or implementation diffs.
 
 Small originals were specified as literal byte patterns. Their SHA-256 values were computed once with Python's standard `hashlib`, independently of the Node fixture functions. ZIP bytes were generated once with Python's standard `zipfile`, fixed timestamps, Unix mode fields, and no extraction. Truncation removes seven end-record bytes. The CRC fault changes both stored CRC fields to zero. The size fault changes both advertised expanded sizes to one while retaining nine actual body bytes. `cases.json` retains frozen base64 bytes, sizes, SHA-256 values, body digests, and exact local/central offsets. Node's built-in SHA-256, CRC-32 and bounded raw inflation check those bytes. Compression output is frozen; regeneration with another zlib version is not required.
-
-## Inspection
-
-No root fixture test remains. Read `cases.json` and `corpus.mjs` directly with the existing pinned Node installation. No install, service, network, container, provider, or archive extraction is required.
-
-The retired root test used a deliberate negative control: it flipped one original byte and used the same SHA-256 comparison as the positive check, it expected invalid UTF-8 to fail strict decoding, and it expected replacement of those bytes through text decoding to change the digest. Those observations remain the damage-detection bar for a consumer that reads a frozen byte set. They were not production failure tests.
 
 ## Consume
 
@@ -35,9 +21,3 @@ Archive entry recipes describe actual-output counts without allocating bodies. T
 `scenarios` freezes later consumer expectations as prose and example transcripts. The raw transcript distinguishes trusted attempts, content-part identity and byte position, duplicate snapshots, reconnect replay, equal text on a new attempt, failed-attempt output, mechanical forwarding, generated summaries and exposed reasoning. Its 23-byte arithmetic is fixture consistency only. The parallel example starts five bytes below the shared 16,777,216-byte ceiling and observes two three-byte emissions. Either child can win; real atomic storage must prevent both from proceeding within the bound and must preserve truthful observed output and stop semantics. This file contains no counter, deduplication engine or fake race test.
 
 Context ranges use zero-based, half-open UTF-8 byte offsets. They preserve character boundaries, advance within huge single lines, and reach the exact end. The supplied direct-text ranges bind `fixture-revision-1` and `canonical-utf8`; consumers must also bind the source digest. The fixture selects maximal complete-code-point prefixes for these examples. It does not require that every production preview fill its capacity. Privacy examples freeze identical visible source IDs and counts before and after adding a hidden source, forbidden disclosure markers, an authorized local snapshot, revoked subsequent operations and refused old-mount reuse by the next Turn. Privacy and failure scenarios require real checks of generation/ranking inputs, access revocation, absent private metadata, unavailable representations and no full-body fallback. Checking the scenario's expected words cannot prove those behaviors.
-
-## Evidence boundary and remaining qualification
-
-The expected current-main failures are not yet executed: text-only and non-empty Artifact admission cannot preserve empty or arbitrary binary originals; a published-file 16 MiB aggregate would reject an otherwise admitted large file; missing real range/representation and raw-meter seams cannot prove bounded context or shared emission accounting. These are hypotheses from the inspected planning baseline, not observed red production results. No production implementation diff was read to derive this corpus.
-
-The retired deciding integrity oracle was prior to the production candidate, finite, deterministic for the frozen bytes, and cheap to rerun. Its sufficiency ended at the fixture boundary. Independent review must still inspect these bytes, source clauses and test assertions. The following require later real qualification: exact immutable upload/download and receipt replay, combined upload admission, streamed-byte and actual-entry enforcement against lying headers, isolated extraction and bounded CPU/memory/disk, concurrent reserve admission, real SQLite race/restart/recovery, every supported inference and child route, cancellation and incomplete argument prevention, provider-visible request and token bounds, current authorization and destination disclosure, and parser/processor failure without full-body fallback. PDF and vision processor fixtures and resource measurements are outside this preparation slice.

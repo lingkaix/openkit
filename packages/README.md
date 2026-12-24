@@ -7,7 +7,7 @@ This directory holds reusable libraries, shared configuration packages, internal
 - Each package must live in its own subdirectory (for example `packages/ui`, `packages/utils`).
 - Each important package directory must include a local `README.md` once it is scaffolded.
 - Add a local `AGENTS.md` only when the package has local agent execution rules that are not already covered by the root `AGENTS.md` or its local `README.md`.
-- Scaffolding source preference and the handcrafted-starter-file prohibition are owned by `docs/toolchain.md` under `## Owns`, Setup And Dependency Procedure.
+- Scaffolding source preference and the handcrafted-starter-file prohibition are owned by [`docs/toolchain.md`](../docs/toolchain.md#setup-and-dependency-procedure).
 
 ## After scaffolding
 

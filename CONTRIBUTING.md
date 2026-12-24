@@ -13,9 +13,9 @@ Thank you for your interest in contributing. This document is the human-facing w
 
 ## Security Reports And Embargoes
 
-Report suspected vulnerabilities through [GitHub private vulnerability reporting](https://github.com/lingkaix/openkit/security/advisories/new), as [SECURITY.md](SECURITY.md) requires. Never open a public issue for a suspected vulnerability or paste credentials into any contribution. Until disclosure, commits, pull requests, branch names, issues, release notes, CI logs and public agent channels MUST use neutral fix wording. They MUST NOT describe the vulnerability or attack path. [Development Security](legacy:docs/specs/20261109-development_security.md#disclosure-process) owns intake and disclosure.
+Report suspected vulnerabilities through [GitHub private vulnerability reporting](https://github.com/lingkaix/openkit/security/advisories/new), as [SECURITY.md](SECURITY.md) requires. Never open a public issue for a suspected vulnerability or paste credentials into any contribution. Until disclosure, commits, pull requests, branch names, issues, release notes, CI logs and public agent channels MUST use neutral fix wording. They MUST NOT describe the vulnerability or attack path.
 
-A pull request whose content was produced by an instance agent MUST receive one independent approving review before merge. The reviewer must be a maintainer, or an agent that did not contribute and runs outside the authoring instance. Bot approvals do not count. The reviewer reads the actual diff, including executed scripts, dependencies, build allowlists and publication-sensitive content. Maintainers MUST NOT bypass the ruleset to merge it. Managed instances hold Issues-only access in v0.1.0; later pull requests use a separate fork ([review gate](legacy:docs/specs/20261109-development_security.md#contributors-and-instance-pull-requests)).
+A pull request whose content was produced by an instance agent MUST receive one independent approving review before merge. The reviewer must be a maintainer, or an agent that did not contribute and runs outside the authoring instance. Bot approvals do not count. The reviewer reads the actual diff, including executed scripts, dependencies, build allowlists and publication-sensitive content. Maintainers MUST NOT bypass the ruleset to merge it. Managed instances hold Issues-only access in v0.1.0; later pull requests use a separate fork.
 
 ## Development Philosophy
 
@@ -37,24 +37,13 @@ Use that document for, by section and rule ID:
 - **Process and completion (`P`)** — write ownership (`P-2`), change levels (`P-5`, `P-6`), task types and structured briefs (`P-7`, `P-9`), same-change decision records (`P-12`), independent review (`P-18`), and direct-evidence completion (`P-28`, `P-29`) ([`AGENTS.md`](./AGENTS.md))
 - **Language, writing, and documents (`T`, `DM`)** — English-only code and documentation (`T-1`), single-line paragraphs (`T-3`), consistent terminology (`T-5`), and the closed document model (`DM-1`, `DM-2`, `DM-8`, `DM-9`) ([`AGENTS.md`](./AGENTS.md))
 
-The setup, scaffolding, and dependency obligations themselves are owned by `docs/toolchain.md` under `## Owns`, not by this document. Root `AGENTS.md` still owns when to load a cookbook or a local guide.
+The setup, scaffolding, and dependency obligations themselves are owned by [`docs/toolchain.md`](./docs/toolchain.md#setup-and-dependency-procedure), not by this document. Root `AGENTS.md` still owns when to load a cookbook or a local guide.
 
 If this document and `AGENTS.md` disagree, treat `AGENTS.md` as the source of truth to avoid drift.
 
 ## Development Workflow
 
-`a1` is a production host now. Do not run this fixture on it. The repository-owned host workflow for an explicitly authorized NanoHost fixture qualification still names that host:
-
-```bash
-pnpm host:provision a1
-pnpm host:assert a1
-pnpm host:nanohost:bring-up a1
-pnpm host:teardown a1
-```
-
-These commands provision and tear down a qualification fixture; do not run them as preflight against a persistent deployment. Ordinary real-use acceptance follows [`docs/cookbooks/persistent-live-acceptance.md`](./docs/cookbooks/persistent-live-acceptance.md). This fixture lifecycle is separate from the release-installer test path. Use `pnpm test:nanohost-installer-live` for the isolated fixed-path installer regression; it binds every live path to a new temporary Bubblewrap fixture and does not start, stop, restart, or reload a service.
-
-Follow [`docs/cookbooks/nanohost-real-use-host.md`](./docs/cookbooks/nanohost-real-use-host.md), keep credentials outside repository artifacts, and retain only the redacted result at `temp/state/nanohost/host-manifest/a1/result.json`.
+Work on a NanoHost host follows a cookbook, and it needs an explicit authorization for the named host: [real-use fixture host](./docs/cookbooks/nanohost-real-use-host.md) for provisioning and teardown of a test host, [persistent live acceptance](./docs/cookbooks/persistent-live-acceptance.md) for a deployment that stays. `a1` is a production host: never run the fixture commands on it.
 
 ### 1. Setup Development Environment
 

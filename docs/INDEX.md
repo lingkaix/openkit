@@ -62,8 +62,6 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## Platform References
 
-- `docs/app-api.md` — This guide answers one cross-cutting question: where does an App API contract live, and what may the App API layer decide for itself.
-- `docs/deployment.md` — This guide indexes where each deployment concern is owned.
 - `docs/glossary.md` — This glossary is the Ubiquitous Language of the engineering process: the words that root AGENTS.md, the governance documents, the role contracts, and change…
 - `docs/toolchain.md` — This guide answers one cross-cutting question: which tools does this repository use, and where is each version pinned.
 
@@ -78,7 +76,6 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## External Snapshots
 
-- `docs/okf-spec-v0.1-snapshot.md` — Snapshot kind: external format specification snapshot (verbatim)
 - `docs/okf-spec-v0.2-snapshot.md` — Snapshot kind: external format specification snapshot (verbatim)
 
 ## Cookbooks

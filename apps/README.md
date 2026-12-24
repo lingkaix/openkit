@@ -8,7 +8,7 @@ Each directory here is an independently installed and operated unit.
 - Each application must live in its own subdirectory (for example `apps/web`, `apps/api`).
 - Each important application directory must include a local `README.md` once it is scaffolded.
 - Add a local `AGENTS.md` only when the application has local agent execution rules that are not already covered by the root `AGENTS.md` or its local `README.md`.
-- Scaffolding source preference and the handcrafted-starter-file prohibition are owned by `docs/toolchain.md` under `## Owns`, Setup And Dependency Procedure.
+- Scaffolding source preference and the handcrafted-starter-file prohibition are owned by [`docs/toolchain.md`](../docs/toolchain.md#setup-and-dependency-procedure).
 
 ## After scaffolding
 

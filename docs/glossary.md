@@ -3,7 +3,7 @@ status: Accepted
 ---
 # Engineering Glossary
 
-This glossary is the Ubiquitous Language of the engineering process: the words that root AGENTS.md, the governance documents, the role contracts, and change records use for how this repository is built. Product words such as Workspace, Thread, Turn, and Coordinator belong to a different bounded context, owned by docs/core/core-concepts.md. The decision and its reason are recorded in [a decision record](legacy:docs/decisions/20260923-engineering_vocabulary_and_writer.md).
+This glossary is the Ubiquitous Language of the engineering process: the words that root AGENTS.md, the governance documents, the role contracts, and change records use for how this repository is built. Product words such as Workspace, Thread, Turn, and Coordinator belong to a different bounded context, owned by docs/core/core-concepts.md.
 
 ## Scope
 
@@ -64,8 +64,8 @@ These terms have no classic equivalent that says the same thing. Each is marked 
 | Validated test harness | An executable test harness used as an oracle only after it has produced each of its declared outcomes. | Verification | docs/roles/test-author.md |
 | Consultation outcomes: Continue, Reframe, Ask Human, Close | The four possible outcomes of a consultation. The consultant advises and the primary decides. | Process | docs/roles/consultant.md (CN-6) |
 | Model tier: frontier, standard, fast | Abstract model capability used by role contracts instead of model names. | Agent coordination | docs/roles/README.md |
-| All usages | The complete set of places that use a symbol, file, or record, found by impact analysis before it is changed or removed. | Change and review | docs/roles/auditor.md, legacy:docs/specs/20260719-verification_calibration.md |
-| Clean-room rebuild | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a clean-room rebuild samples it. | Documentation | legacy:docs/specs/20260719-verification_calibration.md |
+| All usages | The complete set of places that use a symbol, file, or record, found by impact analysis before it is changed or removed. | Change and review | docs/roles/auditor.md |
+| Clean-room rebuild | The documentation criterion that a fresh-context agent can rebuild a conforming subsystem from accepted prose and admitted contract artifacts without implementation source; a clean-room rebuild samples it. | Documentation | This glossary |
 | Seed | The product vision, the engineering doctrine and the Core documents together: the intent from which agents derive, build, repair and grow the product. | Documentation | docs/core/README.md |
 | Keep test | The three conditions that a statement must meet to stay in Core. | Documentation | docs/core/README.md |
 | Decision record | One file under docs/decisions/ recording a durable decision and its reason. | Documentation | Root AGENTS.md (P-13) |

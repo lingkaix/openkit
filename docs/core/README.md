@@ -58,10 +58,8 @@ An anchor is a checkable promise in a Core document: a reviewer or a test can de
 Use these layers when deciding where content belongs:
 
 - `docs/core/` contains the stable core concepts, models, lifecycle vocabulary, protocol semantics, contract-evolution rules, and architecture boundaries. Once promoted, these docs become canonical for their aspect.
-- `docs/deployment.md` is a platform reference containing calibrated deployment judgments and a direct link index to owning documents and executable or operator projections; it owns no deployment doctrine.
 - `docs/product-vision.md` contains product-level mission, positioning, audience, and high-level product direction. Module-level principles belong in the relevant core aspect document.
 - Structured contracts under `docs/core/*.json` contain exact machine-readable data that a Core aspect owns.
-- `docs/app-api.md` is a platform reference containing calibrated App API judgments and direct owner and generated-projection link indexes; concrete endpoints, read models, and gateway APIs remain with their executable owners.
 - `temp/research/` contains temporary external research evidence packages that are not committed. Move a durable finding to its owner, with a stable source citation.
 - `docs/decisions/` contains post-reset decision records. A Core document links the record beside the rule it supports. An author writing one reads the checked heading list `DECISION_HEADINGS` in `scripts/validate-doc-model.mjs` — the validator enforces those exact level-two headings in order, and guidance does not copy the list — and follows one accepted record, `docs/decisions/20261220-vault_review_projection.md`.
 

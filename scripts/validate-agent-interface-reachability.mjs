@@ -41,11 +41,9 @@ const scannedPaths = [
   'skills',
   'tests',
   'docs/product-vision.md',
-  'docs/deployment.md',
   'docs/manual',
   '.github/workflows',
   'docs/cookbooks',
-  'docs/app-api.md',
   'DESIGN.md',
 ];
 const forbiddenNeedles = [

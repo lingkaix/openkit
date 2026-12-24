@@ -462,4 +462,3 @@ Audit is a cross-cutting communication requirement, not a separate transport.
 - `docs/core/mediation.md`
 - `docs/core/vault.md`
 - `docs/core/evidence.md`
-- `docs/app-api.md`

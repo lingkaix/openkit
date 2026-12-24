@@ -22,9 +22,9 @@ Worker runtimes are packaged separately under `containers/workers/` and `contain
 
 ## Database Changes
 
-Package the complete `apps/nanocore/drizzle/` tree, including each database scope's SQL and Drizzle journal. NanoCore applies pending migrations through Drizzle before admitting dependent product work; build and tool-version smoke checks do not exercise an existing deployment's schema. Follow the [storage migration lifecycle](legacy:docs/specs/20260703-storage_layout_record_ownership.md#release-scoped-sqlite-migrations) and the scope-specific authoring commands in the [NanoCore storage guide](../../apps/nanocore/src/storage/README.md).
+Package the complete `apps/nanocore/drizzle/` tree, including each database scope's SQL and Drizzle journal. NanoCore applies pending migrations through Drizzle before admitting dependent product work; build and tool-version smoke checks do not exercise an existing deployment's schema. The [NanoCore storage guide](../../apps/nanocore/src/storage/README.md) has the commands to write a migration for each scope.
 
-The pre-release execution-authority replacement rewrites the Core `0000` baseline and uses an engineer-authorized fresh root after the old execution domain is stopped and fenced; follow the [fresh-root procedure](persistent-live-acceptance.md#pre-release-execution-authority-cutover). It offers no conversion of the retired pool, placement, capacity or SessionLease graph. Other baseline consolidation can leave an already deployed test database on an older baseline. Handle that explicitly while NanoCore is stopped; do not stamp a new baseline solely because its migration name matches. A baseline adoption requires comparing the actual schema against the candidate and preserving the existing data through the authorized operator procedure. Ordinary startup performs neither adoption nor reset. After release, append release SQL instead of rewriting previously applied migrations. Committed data changes require an assessed recovery route; restarting the previous image does not undo them. After the v0.2.0 cutover, the ordinary helper can admit a published service-only update under the existing deployment eligibility checks. The four compared journals must match. The service owner seals and verifies its WAL-inclusive copy under exclusion, then qualifies its independent migration and normal operation.
+NanoCore never adopts a different baseline and never resets data at start. A test database on an older baseline needs an operator while NanoCore is stopped: compare the actual schema with the candidate, and do not stamp the new baseline because the name of the migration is the same. After a release, append SQL and do not rewrite a migration that was applied. Going back to the previous image does not undo a committed data change. A published update without a storage change can use the update helper; it refuses when one of the four migration journals differs.
 
 ### Frozen v0.2.0 Storage Baseline
 
@@ -143,4 +143,4 @@ The app entrypoint accepts either `OPENKIT_HTTP_PORT` or `PORT`, requires them t
 
 ## Image Boundary
 
-Caddy, App persistence, and runtime persistence belong to the root `Caddyfile`, [container image packaging](legacy:docs/specs/20260708-container_image_packaging.md), and [Deployment](../deployment.md). This recipe keeps the build, shell, and smoke commands.
+Caddy, App persistence, and runtime persistence belong to the root `Caddyfile` and [the container guide](../../containers/README.md). This recipe keeps the build, shell, and smoke commands.

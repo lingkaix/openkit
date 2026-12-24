@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { PROTOCOL_VERSION } from '../packages/protocol/dist/index.js';
 
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
-// Contract: Agent Operator Skill (`legacy:docs/specs/20260910-agent_operator_skill.md`) keeps
+// Contract: the operator Skill (`skills/openkit-ops/SKILL.md`) keeps
 // long Knowledge maintenance work on one finite extended transport while ordinary operations keep
 // their finite default budget. The child CLI runs on a compressed controlled clock so the socket
 // observation proves the ordering without spending hundreds of wall-clock seconds.
@@ -251,7 +251,7 @@ test('CLI admits one 330-second KM response and keeps ordinary calls at the defa
     assert.equal(replied.includes('/api/app/operations/workspace.list'), false);
   });
   await t.test(
-    'KM receives the delayed response once instead of the default headers timeout [legacy:docs/specs/20260910-agent_operator_skill.md]',
+    'KM receives the delayed response once instead of the default headers timeout',
     () => {
       const km = results.find((result) => result.operation === 'knowledge.maintain');
       assert.equal(km.signal, null, km.stderr);

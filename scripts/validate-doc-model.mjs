@@ -16,16 +16,8 @@ const INTENT_FILES = new Set(['docs/product-vision.md', 'docs/engineering-doctri
 // them at the documentation root for discoverability. The enumeration is a
 // defect to retire, not a pattern to copy: every other multi-member type below
 // classifies by directory, so adding a document there costs no validator edit.
-const PLATFORM_REFERENCE_FILES = new Set([
-  'docs/deployment.md',
-  'docs/app-api.md',
-  'docs/toolchain.md',
-  'docs/glossary.md',
-]);
-const SNAPSHOT_FILES = new Set([
-  'docs/okf-spec-v0.1-snapshot.md',
-  'docs/okf-spec-v0.2-snapshot.md',
-]);
+const PLATFORM_REFERENCE_FILES = new Set(['docs/toolchain.md', 'docs/glossary.md']);
+const SNAPSHOT_FILES = new Set(['docs/okf-spec-v0.2-snapshot.md']);
 const INDEX_FILE = 'docs/INDEX.md';
 const DESIGN_STANDARD_FILE = 'DESIGN.md';
 const MANUAL_FILE_PATTERN = /^.+\.(?:en|zh)\.md$/u;
