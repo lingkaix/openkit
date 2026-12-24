@@ -24,6 +24,9 @@ export const StoredWorkOwnerV1Schema = z.discriminatedUnion('kind', [
 // These payloads fix retained v1 meaning. Current wire objects project from admitted records; they do not select stored fields or vocabularies. Native I/O checks the marker before decoding.
 const Sha256DigestV1Schema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 
+/** What a reader of a Turn must know when another Turn keeps the bytes of its `fileInputs`. */
+export const GIVEN_TURN_FILES_FEATURE = 'openkit.turn-files.given.v1';
+
 export const StoredCaptureCoverageV1Schema = z
   .object({
     scope: z.enum(['server', 'workspace', 'task']),
@@ -255,9 +258,16 @@ export const StoredTurnPayloadV1Shape = {
   captureCoverage: StoredCaptureCoverageV1Schema.optional(),
   requiredFeatures: z
     .array(
-      z.literal(['openkit.work-observations.v1', 'openkit.work-observations.truncation.v1'], {
-        error: ({ input }) => `Unsupported required Turn feature: ${JSON.stringify(input)}.`,
-      })
+      z.literal(
+        [
+          'openkit.work-observations.v1',
+          'openkit.work-observations.truncation.v1',
+          GIVEN_TURN_FILES_FEATURE,
+        ],
+        {
+          error: ({ input }) => `Unsupported required Turn feature: ${JSON.stringify(input)}.`,
+        }
+      )
     )
     .optional(),
 };
@@ -285,24 +295,32 @@ export type TurnState = z.infer<typeof TurnStateSchema>;
 
 export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
   status: true,
-}).extend({
-  status: z.never().optional(),
-  lifecycleState: z.never().optional(),
-  launchId: z.never().optional(),
-  agentScope: z.object({ scopeKey: z.string().min(1), scopeThreadId: ThreadIdSchema }).optional(),
-  /** The Turn that got the `fileInputs` from the person and keeps their bytes, when it is another one. */
-  fileInputsTurn: z.object({ threadId: ThreadIdSchema, id: TurnIdSchema }).optional(),
-  runOccurrenceId: z.string().min(1).optional(),
-  cancel_reason: z.string().min(1).optional(),
-  abort_deadline_at: TimestampSchema.optional(),
-  effectItemRef: z
-    .object({
-      itemId: ItemIdSchema,
-      effect: z.object({ kind: z.enum(['P3', 'P4']) }).passthrough(),
-    })
-    .optional(),
-  terminalReason: z.string().min(1).optional(),
-});
+})
+  .extend({
+    status: z.never().optional(),
+    lifecycleState: z.never().optional(),
+    launchId: z.never().optional(),
+    agentScope: z.object({ scopeKey: z.string().min(1), scopeThreadId: ThreadIdSchema }).optional(),
+    /** The Turn that got the `fileInputs` from the person and keeps their bytes, when it is another one. */
+    fileInputsTurn: z.object({ threadId: ThreadIdSchema, id: TurnIdSchema }).optional(),
+    runOccurrenceId: z.string().min(1).optional(),
+    cancel_reason: z.string().min(1).optional(),
+    abort_deadline_at: TimestampSchema.optional(),
+    effectItemRef: z
+      .object({
+        itemId: ItemIdSchema,
+        effect: z.object({ kind: z.enum(['P3', 'P4']) }).passthrough(),
+      })
+      .optional(),
+    terminalReason: z.string().min(1).optional(),
+  })
+  .refine(
+    ({ fileInputs, fileInputsTurn, requiredFeatures }) =>
+      fileInputsTurn
+        ? requiredFeatures?.includes(GIVEN_TURN_FILES_FEATURE) && fileInputs?.length
+        : !requiredFeatures?.includes(GIVEN_TURN_FILES_FEATURE),
+    { message: 'A Turn whose files another Turn keeps names that Turn and requires the feature.' }
+  );
 
 /** Only public snapshots and receipts collapse the three started states. */
 export function projectTurnStatus(state: TurnState, reason?: unknown) {

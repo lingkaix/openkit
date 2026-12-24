@@ -14,7 +14,7 @@ import { OperationError, projectOperationError } from '../operation-error.js';
 import type { ConversationPlace } from '../runtime/conversation-turn-operations.js';
 import { isConversationTurnSubmitted } from '../runtime/conversation-turns.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
-import { getTurn } from '../runtime/work-history.js';
+import { getTurn, getTurnFilesKeeper } from '../runtime/work-history.js';
 import type { CheckedMessage } from './message-files.js';
 import {
   messageText,
@@ -153,10 +153,13 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
               ? await getTurn(history, line.causationId)
               : null;
           const item = answer && assistantResultItem(answer);
+          // Core proved the files of this Turn, so the answer has them when it names the same ones here.
+          const keeper = request.fileInputs?.length ? { threadId: thread.id, id: turn.id } : null;
           if (
             !item ||
             answer.status !== 'completed' ||
-            !isDeepStrictEqual(answer.fileInputs ?? [], request.fileInputs ?? [])
+            !isDeepStrictEqual(answer.fileInputs ?? [], request.fileInputs ?? []) ||
+            !isDeepStrictEqual(await getTurnFilesKeeper(history, answer.id), keeper)
           )
             throw new OperationError(
               'recovery_required',

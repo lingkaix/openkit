@@ -21,6 +21,7 @@ import {
 import { readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { THREAD_REQUIRED_FEATURES } from '../storage/retained-work-events-v1.js';
+import { GIVEN_TURN_FILES_FEATURE } from '../storage/retained-work-metadata-v1.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
 import {
   projected,
@@ -91,8 +92,12 @@ async function exportConversations(copy: WorkspaceCopy, out: WorkspaceExportWrit
       const turn = decodeTurnRow(owner, row);
       threadOf.set(row.id, row.thread_id);
       const cutoff = readObservationCutoff(turn);
-      const { fileInputsTurn } = turn.stored;
-      const facts = { ...turn.turn, ...(fileInputsTurn ? { fileInputsTurn } : {}) };
+      const { fileInputsTurn, requiredFeatures } = turn.stored;
+      const facts = {
+        ...turn.turn,
+        ...(fileInputsTurn ? { fileInputsTurn, requiredFeatures } : {}),
+      };
+      if (fileInputsTurn) out.requires(GIVEN_TURN_FILES_FEATURE);
       if (!cutoff) return facts;
       isCut = true;
       // The Turn says how much its record of observations omits. What it omits stays private.

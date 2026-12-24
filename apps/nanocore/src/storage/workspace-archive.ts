@@ -5,6 +5,7 @@ import {
 } from '@openkit/config-schema';
 import { RECURRING_PORTABLE_FEATURE } from './recurring-portable-history.js';
 import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
+import { GIVEN_TURN_FILES_FEATURE } from './retained-work-metadata-v1.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
 
 /** Canonical media type for portable Workspace archives. */
@@ -41,6 +42,7 @@ export const SUPPORTED_WORKSPACE_EXPORT_FEATURES = [
   WORKSPACE_RESOURCE_POLICY_FEATURE,
   'workspace.generative-kernel.v1',
   'workspace.generative-ui.native-v1',
+  GIVEN_TURN_FILES_FEATURE,
   'openkit.work-observations.v1',
   WORK_OBSERVATION_TRUNCATION_FEATURE,
 ] as const;

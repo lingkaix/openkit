@@ -37,6 +37,7 @@ import type {
 } from './file-worker-protocol.js';
 import { readDataRootLayoutMarker, resolveDataRootPath } from './fs-layout.js';
 import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from './migrate.js';
+import { GIVEN_TURN_FILES_FEATURE } from './retained-work-metadata-v1.js';
 import {
   ensureDirectoriesTrackingCreated,
   listRegularExportFilesSync,
@@ -402,6 +403,11 @@ function verifyExport(root: string, { workspaceId, exportId }: FileWorkerExportP
     omitsObservations(root, checkedFiles)
   )
     refuse('The export and its Turns disagree about openkit.work-observations.truncation.v1.');
+  if (
+    manifest.requiredFeatures.includes(GIVEN_TURN_FILES_FEATURE) !==
+    [...turnsIn(root, checkedFiles)].some(({ fileInputsTurn }) => fileInputsTurn !== undefined)
+  )
+    refuse(`The export and its Turns disagree about ${GIVEN_TURN_FILES_FEATURE}.`);
   return {
     manifest,
     manifestByteLength: measured.byteLength,
@@ -412,13 +418,14 @@ function verifyExport(root: string, { workspaceId, exportId }: FileWorkerExportP
   };
 }
 
+const turnsIn = (root: string, files: readonly string[]) =>
+  files.includes('records/turns.jsonl') ? recordsIn(join(root, 'records', 'turns.jsonl')) : [];
+
 /** Whether a Turn of an export says that its record of observations is incomplete. Checks each Turn. */
 function omitsObservations(root: string, files: readonly string[]): boolean {
   const contradicts = () => refuse('A Turn contradicts itself about its omitted observations.');
   const summaries = new Map<unknown, ObservationTruncation>();
-  for (const turn of files.includes('records/turns.jsonl')
-    ? recordsIn(join(root, 'records', 'turns.jsonl'))
-    : []) {
+  for (const turn of turnsIn(root, files)) {
     const summary = ObservationTruncationSchema.optional().safeParse(turn.observationTruncation);
     const { requiredFeatures } = turn;
     const isDeclared =

@@ -165,6 +165,16 @@ const copies = (core: Core, backupId = newBackupId()) =>
     administer(core, 'workspace.backup-capture', { backupId, purpose: 'backup' }),
   ]);
 
+/** What a reader has to know when a Turn names the files of another one. */
+const GIVEN_FILES = 'openkit.turn-files.given.v1';
+
+/** Where Core keeps the description of an export. */
+const manifestOf = ({ dataRoot }: Core, exportId: string) =>
+  join(
+    ...[dataRoot, 'server', 'exports', 'workspaces', seed.team.workspaceId],
+    ...[exportId, 'openkit-workspace-export.json']
+  );
+
 /** What an upload left that is not a file of a message. */
 const unfinishedUploads = (core: Core) =>
   readdir(join(core.dataRoot, 'workspaces', '.staging')).catch(() => []);
@@ -437,58 +447,134 @@ describe('a transfer that is not complete and exact', () => {
 });
 
 describe('the Knowledge Manager', () => {
-  it('gets the files with the question, and Core keeps their bytes once', async () => {
+  // The first one has more text than a question has room for.
+  const files = [
+    textFile('one.txt', `Only heron knows. ${'x'.repeat(80_000)}`),
+    textFile('two.txt', 'And bittern.'),
+  ];
+  const message = { targetRef: 'internal-role:knowledge-manager', input: 'Who knows?' };
+  const RECOVERY = { status: 503, body: { code: 'recovery_required' } };
+
+  /** A person asks with both files, and the Knowledge Manager answers in its own Thread. */
+  async function answeredQuestion() {
     const { core } = await openWorkers(seed);
-    const { threadId, call, ask, send, items } = await writer(core);
-    // More text than a question has room for.
-    const files = [
-      textFile('one.txt', `Only heron knows. ${'x'.repeat(80_000)}`),
-      textFile('two.txt', 'And bittern.'),
-    ];
-    const before = provider.answer;
-    provider.answer = (request) =>
-      request.raw.includes('knowledge_result')
-        ? {
-            toolCalls: [
-              lastToolResult(request) === undefined
-                ? { name: 'knowledge_retrieval', arguments: { query: 'heron' } }
-                : {
-                    name: 'knowledge_result',
-                    arguments: { answer: 'No page.', citationIds: [], uncertainty: 'All of it.' },
-                  },
-            ],
-          }
-        : { text: 'I have read it.' };
+    const person = await writer(core);
     const requestId = randomUUID();
-    const message = { targetRef: 'internal-role:knowledge-manager', input: 'Who knows?' };
+    const before = provider.answer;
+    provider.answer = (request) => ({
+      toolCalls: [
+        lastToolResult(request) === undefined
+          ? { name: 'knowledge_retrieval', arguments: { query: 'heron' } }
+          : {
+              name: 'knowledge_result',
+              arguments: { answer: 'No page.', citationIds: [], uncertainty: 'All of it.' },
+            },
+      ],
+    });
     try {
-      const answered = ok(await send(message, files, requestId));
-      const fileInputs = inventory(files);
-      expect(answered).toMatchObject({ outcome: 'answered', turn: { fileInputs } });
-      const read = async (thread: string, turnId: string) =>
-        ok(await call('turn.read', { threadId: thread, turnId }));
-      const { receivingThreadId, turn } = answered;
-      expect((await read(receivingThreadId, turn.id)).fileInputs).toEqual(fileInputs);
-      const [{ turnId }] = await items();
-      expect((await read(threadId, turnId)).fileInputs).toEqual(fileInputs);
-
-      expect(await filesWith(core, 'And bittern.')).toHaveLength(1);
-      const [exported, sealed] = await copies(core);
-      expect(ok(exported!)).toMatchObject({ exportId: expect.any(String) });
-      expect(ok(sealed!).disposition).toBe('sealed');
-
-      const asked = provider.requests.length;
-      expect(ok(await ask(message, files, requestId))).toEqual(answered);
-      await rm(placeOf(core.dataRoot, threadId, turnId, 1));
-      expect(await ask(message, files, requestId)).toMatchObject({
-        status: 503,
-        body: { code: 'recovery_required' },
-      });
-      expect(provider.requests).toHaveLength(asked);
+      const answered = ok(await person.send(message, files, requestId));
+      const [{ turnId }] = await person.items();
+      return { core, person, requestId, answered, turnId: turnId as string };
     } finally {
       provider.answer = before;
     }
+  }
+
+  it('gets the files with the question, and Core keeps their bytes once', async () => {
+    const { core, person, requestId, answered, turnId } = await answeredQuestion();
+    const { threadId, call, ask } = person;
+    const fileInputs = inventory(files);
+    expect(answered).toMatchObject({ outcome: 'answered', turn: { fileInputs } });
+    const read = async (thread: string, id: string) =>
+      ok(await call('turn.read', { threadId: thread, turnId: id }));
+    const { receivingThreadId, turn } = answered;
+    expect((await read(receivingThreadId, turn.id)).fileInputs).toEqual(fileInputs);
+    expect((await read(threadId, turnId)).fileInputs).toEqual(fileInputs);
+
+    for (const [ordinal, { bytes }] of files.entries()) {
+      const kept = await readFile(placeOf(core.dataRoot, threadId, turnId, ordinal));
+      expect(kept.equals(bytes)).toBe(true);
+      const second = readFile(placeOf(core.dataRoot, receivingThreadId, turn.id, ordinal));
+      await expect(second).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+
+    const [exported, sealed] = await copies(core);
+    expect(ok(sealed!).disposition).toBe('sealed');
+    const { exportId } = ok(exported!);
+
+    // Whoever reads the export has to know that a Turn can name the files of another one.
+    const { workspaceId, administrator } = seed.team;
+    const download = async () => {
+      const path = `/api/app/workspaces/${workspaceId}/exports/${exportId}/archive`;
+      return (await core.send(path, { method: 'GET' }, administrator.session)).status;
+    };
+    const path = manifestOf(core, exportId);
+    const manifest = JSON.parse(await readFile(path, 'utf8'));
+    expect(manifest.requiredFeatures).toContain(GIVEN_FILES);
+    expect(await download()).toBe(200);
+    const { requiredFeatures } = manifest;
+    for (const changed of [
+      requiredFeatures.filter((feature: string) => feature !== GIVEN_FILES),
+      [...requiredFeatures, 'openkit.turn-files.given.v9'],
+    ]) {
+      await writeFile(path, JSON.stringify({ ...manifest, requiredFeatures: changed }));
+      expect(await download()).toBe(503);
+    }
+
+    const asked = provider.requests.length;
+    expect(ok(await ask(message, files, requestId))).toEqual(answered);
+    await rm(placeOf(core.dataRoot, threadId, turnId, 1));
+    expect(await ask(message, files, requestId)).toMatchObject(RECOVERY);
+    expect(provider.requests).toHaveLength(asked);
   });
+
+  it('is not said to have the files when the record of the question does not lead to them', async () => {
+    const { core, person, requestId, answered, turnId } = await answeredQuestion();
+    await core.stop();
+    const { threadId } = person;
+    const reference = `"fileInputsTurn":{"threadId":"${threadId}","id":"${turnId}"}`;
+    const other = `${turnId.slice(0, -1)}${turnId.endsWith('0') ? '1' : '0'}`;
+    const damages: [string, string][][] = [
+      [['"fileInputsTurn":', '"fileInputsTuro":']],
+      [[GIVEN_FILES, 'openkit.turn-files.given.v9']],
+      [[reference, reference.replace(turnId, other)]],
+      // Without both, the record says that the files lie beside its own Turn.
+      [
+        ['"fileInputsTurn":', '"fileInputsTuro":'],
+        [`"requiredFeatures":["${GIVEN_FILES}"]`, `"requiredFeaturez":["${GIVEN_FILES}"]`],
+      ],
+    ];
+    for (const damage of damages) {
+      const dataRoot = await copyRoot(core.dataRoot);
+      const databases = join(dataRoot, 'workspaces', seed.team.workspaceId, 'db');
+      const [database] = await readdir(databases);
+      const path = join(databases, database!);
+      let content = String(await readFile(path, 'latin1'));
+      for (const [from, to] of damage) {
+        expect(content.includes(from), from).toBe(true);
+        content = content.replaceAll(from, to);
+      }
+      await writeFile(path, content, 'latin1');
+
+      const next = await startCore({ dataRoot, mode: 'server', identified: true });
+      const asked = provider.requests.length;
+      const { ask, call } = inThread(next, threadId);
+      const why = JSON.stringify(damage);
+      expect((await ask(message, files, requestId)).body, why).toMatchObject({
+        code: 'recovery_required',
+      });
+      for (const copy of await copies(next)) {
+        expect(copy.status, why).toBeGreaterThanOrEqual(400);
+        expect(copy.status, why).not.toBe(500);
+      }
+      expect(provider.requests).toHaveLength(asked);
+      // The message itself keeps its files.
+      expect(ok(await call('turn.read', { threadId, turnId })).fileInputs).toEqual(
+        answered.turn.fileInputs
+      );
+      await next.stop();
+    }
+  }, 120_000);
 });
 
 describe('the files of a message', () => {
@@ -502,6 +588,8 @@ describe('the files of a message', () => {
     const [exported, sealed] = await copies(core, backupId);
     expect(ok(sealed!).disposition).toBe('sealed');
     const { exportId } = ok(exported!);
+    // Every message keeps its own files here, so an older reader still understands this export.
+    expect(await readFile(manifestOf(core, exportId), 'utf8')).not.toContain(GIVEN_FILES);
     for (const { bytes } of files)
       expect(await filesWith(core, String(bytes))).toContainEqual(
         expect.stringMatching(new RegExp(`${exportId}.*/inputs/[01]/payload$`))

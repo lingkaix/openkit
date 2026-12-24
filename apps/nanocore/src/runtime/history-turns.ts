@@ -13,7 +13,7 @@ import {
   writeThreadRecord,
 } from '../storage/lifecycle-commit-p03.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
-import type { TurnState } from '../storage/retained-work-metadata-v1.js';
+import { GIVEN_TURN_FILES_FEATURE, type TurnState } from '../storage/retained-work-metadata-v1.js';
 import {
   type ObservationCutoff,
   WORK_OBSERVATION_TRUNCATION_FEATURE,
@@ -149,7 +149,13 @@ export function createTurn(
           ...input.turn,
           schemaVersion: 1,
           ...(input.captureCoverage ? { captureCoverage: input.captureCoverage } : {}),
-          ...(input.fileInputsTurn ? { fileInputsTurn: input.fileInputsTurn } : {}),
+          // Another place of the bytes changes how `fileInputs` is read, so no older reader may guess it.
+          ...(input.fileInputsTurn
+            ? {
+                fileInputsTurn: input.fileInputsTurn,
+                requiredFeatures: [GIVEN_TURN_FILES_FEATURE],
+              }
+            : {}),
         },
       },
     }),
