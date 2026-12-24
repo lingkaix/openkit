@@ -562,6 +562,7 @@ export function createWorkerTools(
     const { agentId } = environment.agent;
     const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
     let isSending = false;
+    let askingGate = false;
     /** What the Thread may show of this call. Nothing in it is a credential that Core knows. */
     const shownOf = ({ status, result, isWithheld }: CallEnd): ShownCall => {
       const checked = (value: Record<string, unknown>) => {
@@ -613,6 +614,43 @@ export function createWorkerTools(
             );
             Object.defineProperty(error, decidedRevision, { value: limits.policyRevision });
             throw error;
+          }
+          if (!server.needsRunningTurn && !askingGate) {
+            const current = policyDigest(
+              await readAdmittedPolicyDocumentOffMain(
+                dataRoot,
+                runtimeConfig.current().openKitConfig.policy?.mediation
+              )
+            );
+            if (gateRevision !== current) {
+              askingGate = true;
+              try {
+                const gate = await askRequiredGate(
+                  environment,
+                  server,
+                  toolName,
+                  id,
+                  input,
+                  authorize,
+                  signal
+                );
+                if (gate.recorded) gateRecorded = true;
+                gateRevision = gate.policyRevision;
+                if (gate.refusal) {
+                  const error = new OperationError(
+                    'mcp_call_denied',
+                    'A required gate did not allow this Tool call.',
+                    409
+                  );
+                  Object.defineProperty(error, decidedRevision, {
+                    value: gate.policyRevision,
+                  });
+                  throw error;
+                }
+              } finally {
+                askingGate = false;
+              }
+            }
           }
           return worker;
         } catch (error) {
