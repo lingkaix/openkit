@@ -1262,7 +1262,7 @@ export function createWorkerTurnRunner(deps: {
     }
   }
 
-  /** Refuses the last steps to a Worker of a Turn that got its place before the pause began. */
+  /** Refuses each next step to its Worker of a Turn that got its place before the pause began. */
   function requireNoPause(): void {
     if (isAgentWorkPaused())
       throw new OperationError(
@@ -2246,6 +2246,7 @@ export function createWorkerTurnRunner(deps: {
         };
         // The wait for the Host can be long, and what is in the Sandbox cannot be taken back. So each
         // file that tells of the work goes only while the person may still read that work.
+        requireNoPause();
         await workerContext.assertReadable();
         await importFile('package-config', sessionPaths.packageRelativePath, packageBytes);
         for (const { relativePath, body, executable } of workerSupply.skills.files)
@@ -2326,6 +2327,8 @@ export function createWorkerTurnRunner(deps: {
         // 10. Open Harness session. It makes the directory of the Worker and checks out its repository,
         //     so the configuration must still name that repository.
         assertSameSource(source, await readSource());
+        // Opening the session gives the Worker its secrets and starts its program.
+        requireNoPause();
         const openAllowanceMs = Math.max(1, placementDeadlineAt - Date.now());
         const sessionOpen = await timed(
           'session.open.inspect',

@@ -97,7 +97,7 @@ function instructionOf(
       ? `Do this work again: "${title}", version ${artifactVersion}.`
       : `Improve "${title}", version ${artifactVersion}.`,
     proposal &&
-      `It was proposed as the next text of the Material ${proposal.materialId}, after its revision ${proposal.baseRevisionId}.`,
+      `It was proposed as the next text of the Material ${proposal.materialId}, after its revision ${proposal.baseRevisionId} with the content digest ${proposal.baseContentDigest}.`,
     feedback,
     range &&
       `The feedback is about this part of the revision ${range.revisionId}, from position ${range.start} to ${range.end} (UTF-16 offsets):\n${range.originalText}`,

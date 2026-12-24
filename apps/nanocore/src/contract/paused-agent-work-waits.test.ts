@@ -83,7 +83,9 @@ describe('while the work of agents is paused', () => {
       ...{ status: 'failed', error: { code: 'agent_work_paused' } },
     });
     expect((await endOfTask(core, host, waiting, owner)).status).toMatch(/cancelled|interrupted/);
-    expect(host.turns).toEqual([]);
+    // The Sandbox got nothing of the work, no secret and no program.
+    expect(host.given).toEqual([]);
+    expect(host.commands).toEqual([]);
   }, 240_000);
 
   it('a person can answer a Worker, which goes on after the pause', async () => {

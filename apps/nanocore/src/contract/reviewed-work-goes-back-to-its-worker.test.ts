@@ -321,14 +321,18 @@ describe('the next revision of a Material', () => {
   it('is still named when the Thread has another Material by now', async () => {
     const work = await openWork();
     const { materialId, revisionId } = await work.attach();
-    const version = await work.handIn(...(await proposed(work)));
+    const [worker, text, proposal] = await proposed(work);
+    const { baseContentDigest } = proposal.materialProposal;
+    const version = await work.handIn(worker, text, proposal);
     const { threadId } = work;
     await work.call('material.unbind', { threadId, materialId, expectedBindingState: 'bound' });
     const other = await work.attach();
     const back = { ...version, decision: 'redo', feedback: 'Name the brand.' };
     const { followUpTurnId } = ok(await work.send('artifact.review.decide', back));
     const again = await work.workOf(followUpTurnId);
-    expect(again.input).toContain(`the Material ${materialId}, after its revision ${revisionId}`);
+    expect(again.input).toContain(
+      `the Material ${materialId}, after its revision ${revisionId} with the content digest ${baseContentDigest}`
+    );
     expect(packageOf(again).materials).toMatchObject([{ materialId: other.materialId }]);
   }, 240_000);
 });
