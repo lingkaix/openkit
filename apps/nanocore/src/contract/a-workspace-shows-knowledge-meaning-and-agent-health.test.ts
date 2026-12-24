@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { readFileSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
+import { join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -68,6 +70,68 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
       )
     );
     expect(updated.counts.knowledgeEntryCount).toBe(pages);
+  });
+
+  it('keeps a Workspace usable when its notebook cannot be read', async () => {
+    // A damaged notebook is unknown. The Workspace stays listed and open, and Knowledge alone asks for recovery.
+    const { workspaceId } = team;
+    const listed = ok(await call('knowledge.notebook.list'));
+    ok(
+      await call('knowledge.notebook.create', {
+        baseRevision: listed.notebookRevision,
+        path: 'unread.md',
+        summary: 'Record a page before the notebook is damaged',
+        content: page('Unread', BODY, { kind: 'workspace', workspaceId }),
+      })
+    );
+    const pages = ok(await call('knowledge.notebook.list')).pages.length;
+    expect(pages).toBeGreaterThan(0);
+    const thread = ok(await call('thread.create', { name: 'Still open', visibility: 'workspace' }));
+    const objects = join(
+      team.dataRoot,
+      'workspaces',
+      workspaceId,
+      'knowledge',
+      'notebook.git',
+      'objects'
+    );
+    await rename(objects, `${objects}.aside`);
+    try {
+      const fromList = ok(await call('workspace.list')).items.find(
+        (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
+      );
+      expect(fromList.workspace.counts.knowledgeEntryCount).toBeNull();
+      const read = ok(await call('workspace.read'));
+      expect(read.counts.knowledgeEntryCount).toBeNull();
+      const dashboard = ok(await call('workspace.dashboard'));
+      expect(dashboard.counts.knowledgeEntryCount).toBeNull();
+      expect(dashboard.workspace.counts.knowledgeEntryCount).toBeNull();
+      expect(ok(await call('thread.read', { threadId: thread.id })).id).toBe(thread.id);
+      expect(await call('knowledge.notebook.list')).toMatchObject({
+        status: 503,
+        body: { code: 'recovery_required' },
+      });
+      const requestId = crypto.randomUUID();
+      const updated = ok(
+        await core.call(
+          'workspace.update',
+          { workspaceId, name: 'Notebook unread', requestId },
+          owner.session,
+          requestId
+        )
+      );
+      expect(updated.name).toBe('Notebook unread');
+      expect(updated.counts.knowledgeEntryCount).toBeNull();
+    } finally {
+      await rename(`${objects}.aside`, objects);
+    }
+    const restored = ok(await call('workspace.read'));
+    expect(restored.name).toBe('Notebook unread');
+    expect(restored.counts.knowledgeEntryCount).toBe(pages);
+    const fromList = ok(await call('workspace.list')).items.find(
+      (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
+    );
+    expect(fromList.workspace.counts.knowledgeEntryCount).toBe(pages);
   });
 
   it('shows the pinned meaning text of a Light App and leaves a missing pin unavailable', async () => {

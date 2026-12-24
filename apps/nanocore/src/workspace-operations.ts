@@ -154,6 +154,21 @@ async function countListedNotebookPages(
   return readable.filter(Boolean).length;
 }
 
+/** The live count. A failed notebook read is unknown; an aborted read still fails the request. */
+async function listedKnowledgeEntryCount(
+  dataRoot: string,
+  workspaceId: string,
+  caller: UserStorageCaller,
+  signal?: AbortSignal
+): Promise<number | null> {
+  try {
+    return await countListedNotebookPages(dataRoot, workspaceId, caller, signal);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+    return null;
+  }
+}
+
 function accessDenied(): OperationError {
   return new OperationError(
     WORKSPACE_ACCESS_DENIED.code,
@@ -555,7 +570,7 @@ export function createWorkspaceOperations(
           ...created,
           counts: {
             ...created.counts,
-            knowledgeEntryCount: await countListedNotebookPages(
+            knowledgeEntryCount: await listedKnowledgeEntryCount(
               dataRoot,
               created.id,
               caller,
@@ -606,7 +621,7 @@ export function createWorkspaceOperations(
                   workspace: WorkspaceRecordSchema.parse({
                     ...projection.metadata,
                     counts: {
-                      knowledgeEntryCount: await countListedNotebookPages(
+                      knowledgeEntryCount: await listedKnowledgeEntryCount(
                         dataRoot,
                         workspaceId,
                         caller,
@@ -699,7 +714,7 @@ export function createWorkspaceOperations(
         const workspaceRecord = WorkspaceRecordSchema.parse({
           ...projection.metadata,
           counts: {
-            knowledgeEntryCount: await countListedNotebookPages(
+            knowledgeEntryCount: await listedKnowledgeEntryCount(
               dataRoot,
               workspaceId,
               caller,
@@ -897,7 +912,7 @@ export function createWorkspaceOperations(
             return WorkspaceRecordSchema.parse({
               ...projection.metadata,
               counts: {
-                knowledgeEntryCount: await countListedNotebookPages(
+                knowledgeEntryCount: await listedKnowledgeEntryCount(
                   dataRoot,
                   workspaceId,
                   caller,
@@ -949,7 +964,7 @@ export function createWorkspaceOperations(
         const counts = {
           threadCount: projection.visibleThreadCount ?? 0,
           artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
-          knowledgeEntryCount: await countListedNotebookPages(
+          knowledgeEntryCount: await listedKnowledgeEntryCount(
             dataRoot,
             workspaceId,
             caller,
@@ -1595,7 +1610,7 @@ export function createWorkspaceOperations(
         const workspace = WorkspaceRecordSchema.parse({
           ...projection.metadata,
           counts: {
-            knowledgeEntryCount: await countListedNotebookPages(
+            knowledgeEntryCount: await listedKnowledgeEntryCount(
               dataRoot,
               workspaceId,
               caller,

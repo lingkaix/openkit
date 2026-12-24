@@ -5,6 +5,7 @@ import {
   ArtifactIdSchema,
   ArtifactSchema,
   ItemIdSchema,
+  KnowledgeEntryCountSchema,
   ListThreadItemsResponseSchema,
   PendingRequestDispositionSchema,
   PendingRequestEndingSchema,
@@ -222,7 +223,7 @@ export const WorkspaceDashboardResponseSchema = z.object({
   counts: z.object({
     threadCount: z.number().int().nonnegative(),
     artifactCount: z.number().int().nonnegative(),
-    knowledgeEntryCount: z.number().int().nonnegative(),
+    knowledgeEntryCount: KnowledgeEntryCountSchema,
     providerCount: z.number().int().nonnegative(),
   }),
   defaultContext: z.object({
