@@ -32,7 +32,7 @@ import {
 /*
  * A program in the Sandbox of a Worker can ask for a stored credential when it needs one: the
  * credential programs of Git, Docker, AWS, Kubernetes and Google, and the SSH agent. The anchors are
- * A-VLT-9 to A-VLT-15, A-VLT-17 to A-VLT-20 and A-VLT-22 in docs/core/vault.md.
+ * A-VLT-9 to A-VLT-15, A-VLT-17 to A-VLT-20 in docs/core/vault.md.
  */
 
 const SECRET = 'value-behind-the-credential-program-7c21';
@@ -135,11 +135,12 @@ const PATIENCE = { timeout: 45_000, interval: 200 };
 /** An administrator withdraws the grant of a secret, or the secret itself. */
 const withdraw = (
   core: Core,
-  target: { readonly grantId: string | undefined } | { readonly referenceId: string | undefined }
+  target: { readonly grantId: string | undefined } | { readonly referenceId: string | undefined },
+  requestId?: string
 ) => {
   const { workspaceId, administrator } = seed.team;
   const operation = 'grantId' in target ? 'vault.grant-revoke' : 'vault.secret-revoke';
-  return core.call(operation, { workspaceId, ...target }, administrator.session);
+  return core.call(operation, { workspaceId, ...target }, administrator.session, requestId);
 };
 const receiptsOf = async (core: Core) =>
   (await asAdministrator(core, 'vault.injection-receipt-list')).items;
@@ -258,21 +259,17 @@ describe('a credential that a program of a Worker asks for', () => {
     const opened = await openWorkersWithSecrets(seed, [GIT]);
     const { core, host, stored } = opened;
     const { referenceId, grantId } = stored.get('git') ?? {};
+    const requestId = randomUUID();
     const { end } = await runWorker(opened, async (turn) => {
       expect((await ask(turn, 'git', ASK_GIT)).body.credential).toEqual(git(SECRET));
       const material = JSON.stringify(git(ROTATED));
       await asAdministrator(core, 'vault.secret-rotate', { referenceId, material });
       expect((await ask(turn, 'git', ASK_GIT)).body.credential).toEqual(git(ROTATED));
-      // Nobody can take back what the Worker got, so the withdrawal does not say that it is done.
-      const left = await withdraw(core, { grantId });
-      expect(left.status).toBe(409);
-      expect(left.body).toMatchObject({
-        code: 'credential_containment_unresolved',
-        message: expect.stringMatching(
-          new RegExp(
-            `is withdrawn.*credential program.*until its Turn ends.*${turn.lineage.turnId}`
-          )
-        ),
+      // Nobody can take back what the Worker got, so the withdrawal names the Turn that keeps it.
+      const { threadId, turnId } = turn.lineage;
+      expect(ok(await withdraw(core, { grantId }, requestId))).toMatchObject({
+        status: 'revoked',
+        keptByTurns: [{ threadId, turnId }],
       });
       expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
     });
@@ -281,7 +278,9 @@ describe('a credential that a program of a Worker asks for', () => {
     const receipts = await receiptsOf(core);
     expect(receipts).toHaveLength(2);
     for (const { revocationStatus } of receipts) expect(revocationStatus).toBe('revoked');
-    await expect.poll(async () => (await withdraw(core, { grantId })).status, PATIENCE).toBe(200);
+    await expect
+      .poll(async () => ok(await withdraw(core, { grantId }, requestId)).keptByTurns, PATIENCE)
+      .toEqual([]);
   });
 
   it('is taken away from the Worker that got it when a person stops its Turn', async () => {
@@ -310,11 +309,39 @@ describe('a credential that a program of a Worker asks for', () => {
     await workerTurn(host, task);
     await asked;
     const { referenceId } = stored.get('git') ?? {};
-    expect((await withdraw(core, { referenceId })).status).toBe(409);
+    const { threadId, turnId } = task;
+    // The same request, also by its identity, gives the current list each time.
+    const requestId = randomUUID();
+    const keptByTurns = async () =>
+      ok(await withdraw(core, { referenceId }, requestId)).keptByTurns;
+    expect(await keptByTurns()).toEqual([{ threadId, turnId }]);
     ok(await core.call('turn.interrupt', { ...task }, owner.session));
-    await expect
-      .poll(async () => (await withdraw(core, { referenceId })).status, PATIENCE)
-      .toBe(200);
+    await expect.poll(keptByTurns, PATIENCE).toEqual([]);
+    expect(await countOpenSandboxes(core, seed)).toBe(0);
+  }, 120_000);
+
+  it('stays in the answer of the withdrawal after the Turn ended, until the Host proves the stop of the Sandbox', async () => {
+    const opened = await openWorkersWithSecrets(seed, [GIT]);
+    const { core, host, stored } = opened;
+    const { grantId } = stored.get('git') ?? {};
+    const requestId = randomUUID();
+    const keptByTurns = async () => ok(await withdraw(core, { grantId }, requestId)).keptByTurns;
+    // The Turn ends without the files of its Worker, and nobody proves that the Sandbox stopped.
+    host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
+    host.stops = false;
+    const { end, turn } = await runWorker(opened, async (turn) => {
+      expect((await ask(turn, 'git', ASK_GIT)).status).toBe(200);
+    });
+    expect(end).toMatchObject({
+      status: 'failed',
+      error: { code: 'workspace_collection_failed' },
+    });
+    expect(await countOpenSandboxes(core, seed)).toBe(1);
+    const { threadId, turnId } = turn.lineage;
+    expect(await keptByTurns()).toEqual([{ threadId, turnId }]);
+    host.collected = () => undefined;
+    host.stops = true;
+    await expect.poll(keptByTurns, PATIENCE).toEqual([]);
     expect(await countOpenSandboxes(core, seed)).toBe(0);
   }, 120_000);
 
@@ -324,7 +351,8 @@ describe('a credential that a program of a Worker asks for', () => {
     const identities = { protocol: 'ssh-agent', operation: 'identities' };
     const { end } = await runWorker(opened, async (turn) => {
       expect((await ask(turn, 'ssh', identities)).status).toBe(200);
-      for (const { grantId } of stored.values()) ok(await withdraw(core, { grantId }));
+      for (const { grantId } of stored.values())
+        expect(ok(await withdraw(core, { grantId })).keptByTurns).toEqual([]);
       expect(await ask(turn, 'ssh', identities)).toEqual(REFUSED);
       expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
     });

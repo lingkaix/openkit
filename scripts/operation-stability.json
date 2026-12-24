@@ -1362,7 +1362,7 @@
     "vault.grant-revoke": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:8592bc7cd375e802d4a5f724c14383b7c6ef966fea6efd2c90da3c858c328b72"
+      "digest": "sha256:5692d050f1de72ecb66e09513a691718def5e467511c2f054034451d588d7f27"
     },
     "vault.grant-withdraw": {
       "stability": "release-coupled",

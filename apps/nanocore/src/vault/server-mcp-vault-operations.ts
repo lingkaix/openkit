@@ -351,8 +351,8 @@ export function createServerMcpVaultOperationImplementations(
             }),
           {
             erase: () => vaultUnlockState.backend().erase({ referenceId: input.referenceId }),
-            closeBindings: () =>
-              closeRevokedCredentialBindings(
+            closeBindings: async () => {
+              await closeRevokedCredentialBindings(
                 {
                   coreDb: coreOwner,
                   ...(dependencies.closeMcpCredentialGrants
@@ -360,7 +360,8 @@ export function createServerMcpVaultOperationImplementations(
                     : {}),
                 },
                 { referenceId: input.referenceId, owner: { ownerScope: 'server' } }
-              ),
+              );
+            },
           }
         );
         return projectReference(result);

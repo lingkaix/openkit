@@ -162,7 +162,7 @@ describe('a stored secret that a Worker needs as a file', () => {
     'is taken away by %s, which succeeds only after the Worker is stopped',
     async (operation) => {
       const { core, host, task } = await workerAtWork();
-      ok(await withdrawSecret(core, seed, secret, operation));
+      expect(ok(await withdrawSecret(core, seed, secret, operation)).keptByTurns).toEqual([]);
       expect(await countOpenSandboxes(core, seed)).toBe(0);
       expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
         status: 'interrupted',

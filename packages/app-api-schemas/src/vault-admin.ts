@@ -1,6 +1,8 @@
 import {
   AgentIdSchema,
   LaunchIdSchema,
+  ThreadIdSchema,
+  TurnIdSchema,
   VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -102,6 +104,23 @@ export const VaultAdminWorkspaceReferenceSchema = z
     addRawSecretIssues(value, ctx, []);
   });
 
+/** What a withdrawal cannot take back. The withdrawal itself is complete. */
+const KeptCredentialSchema = {
+  keptByTurns: z
+    .array(z.object({ threadId: ThreadIdSchema, turnId: TurnIdSchema }).strict())
+    .describe(
+      'The Turns whose Worker can have the credential from a credential program. The Worker keeps it until its Sandbox stops, which can be after the end of the Turn. OpenKit stops the Sandbox by itself after that end and needs a connected Host for it. A Turn is in the list until that stop is proved, and the same request gives the current list.'
+    ),
+};
+
+/** A revoked Workspace secret, and who keeps it for a while. */
+export const RevokeWorkspaceVaultSecretResponseSchema =
+  VaultAdminWorkspaceReferenceSchema.safeExtend(KeptCredentialSchema);
+
+/** A revoked Workspace grant, and who keeps its credential for a while. */
+export const RevokeWorkspaceVaultGrantResponseSchema =
+  WorkspaceVaultGrantSchema.safeExtend(KeptCredentialSchema);
+
 /** Redacted workspace vault reference list response payload. */
 export const VaultAdminListWorkspaceReferencesResponseSchema = z
   .object({
@@ -146,6 +165,14 @@ export type VaultAdminRebindWorkspaceReferenceRequest = z.infer<
 /** Vault admin workspace reference rebind response. */
 export type VaultAdminRebindWorkspaceReferenceResponse = z.infer<
   typeof VaultAdminRebindWorkspaceReferenceResponseSchema
+>;
+/** Revoked Workspace secret with the Turns that keep it. */
+export type RevokeWorkspaceVaultSecretResponse = z.infer<
+  typeof RevokeWorkspaceVaultSecretResponseSchema
+>;
+/** Revoked Workspace grant with the Turns that keep its credential. */
+export type RevokeWorkspaceVaultGrantResponse = z.infer<
+  typeof RevokeWorkspaceVaultGrantResponseSchema
 >;
 /** Redacted workspace vault reference. */
 export type VaultAdminWorkspaceReference = z.infer<typeof VaultAdminWorkspaceReferenceSchema>;

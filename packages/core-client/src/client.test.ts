@@ -5699,10 +5699,12 @@ describe('workspace secret client', () => {
         body: { ...reference, currentVersion: 2 },
       },
       'POST /api/app/operations/vault.secret-revoke': {
-        body: { ...reference, status: 'revoked' },
+        body: { ...reference, status: 'revoked', keptByTurns: [] },
       },
       'POST /api/app/operations/vault.grant-create': { body: grant },
-      'POST /api/app/operations/vault.grant-revoke': { body: { ...grant, status: 'revoked' } },
+      'POST /api/app/operations/vault.grant-revoke': {
+        body: { ...grant, status: 'revoked', keptByTurns: [] },
+      },
     });
     await expect(
       client.operations['vault.secret-create']({

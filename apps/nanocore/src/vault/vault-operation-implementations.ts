@@ -1,6 +1,9 @@
 import { Buffer } from 'node:buffer';
 import type {
+  OperationInput,
   OperationOutput,
+  RevokeWorkspaceVaultGrantResponse,
+  RevokeWorkspaceVaultSecretResponse,
   VaultAdminWorkspaceReference,
   VaultLoginView,
   WorkspaceVaultGrant,
@@ -216,30 +219,34 @@ async function readUseOf(dataRoot: string, credential: WithdrawnCredential) {
   return { grantIds, evidence, unread };
 }
 
-/**
- * Fails when one of these Workers still has a Sandbox. A credential program can have given it the
- * withdrawn credential, and that alone does not stop a Worker (A-VLT-13).
- */
-async function requireNoneAtWork(dataRoot: string, launchIds: ReadonlySet<string>): Promise<void> {
-  if (launchIds.size === 0) return;
-  const members = (await listOpenExecutionSandboxesOffMain(dataRoot)).flatMap(
-    (sandbox) => sandbox.members
-  );
-  const turns = members.flatMap(({ launchId, threadId, turnId }) =>
-    launchIds.has(launchId) ? [`${turnId} of Thread ${threadId}`] : []
-  );
-  if (turns.length === 0) return;
-  throw new OperationError(
-    UNPROVED,
-    `A Worker can still have it from a credential program and keeps it until its Turn ends. OpenKit does not stop the Worker for that, but you can stop its Turn: Turn ${turns.join(', Turn ')}.`,
-    409
-  );
+type MutationResult =
+  | VaultAdminWorkspaceReference
+  | WorkspaceVaultGrant
+  | RevokeWorkspaceVaultSecretResponse
+  | RevokeWorkspaceVaultGrantResponse;
+
+/** A Turn whose Worker keeps a withdrawn credential until its Sandbox stopped, also after the Turn ended. */
+type KeepingTurn = RevokeWorkspaceVaultGrantResponse['keptByTurns'][number];
+
+/** The Turns of those of these launches that still have a Sandbox. */
+async function openTurnsOf(
+  dataRoot: string,
+  launchIds: ReadonlySet<string>
+): Promise<KeepingTurn[]> {
+  if (launchIds.size === 0) return [];
+  const sandboxes = await listOpenExecutionSandboxesOffMain(dataRoot);
+  return sandboxes
+    .flatMap(({ members }) => members)
+    .filter(({ launchId }) => launchIds.has(launchId))
+    .map(({ threadId, turnId }) => ({ threadId, turnId }));
 }
 
 /**
  * Ends every use of a credential that was withdrawn. The withdrawal is stored before this runs, so no
  * new use begins. A Worker that got the value at its start or in a file is stopped, because nobody can
- * take it back. A Worker that got it from a credential program goes on, and this fails until it is done.
+ * take it back. A Worker that got it from a credential program goes on (A-VLT-13).
+ *
+ * @returns The Turns whose Worker can have it from a credential program, until the stop of the Sandbox is proved.
  */
 export async function closeRevokedCredentialBindings(
   dependencies: {
@@ -252,8 +259,9 @@ export async function closeRevokedCredentialBindings(
   },
   credential: WithdrawnCredential,
   askAgain = SAME_REQUEST
-): Promise<void> {
+): Promise<readonly KeepingTurn[]> {
   const failures: unknown[] = [];
+  let keptByTurns: readonly KeepingTurn[] = [];
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
   if (!dataRoot) failures.push(new Error('Data root is unavailable for revocation inspection.'));
   else {
@@ -314,9 +322,13 @@ export async function closeRevokedCredentialBindings(
         if (missingSession) throw new Error('Runtime credential lineage requires inspection.');
       })(),
     ]);
-    // The Workers that this withdrawal stopped are gone now, so the person reads only of the others.
-    results.push(...(await Promise.allSettled([requireNoneAtWork(dataRoot, askedLaunchIds)])));
     for (const result of results) if (result.status === 'rejected') failures.push(result.reason);
+    try {
+      // The Workers that this withdrawal stopped are gone now, so only the others are left.
+      keptByTurns = await openTurnsOf(dataRoot, askedLaunchIds);
+    } catch (error) {
+      failures.push(error);
+    }
     if (unread.length > 0)
       failures.push(
         new OperationError(
@@ -327,14 +339,14 @@ export async function closeRevokedCredentialBindings(
         )
       );
   }
-  if (failures.length === 0) return;
+  if (failures.length === 0) return keptByTurns;
   const cause = failures.length === 1 ? failures[0] : new AggregateError(failures);
   // A Worker that can still have the credential is what the person has to know first.
-  const unproved = failures.filter(isUnproved).map(({ message }) => message);
-  if (unproved.length > 0)
+  const unproved = failures.find(isUnproved);
+  if (unproved)
     throw new OperationError(
       UNPROVED,
-      `${endedBy(credential, 'gets')} ${unproved.join(' ')} ${askAgain} to ask for the proof.`,
+      `${endedBy(credential, 'gets')} ${unproved.message} ${askAgain} to ask for the proof.`,
       409,
       { cause }
     );
@@ -401,7 +413,7 @@ export function createVaultOperationImplementations(dependencies: {
       readonly erase?: () => Promise<void>;
       readonly askAgain?: string;
     } = {}
-  ): Promise<T> {
+  ): Promise<{ readonly value: T; readonly keptByTurns: readonly KeepingTurn[] }> {
     const storing = store().then(
       (value) => ({ value, unfinished: null as unknown }),
       (error: unknown) => {
@@ -420,7 +432,7 @@ export function createVaultOperationImplementations(dependencies: {
           (error: unknown) => isUnknownVaultEnd(error)
         )
         .then((isNeeded) =>
-          isNeeded ? closeRevokedCredentialBindings(revocationDeps, credential, askAgain) : null
+          isNeeded ? closeRevokedCredentialBindings(revocationDeps, credential, askAgain) : []
         ),
       storing.then(erase),
     ]);
@@ -432,7 +444,12 @@ export function createVaultOperationImplementations(dependencies: {
         : []),
       ...[changed, contained].flatMap((step) => (step.status === 'rejected' ? [step.reason] : [])),
     ];
-    if (stored.status === 'fulfilled' && unfinished.length === 0) return stored.value.value;
+    if (
+      stored.status === 'fulfilled' &&
+      contained.status === 'fulfilled' &&
+      unfinished.length === 0
+    )
+      return { value: stored.value.value, keptByTurns: contained.value };
     const cause = new AggregateError(unfinished);
     logRedactedErrorCause('vault.withdrawal_unfinished', cause);
     if (stored.status === 'rejected')
@@ -1066,9 +1083,10 @@ export function createVaultOperationImplementations(dependencies: {
         await beforeSubmit();
         const { workspaceId, grantId } = input;
         const owner = { ownerScope: 'workspace', workspaceId } as const;
-        return (await withdraw({ grantId, workspaceId }, () =>
+        const { value } = await withdraw({ grantId, workspaceId }, () =>
           revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner })
-        )) as WorkspaceVaultGrant;
+        );
+        return value as WorkspaceVaultGrant;
       }
     );
   }
@@ -1153,7 +1171,7 @@ export function createVaultOperationImplementations(dependencies: {
           });
         const owner = { ownerScope: 'user', userId: userId! } as const;
         const reference = quarantined
-          ? await withdraw({ referenceId, owner, loginQuarantine: true }, store)
+          ? (await withdraw({ referenceId, owner, loginQuarantine: true }, store)).value
           : await store();
         return projectLogin(reference);
       }
@@ -1175,7 +1193,17 @@ export function createVaultOperationImplementations(dependencies: {
       targetCapabilityId?: string | undefined;
     },
     c: AdmittedOperationContext,
-    action: 'grant' | 'revoke-grant'
+    action: 'revoke-grant'
+  ): Promise<RevokeWorkspaceVaultGrantResponse>;
+  function mutate(
+    input: { workspaceId: string; referenceId: string },
+    c: AdmittedOperationContext,
+    action: 'revoke'
+  ): Promise<RevokeWorkspaceVaultSecretResponse>;
+  function mutate(
+    input: OperationInput<'vault.grant-create'>,
+    c: AdmittedOperationContext,
+    action: 'grant'
   ): Promise<WorkspaceVaultGrant>;
   function mutate(
     input: {
@@ -1191,7 +1219,7 @@ export function createVaultOperationImplementations(dependencies: {
       targetCapabilityId?: string | undefined;
     },
     c: AdmittedOperationContext,
-    action: 'create' | 'rotate' | 'revoke'
+    action: 'create' | 'rotate'
   ): Promise<VaultAdminWorkspaceReference>;
   async function mutate(
     input: {
@@ -1208,7 +1236,7 @@ export function createVaultOperationImplementations(dependencies: {
     },
     c: AdmittedOperationContext,
     action: 'create' | 'rotate' | 'revoke' | 'grant' | 'revoke-grant'
-  ): Promise<VaultAdminWorkspaceReference | WorkspaceVaultGrant> {
+  ): Promise<MutationResult> {
     if (!isDeploymentAdminActor(publicOperationActor(c)))
       return vaultFailure('Vault administration is forbidden.', 'deployment_admin_required', 403);
     if (!coreDb || !vaultUnlockState)
@@ -1232,7 +1260,7 @@ export function createVaultOperationImplementations(dependencies: {
         }[outcome],
         workspaceId,
       });
-    const change = async (): Promise<VaultAdminWorkspaceReference | WorkspaceVaultGrant> => {
+    const change = async (): Promise<MutationResult> => {
       if (action === 'revoke-grant') {
         const grant = await getVaultGrantOffMain(
           coreDb.dataRoot,
@@ -1242,11 +1270,12 @@ export function createVaultOperationImplementations(dependencies: {
         if (!grant || grant.ownerScope !== 'workspace' || grant.workspaceId !== workspaceId)
           return vaultFailure('Vault grant not found.', 'vault_grant_not_found', 404);
         const { grantId } = grant;
-        return (await withdraw(
+        const { value, keptByTurns } = await withdraw(
           { grantId, workspaceId },
           () => publicMutation('grant-revoke', { grantId }, c),
           { record }
-        )) as WorkspaceVaultGrant;
+        );
+        return { ...(value as WorkspaceVaultGrant), keptByTurns: [...keptByTurns] };
       }
       if (action !== 'revoke' && backend.health().state !== 'available')
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
@@ -1291,12 +1320,12 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
       if (action === 'revoke') {
         const owner = { ownerScope: 'workspace', workspaceId } as const;
-        const result = await withdraw(
+        const { value, keptByTurns } = await withdraw(
           { referenceId, owner },
           () => publicMutation('reference-revoke', { referenceId }, c, reference),
           { record, erase: () => backend.erase({ referenceId, owner }) }
         );
-        return projectReference(result);
+        return { ...projectReference(value), keptByTurns: [...keptByTurns] };
       }
       if (action === 'grant') {
         if (!(await isUsableSecret(backend, reference)))
@@ -2031,7 +2060,8 @@ export function createVaultOperationImplementations(dependencies: {
         await c.recheckAdmission?.();
         const { grantId } = source;
         const { workspaceId } = input;
-        const result = await withdraw(
+        // Only a grant for Core itself or for the start of a Worker can be narrowed, so no program has it.
+        const { value } = await withdraw(
           { grantId, workspaceId },
           () =>
             narrowVaultGrantOffMain(coreDb.dataRoot, {
@@ -2044,7 +2074,7 @@ export function createVaultOperationImplementations(dependencies: {
           // It is revoked now, so the same request would be refused.
           { askAgain: `Revoke the earlier grant ${grantId}` }
         );
-        return result as OperationOutput<'vault.grant-narrow'>;
+        return value as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {
         if (error instanceof OperationError) throw error;
         if (error instanceof VaultGrantNarrowingError)
