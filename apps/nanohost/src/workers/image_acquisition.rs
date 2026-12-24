@@ -352,16 +352,23 @@ impl RegistryAcquisition {
         acquired_at: u64,
     ) -> Result<String, AcquisitionError> {
         deadline.check().map_err(|_| AcquisitionError::Backend)?;
-        match store.read_verified(&self.digest) {
-            Ok(_) => return Ok(self.digest.clone()),
-            Err(error) => retained_store_read(error)?,
+        if self
+            .read_retained(store, &self.digest, acquired_at)?
+            .is_some()
+        {
+            return Ok(self.digest.clone());
         }
         validate_owned_path(staging_root)?;
         if staging_root.exists() {
             return Err(AcquisitionError::InvalidRegistryReference);
         }
         let staged = deadline
-            .run_cancellable(self.stage_verified_archive(deadline, staging_root, store))
+            .run_cancellable(self.stage_verified_archive(
+                deadline,
+                staging_root,
+                store,
+                acquired_at,
+            ))
             .await
             .map_err(|_| AcquisitionError::Backend)
             .and_then(|result| result);
@@ -390,6 +397,30 @@ impl RegistryAcquisition {
         Ok(digest)
     }
 
+    /// Reads one image from the store, and finishes it first when its admission was interrupted.
+    ///
+    /// Returns `None` when the registry has to deliver it.
+    fn read_retained(
+        &self,
+        store: &ImageStore,
+        digest: &str,
+        acquired_at: u64,
+    ) -> Result<Option<File>, AcquisitionError> {
+        let mut read = store.read_verified(digest);
+        if matches!(read, Err(StoreError::InvalidMetadata)) {
+            let lineage = StoreLineage::Registry(self.reference.whole());
+            read = match store.finish_interrupted(digest, lineage, acquired_at) {
+                Ok(true) => store.read_verified(digest),
+                Ok(false) => return Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+        match read {
+            Ok(archive) => Ok(Some(archive)),
+            Err(error) => retained_store_read(error).map(|()| None),
+        }
+    }
+
     /// Returns one registry reference for the same repository at `digest`.
     fn with_digest(&self, digest: &str) -> Result<Self, AcquisitionError> {
         OciArchive::validate_digest(digest).map_err(|_| AcquisitionError::InvalidOciResult)?;
@@ -412,11 +443,12 @@ impl RegistryAcquisition {
         deadline: &ExecDeadline,
         staging_root: &Path,
         store: &ImageStore,
+        acquired_at: u64,
     ) -> Result<StagedArchive, AcquisitionError> {
         #[cfg(test)]
         if fixture_active() {
             return self
-                .stage_authenticated_archive(deadline, staging_root, store, None, None)
+                .stage_authenticated_archive(deadline, staging_root, store, acquired_at, None, None)
                 .await;
         }
         let client = registry_client()?;
@@ -433,6 +465,7 @@ impl RegistryAcquisition {
             deadline,
             staging_root,
             store,
+            acquired_at,
             Some(&client),
             bearer_token.as_deref(),
         )
@@ -445,6 +478,7 @@ impl RegistryAcquisition {
         deadline: &ExecDeadline,
         staging_root: &Path,
         store: &ImageStore,
+        acquired_at: u64,
         client: Option<&Client>,
         bearer_token: Option<&str>,
     ) -> Result<StagedArchive, AcquisitionError> {
@@ -463,31 +497,27 @@ impl RegistryAcquisition {
         if selected.digest == self.digest {
             return Err(AcquisitionError::InvalidOciResult);
         }
-        match store.read_verified(&selected.digest) {
-            Ok(mut retained) => {
-                let verified =
-                    match OciArchive::verify_oci_archive(&mut retained, Some(&selected.digest)) {
-                        Ok(verified) => verified,
-                        Err(error @ AcquisitionError::Io(_)) => {
-                            return Err(error.at_io_stage(ImageIoStage::StoreRead));
-                        }
-                        Err(_) => return Err(AcquisitionError::InvalidOciResult),
-                    };
-                let manifest_name =
-                    format!("blobs/sha256/{}", OciArchive::digest_hex(&selected.digest)?);
-                let retained_size = verified
-                    .members
-                    .get(&manifest_name)
-                    .map(|member| member.size)
-                    .ok_or(AcquisitionError::InvalidOciResult)?;
-                if retained_size != selected.size
-                    || verified.manifest_media_type != selected.media_type
-                {
-                    return Err(AcquisitionError::InvalidOciResult);
-                }
-                return Ok(StagedArchive::Retained(selected.digest));
+        if let Some(mut retained) = self.read_retained(store, &selected.digest, acquired_at)? {
+            let verified =
+                match OciArchive::verify_oci_archive(&mut retained, Some(&selected.digest)) {
+                    Ok(verified) => verified,
+                    Err(error @ AcquisitionError::Io(_)) => {
+                        return Err(error.at_io_stage(ImageIoStage::StoreRead));
+                    }
+                    Err(_) => return Err(AcquisitionError::InvalidOciResult),
+                };
+            let manifest_name =
+                format!("blobs/sha256/{}", OciArchive::digest_hex(&selected.digest)?);
+            let retained_size = verified
+                .members
+                .get(&manifest_name)
+                .map(|member| member.size)
+                .ok_or(AcquisitionError::InvalidOciResult)?;
+            if retained_size != selected.size || verified.manifest_media_type != selected.media_type
+            {
+                return Err(AcquisitionError::InvalidOciResult);
             }
-            Err(error) => retained_store_read(error)?,
+            return Ok(StagedArchive::Retained(selected.digest));
         }
         let child = self.with_digest(&selected.digest)?;
         let child_manifest = child

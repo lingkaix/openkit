@@ -2998,7 +2998,6 @@ where
                     == Some(true);
             if response_identity != Some(context.identity_id.as_str())
                 || response_deployment != Some(context.deployment_id.as_str())
-                || !authoritative
             {
                 return Err(OuterSessionFailure::terminal(
                     OuterSessionStage::Admission,
@@ -3007,6 +3006,16 @@ where
                     "outer-session admission binding invalid",
                 )
                 .with_reconnect_after(Some(connection_generation)));
+            }
+            // Core still counts the connection before this one as open, which passes with time.
+            if !authoritative {
+                return Err(OuterSessionFailure::reconnect(
+                    OuterSessionStage::Admission,
+                    OuterSessionOperation::None,
+                    Some(StatusCode::OK.as_u16()),
+                    "outer-session admission waits for the earlier connection",
+                    Some(connection_generation),
+                ));
             }
             exchange_generation.store(connection_generation, Ordering::Release);
 

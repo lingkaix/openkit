@@ -492,6 +492,24 @@ impl ImageStore {
         result
     }
 
+    /// Finishes the content that an interrupted admission left, when all of it is there.
+    ///
+    /// Returns whether the store holds the image now. Incomplete content is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns busy and storage failures.
+    pub(crate) fn finish_interrupted(
+        &self,
+        digest: &str,
+        lineage: StoreLineage,
+        acquired_at: u64,
+    ) -> Result<bool, StoreError> {
+        validate_digest(digest)?;
+        let _lock = self.try_lock()?;
+        self.recover_retained_locked(digest, lineage, acquired_at)
+    }
+
     /// Opens and re-verifies one retained archive bounded by `ExecCtx` (D5).
     ///
     /// The returned descriptor is rewound and the store lock is released.
