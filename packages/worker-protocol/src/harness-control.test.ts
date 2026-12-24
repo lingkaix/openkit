@@ -849,7 +849,7 @@ describe('Harness descriptive diagnostics', () => {
   });
 });
 
-describe('Codex preparation warning carriage', () => {
+describe('Codex preparation warning of earlier releases', () => {
   const warning = {
     code: 'native_config_collision',
     message:

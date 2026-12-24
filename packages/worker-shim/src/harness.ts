@@ -5,14 +5,12 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isEntityId, isRecord } from '@openkit/protocol';
 import {
-  HARNESS_CODEX_CONFIG_COLLISION_WARNING,
   HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
   HarnessCommandBodySchemas,
   type HarnessCommandEnvelope,
   HarnessCommandEnvelopeReaderSchema,
   HarnessExhaustedBoundSchema,
   type HarnessRefusalReason,
-  HarnessRefusedBodySchema,
   type HarnessResultEnvelope,
   HarnessResultEnvelopeSchema,
   type HarnessSessionOpenBody,
@@ -830,14 +828,9 @@ class ResidentRuntime {
         },
         (error: unknown) => {
           // Never forward the generic native envelope: its text and paths may contain private data.
-          const diagnostics =
-            this.adapterId === 'codex' && isRecord(error) && error.code === 'codex_mcp_id_collision'
-              ? [HARNESS_CODEX_CONFIG_COLLISION_WARNING]
-              : undefined;
           throw Object.assign(harnessError('dependency_failed'), {
             cause: error,
             startupFailure,
-            ...(diagnostics ? { diagnostics } : {}),
           });
         }
       ),
@@ -1238,15 +1231,8 @@ export class WorkerHarness {
         'startupFailure' in error
           ? WorkerStartupFailureSchema.safeParse(error.startupFailure).data
           : undefined;
-      const diagnostics =
-        command.operation === 'turn.start' &&
-        reasonCode(error) === 'dependency_failed' &&
-        isRecord(error)
-          ? HarnessRefusedBodySchema.shape.diagnostics.safeParse(error.diagnostics).data
-          : undefined;
       return result(command, 'refused', {
         reasonCode: reasonCode(error),
-        ...(diagnostics ? { diagnostics } : {}),
         ...(command.operation === 'session.open' &&
         isRecord(error) &&
         (error.retainedSessionWork === 'suspended' || error.retainedSessionWork === 'queued')

@@ -339,27 +339,21 @@ export const HarnessExhaustedBoundSchema = z.enum([
 ]);
 
 /**
- * Fixed rename hint: no authored id, path, credential or exception text enters a shared refusal.
- * The literal is retained data; changing its wording requires an accepted data-continuity design.
- * Independent literal fixtures intentionally catch changes to these retained bytes.
+ * One fixed warning that stored refusals of earlier releases can carry. No current producer writes it: an MCP entry of the person no longer refuses a Turn.
+ * The two literals are retained data, so a stored refusal stays readable only while they are unchanged.
  */
-export const HARNESS_CODEX_CONFIG_COLLISION_WARNING = {
-  code: 'native_config_collision',
-  message:
-    'Warning: an authored MCP entry conflicts with a protected OpenKit id. Rename the authored entry before retrying this Turn.',
-} as const;
-
-/** Literal text bounds the sole admitted warning and excludes caller-supplied diagnostic content. */
 const HarnessConfigCollisionDiagnosticSchema = z
   .object({
-    code: z.literal(HARNESS_CODEX_CONFIG_COLLISION_WARNING.code),
-    message: z.literal(HARNESS_CODEX_CONFIG_COLLISION_WARNING.message),
+    code: z.literal('native_config_collision'),
+    message: z.literal(
+      'Warning: an authored MCP entry conflicts with a protected OpenKit id. Rename the authored entry before retrying this Turn.'
+    ),
   })
   .strict();
 
 /**
  * Refusal body. `startupFailure` is the value-free pre-native stage and reason that a dependency-failed `turn.start` or workspace-materialization `session.open` refusal may carry.
- * `diagnostics` carries only the fixed Codex preparation-collision rename hint.
+ * `diagnostics` is read only from stored refusals of earlier releases.
  */
 export const HarnessRefusedBodySchema = z
   .object({

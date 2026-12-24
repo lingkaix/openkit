@@ -6406,28 +6406,28 @@ describe('Worker Harness resident AgentSessions', () => {
     }
   });
 
-  it.each(['codex', 'pi'])(
-    'does not copy generic adapter diagnostics into a %s refusal',
-    async (adapterId) => {
-      const f = harnessFixture({ adapterId });
-      const sessionId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
-      await f.open(sessionId);
-      f.fake.script.push({
-        kind: 'reject',
-        error: Object.assign(new Error('private cause'), {
-          code: adapterId === 'codex' ? 'unrelated_failure' : 'codex_mcp_id_collision',
-          diagnostics: [
-            { code: 'native_config_collision', message: 'x'.repeat(20_000), path: '/private/path' },
-          ],
-        }),
-      });
-      const result = await f.start(sessionId, 'tu_00000000-0000-7e49-8268-e35715b55d0c');
-      expect(result.disposition).toBe('refused');
-      expect(result.body.reasonCode).toBe('dependency_failed');
-      expect(result.body).not.toHaveProperty('diagnostics');
-      await f.send('session.close', f.selector(sessionId));
-    }
-  );
+  it('does not copy adapter diagnostics into a refusal', async () => {
+    const f = harnessFixture();
+    const sessionId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+    await f.open(sessionId);
+    f.fake.script.push({
+      kind: 'reject',
+      error: Object.assign(new Error('private cause'), {
+        diagnostics: [
+          {
+            code: 'native_config_collision',
+            message:
+              'Warning: an authored MCP entry conflicts with a protected OpenKit id. Rename the authored entry before retrying this Turn.',
+          },
+        ],
+      }),
+    });
+    const result = await f.start(sessionId, 'tu_00000000-0000-7e49-8268-e35715b55d0c');
+    expect(result.disposition).toBe('refused');
+    expect(result.body.reasonCode).toBe('dependency_failed');
+    expect(result.body).not.toHaveProperty('diagnostics');
+    await f.send('session.close', f.selector(sessionId));
+  });
 
   it('keeps a pending binding non-reusable after a refused first native Turn', async () => {
     const f = harnessFixture();

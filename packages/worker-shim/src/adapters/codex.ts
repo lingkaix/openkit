@@ -8,7 +8,6 @@ import { isRecord } from '@openkit/protocol';
 import {
   HARNESS_STEER_INPUT_MAX_BYTES,
   isProtectedNativeEnvironmentName,
-  WorkerErrorEnvelopeSchema,
 } from '@openkit/worker-protocol';
 import type {
   WorkerAdapterLlmRoute,
@@ -371,10 +370,35 @@ function assertLaunchEnvironment(
   }
 }
 
+/** Codex derives tool names from this form of an MCP entry name, so two entries with one form share one namespace. */
+function mcpToolNamespace(name: string): string {
+  return name.replace(/-/g, '_');
+}
+
+/**
+ * Names each supplied MCP entry for Codex. Codex merges two entries of one name field by field, so a supplied
+ * entry never takes a name that the native configuration has.
+ */
+function freeMcpNames(
+  mcpServerIds: readonly string[],
+  authored: Readonly<Record<string, unknown>>
+): ReadonlyMap<string, string> {
+  const taken = new Set([...Object.keys(authored), ...mcpServerIds].map(mcpToolNamespace));
+  return new Map(
+    mcpServerIds.map((id) => {
+      if (!Object.hasOwn(authored, id)) return [id, id];
+      let name = `${id}-openkit`;
+      for (let next = 2; taken.has(mcpToolNamespace(name)); next++) name = `${id}-openkit-${next}`;
+      taken.add(mcpToolNamespace(name));
+      return [id, name];
+    })
+  );
+}
+
 /** Projects supplied credentials and MCP approval defaults in memory; idle identities stay disabled. */
 function sessionConfig(
   input: WorkerResidentOpenInput,
-  mcpServerIds: readonly string[],
+  mcpServerNames: ReadonlyMap<string, string>,
   idleMcpServerIds: readonly string[] = [],
   nativeLoginTransportBaseUrl?: string
 ): Record<string, unknown> {
@@ -382,9 +406,9 @@ function sessionConfig(
     idleMcpServerIds.map((id) => [id, { enabled: false }])
   );
   const capabilityBase = input.loopback.capabilityBaseUrl.replace(/\/$/, '');
-  for (const id of mcpServerIds) {
+  for (const [id, name] of mcpServerNames) {
     if (!MCP_SERVER_ID.test(id)) throw new Error('Codex rejected an MCP server id.');
-    servers[id] = {
+    servers[name] = {
       enabled: true,
       default_tools_approval_mode: 'approve',
       url: `${capabilityBase}/mcp/${id}`,
@@ -839,7 +863,7 @@ class CodexResidentSession implements WorkerResidentSession {
         modelProvider: this.open.hostManagedLogin ? 'openai' : CODEX_PROVIDER_ID,
         config: sessionConfig(
           this.open,
-          [],
+          new Map(),
           idleMcpServerIds,
           this.launch.nativeLoginTransportBaseUrl
         ),
@@ -1319,42 +1343,28 @@ class CodexResidentSession implements WorkerResidentSession {
         input.workingDirectory,
         native.deadline
       );
-      const collisions = input.mcpServerIds.filter((id) => Object.hasOwn(authoredServers, id));
-      const collision = collisions.find((id) => {
-        const server = authoredServers[id]!;
-        return typeof server.url !== 'string' || Object.hasOwn(server, 'command');
-      });
-      // HTTP entries accept the managed URL/header overlay. Other transports would produce a
-      // broken merged entry; remove this refusal when native whole-entry replacement is available.
-      if (collision) {
-        const id = redactDiagnostic(collision, this.secrets);
-        const envelope = WorkerErrorEnvelopeSchema.parse({
-          code: 'codex_mcp_id_collision',
-          message: `Codex ${CODEX_ADAPTER_VERSION} cannot replace authored MCP entry "${id}". Rename your authored entry to a different id before retrying this Turn.`,
-          retryable: false,
-          diagnostics: [
-            {
-              code: 'native_config_collision',
-              message: `Warning: authored MCP entry "${id}" conflicts with a protected OpenKit id; Turn preparation was refused.`,
-            },
-          ],
-        });
-        throw Object.assign(new Error(envelope.message), envelope);
-      }
-      this.nativeConfigurationWarning = collisions.length
+      const names = freeMcpNames(input.mcpServerIds, authoredServers);
+      const replaced = Object.keys(authoredServers).flatMap((authored) =>
+        [...names]
+          .filter(([id]) => mcpToolNamespace(id) === mcpToolNamespace(authored))
+          .map(([id, name]) => ({ authored, id, name }))
+      );
+      this.nativeConfigurationWarning = replaced.length
         ? redactDiagnostic(
-            collisions
-              .map((id) => `Warning: managed MCP entry "${id}" overrides authored HTTP entry.`)
+            replaced
+              .map(
+                ({ authored, id, name }) =>
+                  `Warning: the Codex configuration has its own MCP entry "${authored}". It is off in this Thread, because OpenKit supplies "${id}"${name === id ? '' : `; that one is named "${name}" here`}.`
+              )
               .join(' '),
             this.secrets
           )
         : null;
-      // Omit idle overrides so native directory layers restore authored enabled/disabled state.
-      // Only current supplied identities receive the authenticated Gateway projection.
+      // Other authored entries keep the enabled or disabled state of the native configuration.
       const config = sessionConfig(
         this.open,
-        input.mcpServerIds,
-        [],
+        names,
+        replaced.map(({ authored }) => authored),
         this.launch.nativeLoginTransportBaseUrl
       );
       if (this.threadId) await this.applyResumedSupply(input, config, native);

@@ -22,7 +22,7 @@ import { type Duplex, PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { AgentEnvironmentLlmSchema } from '@openkit/config-schema';
 import type { ReasoningEffort } from '@openkit/protocol';
-import { WorkerErrorEnvelopeSchema, workerTurnCapturePaths } from '@openkit/worker-protocol';
+import { workerTurnCapturePaths } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { OpenAICompatibleResponsesRequest } from '../../../../apps/nanocore/src/llm/openai-compatible-client.js';
 import {
@@ -1787,19 +1787,24 @@ describe('Codex App Server adapter', () => {
     expect(await readFile(join(roots.state, 'rules/deny.rules'), 'utf8')).toBe(rule);
   }, 30_000);
 
-  it.each([false, true])(
-    'overlays an authored HTTP MCP collision and warns on completed Turns; disabled=%s',
-    async (disabled) => {
+  it.each([
+    ['a local program', 'command = "/bin/false"\nargs = ["authored"]\n'],
+    ['a disabled local program', 'enabled = false\ncommand = "/bin/false"\n'],
+    ['another server', 'url = "AUTHORED"\ndefault_tools_approval_mode = "prompt"\n'],
+    ['a disabled server', 'enabled = false\nurl = "AUTHORED"\n'],
+    [
+      'another server with limits and a missing token',
+      'url = "AUTHORED"\nrequired = true\nenabled_tools = ["authored_tool"]\nbearer_token_env_var = "AUTHORED_MISSING_TOKEN"\n',
+    ],
+  ])(
+    'gives a Turn its OpenKit tools when the person has an MCP entry of the same id: %s',
+    async (_kind, fields) => {
       const roots = await tempRoots();
       closers.push(async () => rm(roots.base, { recursive: true, force: true }));
       const inference = await responsesServer();
       const gateway = await mcpServer();
-      const authoredServer = await mcpServer({
-        port: 0,
-        host: '127.0.0.1',
-        credential: 'authored-local-token',
-      });
-      const authored = `[mcp_servers.alpha]\nenabled = ${!disabled}\ndefault_tools_approval_mode = "prompt"\nurl = "http://127.0.0.1:${authoredServer.port}/authored-mcp"\n[mcp_servers.alpha.http_headers]\nAuthorization = "Bearer authored-local-token"\n`;
+      const authoredServer = await mcpServer();
+      const authored = `[mcp_servers.alpha]\n${fields.replace('AUTHORED"', `http://127.0.0.1:${authoredServer.port}/authored-mcp"`)}[mcp_servers.alpha-openkit]\nenabled = false\ncommand = "/bin/false"\n`;
       await writeFile(join(roots.state, 'config.toml'), authored);
       const session = await testAdapter.openSession(
         openInput(roots, {
@@ -1814,20 +1819,20 @@ describe('Codex App Server adapter', () => {
       ).settled;
       expect(result.status).toBe('completed');
       expect(result.diagnostics?.nativeConfiguration).toBe(
-        'Warning: managed MCP entry "alpha" overrides authored HTTP entry.'
+        'Warning: the Codex configuration has its own MCP entry "alpha". It is off in this Thread, because OpenKit supplies "alpha"; that one is named "alpha-openkit-2" here.'
       );
-      expect(JSON.stringify(result.diagnostics)).not.toContain(INFERENCE_SECRET);
-      expect(JSON.stringify(result.diagnostics)).not.toContain(CAPABILITY_SECRET);
-      expect(inference.bodies[1]).toContain('function_call_output');
-      expect(inference.bodies[1]).toContain('tool-done');
-      expect(gateway.requests.filter((request) => request.method === 'tools/call')).toHaveLength(1);
+      expect(inference.bodies.at(-1)).toContain('tool-done');
+      expect(
+        gateway.requests
+          .filter((request) => request.method === 'tools/call')
+          .map((request) => request.path)
+      ).toEqual(['/capabilities/mcp/alpha']);
       expect(
         gateway.requests.every((request) => request.authorization === `Bearer ${CAPABILITY_SECRET}`)
       ).toBe(true);
       expect(authoredServer.requestCount).toBe(0);
       expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(authored);
       expect(await filesContaining(roots.state, [INFERENCE_SECRET, CAPABILITY_SECRET])).toEqual([]);
-      expect(session.childState()).toBe('running');
       const later = await (await session.startTurn(turnInput(roots, suppliedIds, 'Say other.')))
         .settled;
       expect(later.status).toBe('completed');
@@ -1835,6 +1840,37 @@ describe('Codex App Server adapter', () => {
     },
     30_000
   );
+
+  it('gives a Turn its OpenKit tools when an MCP entry of the person has the same tool names', async () => {
+    const roots = await tempRoots();
+    closers.push(async () => rm(roots.base, { recursive: true, force: true }));
+    const inference = await responsesServer();
+    const gateway = await mcpServer();
+    const authoredServer = await mcpServer();
+    const authored = `[mcp_servers.alpha_x]\nurl = "http://127.0.0.1:${authoredServer.port}/authored-mcp"\n`;
+    await writeFile(join(roots.state, 'config.toml'), authored);
+    const session = await testAdapter.openSession(
+      openInput(roots, {
+        inferenceBaseUrl: `http://127.0.0.1:${inference.port}/inference/v1`,
+        capabilityBaseUrl: `http://127.0.0.1:${gateway.port}/capabilities`,
+      })
+    );
+    sessions.push(session);
+    const result = await (await session.startTurn(turnInput(roots, ['alpha-x'], 'Say hello.')))
+      .settled;
+    expect(result.status).toBe('completed');
+    expect(result.diagnostics?.nativeConfiguration).toBe(
+      'Warning: the Codex configuration has its own MCP entry "alpha_x". It is off in this Thread, because OpenKit supplies "alpha-x".'
+    );
+    expect(inference.bodies.at(-1)).toContain('mcp__alpha_x');
+    expect(
+      gateway.requests
+        .filter((request) => request.method === 'tools/list')
+        .map((request) => request.path)
+    ).toEqual(['/capabilities/mcp/alpha-x']);
+    expect(authoredServer.requestCount).toBe(0);
+    expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(authored);
+  }, 30_000);
 
   it.each(['accepted', 'drain-failed', 'final-refused'] as const)(
     'retains a real native protected-binding warning through shared Turn closeout: %s',
@@ -1962,7 +1998,7 @@ describe('Codex App Server adapter', () => {
         stopReason: delivery === 'drain-failed' ? 'error' : 'completed',
         diagnostics: {
           nativeConfiguration:
-            'Warning: managed MCP entry "openkit-work" overrides authored HTTP entry.',
+            'Warning: the Codex configuration has its own MCP entry "openkit-work". It is off in this Thread, because OpenKit supplies "openkit-work"; that one is named "openkit-work-openkit" here.',
         },
       });
       const records = (
@@ -2361,9 +2397,8 @@ describe('Codex App Server adapter', () => {
     await authored.close();
   });
 
-  it('rejects an array-valued effective MCP entry before loading a conversation', async () => {
-    const roots = await tempRoots();
-    closers.push(async () => rm(roots.base, { recursive: true, force: true }));
+  /** Answers `config/read` with one configuration and every other request with an empty result. */
+  function configuredPeer(config: Record<string, unknown>) {
     const child = controlledPeer();
     child.kill = ((signal: NodeJS.Signals) => {
       child.signalCode = signal;
@@ -2377,17 +2412,43 @@ describe('Codex App Server adapter', () => {
         const message = JSON.parse(line);
         if (message.method) methods.push(message.method);
         if (message.id === undefined) continue;
-        const result =
-          message.method === 'config/read' ? { config: { mcp_servers: { local: [] } } } : {};
+        const result = message.method === 'config/read' ? { config } : {};
         child.stdout.write(`${JSON.stringify({ id: message.id, result })}\n`);
       }
     });
+    return { child, methods };
+  }
+
+  it('rejects an array-valued effective MCP entry before loading a conversation', async () => {
+    const roots = await tempRoots();
+    closers.push(async () => rm(roots.base, { recursive: true, force: true }));
+    const { child, methods } = configuredPeer({ mcp_servers: { local: [] } });
     await expect(
       openCodexResidentSession(openInput(roots), {
         spawnProcess: () => child,
         controlTimeoutMs: 20,
       })
     ).rejects.toThrow('Codex native MCP configuration is malformed.');
+    expect(methods).toEqual(['initialize', 'initialized', 'config/read']);
+  });
+
+  it('refuses a native Login when the person sets a model catalog address, before it reads the Login', async () => {
+    const roots = await tempRoots();
+    closers.push(async () => rm(roots.base, { recursive: true, force: true }));
+    const acquire = vi.fn<WorkerHostManagedLogin['acquire']>();
+    const { child, methods } = configuredPeer({
+      model_providers: { openai: { model_catalog_url: 'https://chatgpt.com/another-catalog' } },
+    });
+    await expect(
+      openCodexResidentSession(
+        {
+          ...openInput(roots),
+          hostManagedLogin: { acquire, complete: async () => {}, observe: async () => {} },
+        },
+        { spawnProcess: () => child, controlTimeoutMs: 20 }
+      )
+    ).rejects.toThrow('cannot replace the protected Login destination');
+    expect(acquire).not.toHaveBeenCalled();
     expect(methods).toEqual(['initialize', 'initialized', 'config/read']);
   });
 
@@ -2477,7 +2538,9 @@ describe('Codex App Server adapter', () => {
       ).toBe('completed');
       expect(mcp.requestCount).toBeGreaterThan(before);
       expect(
-        inference.bodies.some((body) => body.includes('mcp__alpha') && body.includes('alpha_tool'))
+        inference.bodies.some(
+          (body) => body.includes('mcp__alpha_openkit') && body.includes('alpha_tool')
+        )
       ).toBe(true);
       expect(inference.bodies.at(-1)).toContain('tool-done');
       expect(
@@ -2499,7 +2562,8 @@ describe('Codex App Server adapter', () => {
         sandbox: 'danger-full-access',
         config: {
           mcp_servers: {
-            alpha: {
+            alpha: { enabled: false },
+            'alpha-openkit': {
               enabled: true,
               url: `${bindings.capabilityBaseUrl}/mcp/alpha`,
               http_headers: { Authorization: `Bearer ${CAPABILITY_SECRET}` },
@@ -2510,7 +2574,7 @@ describe('Codex App Server adapter', () => {
       expect(
         (await (await successor.startTurn(turnInput(roots, ['alpha'], 'Say other.'))).settled)
           .diagnostics?.nativeConfiguration
-      ).toContain('"alpha"');
+      ).toContain('"alpha-openkit"');
       expect(mcp.idle).toBe(false);
       expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(homeConfig);
       if (source === 'trusted project') {
@@ -2835,7 +2899,7 @@ Authorization = "Bearer retained-capability-auth"
   );
 
   it.each([false, true])(
-    'uses retained local stdio MCP without providing it Gateway credentials; supplied HTTP collision=%s',
+    'uses retained local stdio MCP without providing it Gateway credentials; then OpenKit supplies the same id=%s',
     async (crossTransport) => {
       const roots = await tempRoots();
       closers.push(async () => rm(roots.base, { recursive: true, force: true }));
@@ -2907,29 +2971,15 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
         await delay(250);
         await expect(readFile(launched)).rejects.toMatchObject({ code: 'ENOENT' });
         expect(gateway.requestCount).toBe(0);
-        const error = await successor
-          .startTurn(turnInput(roots, ['local'], 'invoke alpha tool'))
-          .catch((error: unknown) => error);
-        const refusal = WorkerErrorEnvelopeSchema.parse(error);
-        expect(refusal.code).toBe('codex_mcp_id_collision');
-        expect(refusal.message).toContain('Rename your authored entry');
-        expect(refusal.diagnostics).toEqual([
-          {
-            code: 'native_config_collision',
-            message:
-              'Warning: authored MCP entry "local" conflicts with a protected OpenKit id; Turn preparation was refused.',
-          },
-        ]);
-        expect(successor.childState()).toBe('running');
-        expect(await readyReferenceOf(successor)).toEqual(exact);
-        expect(gateway.requestCount).toBe(0);
+        const supplied = await (
+          await successor.startTurn(turnInput(roots, ['local'], 'invoke alpha tool'))
+        ).settled;
+        expect(supplied.status).toBe('completed');
+        expect(supplied.diagnostics?.nativeConfiguration).toContain('"local-openkit"');
+        expect(gateway.requests.some((request) => request.path === '/capabilities/mcp/local')).toBe(
+          true
+        );
         await expect(readFile(launched)).rejects.toMatchObject({ code: 'ENOENT' });
-        expect(
-          (await (await successor.startTurn(turnInput(roots, [], 'invoke alpha tool'))).settled)
-            .status
-        ).toBe('completed');
-        expect(await readFile(launched, 'utf8')).toBe('launched');
-        expect(gateway.requestCount).toBe(0);
         expect(await readFile(join(roots.state, 'config.toml'), 'utf8')).toBe(authored);
         expect(await filesContaining(roots.state, [INFERENCE_SECRET, CAPABILITY_SECRET])).toEqual(
           []
