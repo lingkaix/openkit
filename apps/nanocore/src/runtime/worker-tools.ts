@@ -449,6 +449,7 @@ export function createWorkerTools(
       };
     };
     const decidedRefusal = Symbol('decided');
+    const decidedRevision = Symbol('decidedRevision');
     const refuseByDecision = (error: unknown): never => {
       if (error && typeof error === 'object')
         Object.defineProperty(error, decidedRefusal, { value: true });
@@ -456,19 +457,27 @@ export function createWorkerTools(
     };
     const isDecisionRefusal = (error: unknown) =>
       Boolean(error && typeof error === 'object' && decidedRefusal in error);
+    const revisionOfDecision = (error: unknown, fallback: string) =>
+      error && typeof error === 'object' && decidedRevision in error
+        ? String((error as Record<symbol, unknown>)[decidedRevision])
+        : fallback;
     const use: ToolUse = {
       signal,
       authorize: async (operation) => {
         try {
           const worker = await authorize(operation);
           if (!isSending) return worker;
-          const conditions = (await readToolLimits(worker)).conditionsOf(server.id)(toolName);
-          if (conditions.includes('prohibit') || (conditions.length > 0 && !approval))
-            throw new OperationError(
+          const limits = await readToolLimits(worker);
+          const conditions = limits.conditionsOf(server.id)(toolName);
+          if (conditions.includes('prohibit') || (conditions.length > 0 && !approval)) {
+            const error = new OperationError(
               'tool_unavailable',
               'The Policy of this Tool changed before the call was sent, so nothing was sent.',
               409
             );
+            Object.defineProperty(error, decidedRevision, { value: limits.policyRevision });
+            throw error;
+          }
           return worker;
         } catch (error) {
           return refuseByDecision(error);
@@ -703,7 +712,11 @@ export function createWorkerTools(
           if (recordsTeamDecision && isDecisionRefusal(error) && startDecision?.result === 'allow')
             await storeLater(
               decidedOf(
-                { policyRevision: now.policyRevision, refusal: endFor(error), decided: true },
+                {
+                  policyRevision: revisionOfDecision(error, now.policyRevision),
+                  refusal: endFor(error),
+                  decided: true,
+                },
                 false
               )
             );

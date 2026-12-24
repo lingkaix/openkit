@@ -11,6 +11,7 @@ import {
   ok,
   type Person,
   startCore,
+  stopCores,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
@@ -416,6 +417,7 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
     structuredContent: { code: 'already_ran' },
   });
   expect(await listed(allowed.core, allowed.owner.session, allowedId)).toHaveLength(1);
+  await stopCores();
 
   const badArgs = await running();
   expect(await call(badArgs.worker, 7, 'bad-args')).toMatchObject({
@@ -428,6 +430,7 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
     await listed(badArgs.core, badArgs.owner.session, badArgsCalls[0]!.id),
     badArgs.owner.userId
   );
+  await stopCores();
 
   const undiscovered = await running();
   listFails = true;
@@ -441,6 +444,7 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
     await listed(undiscovered.core, undiscovered.owner.session, undiscoveredCalls[0]!.id),
     undiscovered.owner.userId
   );
+  await stopCores();
 
   const unavailable = await running();
   await bind(unavailable.core, { enabled: false });
@@ -455,6 +459,7 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
     await listed(unavailable.core, unavailable.owner.session, unavailableCalls[0]!.id),
     unavailable.owner.userId
   );
+  await stopCores();
 
   const refusingSeed = await restrictTool(seed, 'echo', 'prohibit', SERVER);
   const refusing = await running(refusingSeed);
@@ -473,6 +478,7 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
       contextSummary: { capabilityCallId: refusedId, refusalReason: 'tool_unavailable' },
     },
   ]);
+  await stopCores();
 
   const changing = await running();
   whenListing = async () => {
@@ -524,17 +530,24 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
   expect(changedCalls).toHaveLength(1);
   const changedRows = await listed(changing.core, changing.owner.session, changedCalls[0]!.id);
   expect(changedRows).toHaveLength(2);
-  onlyAllow(
-    changedRows.filter(({ result }: { result: string }) => result === 'allow'),
-    changing.owner.userId
+  const allowedAfterChange = changedRows.filter(
+    ({ result }: { result: string }) => result === 'allow'
   );
-  expect(changedRows.filter(({ result }: { result: string }) => result === 'deny')).toMatchObject([
+  const deniedAfterChange = changedRows.filter(
+    ({ result }: { result: string }) => result === 'deny'
+  );
+  onlyAllow(allowedAfterChange, changing.owner.userId);
+  expect(deniedAfterChange).toMatchObject([
     {
       result: 'deny',
       reasonCode: 'tool_unavailable',
       subjectSummary: { responsibleUserId: changing.owner.userId },
     },
   ]);
+  expect(deniedAfterChange[0]?.policySnapshotId).toEqual(expect.any(String));
+  expect(deniedAfterChange[0]?.policySnapshotId).not.toBe('unknown');
+  expect(deniedAfterChange[0]?.policySnapshotId).not.toBe(allowedAfterChange[0]?.policySnapshotId);
+  await stopCores();
 });
 
 it('shows a call that Policy refuses as declined, and one that waits for a person only as its request', async () => {
