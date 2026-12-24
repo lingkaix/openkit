@@ -114,10 +114,10 @@ const taskOf = (request: ModelRequest): Any =>
   );
 
 /** A Knowledge Manager that searches first when it has words for that, and cites what it is told. */
-function manager(request: ModelRequest, { answer = MARKER, cites, query }: Managed) {
+function manager(request: ModelRequest, { answer = MARKER, cites, limit, query }: Managed) {
   const result = lastToolResult(request) as Any;
   const overview = taskOf(request).overviews[0]?.pageId;
-  if (query && result === undefined) return use('knowledge_retrieval', { query });
+  if (query && result === undefined) return use('knowledge_retrieval', { query, limit });
   if (result?.selected)
     return use('knowledge_page_read', { pageId: result.selected[0]?.pageId ?? overview });
   return use('knowledge_result', {
@@ -130,6 +130,7 @@ interface Managed {
   readonly answer?: string;
   readonly cites: 'overview' | 'found';
   readonly query?: string;
+  readonly limit?: number;
 }
 
 /**
@@ -209,7 +210,7 @@ async function answerFrom(managed: Managed, tool = 'knowledge_ask') {
 }
 
 describe('A-POL-59, A-POL-123: an answer stays, and the model is told what changed behind it', () => {
-  type Change = () => Promise<{ change: () => Promise<unknown>; page: object }>;
+  type Change = () => Promise<{ change: () => Promise<unknown>; pages: readonly object[] }>;
   const lantern = { notebook: 'workspace', pageId: 'lantern' };
   const cases: Record<string, Change> = {
     'the page that it found was deleted': async () => {
@@ -217,7 +218,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       await answerFrom(FOUND);
       return {
         change: () => deletePage('lantern'),
-        page: { ...lantern, state: 'withdrawn' },
+        pages: [{ ...lantern, state: 'withdrawn' }],
       };
     },
     'the conversation that the page rests on was closed': async () => {
@@ -232,7 +233,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       await answerFrom(FOUND);
       return {
         change: () => restrictThread(core, workspaceId, owner, { target: source, readers: [] }),
-        page: { ...lantern, state: 'withdrawn' },
+        pages: [{ ...lantern, state: 'withdrawn' }],
       };
     },
     'the person forgot the page of their Memory': async () => {
@@ -258,14 +259,22 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
         );
         ok(await call('memory.forget', { threadId: asked.threadId, pendingRequestId }, requestId));
       };
-      return { change, page: { notebook: 'user', pageId, state: 'withdrawn' } };
+      // The overview of a Memory is written anew without the page.
+      const gone = { notebook: 'user', state: 'withdrawn' };
+      return {
+        change,
+        pages: [
+          { ...gone, pageId: 'index' },
+          { ...gone, pageId },
+        ],
+      };
     },
     'the page has another text': async () => {
       await addPage('lantern', LANTERN);
       await answerFrom(FOUND);
       return {
         change: () => editPage('lantern', 'Nobody knows the place.'),
-        page: { ...lantern, state: 'changed' },
+        pages: [{ ...lantern, state: 'changed' }],
       };
     },
     'a line of the overview was replaced': async () => {
@@ -273,7 +282,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       await answerFrom({ cites: 'overview' });
       return {
         change: () => writeOverview('The violet lantern is lost.'),
-        page: { notebook: 'workspace', pageId: 'index', state: 'changed' },
+        pages: [{ notebook: 'workspace', pageId: 'index', state: 'changed' }],
       };
     },
     'the person corrected their Memory': async () => {
@@ -282,13 +291,13 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       await answerFrom(FOUND, 'memory_ask');
       return {
         change: () => correctMemory(pageId, 'Nobody knows.'),
-        page: { notebook: 'user', pageId, state: 'changed' },
+        pages: [{ notebook: 'user', pageId, state: 'changed' }],
       };
     },
   };
 
   it.each(Object.entries(cases))('%s', async (_name, arrange) => {
-    const { change, page: changed } = await arrange();
+    const { change, pages } = await arrange();
     const before = await say('Say it again.', 'As I said.');
     expect(toldOf(before.seen)).toBeNull();
     await change();
@@ -303,10 +312,10 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
     expect(ok(next.response).turn.status).toBe('completed');
     expect(next.seen).toContain(ANSWER);
     expect(toldOf(next.seen)).toMatchObject({
-      answers: [{ answerBeginsWith: ANSWER, pages: [changed] }],
+      answers: [{ answerBeginsWith: ANSWER, pages }],
       isComplete: true,
     });
-    const answer = { text: ANSWER, knowledge: { pages: [changed] } };
+    const answer = { text: ANSWER, knowledge: { pages } };
     expect(next.results).toMatchObject([
       { items: expect.arrayContaining([expect.objectContaining(answer)]) },
       { items: expect.arrayContaining([expect.objectContaining(answer)]) },
@@ -315,11 +324,26 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
     // published stays where it is.
     const later = await say('Go on.', 'Done.');
     expect(toldOf(later.seen).answers).toMatchObject([
-      { answerBeginsWith: 'I look again.', pages: [changed] },
-      { answerBeginsWith: ANSWER, pages: [changed] },
+      { answerBeginsWith: 'I look again.', pages },
+      { answerBeginsWith: ANSWER, pages },
     ]);
     expect(await publishedWith(MARKER)).toHaveLength(1);
   });
+});
+
+it('tells the model that there are more changed pages than it names', async () => {
+  const ids = Array.from({ length: 10 }, (_, index) => `lantern-${index}`);
+  for (const id of ids) await addPage(id, LANTERN);
+  await writeOverview(LANTERN);
+  await answerFrom({ ...FOUND, limit: 10 });
+  const content = written('Violet lantern', 'Nobody knows the place.');
+  await change('update', { changes: ids.map((id) => ({ path: `${id}.md`, content })) });
+  await writeOverview('The shelves are empty.');
+  const { seen } = await say('What did you find?', 'I look again.');
+  const { answers, isComplete } = toldOf(seen);
+  expect(answers).toMatchObject([{ hasMorePages: true }]);
+  expect(answers[0].pages).toHaveLength(10);
+  expect(isComplete).toBe(false);
 });
 
 describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => {
@@ -330,7 +354,7 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
    */
   async function answerWhile(
     change: () => Promise<unknown>,
-    replies: readonly ReturnType<typeof use>[] | readonly { text: string }[],
+    replies: readonly (ReturnType<typeof use> | { text: string })[],
     managed: Managed = FOUND
   ) {
     const seen: string[] = [];
@@ -353,11 +377,7 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     await addPage('lantern', LANTERN);
     const { response, seen } = await answerWhile(
       () => editPage('lantern', 'The violet lantern was moved.'),
-      [
-        { text: ANSWER },
-        use('knowledge_ask', { question: QUESTION }),
-        { text: 'It was moved.' },
-      ] as Any
+      [{ text: ANSWER }, use('knowledge_ask', { question: QUESTION }), { text: 'It was moved.' }]
     );
     ok(response);
     expect(seen).toHaveLength(3);
@@ -366,6 +386,17 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     expect(await publishedWith('It was moved.')).toHaveLength(1);
     // The Turn was given both texts, so a later run is told about neither more nor less.
     expect(toldOf((await say('And now?', 'As I said.')).seen).answers).toHaveLength(1);
+  });
+
+  it('takes the answer of a model that had the new text already, once it is told', async () => {
+    await addPage('lantern', LANTERN);
+    const { response, seen } = await answerWhile(
+      () => editPage('lantern', 'The violet lantern was moved.'),
+      [use('knowledge_ask', { question: QUESTION }), { text: 'Moved.' }, { text: 'It was moved.' }]
+    );
+    ok(response);
+    expect(seen).toHaveLength(3);
+    expect(await publishedWith('It was moved.')).toHaveLength(1);
   });
 
   it('refuses the answer when the model does not read again, and names the page', async () => {
@@ -378,6 +409,38 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     expect(response.body.error ?? response.body.message).toContain('"lantern"');
     expect(seen).toHaveLength(2);
     expect(await publishedWith(MARKER)).toEqual([]);
+  });
+
+  it('refuses the answer when the second question got no answer', async () => {
+    await addPage('lantern', LANTERN);
+    let asked = 0;
+    const { response, seen } = await answerWhile(async () => {
+      await editPage('lantern', 'The violet lantern was moved.');
+      const answerOf = provider.answer;
+      provider.answer = (request) => {
+        if (!isManager(request)) return answerOf(request);
+        // The Knowledge Manager reads the new page, and hands in nothing.
+        asked += 1;
+        return lastToolResult(request) === undefined
+          ? use('knowledge_retrieval', { query: 'violet lantern' })
+          : { text: 'I do not know.' };
+      };
+    }, [{ text: ANSWER }, use('knowledge_ask', { question: QUESTION }), { text: ANSWER }]);
+    expect(asked).toBeGreaterThan(1);
+    expect(seen).toHaveLength(3);
+    expect(response).toMatchObject(REFUSED);
+    expect(await publishedWith(MARKER)).toEqual([]);
+  });
+
+  it('counts two instructions of the overview that changed places', async () => {
+    await writeOverview('To the violet lantern go north.', 'Turn right.');
+    const { response, seen } = await answerWhile(
+      () => writeOverview('Turn right.', 'To the violet lantern go north.'),
+      [{ text: ANSWER }, { text: ANSWER }],
+      { cites: 'overview' }
+    );
+    expect(response).toMatchObject(REFUSED);
+    expect(seen).toHaveLength(2);
   });
 
   it('refuses the answer at once when the page is gone, and answers the next message', async () => {

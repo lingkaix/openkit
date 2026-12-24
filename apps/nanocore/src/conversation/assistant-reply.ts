@@ -20,6 +20,7 @@ import type {
 } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createHistoryReader } from '../internal-agents/history-tool.js';
+import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { createSkillReadTool } from '../internal-agents/skill-tool.js';
 import { openGivenKnowledge, recordGivenPages } from '../knowledge/knowledge-given.js';
 import { OVERVIEW_PAGE_ID } from '../knowledge/notebook-pages.js';
@@ -92,8 +93,7 @@ export function createAssistantReplies(
       queryContext: { threadId: thread.id, turnId: turn.id },
     });
     const knowledge = openGivenKnowledge({ ...history, signal }, thread.id, actor.userId);
-    /** Records of pages behind the earlier answers that this run read. Those answers are published. */
-    const behindEarlier = new Set<string>();
+    const running = knowledge.follow({ threadId: thread.id, turnId: turn.id });
     const reader = createHistoryReader({
       turnId: turn.id,
       outputThreadId: thread.id,
@@ -113,7 +113,8 @@ export function createAssistantReplies(
           caller: 'assistant' as const,
           work: { threadId: thread.id, turnId: turn.id },
         };
-        for (const id of await recordGivenPages(asker, query, pages)) behindEarlier.add(id);
+        // The answers that rest on them are published already.
+        running.ignore(await recordGivenPages(asker, query, pages));
       },
     });
     const invokeAsPerson = async (id: JsonOperationId, value: unknown, callSignal: AbortSignal) => {
@@ -121,7 +122,7 @@ export function createAssistantReplies(
       const told = id === 'knowledge.tell' ? 'workspace' : id === 'memory.tell' ? 'user' : null;
       if (told) {
         const { notebookRevision, outcome } = result as MaintenanceOutcome;
-        if (outcome === 'published') knowledge.published(told, notebookRevision);
+        if (outcome === 'published') running.published(told, notebookRevision);
       }
       return result;
     };
@@ -154,7 +155,12 @@ export function createAssistantReplies(
               ?.resources?.skillIds ?? [],
           invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
         }),
-      }),
+      }).map(
+        (tool): AgentTool => ({
+          ...tool,
+          execute: (value, options) => running.call(() => tool.execute(value, options)),
+        })
+      ),
       // The question says it all when the model adds nothing to its proposal.
       readAnswer: (messages) =>
         lastAnswerText(messages) ||
@@ -169,15 +175,13 @@ export function createAssistantReplies(
           );
       },
       staleAnswer: async () => {
-        const changes = await knowledge.staleFor(
-          { threadId: thread.id, turnId: turn.id },
-          behindEarlier
-        );
+        const changes = await running.stale();
         if (changes.length === 0) return null;
         const names = changes
           .slice(0, 10)
           .map(({ pageId }) => (pageId === OVERVIEW_PAGE_ID ? 'the overview' : `"${pageId}"`))
           .join(', ');
+        running.told();
         return {
           // A page that is gone cannot be read again.
           reminder: changes.some(({ state }) => state === 'withdrawn')

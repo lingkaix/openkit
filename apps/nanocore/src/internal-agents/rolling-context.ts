@@ -175,7 +175,7 @@ function evidenceMessages(
   const notice = {
     note: 'These earlier answers, and later words that repeat them, rest on Knowledge that is not the same any more. A changed page has another text now. A withdrawn page was removed, or is not open here any more. When sourcesCannotBeChecked is true, nobody knows what the answer rests on. Ask Knowledge or Memory for what is current before you rely on any of them.',
     answers,
-    isComplete: answers.length === told.length,
+    isComplete: answers.length === told.length && !answers.some(({ hasMorePages }) => hasMorePages),
   };
   return [
     userMessage(
@@ -188,8 +188,13 @@ function evidenceMessages(
 export const toldChanges = (
   changes: readonly PageChange[],
   isChecked: boolean
-): { readonly pages?: readonly PageChange[]; readonly sourcesCannotBeChecked?: true } => ({
+): {
+  readonly pages?: readonly PageChange[];
+  readonly hasMorePages?: true;
+  readonly sourcesCannotBeChecked?: true;
+} => ({
   ...(changes.length > 0 ? { pages: changes.slice(0, TOLD_PAGES) } : {}),
+  ...(changes.length > TOLD_PAGES ? { hasMorePages: true } : {}),
   ...(isChecked ? {} : { sourcesCannotBeChecked: true }),
 });
 

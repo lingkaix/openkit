@@ -134,8 +134,6 @@ export function openGivenKnowledge(
   const ended = new Map<string, readonly GivenPage[] | null>();
   /** The notebooks as the last comparison met them. The next one reads only what changed. */
   const notebooks = new Map<GivenPage['ownerKind'], NotebookPages>();
-  /** The revisions that the work itself published, in order. */
-  const published = new Map<GivenPage['ownerKind'], string[]>();
 
   const read = {
     workspace: () => readNotebookPages(history, outputThreadId),
@@ -224,41 +222,80 @@ export function openGivenKnowledge(
         ])
       );
     },
-    /** Says that the running work itself published this revision of a notebook. */
-    published: (ownerKind: GivenPage['ownerKind'], revision: string): void => {
-      published.set(ownerKind, [...(published.get(ownerKind) ?? []), revision]);
-    },
-    /**
-     * The pages that running work was given and does not know any more: somebody else changed or
-     * withdrew them, and the work did not get what they say now. A lost record is an error here,
-     * because the answer of this work is not published yet.
-     *
-     * @param except Records of pages that stand behind an earlier answer that the work read.
-     */
-    staleFor: async (place: TurnPlace, except: ReadonlySet<string>): Promise<PageChange[]> => {
-      const { traces } = await getTurnKnowledge(history, place.turnId);
-      if (!traces) throw new Error('A running Turn lost the list of what it was given.');
-      const pages = await pagesOf(
-        place,
-        traces.filter(({ id }) => !except.has(id))
-      );
-      await readNotebooks(pages);
-      const last = new Map(pages.map((page) => [`${page.ownerKind}/${page.id}`, page]));
-      const stale: PageChange[] = [];
-      for (const page of last.values()) {
-        const notebook = notebooks.get(page.ownerKind) as NotebookPages;
-        const change = await changeOf(notebook, page);
-        if (change && !(await isOwnChange(notebook, page, published.get(page.ownerKind) ?? [])))
-          stale.push(change);
+    /** Follows what one running Turn is given itself, until its answer is published. */
+    follow: (place: TurnPlace) => {
+      /** Records of pages that did not reach the work itself. */
+      const ignored = new Set<string>();
+      /** The revisions that the work itself published, in order. */
+      const published = new Map<GivenPage['ownerKind'], string[]>();
+      /** The stale pages of the last check, and those that the work was told about. */
+      let last = new Set<string>();
+      let told = last;
+
+      async function named(): Promise<readonly StoredKnowledgeTrace[]> {
+        const { traces } = await getTurnKnowledge(history, place.turnId);
+        if (!traces) throw new Error('A running Turn lost the list of what it was given.');
+        return traces;
       }
-      return stale;
+      return {
+        /** Leaves out records of pages that stand only behind an earlier answer that the work read. */
+        ignore: (traceIds: readonly string[]): void => {
+          for (const id of traceIds) ignored.add(id);
+        },
+        /** Runs one Tool call. When its result is an error, no page behind it reached the work. */
+        call: async <T extends { readonly isError?: boolean }>(
+          run: () => Promise<T>
+        ): Promise<T> => {
+          const before = new Set((await named()).map(({ id }) => id));
+          const result = await run();
+          if (result.isError)
+            for (const { id } of await named()) if (!before.has(id)) ignored.add(id);
+          return result;
+        },
+        /** Says that the work itself published this revision of a notebook. */
+        published: (ownerKind: GivenPage['ownerKind'], revision: string): void => {
+          published.set(ownerKind, [...(published.get(ownerKind) ?? []), revision]);
+        },
+        /**
+         * The pages that the work does not know any more, because somebody else changed or withdrew
+         * them after it got them. A lost record is an error here: the answer is not published yet.
+         */
+        stale: async (): Promise<PageChange[]> => {
+          const records = (await named()).filter(({ id }) => !ignored.has(id));
+          const pages = await pagesOf(place, records);
+          await readNotebooks(pages);
+          const changes = new Map<string, { change: PageChange; at: number }>();
+          const current = new Map<string, number>();
+          for (const [at, page] of pages.entries()) {
+            const notebook = notebooks.get(page.ownerKind) as NotebookPages;
+            const change = await changeOf(notebook, page);
+            if (change && !(await isOwnChange(notebook, page, published.get(page.ownerKind) ?? [])))
+              changes.set(JSON.stringify(page), { change, at });
+            else current.set(nameOf(page), at);
+          }
+          // Whoever was told about a page knows it when a later call gave what it says now.
+          const stale = [...changes].filter(
+            ([key, { change, at }]) => !(told.has(key) && (current.get(nameOf(change)) ?? -1) > at)
+          );
+          last = new Set(stale.map(([key]) => key));
+          return eachOnce(stale.map(([, { change }]) => change));
+        },
+        /** Says that the work was told about the stale pages of the last check. */
+        told: (): void => {
+          told = last;
+        },
+      };
     },
   };
 }
 
+/** Names a page among the notebooks that one answer can use. */
+const nameOf = (page: GivenPage | PageChange): string =>
+  'pageId' in page ? `${page.notebook}/${page.pageId}` : `${page.ownerKind}/${page.id}`;
+
 /** These changes without the ones that name a page again. */
 export const eachOnce = (changes: readonly PageChange[]): PageChange[] => [
-  ...new Map(changes.map((change) => [`${change.notebook}/${change.pageId}`, change])).values(),
+  ...new Map(changes.map((change) => [nameOf(change), change])).values(),
 ];
 
 /** The page as these readers and a model may read it now. */
@@ -279,12 +316,20 @@ async function textAt(
   return (await notebook.readRevisionAsync(revision, [path])).files[path] ?? null;
 }
 
-/** Whether a page says all that it said. Each new page adds a line to the overview, which is no change. */
+/**
+ * Whether a page says all that it said. Each new page adds a line to the overview, which is no change.
+ * Everything else that the overview said has to stand there still, in its order and as often.
+ */
 function stillSays({ id }: GivenPage, now: string | null, before: string | null): boolean {
   if (now === before) return true;
   if (now === null || before === null || id !== OVERVIEW_PAGE_ID) return false;
-  const lines = new Set(now.split('\n'));
-  return before.split('\n').every((line) => line.trim() === '' || lines.has(line));
+  const lines = now.split('\n');
+  let next = 0;
+  return before.split('\n').every((line) => {
+    if (line.trim() === '') return true;
+    next = lines.indexOf(line, next) + 1;
+    return next > 0;
+  });
 }
 
 /** Tells what became of one page, or null when it still says what it said. */

@@ -158,7 +158,7 @@ describe('a Worker', () => {
     expect(given.overview).toContain('"truncated":false');
   });
 
-  it('A-POL-59: gives no Assistant an answer that rests on an overview that was withdrawn', async () => {
+  it('A-POL-59: tells the Assistant that an answer of a Worker rests on an overview that says something else', async () => {
     const { core, host } = await openWorkers(seed);
     const { call, work } = await openThread(core, host);
     const writeOverview = async (line: string) => {
@@ -181,7 +181,8 @@ describe('a Worker', () => {
       await call('conversation.submit', {
         ...{ threadId: talk.id, targetRef: 'internal-role:assistant', input: 'What color is it?' },
       });
-      return (result as { items: { text: string }[] }).items.map(({ text }) => text);
+      const { items } = result as { items: { text: string; knowledge?: object }[] };
+      return items.map(({ text, knowledge }) => ({ text, knowledge }));
     };
 
     await writeOverview('The gate is painted in cobalt.');
@@ -194,9 +195,11 @@ describe('a Worker', () => {
     const { given } = await work('Which color has the gate?');
     host.worker = works;
     expect(given.overview).toContain('cobalt');
-    expect(await found()).toEqual(['The gate is cobalt.']);
+    const text = 'The gate is cobalt.';
+    expect(await found()).toEqual([{ text }]);
     await writeOverview('The gate is not painted.');
-    expect(await found()).toEqual([]);
+    const pages = [{ notebook: 'workspace', pageId: 'index', state: 'changed' }];
+    expect(await found()).toEqual([{ text, knowledge: { pages } }]);
   });
 
   it('gets nothing of a closed conversation through the notebook', async () => {
