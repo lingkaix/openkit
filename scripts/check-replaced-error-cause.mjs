@@ -189,7 +189,6 @@ storage/artifacts/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the
 storage/migrate.ts 200ce508a7a2c6a1 ec7580217c69edb5 ec7580217c69edb5 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
 storage/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
 storage/nanohost-transport-owner.ts 48d2c11a1efd0053 | A stale host sequence maps to the transport refusal code.
-storage/workspace-stage-review-native.ts 5dc9044010627366 | Native stage review may translate the failure into a Review refusal.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.
 vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the provider failure to keep credential bytes private.
 vault/vault-encrypted-file-backend.ts 0890d549132cc86b c74dd14e9480a343 d60c40c4f2968d4f d60c40c4f2968d4f 37820a111327bcb3 172c91bd2e000962 1d2a0c715cd86d9d ca5c17cff31adc5c 95605c2d99632059 | The Vault backend controls which diagnostic may accompany its unavailable error.

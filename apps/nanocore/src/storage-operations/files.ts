@@ -118,11 +118,6 @@ import {
   listWorkspaceSyncReviews,
   updateWorkspaceSyncReviewDecision,
 } from '../storage/workspace-review-records.js';
-import {
-  type ControlWorkspaceStageReview,
-  ControlWorkspaceStageReviewSchema,
-} from '../storage/workspace-stage-review-codecs.js';
-import { applyWorkspaceStageReviewInDb } from '../storage/workspace-stage-review-native.js';
 import { materialStorageOperations } from '../workspace-materials.js';
 
 /** Adapts a confined worker `StorageReadTx` into the minimal synchronous read surface expected by SQL helpers. */
@@ -613,46 +608,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             credentialCheck: outcome.credentialCheck,
           },
         });
-      } catch (error: unknown) {
-        return mapFilesError(error, 'execute');
-      }
-    },
-  },
-  stageReviewPublish: {
-    kind: 'write',
-    op: 'files.stage-review.publish',
-    families: ['workspace'],
-    validateInput: (payload: unknown) => {
-      const workspaceId = requireField(payload, 'workspaceId');
-      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = ControlWorkspaceStageReviewSchema.safeParse(
-        (payload as { stageReview?: unknown } | null)?.stageReview
-      );
-      if (!parsed.success || parsed.data.workspaceId !== workspaceId) {
-        throw new StorageOperationRefusalError('invalid_request', {
-          owner: 'Files',
-          check: 'stage-review',
-          stage: 'validate',
-        });
-      }
-      return { workspaceId, caller, stageReview: parsed.data };
-    },
-    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
-    authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as { readonly ok: true },
-    answer: ANSWERS_NO_RECORD,
-    receipt: { mode: 'none' },
-    handler: (
-      ctx,
-      input: { readonly workspaceId: string; readonly stageReview: ControlWorkspaceStageReview }
-    ) => {
-      try {
-        applyWorkspaceStageReviewInDb(
-          writeTxAsWorkspaceDb(input.workspaceId, ctx.tx),
-          input.stageReview
-        );
-        return { ok: true as const };
       } catch (error: unknown) {
         return mapFilesError(error, 'execute');
       }
