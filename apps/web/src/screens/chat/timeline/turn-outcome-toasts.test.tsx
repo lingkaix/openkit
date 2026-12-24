@@ -616,6 +616,48 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     mountedC.unmount();
   });
 
+  it('gives its connection back while the tab is hidden, and tells what it missed when it is shown again', async () => {
+    const show = (visibilityState: 'visible' | 'hidden') =>
+      act(async () => {
+        Object.defineProperty(document, 'visibilityState', {
+          value: visibilityState,
+          configurable: true,
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+    const before = createStreamChannel();
+    const after = createStreamChannel();
+    const { subscribeWorkspaceTurnOutcomes } = mountToasts(before);
+    await waitFor(() => expect(subscribeWorkspaceTurnOutcomes).toHaveBeenCalledTimes(1));
+    await act(async () => before.push({ type: 'primed', cursor: 10 }));
+
+    await show('hidden');
+    expect(subscribeWorkspaceTurnOutcomes.mock.calls[0]?.[0].signal.aborted).toBe(true);
+    expect(subscribeWorkspaceTurnOutcomes).toHaveBeenCalledTimes(1);
+
+    subscribeWorkspaceTurnOutcomes.mockReturnValue(after.iterable);
+    await show('visible');
+    expect(subscribeWorkspaceTurnOutcomes).toHaveBeenCalledTimes(2);
+    expect(subscribeWorkspaceTurnOutcomes.mock.calls[1]?.[0]).toMatchObject({ since: 10 });
+    await act(async () =>
+      after.push({
+        type: 'turn-outcome',
+        cursor: 11,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:00.000Z',
+        viewerWaitsOn: true,
+      })
+    );
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+  });
+
   it('N8-A3: enforces one cross-tab claim per failed Turn across both attention and stream, claiming only when a tab can show it', async () => {
     const blockedRowFor = (turnId: string): AttentionListRow => ({
       id: `blocked:${turnId}`,

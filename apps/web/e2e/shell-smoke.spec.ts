@@ -1,5 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
+import { openLoadedView } from './_lib/loaded-view.js';
 import {
   completeServerBootstrap,
   type IsolatedWebStack,
@@ -331,4 +332,26 @@ test('keeps a tall dialog action reachable by normal pointer interaction', async
 
   await expect(dialog).toBeHidden();
   await expect(trigger).toBeFocused();
+});
+
+/**
+ * Over HTTP/1.1 a browser gives all tabs together six connections to one server. A tab that is not
+ * shown must not hold one for good, or the next tab gets no answer at all.
+ */
+test('opens in one more tab while more tabs are open than a browser has connections', async ({
+  context,
+}) => {
+  test.setTimeout(120_000);
+  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  for (let tab = 1; tab <= 8; tab += 1) {
+    const page = await context.newPage();
+    const stream = page.waitForRequest((request) => request.url().includes('/turn-outcomes'));
+    await openLoadedView(page, `${stack.webUrl}/attention`);
+    await stream;
+    // The browser of this test shows every tab, so the test says that this one is left.
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+  }
 });

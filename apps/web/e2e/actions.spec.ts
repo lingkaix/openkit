@@ -3,6 +3,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { type Browser, expect, type Page, test } from '@playwright/test';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
+import { openLoadedView } from './_lib/loaded-view.js';
 import {
   type IsolatedWebStack,
   ownerCookie,
@@ -111,9 +112,7 @@ for (const touch of [false, true]) {
     test.setTimeout(180_000);
     const page = await newPage(browser, touch);
     for (const route of [...MAIN_ROUTES, taskPath]) {
-      await page.goto(`${stack!.webUrl}${route}`);
-      await expect(page.locator('main').first()).toBeVisible();
-      await page.waitForLoadState('networkidle');
+      await openLoadedView(page, `${stack!.webUrl}${route}`);
       const { accents, fullWidth } = await audit(page);
       expect(accents.length, `${route}: ${accents.join(', ')}`).toBeLessThanOrEqual(1);
       expect(fullWidth, route).toEqual([]);

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type Browser, expect, type Locator, type Page, test } from '@playwright/test';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
+import { openLoadedView } from './_lib/loaded-view.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
@@ -149,8 +150,7 @@ test('nests no card inside another card on the main routes', async ({ browser })
   const page = await newPage(browser, false);
   const nested: string[] = [];
   for (const route of mainRoutes()) {
-    await page.goto(`${stack!.webUrl}${route}`);
-    await page.waitForLoadState('networkidle');
+    await openLoadedView(page, `${stack!.webUrl}${route}`);
     const count = await page.locator('.ok-card .ok-card').count();
     if (count) nested.push(`${route}: ${count}`);
   }

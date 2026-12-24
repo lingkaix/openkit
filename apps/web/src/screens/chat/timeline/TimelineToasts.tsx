@@ -7,6 +7,7 @@ import { useNotifyOnCompletion } from '../../../app/notification-prefs';
 import { usePersistentNavigation } from '../../../app/persistent-nav';
 import { toastQueue } from '../../../primitives/Toast';
 import { useCurrentWorkspaceId } from '../../chat/data';
+import { watchPageVisibility } from '../../chat/stream-visibility';
 import { useHumanAttention } from '../../workspace/data';
 import { useThreadAudience } from './audience';
 import { isDeniedRead } from './degraded';
@@ -61,6 +62,8 @@ export function TimelineToasts() {
   const deniedReset = useRef(false);
   const [outcomeRows, setOutcomeRows] = useState<readonly TurnOutcomeNotificationEvent[]>([]);
   const [streamDenied, setStreamDenied] = useState(false);
+  const [pageHidden, setPageHidden] = useState(() => document.visibilityState === 'hidden');
+  const lastCursor = useRef<number | undefined>(undefined);
   const notifyOnCompletionRef = useRef(notifyOnCompletion);
   notifyOnCompletionRef.current = notifyOnCompletion;
 
@@ -104,10 +107,26 @@ export function TimelineToasts() {
     };
   }, []);
 
+  useEffect(
+    () =>
+      watchPageVisibility({
+        onHide: () => setPageHidden(true),
+        onShow: () => setPageHidden(false),
+      }),
+    []
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another Workspace or session starts anew
   useEffect(() => {
     setOutcomeRows([]);
+    lastCursor.current = undefined;
+  }, [client, workspaceId]);
+
+  // Over HTTP/1.1 a browser gives all tabs together six connections to one server, so a hidden tab
+  // keeps none. It shows no toast either, and reads what it missed when it is shown again.
+  useEffect(() => {
     setStreamDenied(false);
-    if (!workspaceId || !client) return;
+    if (!workspaceId || !client || pageHidden) return;
     if (typeof client.core?.subscribeWorkspaceTurnOutcomes !== 'function') return;
 
     const controller = new AbortController();
@@ -117,9 +136,11 @@ export function TimelineToasts() {
       try {
         for await (const frame of client.core.subscribeWorkspaceTurnOutcomes({
           workspaceId,
+          since: lastCursor.current,
           signal: controller.signal,
         })) {
           if (cancelled) return;
+          lastCursor.current = frame.cursor;
           if (frame.type !== 'turn-outcome') continue;
           if (frame.outcome === 'completed' && !notifyOnCompletionRef.current) continue;
           setOutcomeRows((current) => {
@@ -142,7 +163,7 @@ export function TimelineToasts() {
       cancelled = true;
       controller.abort();
     };
-  }, [client, workspaceId]);
+  }, [client, workspaceId, pageHidden]);
 
   const sheetOpen = ['decision', 'steps', 'inspect'].some((key) =>
     new URLSearchParams(location.search).has(key)
