@@ -13,6 +13,7 @@ import {
 } from '../test-support/core-process.js';
 import { raiseRestriction, restrictThread } from '../test-support/governed-change.js';
 import { openNotebook } from '../test-support/notebook.js';
+import { contentDigest } from '../test-support/workspace-content.js';
 
 /*
  * Every member reads the notebook of a Workspace. So nothing in it comes from a conversation that is
@@ -354,6 +355,51 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     expect(await answers(read), 'with an old base').toEqual(none);
     ok(await notebook.decide(read, 'rejected'));
     expect(await answers(read), 'decided').toEqual(none);
+  });
+
+  it('is not told by the repeat of an earlier request either', async () => {
+    const threadId = await notebook.thread('workspace');
+    const source = await notebook.source(threadId);
+    const baseRevision = await notebook.revision();
+    /** A request that can be sent again exactly as it was. */
+    const request = async (operation: string, input: object) => {
+      const requestId = randomUUID();
+      const send = () =>
+        core.call(
+          `knowledge.proposal.${operation}`,
+          { workspaceId: team.workspaceId, ...input },
+          team.member.session,
+          requestId
+        );
+      const first = ok(await send());
+      expect(ok(await send()), operation).toMatchObject(
+        operation === 'draft' ? { proposal: first.proposal } : first
+      );
+      return { send, first };
+    };
+    const content = notebook.text('fjord', 'Deep.', [source]);
+    const draft = await request('draft', {
+      ...{ baseRevision, knowledgePageId: 'fjord', canonicalPageBytes: content },
+      ...{ contentDigest: contentDigest(content), sourceReferences: [source] },
+      ...{ rationale: 'Why fjord', confidence: 0.9 },
+    });
+    const { proposalId, proposalDigest, candidateRevision } = ok(
+      await notebook.call('knowledge.proposal.read', { proposalId: draft.first.proposal.id })
+    );
+    const read = { proposalId, proposalDigest, baseRevision, candidateRevision };
+    const deferred = await request('decide', { ...read, decision: 'deferred' });
+    const accepted = await request('decide', { ...read, decision: 'accepted' });
+    const reversed = await request('reverse', {
+      ...{ proposalId, reviewId: accepted.first.review.reviewId, knowledgePageId: 'fjord' },
+      ...{ baseRevision: await notebook.revision(), confirmRemoval: true },
+      expectedContentDigest: contentDigest(
+        accepted.first.application.canonicalPageBytes ?? content
+      ),
+    });
+    await close(threadId);
+    expect(refusal(await draft.send())).toEqual(REFUSED);
+    for (const { send } of [deferred, accepted, reversed])
+      expect(refusal(await send())).toMatchObject({ status: 404, code: 'not_found' });
   });
 
   it('stays closed when somebody edits a page that only its Proposal tied to that origin', async () => {

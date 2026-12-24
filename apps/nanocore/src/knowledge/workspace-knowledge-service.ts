@@ -2088,6 +2088,10 @@ export function createKnowledgeOperationImplementations(dependencies: {
               replay.value.head,
               context.signal
             );
+            await assertVisible(
+              viewOf(dataRoot, loaded, context),
+              comparisonOfProposal(stored, meta)
+            );
             const retained = await loaded.notebook
               .retainedCandidateAsync(stored.proposalId)
               .catch(() => null);
@@ -2376,30 +2380,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
           access: 'read',
           signal: context.signal,
         });
-        const row = await getCoreStorageClient(dataRoot).read(
-          target,
-          knowledgeStorageOperations.ops.proposalReadRow,
-          { workspaceId: input.workspaceId, proposalId: input.proposalId, caller: context.caller },
-          { signal: context.signal }
-        );
-        if (!row.proposalState || !row.head) throw pageUnavailable();
-        const { proposal, reviews } = row.proposalState;
-        const workspaceRoot = workspaceRootPath(dataRoot, input.workspaceId);
-        // The document holds what it names, and its bytes must be the stored ones.
-        const document = await readVerifiedContentFileAsync(
-          workspaceRoot,
-          proposal.documentContent,
-          context.signal
-        );
-        const loaded = await loadNotebookForHead(workspaceRoot, row.head, context.signal);
         // Nothing else tells of the Proposal before this check, also not that its base is old.
-        const comparison = comparisonOfProposal(
-          proposal,
-          parseKnowledgeProposalDocumentMetadata(document)
-        );
-        await assertVisible(viewOf(dataRoot, loaded, context), comparison);
+        const opened = await openProposal(dataRoot, input, context, target);
+        if (!opened) throw pageUnavailable();
+        const { comparison, loaded, proposal, reviews } = opened;
         const isAccepted = reviews.at(-1)?.decision === 'accepted';
-        if (!isAccepted && row.head.notebookCommit !== proposal.baseRevision) {
+        if (!isAccepted && loaded.head.notebookCommit !== proposal.baseRevision) {
           throw new OperationError(
             'conflict',
             'Saved Proposal base is stale. Create a new Proposal.',
@@ -2454,7 +2440,10 @@ export function createKnowledgeOperationImplementations(dependencies: {
             access: 'write',
             signal: context.signal,
           });
-          const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
+          // A repeat shows the stored decision, so it asks for the same right as a new one.
+          const opened = await openProposal(dataRoot, input, context, writeTarget);
+          if (!opened) throw unknownProposal();
+          const { comparison, loaded, proposal, reviews, view } = opened;
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
             knowledgeStorageOperations.ops.proposalReviewCommit,
@@ -2472,11 +2461,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
           if (replay) {
             if (replay.value.review.decision === 'accepted') {
               const storedProposal = replay.value.proposalState.proposal;
-              const loaded = await loadNotebookForHead(
-                workspaceRoot,
-                replay.value.head,
-                context.signal
-              );
               await loaded.notebook
                 .syncPublishedRefAsync(replay.value.head.notebookCommit)
                 .catch(() => undefined);
@@ -2512,34 +2496,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
             });
           }
 
-          const readRow = await getCoreStorageClient(dataRoot).read(
-            writeTarget,
-            knowledgeStorageOperations.ops.proposalReadRow,
-            {
-              workspaceId,
-              proposalId,
-              caller: context.caller,
-            },
-            { signal: context.signal }
-          );
-
-          const unknown = () =>
-            new OperationError('not_found', 'Knowledge Proposal not found.', 404);
-          if (!readRow.proposalState || !readRow.head) throw unknown();
-          const { proposal, reviews } = readRow.proposalState;
-          const document = await readVerifiedContentFileAsync(
-            workspaceRoot,
-            proposal.documentContent,
-            context.signal
-          );
-          const loaded = await loadNotebookForHead(workspaceRoot, readRow.head, context.signal);
-          const view = viewOf(dataRoot, loaded, context);
-          const comparison = comparisonOfProposal(
-            proposal,
-            parseKnowledgeProposalDocumentMetadata(document)
-          );
-          const [seen] = await compareForReader(view, [comparison]);
-          if (!seen?.isVisible) throw unknown();
           const latest = reviews.at(-1);
           if (latest && (latest.decision === 'accepted' || latest.decision === 'rejected')) {
             throw new OperationError(
@@ -2714,6 +2670,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
           });
           const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
           const pagePath = `${input.knowledgePageId}.md`;
+          const opened = await openProposal(dataRoot, input, context, writeTarget);
+          if (!opened) throw unknownProposal();
+          const { loaded, proposal, reviews } = opened;
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
             knowledgeStorageOperations.ops.proposalReverseCommit,
@@ -2727,11 +2686,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
             { signal: context.signal }
           );
           if (replay) {
-            const loaded = await loadNotebookForHead(
-              workspaceRoot,
-              replay.value.head,
-              context.signal
-            );
             await loaded.notebook
               .syncPublishedRefAsync(replay.value.head.notebookCommit)
               .catch(() => undefined);
@@ -2765,20 +2719,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
             });
           }
 
-          const readRow = await getCoreStorageClient(dataRoot).read(
-            writeTarget,
-            knowledgeStorageOperations.ops.proposalReadRow,
-            {
-              workspaceId,
-              proposalId,
-              caller: context.caller,
-            },
-            { signal: context.signal }
-          );
-          if (!readRow.proposalState || !readRow.head) {
-            throw new OperationError('not_found', 'Knowledge Proposal not found.', 404);
-          }
-          const { proposal, reviews } = readRow.proposalState;
           const acceptedReview = reviews.find(
             (entry) => entry.reviewId === input.reviewId && entry.decision === 'accepted'
           );
@@ -2794,7 +2734,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
           }
 
-          const loaded = await loadNotebookForHead(workspaceRoot, readRow.head, context.signal);
           if (loaded.head.notebookCommit !== input.baseRevision) {
             throw new NotebookError('conflict', loaded.head.notebookCommit);
           }
@@ -3003,6 +2942,36 @@ export function createKnowledgeOperationImplementations(dependencies: {
     },
   };
 }
+
+/**
+ * A stored Proposal for somebody who may see it now, or null. Nobody learns why: it can be unknown,
+ * or it is about or names something that is closed to them.
+ */
+async function openProposal(
+  dataRoot: string,
+  { proposalId, workspaceId }: { readonly proposalId: string; readonly workspaceId: string },
+  context: AdmittedOperationContext,
+  target: StorageDbTarget<'workspace'>
+) {
+  const { caller, signal } = context;
+  const { proposalState, head } = await getCoreStorageClient(dataRoot).read(
+    target,
+    knowledgeStorageOperations.ops.proposalReadRow,
+    { workspaceId, proposalId, caller },
+    { signal }
+  );
+  if (!proposalState || !head) return null;
+  const { proposal, reviews } = proposalState;
+  const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
+  const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
+  const [document] = await readProposalDocuments(workspaceRoot, [proposal], signal);
+  const { comparison } = document!;
+  const view = viewOf(dataRoot, loaded, context);
+  const [seen] = await compareForReader(view, [comparison]);
+  return seen?.isVisible ? { proposal, reviews, loaded, view, comparison } : null;
+}
+
+const unknownProposal = () => new OperationError('not_found', 'Knowledge Proposal not found.', 404);
 
 /** Reads what each stored Proposal says of itself, and what decides who may see it. */
 export function readProposalDocuments(

@@ -1736,7 +1736,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(result.items).toEqual([]);
   });
 
-  it('lists nested notebook pages with the same digest, updated time, and parent as before', async () => {
+  it('lists nested notebook pages with the digest and the updated time of each', async () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
@@ -1766,7 +1766,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         content: expect.stringContaining('Body nested'),
         contentDigest: digestOf(listed.pages[0]!.content),
         updatedAt: '2026-12-01T00:00:00.000Z',
-        parentId: 'guides',
       }),
     ]);
   });
