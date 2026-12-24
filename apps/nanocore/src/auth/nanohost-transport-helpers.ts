@@ -22,6 +22,7 @@ import {
   type TargetPublicationBarrier,
   type TargetPublicationToken,
 } from '../storage/nanohost-transport-utils.js';
+import { nanoHostConnectionAnswers } from './nanohost-physical-connections.js';
 import { getNanoHostTransportTokenOffMain } from './nanohost-transport-native.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
@@ -388,7 +389,12 @@ export async function completeAdmittedTransportAllocation(
   }
 
   finishAllocationPublication?.();
-  await authority.settlePredecessor(physicalConnection);
+  const { predecessor } = session;
+  if (predecessor && !(await nanoHostConnectionAnswers(predecessor as Http2Session))) {
+    (predecessor as Http2Session).destroy();
+    // The place is free at once. The close event joins the same publication and reports its failure.
+    void (async () => authority.closePhysicalConnection(predecessor))().catch(() => {});
+  }
   const mayCarryWork = authority.mayCarryWork(physicalConnection);
 
   return {
