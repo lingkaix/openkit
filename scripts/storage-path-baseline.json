@@ -62,22 +62,67 @@
   "storage/workspace-stage-review-records.ts": {
     "native-database": 9
   },
+  "table account": {
+    "several-writers": 2
+  },
+  "table app_metadata": {
+    "several-writers": 3
+  },
   "table artifact_reviews": {
     "several-writers": 2
   },
   "table capability_calls": {
     "several-writers": 2
   },
+  "table control_product_entries": {
+    "several-writers": 3
+  },
+  "table control_threads": {
+    "several-writers": 3
+  },
+  "table control_turns": {
+    "several-writers": 2
+  },
+  "table goal_cards": {
+    "several-writers": 2
+  },
+  "table harness_handles": {
+    "several-writers": 2
+  },
+  "table pending_requests": {
+    "several-writers": 2
+  },
+  "table scheduler_admission_entries": {
+    "several-writers": 2
+  },
+  "table scheduler_execution_attempts": {
+    "several-writers": 2
+  },
   "table server_settings": {
-    "several-writers": 4
+    "several-writers": 5
+  },
+  "table session": {
+    "several-writers": 2
+  },
+  "table staged_workspace_reviews": {
+    "several-writers": 2
   },
   "table usage_records": {
     "several-writers": 2
   },
   "table users": {
+    "several-writers": 5
+  },
+  "table vault_grants": {
+    "several-writers": 2
+  },
+  "table vault_references": {
     "several-writers": 2
   },
   "table workspace_invitations": {
+    "several-writers": 2
+  },
+  "table workspace_material_revisions": {
     "several-writers": 2
   },
   "table workspace_members": {

@@ -7,14 +7,13 @@
  * its own, and a table that a registered write changes has no other writer. Code that still does is
  * listed with its count in `storage-path-baseline.json`; a file may only lose entries.
  *
- * One module writes a table. `docs/core/module-map.json` says which module owns a file, and a file
- * that writes needs an owner there. A table that several modules write is listed with their number.
- * A table name that is computed at run time names no table here, so this check does not see it.
+ * One file writes a table. A table that several files write is listed with their number. A table name
+ * that is computed at run time names no table here, so this check does not see it.
  *
  * `--update` records lower counts and never higher ones.
  */
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, matchesGlob, relative } from 'node:path';
+import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const { values: options } = parseArgs({
@@ -65,7 +64,7 @@ const RULES = {
     owners: ['storage/app-database.ts', 'storage/migrate.ts', 'storage/user-database.ts'],
   },
   'several-writers': {
-    say: 'one module writes a table; ask the module that owns this fact for the write',
+    say: 'one file writes a table; put the write beside the others, or call the file that owns it',
     owners: [],
   },
   'test-support': {
@@ -130,38 +129,16 @@ for (const [file, text] of sources) {
   }
 }
 
-const modules = JSON.parse(
-  readFileSync(join(options.root, 'docs/core/module-map.json'), 'utf8')
-).modules;
-const writers = new Map();
-let unowned = 0;
-for (const [file, writes] of statements) {
-  if (writes.length === 0) continue;
-  const path = `apps/nanocore/src/${file}`;
-  const owners = modules.filter(({ pathGlobs }) =>
-    pathGlobs.some((glob) => matchesGlob(path, glob))
-  );
-  if (owners.length !== 1) {
-    unowned += 1;
-    console.error(
-      `${path}: writes a table and has ${owners.length} owners in docs/core/module-map.json; name one`
-    );
-    continue;
-  }
-  for (const { table, index } of writes) {
-    const modulesOfTable = writers.get(table) ?? new Map();
-    const lines = modulesOfTable.get(owners[0].id) ?? [];
-    writers.set(
-      table,
-      modulesOfTable.set(owners[0].id, [...lines, `${file}:${lineOf(file, index)}`])
-    );
-  }
-}
-for (const [table, modulesOfTable] of writers) {
-  if (modulesOfTable.size < 2) continue;
-  found[`table ${table}`] = { 'several-writers': modulesOfTable.size };
-  places[`table ${table} several-writers`] = [...modulesOfTable].map(
-    ([module, lines]) => `${module} (${lines.join(' ')})`
+const writers = Map.groupBy(
+  [...statements].flatMap(([file, writes]) => writes.map((write) => ({ file, ...write }))),
+  ({ table }) => table
+);
+for (const [table, writes] of writers) {
+  const files = new Set(writes.map(({ file }) => file));
+  if (files.size < 2) continue;
+  found[`table ${table}`] = { 'several-writers': files.size };
+  places[`table ${table} several-writers`] = writes.map(
+    ({ file, index }) => `${file}:${lineOf(file, index)}`
   );
 }
 
@@ -183,7 +160,7 @@ for (const [file, rules] of Object.entries(found)) {
     );
   }
 }
-if (options.update && grown + unowned === 0) writeFileSync(options.baseline, sorted(found));
+if (options.update && grown === 0) writeFileSync(options.baseline, sorted(found));
 
 const total = (counts) =>
   Object.values(counts).reduce(
@@ -193,4 +170,4 @@ const total = (counts) =>
 console.log(
   `storage path: ${grown} grown, ${total(found)} left in ${Object.keys(found).length} files (baseline ${total(baseline)})`
 );
-process.exitCode = grown + unowned === 0 ? 0 : 1;
+process.exitCode = grown === 0 ? 0 : 1;

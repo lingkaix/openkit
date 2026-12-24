@@ -44,7 +44,7 @@ NanoCore's Vitest config selects `ci-vitest-sequencer.mjs` when the existing CI 
 
 ## Storage Path Check
 
-`node scripts/check-storage-path.mjs [--root PATH] [--baseline FILE] [--update]`, run by the pre-push hook and `check:repo`, blocks a new database handle, transaction, receipt or audit statement, or retired client import in NanoCore production code outside the storage mechanism. It also blocks a table that one more module writes, and a writing file that no module owns in `docs/core/module-map.json`. `storage-path-baseline.json` holds the counts of code that has not moved yet; `--update` only lowers them.
+`node scripts/check-storage-path.mjs [--root PATH] [--baseline FILE] [--update]`, run by the pre-push hook and `check:repo`, blocks a new database handle, transaction, receipt or audit statement, or retired client import in NanoCore production code outside the storage mechanism. It also blocks one more file that writes a table which another file writes. `storage-path-baseline.json` holds the counts of code that has not moved yet; `--update` only lowers them.
 
 `node scripts/check-test-types.mjs [--root PATH] [--baseline FILE] [--update]`, run by `pnpm check:test-types` and `check:repo`, blocks a new type error in a test file. `test-types-baseline.json` holds the known ones; `--update` only lowers them.
 
