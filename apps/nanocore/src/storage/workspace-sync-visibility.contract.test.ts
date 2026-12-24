@@ -1256,4 +1256,369 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     expect(memberMats).toEqual([legacyMat]);
     expect(memberSnaps).toEqual([legacySnap]);
   }, 120_000);
+
+  it('ignores purged storage and permanently Fenced Hosts while keeping Unreachable Hosts and damaged stored choices blocking (N4-A1 + N4-B3)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const now = new Date().toISOString();
+
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'N4-A1 and N4-B3 storage states', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const appendTurn = async (text: string) => {
+      const reqId = randomUUID();
+      return ok(
+        await core.call(
+          'thread.message-append',
+          { workspaceId, threadId, text, requestId: reqId },
+          owner.session,
+          reqId
+        )
+      ).turnId as string;
+    };
+    const turn1 = await appendTurn('Turn 1 creates review');
+    const turn2 = await appendTurn('Turn 2 uncollected on volume/host');
+
+    const storageRef = allocateEntityId('wst');
+    const scopeDigest = `sha256:${'4'.repeat(64)}`;
+    const workSlot = 'slot-n4a1-host';
+    const sandboxId = allocateEntityId('sbxi');
+    const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const head1 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+
+    const client = getCoreStorageClient(core.dataRoot);
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+    const id1 = {
+      workspaceId,
+      storageRef,
+      scopeDigest,
+      workSlot,
+      attachmentGeneration: 1,
+      sandboxId,
+      collectionId: 'col_n4a1_1',
+      launchId: allocateEntityId('launch'),
+      threadId,
+      turnId: turn1,
+      packageSnapshotId: 'pkg_n4a1_1',
+    };
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: id1 },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: id1,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+    const diff1 = Buffer.from(
+      'diff --git a/state.txt b/state.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n--- /dev/null\n+++ b/state.txt\n@@ -0,0 +1 @@\n+ok\n'
+    );
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: id1,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: base,
+          head: head1,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(diff1).digest('hex')}`,
+          byteLength: diff1.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: diff1,
+    });
+
+    const reviewId = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: turn1 }, owner.session)
+    ).review.reviewId as string;
+
+    const tryAccept = async () => {
+      const reqId = randomUUID();
+      return core.call(
+        'sync.review-decide',
+        { workspaceId, reviewId, decision: 'accepted', requestId: reqId },
+        owner.session,
+        reqId
+      );
+    };
+
+    // N4-B3: a damaged stored worker_storage_choice_json MUST refuse with 409 slot_collection_active.
+    const coreDb1 = openCoreDb(core.dataRoot);
+    try {
+      coreDb1.sqlite
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+             schema_version, backend_id, input_hash, queue_entry_id, request_id,
+             trigger_actor_json, server_admin_token_id, credential_ref_json,
+             workspace_cwd, workspace_roots_json, workspace_id, thread_id, turn_id,
+             input_id, input_digest, worker_storage_choice_json, requested_agent_id,
+             profile_ref, model_id, reasoning_effort, enqueued_at, status, denial_reason
+           ) VALUES (1, 'nanohost', 'hash_corrupt_b3', 'qe_corrupt_b3', NULL, ?, NULL, NULL, NULL, '[]', ?, ?, ?, 'in_1', ?, '{corrupt-json', 'worker', NULL, NULL, NULL, ?, 'admitted', NULL)`
+        )
+        .run(
+          JSON.stringify({ kind: 'user', id: owner.userId }),
+          workspaceId,
+          threadId,
+          turn2,
+          '0'.repeat(64),
+          now
+        );
+    } finally {
+      coreDb1.sqlite.close();
+    }
+    const blockedByDamagedChoice = await tryAccept();
+    expect(blockedByDamagedChoice.status).toBe(409);
+    expect(blockedByDamagedChoice.body.code).toBe('slot_collection_active');
+
+    // Repair the choice JSON and insert an uncollected attempt on turn2.
+    const coreDb2 = openCoreDb(core.dataRoot);
+    try {
+      coreDb2.sqlite
+        .prepare(
+          `UPDATE scheduler_admission_entries
+           SET worker_storage_choice_json = NULL
+           WHERE queue_entry_id = 'qe_corrupt_b3'`
+        )
+        .run();
+      coreDb2.sqlite
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at, input_obligations_json, loopback_digests_json
+           ) VALUES (1, 'att_n4a1_2', 'qe_corrupt_b3', ?, ?, ?, ?, NULL, NULL, 'closed', 'accepted', NULL, NULL, NULL, ?, NULL, NULL)`
+        )
+        .run(workspaceId, threadId, turn2, allocateEntityId('launch'), now);
+    } finally {
+      coreDb2.sqlite.close();
+    }
+
+    // Seed a Host and Volume in nanohost.sqlite:
+    // While Host is 'Unreachable' (temporary) and Volume is 'idle', accept MUST STILL block!
+    const { default: Database } = await import('better-sqlite3');
+    const { serverStoragePath } = await import('./fs-layout.js');
+    const hostTargetId = 'tgt_n4a1_host';
+    const deploymentId = 'dep_n4a1';
+    const nhDb1 = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    try {
+      nhDb1
+        .prepare(
+          `INSERT INTO nanohost_runtime_targets (
+             target_id, identity_id, deployment_id, connection_generation,
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+             observed_at, slot_count, last_fresh_ready_at, vault_epoch_fence_json,
+             lifecycle_state, reattach_pending
+           ) VALUES (?, 'id_n4a1', ?, 1, 1, 0, 0, NULL, NULL, ?, 1, NULL, NULL, 'Unreachable', 0)`
+        )
+        .run(hostTargetId, deploymentId, now);
+      nhDb1
+        .prepare(
+          `INSERT INTO worker_storage_bindings (
+             storage_ref, runtime_target_id, deployment_id, workspace_id, scope_digest,
+             layout_digest, layout_family, layout_version, platform_os, platform_architecture,
+             owner_uid, owner_gid, working_directory, targets_json, revision,
+             attachment_generation, state, current_work_slot_ref, current_sandbox_binding_ref,
+             created_at, updated_at, purged_at, schema_version, writer_hold
+           ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'linux', 'x64', 1000, 1000, '/work', '[]', 1, 1, 'idle', NULL, NULL, ?, ?, NULL, 1, 0)`
+        )
+        .run(
+          storageRef,
+          hostTargetId,
+          deploymentId,
+          workspaceId,
+          scopeDigest,
+          scopeDigest,
+          now,
+          now
+        );
+    } finally {
+      nhDb1.close();
+    }
+    const blockedWhileUnreachable = await tryAccept();
+    expect(blockedWhileUnreachable.status).toBe(409);
+    expect(blockedWhileUnreachable.body.code).toBe('slot_collection_active');
+
+    // When the Host is terminally 'Fenced' (permanently lost), no files can ever arrive -> accept succeeds!
+    const nhDb2 = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    try {
+      nhDb2
+        .prepare(
+          `UPDATE nanohost_runtime_targets
+           SET lifecycle_state = 'Fenced'
+           WHERE target_id = ?`
+        )
+        .run(hostTargetId);
+    } finally {
+      nhDb2.close();
+    }
+    const acceptedWhenFenced = ok(await tryAccept());
+    expect(acceptedWhenFenced.review.status).toBe('accepted');
+
+    // Second slot: when Volume is terminally 'purged' (even on an Online Host), accept succeeds!
+    const purgedThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'N4-A1 purged storage', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const pReq1 = randomUUID();
+    const pTurn1 = ok(
+      await core.call(
+        'thread.message-append',
+        { workspaceId, threadId: purgedThreadId, text: 'Purged turn 1', requestId: pReq1 },
+        owner.session,
+        pReq1
+      )
+    ).turnId as string;
+    const pReq2 = randomUUID();
+    const pTurn2 = ok(
+      await core.call(
+        'thread.message-append',
+        { workspaceId, threadId: purgedThreadId, text: 'Purged turn 2', requestId: pReq2 },
+        owner.session,
+        pReq2
+      )
+    ).turnId as string;
+    const purgedStorageRef = allocateEntityId('wst');
+    const purgedWorkSlot = 'slot-n4a1-purged';
+    const pId1 = {
+      ...id1,
+      storageRef: purgedStorageRef,
+      workSlot: purgedWorkSlot,
+      collectionId: 'col_n4a1_purged_1',
+      launchId: allocateEntityId('launch'),
+      threadId: purgedThreadId,
+      turnId: pTurn1,
+      packageSnapshotId: 'pkg_n4a1_purged_1',
+    };
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: pId1 },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: pId1,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: pId1,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: base,
+          head: head1,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(diff1).digest('hex')}`,
+          byteLength: diff1.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: diff1,
+    });
+    const purgedReviewId = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: purgedThreadId, turnId: pTurn1 },
+        owner.session
+      )
+    ).review.reviewId as string;
+    const coreDb3 = openCoreDb(core.dataRoot);
+    try {
+      coreDb3.sqlite
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+             schema_version, backend_id, input_hash, queue_entry_id, request_id,
+             trigger_actor_json, server_admin_token_id, credential_ref_json,
+             workspace_cwd, workspace_roots_json, workspace_id, thread_id, turn_id,
+             input_id, input_digest, worker_storage_choice_json, requested_agent_id,
+             profile_ref, model_id, reasoning_effort, enqueued_at, status, denial_reason
+           ) VALUES (1, 'nanohost', 'hash_purged_2', 'qe_purged_2', NULL, ?, NULL, NULL, NULL, '[]', ?, ?, ?, 'in_1', ?, NULL, 'worker', NULL, NULL, NULL, ?, 'admitted', NULL)`
+        )
+        .run(
+          JSON.stringify({ kind: 'user', id: owner.userId }),
+          workspaceId,
+          purgedThreadId,
+          pTurn2,
+          '0'.repeat(64),
+          now
+        );
+      coreDb3.sqlite
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at, input_obligations_json, loopback_digests_json
+           ) VALUES (1, 'att_n4a1_purged_2', 'qe_purged_2', ?, ?, ?, ?, NULL, NULL, 'closed', 'accepted', NULL, NULL, NULL, ?, NULL, NULL)`
+        )
+        .run(workspaceId, purgedThreadId, pTurn2, allocateEntityId('launch'), now);
+    } finally {
+      coreDb3.sqlite.close();
+    }
+    const nhDb3 = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    try {
+      nhDb3
+        .prepare(
+          `INSERT INTO nanohost_runtime_targets (
+             target_id, identity_id, deployment_id, connection_generation,
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+             observed_at, slot_count, last_fresh_ready_at, vault_epoch_fence_json,
+             lifecycle_state, reattach_pending
+           ) VALUES ('tgt_online', 'id_online', ?, 1, 1, 1, 0, NULL, NULL, ?, 1, NULL, NULL, 'Online', 0)`
+        )
+        .run(deploymentId, now);
+      nhDb3
+        .prepare(
+          `INSERT INTO worker_storage_bindings (
+             storage_ref, runtime_target_id, deployment_id, workspace_id, scope_digest,
+             layout_digest, layout_family, layout_version, platform_os, platform_architecture,
+             owner_uid, owner_gid, working_directory, targets_json, revision,
+             attachment_generation, state, current_work_slot_ref, current_sandbox_binding_ref,
+             created_at, updated_at, purged_at, schema_version, writer_hold
+           ) VALUES (?, 'tgt_online', ?, ?, ?, ?, NULL, NULL, 'linux', 'x64', 1000, 1000, '/work', '[]', 1, 1, 'purged', NULL, NULL, ?, ?, ?, 1, 0)`
+        )
+        .run(purgedStorageRef, deploymentId, workspaceId, scopeDigest, scopeDigest, now, now, now);
+    } finally {
+      nhDb3.close();
+    }
+    const acceptPurgedReq = randomUUID();
+    const acceptedWhenPurged = ok(
+      await core.call(
+        'sync.review-decide',
+        { workspaceId, reviewId: purgedReviewId, decision: 'accepted', requestId: acceptPurgedReq },
+        owner.session,
+        acceptPurgedReq
+      )
+    );
+    expect(acceptedWhenPurged.review.status).toBe('accepted');
+  }, 120_000);
 });

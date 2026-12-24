@@ -727,7 +727,7 @@ export function wireStorageWorker(
     return ensureOpen('nanohost', path, 'nanohost', undefined, 'read');
   };
 
-  type OtherView = Pick<StorageReadContext, 'workspaceTx' | 'coreTx' | 'ownerTx'>;
+  type OtherView = Pick<StorageReadContext, 'workspaceTx' | 'coreTx' | 'nanohostTx' | 'ownerTx'>;
 
   /**
    * Runs an operation inside one view of the other database that it reads, if it reads one.
@@ -748,8 +748,26 @@ export function wireStorageWorker(
     heldWorkspaceId?: string
   ): T => {
     const owner = entry.readsOwnerOf?.(payload) ?? null;
-    if (target.scope !== 'app' && !entry.readsCore && !owner) return run({});
+    if (target.scope !== 'app' && !entry.readsCore && !entry.readsNanoHost && !owner)
+      return run({});
     if (!configuredRoot) throw new ControlStoreWorkerError('not-open', 'not-committed');
+    const nanohostSqlite = entry.readsNanoHost ? (openNanoHost()?.sqlite ?? null) : null;
+    const runWithOptionalNanoHost = (baseView: OtherView): T => {
+      if (!nanohostSqlite) return run(baseView);
+      let nested: { readonly value: T } | undefined;
+      try {
+        controlStoreFor(nanohostSqlite).read((nanohostTx) => {
+          nested = { value: run({ ...baseView, nanohostTx }) };
+          return null;
+        });
+      } catch (error) {
+        if (!nested) throw error;
+      }
+      return nested!.value;
+    };
+    if (target.scope !== 'app' && !entry.readsCore && !owner) {
+      return runWithOptionalNanoHost({});
+    }
     let otherSqlite: Database.Database | null = null;
     let temporaryHeldRead = false;
     let field: keyof OtherView;
@@ -778,7 +796,7 @@ export function wireStorageWorker(
         const path = userDbPath(configuredRoot, owner.userId);
         otherSqlite = ensureOpen(`user:${owner.userId}`, path, 'user', undefined, 'read').sqlite;
       }
-      if (!otherSqlite) return run({});
+      if (!otherSqlite) return runWithOptionalNanoHost({});
     } else {
       field = 'coreTx';
       otherSqlite = ensureOpen(
@@ -794,7 +812,7 @@ export function wireStorageWorker(
     let hasPostCommitCloseError = false;
     try {
       controlStoreFor(otherSqlite).read((tx) => {
-        done = { value: run({ [field]: tx }) };
+        done = { value: runWithOptionalNanoHost({ [field]: tx }) };
         return null;
       });
     } catch (error) {

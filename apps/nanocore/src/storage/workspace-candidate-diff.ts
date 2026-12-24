@@ -735,24 +735,79 @@ export function isChangeSetSuperseded(
 }
 
 /**
- * Correction A1 single-step slot-collection guard run inside `files.review.finish` (`readsCore`):
- * refuses advancing `acceptedBase` when any unsettled `collect` transfer targets this slot, or
- * when any execution attempt in this Workspace that may have worked (`disposition !== 'not_accepted'`)
- * belongs to this slot and has no recorded files outcome (matched by `launchId` in stored
- * `workspace_snapshot_collections.identity_json`; an `unavailable` row counts as an outcome).
+ * Correction A1 + N4-A1 + N4-B3 single-step slot-collection guard run inside `files.review.finish`
+ * (`readsCore` + `readsNanoHost`): refuses advancing `acceptedBase` when any live collect transfer
+ * or uncollected attempt in the current Workspace DB generation can still deliver files to this
+ * slot. Attempts from before the current DB generation, purged/lost Volumes (`Deleted` / `Lost`),
+ * and terminally `Fenced` Hosts cannot bring files any more and do not block; unreadable stored
+ * storage choices fail closed (N4-B3).
  */
 export function findBlockingSlotCollectionInCore(
   workspaceTx: StorageReadTx,
   coreTx: StorageReadTx | undefined,
+  nanohostTx: StorageReadTx | undefined,
   workspaceId: string,
   storageRef: string,
   workSlot: string
-): { readonly blockingTurnId: string | null } | null {
-  if (!coreTx) return { blockingTurnId: null };
+): { readonly blockingTurnId: string | null; readonly blockingThreadId: string | null } | null {
+  if (!coreTx) return { blockingTurnId: null, blockingThreadId: null };
 
-  // (i) Any open collect transfer for this (storageRef, workSlot) keeps its original acceptedBase.
-  const openTransfers = coreTx.all<{ readonly spec_json: string }>(
-    `SELECT spec_json
+  const workspaceRow = coreTx.get<{ readonly active_db_generation: number | null }>(
+    `SELECT active_db_generation
+     FROM workspace_registry
+     WHERE workspace_id = ?`,
+    workspaceId
+  );
+  const activeDbGeneration = workspaceRow?.active_db_generation ?? null;
+  if (activeDbGeneration === null) {
+    return { blockingTurnId: null, blockingThreadId: null };
+  }
+
+  const currentWorkspaceTurnIds = new Set(
+    workspaceTx
+      .all<{ readonly id: string }>(
+        `SELECT t.id
+         FROM control_turns t
+         JOIN control_threads th ON th.id = t.thread_id
+         WHERE th.workspace_id = ?`,
+        workspaceId
+      )
+      .map((row) => row.id)
+  );
+
+  const isHostFenced = (targetId: string | null | undefined): boolean => {
+    if (!nanohostTx || !targetId) return false;
+    const host = nanohostTx.get<{ readonly lifecycle_state: string }>(
+      `SELECT lifecycle_state
+       FROM nanohost_runtime_targets
+       WHERE target_id = ?`,
+      targetId
+    );
+    return host?.lifecycle_state === 'Fenced';
+  };
+
+  const isStoragePermanentlyGone = (targetStorageRef: string | null | undefined): boolean => {
+    if (!nanohostTx || !targetStorageRef) return false;
+    const volume = nanohostTx.get<{
+      readonly state: string;
+      readonly runtime_target_id: string | null;
+    }>(
+      `SELECT state, runtime_target_id
+       FROM worker_storage_bindings
+       WHERE storage_ref = ?`,
+      targetStorageRef
+    );
+    if (!volume) return false;
+    if (volume.state === 'purged' || volume.state === 'unknown') return true;
+    return isHostFenced(volume.runtime_target_id);
+  };
+
+  const slotStoragePermanentlyGone = isStoragePermanentlyGone(storageRef);
+
+  // (i) Any open collect transfer for this (storageRef, workSlot) keeps its original acceptedBase,
+  // unless its Host is terminally Fenced or the slot's Volume is terminally purged/lost.
+  const openTransfers = coreTx.all<{ readonly target_id: string; readonly spec_json: string }>(
+    `SELECT target_id, spec_json
      FROM host_desired_objects
      WHERE kind = 'transfer' AND settled_at IS NULL AND forgotten_at IS NULL`
   );
@@ -768,10 +823,12 @@ export function findBlockingSlotCollectionInCore(
         spec.storageRef === storageRef &&
         spec.workSlot === workSlot
       ) {
-        return { blockingTurnId: null };
+        if (!slotStoragePermanentlyGone && !isHostFenced(row.target_id)) {
+          return { blockingTurnId: null, blockingThreadId: null };
+        }
       }
     } catch {
-      return { blockingTurnId: null };
+      return { blockingTurnId: null, blockingThreadId: null };
     }
   }
 
@@ -800,40 +857,54 @@ export function findBlockingSlotCollectionInCore(
     }
   }
 
-  // (iii) Any Thread for which ANY admission entry chose this storage (`kind: 'selected'`).
-  // A stored choice `fresh` never proves a Worker is elsewhere.
+  // (iii) Any Thread for which ANY current-generation admission entry chose this storage
+  // (`kind: 'selected'`). A stored choice `fresh` never proves a Worker is elsewhere, and a
+  // damaged stored choice refuses fail-closed (N4-B3).
   const threadsThatChoseStorage = new Set<string>();
   const admissionRows = coreTx.all<{
     readonly thread_id: string;
+    readonly turn_id: string;
     readonly worker_storage_choice_json: string;
   }>(
-    `SELECT thread_id, worker_storage_choice_json
+    `SELECT thread_id, turn_id, worker_storage_choice_json
      FROM scheduler_admission_entries
      WHERE workspace_id = ? AND worker_storage_choice_json IS NOT NULL`,
     workspaceId
   );
   for (const row of admissionRows) {
+    if (!currentWorkspaceTurnIds.has(row.turn_id)) continue;
+    let choice: { readonly kind?: unknown; readonly storageRef?: unknown };
     try {
-      const choice = JSON.parse(row.worker_storage_choice_json) as {
-        readonly kind?: unknown;
-        readonly storageRef?: unknown;
-      };
-      if (choice.kind === 'selected' && choice.storageRef === storageRef) {
+      const parsed = JSON.parse(row.worker_storage_choice_json) as unknown;
+      if (!parsed || typeof parsed !== 'object') {
+        return { blockingTurnId: null, blockingThreadId: null };
+      }
+      choice = parsed as { readonly kind?: unknown; readonly storageRef?: unknown };
+    } catch {
+      return { blockingTurnId: null, blockingThreadId: null };
+    }
+    if (choice.kind !== 'fresh' && choice.kind !== 'selected') {
+      return { blockingTurnId: null, blockingThreadId: null };
+    }
+    if (choice.kind === 'selected') {
+      if (typeof choice.storageRef !== 'string' || choice.storageRef.length === 0) {
+        return { blockingTurnId: null, blockingThreadId: null };
+      }
+      if (choice.storageRef === storageRef) {
         threadsThatChoseStorage.add(row.thread_id);
       }
-    } catch {
-      // Ignore malformed historical choice payloads; fail-closed on active attempts below if matched elsewhere.
     }
   }
 
   // (iv) Any attempt in this Workspace that may have worked (`disposition !== 'not_accepted'`)
-  // without a recorded files outcome whose Thread belongs to this slot.
+  // without a recorded files outcome whose Thread belongs to this slot in the current DB generation.
   const attempts = coreTx.all<{
+    readonly attempt_id: string;
     readonly thread_id: string;
     readonly turn_id: string;
     readonly launch_id: string | null;
   }>(
-    `SELECT thread_id, turn_id, launch_id
+    `SELECT attempt_id, thread_id, turn_id, launch_id
      FROM scheduler_execution_attempts
      WHERE workspace_id = ? AND disposition <> 'not_accepted'
      ORDER BY rowid ASC`,
@@ -843,12 +914,68 @@ export function findBlockingSlotCollectionInCore(
     if (attempt.launch_id !== null && recordedLaunchIds.has(attempt.launch_id)) {
       continue;
     }
+    // A Turn that does not exist in the current restored Workspace DB belongs to an earlier generation.
+    if (!currentWorkspaceTurnIds.has(attempt.turn_id)) {
+      continue;
+    }
+    if (slotStoragePermanentlyGone) {
+      continue;
+    }
+    if (nanohostTx) {
+      const participants = nanohostTx.all<{
+        readonly db_generation: number;
+        readonly storage_ref: string | null;
+        readonly work_slot_ref: string | null;
+        readonly sandbox_incarnation: string;
+      }>(
+        `SELECT db_generation, storage_ref, work_slot_ref, sandbox_incarnation
+         FROM sandbox_participants
+         WHERE workspace_id = ? AND attempt_id = ?`,
+        workspaceId,
+        attempt.attempt_id
+      );
+      if (participants.length > 0) {
+        const currentGenParticipants = participants.filter(
+          (p) => p.db_generation === activeDbGeneration
+        );
+        // Every recorded participant for this attempt belonged to a prior DB generation -> cannot
+        // touch this generation's storage.
+        if (currentGenParticipants.length === 0) {
+          continue;
+        }
+        // If every current-generation participant ran on a different storage/slot, it cannot write here.
+        const anyOnThisSlot = currentGenParticipants.some(
+          (p) =>
+            p.storage_ref === null ||
+            (p.storage_ref === storageRef &&
+              (p.work_slot_ref === null || p.work_slot_ref === workSlot))
+        );
+        if (!anyOnThisSlot) {
+          continue;
+        }
+        // If every current-generation participant on this slot ran on purged/lost storage or a Fenced Host,
+        // no files can ever arrive from it.
+        const allParticipantsGone = currentGenParticipants.every((p) => {
+          if (p.storage_ref && isStoragePermanentlyGone(p.storage_ref)) return true;
+          const sandbox = nanohostTx.get<{ readonly runtime_target_id: string | null }>(
+            `SELECT runtime_target_id
+             FROM sandbox_runtime_records
+             WHERE sandbox_runtime_id = ?`,
+            p.sandbox_incarnation
+          );
+          return isHostFenced(sandbox?.runtime_target_id);
+        });
+        if (allParticipantsGone) {
+          continue;
+        }
+      }
+    }
     const belongsToSlot =
       threadsWithRecordOnSlot.has(attempt.thread_id) ||
       threadsThatChoseStorage.has(attempt.thread_id) ||
       workSlot === workerStorageDefaultWorkSlotRef(workspaceId, attempt.thread_id);
     if (belongsToSlot) {
-      return { blockingTurnId: attempt.turn_id };
+      return { blockingTurnId: attempt.turn_id, blockingThreadId: attempt.thread_id };
     }
   }
 

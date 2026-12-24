@@ -1240,4 +1240,85 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     expect(tc6.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual(['d.txt']);
     expect(tc6.changedPaths.map((p: { path: string }) => p.path)).toEqual(['d.txt']);
   }, 120_000);
+
+  it('allows accepting a review after backup, second Task, archive, restore, and third Task on the same Thread (N4-A1)', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner, administrator } = seed.team;
+
+    // Task 1 changes a file on Thread T.
+    host.worker = (turn) => {
+      host.leave(turn, NON_GIT_DIFF);
+      return completeTurn(turn);
+    };
+    const task1 = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task1, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    // Back up the Workspace (generation 1).
+    const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+    const captureDeadline = Date.now() + 30_000;
+    let capturedBody: { disposition?: string; code?: string } = {};
+    for (;;) {
+      const res = await core.call(
+        'workspace.backup-capture',
+        { workspaceId, backupId, purpose: 'backup' },
+        administrator.session
+      );
+      capturedBody = res.body ?? {};
+      if (capturedBody.code !== 'workspace_frozen' || Date.now() > captureDeadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(capturedBody.disposition).toBe('sealed');
+
+    // Task 2 runs on the SAME Thread after the backup, leaving an attempt in Core whose collection
+    // belongs only to generation 1.
+    host.worker = (turn) => {
+      host.leave(turn, SECOND_TURN_DIFF);
+      return completeTurn(turn);
+    };
+    const task2 = await startTask(core, workspaceId, owner, task1.threadId);
+    expect((await endOfTask(core, host, task2, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    // Archive and restore from the backup (generation 2).
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const restored = ok(
+      await core.call(
+        'workspace.backup-restore',
+        { workspaceId, backupId, acknowledgeLostSafety: true },
+        administrator.session
+      )
+    );
+    expect(restored.disposition).toBe('restored');
+
+    // Task 3 runs on the SAME Thread in generation 2 and changes a file.
+    host.worker = (turn) => {
+      host.leave(turn, SECOND_TURN_DIFF);
+      return completeTurn(turn);
+    };
+    const task3 = await startTask(core, workspaceId, owner, task1.threadId);
+    expect((await endOfTask(core, host, task3, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    const turn3Changes = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task3.threadId, turnId: task3.turnId },
+        owner.session
+      )
+    );
+    const reviewId = turn3Changes.review?.reviewId as string;
+    expect(reviewId).toBeTruthy();
+
+    // Accepting Task 3's review MUST succeed (must NOT be blocked by generation 1's Task 2 attempt).
+    const acceptReqId = randomUUID();
+    const accepted = await core.call(
+      'sync.review-decide',
+      { workspaceId, reviewId, decision: 'accepted', requestId: acceptReqId },
+      owner.session,
+      acceptReqId
+    );
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.review.status).toBe('accepted');
+  }, 120_000);
 });

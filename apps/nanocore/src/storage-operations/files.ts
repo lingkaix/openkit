@@ -705,6 +705,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     op: 'files.review.finish',
     families: ['workspace'],
     readsCore: true,
+    readsNanoHost: true,
     validateInput: (payload: unknown) => {
       const workspaceId = requireField(payload, 'workspaceId');
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
@@ -824,6 +825,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           const blocking = findBlockingSlotCollectionInCore(
             ctx.tx,
             ctx.coreTx,
+            ctx.nanohostTx,
             input.workspaceId,
             storageRef,
             workSlot
