@@ -67,7 +67,7 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## User Manuals
 
-- `skills/openkit-ops/references/getting-started.en.md` — Accepted — This procedure requires an authorized host, a supported container runtime for App-image deployment, persistent storage and a selected release or source…
+- `skills/openkit-ops/references/getting-started.en.md` — Accepted — This procedure requires an authorized host, a supported host, persistent storage and a selected release or source revision.
 - `skills/openkit-ops/references/nanocore-data-root-config.en.md` — Accepted — This manual describes the authored JSONC configuration loaded by NanoCore from `OPENKITDATAROOT`.
 - `skills/openkit-ops/references/nanocore-deployment-modes.en.md` — Accepted — This manual explains the two supported NanoCore product modes and their shared NanoHost worker-runtime boundary.
 - `skills/openkit-ops/references/nanocore-operations.en.md` — Accepted — In Web, open Settings → Administration → Server operations to inspect current server health, boot subsystem and Policy reasons, process memory, Telemetry…
