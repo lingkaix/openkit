@@ -1,4 +1,4 @@
-import { allocateEntityId, type TurnMetadata } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import type { WorkspaceHistoryScope } from '../../runtime/work-history.js';
 import { createThread, createTurn, type NewTurn } from '../../runtime/work-history-writes.js';
 
@@ -9,7 +9,7 @@ export async function startPrivateTurn(
   scope: WorkspaceHistoryScope,
   userId: string,
   captureCoverage?: NewTurn['captureCoverage']
-): Promise<TurnMetadata> {
+): ReturnType<typeof createTurn> {
   const { owner } = scope;
   const thread = await createThread(scope, {
     id: allocateEntityId('th'),

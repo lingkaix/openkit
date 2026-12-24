@@ -170,7 +170,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
   /**
    * Finds the pages that stand behind the answers of one Turn of a conversation, or null when those
    * answers are not shown. An answer can repeat what any earlier Turn was given since the last
-   * restart. The Knowledge Manager records what it read on the Turn that asked it, so its own answer
+   * restart, also when nobody knows what that was. The Knowledge Manager records what it read on the Turn that asked it, so its own answer
    * is never shown: the notebook has what is current.
    */
   function knowledgeBehind(
@@ -188,8 +188,15 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
       const start = turns.findLastIndex((earlier, at) => at <= index && isRestart(earlier));
       if (index >= (broken.get(start) ?? turns.length)) return null;
       const pages: GivenPage[] = [];
-      for (const { id, threadId } of turns.slice(Math.max(start, 0), index + 1))
-        pages.push(...(await given.givenTo({ threadId, turnId: id })));
+      for (let at = Math.max(start, 0); at <= index; at += 1) {
+        const { id, threadId } = turns[at] as Turn;
+        const own = await given.givenTo({ threadId, turnId: id });
+        if (!own) {
+          broken.set(start, at);
+          return null;
+        }
+        pages.push(...own);
+      }
       if ((await given.withdrawn(pages)).size === 0) return pages;
       broken.set(start, index);
       return null;

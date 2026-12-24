@@ -61,6 +61,8 @@ const noKnowledge = () => ({
   withdrawn: new Set<string>(),
   /** Turns whose record cannot be read. */
   damaged: new Set<string>(),
+  /** Turns of which nobody knows what they were given. */
+  unknown: new Set<string>(),
   recorded: [] as string[],
 });
 
@@ -121,7 +123,7 @@ function reader(
     openGiven: () => ({
       givenTo: async ({ turnId }) => {
         if (given.damaged.has(turnId)) throw new Error('The record is lost.');
-        return given.pages.get(turnId) ?? [];
+        return given.unknown.has(turnId) ? null : (given.pages.get(turnId) ?? []);
       },
       withdrawn: async (pages) => new Set(pages.filter(({ id }) => given.withdrawn.has(id))),
     }),
@@ -258,6 +260,18 @@ describe('A-POL-59: the Knowledge behind an answer of another conversation', () 
       read({ range: { threadId: other, firstItemId: asked, lastItemId }, limit: 20 });
     expect((await rangeTo(first)).items).toHaveLength(2);
     expect(await rangeTo(last)).toMatchObject({ code: 'tool_unavailable' });
+  });
+
+  it('shows no answer that follows a Turn of which nobody knows what it was given', async () => {
+    const given = noKnowledge();
+    const other = await addThread('workspace');
+    await answered(other, given, [], 'The blue door is open.');
+    await answered(other, given, ['lantern'], 'The blue door is shut.');
+    await say(other, 'Who opened the blue door?');
+    await answered(other, given, [], 'The blue door is open again.');
+    given.unknown.add([...given.pages.keys()][1] as string);
+    const { texts } = await found(given);
+    expect(texts).toEqual(['The blue door is open.', 'Who opened the blue door?']);
   });
 
   it('never shows an answer of the Knowledge Manager, whose record is on the Turn that asked', async () => {

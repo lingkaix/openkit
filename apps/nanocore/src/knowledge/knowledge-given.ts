@@ -107,11 +107,11 @@ export function openGivenKnowledge(
   /** The revisions that the work itself published, in order. */
   const published = new Map<GivenPage['ownerKind'], string[]>();
 
-  async function givenTo({ threadId, turnId }: TurnPlace): Promise<readonly GivenPage[]> {
+  async function givenTo({ threadId, turnId }: TurnPlace): Promise<readonly GivenPage[] | null> {
     const known = given.get(turnId);
     if (known) return known;
     const { isEnded, traces: named } = await getTurnKnowledge(history, turnId);
-    if (!named) throw new Error('Nobody knows what this Turn was given of Knowledge.');
+    if (!named) return null;
     const traces = await readTurnRetrievalTraces(
       dataRoot,
       owner.workspaceId,
@@ -141,7 +141,10 @@ export function openGivenKnowledge(
   };
 
   return {
-    /** The pages that one Turn was given until now. A Turn without Knowledge has none. */
+    /**
+     * The pages that one Turn was given until now. A Turn without Knowledge has none. When it is null,
+     * nobody knows them, and nothing that the Turn says may be used.
+     */
     givenTo,
     /** Says that the work itself published this revision. What it changed there was not withdrawn. */
     published: (ownerKind: GivenPage['ownerKind'], revision: string): void => {

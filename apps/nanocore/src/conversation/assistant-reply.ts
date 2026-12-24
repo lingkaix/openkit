@@ -22,6 +22,7 @@ import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.
 import { createHistoryReader } from '../internal-agents/history-tool.js';
 import { InternalAgentProviderError } from '../internal-agents/internal-agent-loop.js';
 import {
+  type ContextEvidence,
   internalContextDigest,
   internalContextSourceUnavailable,
 } from '../internal-agents/rolling-context.js';
@@ -125,14 +126,18 @@ export function createAssistantReplies(
         ),
     });
     const knowledge = openGivenKnowledge({ ...history, signal }, thread.id, actor.userId);
-    /** What these Turns were given of Knowledge, or null when some of it was withdrawn. */
-    const heldKnowledge = async (
-      places: Iterable<TurnPlace>
-    ): Promise<readonly GivenPage[] | null> => {
+    /** Checks what these Turns were given of Knowledge. */
+    const evidenceOf = async (places: Iterable<TurnPlace>): Promise<ContextEvidence> => {
       try {
         const pages: GivenPage[] = [];
-        for (const place of places) pages.push(...(await knowledge.givenTo(place)));
-        return (await knowledge.withdrawn(pages)).size > 0 ? null : pages;
+        for (const place of places) {
+          const given = await knowledge.givenTo(place);
+          if (!given) return { lapsed: 'unknown' };
+          pages.push(...given);
+        }
+        return (await knowledge.withdrawn(pages)).size > 0
+          ? { lapsed: 'withdrawn' }
+          : { digest: internalContextDigest({ version: 2, entries: pages }) };
       } catch (error) {
         throw new InternalAgentProviderError(
           'internal_agent_context_source_unavailable',
@@ -196,14 +201,13 @@ export function createAssistantReplies(
             403
           );
         // The answer can rest on all that this run was given until now.
-        if (!(await heldKnowledge([{ threadId: thread.id, turnId: turn.id }])))
+        if ('lapsed' in (await evidenceOf([{ threadId: thread.id, turnId: turn.id }])))
           throw internalContextSourceUnavailable('assertKnowledgeRetrievalSelectionReadable');
       },
-      readEvidence: async (items: readonly Item[]) => {
-        const turns = new Map(items.map(({ threadId, turnId }) => [turnId, { threadId, turnId }]));
-        const pages = await heldKnowledge(turns.values());
-        return pages && internalContextDigest({ version: 2, entries: pages });
-      },
+      readEvidence: async (items: readonly Item[]) =>
+        evidenceOf(
+          new Map(items.map(({ threadId, turnId }) => [turnId, { threadId, turnId }])).values()
+        ),
       refusalOf: (error) =>
         error instanceof OperationError && error.code === 'context_permission_denied'
           ? refused(error.code, error.message)

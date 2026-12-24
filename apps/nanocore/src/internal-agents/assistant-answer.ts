@@ -25,6 +25,7 @@ import {
   resolveInternalRoleProfile,
 } from './profile-resolver.js';
 import {
+  type ContextEvidence,
   internalContextFailure,
   type KnowledgeWork,
   prepareInternalAgentContext,
@@ -60,9 +61,9 @@ export interface AssistantQuestion {
   readonly limits?: InternalAgentLoopInput['limits'] | undefined;
   /** Throws when the person may no longer have this answer. It reads current facts each time. */
   readonly assertCurrent: () => Promise<void>;
-  /** Checks what earlier Items were based on: its digest, or null when it does not hold any more. */
+  /** Checks what earlier Items were based on. */
   readonly readEvidence?:
-    | ((items: readonly Item[], signal: AbortSignal) => Promise<string | null>)
+    | ((items: readonly Item[], signal: AbortSignal) => Promise<ContextEvidence>)
     | undefined;
   /** The refusal for an error that this Assistant knows, such as a loss of authority. */
   readonly refusalOf?: (error: unknown) => AssistantRefusal | null;
