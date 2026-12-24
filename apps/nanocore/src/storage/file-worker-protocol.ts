@@ -125,6 +125,22 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'list-notebook-page-origins';
+      readonly repoPath: string;
+      readonly revision: string;
+      readonly identity: NotebookIdentity;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-pinned-notebook-page';
+      readonly repoPath: string;
+      readonly revision: string;
+      readonly identity: NotebookIdentity;
+      readonly objectId: string;
+      readonly contentDigest: string;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'read-notebook-origins';
       readonly repoPath: string;
       readonly identity: NotebookIdentity;
@@ -775,6 +791,18 @@ export interface FileWorkerStoredNotebook {
   readonly pointerTexts: Readonly<Record<string, string>>;
   readonly metadata: NotebookCommitMetadata;
   readonly navigationIds: readonly string[];
+}
+
+/** The paths of one published revision and the work each page came from. The bytes stay in the worker. */
+export interface FileWorkerNotebookPageOrigin {
+  readonly path: string;
+  readonly origins: WorkSources;
+}
+
+/** One page whose stored digest matches a pin, or nothing when no revision of that page does. */
+export interface FileWorkerPinnedNotebookPage {
+  readonly content: string | null;
+  readonly origins: WorkSources | null;
 }
 
 /** One listed notebook page, parsed and hashed inside the file worker. */

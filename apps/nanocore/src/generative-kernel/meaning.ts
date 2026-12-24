@@ -8,11 +8,9 @@ import {
   readHeadOffMain,
   viewOf,
 } from '../knowledge/workspace-knowledge-service.js';
-import { fileWorkerListNotebookRevision } from '../storage/file-worker-client.js';
+import { fileWorkerReadPinnedNotebookPage } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-
-const MEANING_HISTORY_LIMIT = 100;
 
 export interface LightAppMeaningInput {
   readonly dataRoot: string;
@@ -73,7 +71,7 @@ async function readSkillMeaning(
   return { reference: input.reference, status: 'available', content: bytes.toString('utf8') };
 }
 
-/** Walks at most 100 revisions off Main until the pinned digest matches. */
+/** Reads one page through its own history. A closed origin stays unavailable. */
 async function readPinnedPage(
   input: LightAppMeaningInput,
   knowledgeBaseId: string,
@@ -90,22 +88,17 @@ async function readPinnedPage(
     input.signal
   );
   const view = viewOf(input.dataRoot, loaded, { caller: input.caller, signal: input.signal });
-  const seen = new Set<string>();
-  let revision: string | null = loaded.head.notebookCommit;
-  for (let depth = 0; revision && depth < MEANING_HISTORY_LIMIT; depth += 1) {
-    if (seen.has(revision)) return null;
-    seen.add(revision);
-    const listed = await fileWorkerListNotebookRevision(
-      { repoPath: view.repoPath, revision, identity: view.identity },
-      input.signal
-    );
-    const readable = await mayRead(
-      view.scope,
-      listed.pages.map(({ origins }) => origins)
-    );
-    const page = listed.pages.find((item, index) => readable[index] && item.id === objectId);
-    if (page?.contentDigest === contentDigest) return page.content;
-    revision = listed.parentRevision;
-  }
-  return null;
+  const pinned = await fileWorkerReadPinnedNotebookPage(
+    {
+      repoPath: view.repoPath,
+      revision: loaded.head.notebookCommit,
+      identity: view.identity,
+      objectId,
+      contentDigest,
+    },
+    input.signal
+  );
+  if (pinned.content === null || pinned.origins === null) return null;
+  const [readable] = await mayRead(view.scope, [pinned.origins]);
+  return readable ? pinned.content : null;
 }

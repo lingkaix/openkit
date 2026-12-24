@@ -73,7 +73,7 @@ import {
 } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
-  fileWorkerListNotebookPages,
+  fileWorkerListNotebookPageOrigins,
   fileWorkerSyncWorkspaceConfigName,
   withTrackedFileWork,
 } from './storage/file-worker-client.js';
@@ -139,7 +139,7 @@ async function countListedNotebookPages(
     signal
   );
   const view = viewOf(dataRoot, loaded, { caller, signal });
-  const pages = await fileWorkerListNotebookPages(
+  const pages = await fileWorkerListNotebookPageOrigins(
     {
       repoPath: view.repoPath,
       revision: loaded.head.notebookCommit,

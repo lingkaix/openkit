@@ -16,7 +16,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { parentPort } from 'node:worker_threads';
 import {
@@ -62,7 +62,7 @@ import {
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
-import { readNotebookOrigins } from '../knowledge/notebook-origins.js';
+import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
@@ -732,6 +732,126 @@ async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Pro
   }
 }
 
+const PAGE_ORIGIN_CACHE_LIMIT = 128;
+const PINNED_PAGE_REVISION_LIMIT = 100;
+const NO_WORK: WorkSources = { threadIds: [], turnIds: [], itemIds: [] };
+
+type ListedPageOrigins = readonly { readonly path: string; readonly origins: WorkSources }[];
+
+const pageOriginCache = new Map<string, ListedPageOrigins>();
+const pageOriginReads = new Map<string, Promise<ListedPageOrigins>>();
+
+/** A page id, as the notebook stores it: the path without `.md`. */
+function isNotebookPageId(id: string): boolean {
+  return (
+    Buffer.byteLength(id) <= 240 &&
+    id.split('/').every((part) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(part))
+  );
+}
+
+function pageOriginKey(repoPath: string, revision: string, identity: NotebookIdentity): string {
+  const scope = createHash('sha256').update(identity.scopeSchemaText).digest('hex');
+  const owner = JSON.stringify(identity.ownerScope);
+  return `${resolve(repoPath)}\0${revision}\0${identity.knowledgeBaseId}\0${owner}\0${scope}`;
+}
+
+/** The same pages `list-notebook-pages` returns, without their bytes or digests. */
+async function readListedPageOrigins(input: {
+  readonly repoPath: string;
+  readonly revision: string;
+  readonly identity: NotebookIdentity;
+}): Promise<ListedPageOrigins> {
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: input.repoPath,
+    selectedRevision: input.revision,
+  });
+  const objects = await notebook.objectsAsync(input.revision);
+  const paths = Object.keys(objects).filter(
+    (path) => !path.startsWith('@sources/') && !['index.md', 'log.md'].includes(basename(path))
+  );
+  const [listed = []] = await readNotebookOrigins(notebook, input.identity, [
+    { before: null, after: input.revision, paths },
+  ]);
+  const origins = new Map(listed.map(({ path, after }) => [path, after]));
+  return paths
+    .map((path) => ({ path, origins: origins.get(path) ?? NO_WORK }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
+ * Paths and origins of one published revision. They never change, so a later call reuses them
+ * after a check that the revision is still in the repository. A failed read is not kept.
+ */
+function listedPageOrigins(input: {
+  readonly repoPath: string;
+  readonly revision: string;
+  readonly identity: NotebookIdentity;
+}): Promise<ListedPageOrigins> {
+  const key = pageOriginKey(input.repoPath, input.revision, input.identity);
+  const cached = pageOriginCache.get(key);
+  if (cached) {
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: input.repoPath,
+      selectedRevision: input.revision,
+    });
+    return notebook.inspectRevisionAsync(input.revision).then(
+      () => {
+        pageOriginCache.delete(key);
+        pageOriginCache.set(key, cached);
+        return cached;
+      },
+      (error: unknown) => {
+        pageOriginCache.delete(key);
+        throw error;
+      }
+    );
+  }
+  const pending = pageOriginReads.get(key);
+  if (pending) return pending;
+  const read = readListedPageOrigins(input).then((pages) => {
+    pageOriginCache.set(key, pages);
+    while (pageOriginCache.size > PAGE_ORIGIN_CACHE_LIMIT) {
+      const oldest = pageOriginCache.keys().next().value;
+      if (oldest === undefined) break;
+      pageOriginCache.delete(oldest);
+    }
+    return pages;
+  });
+  pageOriginReads.set(key, read);
+  return read.finally(() => {
+    pageOriginReads.delete(key);
+  });
+}
+
+/** The newest matching text of one page, without the other pages of those revisions. */
+async function readPinnedNotebookPage(input: {
+  readonly repoPath: string;
+  readonly revision: string;
+  readonly identity: NotebookIdentity;
+  readonly objectId: string;
+  readonly contentDigest: string;
+}): Promise<{ readonly content: string | null; readonly origins: WorkSources | null }> {
+  if (!isNotebookPageId(input.objectId)) return { content: null, origins: null };
+  const path = `${input.objectId}.md`;
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: input.repoPath,
+    selectedRevision: input.revision,
+  });
+  const revisions = (await notebook.revisionsOfPageAsync(input.revision, path)).slice(
+    0,
+    PINNED_PAGE_REVISION_LIMIT
+  );
+  for (const revision of revisions) {
+    const content = (await notebook.readContentAsync(revision, [path]))[path];
+    if (content === undefined || pageDigest(content) !== input.contentDigest) continue;
+    const [listed = []] = await readNotebookOrigins(notebook, input.identity, [
+      { before: null, after: revision, paths: [path] },
+    ]);
+    return { content, origins: listed.find((item) => item.path === path)?.after ?? NO_WORK };
+  }
+  return { content: null, origins: null };
+}
+
 async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
   switch (request.kind) {
     case 'exists':
@@ -1018,6 +1138,12 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       } = { pages, parentRevision: snapshot.parentRevision };
       return answer;
     }
+
+    case 'list-notebook-page-origins':
+      return { pages: await listedPageOrigins(request) };
+
+    case 'read-pinned-notebook-page':
+      return readPinnedNotebookPage(request);
 
     case 'read-notebook-origins':
       return readNotebookOrigins(

@@ -50,7 +50,9 @@ import type {
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerNotebookListPage,
+  FileWorkerNotebookPageOrigin,
   FileWorkerNotebookValidation,
+  FileWorkerPinnedNotebookPage,
   FileWorkerReply,
   FileWorkerRequest,
   FileWorkerRetireRestoreSlotInput,
@@ -104,6 +106,8 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-page-origins' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-pinned-notebook-page' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-origins' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
@@ -632,27 +636,38 @@ export function fileWorkerReadNotebookOrigins(
   return sharedFileWorker.call({ kind: 'read-notebook-origins', ...input }, signal);
 }
 
-/** The same page list, plus the parent commit, so an older pin can be read off Main. */
-export function fileWorkerListNotebookRevision(
+/**
+ * Paths and origins of one published revision. A later call reuses them after the revision is still there.
+ * The page bytes stay in the file worker.
+ */
+export function fileWorkerListNotebookPageOrigins(
   input: {
     readonly repoPath: string;
     readonly revision: string;
     readonly identity: NotebookIdentity;
   },
   signal?: AbortSignal
-): Promise<{
-  readonly pages: readonly FileWorkerNotebookListPage[];
-  readonly parentRevision: string | null;
-}> {
-  return sharedFileWorker.call(
-    {
-      kind: 'list-notebook-pages',
-      repoPath: input.repoPath,
-      revision: input.revision,
-      identity: input.identity,
-    },
-    signal
-  );
+): Promise<readonly FileWorkerNotebookPageOrigin[]> {
+  return sharedFileWorker
+    .call<{ readonly pages: readonly FileWorkerNotebookPageOrigin[] }>(
+      { kind: 'list-notebook-page-origins', ...input },
+      signal
+    )
+    .then((res) => res.pages);
+}
+
+/** The newest text of one page whose digest matches, within 100 revisions of that page. */
+export function fileWorkerReadPinnedNotebookPage(
+  input: {
+    readonly repoPath: string;
+    readonly revision: string;
+    readonly identity: NotebookIdentity;
+    readonly objectId: string;
+    readonly contentDigest: string;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerPinnedNotebookPage> {
+  return sharedFileWorker.call({ kind: 'read-pinned-notebook-page', ...input }, signal);
 }
 
 export function fileWorkerReadNotebookPages(

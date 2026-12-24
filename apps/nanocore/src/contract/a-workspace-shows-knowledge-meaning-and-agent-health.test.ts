@@ -12,6 +12,8 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
+import { openNotebook } from '../test-support/notebook.js';
 import { page } from '../test-support/workspace-content.js';
 
 const BODY = 'The lapwing count is four.';
@@ -86,6 +88,10 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
     );
     const pages = ok(await call('knowledge.notebook.list')).pages.length;
     expect(pages).toBeGreaterThan(0);
+    const warm = ok(await call('workspace.list')).items.find(
+      (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
+    );
+    expect(warm.workspace.counts.knowledgeEntryCount).toBe(pages);
     const thread = ok(await call('thread.create', { name: 'Still open', visibility: 'workspace' }));
     const objects = join(
       team.dataRoot,
@@ -195,6 +201,53 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
       })
     );
     expect(records.items).toEqual([]);
+  });
+
+  it('leaves a pinned page unavailable when its origin is closed to this reader', async () => {
+    // The owner still reads the pin. A member who may not read the origin does not.
+    const { workspaceId } = team;
+    const notebook = openNotebook(() => core, workspaceId, owner);
+    const threadId = await notebook.thread('workspace');
+    const source = await notebook.source(threadId);
+    const body = 'This pin cites a conversation that was later closed.';
+    ok(await notebook.create('closed-pin', notebook.text('closed-pin', body, [source])));
+    const listed = ok(await call('knowledge.notebook.list'));
+    const pinned = listed.pages.find((item: { id: string }) => item.id === 'closed-pin');
+    const reference = formatReferenceUri(
+      {
+        scopeId: `page/workspace/${workspaceId}/${listed.knowledgeBaseId}`,
+        objectId: pinned.id,
+      },
+      pinned.contentDigest
+    );
+    const created = ok(
+      await call('kernel.apps.create', {
+        format: 'openkit.light-app',
+        schemaVersion: 1,
+        title: 'Closed pin',
+        purpose: 'Show a pin only to a reader of its origin.',
+        references: [reference],
+        collections: [
+          {
+            name: 'notes',
+            type: 'base',
+            description: 'Notes.',
+            fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+            indexes: [],
+          },
+        ],
+      })
+    );
+    expect(ok(await call('kernel.apps.get', { appId: created.appId })).meaning).toEqual([
+      { reference, status: 'available', content: expect.stringContaining(body) },
+    ]);
+    await restrictThread(core, workspaceId, owner, { target: threadId, readers: [owner] });
+    const hidden = ok(await call('kernel.apps.get', { appId: created.appId }, team.member));
+    expect(hidden.meaning).toEqual([{ reference, status: 'unavailable' }]);
+    expect(JSON.stringify(hidden.meaning)).not.toContain(body);
+    expect(ok(await call('kernel.apps.get', { appId: created.appId })).meaning).toEqual([
+      { reference, status: 'available', content: expect.stringContaining(body) },
+    ]);
   });
 
   it('includes Agent health on the Workspace dashboard', async () => {
