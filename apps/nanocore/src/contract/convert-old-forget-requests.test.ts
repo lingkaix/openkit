@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { convertOldForgetRequests } from '../storage/convert-old-forget-requests.js';
+import { convertOldForgetRequests } from '../../scripts/convert-old-forget-requests.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import {
   type Core,
