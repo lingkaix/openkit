@@ -5,7 +5,7 @@ status: Accepted
 
 This document owns how OpenKit work appears to users and product surfaces and the Core workflow mechanisms used to coordinate worker-agent work.
 
-It projects the canonical Core model without redefining root concepts, protocol records, App API shapes, UI components, storage, runtime behavior, or agent-native protocols. This document does not own agent runtime substrate, Sandbox participant continuity, agent supply, agent capability routing, protocol record schemas, channel-specific remote MCP interface behavior, Skill implementation, App API endpoints, storage schemas, or agent-private task graphs. The Internal Agent Runtime specification owns the role-agnostic bounded internal Agent runtime, while this document owns only the durable workflow mechanisms composed around it.
+It projects the canonical Core model without redefining root concepts, protocol records, App API shapes, UI components, storage, runtime behavior, or agent-native protocols. This document does not own agent runtime substrate, Sandbox participant continuity, agent supply, agent capability routing, protocol record schemas, channel-specific remote MCP interface behavior, Skill implementation, App API endpoints, storage schemas, or agent-private task graphs. The loop that runs an internal role is implementation; this document owns only the durable workflow mechanisms around it.
 
 `Agent Workflow` is the Core-owned mechanism layer for composing planned, bounded, reviewable, resumable worker-agent work.
 
@@ -255,7 +255,7 @@ The built-in default setup combines one approved Plan version for a Goal, ordina
 
 That setup is a recommended composition of Core workflow mechanisms, not the definition of Agent Workflow itself.
 
-Future workflows may reuse these mechanisms only after an accepted specification names their owner, lifecycle, failure semantics, and verification. The examples of research, maintenance, batch, multi-agent review, automation, or user-defined workflows do not authorize new records, modes, runtimes, or product surfaces.
+Future workflows may reuse these mechanisms only after an accepted contract names their owner, lifecycle, failure semantics, and verification. The examples of research, maintenance, batch, multi-agent review, automation, or user-defined workflows do not authorize new records, modes, runtimes, or product surfaces.
 
 User-defined workflow modes and workflow recipes should be promoted only after real workflows prove the need.
 
@@ -320,13 +320,11 @@ After a bounded step, Core should read the resulting items, artifacts, evidence,
 | Context compact | A traceable summary used for continuation, handoff, retry, recovery, or worker execution without replacing its source history. |
 | Interruption | A truthful stop when execution or its external outcome cannot be proved. It preserves the prior attempt and may require inspection or a new authorized Turn; it does not promise transparent resume or automatic repair. |
 
-The work owner MUST commit exact input bytes before acknowledging acceptance. Workspace owns immutable start and steer Items and frozen input batches with ordered members and digests. The Server work service owns Server inputs. The Turn locates the original bytes and preparation choices, including structured delegation and recurrence. Keep input at its work owner while it awaits selection. The kernel queue retains identity and digest. If the owner cannot supply the exact payload, hold dispatch.
+The work owner MUST commit the exact input before it acknowledges acceptance. The Workspace owns the input of its Threads, and the Server work service owns the input of Server work. Input stays with its owner while it waits. Core MUST hold the dispatch when the owner cannot supply exactly the accepted content.
 
-Server work stages product and Knowledge admission under the original identity, including a Turn that is already terminal when its Thread is busy. A schedule fire commits the original occurrence key, revision, target generation, request and Turn identifiers, input bytes and digest, cursor and Audit together in the Workspace. Ordinary admission commits the original queue key with the request, Turn, target and input reference in Core. Recovery reads that key before resubmission and checks the original generation, target and digest. An accepted entry can publish only its original Turn. The Workspace records acceptance against the queue key or a proved refusal with its reason. Uncertain results remain outstanding. Dispatch requires verified publication by the work owner. For terminal content, stage the bytes, settle the Control Kernel receipt and Audit, then publish once. Calls, usage and finish follow the same owner-receipt rule. Containment and Vault revocation commit even when their EvidenceBundle must follow.
+An occurrence of a schedule, its request and its exact input MUST be stored together, and one occurrence MUST start at most one Turn. Before it submits a request again, recovery MUST look for the original request. A refusal is recorded with its reason, and an uncertain result stays open until it is known. A dispatch requires proof that the owner published the work. The final content of a Turn is published once. A containment or the withdrawal of a secret takes effect at once, also when its evidence can be stored only later.
 
 Keep the original bytes through proved consumption or governed resolution, then apply ordinary retention. The [kernel obligation](runtime-model.md#scheduling-model) tracks the exact delivery and its proof. Public steer success continues to mean native acceptance for the addressed Turn. Proving consumption requires receiver read-back. An unsupported steer refuses before contact. Worker Pending Request delivery requires read-back.
-
-Busy-loop behaviour is pending decision.
 
 ## Context Compaction And Handoff
 
@@ -445,8 +443,6 @@ A `Candidate Set` retains an ordered collection of at least two distinct exact A
 
 Candidates come from ordinary work under the existing Thread and Turn rules. One Thread has no simultaneous Turns. A request for several candidates runs as parallel work in separate Threads, or as repeated work with the same configuration or with a different Skill version, model, or prompt. Each candidate is an exact Artifact version that its own execution produced. The Candidate Set records those versions after they exist. Candidate production adds no workflow mechanism, run object, or strategy record. The configuration that produced a candidate is descriptive provenance and grants no authority.
 
-The Evaluation Foundation specification owns the judgement record and the candidate set with its attributable selection, and keeps the record detail.
-
 ### Improvement Inputs
 
 An `Improvement Input` is a retained record that an improvement proposal may cite. A proposal reads it through the owner of the record. No second ledger exists. A missing input stays a recorded gap and is never reconstructed. An input grants no authority. The contract of the proposal owner decides which inputs are admissible evidence. A Knowledge proposal accepts only the source references that the Knowledge contract admits. Evidence outside that set requires registered Source capture first. Current classes (not a closed set):
@@ -462,13 +458,13 @@ An improvement proposal MUST cite the exact inputs that support it through their
 ## Invariants
 
 - Product projections MUST preserve canonical identity, order, lineage, and owning authority; they MUST NOT independently accept, apply, recover, or terminalize work.
-- A personal Workspace remains owner-only and cannot add members. Ordinary work capability follows its existing owners without the former Quick Chat restrictions.
+- A personal Workspace remains owner-only and cannot add members. Ordinary work in it follows its ordinary owners, without a restriction that exists only because the Workspace is personal.
 - Chat Mode MUST NOT hide worker execution; entry into Task Mode or Goal Mode MUST be explicit in Thread history.
 - Task Mode MUST remain bounded delegated work. Goal Mode MUST remain one durable outcome whose completion is a human decision.
 - Parallel worker activity MUST appear as linked execution narratives rather than several agents writing inside one Thread.
 - Product surfaces MUST express conversation continuity as continuing a Thread or creating a new Thread and MUST NOT expose Sandbox participant as a user-selectable conversation concept.
 - Conversation target and logical-model controls MUST remain independent product selections and MUST NOT expose or derive Provider routes, account slots, Sandbox participants, Harnesses, Sandboxes, RuntimeTargets, or native processes.
-- A `New Shard + Worker` product action MUST project creation of a Task execution Thread and MUST NOT create a Shard record or parallel task lifecycle.
+- A product action that starts a new Worker MUST create a Task execution Thread and MUST NOT create a parallel task lifecycle.
 - Once a workflow accepts an immutable execution request, that accepted record MUST own every task-specific worker-request fact. A coordinator, channel, caller payload, default, or mutable projection MUST NOT replace or reconstruct those accepted facts.
 - Human attention MUST use the four human-attention kinds without turning Action Center into a new authority.
 - Grounded collaboration MUST preserve exact subject and version context through owning records without creating a hidden feedback log.
@@ -496,21 +492,3 @@ An improvement proposal MUST cite the exact inputs that support it through their
 - A worker MUST NOT hold a control edge to another worker; control edges run only between a parent and its child through Core.
 - Human decisions MUST be represented through visible workflow state, approval records, user-input records, review records, or other promoted human-attention projections.
 - Agent-private graphs, traces, retries, and hidden reasoning MUST NOT become core records unless Core needs them for scheduling, retry, visibility, approval, audit, artifact lineage, or recovery.
-
-## Relationships To Other Core Aspects
-
-`runtime-model.md` explains agents, profiles, runtimes, turns, and runtime lifecycle.
-
-`runtime-model.md` explains runtime continuity for initialized agent execution.
-
-`agent-supply.md` explains which agents, profiles, and setup contracts are available for a workflow.
-
-`mediation.md` explains the capability supply used by worker agents during bounded steps.
-
-`knowledge.md` explains Knowledge Manager responsibilities and context package semantics.
-
-`protocol.md` and `communication.md` define the stable records, commands, events, and communication semantics that project workflow changes.
-
-`policy.md`, `sandbox.md`, and `vault.md` define important constraints that workflow orchestration must respect.
-
-`evidence.md` defines durable projections that explain workflow-relevant events after the fact.

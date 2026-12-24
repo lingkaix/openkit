@@ -25,7 +25,7 @@ OpenKit coordinates work across changing product surfaces, agent runtimes, adapt
 
 NanoCore MUST remain neutral to compute substrate and agent-harness location. NanoCore integrates platforms directly; NanoHost is one first-party resource platform and a peer of external platforms, never a mandatory intermediary. Governance stays at each integration boundary. Each integration MUST declare its actual capabilities and limitations, and Policy MUST refuse placement that cannot satisfy the Workspace's required constraints. OpenKit retains the authority, Knowledge, BWM, MCP, and Skills plane across placements.
 
-OpenKit borrows external standards' resource structure and naming, but its specifications MUST define record meanings, what receipts prove, and sufficient cleanup evidence. Adapters MUST remain thin and replaceable; compatibility is a pinned, tested subset, not a promise to follow external API evolution.
+OpenKit borrows external standards' resource structure and naming, but its own contracts MUST define record meanings, what receipts prove, and sufficient cleanup evidence. Adapters MUST remain thin and replaceable; compatibility is a pinned, tested subset, not a promise to follow external API evolution.
 
 Core MUST retain scheduling and management authority over admission, placement, start, stop, cancellation, budgets, and deadlines; external platforms are its executors. OpenKit MUST retain user-data ownership with Core as the system of record; adapters MUST return user data to OpenKit storage, and Core MUST refuse platforms that cannot return the data required by the work.
 
@@ -64,7 +64,7 @@ Core has three Server storage responsibility levels.
 - **Core Services** own required product contracts with independent state. When a service loses its state, Core reports affected routes as degraded and holds their effects. Unaffected kernel operations stay available.
 - A **Core Extension** owns its integration-specific state and lifecycle. It submits bounded evidence to typed Core operations. Core checks that evidence and decides effects. Each owner keeps its native state and database handles private.
 
-A backend fact belongs in the kernel only when it has one meaning across NanoHost, OpenAI Agents and the E2B mock and changes a kernel decision. Declare adapter capabilities in code or configuration. Revoke the grants actually issued, including the case where a hosted Turn has no Worker token.
+A backend fact belongs in the kernel only when it has the same meaning for every integrated backend and changes a kernel decision. Declare adapter capabilities in code or configuration. Revoke the grants actually issued, including the case where a hosted Turn has no Worker token.
 
 Kernel readiness MUST precede service and extension recovery. Kernel sign-in, Audit, token revocation, and the [governed repair call](mediation.md#governed-repair-calls) MUST work without those owners. [Storage](storage.md#server-storage-owners) maps these responsibilities to the Server stores.
 
@@ -75,8 +75,6 @@ An Agent Adapter consumes an already authorized and resolved assignment and tran
 An adapter must not choose product policy, schedule work, own review or workspace-apply decisions, allocate canonical product identity, commit or terminalize Core-owned state, or define public product behavior. Runtime-native details must end at this boundary.
 
 Adding an agent runtime must not require runtime-specific branches in Core product behavior, workflow, policy, governance, or canonical record schemas. The concrete profile, adapter, image, process harness, and conformance mechanics remain implementation contracts outside Core.
-
-The Worker Shim keeps the developer onboarding record for adopting a resident adapter. That record states how a further runtime is registered and selected. It stays independent of Gateway refusal hints.
 
 ### Agent Runtime
 
@@ -157,11 +155,3 @@ Product target selection and runtime placement are independent. A product surfac
 - Deployment placement, storage backend, and release artifacts MUST NOT change the Core semantics of workspace, thread, turn, item, artifact, approval, agent, Worker launch, knowledge, vault, audit, or usage. This includes their ownership, policy authority, review semantics, trust boundaries, audit meaning, and usage attribution.
 - A part inside a Sandbox MUST NOT be the only proof of a stop or of an absence.
 - The environment provider and the Worker Shim MUST converge on desired state from Core and MUST NOT become a second source of admission, placement or lifecycle truth.
-
-## Relationships To Other Core Aspects
-
-Core Concepts owns the shared product objects and identifier semantics; Identity owns actors, authentication, and membership; Work Model owns user-facing work meaning and, through Agent Workflow, workflow progression; Runtime Model owns execution lifecycle and continuity; Communication owns command, event, streaming, and transport bindings; Storage owns persistence and data-source boundaries.
-
-Agent Supply owns selectable agent profiles and readiness; Mediation owns governed runtime capability supply; Policy, Sandbox, and Vault own authorization, containment, and credential boundaries; Knowledge and Evidence own their respective workspace services and records.
-
-Architecture constrains how those aspects compose. It does not redefine their objects, records, algorithms, or implementation projections.

@@ -54,7 +54,7 @@ The default UI-to-Core projection is:
 
 HTTP and SSE are preferred for browser, desktop, embedded local server, and simple remote server scenarios because they are easy to debug, proxy, log, and validate.
 
-NanoCore projects this Client/Core surface through its App HTTP/1.1 listener. The separate NanoHost rendezvous listener accepts only its private native HTTP/2 carriage; it is not a Client/Core endpoint. The App listener rejects that private carriage, and the NanoHost listener rejects App API, Gateway, diagnostics, authentication, and SSE requests. A deployment frontend may proxy the App listener but MUST NOT proxy or synthesize the NanoHost physical connection.
+The endpoint for clients and the endpoint for an execution Host are separate, and each MUST refuse the traffic of the other. A frontend of the deployment may proxy the client endpoint. It MUST NOT proxy or imitate the connection of a Host.
 
 Other client transports MAY be supported as governed projections if they preserve the same command and event semantics.
 
@@ -74,8 +74,6 @@ The capability discovery command, capability flags, response shape, and protocol
 Communication owns when and where discovery is performed, not the fields returned by discovery.
 
 For HTTP/SSE projections, clients SHOULD perform discovery before opening long-lived streams or showing controls for approvals, interrupts, artifacts, knowledge editing, or question/elicitation flows.
-
-The exact endpoint shape belongs to app or transport documentation.
 
 ## Workspace And Thread Flow
 
@@ -98,13 +96,13 @@ Thread selection brings the user or channel into a durable work container. It do
 
 Discord is the first external team channel. Channel accounts bind to current Core actors; channel membership alone grants no Workspace access or authority. Inbound deduplication and exact command/request identity preserve the existing Core replay boundary. Outbound delivery is a projection of Core outcomes, never a second workflow or proof that a recipient read or accepted a result.
 
-The [communication owner](storage.md#server-storage-owners) is authoritative for bindings, challenges, disclosures, attention, and delivery attempts. A pairing transaction consumes the challenge, enforces active account and user uniqueness per channel, advances the binding revision, and appends an immutable local Audit fact. Unbind revokes the binding and outstanding challenges with its local fact. Serialize pairing with event-time role observation. Serialize unbind with the final claim that permits a channel effect.
+The [communication owner](storage.md#server-storage-owners) is authoritative for bindings, challenges, disclosures, attention, and delivery attempts. A pairing uses its challenge once, allows one active account for each User and one User for each account in a channel, and leaves an Audit record. The end of a pairing also ends its open challenges and leaves an Audit record. A pairing or its end that happens at the same time as a channel effect is ordered with that effect, never mixed with it.
 
 At the effect boundary, recheck current User authority and the binding revision. For an effect requiring disclosure, also recheck its digest and expiry. For a Pending decision, match the exact current request. Deduplicate authenticated inbound events across principals under the original occurrence. Restart inspects the original reservation, origin evidence, and settlement. If the owner is unavailable or restore leaves its currentness unproved, refuse channel effects. Keep kernel sign-in and token revocation independent. Retain Discord data through disable and repair until administrator deletion or opted-in expiry. Expired challenges and disclosures confer no authority.
 
-A Reports guild mention and a direct interaction have separate replay identities. A guild mention receipt binds guild, channel, message and the digest of exact sender, content and route. It keeps the first admitted principal and revision evidence, not the raw sender identifier. New reservations also keep `questionDigest` (SHA-256 of exact UTF-8 question bytes) and `postedAt` (lossless Discord instant). Published Turn preparation must match both against the committed origin receipt; legacy receipts without either field do not authorize preparation. Look up the original receipt before applying the five-minute cutoff to an unseen event. A changed replay conflicts; an incomplete dispatch remains unknown across restart. Only a durably acknowledged new reservation can start work.
+An inbound message of a channel MUST start work at most once. Core keeps the original receipt of the message, with the identity of the message and a digest of its sender, content and route, but not the raw identifier of the sender. Work starts only from a newly stored receipt and only with the exact content that the receipt names. A repeat with changed content conflicts. A dispatch that was not finished stays unknown, also after a restart. An unseen message that is too old is refused.
 
-Direct decisions are limited to Pending Request kinds explicitly admitted by the common channel contract, with current responsible-user, source/audience, exact-request, and stale/duplicate checks. An unlisted kind links back to its authorized App decision surface. Email initially sends attention/digest links. Slack, Signal, and broader Email interaction remain separately admitted later work; success on Discord cannot close those outcomes. The channel owner must retain definite failure versus delivery-unknown and current-authority behavior across retry, restart, and account revocation. No message is sent by accepting this scope.
+Direct decisions are limited to Pending Request kinds explicitly admitted by the common channel contract, with current responsible-user, source/audience, exact-request, and stale/duplicate checks. An unlisted kind links back to its authorized App decision surface. The channel owner must retain definite failure versus delivery-unknown and current-authority behavior across retry, restart, and account revocation.
 
 The closed Pending Request requester set includes `automation`. A later Core-local Turn publishes its outcomes without executing an agent, as [Protocol](protocol.md#pending-request-semantics) requires.
 
@@ -114,7 +112,7 @@ An attention event identifies a current Core request and its responsible recipie
 
 A delivery attempt records an external transport observation. A definite rejection before sending differs from an unknown send result. An unknown result MUST NOT imply a Core outcome or permit an automatic duplicate send. Restart preserves uncertainty when an attempt lacks a definite result. An explicit retry after a proved no-send failure requires current account binding, actor authority, source access, and destination audience checks.
 
-Attention follows publication at the work owner. Deduplicate attention by original occurrence and recipient. Commit a delivery claim before contacting the transport. An interrupted send remains unknown until exact evidence establishes its outcome. For security notices, commit the assessment, event-time recipient identities, outbox and cursor compare-and-set together. After acknowledgement of the original Workspace Turn or Pending Request, enqueue by occurrence and recipient. Compare-and-set the outbox to raised with that receipt. Raised proves enqueue only. Serialize disable with containment admission and recheck live delegation and generation before automatic action. For a security notice, stop completion requires the recipient's acknowledgement or authorized closure.
+Attention follows publication at the work owner. Deduplicate attention by original occurrence and recipient. Commit a delivery claim before contacting the transport. An interrupted send remains unknown until exact evidence establishes its outcome. The assessment of a security notice, its recipients at that time and the obligation to tell them are stored together. A notice counts as raised only when the owner of the attention confirmed it, and raised does not mean delivered. Before an automatic containment acts, Core checks again that its delegation is current. For a security notice, stop completion requires the recipient's acknowledgement or authorized closure.
 
 Channel binding proves control of the external account and associates it with one current Core actor. Binding does not retain the actor's credential privileges. Revocation prevents later responses and sends. A channel MUST authenticate its external input before using account identity or event identity.
 
@@ -174,7 +172,7 @@ Contradictory human intent is not a communication arbitration problem. The authe
 
 ## Active-Turn Input Projection
 
-Communication does not define a generic active-turn input route or safe-point policy. A transport may carry input to an active Turn only through an active-work delivery contract defined by an accepted owning specification. A response to a pending approval or user-input request is not active-Turn input: it addresses the request, and a blocking Gate outcome re-enters its bound Turn through the lifecycle transition defined in `docs/core/protocol.md`.
+Communication does not define a generic active-turn input route or safe-point policy. A transport may carry input to an active Turn only through an active-work delivery contract defined by the owner of that work. A response to a pending approval or user-input request is not active-Turn input: it addresses the request, and a blocking Gate outcome re-enters its bound Turn through the lifecycle transition defined in `docs/core/protocol.md`.
 
 The transport MUST preserve the contract's target identifiers, request correlation, result, and typed failure. Clients, channel adapters, and transport bridges MUST NOT infer queueing, application, follow-up creation, or safe points.
 
@@ -233,13 +231,11 @@ Clients that cannot observe HTTP status MUST rely on the matching terminal Turn 
 
 Streams have separate cursor scopes by stream kind.
 
-| Stream kind | Stable cursor | Status |
-| --- | --- | --- |
-| Workspace stream | `(workspaceId, sequence)` | Conceptual cursor scope |
-| Thread stream | `(workspaceId, threadId, sequence)` | Conceptual cursor scope |
-| Turn stream | `(workspaceId, threadId, turnId, sequence)` | Conceptual cursor scope |
-
-Concrete live stream availability belongs in protocol and communication specs.
+| Stream kind | Stable cursor |
+| --- | --- |
+| Workspace stream | `(workspaceId, sequence)` |
+| Thread stream | `(workspaceId, threadId, sequence)` |
+| Turn stream | `(workspaceId, threadId, turnId, sequence)` |
 
 The protocol owns sequence semantics, abstract replay semantics, cursor-expired errors, and terminal-proof rules. Communication owns only their transport binding, including the HTTP `204 No Content` confirmation and the rule that an opaque SSE close is not proof.
 
@@ -315,7 +311,7 @@ The adapter chooses a transport binding for each plane based on the owning `Agen
 Communication with agents has three directions, each with one standard interface:
 - **Downward, NanoCore to worker.** NanoCore controls a worker through the worker-control contract: it opens, inspects, and closes a Harness handle, starts and interrupts a Turn, and drains the Harness. The Harness inside the Sandbox maps those operations onto the runtime's own native interface. ACP is used only where a runtime's native interface is ACP. NanoCore controls agents; it is not an agent harness.
 - **Upward, worker to NanoCore.** A worker reaches Core operations and NanoCore-managed integrated external systems as MCP tools that NanoCore serves through its gateway and that the runtime loads as MCP servers. A runtime that cannot speak MCP is not supported. A worker's approval and user-input requests use the same path, and the tool returns a pending result at once. Model inference keeps its own governed inference route, and worker-control traffic keeps the worker-control contract; neither becomes an MCP tool.
-- **Between workers.** Workers never communicate directly, and no worker holds a control edge to another. Delegated work is a tree whose control edges, such as dispatch, answer, and cancel, run only between a parent and its child through Core. A worker may read, and only read, a bounded, product-safe projection of Core's records about the other participants in its own Sandbox, through NanoCore-served tools. The projection never exposes native handle identity or native runtime state, co-residency neither widens it nor changes shared-Sandbox admission, and the read creates no control edge. Same-Sandbox relatedness is an interim boundary, replaced when relatedness must cross Sandboxes or depend on permissions.
+- **Between workers.** Workers never communicate directly, and no worker holds a control edge to another. Delegated work is a tree whose control edges, such as dispatch, answer, and cancel, run only between a parent and its child through Core. A worker may read, and only read, a bounded, product-safe projection of Core's records about the other participants in its own Sandbox, through NanoCore-served tools. The projection never exposes native handle identity or native runtime state, co-residency neither widens it nor changes shared-Sandbox admission, and the read creates no control edge.
 
 The tool surface a worker sees changes only at a Turn boundary, never inside a Turn.
 
@@ -337,14 +333,6 @@ The workspace plane moves or exposes source files, data files, attachments, and 
 
 Workspace data should not travel through the control stream.
 
-Deployment-specific strategies may include:
-
-- direct filesystem access
-- bind mount
-- rsync
-- object store
-- remote workspace service
-
 Workspace ingress should be coordinated at turn boundaries or session setup boundaries.
 
 ## Artifact Plane
@@ -352,14 +340,6 @@ Workspace ingress should be coordinated at turn boundaries or session setup boun
 The artifact plane moves generated outputs back to Core and the app.
 
 Artifact bytes should not travel through the control stream unless they are intentionally small inline previews.
-
-Deployment-specific strategies may include:
-
-- direct filesystem access
-- bind mount
-- rsync back
-- object store
-- artifact pointer stream
 
 Artifact egress should produce item-backed artifact events in the product protocol.
 
@@ -385,41 +365,11 @@ The same communication planes can map to different deployment modes.
 
 Deployment chooses transports; `docs/core/architecture.md` owns the invariant that deployment does not change Core semantics. The communication consequence is that the control, workspace, artifact, and capability planes MUST stay distinct in every mode even when they share one physical network path, one host, one container network, or one tunnel. Sharing infrastructure is a transport decision; merging planes is a semantic change and is not one.
 
-### Local Container
-
-In local-container mode, the agent runs in a container on the same machine as Core.
-
-Typical mapping:
-
-- Control: authenticated end-to-end worker control over the deployment-selected projection.
-- Workspace: bind mount.
-- Artifact: bind mount.
-- Capability: disabled unless the Agent Environment Package explicitly projects a governed gateway route.
-
-### Remote Agent
-
-In remote-agent mode, the agent runs in a different controlled environment.
-
-Typical mapping:
-
-- Control: authenticated end-to-end worker control over the deployment-selected projection.
-- Workspace: remote bind mount, rsync, object store, or workspace service.
-- Artifact: remote bind mount, rsync back, object store, or artifact pointers.
-- Capability: disabled unless the Agent Environment Package explicitly projects a governed gateway route.
-
-Remote placement may use deployment-managed transport infrastructure to carry worker control. That infrastructure does not become a second control protocol or product-state owner.
+A capability route exists only where the launch package of the Worker names it. Transport infrastructure of a remote deployment may carry worker control. It does not become a second control protocol or an owner of product state.
 
 ## Transport Independence
 
 The agent process should be as deployment-mode agnostic as practical.
-
-A well-adapted agent should see stable local conventions such as:
-
-- a workspace directory
-- model or LLM endpoint environment variables
-- MCP endpoint configuration
-- proxy endpoint configuration
-- structured control input and output
 
 Whether Core is server-side, desktop-embedded, local, or remote should be absorbed by adapter and bridge layers.
 
@@ -427,15 +377,7 @@ Whether Core is server-side, desktop-embedded, local, or remote should be absorb
 
 Communication should be auditable across planes.
 
-Audit records should be able to answer:
-
-- which workspace initiated the action
-- which thread and turn caused it
-- which Worker launch executed it
-- which capability or external resource was used
-- whether a vault reference was used
-- which transformer or policy path applied
-- which artifact or item resulted
+An Audit record can answer which work caused a crossing, which Worker ran it, which resource or stored secret it used, which rule applied and what resulted.
 
 Audit is a cross-cutting communication requirement, not a separate transport.
 
@@ -451,14 +393,3 @@ Audit is a cross-cutting communication requirement, not a separate transport.
 - Transport and deployment-mode choices MUST preserve the deployment-semantic invariant owned by `docs/core/architecture.md`.
 - Control, workspace, artifact, and capability planes MUST remain distinct in every deployment shape, including shapes where they share physical network infrastructure.
 - Sharing one connection, process, or transport session MUST NOT merge plane tokens, permission scopes, payload limits, ordering, retry rules, failure semantics, or protocol ownership.
-
-## Related Docs
-
-- `docs/core/core-concepts.md`
-- `docs/core/protocol.md`
-- `docs/core/runtime-model.md`
-- `docs/core/storage.md`
-- `docs/core/agent-supply.md`
-- `docs/core/mediation.md`
-- `docs/core/vault.md`
-- `docs/core/evidence.md`

@@ -94,7 +94,7 @@ Thread is not a runtime session, workflow engine, scheduling implementation, or 
 
 `Turn` is one execution unit inside a thread.
 
-A Worker Turn names its run. The original T1 admission identifies the Agent, launch and participant of that run.
+A Worker Turn names its run. The original admission of that run identifies the Agent, launch and participant of that run.
 
 Turn replaces the need for default `AgentRun` or `TaskRun` objects. Runtime-private task graphs, retries, and telemetry remain private unless an owning document promotes a stable projection ([Evidence](evidence.md#telemetry)).
 
@@ -108,7 +108,7 @@ A Turn is created inside an accepted Thread while that Thread has no Turn in fli
 | Thread to historical Turn | `1 -> 0..N` | Turns remain ordered and sequential. |
 | Thread to resident Harness | `1 -> 0..1` | A claimed or closing participant excludes a competing resident for the same Thread and Workspace generation. |
 | Thread to historical reports | `1 -> 0..N` | The Thread binding selects the prior report by run ID. |
-| Worker run to participant | `1 -> 1` | T1 identifies the exact member for this run. |
+| Worker run to participant | `1 -> 1` | The admission of the run identifies its exact participant. |
 
 ### Item
 
@@ -146,10 +146,6 @@ It is not an actor, agent, or transport. A product may project Channel metadata 
 
 It is an event cause, not an actor. Identity records who or what acted; Protocol owns the concrete trigger-source values and field shape.
 
-## Relationships To Other Core Aspects
-
-The canonical term index in `docs/core/README.md` routes every specialized concern to its single owning aspect. This document defines only how those aspects project the shared root concepts.
-
 ## Identifier Semantics
 
 Durable Core identifiers are stable opaque strings. Consumers must not parse an identifier for time, routing, storage path, ownership, provider identity, or database location.
@@ -184,22 +180,3 @@ An external, provider-native, or adapter-native runtime identifier must not beco
 - Artifact and approval projections MUST remain traceable to item-backed history.
 - Approval MUST NOT absorb ordinary questions or user choices.
 - No projection may introduce a competing root model.
-
-## Related Docs
-
-- `docs/core/doctrine.md`
-- `docs/core/work-model.md`
-- `docs/core/architecture.md`
-- `docs/core/runtime-model.md`
-- `docs/core/agent-supply.md`
-- `docs/core/protocol.md`
-- `docs/core/communication.md`
-- `docs/core/storage.md`
-- `docs/core/identity.md`
-- `docs/core/knowledge.md`
-- `docs/core/vault.md`
-- `docs/core/mediation.md`
-- `docs/core/policy.md`
-- `docs/core/sandbox.md`
-- `docs/core/evidence.md`
-- `docs/core/contract-evolution.md`

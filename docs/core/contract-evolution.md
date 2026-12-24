@@ -43,7 +43,7 @@ Every intentional contract surface has a place on two independent axes:
 
 A schema is not automatically durable, and a durable semantic contract does not need one universal schema mechanism.
 
-- When the defaults in [Default Classification](#default-classification) leave either axis unclear, the owning Core aspect or the family's accepted structured contract MUST state both axes. An archived clause counts as a structured contract while it remains binding under the repository's archive rule (DM-8). (`A-EVO-1`; tier 2; enforced by: review)
+- When the defaults in [Default Classification](#default-classification) leave either axis unclear, the owning Core aspect or the family's accepted structured contract MUST state both axes. An accepted clause of the archive counts as a structured contract until its successor lands or the engineer retires it. (`A-EVO-1`; tier 2; enforced by: review)
 
 ## Stability Classes
 
@@ -64,7 +64,7 @@ Each class has its own breaking-change rule:
 These defaults decide the class of a surface when its owner states no explicit exception.
 
 - Accepted Core semantics and invariants MUST be `Durable`. (`A-EVO-6`; tier 2; enforced by: review)
-- From the first stable release, retained canonical data and authored configuration MUST be `Durable` representations under [Retained Data Continuity](#retained-data-continuity). A portable format, authority boundary or cross-release protocol family MUST be classified as `Durable` only if the owning Core aspect or the family's accepted structured contract explicitly identifies it as such and defines how it evolves. This includes archived clauses that remain binding under the repository's archive rule (DM-8). (`A-EVO-7`; tier 2; enforced by: review)
+- From the first stable release, retained canonical data and authored configuration MUST be `Durable` representations under [Retained Data Continuity](#retained-data-continuity). A portable format, authority boundary or cross-release protocol family MUST be classified as `Durable` only if the owning Core aspect or the family's accepted structured contract explicitly identifies it as such and defines how it evolves. This includes an accepted clause of the archive until its successor lands or the engineer retires it. (`A-EVO-7`; tier 2; enforced by: review)
 - App APIs, generated API projections, first-party clients, bundled CLIs, unified Skills, Web projections, and other presentation or operation surfaces MUST be `Release-coupled` by default. (`A-EVO-8`; tier 2; enforced by: review)
 - A surface that is explicitly labeled experimental MUST be `Experimental` until promotion. (`A-EVO-9`; tier 2; enforced by: review)
 - Package layout, database engine details, provider-native payloads, adapter-native events, backend handles, local paths, process commands, caches and diagnostics internals MUST be `Private` unless deliberately promoted. Implementation-private payloads, native runtime logs, provider-native events, backend diagnostics, launch commands, absolute local paths and environment variables MUST NOT become supported contracts by accident. (`A-EVO-10`; tier 2; enforced by: review)
