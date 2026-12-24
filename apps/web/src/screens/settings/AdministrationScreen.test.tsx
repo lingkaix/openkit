@@ -9,6 +9,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { timelineFixture } from '../chat/timeline/tw4fix2-fixture';
 import { useWorkspaceStore } from '../workspace-store';
 import { AdministrationScreen } from './AdministrationScreen';
 
@@ -541,6 +542,48 @@ describe('Administration', () => {
       localStorage.removeItem('openkit.timeline.lens');
       vi.useRealTimers();
     }
+  });
+
+  it('keeps an existing administration conversation visible while the first dashboard read is still in flight', async () => {
+    const fixture = timelineFixture(QUICK_CHAT.id, ADMIN_THREAD.id);
+    const turnId = 'tu_00000000-0000-7e13-bcb6-acb21b36a45c';
+    const timeline = fixture.page([
+      fixture.run(1, turnId, [
+        fixture.detail(
+          fixture.message(turnId, 'Keep this administration message while the dashboard loads.')
+        ),
+      ]),
+    ]);
+    let releaseDashboard = () => {};
+    const dashboardReady = new Promise<void>((resolve) => {
+      releaseDashboard = resolve;
+    });
+    const getThreadDashboard = vi.fn(() =>
+      dashboardReady.then(() => fixture.dashboard([fixture.run(1, turnId, [])]))
+    );
+    renderScreen(
+      makeClient(
+        { 'thread.dashboard': getThreadDashboard },
+        {
+          'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
+          'thread.timeline': vi.fn().mockResolvedValue(timeline),
+          'thread.read-state': vi
+            .fn()
+            .mockResolvedValue({ scope: 'window', readItemIds: [], unreadItemIds: [] }),
+        }
+      )
+    );
+    expect(
+      await screen.findByText('Keep this administration message while the dashboard loads.')
+    ).toBeVisible();
+    expect(screen.queryByText('No administration messages yet')).not.toBeInTheDocument();
+    await act(async () => {
+      releaseDashboard();
+    });
+    expect(
+      await screen.findByText('Keep this administration message while the dashboard loads.')
+    ).toBeVisible();
+    expect(screen.queryByText('No administration messages yet')).not.toBeInTheDocument();
   });
 
   it('uses the private administration entry and continues its returned Thread', async () => {

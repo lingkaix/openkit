@@ -1843,8 +1843,13 @@ export function ThreadStream({
     chromeOutside && chromeHost && chrome ? createPortal(chrome, chromeHost) : chrome;
   const inlineLens: LensName = phone ? 'work' : lens;
 
+  // A dashboard that has not answered yet is loading, not an empty conversation.
   const awaitingDashboard =
-    windowHasRuns && !dashboardHasTurns && !live.isError && !dashboardCaughtUp;
+    windowHasRuns &&
+    Boolean(dashboard) &&
+    !dashboardHasTurns &&
+    !live.isError &&
+    !dashboardCaughtUp;
 
   if ((groups.length === 0 || awaitingDashboard) && !live.isError) {
     if (unavailableTurn)
