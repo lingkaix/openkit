@@ -4627,7 +4627,7 @@ mod tests {
     }
 
     #[test]
-    fn purge_repeats_its_answer_only_for_the_exact_volume_and_generation_also_after_a_restart() {
+    fn purge_repeats_its_answer_for_the_removed_volume_and_no_earlier_generation_after_a_restart() {
         let root = temporary_root();
         let mut store = test_store(&root);
         detached_volume(&mut store, "storage-subject", 4);
@@ -4637,8 +4637,33 @@ mod tests {
         let mut store = test_store(&root);
         assert_eq!(store.purge("storage-subject", 4)["state"], "purged");
         assert_eq!(store.purge("storage-subject", 3)["state"], "unknown");
-        assert_eq!(store.purge("storage-subject", 5)["state"], "unknown");
+        // The identity is never used again, so a later command is about the same removed volume.
+        assert_eq!(store.purge("storage-subject", 5)["state"], "purged");
         assert_eq!(store.purge("storage-other", 4)["state"], "unknown");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn purge_removes_the_volume_for_a_later_generation_and_keeps_it_for_an_earlier_one() {
+        // A-FLT-50. Core also counts the attachment of a Sandbox that is then never made here.
+        let root = temporary_root();
+        let mut store = test_store(&root);
+        detached_volume(&mut store, "storage-planned", 4);
+        let association = store.association_path("storage-planned");
+        assert_eq!(store.purge("storage-planned", 3)["state"], "retained");
+        let kept = store.volume_path(&association, "storage-planned-volume");
+        assert_eq!(fs::read(kept.join("work.txt")).unwrap(), b"work");
+        assert_eq!(store.purge("storage-planned", 6)["state"], "purged");
+        assert!(!path_exists_nofollow(&association));
+
+        // A volume that a Sandbox still has is not removed, whatever generation the command names.
+        let (attached, volume) = stored_association(&store, "storage-attached", "sandbox-works", 4);
+        fs::write(volume.join("work.txt"), b"work").unwrap();
+        for generation in [3, 4, 5] {
+            assert_eq!(store.purge("storage-attached", generation)["state"], "retained");
+        }
+        assert!(attached.is_dir());
+        assert_eq!(fs::read(volume.join("work.txt")).unwrap(), b"work");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4659,9 +4684,7 @@ mod tests {
                 if permits > stops { Err(()) } else { Ok(()) }
             });
             store = test_store(&root);
-            for generation in [3, 5] {
-                assert_ne!(store.purge(&storage_ref, generation)["state"], "purged");
-            }
+            assert_ne!(store.purge(&storage_ref, 3)["state"], "purged");
             assert_eq!(store.purge(&storage_ref, 4)["state"], "purged");
             assert_eq!(store.purge(&storage_ref, 4)["state"], "purged");
             assert!(!path_exists_nofollow(&store.association_path(&storage_ref)));
