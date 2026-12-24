@@ -43,7 +43,7 @@ If this document and `AGENTS.md` disagree, treat `AGENTS.md` as the source of tr
 
 ## Development Workflow
 
-For explicitly authorized NanoHost fixture qualification on A1, run the repository-owned host workflow from the root:
+`a1` is a production host now. Do not run this fixture on it. The repository-owned host workflow for an explicitly authorized NanoHost fixture qualification still names that host:
 
 ```bash
 pnpm host:provision a1

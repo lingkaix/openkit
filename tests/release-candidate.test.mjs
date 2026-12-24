@@ -229,6 +229,14 @@ const fs = require('node:fs');
 // Publication proof uses a restricted environment without CALLS.
 process.env.CALLS ??= ${JSON.stringify(log)};
 fs.appendFileSync(process.env.CALLS, JSON.stringify({args:['cargo', ...process.argv.slice(2)]})+'\\n');
+// Like a runner with an empty Cargo home: an offline build finds only what a locked fetch brought.
+const fetched = ${JSON.stringify(join(directory, 'crates-fetched'))};
+if (process.argv[2] === 'fetch') {
+  if (!process.argv.includes('--locked')) process.exit(47);
+  fs.writeFileSync(fetched, '');
+  process.exit(0);
+}
+if (process.argv.includes('--offline') && !fs.existsSync(fetched)) process.exit(101);
 console.log(JSON.stringify({reason:'compiler-artifact', manifest_path:require('node:path').join(process.cwd(),'apps/nanohost/Cargo.toml'), target:{name:'nanohost',kind:['bin']}, profile:{test:true}, executable:${JSON.stringify(extractor)}, filenames:[${JSON.stringify(extractor)}]}));
 console.log(JSON.stringify({reason:'build-finished', success:true}));
 `,
