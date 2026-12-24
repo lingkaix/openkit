@@ -12,7 +12,7 @@ import {
   startReports,
   testBuildDirectory,
 } from './coverage-reports.js';
-import { CoreCoverageProvider } from './coverage-v8-core.mjs';
+import { CoreCoverageProvider } from './coverage-v8-core-provider.mjs';
 import { rewriteTestBuildSourceMaps } from './test-build-source-maps.mjs';
 
 /*

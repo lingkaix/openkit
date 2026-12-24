@@ -39,10 +39,8 @@ const key = Symbol.for('openkit.coverage-reports');
 const registry = globalThis as { [key]?: { root: string; processes: ProcessReport[] } };
 
 /** Starts counting in this test process. Vitest calls it before the test file is loaded. */
-export function startReports(): string {
-  const root = join(tmpdir(), `coverage-reports-${randomUUID()}`);
-  registry[key] = { root, processes: [] };
-  return root;
+export function startReports(): void {
+  registry[key] = { root: join(tmpdir(), `coverage-reports-${randomUUID()}`), processes: [] };
 }
 
 /** Prepares the report of one process that runs `entry`. Without a run that counts coverage there is none. */
@@ -88,27 +86,15 @@ function placeInTestBuild(url: string): string | null {
 }
 
 /** Reads the report files of one directory one after the other, because each can have many megabytes. */
-async function readReports(
-  directory: string,
-  scripts: Map<string, ScriptCoverage>,
-  patienceMs = 0
-) {
+async function readReports(directory: string, scripts: Map<string, ScriptCoverage>) {
   const names = await readdir(directory).catch((): string[] => []);
   const entries = new Set<string>();
   let broken = 0;
   for (const name of names.filter((name) => name.endsWith('.json'))) {
-    const deadline = Date.now() + patienceMs;
-    let report: { result: ScriptCoverage[] } | undefined;
-    while (!report) {
-      try {
-        report = JSON.parse(await readFile(join(directory, name), 'utf8'));
-      } catch {
-        // A thread of this test process can still write its report. Half of one is never valid JSON.
-        if (Date.now() >= deadline) break;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-    }
-    if (!report) {
+    let report: { result: ScriptCoverage[] };
+    try {
+      report = JSON.parse(await readFile(join(directory, name), 'utf8'));
+    } catch {
       broken += 1;
       continue;
     }
@@ -125,7 +111,7 @@ async function readReports(
 }
 
 /**
- * Reads what this test process, its workers and the processes that it started reported.
+ * Reads what the processes that this test process started reported.
  * `lost` has a reason for each report that should be there and is not.
  */
 export async function collectReports() {
@@ -138,9 +124,6 @@ export async function collectReports() {
   };
   if (!reports) return result;
   const scripts = new Map<string, ScriptCoverage>();
-  const { broken } = await readReports(reports.root, scripts, 2_000);
-  for (let count = 0; count < broken; count += 1)
-    result.lost.push('a worker of the test process wrote only a part of its report');
   for (const { directory, entry, state } of reports.processes) {
     if (state === 'killed') {
       result.killed += 1;
