@@ -19,7 +19,7 @@ import {
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { z } from 'zod';
-import { writeFileAtomic } from '../canonical-write-capacity.js';
+import { writeFileAtomic } from '../atomic-file-write.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,

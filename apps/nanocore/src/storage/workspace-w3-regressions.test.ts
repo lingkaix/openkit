@@ -244,7 +244,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
 
     // A7: count better-sqlite3 prepares on Main during composed backup.create and backup.verify with a real Light App + Workspace capture.
-    const dataRootOps = createDataRootAdminOperationImplementations(dataRoot);
+    const dataRootOps = createDataRootAdminOperationImplementations(
+      dataRoot,
+      new FileStorageAdmission(dataRoot, () => 0n)
+    );
     const prepareSpy = vi.spyOn(Database.prototype, 'prepare');
     try {
       const drBackup = await dataRootOps['backup.create']({});

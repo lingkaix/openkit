@@ -138,7 +138,7 @@ async function withDatabasesHeld<T>(
  */
 export function createDataRootAdminOperationImplementations(
   dataRoot: string | null,
-  fileAdmission?: FileStorageAdmission
+  fileAdmission: FileStorageAdmission
 ) {
   return {
     'storage.layout-report': async () => {

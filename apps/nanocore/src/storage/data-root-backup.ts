@@ -20,7 +20,7 @@ import {
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
-import { writeFileAtomic } from './canonical-write-capacity.js';
+import { writeFileAtomic } from './atomic-file-write.js';
 import type { CapturedDataRoot } from './data-root-capture.js';
 import {
   assertCoreBaseline,

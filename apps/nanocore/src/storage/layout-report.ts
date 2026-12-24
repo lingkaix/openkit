@@ -6,9 +6,8 @@ import { compareCodeUnits } from '@openkit/protocol';
 import { copyFileForCut, createPrivateTree, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
 
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+import type { FileStorageAdmission } from './artifacts/file-admission.js';
 import { readWorkspaceLifecycle } from './db.js';
-import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import {
   coreDbPath,
   resolveDataRootPath,
@@ -103,7 +102,7 @@ export interface StorageLayoutReport {
  */
 export async function createStorageLayoutReport(
   dataRoot: string,
-  fileAdmission = new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES))
+  fileAdmission: FileStorageAdmission
 ): Promise<StorageLayoutReport> {
   const users: StorageUserReport[] = [];
   const workspaces: StorageWorkspaceReport[] = [];

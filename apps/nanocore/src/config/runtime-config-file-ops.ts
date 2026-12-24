@@ -16,7 +16,7 @@ import {
   removeAuthoredFileSync,
 } from '@openkit/storage';
 import { type ParseError, parse } from 'jsonc-parser';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
+import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { parseJsoncObject } from './jsonc.js';
 
 const CONFIG_ROOT = 'config';

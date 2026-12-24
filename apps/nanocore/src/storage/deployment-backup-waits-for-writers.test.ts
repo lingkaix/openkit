@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, expect, it } from 'vitest';
 import { withNotebookGate } from '../knowledge/notebook-gate.js';
 import { copyRoot, disposeCores, seedTeam } from '../test-support/core-process.js';
+import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
 
@@ -15,7 +16,10 @@ it('A-STO-34: a deployment backup holds the whole change of a notebook that bega
     ...team,
     dataRoot: await copyRoot(team.dataRoot),
   }));
-  const operations = createDataRootAdminOperationImplementations(dataRoot);
+  const operations = createDataRootAdminOperationImplementations(
+    dataRoot,
+    new FileStorageAdmission(dataRoot, () => 0n)
+  );
   const steps = ['first', 'second'];
   const places = [
     { scope: { kind: 'server' as const }, directory: 'server/knowledge' },

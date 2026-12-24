@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from './db.js';
 import { createStorageLayoutReport } from './layout-report.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
@@ -42,7 +43,10 @@ describe('storage layout report', () => {
         .all();
       expect(tables).toEqual([{ name: 'control_execution_steps' }, { name: 'control_executions' }]);
       const before = workspace.sqlite.serialize();
-      const report = await createStorageLayoutReport(root);
+      const report = await createStorageLayoutReport(
+        root,
+        new FileStorageAdmission(root, () => 0n)
+      );
       expect(report.workspaces).toHaveLength(1);
       expect(report.workspaces[0]?.workspaceId).toBe(workspaceId);
       expect(report.workspaces[0]?.workspaceDb.appliedMigrations).toEqual([
@@ -78,7 +82,10 @@ describe('storage layout report', () => {
       applyScopedMigrations(userDb);
       applyScopedMigrations(workspaceDb);
 
-      const report = await createStorageLayoutReport(dataRoot);
+      const report = await createStorageLayoutReport(
+        dataRoot,
+        new FileStorageAdmission(dataRoot, () => 0n)
+      );
 
       expect(report.serverDb.exists).toBe(true);
       expect(report.serverDb.appliedMigrations).toEqual([
@@ -155,7 +162,10 @@ describe('storage layout report', () => {
       'workspace'
     );
 
-    const report = await createStorageLayoutReport(dataRoot);
+    const report = await createStorageLayoutReport(
+      dataRoot,
+      new FileStorageAdmission(dataRoot, () => 0n)
+    );
 
     expect(report.quarantineEntries).toEqual([
       {

@@ -50,7 +50,7 @@ import {
   removeCanonicalTreeSync,
 } from '@openkit/storage';
 import { ZodError, z } from 'zod';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
+import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { ensureWorkspaceLayout, resolveDataRootPath } from '../storage/fs-layout.js';
 import { actionRegistry } from './action-registry.js';
 

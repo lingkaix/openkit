@@ -19,7 +19,7 @@ import {
 import { readCanonicalTextFile } from '@openkit/storage';
 import { applyEdits, modify } from 'jsonc-parser';
 import { NotebookError } from '../knowledge/notebook-error.js';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
+import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { serverKnowledgeRoot, userMemoryRoot } from '../storage/fs-layout.js';
 
 import { parseJsoncObject } from './jsonc.js';

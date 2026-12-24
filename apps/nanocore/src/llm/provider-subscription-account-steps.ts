@@ -14,7 +14,7 @@ import {
 } from '@openkit/config-schema';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { createDirectoryExclusive, ensureCanonicalDirectory } from '@openkit/storage';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
+import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import {
   assertSafeSubscriptionAccountAncestors,
   lstatAccountPathOrNull,

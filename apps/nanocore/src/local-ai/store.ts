@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { ensureCanonicalDirectory, readCanonicalFile } from '@openkit/storage';
 import { z } from 'zod';
-import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
+import { writeFileAtomic } from '../storage/atomic-file-write.js';
 
 const BackendStateSchema = z
   .object({

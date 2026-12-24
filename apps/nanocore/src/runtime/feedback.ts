@@ -14,7 +14,7 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { writeFileAtomicAsync } from '../storage/canonical-write-capacity.js';
+import { writeFileAtomicAsync } from '../storage/atomic-file-write.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { getTurnMetadata, type WorkspaceHistoryScope } from './work-history.js';
 
