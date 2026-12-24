@@ -257,7 +257,7 @@ describe('a Turn that a person stopped before Core died', () => {
 });
 
 /** Loses Core when it asks for the answer of the next Worker that reported its end. */
-function loseCoreAtTheAnswer(host: OutsideHost, lose: () => Promise<void>): Promise<void> {
+function loseCoreAtTheAnswer(host: OutsideHost, lose: () => Promise<unknown>): Promise<void> {
   const ordinary = host.exported;
   return new Promise((resolve) => {
     host.exported = async () => {

@@ -299,7 +299,7 @@ describe('who can see which secrets were planned', () => {
     const { workspaceId, administrator, owner } = seed.team;
     host.provesSecretFiles = false;
     const task = await startTask(core, workspaceId, owner);
-    await expect.poll(async () => (await listed(core, PLAN)).length, PATIENCE).toBe(1);
+    await expect.poll(() => host.unprovedSecretFiles, PATIENCE).toBe(1);
     const [plan] = await listed(core, PLAN);
     ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');

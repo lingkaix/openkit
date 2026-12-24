@@ -253,18 +253,13 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
       turn.say('The answer.');
       accepted(await turn.finish());
     };
-    const task = await startTask(core, workspaceId, owner);
+    await startTask(core, workspaceId, owner);
     await asked;
     const begin = Date.now();
     await core.stop();
     // The stop ends by itself. The container runtime ends Core after 10 s.
+    // `a-worker-report-survives-a-loss.test.ts` shows how this Turn then ends without its Host.
     expect(Date.now() - begin).toBeLessThan(9_000);
-    const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-    expect(await readTask(again, task, owner)).toMatchObject({
-      status: 'interrupted',
-      error: { code: 'worker_outcome_unknown' },
-    });
-    await again.stop();
   });
 
   it('keeps the answer when Core stops while the Sandbox of the Worker still closes', async () => {
