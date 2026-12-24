@@ -8,13 +8,16 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { Http2ServerRequest } from 'node:http2';
+import { Http2ServerRequest, type Http2Session } from 'node:http2';
 
 import type {
   HostTenureBinding,
   TargetPublicationBarrier,
 } from '../storage/nanohost-transport-utils.js';
 import { createNanoHostSessionAuthorityExtensions } from './nanohost-transport-helpers.js';
+
+/** How long an earlier connection has to answer when a newer one of the same Host waits. */
+const PREDECESSOR_ANSWER_LIMIT_MS = 2_000;
 
 /** Role of one connection generation for a NanoHost identity. */
 export type NanoHostTransportSessionRole = 'authoritative' | 'candidate' | 'fenced' | 'rejected';
@@ -159,6 +162,12 @@ export interface NanoHostTransportSessionAuthority {
    * @param identityId Configured NanoHost identity id.
    */
   fenceAuthoritative(identityId: string): void;
+
+  /**
+   * Asks the connection before a candidate for a sign of life, and ends it when none comes in time.
+   * A Host that lost its network comes back this way while its dead connection still looks open.
+   */
+  settlePredecessor(candidate: object): Promise<void>;
 
   /**
    * Discards a pending non-authoritative successor candidate without fencing
@@ -479,6 +488,18 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       }
     },
 
+    async settlePredecessor(candidate) {
+      const record = sessionsByConnection.get(candidate);
+      if (record?.role !== 'candidate' || record.predecessorGeneration === null) return;
+      const predecessor = sessions.get(sessionKey(record.identityId, record.predecessorGeneration));
+      if (!predecessor) return;
+      const connection = predecessor.physicalConnection as Http2Session;
+      if (await answersPing(connection)) return;
+      connection.destroy();
+      // The place is free at once. The close event joins the same publication and reports its failure.
+      void (async () => closeAndPublish(connection))().catch(() => {});
+    },
+
     discardPendingSuccessor(identityId) {
       const pending = pendingSuccessorByIdentity.get(identityId);
       if (pending === undefined) {
@@ -504,6 +525,23 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
       return authoritativeByIdentity.get(identityId) ?? null;
     },
   };
+}
+
+/** Whether the other end of a connection still answers. */
+function answersPing(connection: Http2Session): Promise<boolean> {
+  return new Promise((resolve) => {
+    // After a stall of this process, an answer that already arrived is read before the limit counts.
+    const limit = setTimeout(() => setImmediate(resolve, false), PREDECESSOR_ANSWER_LIMIT_MS);
+    const settle = (error: Error | null) => {
+      clearTimeout(limit);
+      resolve(error === null);
+    };
+    try {
+      connection.ping(settle);
+    } catch (error) {
+      settle(error as Error);
+    }
+  });
 }
 
 /**

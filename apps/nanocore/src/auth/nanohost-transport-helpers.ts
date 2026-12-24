@@ -388,6 +388,8 @@ export async function completeAdmittedTransportAllocation(
   }
 
   finishAllocationPublication?.();
+  await authority.settlePredecessor(physicalConnection);
+  const mayCarryWork = authority.mayCarryWork(physicalConnection);
 
   return {
     ok: true,
@@ -395,7 +397,7 @@ export async function completeAdmittedTransportAllocation(
     identityId: verified.ownerNanoHostIdentityId,
     deploymentId: verified.deploymentId,
     connectionGeneration: session.connectionGeneration,
-    role: session.role,
-    mayCarryWork: authority.mayCarryWork(physicalConnection),
+    role: mayCarryWork ? 'authoritative' : 'candidate',
+    mayCarryWork,
   };
 }

@@ -16,7 +16,6 @@ import { readCanonicalTextFile } from '@openkit/storage';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 
 const LOCK_FILE_NAME = 'nanocore.lock';
-const HEARTBEAT_MS = 5_000;
 const LOCK_CONFLICT_EXIT_CODE = 75;
 
 /** Input for acquiring the data-root instance lock. */
@@ -144,24 +143,11 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
     if (!sameDirectoryInode(fd, dirname(lockPath))) {
       throw new DataRootLockError(lockPath, readLockRecord(lockPath));
     }
+    // Written once: the kernel lock says that the holder lives, and a slow disk must not stop Core.
     writeLockRecord(lockPath, record);
-
-    const heartbeat = setInterval(() => {
-      try {
-        if (sameDirectoryInode(fd, dirname(lockPath))) {
-          writeLockRecord(lockPath, { ...record, updatedAt: now() });
-        }
-      } catch (error) {
-        // Kernel ownership stays held; the last record simply ages for the next acquirer.
-        clearInterval(heartbeat);
-        console.warn(`NanoCore data-root lock heartbeat stopped: ${String(error)}`);
-      }
-    }, HEARTBEAT_MS);
-    heartbeat.unref();
     let releasing = false;
     let retained = 0;
     const close = () => {
-      clearInterval(heartbeat);
       try {
         if (sameDirectoryInode(fd, dirname(lockPath))) {
           const entry = lstatSync(lockPath, { throwIfNoEntry: false });
@@ -261,7 +247,7 @@ function isSameLockRecord(candidate: unknown, record: DataRootLockRecord): boole
 }
 
 /**
- * Updates diagnostic holder metadata while directory ownership is held.
+ * Writes diagnostic holder metadata while directory ownership is held.
  *
  * @param lockPath Holder-metadata path.
  * @param record Lock record to write.
