@@ -1550,8 +1550,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(streamedBytes).toBeGreaterThan(4 * 1024 * 1024);
     expect(captureTurns).toBeGreaterThan(20);
     // The helper always finishes the timer that was already waiting, so a step that holds
-    // the main thread still counts 1. Four verifies of this backup are counted together.
-    expect(verifyTurns).toBeGreaterThanOrEqual(3);
+    // the main thread still counts 1. Four verifies of this backup are counted together
+    // and have counted 44 and 51.
+    expect(verifyTurns).toBeGreaterThan(10);
     expect(downloadTurns).toBeGreaterThan(20);
   });
 
