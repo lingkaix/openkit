@@ -225,6 +225,21 @@ async function waitingCall(tool: GovernedTool, person: Person) {
 const restarted = ({ dataRoot }: Core) => startCore({ dataRoot, mode: 'server', identified: true });
 
 describe.each(TOOLS)('a Tool call that %s and needs approval', (_what, tool) => {
+  it('runs once for a member who does not own the Workspace', async () => {
+    // A-PRT-73, A-POL-104
+    const { member } = seed.team;
+    const waiting = await waitingCall(tool, member);
+    const { core, task, mark, call, seen, approvalRequestId } = waiting;
+    const requestId = randomUUID();
+    ok(await decide(core, task, approvalRequestId, member, 'granted', requestId));
+    const once = [tool.effect(mark)];
+    expect(await seen()).toEqual(once);
+
+    ok(await decide(core, task, approvalRequestId, member, 'granted', requestId));
+    await call('first');
+    expect(await seen()).toEqual(once);
+  });
+
   it('does not run when an administrator prohibited the Tool before the decision', async () => {
     // A-PRT-73, A-POL-104
     const { owner } = seed.team;

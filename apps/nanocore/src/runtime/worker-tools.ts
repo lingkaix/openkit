@@ -256,7 +256,7 @@ export function createWorkerTools(
     return callingWorker(environment, userId, (options) =>
       withWorkerWorkspaceMembership(
         admission,
-        { mode: 'workspace', workspaceId, memberUserIds: [userId] },
+        { mode: 'workspace', workspaceId, memberUserIds: [userId], extraUserIds: [userId] },
         () =>
           currentWorkspaceAuthority(
             admission,
