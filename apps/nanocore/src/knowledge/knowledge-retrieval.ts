@@ -5,8 +5,6 @@ import {
   type ActorRef,
   allocateEntityId,
   canonicalJsonText,
-  parseReferenceScope,
-  parseReferenceUri,
   RetrievalTraceReferenceSchema,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -29,12 +27,8 @@ import {
   type RetrievalResult,
   RetrievalServiceError,
 } from '../retrieval-service.js';
-import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
 import {
   type HistoryScope,
-  listThreads,
-  listThreadTurnMetadata,
-  listTurnItems,
   type WorkspaceHistoryScope,
   workspaceHistory,
 } from '../runtime/work-history.js';
@@ -42,7 +36,7 @@ import { recordTurn } from '../runtime/work-history-writes.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerRemoveDerivedTree } from '../storage/file-worker-client.js';
-import { readTurnRetrievalTraces, writeRetrievalTrace } from '../storage/retrieval-traces.js';
+import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import {
@@ -331,123 +325,6 @@ export function assertPagesUnchanged(
   }
 }
 
-/** A page that an earlier Knowledge or Memory answer cited, with the bytes that it named. */
-interface CitedPage {
-  readonly id: string;
-  readonly contentDigest: string;
-  readonly scope: 'user' | 'workspace';
-  readonly threadId: string;
-}
-
-/** Reads the pinned pages named on the Sources line of one stored Knowledge answer. */
-function citedPagesOfAnswer(text: string, threadId: string): CitedPage[] {
-  const line = text.split('\n\n').find((part) => part.startsWith('Sources: '));
-  if (!line) return [];
-  return line
-    .slice('Sources: '.length)
-    .split(', ')
-    .map((uri) => {
-      const parsed = parseReferenceUri(uri);
-      const scope = parsed ? parseReferenceScope(parsed.reference.scopeId) : null;
-      if (
-        !parsed?.contentDigest ||
-        !scope ||
-        scope.family !== 'page' ||
-        (scope.kind !== 'user' && scope.kind !== 'workspace')
-      )
-        throw failed('A source of an earlier answer is not available.', 409);
-      return {
-        id: parsed.reference.objectId,
-        contentDigest: parsed.contentDigest,
-        scope: scope.kind,
-        threadId,
-      };
-    });
-}
-
-/**
- * The pages cited by Knowledge or Memory answers that these Turns asked for.
- *
- * A citation of the overview writes no search trace, so the stored answer is the record of that page.
- */
-async function citedPagesOfAskingTurns(
-  history: WorkspaceHistoryScope,
-  turns: readonly { readonly threadId: string; readonly turnId: string }[]
-): Promise<CitedPage[]> {
-  const asking = new Map(turns.map(({ threadId, turnId }) => [turnId, threadId]));
-  if (asking.size === 0) return [];
-  const cited: CitedPage[] = [];
-  for (const thread of await listThreads(history)) {
-    if (thread.entryPath !== 'knowledge-manager') continue;
-    for (const turn of await listThreadTurnMetadata(history, thread.id)) {
-      const items = await listTurnItems(history, turn.id);
-      const work = items.find((item) => item.id === knowledgeWorkItemId(turn.id));
-      const askingTurnId = work && 'causationId' in work ? work.causationId : null;
-      const askingThreadId = askingTurnId ? asking.get(askingTurnId) : undefined;
-      if (!askingThreadId) continue;
-      const answer = items.find(
-        (item) => item.type === 'assistant-message' && item.status === 'completed'
-      );
-      if (answer?.type !== 'assistant-message') continue;
-      cited.push(...citedPagesOfAnswer(answer.text, askingThreadId));
-    }
-  }
-  return cited;
-}
-
-/**
- * Checks that the pages behind earlier searches and cited answers of these Turns are still the ones
- * that were read.
- *
- * A later answer must not use a page that was removed, changed or closed since.
- */
-export async function assertTurnRetrievalTracesCurrent(
-  history: WorkspaceHistoryScope,
-  turns: readonly { readonly threadId: string; readonly turnId: string }[],
-  userId: string
-): Promise<readonly unknown[]> {
-  const { dataRoot, owner, signal } = history;
-  const traces = [];
-  for (const { threadId, turnId } of turns) {
-    traces.push(
-      ...(await readTurnRetrievalTraces(dataRoot, owner.workspaceId, threadId, turnId, signal))
-    );
-  }
-  let workspace: NotebookPages | undefined;
-  let memory: NotebookPages | undefined;
-  const currentOf = async (scope: 'user' | 'workspace', threadId: string | null) => {
-    if (scope === 'user') {
-      memory ??= await readMemoryPages({
-        dataRoot,
-        userId,
-        caller: history.caller,
-        signal,
-      });
-      return memory;
-    }
-    workspace ??= await readNotebookPages(history, threadId);
-    return workspace;
-  };
-  for (const trace of traces) {
-    const selected = trace.selected.map(({ reference, contentDigest }) => ({
-      id: reference.objectId,
-      contentDigest,
-    }));
-    if (selected.length === 0) continue;
-    const scope = trace.retrievalParameters.sourceScope;
-    if (scope === 'server') throw failed('A source of an earlier answer is not available.', 409);
-    assertPagesUnchanged(
-      await currentOf(scope === 'user' ? 'user' : 'workspace', trace.queryContext.threadId ?? null),
-      selected
-    );
-  }
-  const citations = await citedPagesOfAskingTurns(history, turns);
-  for (const citation of citations) {
-    assertPagesUnchanged(await currentOf(citation.scope, citation.threadId), [citation]);
-  }
-  return [...traces, ...citations];
-}
-
 /** The pages of one notebook that were chosen for a query, and why others were not. */
 type Selection = Pick<KnowledgeRetrievalResponse, 'selected' | 'excluded' | 'nextCursor'>;
 
@@ -581,6 +458,56 @@ async function requestedNotebook(
     : readNotebookPages(scope, work?.threadId ?? null);
 }
 
+/** What every record of selected pages tells: who asked, for which work, and what of which notebook. */
+export function selectionFacts(
+  {
+    scope,
+    actor,
+    caller,
+    serverId,
+    work,
+  }: Pick<WorkspaceKnowledgeAsker, 'scope' | 'actor' | 'caller' | 'serverId' | 'work'>,
+  notebook: {
+    readonly ownerKind: NotebookPages['ownerScope']['kind'];
+    readonly pageScopeId: string;
+    readonly revision: string | null;
+  },
+  request: z.output<typeof RetrieveKnowledgeRequestSchema>
+) {
+  const { ownerKind, pageScopeId, revision } = notebook;
+  const queryContext = {
+    serverId,
+    workspaceId: scope.owner.workspaceId,
+    actor,
+    ...(work ? { threadId: work.threadId, ...(work.turnId ? { turnId: work.turnId } : {}) } : {}),
+  };
+  const retrievalParameters = {
+    limit: request.limit,
+    states: inOrder(request.states),
+    pinnedReferences: inOrder(request.pinnedReferences.map(({ objectId }) => objectId)).map(
+      (objectId) => ({ scopeId: pageScopeId, objectId })
+    ),
+    sourceScope: ownerKind,
+    ...(request.types ? { types: inOrder(request.types) } : {}),
+    ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
+  };
+  const asked = {
+    queryContext,
+    sourceScope: pageScopeId,
+    caller,
+    request: { query: request.query, ...retrievalParameters },
+  };
+  return {
+    queryContext,
+    sourceScope: pageScopeId,
+    notebookRevision: revision,
+    caller,
+    requestDigest: `sha256:${sha256Hex(canonicalJsonText(asked))}`,
+    retrievalParameters,
+    createdAt: new Date().toISOString(),
+  };
+}
+
 /**
  * Selects pages of a notebook for a query in a Workspace, and records the selection for running work.
  *
@@ -591,44 +518,23 @@ export async function retrieveKnowledge(
   given: RetrieveKnowledgeRequest,
   notebook?: NotebookPages
 ): Promise<KnowledgeRetrievalResponse> {
-  const { scope, actor, caller, serverId, work } = asker;
+  const { scope, work } = asker;
   const { workspaceId } = scope.owner;
   const request = RetrieveKnowledgeRequestSchema.parse(given);
   if (notebook && request.sourceScope === 'server')
     throw invalid('This operation searches one notebook. It has no other source.');
   const pinned = notebook ?? (await requestedNotebook(asker, request));
-  const { pageScopeId, revision } = pinned;
   const { selected, excluded, nextCursor } = await selectPages(asker, request, pinned);
-  const queryContext = {
-    serverId,
-    workspaceId,
-    actor,
-    ...(work ? { threadId: work.threadId, ...(work.turnId ? { turnId: work.turnId } : {}) } : {}),
-  };
-  const retrievalParameters = {
-    limit: request.limit,
-    states: inOrder(request.states),
-    pinnedReferences: inOrder(request.pinnedReferences.map(({ objectId }) => objectId)).map(
-      (objectId) => ({ scopeId: pageScopeId, objectId })
-    ),
-    sourceScope: pinned.ownerScope.kind,
-    ...(request.types ? { types: inOrder(request.types) } : {}),
-    ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
-  };
-  const asked = {
-    queryContext,
-    sourceScope: pageScopeId,
-    caller,
-    request: { query: request.query, ...retrievalParameters },
-  };
   const facts = {
-    queryContext,
-    sourceScope: pageScopeId,
-    notebookRevision: revision,
-    caller,
-    requestDigest: `sha256:${sha256Hex(canonicalJsonText(asked))}`,
-    retrievalParameters,
-    createdAt: new Date().toISOString(),
+    ...selectionFacts(
+      asker,
+      {
+        ownerKind: pinned.ownerScope.kind,
+        pageScopeId: pinned.pageScopeId,
+        revision: pinned.revision,
+      },
+      request
+    ),
     excluded,
   };
   const response = { ...facts, workspaceId, selected, nextCursor };

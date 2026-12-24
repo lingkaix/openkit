@@ -385,7 +385,9 @@ export function openNotebook(
   /** Whether what this text cites can still be read from the current head. */
   function citationsStayReadable(page: Omit<NotebookPage, 'isOpen'>): boolean {
     const { document } = page;
-    if (document === null || stringListFrontmatterField(document, 'source_refs') === null)
+    if (document === null) return false;
+    // The overview names no sources of its own, as in `isOpen`.
+    if (!document.reserved && stringListFrontmatterField(document, 'source_refs') === null)
       return false;
     return page.sourceReferences.every((reference) => {
       const work = workReference(reference);

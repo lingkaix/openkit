@@ -19,7 +19,12 @@ import { createHistoryReader } from '../internal-agents/history-tool.js';
 import { InternalAgentProviderError } from '../internal-agents/internal-agent-loop.js';
 import { internalContextDigest } from '../internal-agents/rolling-context.js';
 import { createSkillReadTool } from '../internal-agents/skill-tool.js';
-import { assertTurnRetrievalTracesCurrent } from '../knowledge/knowledge-retrieval.js';
+import {
+  type GivenKnowledge,
+  type GivenPage,
+  openGivenKnowledge,
+  recordGivenPages,
+} from '../knowledge/knowledge-given.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
@@ -98,7 +103,21 @@ export function createAssistantReplies(
           use({ ...workspaceHistory(dataRoot, workspaceId, caller), signal: callSignal })
         );
       },
+      openGiven: (readable) => openGivenKnowledge(readable, thread.id, actor.userId),
+      recordGiven: (query, pages) =>
+        recordGivenPages(
+          {
+            scope: { ...history, signal },
+            actor: actorRef,
+            serverId: services.deploymentId,
+            caller: 'assistant',
+            work: { threadId: thread.id, turnId: turn.id },
+          },
+          query,
+          pages
+        ),
     });
+    let earlier: GivenKnowledge | undefined;
     const outcome = await answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef,
@@ -143,18 +162,14 @@ export function createAssistantReplies(
           );
       },
       readEvidence: async (items: readonly Item[], readSignal: AbortSignal) => {
-        const turns = [
-          ...new Map(
-            items.map((item) => [item.turnId, { threadId: item.threadId, turnId: item.turnId }])
-          ).values(),
-        ];
+        earlier ??= openGivenKnowledge({ ...history, signal: readSignal }, thread.id, actor.userId);
+        const turns = new Map(items.map(({ threadId, turnId }) => [turnId, { threadId, turnId }]));
         try {
-          const traces = await assertTurnRetrievalTracesCurrent(
-            { ...history, signal: readSignal },
-            turns,
-            actor.userId
-          );
-          return internalContextDigest({ version: 1, entries: traces });
+          const pages: GivenPage[] = [];
+          for (const place of turns.values()) pages.push(...(await earlier.givenTo(place)));
+          return (await earlier.withdrawn(pages)).size > 0
+            ? null
+            : internalContextDigest({ version: 2, entries: pages });
         } catch (error) {
           throw new InternalAgentProviderError(
             'internal_agent_context_source_unavailable',

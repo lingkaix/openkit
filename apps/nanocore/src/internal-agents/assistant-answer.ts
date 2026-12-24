@@ -60,9 +60,9 @@ export interface AssistantQuestion {
   readonly limits?: InternalAgentLoopInput['limits'] | undefined;
   /** Throws when the person may no longer have this answer. It reads current facts each time. */
   readonly assertCurrent: () => Promise<void>;
-  /** Checks what earlier Items were based on, and answers with a digest of that evidence. */
+  /** Checks what earlier Items were based on: its digest, or null when it does not hold any more. */
   readonly readEvidence?:
-    | ((items: readonly Item[], signal: AbortSignal) => Promise<string>)
+    | ((items: readonly Item[], signal: AbortSignal) => Promise<string | null>)
     | undefined;
   /** The refusal for an error that this Assistant knows, such as a loss of authority. */
   readonly refusalOf?: (error: unknown) => AssistantRefusal | null;

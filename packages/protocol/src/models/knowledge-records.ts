@@ -201,10 +201,19 @@ export const KnowledgeRetrievalResponseSchema = RetrievalSelectionMetadataSchema
   nextCursor: z.string().nullable().optional(),
 }).strict();
 
+/** A page that work was given. Besides the pages that a search finds, this can be the overview. */
+const GivenKnowledgePageReferenceSchema = PageReferenceSchema.safeExtend({
+  objectId: z.union([KnowledgePageObjectIdSchema, z.literal('index')]),
+});
+
 /** Immutable query-owned evidence, distinct from the source-local scored response. */
 export const KnowledgeRetrievalTraceSchema = RetrievalSelectionMetadataSchema.extend({
   traceId: RetrievalTraceIdSchema,
-  selected: z.array(KnowledgeRetrievalCandidateSchema.omit({ score: true })),
+  selected: z.array(
+    KnowledgeRetrievalCandidateSchema.omit({ score: true }).extend({
+      reference: GivenKnowledgePageReferenceSchema,
+    })
+  ),
   excluded: z.array(KnowledgeRetrievalExclusionSchema),
 }).strict();
 
@@ -220,7 +229,7 @@ export const KnowledgeRetrievalTraceReaderSchema = KnowledgeRetrievalTraceSchema
     .strip(),
   selected: z.array(
     KnowledgeRetrievalTraceSchema.shape.selected.element
-      .extend({ reference: KnowledgePageReferenceSchema.strip() })
+      .extend({ reference: GivenKnowledgePageReferenceSchema.strip() })
       .strip()
   ),
   excluded: z.array(

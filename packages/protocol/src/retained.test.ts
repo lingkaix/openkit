@@ -47,6 +47,7 @@ import {
   OpenKitAccessTokenScopeSchema,
   ProductRetrievalTraceReaderSchema,
   ProductRetrievalTraceSchema,
+  RetrieveKnowledgeRequestSchema,
   RetryInterruptedWorkerCheckpointResponseSchema,
   RuntimeEvidenceRecordSchema,
   ServerEvidenceBundleRecordSchema,
@@ -624,6 +625,27 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(ProductRetrievalTraceSchema.parse(trace)).toEqual(trace);
     expect(KnowledgeRetrievalTraceReaderSchema.parse({ ...trace, extraField: 1 })).toEqual(trace);
     expect(ProductRetrievalTraceReaderSchema.parse({ ...trace, extraField: 1 })).toEqual(trace);
+
+    // Work can be given the overview, but nobody can ask for it as a page of a search.
+    const overview = { scopeId: trace.sourceScope, objectId: 'index' };
+    const page = { revision: 'rev-1', contentDigest: digest, sourceReferences: [] };
+    const given = { ...trace, selected: [{ reference: overview, ...page }] };
+    expect(KnowledgeRetrievalTraceSchema.parse(given)).toEqual(given);
+    expect(KnowledgeRetrievalTraceReaderSchema.parse(given)).toEqual(given);
+    const log = { ...overview, objectId: 'log' };
+    for (const refused of [
+      { ...trace, selected: [{ reference: log, ...page }] },
+      { ...trace, excluded: [{ reference: overview, reason: 'budget_exceeded', ...page }] },
+      {
+        ...trace,
+        retrievalParameters: { ...trace.retrievalParameters, pinnedReferences: [overview] },
+      },
+    ]) {
+      expect(KnowledgeRetrievalTraceSchema.safeParse(refused).success).toBe(false);
+      expect(KnowledgeRetrievalTraceReaderSchema.safeParse(refused).success).toBe(false);
+    }
+    const asked = { query: 'lantern', pinnedReferences: [overview] };
+    expect(RetrieveKnowledgeRequestSchema.safeParse(asked).success).toBe(false);
 
     expect(
       validKnowledgeProposalShape({

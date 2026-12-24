@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Item, Thread, Turn } from '@openkit/protocol';
 import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
 import type { PiAiFailure } from '../llm/pi-ai-failure.js';
+import { contextRestartId } from '../runtime/core-run-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
 import { getThread, type HistoryScope, listThreadTurns } from '../runtime/work-history.js';
 import { recordTurn } from '../runtime/work-history-writes.js';
@@ -51,9 +52,12 @@ export interface InternalAgentContextInput {
   readonly signal: AbortSignal;
   /** Throws when the person may not continue this run. It reads current facts each time. */
   readonly assertCurrent: () => Promise<void>;
-  /** Checks what these Items were based on, and answers with a digest of that evidence. */
+  /**
+   * Checks what these Items were based on. It answers with a digest of that evidence, or with null
+   * when some of it does not hold any more. Evidence that cannot be read is an error.
+   */
   readonly readEvidence?:
-    | ((items: readonly Item[], signal: AbortSignal) => Promise<string>)
+    | ((items: readonly Item[], signal: AbortSignal) => Promise<string | null>)
     | undefined;
   readonly callProvider: InternalAgentProviderCall;
   /** For a run of the Knowledge Manager: what it works on. The Turn keeps it. */
@@ -108,6 +112,25 @@ export function internalContextItems(turns: readonly Turn[], runningTurnId?: str
         ((item.type !== 'assistant-message' && item.type !== 'user-message') ||
           item.status === 'completed')
     );
+}
+
+/** Whether a person wrote this Item. Everything else can repeat what its author was given. */
+export const isFromPerson = ({ type }: Pick<Item, 'type'>): boolean => type === 'user-message';
+
+/** Whether the conversation goes on from this Turn without the answers before it. */
+export const isRestart = ({ id, items }: Turn): boolean =>
+  items.some((item) => item.id === contextRestartId(id));
+
+/**
+ * The Items that this run may show its model again. Any answer before a restart can repeat the
+ * evidence that was withdrawn, so only the words of the person stay from there.
+ */
+function carriedItems(turns: readonly Turn[], runningTurnId: string): Item[] {
+  const restart = Math.max(turns.findLastIndex(isRestart), 0);
+  return [
+    ...internalContextItems(turns.slice(0, restart)).filter(isFromPerson),
+    ...internalContextItems(turns.slice(restart), runningTurnId),
+  ];
 }
 
 /** Identifies the exact Items of a range, and for a rolling one how each of their Turns ended. */
@@ -210,15 +233,23 @@ export async function prepareInternalAgentContext(
   const byId = new Map(turns.map((earlier) => [earlier.id, earlier]));
   // Work on a notebook starts fresh. What runs share is the notebook, so what was taken out of it, for
   // example what a person forgot, does not come back through what an earlier run said.
-  const items = input.knowledge ? [] : internalContextItems(turns, turn.id);
+  const reusable = input.knowledge ? [] : carriedItems(turns, turn.id);
   const evidenceOf = async (sources: readonly Item[]) =>
-    (await input.readEvidence?.(sources, signal)) ?? NO_EVIDENCE;
-  const evidence = await evidenceOf(items);
+    input.readEvidence
+      ? input.readEvidence(
+          sources.filter((item) => !isFromPerson(item)),
+          signal
+        )
+      : NO_EVIDENCE;
+  const held = await evidenceOf(reusable);
+  const restart = held === null ? contextRestart(history, turn) : null;
+  const items = restart ? reusable.filter(isFromPerson) : reusable;
+  const evidence = held ?? (await evidenceOf(items));
   const assertCurrent = async () => {
     if (input.signal.aborted) throw input.signal.reason;
     if (deadline.aborted) throw deadlineError();
     await input.assertCurrent();
-    if ((await evidenceOf(items)) !== evidence)
+    if (evidence === null || (await evidenceOf(items)) !== evidence)
       throw internalContextSourceUnavailable('readInternalContextEvidence');
   };
   await assertCurrent();
@@ -241,6 +272,8 @@ export async function prepareInternalAgentContext(
         ? { externallyInfluenced: true }
         : {}),
     },
+    // Later runs find it, so it is stored before a model answers without the earlier answers.
+    items: restart ? [restart] : [],
   });
 
   const environmentDigest = internalContextDigest({
@@ -288,11 +321,15 @@ export async function prepareInternalAgentContext(
   let boundary = 0;
   let usedModelTurns = 0;
   const prefix = input.prefixMessages ?? [];
+  const required = [
+    ...(restart ? [internalContextMessage(restart)] : []),
+    ...input.requiredMessages,
+  ];
   const covered = (end?: number) => [
     ...(summary ? [internalContextSummaryMessage(summary)] : []),
     ...contextMessages(byId, items.slice(boundary, end)),
   ];
-  const assemble = () => [...prefix, ...covered(), ...input.requiredMessages];
+  const assemble = () => [...prefix, ...covered(), ...required];
   if (!fits(assemble())) {
     const newest = [...summaries.values()].sort(
       (left, right) =>
@@ -315,7 +352,7 @@ export async function prepareInternalAgentContext(
       !fits([
         ...prefix,
         { role: 'assistant', content: [{ type: 'text', text: 'Continuation.' }], truncated: false },
-        ...input.requiredMessages,
+        ...required,
       ])
     )
       throw capacity();
@@ -364,12 +401,15 @@ export async function prepareInternalAgentContext(
     });
     usedModelTurns += 1;
     const range = items.slice(0, end);
+    const rangeEvidence = await evidenceOf(range);
+    if (rangeEvidence === null)
+      throw internalContextSourceUnavailable('readInternalContextEvidence');
     const sourceRange = {
       firstItemId: (range[0] as Item).id,
       lastItemId: (range.at(-1) as Item).id,
       itemCount: range.length,
       sourceDigest: internalContextSourceDigest(turns, range),
-      evidenceDigest: await evidenceOf(range),
+      evidenceDigest: rangeEvidence,
     };
     const now = new Date().toISOString();
     const next: Summary = {
@@ -414,6 +454,28 @@ export async function prepareInternalAgentContext(
     },
     signal,
     assertCurrent,
+  };
+}
+
+/** Tells people and later runs that a conversation goes on without its earlier answers. */
+function contextRestart(
+  { owner }: HistoryScope,
+  { id, threadId }: TurnMetadata
+): Extract<Item, { type: 'status' }> {
+  const at = new Date().toISOString();
+  return {
+    id: contextRestartId(id),
+    owner,
+    threadId,
+    turnId: id,
+    type: 'status',
+    ingress: 'core',
+    level: 'info',
+    title: 'Earlier answers are not used any more',
+    summary: 'The Knowledge behind them was changed or withdrawn. Ask again for what is current.',
+    status: 'completed',
+    createdAt: at,
+    completedAt: at,
   };
 }
 
