@@ -1,4 +1,4 @@
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
 import type { Turn } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -25,6 +25,8 @@ export interface WorkerSupply {
   readonly skills: WorkerSkills;
   readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
   readonly secrets: WorkerSecretSupply;
+  /** The secret files that the Host prepares when it makes the Sandbox. */
+  readonly secretFiles: readonly WorkerCredentialFileBinding[];
   readonly policy: WorkerSandboxPolicy;
   readonly observability: AgentEnvironmentPackage['observability'];
 }
@@ -113,6 +115,12 @@ export async function readWorkerSupply(
       409
     );
   const { nativeLogMaxBytes } = config.openKitConfig.policy?.workDataCapture ?? {};
+  const { files: secretFiles, ...secrets } = await readWorkerSecretSupply(
+    dataRoot,
+    { workspaceId, launchId, packageSnapshotId },
+    manifest,
+    may.useVault
+  );
   return {
     environment,
     policy,
@@ -123,12 +131,8 @@ export async function readWorkerSupply(
       manifest,
       signal
     ),
-    secrets: await readWorkerSecretSupply(
-      dataRoot,
-      { workspaceId, launchId },
-      manifest,
-      may.useVault
-    ),
+    secrets,
+    secretFiles,
     observability: {
       captureCoverage,
       audit: { required: true, formats: { preferred: 'ocsf-json' } },

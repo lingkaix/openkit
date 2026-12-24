@@ -63,6 +63,10 @@ Four limits are accepted. Only the log says that the material of a withdrawn sec
 
 - `knownSecrets()` is the one answer to whether a secret of the Server can be used, for everything that cannot wait: the diagnostics, the supply of the Gateway, a start of a Turn and the change of the credential of a provider. For each active reference it holds what the same check as a use said of the stored version. Core checks again after each unlock and each change, and before it answers a diagnostic. It permits nothing and repairs nothing: each use is decided for itself.
 
+- `worker-secret-bindings.ts` decides and records what a person asks about a secret that a running Worker has: the replacement of a file by the current version. Execution makes the change (`../runtime/worker-secrets.ts`) and proves it.
+
+- `workspace-vault-policy.ts` lets the saved Policy of a Workspace decide about one effect of its Vault right before the effect: the issue of a reviewed grant and the replacement of a file.
+
 - `vault-admin-audit-events.ts` and `vault-operation-implementations.ts` own administrative audit projection and App API behavior.
 
 ## Runtime Lifecycle

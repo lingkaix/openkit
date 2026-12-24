@@ -76,6 +76,7 @@ import {
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { ReadTurnExecutionFacts } from '../turn-operations.js';
 import type { StopWorkersOf } from '../vault/vault-operation-implementations.js';
+import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
 import {
   createWorkerEnvironmentActivation,
   createWorkerEnvironmentAffectedStorageDeriver,
@@ -107,6 +108,8 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly turnExecution: TurnExecution;
   /** Stops the Workers that got a withdrawn credential. */
   readonly stopWorkersOf: StopWorkersOf;
+  /** Gives a running Worker a newer version of a secret in the file that it has. */
+  readonly replaceSecretFile: ReplaceSecretFile;
   /** The existing scan wakes one other pass. Null removes it. */
   bindKnowledgeScan(scan: (() => void) | null): void;
 }
@@ -906,6 +909,7 @@ export function createExecutionModule(
       knowledgeScan = scan;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
+    replaceSecretFile: turnRunner.replaceSecretFile,
     owner: 'Execution',
     commandIntentChecks: {
       [DEFINITION_REVIEW]: async ({ workspaceId, governedIntent }, actor) => {

@@ -15,8 +15,18 @@ import {
 
 const REQUIREMENT = 'github-token';
 
-/** A secret in the Vault of the seeded Workspace, and a grant that gives it to Workers. */
+/** Where a Worker finds the secret that it gets as a file. */
+export const SECRET_FILE = '/sandbox/secrets/github-token';
+
+/** How an Agent asks for the secret, by the way in which its grant gives it. */
+const WAYS = {
+  'runtime-env': { visibility: 'runtime-env', targetEnvVarName: 'GH_TOKEN' },
+  'runtime-file': { visibility: 'runtime-file', targetPath: SECRET_FILE },
+} as const;
+
+/** A secret in the Vault of the seeded Workspace, and a grant that gives it to Workers in one way. */
 export interface StoredSecret {
+  readonly injectionPath: keyof typeof WAYS;
   readonly referenceId: string;
   readonly grantId: string;
 }
@@ -51,25 +61,29 @@ async function author(
 }
 
 /** An administrator stores a secret in a seeded and stopped deployment, and grants it to Workers. */
-export async function storeSecret({ team }: WorkerSeed, material: string): Promise<StoredSecret> {
+export async function storeSecret(
+  { team }: WorkerSeed,
+  material: string,
+  injectionPath: StoredSecret['injectionPath'] = 'runtime-env'
+): Promise<StoredSecret> {
   const { dataRoot, workspaceId, administrator } = team;
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const secret = { workspaceId, secretKind: REQUIREMENT, material };
   const { referenceId } = ok(await core.call('vault.secret-create', secret, administrator.session));
-  const grant = { workspaceId, referenceId, injectionPath: 'runtime-env' };
+  const grant = { workspaceId, referenceId, injectionPath };
   const { grantId } = ok(await core.call('vault.grant-create', grant, administrator.session));
   await core.stop();
-  return { referenceId, grantId };
+  return { injectionPath, referenceId, grantId };
 }
 
-/** Starts Core with an Agent whose Workers get the stored secret as the environment value `GH_TOKEN`. */
+/** Starts Core with an Agent whose Workers get the stored secret: as the environment value `GH_TOKEN`, or as `SECRET_FILE`. */
 export function openWorkersWithSecret(
   seed: WorkerSeed,
-  { grantId }: StoredSecret
+  { grantId, injectionPath }: StoredSecret
 ): Promise<{ core: Core; host: OutsideHost }> {
   const declaration = {
     ...{ id: 'github-environment', requirementId: REQUIREMENT, required: true },
-    ...{ visibility: 'runtime-env', targetEnvVarName: 'GH_TOKEN' },
+    ...WAYS[injectionPath],
     purpose: 'Read the repositories of the team.',
   };
   const { workspaceId } = seed.team;

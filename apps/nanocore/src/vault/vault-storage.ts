@@ -1032,7 +1032,9 @@ function assertReceiptActorInTx(
 function insertVaultReceiptInTx(
   tx: StorageWriteTx,
   ownerTx: StorageReadTx | undefined,
-  payload: z.infer<typeof ReceiptCreateInputSchema>
+  payload: z.infer<typeof ReceiptCreateInputSchema>,
+  /** A replacement delivers a newer version of the secret under the plan of the first delivery. */
+  isReplacement = false
 ): VaultInjectionReceiptRecord {
   const planRow = tx.get<
     VaultInjectionPlanRow & {
@@ -1054,6 +1056,7 @@ function insertVaultReceiptInTx(
   }
   assertReceiptActorInTx(tx, payload, mapVaultInjectionPlanRow(planRow));
   if (
+    !isReplacement &&
     payload.expectedVersion !== undefined &&
     payload.expectedVersion !== planRow.material_version
   ) {
@@ -3026,7 +3029,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           return null;
         }
         case 'replace-complete': {
-          insertVaultReceiptInTx(ctx.tx, ctx.ownerTx, payload.receipt);
+          insertVaultReceiptInTx(ctx.tx, ctx.ownerTx, payload.receipt, true);
           const changed = ctx.tx.run(
             "UPDATE vault_injection_receipts SET revocation_status = 'revoked' WHERE receipt_id = ? AND revocation_status = 'active'",
             payload.previousReceiptId
@@ -4100,6 +4103,33 @@ export async function listVaultInjectionReceiptsOffMain(
   );
 }
 
+/** One receipt as storage takes it, with the origin of its grant. */
+async function receiptInput(
+  dataRoot: string,
+  input: CreateVaultInjectionReceiptInput & { readonly expectedVersion?: number | undefined }
+) {
+  const grantOrigin =
+    input.revocationStatus === 'active'
+      ? await resolvePlanOriginOffMain(dataRoot, input.planId)
+      : undefined;
+  return {
+    receiptId: input.receiptId,
+    planId: input.planId,
+    grantId: input.grantId,
+    ...(grantOrigin !== undefined ? { grantOrigin } : {}),
+    ...(input.launchId !== undefined ? { launchId: input.launchId } : {}),
+    ...(input.capabilityCallId !== undefined ? { capabilityCallId: input.capabilityCallId } : {}),
+    backendSummary: input.backendSummary,
+    injectedAt: input.injectedAt,
+    ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+    ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
+    ...(input.exposureClass !== undefined ? { exposureClass: input.exposureClass } : {}),
+    revocationStatus: input.revocationStatus,
+    ...(input.auditEventId !== undefined ? { auditEventId: input.auditEventId } : {}),
+    ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+  };
+}
+
 export async function createVaultInjectionReceiptOffMain(
   dataRoot: string,
   input: CreateVaultInjectionReceiptInput & {
@@ -4107,32 +4137,53 @@ export async function createVaultInjectionReceiptOffMain(
     readonly audit?: PreparedAuditEvent | undefined;
   }
 ): Promise<VaultInjectionReceiptRecord> {
-  const grantOrigin =
-    input.revocationStatus === 'active'
-      ? await resolvePlanOriginOffMain(dataRoot, input.planId)
-      : undefined;
   const { value } = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     vaultOps.receiptCreate,
     {
-      receiptId: input.receiptId,
-      planId: input.planId,
-      grantId: input.grantId,
-      ...(grantOrigin !== undefined ? { grantOrigin } : {}),
-      ...(input.launchId !== undefined ? { launchId: input.launchId } : {}),
-      ...(input.capabilityCallId !== undefined ? { capabilityCallId: input.capabilityCallId } : {}),
-      backendSummary: input.backendSummary,
-      injectedAt: input.injectedAt,
-      ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-      ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
-      ...(input.exposureClass !== undefined ? { exposureClass: input.exposureClass } : {}),
-      revocationStatus: input.revocationStatus,
-      ...(input.auditEventId !== undefined ? { auditEventId: input.auditEventId } : {}),
-      ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      ...(await receiptInput(dataRoot, input)),
       ...(input.audit !== undefined ? { audit: input.audit } : {}),
     }
   );
   return value;
+}
+
+/** Stores the receipt of a newer version of a secret, and ends the one before it in the same write. */
+export async function replaceVaultInjectionReceiptOffMain(
+  dataRoot: string,
+  {
+    previousReceiptId,
+    receipt,
+  }: {
+    readonly previousReceiptId: string;
+    readonly receipt: CreateVaultInjectionReceiptInput & { readonly expectedVersion: number };
+  }
+): Promise<void> {
+  const input = await receiptInput(dataRoot, receipt);
+  await decidedWrite<true>(
+    async () => {
+      await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
+        action: 'replace-complete',
+        previousReceiptId,
+        receipt: input,
+      });
+      return true;
+    },
+    async () => ((await getVaultInjectionReceiptOffMain(dataRoot, receipt.receiptId)) ? true : null)
+  );
+}
+
+/** Ends those of these receipts that still count. A receipt that does not exist stays absent. */
+export async function endVaultInjectionReceiptsOffMain(
+  dataRoot: string,
+  receiptIds: readonly string[],
+  revocationStatus: 'revoked' | 'stale-session'
+): Promise<void> {
+  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
+    action: 'revoke-receipts-complete',
+    receiptIds: [...receiptIds],
+    revocationStatus,
+  });
 }
 
 export async function getVaultUseRecordOffMain(

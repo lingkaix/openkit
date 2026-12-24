@@ -77,6 +77,8 @@ import {
   withLifecycleStageTelemetry,
   withTurnDispatchTelemetry,
 } from '../telemetry.js';
+import { VaultChangeUnknownError } from '../vault/vault-backend.js';
+import type { ReplaceSecretFile, SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import {
   admittedPolicyDigest,
@@ -120,6 +122,7 @@ import {
   keepWorkerCheckValues,
   readEarlierSecrets,
   type WorkerCheckValues,
+  withNewSecret,
 } from './worker-check-values.js';
 import {
   type ContextFile,
@@ -138,7 +141,7 @@ import {
 } from './worker-harness-broker.js';
 import { planWorkerLogin, type WorkerLoginPorts } from './worker-login.js';
 import { buildWorkerEnvironmentPackage } from './worker-package.js';
-import { openWorkerSecrets } from './worker-secrets.js';
+import { noSuchFile, openWorkerSecrets, type SendSecretFile } from './worker-secrets.js';
 import {
   admitWorkerSource,
   assertAdmittedSource,
@@ -222,6 +225,8 @@ const STEER_SETTLE_MS = 10_000;
 /** How long the withdrawal of a credential waits for the proof that no Worker has it any more. */
 const WITHDRAWAL_PROOF_MS = 60_000;
 const WITHDRAWAL_POLL_MS = 250;
+/** How long Core waits until the Host proves the new version of a secret file. */
+const SECRET_FILE_ANSWER_MS = 20_000;
 /** How often a Turn that waits for the end of a pause of agent work looks at the configuration. */
 const PAUSE_POLL_MS = 1_000;
 
@@ -233,6 +238,16 @@ const CREDENTIAL_WITHDRAWN = {
   code: 'credential_withdrawn',
   message: 'A credential of the Worker was withdrawn, so OpenKit asked the Worker to stop.',
 } as const;
+
+/** The end of a Turn whose Worker can have a part of a new version in a secret file. */
+const CREDENTIAL_UNKNOWN = {
+  code: 'credential_replacement_unknown',
+  message:
+    'A secret file of the Worker was replaced, and the Host did not say whether the whole new version is there. So OpenKit asked the Worker to stop. Start the Task again to work with the current version.',
+} as const;
+
+/** Why a Worker may not go on with a credential that it has. */
+type CredentialEnd = typeof CREDENTIAL_WITHDRAWN | typeof CREDENTIAL_UNKNOWN;
 
 /*
  * The end of a Turn whose Worker's last model call failed because the model route cannot do what
@@ -329,6 +344,11 @@ interface ActiveWorkerRun {
   /** The one instruction that is on its way. The Worker takes one at a time. */
   steer: { readonly takeBack: AbortController; readonly settled: Promise<void> } | null;
   armInterruptDeadline?: (() => void) | undefined;
+  /** Gives the Worker a newer version of a secret that it has in a file. */
+  readonly replaceSecretFile: (
+    replacement: SecretFileReplacement,
+    beforeSubmit: () => Promise<void>
+  ) => ReturnType<ReplaceSecretFile>;
   readonly done: Promise<void>;
 }
 
@@ -352,6 +372,7 @@ export interface WorkerTurnRunner {
    * The stop goes on after a failure.
    */
   stopWorkersOf(launchIds: readonly string[]): Promise<void>;
+  readonly replaceSecretFile: ReplaceSecretFile;
   recover(): Promise<void>;
   start(): void;
   stop(): Promise<void>;
@@ -465,11 +486,11 @@ export function createWorkerTurnRunner(deps: {
   const waitingTurns = () =>
     queue.length + turnsBeforeClaim + turnsBeingAdmitted + (isPlacing ? 1 : 0);
   const canWait = () => waitingTurns() < WAITING_TURN_LIMIT;
-  /** The launches that got a credential which was withdrawn while their Sandbox was still open. */
-  const withdrawnLaunches = new Set<string>();
+  /** The launches that may not go on with a credential that they have, while their Sandbox is still open. */
+  const credentialEnds = new Map<string, CredentialEnd>();
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
-  const mustEndNow = (isCredentialWithdrawn: boolean) =>
-    waitsForCapacity || queue.length > 0 || turnsBeforeClaim > 0 || isCredentialWithdrawn;
+  const mustEndNow = (isCredentialEnded: boolean) =>
+    waitsForCapacity || queue.length > 0 || turnsBeforeClaim > 0 || isCredentialEnded;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
   let reconcileAllInFlight: Promise<void> | null = null;
@@ -705,7 +726,7 @@ export function createWorkerTurnRunner(deps: {
         .flatMap(launchesOf)
         .filter((launchId) => affected.has(launchId));
       if (open.length === 0) return;
-      for (const launchId of open) withdrawnLaunches.add(launchId);
+      for (const launchId of open) credentialEnds.set(launchId, CREDENTIAL_WITHDRAWN);
       for (const [turnId, { launchId, placement }] of sandboxOfJob) {
         if (!affected.has(launchId)) continue;
         const run = activeRuns.get(turnId);
@@ -724,6 +745,34 @@ export function createWorkerTurnRunner(deps: {
       await delay(WITHDRAWAL_POLL_MS, shutdown);
     }
   }
+
+  const isAtWork = (run: ActiveWorkerRun) => run.isStarted && run.instructions === 'open';
+
+  const replaceSecretFile: ReplaceSecretFile = async (place, replacement, beforeSubmit) => {
+    const run = [...activeRuns.values()].find(
+      ({ turn, snapshotId }) =>
+        turn.workspaceId === place.workspaceId &&
+        turn.threadId === place.threadId &&
+        replacement.planId.startsWith(`plan_${snapshotId}_`)
+    );
+    if (!run) throw noSuchFile();
+    if (!isAtWork(run))
+      throw new OperationError(
+        'credential_binding_not_live',
+        'The Worker does not work with this file now: it did not start yet, or it is about to end. The next Worker gets the current version.',
+        409
+      );
+    try {
+      return await run.replaceSecretFile(replacement, beforeSubmit);
+    } catch (error) {
+      // A Worker that is done, or was asked to end, needs no other request.
+      if (error instanceof VaultChangeUnknownError && isAtWork(run)) {
+        credentialEnds.set(run.launchId, CREDENTIAL_UNKNOWN);
+        interruptRun(run);
+      }
+      throw error;
+    }
+  };
 
   function steerability({ workspaceId, threadId, turnId }: AdmittedTurn): Steerability {
     const run = activeRuns.get(turnId);
@@ -938,7 +987,7 @@ export function createWorkerTurnRunner(deps: {
       { kind: 'complete-stop', ...stop },
       signal
     );
-    for (const launchId of launchIds) withdrawnLaunches.delete(launchId);
+    for (const launchId of launchIds) credentialEnds.delete(launchId);
   }
 
   /**
@@ -989,7 +1038,7 @@ export function createWorkerTurnRunner(deps: {
             : null,
           workerDoneAt: sandbox.workerDoneAt,
           mustEndNow: () =>
-            mustEndNow(launchesOf(sandbox).some((launchId) => withdrawnLaunches.has(launchId))),
+            mustEndNow(launchesOf(sandbox).some((launchId) => credentialEnds.has(launchId))),
           expectedDbGeneration,
           signal,
         });
@@ -1660,7 +1709,7 @@ export function createWorkerTurnRunner(deps: {
 
     const storageLayout: WorkerStorageLayout = inspected.layout;
 
-    const isCredentialWithdrawn = () => withdrawnLaunches.has(launchId);
+    const credentialEnd = () => credentialEnds.get(launchId);
     const sandboxBindingRef = `sbind_${incarnationId}`;
     const sandboxIntegrationBindingRef = `sibind_${incarnationId}`;
     const harnessInstanceId = `hinst_${randomUUID()}`;
@@ -1887,7 +1936,11 @@ export function createWorkerTurnRunner(deps: {
     }).catch(() => {});
 
     /** What the Sandbox is made from, next to the storage that its reservation chooses. */
-    const sandboxSetup = { imageDigest, policyIntent: workerSupply.policy.intent };
+    const sandboxSetup = {
+      imageDigest,
+      policyIntent: workerSupply.policy.intent,
+      credentialBindings: workerSupply.secretFiles,
+    };
     const nameCreate = (storage: WorkerStorageCarriage) =>
       deriveTurnSandboxCreate(identity, attemptId, { ...sandboxSetup, storage }).requestId;
     const sandboxAllocation = {
@@ -2039,7 +2092,7 @@ export function createWorkerTurnRunner(deps: {
             workerFiles.settle(collectedWorker, {
               // The secrets of earlier Workers are in these values already.
               askHost: { exchange: hosts.objectExchange, checkValues: async () => checkValues },
-              mustEndNow: () => mustEndNow(isCredentialWithdrawn()),
+              mustEndNow: () => mustEndNow(credentialEnd() !== undefined),
               signal,
             }),
           ({ problem }) => (problem ? 'degraded' : 'success')
@@ -2247,7 +2300,8 @@ export function createWorkerTurnRunner(deps: {
           { dataRoot, vault },
           environmentPackage,
           launchAuthority,
-          attemptId
+          attemptId,
+          workerSupply.secretFiles
         );
         const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef, {
           leaseId: attemptId,
@@ -2263,7 +2317,7 @@ export function createWorkerTurnRunner(deps: {
           registration.workerInferenceToken,
           capabilityLoopbackCredential,
           inferenceLoopbackCredential,
-          ...Object.values(workerSecrets.environment),
+          ...workerSecrets.values,
           ...earlierSecrets,
         ];
 
@@ -2273,10 +2327,44 @@ export function createWorkerTurnRunner(deps: {
           {
             capabilityLoopbackCredential,
             inferenceLoopbackCredential,
-            environment: workerSecrets.environment,
+            secrets: workerSecrets.values,
           },
           earlierSecrets
         );
+        const collected = checkValues;
+        const sendSecretFile =
+          (signal: AbortSignal, deliveryDeadlineUnixMs?: number): SendSecretFile =>
+          async ({ slot: slotName, relativePath, body, beforeDelivery }) => {
+            const file = { slot: slotName, relativePath };
+            const { credentialProtection } = await executeTurnTransferObject(
+              hosts.objectExchange,
+              'reference.import',
+              {
+                identity,
+                attemptId,
+                requestId: createNanoHostEffectRequest(
+                  identity,
+                  attemptId,
+                  'reference.import',
+                  file
+                ).requestId,
+                carriage: {
+                  ...file,
+                  sandboxId: incarnationId,
+                  attachmentGeneration: binding.attachmentGeneration,
+                  entryKind: 'file',
+                  executable: false,
+                  byteLength: body.byteLength,
+                  sha256: sha256Text(body),
+                  body,
+                },
+                beforeDelivery,
+                deliveryDeadlineUnixMs,
+                signal,
+              }
+            );
+            return credentialProtection;
+          };
 
         activeRunRecord = {
           turn,
@@ -2293,9 +2381,21 @@ export function createWorkerTurnRunner(deps: {
           withdrawStart: new AbortController(),
           isStarted: false,
           interruptSent: false,
-          interruptedByStop: interruptRequested.has(turnId) || isCredentialWithdrawn(),
+          interruptedByStop: interruptRequested.has(turnId) || credentialEnd() !== undefined,
           instructions: 'starting',
           steer: null,
+          replaceSecretFile: (replacement, beforeSubmit) =>
+            workerSecrets.replaceFile(
+              replacement,
+              sendSecretFile(
+                AbortSignal.any([shutdown, AbortSignal.timeout(SECRET_FILE_ANSWER_MS)])
+              ),
+              beforeSubmit,
+              (value) => {
+                checkValues = withNewSecret(checkValues ?? collected, value);
+                runSecrets.push(value);
+              }
+            ),
           done: runDone.promise,
         };
         activeRuns.set(turnId, activeRunRecord);
@@ -2312,7 +2412,12 @@ export function createWorkerTurnRunner(deps: {
         // 10. Open Harness session. It makes the directory of the Worker and checks out its repository,
         //     so the configuration must still name that repository.
         assertSameSource(source, await readSource());
-        // Opening the session gives the Worker its secrets and starts its program.
+        // The secret files are there before the program starts. Opening the session gives the Worker its
+        // other secrets and starts its program.
+        requireNoPause();
+        await workerSecrets.deliverFiles(
+          sendSecretFile(placementController.signal, placementDeadlineAt)
+        );
         requireNoPause();
         const openAllowanceMs = Math.max(1, placementDeadlineAt - Date.now());
         const sessionOpen = await timed(
@@ -2854,9 +2959,10 @@ export function createWorkerTurnRunner(deps: {
         finalOutcome = 'failed';
         finalError = transcriptProblem;
       } else if (wasInterrupted) {
-        if (isCredentialWithdrawn()) {
+        const ended = credentialEnd();
+        if (ended) {
           finalOutcome = 'interrupted';
-          finalError = CREDENTIAL_WITHDRAWN;
+          finalError = ended;
         } else if (
           unsupportedGatewayFeature &&
           !activeRunRecord.interruptedByStop &&
@@ -2894,6 +3000,7 @@ export function createWorkerTurnRunner(deps: {
         runDone.resolve();
         return;
       }
+      const ended = credentialEnd();
       if (turnStartDispatched) {
         // Once turn.start crossed the Harness boundary, a silent timeout or lost acknowledgement
         // has an unknown execution result: report interrupted, mark attempt unknown, and NEVER
@@ -2917,11 +3024,8 @@ export function createWorkerTurnRunner(deps: {
                   'Worker execution outcome could not be confirmed after turn.start was dispatched.'
                 ),
               };
-        if (isCredentialWithdrawn() && !finalStatusAccepted)
-          finalError = {
-            ...finalError,
-            message: `${CREDENTIAL_WITHDRAWN.message} ${finalError.message}`,
-          };
+        if (ended && !finalStatusAccepted)
+          finalError = { ...finalError, message: `${ended.message} ${finalError.message}` };
         await updateWorkerAttemptOffMain(
           dataRoot,
           {
@@ -2932,9 +3036,9 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         ).catch(() => {});
-      } else if (isCredentialWithdrawn()) {
+      } else if (ended) {
         finalOutcome = 'interrupted';
-        finalError = CREDENTIAL_WITHDRAWN;
+        finalError = ended;
       } else if (interruptRequested.has(turnId)) {
         finalOutcome = 'interrupted';
         finalError = {
@@ -3658,6 +3762,7 @@ export function createWorkerTurnRunner(deps: {
     },
 
     stopWorkersOf,
+    replaceSecretFile,
 
     async captureFile({ turnId, requestId, relativePath, maxByteLength, signal }) {
       const run = activeRuns.get(turnId);

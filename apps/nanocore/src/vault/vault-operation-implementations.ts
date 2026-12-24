@@ -23,14 +23,11 @@ import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import {
   type AuthorityDataRoot,
   evaluateOwnedUserOperation,
-  evaluateProductAuthorization,
   isCanonicalUserActive,
   isCurrentServerPolicyAuthor,
-  readCurrentWorkspacePolicy,
 } from '../auth/operation-authorizer.js';
 import { loadProviderProfiles } from '../config/providers-loader.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
   type AdmittedOperationContext,
@@ -102,6 +99,8 @@ import {
   VaultWithdrawalUnfinishedError,
 } from './vault-storage.js';
 import type { VaultUnlockState } from './vault-unlock-state.js';
+import { type ReplaceSecretFile, replaceSecretBinding } from './worker-secret-bindings.js';
+import { governWorkspaceVaultEffect } from './workspace-vault-policy.js';
 
 const VAULT_UNLOCK_FAILURE_LIMIT = 5;
 const VAULT_UNLOCK_FAILURE_WINDOW_MS = 60_000;
@@ -326,6 +325,7 @@ export function createVaultOperationImplementations(dependencies: {
   readonly coreDb?: AuthorityDataRoot | undefined;
   readonly dataRoot?: string | undefined;
   readonly stopWorkersOf?: StopWorkersOf | undefined;
+  readonly replaceSecretFile?: ReplaceSecretFile | undefined;
   readonly vaultUnlockState?: VaultUnlockState | undefined;
   readonly runtimeConfigManager?: RuntimeConfigManager | undefined;
   readonly policyInterception?: PolicyInterception | undefined;
@@ -520,9 +520,9 @@ export function createVaultOperationImplementations(dependencies: {
     }
   }
 
-  /** Binding delivery/replace/revoke fail closed until off-Main AEP and runtime binding owners compose. */
+  /** Delivery and revocation of one binding fail closed. The start of a Worker delivers its secrets. */
   async function bindingOperation(
-    _action: 'deliver' | 'replace' | 'revoke',
+    _action: 'deliver' | 'revoke',
     _input: {
       workspaceId: string;
       bindingThreadId: string;
@@ -952,142 +952,26 @@ export function createVaultOperationImplementations(dependencies: {
         lineage
       );
     }
-    if (
-      context.kind !== 'public' ||
-      !coreDb ||
-      !dependencies.policyInterception ||
-      (!dependencies.readRuntimePolicy && !dependencies.runtimeConfigManager)
-    ) {
-      throw new OperationError(
-        'vault_request_unavailable',
-        'Reviewed Vault grant issuance requires Policy interception.',
-        503
-      );
-    }
-    const actor = publicOperationActor(context);
-    const userId = actor.userId;
-    const readWorkspacePolicyDoc = () => {
-      const configured =
-        dependencies.runtimeConfigManager &&
-        findWorkspaceConfig(dependencies.runtimeConfigManager.current(), input.workspaceId)?.config
-          .workspace.policy?.mediation;
-      if (configured?.statements.length) {
-        return readCurrentWorkspacePolicy({
-          coreDb,
-          workspaceId: input.workspaceId,
-          policy: configured,
-        });
-      }
-      const runtimePolicy =
-        dependencies.readRuntimePolicy?.() ??
-        dependencies.runtimeConfigManager?.current().openKitConfig.policy?.mediation;
-      return readAdmittedPolicyDocument(coreDb, runtimePolicy);
-    };
-    await context.recheckAdmission?.();
-    const document = readWorkspacePolicyDoc();
-    const policyRevision = policyDigest(document);
-    const authorityRevision = policyDigest({
-      referenceId: selected.referenceId,
-      ownerScope: selected.ownerScope,
-      workspaceId: selected.workspaceId,
-      currentVersion: selected.currentVersion,
-      status: selected.status,
-    });
-    const kernel = evaluateProductAuthorization(
-      coreDb,
-      actor,
-      { kind: 'workspace', workspaceId: input.workspaceId },
-      'vault.admin',
-      true
-    );
-    if (kernel.effect !== 'allow') vaultWorkspaceAccessDenied();
-    const subject = PolicySubjectV1Schema.parse({
-      principal: { kind: 'human', id: userId },
-      onBehalfOf: null,
-      actor: context.actorRef,
-      process: null,
-      credentialKind: actor.kind,
-      responsibleHumanId: userId,
-    });
-    const proposal: PolicyProposal = {
+    return governWorkspaceVaultEffect({ ...dependencies, coreDb }, context, {
       operation: 'vault.grant-issue',
+      right: 'vault.admin',
       workspaceId: input.workspaceId,
-      capabilityCallId: null,
-      resource: {
-        kind: 'container',
-        container: {
-          kind: 'workspace',
-          id: input.workspaceId,
-          owner: { kind: 'workspace', workspaceId: input.workspaceId },
-        },
+      references,
+      lineage,
+      unavailable: {
+        code: 'vault_request_unavailable',
+        message: 'Reviewed Vault grant issuance requires Policy interception.',
       },
-      subject,
-      inputReferences: references,
-      inputAttributes: { contract: POLICY_OPERATION_REFERENCE_INPUT_V1 },
-    };
-    const userCurrent = (id: string) => isCanonicalUserActive(coreDb, id);
-    const authorCurrent = (id: string) =>
-      userCurrent(id) && (id === userId || isCurrentServerPolicyAuthor(coreDb, id));
-    const policyInput: InterceptionInput = {
-      workspaceDb: {
-        scope: 'workspace',
-        dataRoot: coreDb.dataRoot,
-        workspaceId: input.workspaceId,
+      readFacts: async () => {
+        const { referenceId, ownerScope, workspaceId, currentVersion, status } =
+          await readReference();
+        // A secret of another owner needs another decision.
+        if (referenceId !== selected.referenceId || ownerScope !== selected.ownerScope)
+          vaultWorkspaceAccessDenied();
+        return { referenceId, ownerScope, workspaceId, currentVersion, status };
       },
-      document,
-      proposal,
-      authorizationRevision: authorityRevision,
-      resourceSummary: references,
-      ...lineage,
-      authorCurrent,
-      anchorCurrent: (anchor) =>
-        anchor.owner.kind === 'workspace' &&
-        anchor.owner.workspaceId === input.workspaceId &&
-        userCurrent(userId),
-      participantAuthorized: (binding) =>
-        binding.participant.kind === 'deterministic' &&
-        binding.author.kind === 'human' &&
-        authorCurrent(binding.author.id),
-      stillCurrent: () =>
-        !context.signal?.aborted &&
-        policyDigest(readWorkspacePolicyDoc()) === policyRevision &&
-        userCurrent(userId),
-      finalKernel: () =>
-        evaluateProductAuthorization(
-          coreDb,
-          actor,
-          { kind: 'workspace', workspaceId: input.workspaceId },
-          'vault.admin',
-          true
-        ),
-    };
-    const decision = await dependencies.policyInterception.decide(policyInput);
-    if (decision.result !== 'allow') vaultWorkspaceAccessDenied();
-    const beforeSubmit = async () => {
-      await context.recheckAdmission?.();
-      const latest = await readReference();
-      const latestRevision = policyDigest({
-        referenceId: latest.referenceId,
-        ownerScope: latest.ownerScope,
-        workspaceId: latest.workspaceId,
-        currentVersion: latest.currentVersion,
-        status: latest.status,
-      });
-      if (!policyInput.stillCurrent() || latestRevision !== authorityRevision) {
-        vaultWorkspaceAccessDenied();
-      }
-    };
-    const result = await effect(decision.decisionId, beforeSubmit);
-    await dependencies.policyInterception
-      .observe({
-        ...policyInput,
-        stillCurrent: () =>
-          !context.signal?.aborted &&
-          policyDigest(readWorkspacePolicyDoc()) === policyRevision &&
-          userCurrent(userId),
-      })
-      .catch(() => undefined);
-    return result;
+      run: effect,
+    });
   };
 
   /** Withdraws personal reference consent without manufacturing Workspace membership. */
@@ -1476,7 +1360,8 @@ export function createVaultOperationImplementations(dependencies: {
       governReviewedGrantIssue
     ),
     'vault.binding-deliver': async (input, context) => bindingOperation('deliver', input, context),
-    'vault.binding-replace': async (input, context) => bindingOperation('replace', input, context),
+    'vault.binding-replace': (input, context) =>
+      replaceSecretBinding({ ...dependencies, coreDb }, input, context),
     'vault.binding-revoke': async (input, context) => bindingOperation('revoke', input, context),
     'vault.server-mcp-injection-plan-list': async () => {
       const grantIds = await serverMcpGrantIds();
