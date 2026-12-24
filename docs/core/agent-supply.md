@@ -17,8 +17,6 @@ OpenKit needs a stable way to describe what agents are available in a workspace,
 
 The agent catalog is the discovery layer. One selected `AgentManifest` plus one selected nested profile is the authored runtime setup input. Core alone resolves that input into a policy-checked setup and one immutable launch package; a governance backend materializes the package, and a worker-side adapter produces runtime-native launch details.
 
-The supply model must stay open-ended because OpenKit will add agent fields over time for model routing, runtime selection, workspace inputs, MCP and skills, knowledge/context injection, vault references, sandbox policy, observability, and deployment modes.
-
 ## Principles
 
 Agent supply is declared before it is materialized.
@@ -42,16 +40,6 @@ Runtime capability access belongs to `mediation.md`; agent supply may declare wh
 Solidified reusable procedures MUST use Skills as their canonical owner; other reusable understanding belongs in the governed Knowledge Base. Catalog descriptions and selected runtime copies remain metadata or projections, not additional grounding stores. A participant provider binding reuses the applicable supply/capability owner and MUST NOT turn an installed package into trusted NanoCore plugin code or grant it effects.
 
 Agent supply is projected into a workspace-visible catalog by default. Workspace launch bindings and default selections do not filter that inventory. The reusable conversation-target projection separately uses Workspace pins or the selected default; an eligible unpinned Agent remains selectable by an exact Task request.
-
-A workspace may include:
-
-- built-in agents
-- user-installed agents
-- server-owned Agent Manifests projected into the workspace catalog
-- workspace-local setup entries when a future policy allows them
-- organization-provided agents
-- remote or managed agents in future versions
-- disabled or unavailable agents kept for current catalog visibility
 
 Global, server-owned, or built-in Agent Manifest sources may exist, but a workspace-visible catalog is the effective selection surface Core uses for routing work.
 
@@ -81,14 +69,11 @@ Workspace
 
 The catalog should answer:
 
-- what agents exist
-- which agents are enabled
-- which agents are ready, degraded, blocked, or disabled
-- which declared role an agent has (planner, coder, researcher, reviewer, internal), or that no role is declared
-- which profiles or modes are available
-- which capability categories are declared
-- which agent is the default for common routing cases
-- which setup version or setup snapshot produced the current summary
+- which Agents exist, and which of them are enabled
+- whether each Agent is ready, and if not, why
+- which role, profiles and capabilities each Agent declares
+- which Agent is the default
+- which version of the setup this summary comes from
 
 The catalog is a selection surface, not a complete runtime setup object.
 
@@ -102,26 +87,9 @@ The protocol-level `AgentCatalogEntry` and `AgentSummary` records are summaries,
 
 They must not include adapter command lines, environment variables, absolute workspace paths, provider credentials, OAuth state, or runtime config payloads.
 
-Note that "agent kind" on the catalog entry (`AgentCatalogEntry.kind`) is an agent role enum, not a runtime placement or backend kind. Runtime placement and backend kind stay in implementation manifests and are intentionally not projected onto the product-visible catalog entry.
+The kind of a catalog entry is the role of the Agent, never its runtime or its backend. Runtime and backend are not shown in the catalog.
 
-When the authored source declares no role, `kind` is null and product surfaces display the generic Worker label. A runtime name, launch binding or readiness result must not be used to infer a role. Missing role or readiness does not remove supply from the catalog. This nullable summary does not add an authored role field or a durable catalog entity; it is recomputed from current supply and does not survive independently of it. Existing explicitly known role values retain their meaning.
-
-Typical entry areas include:
-
-- stable agent ID
-- display name and description
-- setup reference and version
-- agent kind or role (`AgentCatalogEntry.kind` = planner, coder, researcher, reviewer, internal, or null when not declared; this is the agent role, not a runtime kind)
-- default profile or mode
-- supported profiles or modes
-- capability summary
-- readiness summary
-- sandbox summary
-- permission summary
-- resource summary
-- status and diagnostics summary
-
-These are catalog areas, not a closed field list.
+When the authored source declares no role, `kind` is null and product surfaces display the generic Worker label. A runtime name, launch binding or readiness result must not be used to infer a role. Missing role or readiness does not remove supply from the catalog.
 
 ## AgentManifest
 
@@ -129,44 +97,13 @@ The `AgentManifest` is the sole authored setup source used to initialize and ope
 
 An administrator-published Sandbox template supplies an exact image and environment facts for setup resolution. It confers no permissions; the selected AgentManifest remains the source of governed runtime authority and declares adapter, binaries, requirements and default environment supply. Selecting admitted template supply resolves those requirements rather than creating another authored agent setup or grant source.
 
-It may declare:
-
-- identity and version
-- runtime binding
-- deployment options
-- workspace input contract
-- model and provider wiring
-- MCP, tools, skills, and instruction supply
-- setup-local profiles
-- future knowledge references and injection hints
-- reserved top-level Vault reference fields. Nested credential declarations and Workspace credential bindings already resolve. They are not these reserved fields.
-- capability declarations
-- permission and approval requirements
-- sandbox expectations
-- readiness requirements
-- lifecycle hints
-- resource limits
-- observability declarations
-- composition hints
-- adapter extension namespaces
-
-These are open catalog areas. This document intentionally does not enumerate all fields.
+It may declare the runtime, the inputs from the Workspace, the models, Tools, Skills and instructions, the profiles, the required capabilities, permissions and approvals, the Sandbox expectations and the resource limits. This list is open; the configuration schema owns the exact fields.
 
 ## AgentProfile
 
 An `AgentProfile` is an optional setup-local profile for selecting behavior inside one `AgentManifest`.
 
-Examples:
-
-- default coder
-- reviewer
-- researcher
-- planner
-- browser operator
-- test runner
-- subagent
-- handoff target
-- tool-oriented agent
+Examples are a coder, a reviewer, a researcher and a planner.
 
 Profiles can declare or reference behavior-oriented settings such as instructions, model preference, Skill and MCP lists, capability requirements, or routing hints. A profile may extend only stable-ID behavior lists that its manifest explicitly marks composable and only with resources from the composed catalogs; it cannot add runtime, network, credential, policy, or backend authority.
 
@@ -177,22 +114,6 @@ If an `AgentManifest` does not declare profiles, Core treats it as one implicit 
 ## Capability Catalog Areas
 
 The catalog should summarize capability needs without authorizing them or routing capability calls.
-
-Capability areas may include:
-
-- LLM access
-- MCP or tool access
-- filesystem access
-- shell access
-- browser access
-- network access
-- knowledge read or write access
-- vault reference use
-- artifact production
-- approval support
-- interrupt support
-- resume support
-- long-running work support
 
 Capability is separate from permission, sandbox, and agent capability routing. An agent can declare that it is capable of shell execution while permission policy denies shell use, sandbox policy prevents access to specific paths, and the agent capability gateway projection withholds external capability routes.
 
@@ -215,17 +136,6 @@ unknown
 These five states are the internal vocabulary used during Agent Manifest resolution. Product-visible protocol records project only a readiness and health summary under the protocol owner rather than adopting this internal enum.
 
 Readiness should explain what was checked and what the user or system can do about failures.
-
-Examples:
-
-- runtime binary missing
-- provider instance unresolved
-- provider credential not granted
-- MCP server unavailable
-- workspace input missing
-- sandbox backend unavailable
-- adapter version incompatible
-- setup schema version unsupported
 
 ## Resolution
 
@@ -259,15 +169,15 @@ Core should be able to explain which setup source and resolution inputs produced
 
 ## Workspace Repository Supply
 
-In this section, "catalog" means the Workspace data source catalog at `config/data-sources.jsonc` under the Workspace scope tree.
+A person who may configure an active Workspace can attach one public repository to it and refresh the attached commit. That person names the repository and either a branch or its default branch.
 
-A person with current `workspace.configure` can attach one public GitHub repository in an Active Workspace and refresh its pin. The caller confirms the HTTPS repository and either a named branch or the repository's default branch. NanoCore reads that exact ref without credentials, follows no redirects, and uses only the resulting full commit as the immutable locator. No repository tree is read at attachment. Other hosts, tags, private repositories, and arbitrary Git revisions are outside this operation.
-
-`workspace.repository-supply` owns this reviewed Workspace configuration change. Its compare-and-set revision is the existing catalog file revision, or null for an absent file. It admits an empty catalog or the single entry that it owns. The reserved `workspace-repository` row carries the `openkit.workspace-repository` extension with value 1. The public read projects only the bounded state of this entry to a caller with `workspace.configure`. An existing operator-authored catalog or an attempt to change the attached repository URL requires the operator configuration path. The operation uses the catalog file owner's validation, atomic save and redacted authority Audit. A changed public commit is an audited locator change. Audit can include the new public commit. Before saving an attachment, Core rejects source Policy it cannot prove for future Turns. Core also checks the generic Agent selected by User, Workspace or Server defaults. Without a default, Core requires one unambiguous generic Agent. The effective Agent and Workspace sandbox grants must admit HTTPS Git read on the repository for the Worker Git binary. The preflight recognizes the stock Git read rules, the corresponding repository-specific rules and a REST read-write grant. Only the exact saved catalog is eligible for scoped activation. A save whose Audit or activation cannot be confirmed reports the observed outcomes and requires inspection before resubmission. No automatic retry follows an uncertain outcome.
-
-For Worker admission, an explicit Agent input keeps its existing selection. When a generic Agent has no authored Workspace inputs, the attached entry is its default remote worktree. Admission pins the complete catalog-entry digest in the existing remote root identity. Dispatch must prove the same entry digest, commit, and current source Policy before starting the Worker. A pin advanced while a Turn waits cannot replace its original input. The existing Worker network Policy still controls clone and fetch. Repository supply gives no credential, network grant, or publication authority. If later Policy blocks the attachment, an operator can remove the marked entry in Settings → Configuration and reload configuration. The user can then start new work without the repository.
-
-This is ordinary Workspace configuration, with no Workspace state transition. Under the [lifecycle contract](lifecycle-contract.json), admission uses premise PM1 (Core serializes current authority, admission, and revocation) and protocol L0 (local persistence, blob pinning, and cross-database ordering). Closure and generations use Workspace transitions W4 (Active to Archiving), W5 (Archiving to Archived), W6 (Archived to Active), W7 (Archived to Restoring), and W8 (Archived to Deleted). Any subsequent Worker start remains under Turn transition T1 (Queued to Running) and protocol P2 (Sandbox and Volume lifecycle).
+- Core MUST read the repository without credentials and MUST store the exact commit, not a name that can move.
+- The attachment MUST NOT give a credential, a network grant or the right to publish. The network rules of the Agent and of the Workspace still decide whether a Worker can fetch the repository.
+- Core MUST refuse an attachment that it cannot prove usable under the current source rules and for the Agent that would use it.
+- The attachment MUST NOT replace a catalog of data sources that an operator wrote.
+- Each change of the attachment or of its commit MUST have an Audit record.
+- When Core cannot confirm that a change was recorded or took effect, it MUST report what it observed and MUST NOT repeat the change by itself.
+- An Agent without its own Workspace inputs gets the attached repository by default. A Turn MUST keep the commit that it was admitted with, also when the attachment changes while the Turn waits, and Core MUST prove that commit and the current source rules again before the Worker starts.
 
 ## Extension Namespaces
 
@@ -287,14 +197,3 @@ The current manifest schema is validated strictly. Unknown or unsupported author
 - Launch-time capability availability MUST be the intersection of authored requirements and selected runtime adapter and image proof; missing required proof MUST block readiness, and optional unproven capability MUST remain unavailable.
 - Server, Workspace and plugin catalogs may supply only HTTP endpoints for managed Model Context Protocol (MCP) servers. Retained standard input/output (stdio) declarations and versions remain readable and inactive. Local entries still shadow shared entries with the same identity.
 - Agent supply MUST NOT create a direct or runtime-native MCP execution route for NanoCore-managed supply; that supply belongs to the governed capability plane owned by `mediation.md`. This rule does not govern worker-owned in-Sandbox configuration. External routing follows [Sandbox](sandbox.md). [Mediation](mediation.md#routing) owns Gateway mediation and the separately authorized REST exception. Such a grant creates no NanoCore-managed supply route.
-
-## Relationship To Other Docs
-
-- `docs/core/core-concepts.md` owns canonical concept definitions.
-- `docs/core/runtime-model.md` owns execution semantics.
-- `docs/core/runtime-model.md` owns runtime continuity.
-- `docs/core/mediation.md` owns operation invocation, mediation points, runtime capability access, gateway projection, routing, capability-call `UsageRecord` production, and audit metadata.
-- `docs/core/evidence.md` owns system-wide measurement policy, cross-producer aggregation, and cost projection.
-- `docs/core/policy.md` owns authorization.
-- `docs/core/sandbox.md` owns execution isolation.
-- `docs/core/knowledge.md` owns reusable knowledge and context injection.

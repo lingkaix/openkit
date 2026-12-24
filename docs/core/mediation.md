@@ -51,7 +51,7 @@ Gateway interception MUST use the common NanoCore mediation contract: providers 
 
 ## Operation
 
-When a resource family is cut over, the accepted target applies. Built-in worker MCP Tools and internal-role Tools are derived from the one semantic definition of the public operation and execute through its invocation seam. Trusted entry assembly and worker supply assembly keep capability admission and their immutable selections. Actor, execution lineage, entry scope, the private Turn, and command identities an owner derives come from the invocation context. The model-facing schema omits those bound fields. A conflicting argument is rejected before any effect. This document owns that semantic definition and invocation procedure.
+Built-in worker MCP Tools and internal-role Tools are derived from the one semantic definition of the public operation and execute through its invocation seam. Trusted entry assembly and worker supply assembly keep capability admission and their immutable selections. Actor, execution lineage, entry scope, the private Turn, and command identities an owner derives come from the invocation context. The model-facing schema omits those bound fields. A conflicting argument is rejected before any effect. This document owns that semantic definition and invocation procedure.
 
 ## Enforcement Points
 
@@ -77,25 +77,11 @@ Timeout, malformed result, unavailability, and an open participant circuit MUST 
 
 An unauthorized transform, participant disclosure, Policy widening, or credential injection MUST be refused before release. Changed proposals, revisions, or participant bindings MUST invalidate prior assessments and approvals. Immutable historical decisions remain evidence, not current grants. Observe and advise MUST never become authorizing results. Deferred post-success Policy reactions do not authorize a present effect.
 
-Permission checks should happen at enforcement points.
-
-Examples:
-
-- centralized Workspace access resolution before a Workspace-addressed handler reads or mutates state
-- app API command handler
-- Core scheduler
-- agent adapter
-- agent capability gateway projection
-- runtime mediation boundary
-- vault access boundary
-- filesystem operation boundary
-- sandbox startup boundary
-
 The same policy decision may be enforced at multiple layers. Sandbox enforcement is still valuable even when permission policy already denies an action. Inside its Sandbox a worker has full permission; approval and audit apply to Gateway-mediated interaction with external systems at the Sandbox boundary and the Gateway, not to in-Sandbox tools or configuration, and native runtime permission prompts are not part of the permission model. Storage and network containment still apply at the Sandbox boundary. External routing follows [Sandbox](sandbox.md). [Routing](#routing) below owns the managed-supply route and REST exception; each crossing still requires its current Policy decision. Admission of that class does not exempt an action from policy-required approval or audit.
 
 ## Capability Mediation Boundary
 
-A capability mediation component projects selected Core capability services into a worker environment when the runtime cannot call those services directly. Another adapter may exist. This sentence does not assert that every adapter exists.
+A capability mediation component projects selected Core capability services into a worker environment when the runtime cannot call those services directly.
 
 The component is communication substrate, not the agent runtime, worker-control path, or business-logic owner.
 
@@ -128,23 +114,7 @@ A capability mediation responsibility is not a worker-control owner and not a wo
 
 `CapabilityCall` is a conceptual record for one call through an agent capability route or gateway projection.
 
-Typical record areas include:
-
-- workspace ID
-- thread ID
-- turn ID
-- Worker launch ID
-- capability ID or route
-- request ID
-- upstream provider or service summary
-- vault reference IDs used, if any
-- transformer pipeline summary
-- usage summary
-- status
-- stable error code when failed
-- timestamps
-
-These are model areas, not a complete field list.
+The record names the work that caused the call, the capability, the upstream service, the measured usage, the outcome and the time. Where a stored secret was used, it names only the reference of that secret.
 
 The closed terminal `CapabilityCall` status vocabulary is:
 
@@ -170,42 +140,19 @@ Product-visible capability calls MUST produce or be referenced by item-backed ev
 
 Infrastructure capability calls MAY be recorded only as capability call, usage, and audit records.
 
-Examples of infrastructure calls include knowledge retrieval routing, internal provider health checks, gateway metadata lookup, and transformer pipeline setup.
-
 This rule keeps user-visible history in the item log while allowing high-volume infrastructure calls to remain out of the conversation transcript.
 
 ## Gateway Projection
-
-The unified gateway is the target implementation projection for agent capabilities.
 
 The gateway provides stable local or protocol-level endpoints for LLM, MCP, tool, network, context, and credential-mediated calls while Core retains routing, policy, metering, audit, and rate-limit control.
 
 The MCP Gateway contacts catalog servers over Streamable HTTP only. It never starts a stdio child, including for administrator discovery or a previously prepared call. Retained grants and history confer no authority to redirect a binding to a replacement endpoint.
 
-In local deployments, the gateway may be a Core-local service, loopback endpoint, adapter hook, or in-process provider dispatcher.
-
-In container or remote deployments, the gateway may be projected into the agent environment through a network proxy, runtime adapter, or managed service.
-
 Capability projection is independent from worker control. A direct worker-control connection MUST NOT imply that any capability route exists, and a capability gateway MUST NOT become a control relay.
-
-Agents should depend on stable capability routes, not provider-specific routing logic.
 
 ## Routing
 
-Agent capability routing may consider:
-
-- workspace policy
-- agent supply declarations
-- model profile
-- MCP or tool catalog entry
-- network target
-- requested context source
-- user or automation identity
-- sandbox mode
-- cost or usage budget
-- provider health
-
-Agents should see stable local or protocol-level endpoints instead of provider-specific routing logic.
+Agents see stable local or protocol-level endpoints instead of provider-specific routing logic.
 
 NanoCore-managed supply and the upward interface remain Gateway-mediated; separately authorized non-LLM REST grants retain their existing network and credential contracts.
 
@@ -229,8 +176,6 @@ Every internal-role Tool has one governed canonical semantic ID and the same mec
 
 The following canonical verbs have these meanings; this is not an exhaustive list of accepted operation IDs: `search` returns bounded candidates; `read` resolves one exact target or source; `create` creates a schema-defined resource; `update` changes an exact resource under its owner's preconditions; `delete` requests the owner's explicitly defined removal or retirement; `start` requests an explicit mode handoff; `propose` submits a candidate for authoritative acceptance; `dispatch` requests execution admission; `respond` answers one exact owned request; `cancel` requests termination through the owning control contract; `request` creates an owned attention request; and `report` submits a state claim to its owner. Broad verbs such as `manage`, `execute`, `act`, `mutate`, and `send_message` MUST NOT conceal target, effect, delivery, or authority. A transaction operation may use `dispatch` only for a closed owner-defined typed transaction, never arbitrary commands or executable code.
 
-The Knowledge Manager's `knowledge.notebook-workspace.update` is a narrowly owned exception for interpreted command text over a private unpublished virtual notebook. Its code-owned command set has no host process, host filesystem, network, credentials or general interpreter access. `knowledge.notebook.update` separately requests the exact-base notebook publication under current authority. Both use their resource owner's bounded schemas; neither grants generic shell execution or widens other internal roles.
-
 Internal capability implementations MUST preserve the admitted Core contract for schema, effect, scope, and required confirmation. Implementation selection MUST NOT widen internal-role eligibility.
 
 A namespace is an organizational and semantic boundary, not a capability hierarchy. Admission of one exact ID grants neither sibling IDs, a wildcard prefix, other resources in the domain, nor authority over any concrete target.
@@ -239,9 +184,7 @@ One canonical Tool ID MUST retain one semantic contract wherever it is reused. A
 
 Tool projection MUST preserve canonical semantic identity and exact implementation evidence. Provider-facing names grant no identity or authority.
 
-Until a resource family is cut over, trusted server code creates Tool closures bound to the authenticated actor and exact role, scope, audience, budget, confirmation, credential, and delegation context required by existing owners. The model may provide only schema-admitted operation arguments and MUST NOT supply or widen those bound authority facts.
-
-When that resource family is cut over, the accepted target in [Operation](#operation) applies.
+Trusted server code binds every internal-role Tool to the authenticated actor and exact role, scope, audience, budget, confirmation, credential, and delegation context required by existing owners. The model may provide only schema-admitted operation arguments and MUST NOT supply or widen those bound authority facts.
 
 Every concrete call MUST be reauthorized against current Core state by its command or resource owner. Tool presence means permission for the model to request an operation, not proof that the request is authorized, within budget, current, audience-safe, successfully applied, or settled.
 
@@ -257,32 +200,17 @@ Tool admission is created when trusted entry-path resolution selects the exact o
 
 Missing factories and alias collisions fail closed before provider projection. Stale, denied, conflicted, unavailable, unknown, or recovery-required calls return the owning typed result when safe, and dependency failure MUST NOT widen admission, expose restricted-resource existence, or infer success.
 
-Acceptance requires exact-ID selection, stable order, one-to-one provider aliases, per-call reauthorization, typed present-but-refused results, final publication recheck, and restart reconstruction without a durable Tool-set record.
-
-The capability boundary explicitly rejects wildcard grants, namespace-derived authority, model or user Tool registration, a broad permanent model-visible catalog, opaque universal environment Tools, per-message Tool selection, decode-time masking or provider Tool-choice controls as permission boundaries, provider aliases as authority, Tool presence as authorization, raw internal failures in model context, and durable Tool-set authority. These rejected mechanisms have no lifecycle because they do not exist; any future admission requires a separately accepted owner and predicate.
+The capability boundary explicitly rejects wildcard grants, namespace-derived authority, model or user Tool registration, a broad permanent model-visible catalog, opaque universal environment Tools, per-message Tool selection, decode-time masking or provider Tool-choice controls as permission boundaries, provider aliases as authority, Tool presence as authorization, raw internal failures in model context, and durable Tool-set authority.
 
 ## Transformer Pipeline
 
-The agent capability path may apply transformations before or after an upstream call.
-
-Examples include:
-
-- model route normalization
-- request redaction
-- secret reference resolution
-- prompt or context assembly
-- response filtering
-- artifact extraction
-- usage normalization
-- provider error normalization
+The agent capability path may change a request before an upstream call and a response after it, for example to choose the model route, to redact, to resolve a secret reference or to normalize usage and errors.
 
 Transformer decisions should be auditable without leaking secret values or sensitive provider-native payloads.
 
 ## Rate Limits And Budgets
 
-The gateway projection is the natural enforcement point for capability rate limits, usage budgets, provider quotas, and cost controls.
-
-An owner states any omitted rate or budget control in that owner's contract. The call model keeps enough ownership context for a later control.
+The gateway is the enforcement point for capability rate limits, usage budgets, provider quotas and cost controls. Where such a control does not exist, the contract of its owner says so.
 
 `Budget` is an authored limit on measured consumption inside one attributable scope, such as one capability route or one Turn. A Budget names its scope, its unit, and its limit. It uses the units and the attribution that [Evidence](evidence.md#usage-and-metering) owns. Core MUST NOT evaluate a Budget in one unit against a measurement in another unit.
 
@@ -296,7 +224,7 @@ An exhausted Budget does not change accepted results. More work needs a new deci
 
 Bind the authenticated repair role, original actor, model call and attempt to a [kernel execution step](storage.md#server-storage-owners) at entry. Use the Gateway planner, final Policy and Vault checks, and a kernel-accessible credential. Reserve the applicable call allowance atomically across callers before provider contact. Complete or inspect this invocation using kernel Audit and steps even when Thread, Turn, capture and Server work storage are unavailable. Ordinary calls keep their work-owned evidence.
 
-For v0.2.0, the `repair.model-call` v1 kernel Policy grant is the repair allocation. Its scope is Server, its unit is one model Call and its window is the UTC day. The limit defaults to 10. An administrator can change it through a governed Policy edit. Use the grant's existing Policy approval and its Audit record.
+The `repair.model-call` Policy grant of the kernel is the repair allocation. Its scope is Server, its unit is one model Call and its window is the UTC day. The limit defaults to 10. An administrator can change it through a governed Policy edit. Use the grant's existing Policy approval and its Audit record.
 
 In one kernel write transaction, recheck the current grant, count committed Server repair reservations in the current UTC day, and, if capacity remains, commit the existing `reserve` step under the original repair entry for that invocation and attempt. The first committed reservation authorizes exactly one Provider contact. After a lost ACK, inspect the original step. Replay uses the original result and authorizes no additional contact. Refuse contact when authority or available allowance cannot be proved.
 
@@ -323,13 +251,3 @@ Only the repair role may use this kernel evidence path. A denial makes zero prov
 ## Agent Capability vs Feature Discovery
 
 Feature discovery may report which server or client features are available. Despite sharing the word "capability", feature discovery is distinct from agent capabilities and does not route, supply, meter, rate-limit, or mediate privileged worker calls.
-
-## Related Docs
-
-- `docs/core/core-concepts.md`
-- `docs/core/communication.md`
-- `docs/core/vault.md`
-- `docs/core/evidence.md`
-- `docs/core/policy.md`
-- `docs/core/sandbox.md`
-- `docs/core/agent-supply.md`

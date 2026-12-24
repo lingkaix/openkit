@@ -27,7 +27,7 @@ Audit gives Core a durable way to answer safety, debugging, review, and governan
 - Core owns the durable audit projection even when adapters, bridges, gateways, or agents attach audit metadata.
 - Audit should store references, summaries, hashes, stable IDs, or redacted excerpts rather than secret values or unrestricted raw payloads.
 - Audit should be queryable without becoming a second user conversation log.
-- Missing audit producers in early implementations must be explicit scope limits, not ambiguous product promises.
+- A class of auditable activity that has no audit record is stated as a limit. Audit is never silently presented as complete.
 
 ### Audit Boundary
 
@@ -71,41 +71,11 @@ Security events are audit events. This document does not list their names or fie
 
 Adapters, bridges, gateways, and agents may attach audit metadata, but Core owns the durable audit projection.
 
-If an implementation intentionally omits a class of audit event, it should document that omission in product scope rather than silently presenting audit as complete.
-
 ### AuditEvent
 
 `AuditEvent` is the conceptual record for auditable activity.
 
-Minimum stable areas include:
-
-- audit event ID
-- `protocolVersion`
-- workspace ID
-- stable actor reference when an actor exists
-- non-secret authenticated credential kind and credential record id when available
-- subject reference when the affected subject differs from the actor
-- `category`
-- action
-- resource summary
-- outcome
-- `severity`
-- `summary`
-- timestamp
-- request ID when available
-- optional thread ID
-- optional turn ID
-- optional item ID
-- optional agent ID
-- optional Worker launch ID
-- optional capability call ID
-- optional permission decision ID
-- optional invitation or membership ID
-- optional error code
-
-For a command-initiated Assistant inference call, an available command request ID is retained in the AuditEvent request ID even when the CapabilityCall per-invocation request ID is null; a Turn link does not replace that available audit value.
-
-These are model areas, not a complete field list.
+It names the Workspace, the actor, the affected subject when that is somebody else, the kind and identity of the credential, the action, the affected resource, the outcome and the time. It links the request, the work and the decision that caused the action when they exist. The [Protocol](protocol.md) contract owns the exact fields.
 
 ### Audit Data Safety
 
@@ -115,17 +85,17 @@ An execution substrate's private epoch identity, process identifiers, roots, soc
 
 Audit should store references, summaries, hashes, stable IDs, or redacted excerpts where needed.
 
-An audit actor uses the `ActorRef` semantics from `docs/core/identity.md`. Display names and email addresses may appear only as redacted point-in-time summaries; they are not durable actor identifiers. The optional `authentication` summary retains `credentialKind` (`local`, `session` or `token`) and a nullable `credentialId`. The id identifies the presented access Token or canonical authentication Session record. If session authentication supplies no canonical Session record id, an available resolved administrative Token id is retained; otherwise the id is null. A local identity uses null. Actor identity does not replace credential identity: incident review must still identify actions made through a revoked credential. The summary contains no entry channel, secret material, authorization headers, cookies, Token hashes, or invitation secrets. Historical credential identity grants no authority and remains historical during Workspace export and import.
+An audit actor uses the `ActorRef` semantics from `docs/core/identity.md`. Display names and email addresses may appear only as redacted point-in-time summaries; they are not durable actor identifiers. The record also names the kind of the presented credential and, when the credential has a record, its identity. Actor identity does not replace credential identity: incident review must still find the actions that were made through a revoked credential. The record contains no secret material, header, cookie, Token hash or invitation secret. A credential identity in the history grants no authority, also after a Workspace export and import.
 
 ### Audit Source Of Truth
 
 `docs/core/storage.md` owns persistence and source-of-truth placement. Audit owns the semantic projection, query, filtering, and retention requirements independently of the storage mechanism.
 
-Record required redacted boot phase, readiness and Vault-administration attribution in the surviving kernel Audit envelope. There is no separate boot or Vault-administration Audit table. The communication owner's immutable pairing or revocation fact commits with the binding decision. That fact is the durable relay intent. After a lost relay acknowledgement, submit the same redacted envelope under the original event ID. The kernel appends it once, returns the original result on an exact replay and refuses conflicting content under that ID. Scan relayed facts in kernel append order and expose relay lag. Relay availability does not decide binding currentness.
+The start of the Server, its readiness and the administration of the Vault are recorded in the Audit of the kernel, which survives the loss of the other stores. A pairing or its revocation commits together with the record that Audit later receives. Audit receives that record once: a repeat with the same content returns the first result, and different content under the same identity is refused. A delay of this delivery is visible, and it never decides whether the pairing is current.
 
 For a [governed repair call](mediation.md#governed-repair-calls), record admission through the existing `permission.decision` event and link its PermissionDecision. The kernel `reserve` step records the committed repair-call reservation under the original repair entry. Keep a Policy allow, a refusal for insufficient allowance, and a Provider call distinct.
 
-Register `repair.model-call` v1 as the terminal Audit action in category `capability` and use the existing Audit envelope and step carriage. Record the original actor, trusted role, attempt and step, authorization reference, redacted route, and observed usage. Deduplicate by invocation and stage and compare content on replay. Use the existing outcomes `succeeded`, `failed`, `denied`, `cancelled`, or `unknown`. If provider contact may have occurred and deciding evidence is insufficient, record `unknown`.
+Audit the outcome of the repair call with its original actor, trusted role, attempt, authorization, redacted route and observed usage. A repeat of the same record has no second effect. If provider contact may have occurred and deciding evidence is insufficient, record `unknown`.
 
 When a close permits scoped abandonment, record the actor, original attempt, proven fences, surviving exclusions, waived handoffs, and residual costs or effects.
 
@@ -170,17 +140,7 @@ OpenKit needs to explain resource consumption across agent work without confusin
 
 `UsageRecord` is the conceptual record for measured consumption.
 
-Typical ownership areas include:
-
-- workspace ID
-- thread ID
-- turn ID
-- item ID
-- capability call ID
-- agent ID
-- Worker launch ID
-
-Concrete usage schema fields belong in protocol specs and audit or usage specs, not in this core concept document.
+It carries the narrowest work, Agent and call that the producer can prove.
 
 `System-wide measurement` means an observed quantity of runtime, storage, network, or capability consumption recorded in an explicit unit with available work attribution.
 
@@ -188,25 +148,13 @@ Concrete usage schema fields belong in protocol specs and audit or usage specs, 
 
 `Aggregation` means combining compatible measured units across attributable scopes without changing their meaning or losing their source lineage.
 
-`Cost projection` means a derived estimate that applies explicit pricing or allocation rules to measured usage. It is not an independent source-of-truth record, and a provider-reported monetary value such as USD does not by itself constitute a full cost projection.
+`Cost projection` means a derived estimate that applies explicit pricing or allocation rules to measured usage. It is not an independent source-of-truth record, and a provider-reported monetary value such as USD does not by itself constitute a full cost projection. A report keeps the measured units visible and labels every derived cost.
 
 ### Usage Metering
 
 Agent-capability-mediated calls are the current owner boundary for OpenKit usage records.
 
 The gateway projection should be able to explain what resources were consumed by a capability call and which workspace, thread, turn, item, agent, and Worker launch caused that consumption.
-
-Agent capability usage units should be explicit.
-
-Common agent capability units include:
-
-- tokens
-- requests
-- bytes
-- tool calls
-- capability calls
-- network requests
-- provider-native billable units
 
 Provider-native units may be preserved under extension namespaces, but normalized units should be available for product surfaces.
 
@@ -251,14 +199,6 @@ Metering does not store secret values, raw provider payloads, unrestricted file 
 - Retries and replay MUST NOT double count the same measured consumption when the producer declares an idempotent identity.
 - New measurement families SHOULD preserve attribution to workspace, thread, turn, item, Worker launch, capability call, user, automation, or external effect when those scopes are provable.
 
-### Metering Abstract Realization Notes
-
-An implementation may use one shared durable usage ledger for gateway and non-gateway producers, provided every producer preserves its own category, unit, source, attribution, and idempotent identity.
-
-System-wide reporting may aggregate compatible records by workspace, actor, workflow lineage, capability, provider, or time window. Reports should keep raw measured units inspectable and label every derived cost or allocation separately.
-
-Budget enforcement should consume accepted measurements through a policy boundary. It should not mutate historical quantities or turn estimated cost into observed usage.
-
 ## Capture Coverage
 
 The resolved effective capture setting is fixed at Turn admission, before any work governed by that setting starts. A later change of the setting takes effect at the next Turn. An already-started Turn is never interrupted for an ordinary capture-setting change, and no mid-Turn interrupt path for that change exists or may be introduced. Capture Coverage defaults to on under [Storage](storage.md#agent-data-retention-and-deletion). The admission-time pair MUST be stored on the control-store Turn record owned by [Storage](storage.md#source-of-truth).
@@ -272,34 +212,3 @@ The resolved setting is a system-level effective setting resolved across `server
 Operational telemetry is optional, potentially incomplete diagnostic information; it never becomes product state, permission, audit or acceptance authority ([Architecture](architecture.md#observation-and-agent-assisted-improvement)). Telemetry is never an authority for work state. Execution history retains lifecycle timing, outcomes and failed checks through the existing work-data owners; operational spans are projections of those facts, journal correlation identifiers grant no execution, access or cleanup authority, and telemetry loss cannot erase work history or determine retry ([Fault Tolerance](fault-tolerance.md#durable-execution)).
 
 Runtime-private task graphs, retries, and telemetry remain private unless an owning document promotes a stable projection ([Core Concepts](core-concepts.md#turn), [Runtime Model](runtime-model.md#turn)). Execution metadata belongs on the turn, original admission, item payloads, artifact records, approval records, or implementation telemetry ([Runtime Model](runtime-model.md#turn)). Dropping or disabling the diagnostic sink changes no retained work record, and product work remains functional when telemetry capture is disabled, local diagnostic files are deleted, a Collector is absent, or export fails.
-
-## Relationships To Other Core Aspects
-
-`mediation.md` owns the capability gateway boundary, provider and tool usage production, and the gateway's obligation to produce usage and audit metadata for a `CapabilityCall`. This document owns `UsageRecord`, capability-call usage units and attribution, system-wide aggregation with other producers, every cost projection derived from them, and the `AuditEvent` accountability projection and action history.
-
-`protocol.md` owns Turn lifecycle and stream semantics, while this document owns Capture Coverage and its admission-time fixing.
-
-`runtime-model.md` and `sandbox.md` own execution and isolation lifecycles that may produce runtime measurements and audit events.
-
-`storage.md` Layer 1 owns persistence, source-of-truth placement, retention classes, retention windows, and deletion of these records; this document owns only measured storage consumption and the semantic record definitions.
-
-`communication.md` and `mediation.md` own network and external-call semantics; this document owns only measured consumption and audit projections derived from those effects.
-
-`policy.md` owns authority and `PermissionDecision`. Budget enforcement is a Policy projection over measured usage and is not a Metering decision. `mediation.md` owns the `Budget` term and its enforcement boundary.
-
-## Related Docs
-
-- `docs/core/core-concepts.md`
-- `docs/core/architecture.md`
-- `docs/core/fault-tolerance.md`
-- `docs/core/runtime-model.md`
-- `docs/core/work-model.md`
-- `docs/core/protocol.md`
-- `docs/core/communication.md`
-- `docs/core/storage.md`
-- `docs/core/identity.md`
-- `docs/core/policy.md`
-- `docs/core/vault.md`
-- `docs/core/mediation.md`
-- `docs/core/sandbox.md`
-- `docs/core/knowledge.md`
