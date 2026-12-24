@@ -151,14 +151,16 @@ async function installWorker(host: OutsideHost, { work, beforeCore, afterCore }:
     const { packagePath, contextRoot } = workerSessionInputPaths(String(body.launchId));
     // No container mounts anything here, so what is below /openkit and /workspace is in this directory.
     const here = (path: string) => join(sandboxRoot, path.slice('/openkit/'.length));
-    for (const { path, bytes } of host.given) {
+    // Core gives the files of a Turn once, before the session opens. The software removes them at the end.
+    const isOpening = command.operation === 'session.open';
+    for (const { path, bytes } of isOpening ? host.given : []) {
       if (!path.startsWith(`${body.launchId}/`) || bytes.byteLength === 0) continue;
       const file = join(sandboxRoot, 'sessions', path);
       await mkdir(dirname(file), { recursive: true });
       await writeFile(file, bytes.toString('utf8').replaceAll('"/workspace', `"${directory}`));
     }
-    await mkdir(here(contextRoot), { recursive: true });
-    if (command.operation === 'session.open') {
+    if (isOpening) {
+      await mkdir(here(contextRoot), { recursive: true });
       // The stand-in Host keeps the directory of the work, and reads the changed files from there.
       const kept = standIn();
       if (kept.disposition !== 'succeeded') return kept;
