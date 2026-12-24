@@ -769,10 +769,10 @@ async function readListedPageOrigins(input: {
   const paths = Object.keys(objects).filter(
     (path) => !path.startsWith('@sources/') && !['index.md', 'log.md'].includes(basename(path))
   );
-  const [listed = []] = await readNotebookOrigins(notebook, input.identity, [
+  const [listed] = await readNotebookOrigins(notebook, input.identity, [
     { before: null, after: input.revision, paths },
   ]);
-  const origins = new Map(listed.map(({ path, after }) => [path, after]));
+  const origins = new Map((listed?.texts ?? []).map(({ path, after }) => [path, after]));
   return paths
     .map((path) => ({ path, origins: origins.get(path) ?? NO_WORK }))
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -844,10 +844,11 @@ async function readPinnedNotebookPage(input: {
   for (const revision of revisions) {
     const content = (await notebook.readContentAsync(revision, [path]))[path];
     if (content === undefined || pageDigest(content) !== input.contentDigest) continue;
-    const [listed = []] = await readNotebookOrigins(notebook, input.identity, [
+    const [listed] = await readNotebookOrigins(notebook, input.identity, [
       { before: null, after: revision, paths: [path] },
     ]);
-    return { content, origins: listed.find((item) => item.path === path)?.after ?? NO_WORK };
+    const text = listed?.texts.find((item) => item.path === path);
+    return { content, origins: text?.after ?? NO_WORK };
   }
   return { content: null, origins: null };
 }
