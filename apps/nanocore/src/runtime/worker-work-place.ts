@@ -266,7 +266,12 @@ export async function selectWorkerPlace(
 
   if (choice?.kind === 'selected') {
     const binding = await bindingOf(choice.storageRef);
-    if (binding?.state !== 'idle')
+    // New work in the storage of another person waits for the shared Worker environment. The answer
+    // is the one for storage that is not there, so it tells nothing about the work of that person.
+    const isOwn = binding?.contributors.every(
+      (one) => one.responsibleUserId === input.responsibleUserId
+    );
+    if (binding?.state !== 'idle' || !isOwn)
       throw new OperationError(
         'worker_storage_unavailable',
         'Requested Worker storage is unavailable.',
