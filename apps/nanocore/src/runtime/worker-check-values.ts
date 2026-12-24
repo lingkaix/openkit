@@ -17,6 +17,7 @@ import {
   getVaultReferenceOffMain,
   listVaultGrantsOffMain,
   listVaultInjectionPlansOffMain,
+  listVaultInjectionReceiptsOffMain,
   listVaultUseRecordsOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
@@ -199,7 +200,12 @@ async function readSecrets(
       ]);
       // A program got the version that was current when it asked, and mostly it asked more than once.
       const versions = isAsked ? await versionsGiven(dataRoot, owner, planId) : [];
-      if (isAsked && versions.length === 0) continue;
+      if (isAsked && versions.length === 0) {
+        const receipts = await listVaultInjectionReceiptsOffMain(dataRoot, { planId });
+        if (receipts.length === 0) continue;
+        // A restore took the versions back. The one of the plan is readable only if none followed it.
+        if (supply) versions.push(supply.materialVersion);
+      }
       if (!original || !supply) return { gone: { grantId, referenceId: null, canReturn: false } };
       const { vaultReferenceId: referenceId } = original;
       const reference = await getVaultReferenceOffMain(dataRoot, owner, referenceId);
@@ -240,7 +246,7 @@ async function versionsGiven(
   dataRoot: string,
   owner: { readonly ownerScope: 'workspace'; readonly workspaceId: string },
   planId: string
-): Promise<readonly number[]> {
+): Promise<number[]> {
   const uses = await listVaultUseRecordsOffMain(dataRoot, owner, { planId, outcome: 'succeeded' });
   return [...new Set(uses.flatMap(({ materialVersion }) => materialVersion ?? []))];
 }

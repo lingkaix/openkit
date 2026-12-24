@@ -24,12 +24,13 @@ import { workerInputId } from '../runtime/turn-command-operations.js';
 import { carriesOutcomes } from '../runtime/worker-outcomes.js';
 import {
   readUnavailableWorkerFiles,
-  readUncollectedWorkers,
+  readUncollectedRecords,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
   recordUnavailableWorkerFiles,
   UnavailableFilesCauseSchema,
   type UnavailableWorkerFiles,
+  type UncollectedRecords,
   type UncollectedWorker,
   type WorkspaceCollectionIdentity,
   type WorkspaceCollectionOutcome,
@@ -252,11 +253,17 @@ const ReadSandboxCaptureStateInputSchema = z.strictObject({
 });
 type ReadSandboxCaptureStateInput = z.output<typeof ReadSandboxCaptureStateInputSchema>;
 
+const AttachedWorkersInputSchema = ReadSandboxCaptureStateInputSchema.omit({ worker: true }).extend(
+  {
+    afterGeneration: z.number().int().nonnegative(),
+    beforeGeneration: z.number().int().positive().optional(),
+  }
+);
+type AttachedWorkersInput = z.output<typeof AttachedWorkersInputSchema>;
+
 /** The last known files of a work slot and, for one Worker, what Core already has of its files. */
-export interface SandboxCaptureStateResult {
+export interface SandboxCaptureStateResult extends UncollectedRecords {
   readonly cursor: WorkspaceSnapshotCursor | null;
-  /** Workers whose files are still in the directory and that Core did not collect. */
-  readonly uncollected: readonly UncollectedWorker[];
   readonly capture: {
     readonly collectionId: string;
     /** Whether the Workspace has the files, or the record that they are not available. */
@@ -2166,20 +2173,60 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
       try {
         const cursor = readWorkspaceSnapshotCursor(ctx.ownerTx, input);
-        const uncollected = readUncollectedWorkers(ctx.ownerTx, input);
+        const records = readUncollectedRecords(ctx.ownerTx, input);
         const { worker } = input;
-        if (!worker) return { cursor, uncollected, capture: null };
+        if (!worker) return { cursor, ...records, capture: null };
         if (worker.workspaceId !== input.workspaceId)
           refuseExecution('invalid_request', 'sandbox-capture-state-worker', 'load');
         const { collectionId } = executionCaptureKey(worker);
         const collection = collectionOf(worker, collectionId);
         const isCommitted = readFilesOutcome(ctx.ownerTx, collection) !== null;
         const request = readCaptureRequest(ctx.tx, worker);
-        return { cursor, uncollected, capture: { collectionId, isCommitted, request } };
+        return { cursor, ...records, capture: { collectionId, isCommitted, request } };
       } catch (error) {
         if (error instanceof StorageOperationRefusalError) throw error;
         refuseExecution('recovery_required', 'sandbox-capture-state-invalid', 'load');
       }
+    },
+  },
+
+  /**
+   * Reads the Workers that had this directory between two of its attachments. Neither the attachments
+   * nor the attempts go back with a Workspace.
+   */
+  listAttachedWorkers: {
+    kind: 'read',
+    op: 'execution.sandbox.list-attached-workers',
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' as const }),
+    validateInput: (payload: unknown): AttachedWorkersInput =>
+      parseInput(AttachedWorkersInputSchema, payload, 'execution.sandbox.list-attached-workers'),
+    bindSubject: () => 'core',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as readonly UncollectedWorker[],
+    handler: (ctx, input: AttachedWorkersInput): readonly UncollectedWorker[] => {
+      if (!ctx.ownerTx) refuseExecution('recovery_required', 'attached-workers-unreadable', 'load');
+      const attached = ctx.ownerTx.all<{ readonly launchId: string }>(
+        `SELECT reservation_launch_id AS launchId FROM worker_storage_contributors
+         WHERE workspace_id = ? AND storage_ref = ? AND work_slot_ref = ?
+           AND attachment_generation > ? AND attachment_generation < ?
+           AND reservation_launch_id IS NOT NULL
+         ORDER BY attachment_generation DESC`,
+        input.workspaceId,
+        input.storageRef,
+        input.workSlot,
+        input.afterGeneration,
+        input.beforeGeneration ?? Number.MAX_SAFE_INTEGER
+      );
+      return attached.flatMap(({ launchId }) =>
+        ctx.tx.all<UncollectedWorker>(
+          `SELECT launch_id AS launchId, input_ref AS packageSnapshotId
+           FROM scheduler_execution_attempts
+           WHERE workspace_id = ? AND launch_id = ? AND input_ref IS NOT NULL`,
+          input.workspaceId,
+          launchId
+        )
+      );
     },
   },
 
@@ -3844,18 +3891,38 @@ export async function findAdmissionOfWorkerRequestOffMain(
   );
 }
 
-/** Reads Workspace snapshot cursor and optional committed collection receipt via `readsOwnerOf`. */
+/**
+ * Reads the last known files of a work slot, the Workers whose files are still in the directory, and
+ * for one Worker what Core already has of its files. A Worker of which the Workspace has no record is
+ * one of them: a restore takes the records back, and leaves the directory as it is.
+ */
 export async function readSandboxCaptureStateOffMain(
   dataRoot: string,
   input: Omit<ReadSandboxCaptureStateInput, 'caller'>,
   signal?: AbortSignal
 ): Promise<SandboxCaptureStateResult> {
-  return getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
+  const client = getCoreStorageClient(dataRoot);
+  const target = coreTarget(dataRoot);
+  const { workspaceId, storageRef, workSlot, worker } = input;
+  const state = await client.read(
+    target,
     ops.readCaptureState,
     { ...input, caller: CORE_CALLER },
     { signal }
   );
+  const attached = await client.read(
+    target,
+    ops.listAttachedWorkers,
+    {
+      ...{ workspaceId, storageRef, workSlot, caller: CORE_CALLER },
+      afterGeneration: state.acceptedGeneration,
+      beforeGeneration: worker?.attachmentGeneration,
+    },
+    { signal }
+  );
+  const known = new Set(state.uncollected.map(({ launchId }) => launchId));
+  const unrecorded = attached.filter(({ launchId }) => !known.has(launchId));
+  return { ...state, uncollected: [...state.uncollected, ...unrecorded] };
 }
 
 /** Verifies one member's committed Files collection receipt in Workspace DB and pins the Core release handoff. */

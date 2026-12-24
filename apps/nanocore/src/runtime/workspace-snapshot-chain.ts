@@ -331,14 +331,19 @@ export interface UncollectedWorker {
   readonly packageSnapshotId: string;
 }
 
-/**
- * The Workers that worked in this directory after its last accepted files, and whose files were not
- * collected. What they left is still there, so the next collection can bring it.
- */
-export function readUncollectedWorkers(
+/** What the Workspace knows of the Workers that worked in one directory after its last accepted files. */
+export interface UncollectedRecords {
+  /** The Workers whose files were not collected. The next collection can bring what they left. */
+  readonly uncollected: readonly UncollectedWorker[];
+  /** The attachment of the directory whose files were accepted last, or 0. */
+  readonly acceptedGeneration: number;
+}
+
+/** Reads the records of the Workspace. A restore takes them back, so the Workers after it are missing. */
+export function readUncollectedRecords(
   tx: StorageReadTx,
   place: Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'storageRef' | 'workSlot'>
-): readonly UncollectedWorker[] {
+): UncollectedRecords {
   const rows = tx.all<{ schemaVersion: unknown; identity: string; outcome: string }>(
     `SELECT schema_version AS schemaVersion, identity_json AS identity,
             json_extract(result_json, '$.outcome') AS outcome
@@ -349,15 +354,17 @@ export function readUncollectedWorkers(
     place.storageRef,
     place.workSlot
   );
+  const identityOf = (row: (typeof rows)[number]) =>
+    readRetainedV1(row, () => WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity)));
   const last = rows.findIndex(({ outcome }) => outcome !== 'unavailable');
-  return (last < 0 ? rows : rows.slice(0, last)).map((row) =>
-    readRetainedV1(row, () => {
-      const { launchId, packageSnapshotId } = WorkspaceCollectionIdentitySchema.parse(
-        JSON.parse(row.identity)
-      );
+  const accepted = rows[last];
+  return {
+    uncollected: (accepted ? rows.slice(0, last) : rows).map((row) => {
+      const { launchId, packageSnapshotId } = identityOf(row);
       return { launchId, packageSnapshotId };
-    })
-  );
+    }),
+    acceptedGeneration: accepted ? identityOf(accepted).attachmentGeneration : 0,
+  };
 }
 
 /** How many Workers left files in a storage after its last accepted ones, in all of its directories. */
